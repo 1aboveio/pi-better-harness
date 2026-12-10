@@ -3,27 +3,6 @@ import { socketPathFor } from "./shared-work-client.mjs";
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { getObservedWaitHost, registerObservedWaitClient } from "./observed-wait-client.domain.mjs";
 export { getObservedWaitHost, registerObservedWaitClient } from "./observed-wait-client.domain.mjs";
-/**
- * Parent-side observed waits: the integration between background tasks, the
- * detached local supervisor and the durable operation coordinator.
- *
- * Scope of this module:
- *
- * - launch local processes and command watches through the supervisor after the
- *   normal Background / worker sandbox admission has already admitted them;
- * - register the durable operation *before* the runner starts, using the
- *   token-derived `bgs_…` task id;
- * - reconcile terminal supervisor evidence into the coordinator store without
- *   re-running an ambiguous launch;
- * - register all-settled waits, dispatch ready deliveries to the owner, and
- *   require an exact evidence read before an acknowledgement consumes a wait;
- * - expose a versioned, in-process service for the Subagents bridge. The bridge
- *   owns its transport; this module owns authorization and the durable records.
- *
- * What it deliberately does not own: SSH/remote launches, a bridge socket, model
- * continuation, goal/workflow completion, or any permission decision beyond
- * calling the existing `resolve*SandboxPlan` helpers.
- */
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, watch } from "node:fs";
 import { homedir } from "node:os";
@@ -42,22 +21,10 @@ import { ciObserverArgv, ciRunFromArgv, validCiRun } from "./ci-observation.doma
 export const OBSERVED_WAITS_SERVICE_VERSION = 2;
 export const OBSERVED_WAITS_SERVICE_CHANNEL = "pi-better-background-tasks:observed-waits-service";
 export const OBSERVED_WAITS_SERVICE_REQUEST_CHANNEL = "pi-better-background-tasks:observed-waits-service-request";
-/**
- * Request/reply compatibility surface used by the Subagents coordinator. The
- * object service above is the richer in-process API; this channel is the
- * versioned wire contract that lets a standalone Subagents build register runs,
- * execute worker tools, admit parks, and drive resume claims without importing
- * this package.
- */
 export const OBSERVED_WAITS_RPC_CHANNEL = "pi-better-background-tasks:observed-waits";
 export const OBSERVED_WAITS_READY_CHANNEL = "pi-better-background-tasks:observed-waits-ready";
 export const OBSERVED_WAITS_RPC_VERSION = 1;
 const OBSERVER = Object.freeze({ kind: "local-supervisor", version: "1" });
-/**
- * Process-wide host-instance ordering shared across module copies. A stale host
- * must never take over a newer same-process host's callback claim, while the
- * newer host may still recover an older instance's claim after a reload.
- */
 const HOST_INSTANCE_STATE = (() => {
     const key = Symbol.for("pi-better-background-tasks:observed-waits-host-instances");
     const global = globalThis;
@@ -65,11 +32,6 @@ const HOST_INSTANCE_STATE = (() => {
 })();
 const LOCAL_DURABLE_ID = /^bgs_[0-9a-f]{20}$/;
 const DEFAULT_POLL_MS = 250;
-/**
- * A cached projection survives unchanged renders. Host notifications invalidate
- * it immediately; this bound only recovers changes whose notification was lost
- * or came from a process this host never observed. It is not a render cadence.
- */
 const DURABLE_PROJECTION_CACHE_MS = 5_000;
 function normalizeRunPolicy(value) {
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -156,11 +118,6 @@ function observeServiceChannel(pi) {
     });
     return events;
 }
-/**
- * Ask for the Background operation service. Pi's bus dispatches synchronously,
- * so a host that is already running answers before this returns. Returns
- * `undefined` when this package is installed alone or the host is closed.
- */
 export function getObservedWaitService(pi) {
     const events = observeServiceChannel(pi);
     if (!events)
@@ -168,7 +125,6 @@ export function getObservedWaitService(pi) {
     events.emit(OBSERVED_WAITS_SERVICE_REQUEST_CHANNEL, { version: OBSERVED_WAITS_SERVICE_VERSION });
     return serviceMirrors.get(events);
 }
-/** Why a service request returned nothing, when a host refused to open. */
 export function observedWaitServiceUnavailableReason(pi) {
     observeServiceChannel(pi);
     const events = eventBusOf(pi);
@@ -201,16 +157,12 @@ function parseHostIdentity(hostId) {
     const pid = Number(parts[0]);
     if (!Number.isSafeInteger(pid) || pid <= 0)
         return {};
-    // New format: pid:startTokenDigest:instance. A legacy pid:instance claim has
-    // no process-instance identity and is therefore treated as unknown, not dead.
     if (parts.length < 3)
         return { pid };
     let digest = parts[1] || undefined;
     if (digest === "unknown")
         return { pid };
     if (digest && !/^[0-9a-f]{16}$/.test(digest)) {
-        // Tolerate an older/raw URL-encoded token form without putting its spaces or
-        // percent escapes into a durable ID field.
         try {
             digest = startTokenDigest(decodeURIComponent(digest));
         }
@@ -231,9 +183,6 @@ function sameOwner(a, b) {
     return ownerKey(a) === ownerKey(b);
 }
 function ownerMatchesOperation(operation, owner) {
-    // The execution identity is the session (or conversation) plus workspace. The
-    // branch anchor decides which continuation may resume; it must not hide a
-    // task from its own session after the branch advances.
     return operation.owner.kind === owner.kind
         && operation.owner.sessionId === owner.sessionId
         && operation.owner.workspace === owner.workspace;
@@ -267,7 +216,7 @@ function tail(path, maxBytes = 64 * 1024) {
             try {
                 closeSync(fd);
             }
-            catch { /* already closed */ }
+            catch { }
         }
     }
 }
@@ -326,7 +275,7 @@ function evidenceFor(inspection) {
                 detailLost: false,
             });
         }
-        catch { /* a reclaimed log costs detail, never the outcome */ }
+        catch { }
     }
     return evidence;
 }
@@ -341,7 +290,6 @@ function mapEvidence(operationId, taskId, records, revision) {
         detailLost: entry.detailLost,
     }));
 }
-/** Shared terminal publication contract for the host and fixed server cancel adapter. */
 export function supervisorTerminalPublication(operation, inspection, refs = evidenceFor(inspection)) {
     const status = inspection.status;
     const endedAt = inspection.result?.endedAt ?? inspection.lost?.recordedAt;
@@ -395,7 +343,7 @@ export class ObservedWaitHost {
                     if (page.more)
                         schedule();
                 }
-                catch { /* Existing authority remains unchanged; the bounded feed repair retries. */ }
+                catch { }
             });
         };
         const database = basename(this.storePath);
@@ -418,19 +366,10 @@ export class ObservedWaitHost {
     unavailableReason;
     parentOrigin;
     activeOrigin;
-    /**
-     * The live extension context for the active session. Branch eligibility is
-     * read from this context on every check; the SDK can settle/reload session
-     * history after session_start, so a start-time branch snapshot is stale.
-     */
     activeContext;
-    /** A new session/workspace context needs one seed scan of terminal callbacks. */
     terminalRecoveryNeeded = false;
-    /** Terminal callbacks awaiting their exact batcher handoff. */
     pendingTerminalCallbacks = new Set();
-    /** Running operations this host observed; a transition out of running can need recovery. */
     watchedRunningTasks = new Set();
-    /** Durable sidecars discovered in this supervisor directory. */
     discoveredTaskSidecars = new Set();
     durableProjectionCache;
     projectionMetrics = {
@@ -452,7 +391,6 @@ export class ObservedWaitHost {
     branchAnchors = new Map();
     durableChangeListeners = new Set();
     serviceId = `bg-observed-${randomUUID()}`;
-    /** Opaque, validation-safe process-instance identity: pid + hashed start token. */
     hostStartDigest = startTokenDigest(currentProcessStartToken());
     hostId = `${process.pid}:${this.hostStartDigest}:${randomUUID()}`;
     hostGeneration = ++HOST_INSTANCE_STATE.next;
@@ -461,14 +399,12 @@ export class ObservedWaitHost {
     reconcileInFlight;
     reconcileScope;
     authorityPassCache;
-    /** Running operations this follower is currently assigned to supervise. */
     followerRunningTasks = new Set();
     unscopedCallbackRecovery = { revision: -1, branch: "" };
     callbackRecoveryScopes = new Map();
     recoveryScopeState() {
         if (!this.activeOrigin)
             return this.unscopedCallbackRecovery;
-        // Concurrent foregrounds can retain different branch snapshots of one session.
         const key = JSON.stringify([this.activeOrigin.cwd, this.activeOrigin.sessionId, branchIdsOf(this.activeContext)]);
         let state = this.callbackRecoveryScopes.get(key);
         if (!state) {
@@ -535,10 +471,6 @@ export class ObservedWaitHost {
         this.service = Object.freeze(base);
         this.listenForServiceRequests();
         this.listenForWorkerRequests();
-        // Announce the capability object at extension load so a Subagents probe does
-        // not depend on handler order. The store opens on session activation or on
-        // the first operation, and a failure replaces this with an unavailable
-        // capability instead of pretending to be durable.
         this.announce();
     }
     get available() {
@@ -546,7 +478,6 @@ export class ObservedWaitHost {
     }
     get usesServerResults() { return this.options.serverOwnedResults === true; }
     get hasActivated() { return this.activationAttempted; }
-    /** Ready worker continuations can advance; held decisions and unread results cannot. */
     advancingWaits() {
         if (!this.store || !this.continuation)
             return [];
@@ -559,22 +490,17 @@ export class ObservedWaitHost {
     get reason() {
         return this.unavailableReason;
     }
-    /** Open the durable store and begin bounded reconciliation. */
     start(ctx) {
         this.activationAttempted = true;
         if (ctx)
             this.setActiveOrigin(ctx);
         if (this.store) {
-            // The same host instance can be activated for another session without a
-            // reload. Re-evaluate pending deliveries against the new active origin.
             this.recoverAbandonedDeliveries();
             void this.reconcileNow();
             this.recoverTerminalNotifications();
             this.terminalRecoveryNeeded = false;
             return;
         }
-        // session_before_switch closes the store, and the same extension instance
-        // handles the next session_start. A real unload is followed by no start.
         this.closed = false;
         this.unavailableReason = undefined;
         try {
@@ -589,7 +515,6 @@ export class ObservedWaitHost {
             return;
         }
         if (HOST_INSTANCE_STATE.closed.delete(this.hostId)) {
-            // Reactivation is newer than instances created while this host was closed.
             this.hostGeneration = ++HOST_INSTANCE_STATE.next;
             HOST_INSTANCE_STATE.generations.set(this.hostId, this.hostGeneration);
         }
@@ -627,7 +552,7 @@ export class ObservedWaitHost {
             if (!this.options.sharedStore)
                 this.store?.close();
         }
-        catch { /* already closed */ }
+        catch { }
         this.store = undefined;
         this.launches.clear();
         this.rpcRuns.clear();
@@ -645,7 +570,6 @@ export class ObservedWaitHost {
         this.writeHostDebug();
         this.announceUnavailable("the Background operation host closed");
     }
-    /** Recover a callback a previous host recorded terminal but never delivered. */
     recoverTerminalNotifications() {
         if (!this.store)
             return;
@@ -668,20 +592,12 @@ export class ObservedWaitHost {
         const page = this.store.listPendingParentCallbacks(scope, { after: cursor?.after, limit: 256 });
         if (page.length === 256)
             state[key] = { after: page.at(-1).operationId, revision: startRevision };
-        // Finish the current sweep before revisiting callbacks inserted behind its cursor.
         else if (revision !== startRevision)
             state[key] = { revision };
         else
             delete state[key];
         return page;
     }
-    /**
-     * Discover durable tasks launched by any host sharing this supervisor
-     * directory. A host that started before a task was registered never saw it in
-     * the running set; terminal discovery must not depend on that observation.
-     * This is a bounded directory listing plus new-sidecar lookup, not a scan of
-     * historical terminal rows on every tick.
-     */
     discoverObservedTasks() {
         const store = this.store;
         if (!store)
@@ -702,7 +618,7 @@ export class ObservedWaitHost {
                 continue;
             const operation = this.operationForTask(taskId);
             if (!operation)
-                continue; // registration may land on the next tick
+                continue;
             this.discoveredTaskSidecars.add(taskId);
             if (this.activeOwnerRelation(operation.owner) === "match")
                 visibleOwner = operation.owner;
@@ -713,17 +629,9 @@ export class ObservedWaitHost {
                 this.watchedRunningTasks.add(taskId);
             }
         }
-        // A task launched by another Pi process became visible in this host's
-        // supervisor directory. The navigator must refresh without waiting for a
-        // render to rediscover it, and its cached projections are now stale.
         if (visibleOwner)
             this.emitDurableTaskChange(visibleOwner);
     }
-    /**
-     * Retry only terminal callbacks that are still awaiting an exact handoff. The
-     * pending set is seeded once at activation and by each terminal attempt; it is
-     * not a scan of the historical terminal table on every 250 ms tick.
-     */
     hasPendingParentCallbackRecovery() { return this.lastChangeRevision < 0 || this.pendingCallbackCursor !== undefined || this.pendingClaimCursor !== undefined; }
     rememberPendingCallback(taskId) {
         if (!this.pendingTerminalCallbacks.has(taskId) && this.pendingTerminalCallbacks.size >= 256)
@@ -747,10 +655,10 @@ export class ObservedWaitHost {
                 continue;
             }
             if (!this.activeContext)
-                continue; // wait for an exact active owner
+                continue;
             const relation = this.activeOwnerRelation(operation.owner);
             if (relation === "unknown")
-                continue; // keep pending; never guess
+                continue;
             if (relation === "foreign") {
                 this.pendingTerminalCallbacks.delete(taskId);
                 continue;
@@ -764,13 +672,11 @@ export class ObservedWaitHost {
             this.attemptTerminalCallback(operation, this.statusOf(operation.operationId), operation.terminalOutcome ?? "failed", []);
         }
     }
-    /** A deterministic, awaitable reconciliation pass for tests and session activation. */
     async reconcileNow() {
         const scope = this.recoveryScopeState();
         if (this.reconcileInFlight) {
             const sameScope = this.reconcileScope === scope;
             await this.reconcileInFlight;
-            // Startup or another foreground's pass cannot verify this scope's recovery.
             if (!sameScope)
                 return this.reconcileNow();
             return;
@@ -883,9 +789,6 @@ export class ObservedWaitHost {
             if (operation && operation.terminalRevision > 0) {
                 if (this.activeOwnerRelation(operation.owner) === "match")
                     changedOwner = operation.owner;
-                // Another host may have recorded the terminal result without a live
-                // owner context. This host watched the operation, so recover its callback
-                // now that the active branch/identity can authorize the handoff.
                 this.attemptTerminalCallback(operation, this.statusOf(operation.operationId), operation.terminalOutcome ?? "failed", [], { pendingWithoutContext: true });
             }
         }
@@ -911,11 +814,6 @@ export class ObservedWaitHost {
             this.reconcileOperation(operation);
         }
     }
-    /**
-     * A follower does not scan foreign operations. It refreshes the exact active
-     * owner's terminal records only when that parent's recovery revision advances, so
-     * callback recovery stays correct without multiplying the running-set scan.
-     */
     reconcileOwnerChanges() {
         const store = this.store;
         const ctx = this.activeContext;
@@ -967,10 +865,6 @@ export class ObservedWaitHost {
         }
         this.lastChangeRevision = -1;
     }
-    /**
-     * Acquire or confirm the one shared discovery claim. Process identity and
-     * explicit close evidence decide replacement; elapsed time is not a lease.
-     */
     refreshDiscoveryAuthority(claim) {
         const store = this.store;
         if (!store)
@@ -1000,7 +894,6 @@ export class ObservedWaitHost {
             }
         }
         catch {
-            // A busy store or a lost race defers discovery to a later pass.
         }
         this.discoveryToken = undefined;
         return "follower";
@@ -1017,7 +910,6 @@ export class ObservedWaitHost {
             return this.operationForTask(taskId) !== undefined;
         return existsSync(supervisorPaths(this.directory, taskId).dir);
     }
-    // ---- parent launches -------------------------------------------------
     async launchParent(input) {
         const store = this.requireStore();
         this.requireStarted(input.ctx);
@@ -1063,9 +955,6 @@ export class ObservedWaitHost {
             branchId: owner.branchId ?? null,
             ...(ciRun && outcomeId ? { ciObservation: { ...ciRun, outcomeId } } : {}),
         };
-        // Persist supervision metadata outside the task execution record so a
-        // replacement host can still notify the right parent and never re-route a
-        // worker-owned operation to the parent's callback.
         this.writeLaunchContext(taskId, launchContext);
         this.launches.set(taskId, launchContext);
         if (this.options.serverOwnedResults) {
@@ -1117,12 +1006,6 @@ export class ObservedWaitHost {
             lines.push(`Notice: ${notice}`);
         return lines.join("\n");
     }
-    /**
-     * Bounded first-check observation, mirroring the legacy watch launch. A watch
-     * whose first check is still running returns the retained tails and says so;
-     * it never invents an exit code. A check that ends without a terminal record
-     * is given a short grace for the runner to publish the next attempt.
-     */
     async firstCheck(taskId) {
         const deadline = Date.now() + 15_000;
         const tails = (attempt) => {
@@ -1165,11 +1048,9 @@ export class ObservedWaitHost {
             }
             await new Promise((resolve) => setTimeout(resolve, 100));
         }
-        // Still running after the legacy first-check window: report what the logs hold.
         const inspection = this.supervisor.inspect(taskId);
         return inspection?.command ? tails(inspection.command.attempt) : undefined;
     }
-    // ---- status / log / stop --------------------------------------------
     statusForParent(ctx, taskId) {
         this.noteParentContext(ctx);
         return this.status(taskId, this.ownerFor(ctx));
@@ -1192,7 +1073,6 @@ export class ObservedWaitHost {
         }
         return this.stop(taskId, this.ownerFor(ctx));
     }
-    /** Called from an actual admitted parent tool context, not a wire owner claim. */
     authorizeCancellationForParent(ctx, taskId, requestId) {
         if (this.localCancels.has(taskId))
             throw new Error("not_accepted: old cancellation admission is still draining");
@@ -1232,8 +1112,6 @@ export class ObservedWaitHost {
             }
             if (receipt.state === "outcome_unknown" || !receipt.result)
                 throw new Error(`${receipt.state}: cancellation ${requestId}; query the same request before retrying`);
-            // The credential above authorizes this exact recorded owner/token. Keep
-            // the requester context intact even when its explicit all:true grant won.
             const operation = this.requireStore().getOperation(receipt.operationId);
             if (!operation || operation.taskId !== taskId || operation.launchToken !== receipt.expectedLaunchToken
                 || !sameOwner(operation.owner, receipt.owner))
@@ -1262,12 +1140,6 @@ export class ObservedWaitHost {
         const { WorkClient } = await import(module);
         return new WorkClient(socketPathFor(registration.serverDir), root, ["runtime-cancellation-v1"]);
     }
-    // ---- read-only projections for list, navigator and Goal -----------------
-    /**
-     * Durable operations owned by exactly this parent origin, newest first. This
-     * never writes a legacy registry meta and never reconciles; it projects the
-     * canonical operation store plus the supervisor's durable records.
-     */
     listDurableTasks(origin, options = {}) {
         const store = this.store;
         if (!store || this.closed)
@@ -1334,7 +1206,6 @@ export class ObservedWaitHost {
         this.projectionMetrics.projectionsBuilt += 1;
         return this.projectDurable(operation, now);
     }
-    /** Resolve exact owner and immutable launch/terminal evidence, not a display projection. */
     ciObservation(origin, taskId, outcomeId, branchIds) {
         if (!LOCAL_DURABLE_ID.test(taskId))
             return;
@@ -1353,7 +1224,6 @@ export class ObservedWaitHost {
             return;
         return { run: context.ciObservation, operation, inspection, policy: context.supervisionPolicy, callback: context.callback };
     }
-    /** Rebuild a live incident from the runner checkpoint. Only the native handoff writes its receipt. */
     pendingStallAlert(origin, taskId, waits) {
         const operation = this.operationForTask(taskId);
         if (!operation || operation.terminalRevision || !this.belongsToParentOrigin(operation, origin))
@@ -1408,7 +1278,6 @@ export class ObservedWaitHost {
                 status: "suspected stall", customType: "background-task-stall", content: lines.join("\n"), detailTool: "bg_task_status" } };
         return { notification, delivery: { receiptId, delivered: () => writeTextAtomic(receiptPath, receiptId), defer: () => { } } };
     }
-    /** Review an ongoing parent wait using durable launch, progress and handoff evidence. */
     backgroundWaitReview(origin, taskId, waits, intervalMs) {
         const operation = this.operationForTask(taskId);
         if (!operation || operation.terminalRevision || !this.belongsToParentOrigin(operation, origin))
@@ -1471,7 +1340,6 @@ export class ObservedWaitHost {
         return { dueAt, alert: { notification, delivery: { receiptId,
                     delivered: () => writeTextAtomic(receiptPath, JSON.stringify({ incident, deliveredAt: clock() })), defer: () => { } } } };
     }
-    /** Accumulated projection work, for performance regression proof. */
     getDurableProjectionMetrics() {
         return { ...this.projectionMetrics };
     }
@@ -1484,19 +1352,12 @@ export class ObservedWaitHost {
         const endedAt = projection.endedAt ?? now;
         return now - endedAt >= options.retentionMs;
     }
-    /**
-     * True only when this host's **currently active** parent session/workspace
-     * owns the durable operation. The adapter contract uses this to admit a local
-     * stop/clear as a registry operation; it is not a regex and cannot authorize a
-     * foreign session or a worker-owned operation.
-     */
     ownsDurableTask(taskId) {
         const origin = this.activeOrigin;
         if (!origin)
             return false;
         return this.readDurableTask(origin, taskId) !== undefined;
     }
-    /** Read-only log tails. Unlike status/log tools, this records no evidence read. */
     readDurableTaskLog(origin, taskId, lines = 40) {
         const projection = this.readDurableTask(origin, taskId);
         if (!projection)
@@ -1513,7 +1374,6 @@ export class ObservedWaitHost {
             truncated: stdout.truncated || stderr.truncated,
         };
     }
-    /** Stop a durable task through the supervisor. Foreign ids are refused. */
     async stopDurableTask(origin, taskId) {
         const operation = this.operationForTask(taskId);
         if (!operation || !this.belongsToParentOrigin(operation, origin))
@@ -1522,7 +1382,6 @@ export class ObservedWaitHost {
         this.invalidateDurableProjection(operation.owner);
         return this.projectDurable(operation, this.options.now?.() ?? Date.now());
     }
-    /** Dismiss one terminal durable task from list/navigator/Goal. Evidence stays readable. */
     dismissDurableTask(origin, taskId) {
         const operation = this.operationForTask(taskId);
         if (!operation || !this.belongsToParentOrigin(operation, origin))
@@ -1550,9 +1409,6 @@ export class ObservedWaitHost {
         return () => { this.durableChangeListeners.delete(listener); };
     }
     emitDurableTaskChange(owner) {
-        // Navigators and Goal activity only show the active parent session. A
-        // worker, another session, or another workspace must not evict its cache or
-        // request a repaint.
         if (owner.kind !== "parent-session" || this.activeOwnerRelation(owner) !== "match")
             return;
         this.invalidateDurableProjection(owner);
@@ -1561,7 +1417,7 @@ export class ObservedWaitHost {
             try {
                 listener(change);
             }
-            catch { /* a projection listener cannot break supervision */ }
+            catch { }
         }
     }
     invalidateDurableProjection(owner) {
@@ -1665,8 +1521,6 @@ export class ObservedWaitHost {
             this.attemptTerminalCallback(current, this.statusOf(current.operationId), current.terminalOutcome ?? "failed", [], { pendingWithoutContext: true });
         }
         if (current.terminalRevision > 0) {
-            // Status is an explicit owner read of this exact terminal operation. It is
-            // the natural recovery point when another host recorded terminal first.
             this.attemptTerminalCallback(current, this.statusOf(current.operationId), current.terminalOutcome ?? "failed", [], { pendingWithoutContext: true });
         }
         this.recordReadsForTask(owner, current);
@@ -1788,7 +1642,6 @@ export class ObservedWaitHost {
             parts.push("Retention removed older output; the terminal outcome is preserved.");
         return parts.join("\n");
     }
-    // ---- parent waits ----------------------------------------------------
     waitForParent(ctx, taskIds, continuationNote) {
         this.noteParentContext(ctx);
         const store = this.requireStore();
@@ -1815,7 +1668,6 @@ export class ObservedWaitHost {
                         throw new Error("not_accepted: unsupported in-process supervision operation");
                     return port.status();
                 }, close() { } };
-        // @ts-expect-error Generated standalone lightweight socket client.
         const { WorkClient } = await import("./shared-work-client.mjs");
         const connect = async () => {
             const registration = JSON.parse(readFileSync(join(root, "server-registration-v1.json"), "utf8"));
@@ -1844,7 +1696,6 @@ export class ObservedWaitHost {
             client.close();
         }
     }
-    /** A runner may finish between the server pass and this session's inspection. */
     async settledStatusForParent(ctx, taskId) {
         const observed = this.statusForParent(ctx, taskId);
         if (!this.options.serverOwnedResults || observed.terminalRevision > 0 || ["running", "starting"].includes(observed.status))
@@ -1871,15 +1722,11 @@ export class ObservedWaitHost {
         for (const operation of this.requireStore().listOperations({ phase: "running" })) {
             if (!existsSync(this.sidecarPath(operation.taskId)) || this.requireStore().resultSupervision(operation.operationId))
                 continue;
-            // A compatible peer may be between registration and its grant transaction.
-            // It cannot start a runner until that grant commits and never discovers globally.
             if (operation.supervision?.resultAdapter === 1)
                 continue;
             if (this.supervisionAuthority(operation) === "foreign") {
                 throw new Error("permission-unavailable: a live or unknown legacy operation holder prevents scope handoff");
             }
-            // A dead holder is not itself a grant. Fencing discovery for a different
-            // task would strand this runner: the server only imports explicit grants.
             if (!transferring.has(operation.operationId)) {
                 throw new Error("permission-unavailable: an untransferred legacy operation prevents scope handoff; explicitly supervise its wait first");
             }
@@ -1889,8 +1736,6 @@ export class ObservedWaitHost {
         const client = await this.resultSupervisionClient();
         try {
             const manager = await client.request("runtime_result_supervision");
-            // Already granted dependencies need no discovery scope transfer. Legacy
-            // holders may keep supervising unrelated work beside server-owned tasks.
             if (operations.every(operation => this.requireStore().resultSupervision(operation.operationId)))
                 return;
             const discovery = this.requireStore().readDiscoveryClaim(this.discoveryScope);
@@ -1920,12 +1765,10 @@ export class ObservedWaitHost {
                     capability: { adapter: "background-results-v1", captured: { provenance: context.sandbox, policy: context.supervisionPolicy,
                             ...(deliveryWatch === undefined ? {} : { deliveryWatch }) }, current: current ?? { state: "legacy-unconfined", policySource: "no-publisher" } } });
             }
-            // Validate the whole batch, then stop admission before the durable CAS.
             for (const transfer of transfers)
                 this.resultHandoffs.add(transfer.operationId);
             try {
                 if (newManaged) {
-                    // New work grants only its own results; legacy discovery remains live.
                     this.requireStore().handoffResultSupervisions(transfers);
                 }
                 else {
@@ -1936,7 +1779,6 @@ export class ObservedWaitHost {
                 }
             }
             catch (error) {
-                // The transaction rolled back; only these uncommitted local fences may reopen.
                 for (const transfer of transfers)
                     this.resultHandoffs.delete(transfer.operationId);
                 throw error;
@@ -1972,7 +1814,6 @@ export class ObservedWaitHost {
         this.noteParentContext(ctx);
         return this.acknowledge(this.ownerFor(ctx), input);
     }
-    // ---- worker service --------------------------------------------------
     ownsTask(run, taskId) {
         const operation = this.operationForTask(taskId);
         return !!operation && ownerMatchesOperation(operation, this.workerOwner(run));
@@ -2083,8 +1924,6 @@ export class ObservedWaitHost {
         const store = this.requireStore();
         const owner = this.workerOwner(run);
         const wait = this.ownedWait(owner, input.waitId, input.generation);
-        // A replacement host may replay the post-exit finalization. Once the
-        // generation has left parking, the checkpoint is already proven.
         if (wait.phase === "waiting" || wait.phase === "ready" || wait.phase === "resuming" || wait.phase === "consumed") {
             return this.waitView(wait);
         }
@@ -2105,12 +1944,6 @@ export class ObservedWaitHost {
         await this.dispatchOutbox();
         return this.waitView(transitioned.wait);
     }
-    /**
-     * Record that the attempt could not become safely parked. A checkpoint that
-     * was never committed must never look parked; if this store version cannot
-     * hold an unproven generation, the generation is cancelled with the failure
-     * reason instead of being left to block every future wait.
-     */
     failWorkerPark(run, input) {
         const store = this.requireStore();
         const owner = this.workerOwner(run);
@@ -2207,14 +2040,6 @@ export class ObservedWaitHost {
     cancelWorkerWait(run, input) {
         return this.cancelWait(this.workerOwner(run), input.waitId, input.generation, input.reason);
     }
-    /**
-     * A published continuation exited without interpreting its wait.
-     *
-     * This is not a cancellation: the epoch and evidence pins survive and the
-     * generation becomes `held` with the failure reason. The claim is invalidated so
-     * a second automatic attempt can never be published. Only a proven exit is
-     * accepted; an ambiguous identity is refused and stays with its live writer.
-     */
     holdFailedResumeForWorker(run, input) {
         const owner = this.workerOwner(run);
         this.ownedWait(owner, input.waitId, input.generation);
@@ -2255,8 +2080,6 @@ export class ObservedWaitHost {
             this.continuation = undefined;
         this.announce();
     }
-    // ---- Subagents request/reply compatibility surface -------------------
-    /** Answer the versioned request/reply channel the Subagents coordinator uses. */
     listenForWorkerRequests() {
         const events = eventBusOf(this.pi);
         if (!events)
@@ -2281,15 +2104,12 @@ export class ObservedWaitHost {
             try {
                 reply(value);
             }
-            catch { /* the requester timed out */ }
+            catch { }
         };
         const params = request.params && typeof request.params === "object" && !Array.isArray(request.params)
             ? request.params
             : {};
         if (!this.available && !this.closed) {
-            // A capability probe may arrive before the session_start handler that
-            // normally opens the store. Worker operations are parent-owned, so the
-            // store can open now; the next parent context supplies its origin.
             this.start();
         }
         if (!this.available) {
@@ -2515,8 +2335,6 @@ export class ObservedWaitHost {
         const writerPidGone = params.writerPidGone === true || proofParam?.writerPidGone === true
             || (binding.writerPid !== undefined && !processExists(binding.writerPid));
         if (!writerLeaseReleased || !writerPidGone) {
-            // Staged while the child is alive. The trusted writer-exit observation
-            // must make a second call; the wait never looks parked before that.
             return { checkpointed: true, phase: "parking", staged: true };
         }
         const transitioned = this.requireStore().transitionWaitPhase({
@@ -2708,7 +2526,7 @@ export class ObservedWaitHost {
         try {
             void Promise.resolve(this.continuation?.onWaitCancelled?.({ waitId, generation, reason })).catch(() => { });
         }
-        catch { /* persisted cancellation stands */ }
+        catch { }
         return { waitId, generation, phase: result.wait.phase, cancelEpoch: result.wait.cancelEpoch };
     }
     requireRpcRun(params) {
@@ -2770,7 +2588,6 @@ export class ObservedWaitHost {
             : Math.min(requested, remaining);
         return { ...params, timeout_seconds: timeout };
     }
-    // ---- launch preparation and admission --------------------------------
     prepareLaunch(kind, params, tool, owner, workerPolicy, workerWorkspace) {
         const cwd = workerWorkspace !== undefined
             ? this.resolveWorkerCwd(workerWorkspace, params.cwd)
@@ -2880,33 +2697,25 @@ export class ObservedWaitHost {
             ...(params.failure_when ? { failureWhen: params.failure_when } : {}),
         };
     }
-    /**
-     * Resolve a worker launch directory against the **registered worker
-     * workspace**, never the parent's current directory. Omitted cwd means the
-     * workspace itself; a relative path and symlinks are resolved before the
-     * containment check so the policy and the executed command see one absolute
-     * path.
-     */
     resolveWorkerCwd(workspace, requested) {
         const base = resolve(workspace);
         let workspaceReal = base;
         try {
             workspaceReal = realpathSync.native(base);
         }
-        catch { /* the bridge already validated existence */ }
+        catch { }
         const raw = typeof requested === "string" && requested.trim().length > 0 ? requested : ".";
         let candidate = resolve(base, raw);
         try {
             candidate = realpathSync.native(candidate);
         }
-        catch { /* a missing cwd fails at supervisor start */ }
+        catch { }
         const inside = relative(workspaceReal, candidate);
         if (inside.startsWith("..") || isAbsolute(inside)) {
             throw new Error("Worker launch cwd is outside the registered workspace.");
         }
         return candidate;
     }
-    // ---- reconciliation --------------------------------------------------
     reconcileOperation(operation) {
         if (operation.terminalRevision > 0)
             return;
@@ -2930,9 +2739,6 @@ export class ObservedWaitHost {
                 claimed = true;
             }
             catch (error) {
-                // Another host can hold the write lock, or it can take over between the
-                // snapshot and this write. Leave the observed record alone and let the
-                // next reconciliation tick re-read it.
                 if (rpcCode(error) === "store-busy" || rpcCode(error) === "supervision-conflict")
                     return;
                 throw error;
@@ -2950,9 +2756,6 @@ export class ObservedWaitHost {
         if (!inspection) {
             const now = this.options.now?.() ?? Date.now();
             if (!unavailable && now - operation.createdAt >= 30_000) {
-                // The supervisor writes its launch record before spawning. No record
-                // after the claim grace means no execution can be witnessed; this is
-                // `lost`, never a success and never a silent retry.
                 try {
                     this.requireStore().recordTerminalOutcome({
                         operationId: operation.operationId,
@@ -2969,7 +2772,7 @@ export class ObservedWaitHost {
                         reason: "launch produced no durable supervisor record",
                     });
                 }
-                catch { /* a concurrent terminal record wins */ }
+                catch { }
                 void this.dispatchOutbox();
                 return;
             }
@@ -2985,7 +2788,7 @@ export class ObservedWaitHost {
                     });
                 }
             }
-            catch { /* the owner may have been superseded; health is observational */ }
+            catch { }
             return;
         }
         if (inspection.terminal) {
@@ -2993,8 +2796,6 @@ export class ObservedWaitHost {
             return;
         }
         if (!claimed && (operation.health !== "active" || operation.supervision?.hostId !== this.hostId)) {
-            // Health is observational; write it only when the supervising host or the
-            // reported health actually changed. A 250 ms tick must not churn SQLite.
             try {
                 this.store?.recordSupervision({
                     operationId: operation.operationId,
@@ -3005,19 +2806,11 @@ export class ObservedWaitHost {
                 });
             }
             catch (error) {
-                // Another host can hold the write lock or have taken over. Leave health
-                // unchanged and let the next tick re-read the operation.
                 if (rpcCode(error) !== "store-busy" && rpcCode(error) !== "supervision-conflict")
                     throw error;
             }
         }
     }
-    /**
-     * Whether this host may inspect the operation. The recorded `supervision`
-     * identity is the cross-process authority marker: a live holder keeps it, and
-     * only a closed or dead holder is replaced. Process identity is checked before
-     * elapsed time, and an unprovable holder is never stolen from.
-     */
     supervisionAuthority(operation) {
         const hostId = operation.supervision?.hostId;
         if (!hostId)
@@ -3032,15 +2825,12 @@ export class ObservedWaitHost {
             this.authorityPassCache?.set(hostId, state);
         return state === "live" || state === "unknown" ? "foreign" : "replace";
     }
-    /** Process-identity check for a recorded holder, cached per pass by callers. */
     supervisionHolderState(hostId) {
         const { pid, startTokenDigest: claimedDigest } = parseHostIdentity(hostId);
         if (!pid)
             return "unknown";
         if (pid === process.pid) {
             const generation = HOST_INSTANCE_STATE.generations.get(hostId);
-            // Another instance in this process still owns its record. Creation order
-            // alone is not death: a reload predecessor is marked closed above.
             return generation === undefined ? "dead" : "live";
         }
         if (!processExists(pid))
@@ -3052,11 +2842,6 @@ export class ObservedWaitHost {
             return "unknown";
         return startTokenDigest(current) === claimedDigest ? "live" : "dead";
     }
-    /**
-     * A graceful close releases only this host's running authority. A crash leaves
-     * the same record for the next host to replace after process identity proves it
-     * dead; a newer holder is never cleared by a late close.
-     */
     releaseSupervisionAuthority() {
         const store = this.store;
         if (!store)
@@ -3080,11 +2865,9 @@ export class ObservedWaitHost {
                 });
             }
             catch {
-                // Closing must not fail on a busy or already replaced record.
             }
         }
     }
-    /** Release only this host's exact discovery claim; a successor keeps its own. */
     releaseDiscoveryAuthority() {
         const store = this.store;
         const token = this.discoveryToken;
@@ -3096,7 +2879,6 @@ export class ObservedWaitHost {
             store.releaseDiscoveryClaim({ scope: this.discoveryScope, hostId: this.hostId, token });
         }
         catch {
-            // Closing must not fail on a busy or already replaced claim.
         }
     }
     reconcileInspection(operation, inspection) {
@@ -3118,8 +2900,6 @@ export class ObservedWaitHost {
             recorded = store.recordTerminalOutcome(publication);
         }
         catch (error) {
-            // A timer and a tool call can observe the same terminal record. The store
-            // keeps the first revision; a replay is never a second execution.
             this.options.logger?.(`observed waits: terminal replay for ${operation.taskId}: ${oneLine(String(error), 160)}`);
             return;
         }
@@ -3139,29 +2919,15 @@ export class ObservedWaitHost {
             this.writeLaunchContext(operation.taskId, recordContext);
         }
         if (!recorded.recorded) {
-            // A concurrent host recorded this terminal revision. This host may still be
-            // the one with the live owner context; evaluate the callback against it.
             this.attemptTerminalCallback(recorded.operation, status, outcome, refs, { pendingWithoutContext: true });
-            // The local projection cache may still show this operation as running even
-            // though another process committed its terminal revision. Invalidate and
-            // notify so the navigator repaints on this reconcile pass.
             this.emitDurableTaskChange(recorded.operation.owner);
             return;
         }
         this.options.logger?.(`observed waits: ${operation.taskId} ${status} (revision ${recorded.operation.terminalRevision})`);
         this.attemptTerminalCallback(recorded.operation, status, outcome, refs, { pendingWithoutContext: true });
         this.emitDurableTaskChange(operation.owner);
-        // The parent callback is independent from the worker's wait: a worker may be
-        // parked, while the parent session still learns that the supervised task ended.
         void this.dispatchOutbox();
     }
-    /**
-     * A parent-owned launch with callbacks on is notified once at its terminal
-     * revision. A registered wait carries the same information and is delivered by
-     * the outbox, so the two paths do not double-notify. A callback is only
-     * receipted after the batcher's real handoff; returning from `notifyParent`
-     * leaves it pending, and a replacement host recovers it.
-     */
     attemptTerminalCallback(operation, status, outcome, refs, options = {}) {
         const context = this.currentLaunchContext(operation.taskId);
         const skip = (reason) => {
@@ -3184,9 +2950,6 @@ export class ObservedWaitHost {
             this.store?.setParentCallbackPending(operation.taskId, false);
             return;
         }
-        // Never write any journal field while a newer or unprovable other host owns
-        // the claim. In particular, a stale host's reconcile must not rewrite its
-        // cached claim token over the current shared one.
         const claim = this.claimState(context.callbackClaimedBy);
         if (claim === "live" || claim === "unknown")
             return;
@@ -3209,19 +2972,13 @@ export class ObservedWaitHost {
             return;
         }
         if (claim === "self")
-            return; // this host's event is already in flight
+            return;
         if (!this.activeContext) {
-            // This host recorded terminal before a session context was restored. Keep
-            // the callback pending so the next activation/tool call can hand it off;
-            // never notify without an exact active owner.
             skip("no active context; pending");
             if (options.pendingWithoutContext)
                 this.markCallbackPending(operation.taskId, context);
             return;
         }
-        // A shared coordinator store can contain other sessions' operations. They are
-        // never this host's callback work, even when they are terminal. An active
-        // context without a readable session identity is unknown, so keep pending.
         const relation = this.activeOwnerRelation(operation.owner);
         if (relation === "unknown") {
             skip("active session identity is unavailable; pending");
@@ -3230,15 +2987,9 @@ export class ObservedWaitHost {
             return;
         }
         if (relation === "foreign") {
-            // Another session owns this operation. This host may have recorded the
-            // terminal revision while reconciling the shared store, but it must not
-            // write callback journal state or clear the owner's pending work.
             this.pendingTerminalCallbacks.delete(operation.taskId);
             return;
         }
-        // A terminal result can become eligible later: the live session may have
-        // been settling when the record was produced, or the owner may navigate
-        // back to an eligible descendant branch. Keep retrying only this id.
         this.rememberPendingCallback(operation.taskId);
         const origin = context.parentOrigin ?? { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId };
         const branchId = context.branchId ?? operation.owner.branchId;
@@ -3291,15 +3042,9 @@ export class ObservedWaitHost {
             }, delivery);
         }
         catch (error) {
-            // A notifier that threw synchronously must not spin the microtask retry.
             this.deferTerminalCallback(operation.taskId, error instanceof Error ? error.message : String(error), false, claimToken);
         }
     }
-    /**
-     * Exact owner relation for the live context. An active context without a
-     * readable session identity is `unknown`, never `foreign`: a terminal result
-     * stays pending until the real session identity is restored.
-     */
     activeOwnerRelation(owner) {
         const ctx = this.activeContext;
         if (!ctx)
@@ -3319,7 +3064,6 @@ export class ObservedWaitHost {
         const fallback = this.sessionId(ctx);
         if (owner.sessionId === fallback)
             return "match";
-        // A real owner and an anonymous active context cannot prove each other.
         return owner.sessionId.startsWith("anonymous:") ? "foreign" : "unknown";
     }
     markCallbackPending(taskId, context = this.currentLaunchContext(taskId)) {
@@ -3328,7 +3072,7 @@ export class ObservedWaitHost {
         const claim = this.claimState(context.callbackClaimedBy);
         if (claim === "live" || claim === "unknown") {
             this.rememberPendingCallback(taskId);
-            return; // preserve the current owner's claim without any write
+            return;
         }
         context.callbackPendingAt ??= Date.now();
         this.launches.set(taskId, context);
@@ -3336,12 +3080,9 @@ export class ObservedWaitHost {
         this.rememberPendingCallback(taskId);
     }
     completeTerminalCallback(taskId, claimToken) {
-        // The sidecar is shared across hosts and is authoritative for the claim.
-        // Never validate a stale delivery against this host's cached launch object.
         const context = this.currentLaunchContext(taskId);
         if (!context)
             return;
-        // A stale handoff from an older attempt must not receipt a newer attempt.
         if (claimToken !== undefined && context.callbackClaimToken !== claimToken)
             return;
         this.pendingTerminalCallbacks.delete(taskId);
@@ -3363,7 +3104,6 @@ export class ObservedWaitHost {
         const context = this.currentLaunchContext(taskId);
         if (!context || context.callbackDeliveredAt !== undefined)
             return;
-        // A stale suppression must not clear the claim of a newer attempt.
         if (claimToken !== undefined && context.callbackClaimToken !== claimToken)
             return;
         this.rememberPendingCallback(taskId);
@@ -3376,8 +3116,6 @@ export class ObservedWaitHost {
         this.launches.set(taskId, context);
         this.writeLaunchContext(taskId, context);
         if (retry) {
-            // A batcher suppression can land after a session_tree retry already saw
-            // the old claim. Re-evaluate the live branch after the claim is cleared.
             queueMicrotask(() => {
                 if (!this.closed)
                     this.retryPendingTerminalCallbacks();
@@ -3424,10 +3162,6 @@ export class ObservedWaitHost {
         this.launches.set(taskId, context);
         this.writeLaunchContext(taskId, context);
     }
-    /**
-     * Identity of a claiming host. Liveness uses the process start token, not
-     * elapsed time. `unknown` is held: an unprovable owner is never stolen from.
-     */
     claimState(hostId) {
         if (!hostId)
             return "none";
@@ -3441,13 +3175,9 @@ export class ObservedWaitHost {
         const generation = HOST_INSTANCE_STATE.generations.get(hostId);
         if (generation !== undefined) {
             if (pid === process.pid) {
-                // A newer live instance owns the claim; an older one is a reload
-                // predecessor whose claim this host may recover.
                 return generation > this.hostGeneration ? "live" : "dead";
             }
         }
-        // A different instance with this process's pid is a previous instance in the
-        // same process (a reload) or a host this process cannot prove is current.
         if (pid === process.pid)
             return "dead";
         if (!processExists(pid))
@@ -3459,10 +3189,6 @@ export class ObservedWaitHost {
             return "unknown";
         return startTokenDigest(current) === claimedDigest ? "live" : "dead";
     }
-    /**
-     * Recover deliveries whose claiming host disappeared (reload, crash, or a
-     * session switch). A claim owned by a live or unprovable host is left alone.
-     */
     recoverAbandonedDeliveries() {
         const store = this.store;
         if (!store)
@@ -3480,7 +3206,7 @@ export class ObservedWaitHost {
                     reason: "abandoned callback delivery claim recovered",
                 });
             }
-            catch { /* another host already recovered it */ }
+            catch { }
         }
         for (const operation of this.activeParentTerminalOperations(true)) {
             const context = this.currentLaunchContext(operation.taskId);
@@ -3513,8 +3239,6 @@ export class ObservedWaitHost {
         if (pending.length === 0)
             return;
         for (const { recipient: owner, count } of pending) {
-            // Foreign parents cannot receive a handoff here. Leave their events pending
-            // without taking a write lock on every reconciliation pass.
             if (owner.kind === "parent-session") {
                 const origin = { cwd: owner.workspace, sessionId: owner.sessionId };
                 if (!this.options.notifyParent || !this.isParentOriginActive(origin, owner.branchId))
@@ -3587,23 +3311,17 @@ export class ObservedWaitHost {
                             continue;
                         }
                         const context = taskId ? this.launchContext(taskId) : undefined;
-                        // A handoff that landed just as the store closed is recorded against
-                        // this exact event, wait generation and terminal revision. A task-wide
-                        // standalone callback receipt is never proof for a later wait.
                         if (taskId && this.outboxHandoffProof(taskId, event)) {
                             try {
                                 store.markOutboxDelivered({ eventId: event.eventId, claimToken });
                             }
-                            catch { /* already receipted */ }
+                            catch { }
                             this.clearOutboxHandoffProof(taskId, event.eventId);
                             continue;
                         }
                         const origin = context?.parentOrigin ?? { cwd: owner.workspace, sessionId: owner.sessionId };
                         const branchId = context?.branchId ?? owner.branchId ?? null;
                         if (!this.isParentOriginActive(origin, branchId)) {
-                            // Keep the durable delivery pending: the owning session may activate
-                            // (or regain the eligible branch) later. Never route it to whoever is
-                            // currently in front of the UI.
                             store.releaseOutbox({
                                 eventId: event.eventId,
                                 claimToken,
@@ -3623,9 +3341,7 @@ export class ObservedWaitHost {
                                     store.markOutboxDelivered({ eventId: event.eventId, claimToken });
                                     receipted = true;
                                 }
-                                catch { /* the store closed between handoff and receipt */ }
-                                // Key the recovered receipt to this exact event. Never use the
-                                // standalone task callback's receipt as proof for a wait.
+                                catch { }
                                 if (taskId) {
                                     this.pendingTerminalCallbacks.delete(taskId);
                                     if (!receipted)
@@ -3634,7 +3350,7 @@ export class ObservedWaitHost {
                                         try {
                                             store.setParentCallbackPending(taskId, false);
                                         }
-                                        catch { /* the wait receipt survives for recovery */ }
+                                        catch { }
                                     }
                                 }
                             },
@@ -3649,7 +3365,7 @@ export class ObservedWaitHost {
                                         reason: oneLine(reason, 200) || "callback delivery deferred",
                                     });
                                 }
-                                catch { /* another host recovered it */ }
+                                catch { }
                                 if (taskId)
                                     this.markCallbackPending(taskId);
                             },
@@ -3671,8 +3387,6 @@ export class ObservedWaitHost {
                         catch (error) {
                             delivery.defer(error instanceof Error ? error.message : String(error));
                         }
-                        // The callback remains claimed until the batcher's actual handoff
-                        // calls `delivered()`; a reload recovers the abandoned claim.
                         continue;
                     }
                     store.markOutboxDelivered({ eventId: event.eventId, claimToken });
@@ -3687,7 +3401,7 @@ export class ObservedWaitHost {
                             reason: oneLine(error instanceof Error ? error.message : String(error), 200) || "delivery failed",
                         });
                     }
-                    catch { /* the store closed while the delivery was in flight */ }
+                    catch { }
                 }
             }
         }
@@ -3705,7 +3419,6 @@ export class ObservedWaitHost {
             default: return "failed";
         }
     }
-    // ---- wait helpers ----------------------------------------------------
     waitView(wait) {
         const store = this.requireStore();
         const dependencies = wait.dependencies.map((dep) => {
@@ -3769,7 +3482,6 @@ export class ObservedWaitHost {
         }
         return reads;
     }
-    /** A status/log read is the evidence read the acknowledgement requires. */
     recordReadsForTask(owner, operation) {
         const store = this.store;
         if (!store || operation.terminalRevision <= 0)
@@ -3787,7 +3499,7 @@ export class ObservedWaitHost {
                     terminalRevision: dep.terminalRevision,
                 });
             }
-            catch { /* a consumed or foreign generation is not this read's business */ }
+            catch { }
         }
     }
     cancelWait(owner, waitId, generation, reason) {
@@ -3803,7 +3515,7 @@ export class ObservedWaitHost {
         try {
             void Promise.resolve(this.continuation?.onWaitCancelled?.({ waitId, generation, reason })).catch(() => { });
         }
-        catch { /* a continuation adapter failure cannot undo a persisted cancellation */ }
+        catch { }
         return this.waitView(cancelled.wait);
     }
     acknowledge(owner, input) {
@@ -3870,19 +3582,16 @@ export class ObservedWaitHost {
             throw new Error("terminal_revisions is empty.");
         return [...unique].map(([operationId, revision]) => ({ operationId, revision }));
     }
-    // ---- identity and ownership -----------------------------------------
     sessionId(ctx) {
         try {
             const id = ctx.sessionManager?.getSessionId();
             if (typeof id === "string" && id.length > 0)
                 return id;
         }
-        catch { /* unavailable */ }
+        catch { }
         return this.fallbackSessionId();
     }
     fallbackSessionId() {
-        // A synthetic id keeps one host's launches owned by that host; it is stable
-        // only for this process, which matches the missing-session contract.
         return `anonymous:${this.hostId}`;
     }
     ownerFor(ctx) {
@@ -3892,8 +3601,6 @@ export class ObservedWaitHost {
         let branchId = this.branchAnchors.get(key);
         if (branchId === undefined) {
             branchId = this.latestBranchId(ctx);
-            // Reuse a pending wait's anchor after a reload so the store owner matches
-            // the anchor recorded in the previous process.
             const existing = this.store?.listWaits({ pendingOnly: true })
                 .find((wait) => wait.owner.kind === "parent-session"
                 && wait.owner.sessionId === sessionId && wait.owner.workspace === workspace);
@@ -3930,11 +3637,6 @@ export class ObservedWaitHost {
             goalId: run.goalId ?? null,
         };
     }
-    /**
-     * Refresh the active session/branch snapshot. Called at start, at launch and
-     * on every session_tree/branch navigation. Branch changes must be visible to
-     * a queued callback *before* the batcher decides whether to deliver it.
-     */
     noteParentContext(ctx, options = {}) {
         this.setActiveOrigin(ctx, options.recover !== false);
         if (options.recover === false)
@@ -3955,8 +3657,6 @@ export class ObservedWaitHost {
         const previousKey = previous ? this.contextKey(previous) : undefined;
         const nextSessionId = this.sessionIdIfAvailable(ctx);
         const previousSessionId = previous ? this.sessionIdIfAvailable(previous) : undefined;
-        // A partial tool/event context (no readable session identity) must not
-        // replace a context that still proves the real session.
         if (!nextSessionId && previousSessionId)
             return;
         const origin = { cwd: ctx.cwd, sessionId: nextSessionId ?? this.sessionId(ctx) };
@@ -3964,9 +3664,6 @@ export class ObservedWaitHost {
         this.parentOrigin = origin;
         this.activeOrigin = origin;
         this.activeContext = ctx;
-        // A tool call or activation for a different session/workspace must seed the
-        // terminal callback journal once. Same-session calls keep the live context
-        // current without rescanning historical terminal records.
         const branchSignature = JSON.stringify(branchIdsOf(ctx));
         const branchChanged = branchSignature !== this.activeBranchSignature;
         if (!previous || previousKey !== nextKey || branchChanged)
@@ -3988,10 +3685,6 @@ export class ObservedWaitHost {
             return undefined;
         }
     }
-    /**
-     * Exact session/workspace match plus an eligible branch anchor. A descendant
-     * branch contains the recorded anchor; an abandoned fork does not.
-     */
     isParentOriginActive(origin, branchId) {
         const ctx = this.activeContext;
         if (!ctx || !origin)
@@ -4012,7 +3705,6 @@ export class ObservedWaitHost {
         }
         if (!branchId)
             return true;
-        // Read the branch live: the SDK may settle reload history after session_start.
         return branchIdsOf(ctx).includes(branchId);
     }
     get parentSessionOrigin() {
@@ -4023,7 +3715,6 @@ export class ObservedWaitHost {
             return;
         this.noteParentContext(ctx);
     }
-    /** Bounded host-level diagnostics for root reload investigations. */
     writeHostDebug() {
         if (process.env.PI_BG_OBSERVED_WAITS_DEBUG !== "1")
             return;
@@ -4045,7 +3736,7 @@ export class ObservedWaitHost {
                 writtenAt: Date.now(),
             }), { mode: 0o600 });
         }
-        catch { /* diagnostics only */ }
+        catch { }
     }
     sessionIdIfAvailable(ctx) {
         try {
@@ -4065,9 +3756,6 @@ export class ObservedWaitHost {
             const parent = operation?.owner.kind === "parent-session";
             const pending = context.callback !== false && context.callbackDeliveredAt === undefined
                 && (!parent || !this.waitDeliveredTerminalRevision(operation, context));
-            // Publish the obligation before the sidecar: a crash may leave a pending
-            // candidate, but cannot hide an accepted callback. Retire only after the
-            // delivered/disabled sidecar is durable, so replay can prove suppression.
             if (parent && pending)
                 this.store?.setParentCallbackPending(taskId, true);
             const path = this.sidecarPath(taskId);
@@ -4083,7 +3771,7 @@ export class ObservedWaitHost {
             if (parent && !pending)
                 this.store?.setParentCallbackPending(taskId, false);
         }
-        catch { /* retain an obligation if the exact sidecar cannot be persisted */ }
+        catch { }
     }
     readLaunchContext(taskId, directory = this.directory) {
         try {
@@ -4137,18 +3825,12 @@ export class ObservedWaitHost {
     launchContext(taskId) {
         return this.launches.get(taskId) ?? this.readLaunchContext(taskId);
     }
-    /**
-     * The shared sidecar is authoritative for callback claims. Every callback
-     * mutation and diagnostic write uses this fresh copy, never a cached object
-     * that another host may have already superseded.
-     */
     currentLaunchContext(taskId) {
         const persisted = this.readLaunchContext(taskId);
         if (persisted) {
             this.launches.set(taskId, persisted);
             return persisted;
         }
-        // An unreadable journal cannot establish ownership of a delivery claim.
         this.launches.delete(taskId);
         return undefined;
     }
@@ -4226,7 +3908,6 @@ export class ObservedWaitHost {
             reason: oneLine(reason, 300),
         });
     }
-    /** Answer a late service request without requiring the requester to know the host. */
     listenForServiceRequests() {
         const events = eventBusOf(this.pi);
         if (!events)
@@ -4236,8 +3917,6 @@ export class ObservedWaitHost {
                 this.announceUnavailable(this.unavailableReason ?? "the Background operation host closed");
             }
             else if (this.store || this.unavailableReason === undefined) {
-                // A load-order probe may arrive before session_start. The capability
-                // object exists; its methods open the store on first use.
                 this.announce();
             }
             else {
@@ -4264,7 +3943,6 @@ function requireRpcCounter(params, key) {
 function waitKey(waitId, generation) {
     return `${waitId}:${generation}`;
 }
-/** Model-facing summary of one wait generation. */
 export function formatWaitView(view) {
     const lines = [
         `${view.waitId} generation ${view.generation}: ${view.phase}${view.settled ? " (all dependencies settled)" : " (waiting)"}`,

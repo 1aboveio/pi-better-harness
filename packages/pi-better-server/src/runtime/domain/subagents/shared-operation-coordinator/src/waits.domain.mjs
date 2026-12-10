@@ -1,20 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/waits.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/waits.ts. Do not edit directly.
-/**
- * All-settled waits, their phase machine, resume claims, evidence pins and
- * interpretation acknowledgement.
- *
- * The phase machine is deliberately small and every transition names the phase
- * it acts on, so an out-of-order or duplicated call is refused instead of
- * replaying a step. A parked worker cannot reach `waiting`/`ready` without
- * proving its checkpoint was committed and its writer exited; a dependency that
- * settled earlier is not missed, because registration reads the terminal
- * revisions inside its own transaction and resolves straight to `ready`.
- *
- * Fencing: every mutation names the generation and, where cancellation can race,
- * the cancellation epoch it observed. Cancellation invalidates the active resume
- * claim, and a claim whose epoch no longer matches can never publish an attempt.
- */
 import { taskDeadline } from "./task-lifetime.domain.mjs";
 import { randomUUID } from "node:crypto";
 import { StoreError } from "./errors.domain.mjs";
@@ -33,10 +17,6 @@ const PHASES = [
     "cancelled",
 ];
 const TERMINAL_PHASES = ["consumed", "cancelled"];
-/**
- * Direct transitions. `consumed`/`cancelled` have dedicated calls, and leaving
- * `resuming` goes through `releaseResumeClaim` so the claim record stays truthful.
- */
 const ALLOWED_TRANSITIONS = {
     registering: ["parking", "waiting", "ready", "held"],
     parking: ["waiting", "ready", "held"],
@@ -55,7 +35,6 @@ function assertWaitOwner(wait, owner, action) {
         throw new StoreError("foreign-owner", `Wait ${wait.waitId} generation ${wait.generation} belongs to another execution owner (differs in ${describeOwnerDiff(wait.owner, owner)}); ${action} must come from the owner.`);
     }
 }
-/** Reject a caller that addresses a superseded generation. */
 function assertCurrentGeneration(ctx, waitId, generation) {
     if (getRow(ctx, "SELECT assignment_id FROM assignment_outcome_waits WHERE wait_id = ? AND generation = ?", waitId, generation)) {
         throw new StoreError("wait-phase", "The assignment has a terminal outcome; automatic dispatch is disarmed.");
@@ -140,15 +119,6 @@ function normalizeLease(value) {
             : requireId("lease.processStartToken", lease.processStartToken),
     };
 }
-// ---- settlement ---------------------------------------------------------
-/**
- * Apply a terminal revision to every wait generation that depends on it.
- *
- * Waits in `waiting` move to `ready` and get their delivery enqueued in the same
- * transaction. Waits in `registering`/`parking` stay put — their checkpoint gate
- * is still open — but their dependency rows are already settled, so their next
- * transition resolves straight to `ready`.
- */
 export function settleWaitsForOperation(ctx, operation, at) {
     if (operation.terminalRevision <= 0)
         return { ready: [] };
@@ -192,7 +162,6 @@ export function settleWaitsForOperation(ctx, operation, at) {
     }
     return { ready };
 }
-// ---- registration -------------------------------------------------------
 export function registerWait(ctx, input) {
     const owner = normalizeOwner("owner", input.owner);
     const dependencies = normalizeDependencies(input.dependencies);
@@ -271,8 +240,6 @@ export function registerWait(ctx, input) {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`, waitId, generation, owner.kind, owner.sessionId, owner.workspace, owner.branchId ?? null, owner.goalId ?? null, phase, settled ? "dependencies-settled-at-registration" : null, continuationNote, park ? JSON.stringify(park) : null, origin ? JSON.stringify(origin) : null, settledAt, at, at);
         }
         catch (error) {
-            // A concurrent process registered a generation for this owner identity
-            // between the check above and this insert.
             if (isUniqueViolation(error, "waits_one_pending_per_owner", "waits")) {
                 throw new StoreError("pending-wait-generation", `This execution owner already has a pending wait generation; a concurrent registration won. Re-read the pending generation before registering again.`);
             }
@@ -292,7 +259,6 @@ export function registerWait(ctx, input) {
         };
     });
 }
-// ---- phase transitions --------------------------------------------------
 export function transitionWaitPhase(ctx, input) {
     const waitId = requireId("waitId", input.waitId);
     const generation = requireCounter("generation", input.generation);
@@ -324,9 +290,6 @@ export function transitionWaitPhase(ctx, input) {
                 : `allowed from ${wait.phase}: ${allowed.length === 0 ? "none" : allowed.join(", ")}`;
             throw new StoreError("wait-phase", `Wait ${waitId} generation ${generation} cannot move ${wait.phase} → ${to} (${detail}).`);
         }
-        // The checkpoint gate belongs to the parking boundary only. Once a parked
-        // worker has left `parking` with proof, later holds and recoveries act on
-        // the same generation and must not be asked to re-prove the checkpoint.
         const atParkingBoundary = wait.park !== null
             && to !== "parking"
             && (wait.phase === "registering" || wait.phase === "parking");
@@ -346,7 +309,6 @@ export function transitionWaitPhase(ctx, input) {
         if (to === "ready" && !state.settled) {
             throw new StoreError("dependencies-unsettled", `Wait ${waitId} generation ${generation} cannot be ready: ${state.dependencies.filter((dep) => dep.terminalRevision === 0).map((dep) => dep.operationId).join(", ")} has no terminal outcome yet.`);
         }
-        // A dependency that settled during parking resolves straight to ready.
         const resulting = to === "waiting" && state.settled ? "ready" : to;
         const phaseReason = to === "waiting" && state.settled
             ? "settled-while-parking"
@@ -357,7 +319,6 @@ export function transitionWaitPhase(ctx, input) {
         return { wait: requireWait(ctx, waitId, generation), outbox };
     });
 }
-// ---- cancellation -------------------------------------------------------
 export function cancelWait(ctx, input) {
     const waitId = requireId("waitId", input.waitId);
     const generation = requireCounter("generation", input.generation);
@@ -375,7 +336,6 @@ export function cancelWait(ctx, input) {
         return cancelGeneration(ctx, waitId, generation, reason);
     });
 }
-/** Caller holds the write transaction and has selected a nonterminal generation. */
 export function cancelGeneration(ctx, waitId, generation, reason) {
     const at = ctx.now();
     run(ctx, "UPDATE waits SET phase = 'cancelled', phase_reason = ?, cancel_epoch = cancel_epoch + 1, updated_at = ? WHERE wait_id = ? AND generation = ?", reason, at, waitId, generation);
@@ -391,7 +351,6 @@ export function cancelGeneration(ctx, waitId, generation, reason) {
         voidedOutboxIds,
     };
 }
-// ---- resume claims ------------------------------------------------------
 export function claimResume(ctx, input) {
     const waitId = requireId("waitId", input.waitId);
     const generation = requireCounter("generation", input.generation);
@@ -427,7 +386,6 @@ export function claimResume(ctx, input) {
                 ) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?)`, claimId, waitId, generation, wait.cancelEpoch, `claimtok_${randomUUID()}`, JSON.stringify(lease), reservedCheckpointId, at);
         }
         catch (error) {
-            // Another supervisor claimed this generation concurrently.
             if (isUniqueViolation(error, "resume_claims_one_active", "resume_claims")) {
                 throw new StoreError("concurrent-claim", `Wait ${waitId} generation ${generation} was claimed concurrently by another supervisor. One conversation admits one writer; reconcile that claim instead of claiming again.`);
             }
@@ -460,8 +418,6 @@ export function publishResumeAttempt(ctx, input) {
             throw new StoreError("claim-state", `Resume claim ${claimId} was invalidated (${claim.reason ?? "no reason recorded"}); it can never publish an attempt.`);
         }
         if (wait.phase === "cancelled" || wait.cancelEpoch !== claim.cancelEpoch) {
-            // Cancellation already invalidates the claim in its own transaction; this
-            // refusal must not write anything (a throw rolls the transaction back).
             throw new StoreError("stale-cancel-epoch", `Wait ${waitId} generation ${generation} was cancelled after the claim (epoch ${wait.cancelEpoch} vs claimed ${claim.cancelEpoch}). The attempt must not start.`);
         }
         if (wait.phase !== "resuming") {
@@ -517,21 +473,6 @@ export function releaseResumeClaim(ctx, input) {
         return { claim: requireClaim(ctx, claimId), wait: requireWait(ctx, waitId, generation) };
     });
 }
-/**
- * Hold a published generation whose attempt exited without interpreting it.
- *
- * This is the proven-exit counterpart of `releaseResumeClaim`: the general release
- * refuses a published claim because releasing it could start a second execution.
- * Here the attempt is proven gone, so the generation leaves `resuming` for `held`
- * with a reason, its cancellation epoch is unchanged (a failure is not a user
- * cancellation), its evidence pins are retained, and the claim is invalidated so it
- * can never publish another attempt.
- *
- * Identity is exact: generation, claim id, claim token, attempt id and launch
- * token must all name this publication. The proof must state a gone writer and a
- * released writer lease. Replaying the same call is idempotent. A generation that
- * is already `consumed` or `cancelled` is never altered.
- */
 export function holdFailedResume(ctx, input) {
     const waitId = requireId("waitId", input.waitId);
     const generation = requireCounter("generation", input.generation);
@@ -550,8 +491,6 @@ export function holdFailedResume(ctx, input) {
     return ctx.transaction(() => {
         const terminal = getRow(ctx, "SELECT assignment_id FROM assignment_outcome_waits WHERE wait_id = ? AND generation = ?", waitId, generation);
         const recorded = requireWait(ctx, waitId, generation);
-        // Interpretation ends the wait, but its writer may continue until exit.
-        // Exact exit proof releases only that writer's claim, preserving the receipt.
         if (terminal || recorded.phase === "consumed") {
             const claim = requireClaim(ctx, claimId);
             if (claim.waitId !== waitId || claim.generation !== generation || claim.claimToken !== claimToken
@@ -583,7 +522,6 @@ export function holdFailedResume(ctx, input) {
             throw new StoreError("stale-cancel-epoch", `Resume claim ${claimId} was taken at cancellation epoch ${claim.cancelEpoch}, but the wait is at ${wait.cancelEpoch}.`);
         }
         if (claim.state === "invalidated" && wait.phase === "held") {
-            // Idempotent replay: the same failed attempt already held this generation.
             return { wait, claim, applied: false };
         }
         if (claim.state !== "published") {
@@ -623,7 +561,6 @@ export function listResumeClaims(ctx, filter = {}) {
     return getRows(ctx, `SELECT * FROM resume_claims ${where} ORDER BY claimed_at, claim_id`, ...params)
         .map(mapClaim);
 }
-// ---- evidence reads and pins -------------------------------------------
 export function recordEvidenceRead(ctx, input) {
     const waitId = requireId("waitId", input.waitId);
     const generation = requireCounter("generation", input.generation);
@@ -720,10 +657,6 @@ export function listEvidencePins(ctx, ref, options = {}) {
         return [];
     return readPins(ctx, waitId, generation, options.includeReleased === true);
 }
-/**
- * Explicit dismissal: release pins without consuming the result. Called by the
- * owner or by the supervising host during cleanup; it changes retention only.
- */
 export function releaseEvidencePins(ctx, ref, reason) {
     const waitId = requireId("waitId", ref.waitId);
     const generation = requireCounter("generation", ref.generation);
@@ -733,12 +666,6 @@ export function releaseEvidencePins(ctx, ref, reason) {
         return releaseGenerationPins(ctx, waitId, generation, text, ctx.now());
     });
 }
-// ---- interpretation acknowledgement ------------------------------------
-/**
- * Record the owner's interpretation of the exact terminal revisions and consume
- * the wait generation. A read of the current revision by the same owner and a
- * persisted note are required; delivery or a status read alone is not consumption.
- */
 export function acknowledgeResult(ctx, input) {
     const waitId = requireId("waitId", input.waitId);
     const generation = requireCounter("generation", input.generation);
@@ -804,7 +731,6 @@ export function acknowledgeResult(ctx, input) {
         };
     });
 }
-// ---- reads --------------------------------------------------------------
 export function getWait(ctx, ref) {
     const waitId = requireId("waitId", ref.waitId);
     const generation = ref.generation === undefined
@@ -848,14 +774,12 @@ export function listDependencies(ctx, ref) {
         return [];
     return dependencyState(ctx, waitId, generation).dependencies;
 }
-/** Latest-generation helper for callers that only know an owner. */
 export function findPendingWaitForOwner(ctx, owner) {
     const row = getRow(ctx, `SELECT * FROM waits
          WHERE owner_kind = ? AND owner_session_id = ? AND coalesce(owner_branch_id, '') = ?
            AND phase NOT IN ('consumed', 'cancelled') AND dispatch_disarmed = 0`, owner.kind, owner.sessionId, owner.branchId ?? "");
     return row ? requireWait(ctx, columnText(row, "wait_id"), columnNumber(row, "generation")) : null;
 }
-/** Diagnostic: unresolved resume claims a replacement host must reconcile first. */
 export function listUnreconciledClaims(ctx) {
     return getRows(ctx, "SELECT * FROM resume_claims WHERE state IN ('claimed', 'published') ORDER BY claimed_at, claim_id").map(mapClaim);
 }

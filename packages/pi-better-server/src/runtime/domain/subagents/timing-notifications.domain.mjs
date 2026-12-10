@@ -6,7 +6,6 @@ import { runDir } from "./registry.domain.mjs";
 function receiptPath(id, key) {
     return join(runDir(id), "timing-receipts", createHash("sha256").update(key).digest("hex") + ".json");
 }
-/** Recipient-only append. The manager reads this receipt, never acknowledges on behalf of another session. */
 export function receiptTimingWake(id, key, at) {
     mkdirSync(join(runDir(id), "timing-receipts"), { recursive: true });
     if (timingWakeReceipt(id, key) !== undefined)
@@ -37,8 +36,6 @@ export function timingWakeReceipt(id, key) {
     }
 }
 export const MAX_PENDING_TIMING_WAKES = 64;
-/** Keep detailed notices bounded. Overflow is explicit and directs the recipient
- * to retained run evidence instead of silently pretending each call was delivered. */
 export function appendTimingWake(pending, wake) {
     if (pending.some(item => item.key === wake.key))
         return pending;

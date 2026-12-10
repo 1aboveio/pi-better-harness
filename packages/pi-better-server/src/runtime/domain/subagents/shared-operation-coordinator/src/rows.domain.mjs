@@ -1,12 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/rows.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/rows.ts. Do not edit directly.
-/**
- * Row mapping for the coordinator store.
- *
- * Reads are strict: a column that does not match its declared shape raises
- * `store-corruption` instead of being coerced, so a damaged journal is reported
- * rather than silently reinterpreted.
- */
 import { columnBoolean, columnJson, columnNullableNumber, columnNullableText, columnNumber, columnText, getRow, getRows, } from "./sqlite.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
 import { RECORD_STATES } from "./compatibility.domain.mjs";
@@ -20,7 +12,6 @@ function storedState(row, column, values) {
 function terminalOutcome(row) {
     return row.terminal_outcome === null ? null : storedState(row, "terminal_outcome", RECORD_STATES.outcome);
 }
-// ---- owner identity -----------------------------------------------------
 export function ownerFromRow(row, prefix = "owner") {
     const kind = storedState(row, `${prefix}_kind`, RECORD_STATES.owner);
     return {
@@ -31,7 +22,6 @@ export function ownerFromRow(row, prefix = "owner") {
         goalId: columnNullableText(row, `${prefix}_goal_id`),
     };
 }
-// ---- operations ---------------------------------------------------------
 export function getOperationRow(ctx, operationId) {
     return getRow(ctx, "SELECT * FROM operations WHERE operation_id = ?", operationId);
 }
@@ -101,7 +91,6 @@ export function readOperationEvidence(ctx, operationId, terminalRevision) {
         : getRows(ctx, "SELECT * FROM operation_evidence WHERE operation_id = ? AND terminal_revision = ? ORDER BY ordinal", operationId, terminalRevision);
     return rows.map(mapOperationEvidence);
 }
-// ---- waits --------------------------------------------------------------
 export function getWaitRow(ctx, waitId, generation) {
     return getRow(ctx, "SELECT * FROM waits WHERE wait_id = ? AND generation = ?", waitId, generation);
 }
@@ -180,7 +169,6 @@ export function readWait(ctx, waitId, generation) {
 export function requireWait(ctx, waitId, generation) {
     return mapWait(ctx, requireWaitRow(ctx, waitId, generation));
 }
-// ---- resume claims ------------------------------------------------------
 export function mapClaim(row) {
     return {
         claimId: columnText(row, "claim_id"),
@@ -215,7 +203,6 @@ export function requireClaim(ctx, claimId) {
     }
     return claim;
 }
-// ---- evidence reads and pins -------------------------------------------
 export function mapEvidenceRead(row) {
     return {
         waitId: columnText(row, "wait_id"),
@@ -260,7 +247,6 @@ export function readPinsForRevision(ctx, waitId, generation, operationId, termin
          WHERE wait_id = ? AND generation = ? AND operation_id = ? AND terminal_revision = ?
          ORDER BY pinned_at, pin_id`, waitId, generation, operationId, terminalRevision).map(mapEvidencePin);
 }
-// ---- outbox -------------------------------------------------------------
 export function mapOutbox(ctx, row) {
     const waitId = columnText(row, "wait_id");
     const generation = columnNumber(row, "generation");

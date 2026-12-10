@@ -23,7 +23,6 @@ function timeoutLabel(seconds) {
         return "No limit";
     return seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds}s`;
 }
-/** The context line for the highlighted cell, or undefined. */
 function cellHint(key, profile, column) {
     if (key === "projectFiles" || key === "outsideProject") {
         const level = profile?.[key];
@@ -61,7 +60,6 @@ function cell(text, width) {
     const cut = truncateToWidth(text, width, "");
     return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
 }
-/** Keyboard-driven resource permissions and tool inventory. */
 export function createPermissionsPage(theme, handlers, requestRender, close, terminalRows = () => process.stdout.rows ?? 32) {
     let settings;
     let section = "permissions";
@@ -111,7 +109,6 @@ export function createPermissionsPage(theme, handlers, requestRender, close, ter
         const profile = columns[column];
         if (key !== "enabled" && !settings[profile].enabled)
             return;
-        // Shell scripts and the time limit only apply while Run applications is On.
         if ((key === "shell" || key === "commandTimeoutSeconds") && !settings[profile].commands)
             return;
         if (key === "enabled" || key === "commands" || key === "network") {

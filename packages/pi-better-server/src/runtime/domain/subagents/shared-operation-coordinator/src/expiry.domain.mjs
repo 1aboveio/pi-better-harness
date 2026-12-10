@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/expiry.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/expiry.ts. Do not edit directly.
 import { bumpChangeRevision } from "./discovery.domain.mjs";
 import { getOperation } from "./operations.domain.mjs";
 import { columnNumber, columnText, getRows, run } from "./sqlite.domain.mjs";
@@ -32,7 +31,6 @@ export function expireWaits(ctx) {
             cancelGeneration(ctx, id, generation, reason);
             changed++;
         }
-        // Published claims can outlive consumed waits or a disarmed assignment.
         for (const row of claims) {
             changed += run(ctx, `UPDATE resume_claims SET state = 'invalidated', invalidated_at = ?, reason = ?
                 WHERE claim_id = ? AND state IN ('claimed', 'published') AND claimed_at <= ?`, now, reason, columnText(row, "claim_id"), cutoff);

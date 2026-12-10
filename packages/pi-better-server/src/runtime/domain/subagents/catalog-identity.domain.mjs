@@ -1,42 +1,15 @@
 // Generated fixed launch domain from packages/pi-better-subagents/catalog-identity.ts. Do not edit directly.
-/**
- * Registry-wide display labels for direct role runs.
- *
- * Named-agent labels are not allocated here. Lifecycle writes the agent's
- * defined name onto `RunMeta.name`. This module only reserves role labels
- * (`developer-1`, `developer-checkout`, `developer-checkout-2`) and refuses to
- * reuse or rewrite a label already stored on a run.
- *
- * Reservations are empty-claim files under the existing run registry root
- * (`{baseDir()}/labels` by default — the same directory `registry.ts` uses,
- * never a session directory and never a second registry). Create is
- * `O_EXCL`, so two processes cannot take the same label.
- *
- * Retention: `removeMetaArtifacts` and the daily/size sweeps delete
- * `runs/<id>` only. A removed run does not free `developer-1`. Reservations
- * are tiny JSON files, are not counted by the run-directory size cap, and
- * share the registry root's lifetime (`os.tmpdir()/pi-better-subagents`,
- * which the OS may clear). Resetting numbering means deleting `labels/`
- * on purpose; surviving run names are still adopted and not rewritten.
- */
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { baseDir } from "./registry.domain.mjs";
-/** Directory name under the run-registry root. Not a separate registry. */
 export const CATALOG_LABEL_DIRECTORY = "labels";
 const MAX_ATTEMPTS = 100_000;
-/**
- * The run-registry root label allocation uses. An omitted or empty
- * `registryDir` is `baseDir()` — `join(os.tmpdir(), "pi-better-subagents")` —
- * which is shared by every session on this machine for this temp root.
- */
 export function resolveCatalogRegistryRoot(registryDir) {
     if (typeof registryDir === "string" && registryDir.length > 0)
         return registryDir;
     return baseDir();
 }
-/** Stable display slug for a role. Display name wins; `role.<id>` is the fallback. */
 export function roleDisplaySlug(roleName, roleId) {
     const fromName = slugify(roleName);
     if (fromName)
@@ -46,12 +19,6 @@ export function roleDisplaySlug(roleName, roleId) {
         return fromId;
     throw new Error("allocateCatalogLabel requires a roleName or roleId that yields a display slug");
 }
-/**
- * Reserve the next direct-role label. Synchronous; callers may await it.
- * Numeric form is `<slug>-1`, `<slug>-2`, ... Alias form is `<slug>-<alias>`,
- * then `<slug>-<alias>-2` on collision. The reservation namespace is shared,
- * so a numeric label and an alias label cannot allocate the same string.
- */
 export function allocateCatalogLabel(input) {
     if (typeof input?.roleId !== "string" || input.roleId.trim() === "") {
         throw new Error("allocateCatalogLabel requires roleId");
@@ -112,7 +79,6 @@ function claim(root, label, reserved, persisted, record) {
         throw error;
     }
     reserved.add(label);
-    // A run label that appeared after the initial adopt still owns this string.
     if (readPersistedLabels(root).has(label)) {
         persisted.add(label);
         return false;
@@ -151,14 +117,12 @@ function readReservedLabels(root) {
         return labels;
     }
     for (const name of names) {
-        // Hashed filenames are only for "." / ".." and are not display labels.
         if (/^~[0-9a-f]{64}$/.test(name))
             continue;
         try {
             labels.add(decodeURIComponent(name));
         }
         catch {
-            // Unreadable reservation names still occupy their file via O_EXCL.
         }
     }
     return labels;
@@ -185,7 +149,6 @@ function readPersistedLabels(root) {
             }
         }
         catch {
-            // A missing or unreadable meta does not reserve a label.
         }
     }
     return labels;

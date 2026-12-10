@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/subagent-tools.ts. Do not edit directly.
-/** Bind selected tools to their confined adapter or canonical provider before startup (ADR 0027). */
 import { supportedChildEntrypoint } from "./config.domain.mjs";
 import { canonicalizePath } from "./shared-sandbox-core.domain.mjs";
 import { isNetworkTool, packageLabel, discoverTrustedTools, RESERVED_TOOL_NAMES } from "./shared-task-tools.domain.mjs";
@@ -32,8 +31,6 @@ export function planTaskTools(options) {
             plan.refused.push({ name, reason: "needs Network access, which is Off for subagents" });
             continue;
         }
-        // The selected mapping identifies the implementation. Old saved entries can
-        // still identify its package when the worker has no configured mapping.
         const mapped = specList(options.toolExtensions?.[name]);
         const packages = mapped.length ? mapped : options.settings.trusted.filter(tool => tool.name === name).map(tool => tool.package);
         let chosen;
@@ -50,7 +47,6 @@ export function planTaskTools(options) {
             plan.refused.push({ name, reason });
             continue;
         }
-        // A directory is admitted as a package root; a file admits only itself.
         let root;
         try {
             root = canonicalizePath(chosen.loadPath);
@@ -67,18 +63,6 @@ export function planTaskTools(options) {
     }
     return plan;
 }
-/**
- * The single effective tool selection every downstream authority reads (ADR 0009).
- *
- * A refused tool never reaches the task policy, the child preflight, the worker
- * bridge or the frozen launch recipe: the child cannot register it, so listing it
- * only makes the parent announce a tool the child then dies without (#669).
- *
- * Who asked matters. A name this attempt requires - an explicit `tools` request,
- * or a continuation's frozen loadout - stops the launch, because silently
- * narrowing it would change what the caller (or the saved conversation) asked
- * for. An inherited default is dropped from the child instead, with the reason.
- */
 export function selectEffectiveTaskTools(options) {
     const refused = options.plan.refused.filter((tool) => options.tools.includes(tool.name));
     const refusedNames = new Set(refused.map((tool) => tool.name));
@@ -91,7 +75,6 @@ export function selectEffectiveTaskTools(options) {
         dropped: refused.filter((tool) => !requiredNames.has(tool.name)),
     };
 }
-/** "apply_patch (guarded) · web_fetch, web_search (trusted)" for the launch Runtime line. */
 export function describeTaskTools(plan) {
     const parts = [
         ...(plan.applyPatch ? [`guarded ${APPLY_PATCH}`] : []),

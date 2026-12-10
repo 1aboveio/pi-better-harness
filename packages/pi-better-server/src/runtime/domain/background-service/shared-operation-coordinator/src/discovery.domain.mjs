@@ -1,17 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/discovery.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/discovery.ts. Do not edit directly.
-/**
- * Cross-process discovery coordination.
- *
- * Per-operation `supervision` authority decides who may inspect an operation.
- * A separate discovery claim decides which process pays for the global running
- * scan and sidecar directory walk. Followers read only their indexed assigned
- * operations and cheap change-notification state.
- *
- * The claim is not a lease with elapsed-time expiry: replacement is proven by
- * process identity or an exact-token release. Acquisition is compare-and-swap
- * against the observed claim, so simultaneous contenders cannot both scan.
- */
 import { StoreError } from "./errors.domain.mjs";
 import { columnNumber, columnText, getRow, run, } from "./sqlite.domain.mjs";
 import { requireId } from "./validate.domain.mjs";
@@ -33,7 +20,6 @@ function readClaim(ctx, scope) {
 export function readDiscoveryClaim(ctx, scope) {
     return readClaim(ctx, requireId("scope", scope));
 }
-/** Read scope transfer and its discovery claim from one SQLite snapshot. */
 export function readDiscoveryState(ctx, scope, hostId) {
     scope = requireId("scope", scope);
     const row = getRow(ctx, `SELECT d.*, EXISTS(SELECT 1 FROM coordinator_state WHERE key = ?) AS managed,
@@ -81,7 +67,6 @@ export function releaseDiscoveryClaim(ctx, input) {
     const token = requireId("token", input.token);
     return ctx.transaction(() => run(ctx, "DELETE FROM discovery_claims WHERE scope = ? AND host_id = ? AND token = ?", scope, hostId, token) > 0);
 }
-/** Monotonic revision for registration, authority changes and terminal publication. */
 export function getChangeRevision(ctx) {
     const row = getRow(ctx, "SELECT value FROM coordinator_state WHERE key = ?", CHANGE_REVISION_KEY);
     if (!row)
@@ -92,7 +77,6 @@ export function getChangeRevision(ctx) {
     }
     return revision;
 }
-/** Called only inside an existing store transaction. */
 export function bumpChangeRevision(ctx) {
     run(ctx, `INSERT INTO coordinator_state (key, value) VALUES (?, '1')
          ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`, CHANGE_REVISION_KEY);

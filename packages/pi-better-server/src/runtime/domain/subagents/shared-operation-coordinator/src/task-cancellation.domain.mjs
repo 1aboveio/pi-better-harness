@@ -1,10 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/task-cancellation.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/task-cancellation.ts. Do not edit directly.
-/**
- * Durable intent for the fixed cancel_task operation. Admission and process
- * identity checks remain the host's responsibility. An accepted intent is not
- * evidence that a process stopped; recovery must use its original launch token.
- */
 import { StoreError } from "./errors.domain.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { getOperation, recordTerminalOutcome } from "./operations.domain.mjs";
@@ -72,7 +66,6 @@ export function cancellationCredential() {
 function credentialHash(credential) {
     return createHash("sha256").update(requireText("credential", credential, 128)).digest("hex");
 }
-/** Called only by the existing admitted domain host, never by a socket command. */
 export function admitTaskCancellation(ctx, input) {
     const normalized = request(input.request);
     const hash = requireId("credentialHash", input.credentialHash);
@@ -92,7 +85,6 @@ export function admitTaskCancellation(ctx, input) {
         run(ctx, "INSERT INTO task_cancellation_authorities (credential_hash, request_json, directory) VALUES (?, ?, ?)", hash, JSON.stringify({ request: original, runtimeEpoch: cancellationRuntimeEpoch(ctx), cancelEpoch: epoch, revision: revision(operation, epoch) }), directory);
     });
 }
-/** A credential binds an already-admitted exact request, not a claimed session ID. */
 export function authorizedTaskCancellation(ctx, credential) {
     const row = getRow(ctx, "SELECT * FROM task_cancellation_authorities WHERE credential_hash = ?", credentialHash(credential));
     if (!row)
@@ -155,8 +147,6 @@ export function getTaskCancellation(ctx, input) {
 export function acceptTaskCancellation(ctx, input) {
     const normalized = request(input);
     return ctx.transaction(() => {
-        // Journal lookup precedes current object checks: a retry after terminal
-        // publication must recover the original receipt, not become a new stop.
         const previous = getTaskCancellation(ctx, normalized);
         if (previous) {
             const { operation: _operation, taskId: _taskId, state: _state, acceptedAt: _at, result: _result, ...original } = previous;
@@ -183,7 +173,6 @@ export function acceptTaskCancellation(ctx, input) {
         return intent;
     });
 }
-/** Record durable stop-file publication, never process exit or a terminal verdict. */
 export function recordTaskStopRequested(ctx, input) {
     return ctx.transaction(() => {
         const normalized = request(input);

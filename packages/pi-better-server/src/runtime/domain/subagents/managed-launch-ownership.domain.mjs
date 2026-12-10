@@ -1,6 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/managed-launch-ownership.ts. Do not edit directly.
 import { realProcessProbe } from "./health.domain.mjs";
-/** Management transfer never treats timeout or absent identity as proof of death. */
 export function assertSubagentHandoff(metas, root, probe = realProcessProbe) {
     const evidence = (pid, start) => {
         if (!pid || !probe.pidExists(pid))

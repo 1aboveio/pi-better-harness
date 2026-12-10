@@ -1,46 +1,12 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/deny-rules.ts. Do not edit directly.
-/**
- * The one place write-deny rules are validated, stored, and put into force.
- *
- * `/harness-settings sandbox deny list|add|remove|reset` and the `/harness-settings sandbox rules` page are two
- * presentations of this module and nothing else: neither validates a path,
- * touches the override file, or talks to the controller on its own. That is
- * what keeps the slash commands and the settings page from drifting apart.
- *
- * Three ideas carry the design.
- *
- * **Templates, not paths.** A rule is stored as the human typed it (normalized)
- * — `.env` stays relative, `~/.aws` stays home-relative, `/etc/hosts` stays
- * absolute — and is resolved against the open project every time it is applied
- * or displayed. That is what "one global template set, not a per-project
- * database" means: the same relative rule denies the same relative path in
- * every project, while the UI always shows the canonical absolute path it
- * currently resolves to.
- *
- * **Nothing is written until a rule changes.** Installing the package writes no
- * settings file; the packaged defaults live in source (`policy.ts`). The
- * override key appears on the first `add` or `remove`, and `reset` replaces it
- * with a null migration sentinel to restore defaults from the installed package
- * version — a copy of the defaults on disk would go stale the next
- * time the package shipped different ones.
- *
- * **Validation reuses enforcement.** Every check below resolves through
- * `resolveDenyWriteTemplate` and decides containment with `evaluateWriteAccess`
- * — the same functions the write/edit guard and the kernel profile builders use
- * — so a rule can never be accepted by validation and then mean something else
- * to the sandbox.
- */
 import { existsSync } from "node:fs";
 import { join, normalize, sep } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
 import { PACKAGED_DENY_WRITE_TEMPLATES, resolveDenyWriteTemplate, } from "./policy.domain.mjs";
 import { evaluateWriteAccess, } from "./shared-sandbox-core.domain.mjs";
-/** The legacy override filename, retained for migration only. */
 export const DENY_RULES_FILE_NAME = "pi-better-sandbox.json";
-/** Bumped only if the stored shape ever has to change incompatibly. */
 export const DENY_RULES_FORMAT_VERSION = 1;
-/** A refused rule change. The message is written to be shown to the human. */
 export class DenyRuleError extends Error {
     kind;
     constructor(kind, message) {
@@ -49,21 +15,12 @@ export class DenyRuleError extends Error {
         this.kind = kind;
     }
 }
-/** Where the user override lives. Reading it is the only reason to need this. */
 export function denyRuleOverridePath(seams = {}) {
     return harnessSettingsPath(seams);
 }
 function legacyDenyRuleOverridePath(seams) {
     return join((seams.agentDir ?? getAgentDir)(), "extensions", DENY_RULES_FILE_NAME);
 }
-/**
- * Normalize one entry into the template that will be stored.
- *
- * This is where malformed input is refused. Everything that survives is a
- * concrete path in one of the three supported shapes, with redundant `./`,
- * doubled separators, and a trailing separator removed so `.git/hooks/` and
- * `.git/hooks` can never both be stored as separate rules.
- */
 export function normalizeDenyRuleTemplate(entry) {
     const trimmed = entry.trim();
     if (trimmed === "") {
@@ -79,7 +36,6 @@ export function normalizeDenyRuleTemplate(entry) {
         return "~";
     if (trimmed.startsWith(`~${sep}`)) {
         const tail = trimTrailingSeparator(trimmed.slice(2));
-        // `~/` and `~/.` are the home directory itself, spelled the long way.
         return tail === "." || tail === sep ? "~" : `~${sep}${tail}`;
     }
     return trimTrailingSeparator(trimmed);
@@ -90,15 +46,6 @@ function trimTrailingSeparator(value) {
         return sep;
     return normalized.endsWith(sep) ? normalized.slice(0, -1) : normalized;
 }
-/**
- * Ask the enforcement rule itself whether one canonical rule denies one
- * canonical path.
- *
- * Borrowing `evaluateWriteAccess` rather than re-deriving containment is
- * deliberate: overlap detection and the write guard are then provably the same
- * predicate, so no rule can be accepted as distinct and later behave as a
- * duplicate.
- */
 function ruleDenies(canonicalRule, canonicalTarget, seams) {
     const policy = {
         writableRoot: sep,
@@ -107,7 +54,6 @@ function ruleDenies(canonicalRule, canonicalTarget, seams) {
     };
     return !evaluateWriteAccess(canonicalTarget, policy, seams).allowed;
 }
-/** Resolve a template set into displayable rules, sorted by effective path. */
 export function describeDenyRules(templates, projectRoot, seams = {}) {
     return templates
         .map((template) => ({
@@ -116,16 +62,6 @@ export function describeDenyRules(templates, projectRoot, seams = {}) {
     }))
         .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
-/**
- * The template set with the rules that cannot apply to this project removed.
- *
- * A rule that resolves to the project root or one of its ancestors would deny
- * the entire writable root — every write in the project would fail and the
- * sandbox would look broken rather than protective. `add` refuses such a rule
- * outright, but a global template added in one project can become an ancestor
- * in another, so the set is filtered again on every load and the held-out rules
- * are reported instead of silently dropped.
- */
 export function partitionDenyRules(templates, projectRoot, seams = {}) {
     const applicable = [];
     const inert = [];
@@ -149,15 +85,6 @@ export function partitionDenyRules(templates, projectRoot, seams = {}) {
     }
     return { applicable, inert };
 }
-/**
- * Validate an added rule against the rules already stored, and return the new
- * template set.
- *
- * Overlap is refused in both directions rather than silently subsumed: a rule
- * already covered by another is redundant, and a rule that would swallow
- * existing rules would quietly retire rules the human never named. Both errors
- * say which stored rule is in the way and what to do about it.
- */
 export function planDenyRuleAddition(entry, templates, projectRoot, seams = {}) {
     const template = normalizeDenyRuleTemplate(entry);
     const path = resolveDenyWriteTemplate(template, projectRoot, seams);
@@ -179,13 +106,6 @@ export function planDenyRuleAddition(entry, templates, projectRoot, seams = {}) 
     }
     return { template, path, templates: [...templates, template].sort() };
 }
-/**
- * Validate a removal and return the new template set.
- *
- * A rule can be named either the way it is stored or by the canonical absolute
- * path the UI displays, because those are the two strings a human has actually
- * seen.
- */
 export function planDenyRuleRemoval(entry, templates, projectRoot, seams = {}) {
     const wanted = normalizeDenyRuleTemplate(entry);
     const rules = describeDenyRules(templates, projectRoot, seams);
@@ -210,14 +130,6 @@ function tryResolve(template, projectRoot, seams) {
         return undefined;
     }
 }
-/**
- * Read the user override, or `undefined` when none exists.
- *
- * Throws `DenyRuleError("unreadable-override")` when the stored override cannot
- * be understood. The caller keeps the packaged defaults in force and refuses to
- * overwrite the override until the human resets it, so a typo in a hand-edited
- * override is never silently converted into a lost rule set.
- */
 export function readDenyRuleOverride(seams = {}) {
     const path = denyRuleOverridePath(seams);
     try {
@@ -238,8 +150,6 @@ function parseDenyRuleOverride(parsed, path) {
     if (!Array.isArray(denyWrite) || denyWrite.some((entry) => typeof entry !== "string")) {
         throw new DenyRuleError("unreadable-override", `The write-deny override at ${path} must contain a "denyWrite" array of path strings.`);
     }
-    // Entries are normalized on the way in so a hand-edited file behaves exactly
-    // as the same paths typed at the command would.
     try {
         return denyWrite.map((entry) => normalizeDenyRuleTemplate(entry)).sort();
     }
@@ -247,14 +157,12 @@ function parseDenyRuleOverride(parsed, path) {
         throw new DenyRuleError("unreadable-override", `The write-deny override at ${path} contains an entry that is not a usable path: ${messageOf(error)}`);
     }
 }
-/** Write the user override without changing any other global setting. */
 export function writeDenyRuleOverride(templates, seams = {}) {
     const path = denyRuleOverridePath(seams);
     const value = { version: DENY_RULES_FORMAT_VERSION, denyWrite: [...templates].sort() };
     updateHarnessSetting("sandboxDenyRules", () => value, seams);
     return path;
 }
-/** Restore packaged rules; null prevents a retained legacy file from migrating again. */
 export function clearDenyRuleOverride(seams = {}) {
     const path = denyRuleOverridePath(seams);
     try {
@@ -276,15 +184,6 @@ export function clearDenyRuleOverride(seams = {}) {
 function messageOf(error) {
     return error instanceof Error ? error.message : String(error);
 }
-/**
- * The rule set of one pi session: what is stored, what applies here, and what
- * the sandbox is currently enforcing.
- *
- * Every mutating method validates, persists, re-applies to the controller, and
- * announces — in that order — so a surface cannot perform three of those four
- * steps and leave the footer or a consuming extension describing rules that are
- * not in force.
- */
 export class DenyRuleManager {
     #controller;
     #onStateChange;
@@ -297,13 +196,6 @@ export class DenyRuleManager {
         this.#onStateChange = onStateChange;
         this.#seams = seams;
     }
-    /**
-     * Re-read the override and put the resulting rules into force.
-     *
-     * Called at every session start, after the controller has captured the
-     * project root, because the same global template set resolves differently in
-     * a different project.
-     */
     load() {
         try {
             const stored = readDenyRuleOverride(this.#seams);
@@ -312,8 +204,6 @@ export class DenyRuleManager {
             this.#overrideProblem = undefined;
         }
         catch (error) {
-            // A broken override never reduces protection to nothing: the packaged
-            // defaults stay in force and the problem is surfaced instead.
             this.#templates = PACKAGED_DENY_WRITE_TEMPLATES;
             this.#origin = "packaged";
             this.#overrideProblem = messageOf(error);
@@ -322,11 +212,9 @@ export class DenyRuleManager {
             ? "Loaded the write-deny rules from your override."
             : "Using the packaged write-deny defaults.");
     }
-    /** The current rule set, without re-reading or changing anything. */
     report() {
         return this.#describe(this.#summaryForListing());
     }
-    /** Add one rule, persist the override, and put it into force. */
     add(entry) {
         this.#requireWritableOverride();
         const projectRoot = this.#requireProjectRoot();
@@ -334,7 +222,6 @@ export class DenyRuleManager {
         this.#persist(plan.templates);
         return this.#apply(`Write-denied ${plan.path} (rule ${plan.template}).`);
     }
-    /** Remove one rule, persist the override, and put the change into force. */
     remove(entry) {
         this.#requireWritableOverride();
         const projectRoot = this.#requireProjectRoot();
@@ -342,13 +229,6 @@ export class DenyRuleManager {
         this.#persist(plan.templates);
         return this.#apply(`Removed the write-deny rule ${plan.template} (${plan.path}).`);
     }
-    /**
-     * Drop the user override and restore the defaults shipped by the installed
-     * package version.
-     *
-     * The defaults are read from source rather than from a copy on disk, so a
-     * package upgrade that changes them is picked up by a reset.
-     */
     reset() {
         const removed = clearDenyRuleOverride(this.#seams);
         this.#templates = PACKAGED_DENY_WRITE_TEMPLATES;
@@ -358,7 +238,6 @@ export class DenyRuleManager {
             ? "Removed your write-deny override and restored the packaged defaults."
             : "There was no write-deny override; the packaged defaults were already in force.");
     }
-    /** Whether a user override currently exists. */
     hasOverride() {
         return this.#origin === "override";
     }
@@ -379,19 +258,11 @@ export class DenyRuleManager {
         }
         return projectRoot;
     }
-    /** Recompute what applies here, hand it to the controller, and announce. */
     #apply(summary) {
         const status = this.#controller.setDenyWriteTemplates(this.#partition().applicable);
         this.#onStateChange(status);
         return this.#describe(summary);
     }
-    /**
-     * Describe the rule set exactly as it is being enforced.
-     *
-     * `rules` holds only what is actually in force here and `inert` holds the
-     * rest, so no surface can show a stored rule as if it were protecting
-     * something when it is not.
-     */
     #describe(summary) {
         const status = this.#controller.status();
         const partition = this.#partition();
@@ -420,7 +291,6 @@ export class DenyRuleManager {
             : "Write-deny rules from the packaged defaults; no override has been created.";
     }
 }
-/** Render a rule set for `/harness-settings sandbox deny list` and the `/harness-settings sandbox` report. */
 export function formatDenyRuleReport(report) {
     const lines = [report.summary, ""];
     if (report.rules.length === 0)

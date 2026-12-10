@@ -17,11 +17,9 @@ import { activeChildProviders } from "./config.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
 import { verifyManagedFallbackState as verifyFallbackState } from "./shared-runtime-fallback-state.domain.mjs";
 import { verifyRuntimeOwner } from "./shared-runtime-profile.domain.mjs";
-/** The code cache may be unavailable while task state and its authority are still private. */
 export function verifyManagedFallbackState() {
     return verifyFallbackState(getAgentDir(), new URL("./runtime-client/src/runtime/", import.meta.url));
 }
-/** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
 export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, expected, embedded, ordinary = false) {
     signal?.throwIfAborted();
     ctx = captureLaunchContext(ctx);
@@ -49,7 +47,6 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
     let dispatched = false;
     let launchFailure;
     const revoke = () => {
-        // Retry removal in the launch promise, where an I/O error can reach the caller.
         try {
             rmSync(path, { force: true });
         }
@@ -71,7 +68,6 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
         const owner = ownerBindingFromContext(ctx);
         if (!owner.sessionId)
             throw new Error("Launch requires a registered parent session");
-        // Only branch-local settings travel to the mechanical host, never the transcript.
         const branch = ctx.sessionManager.getBranch();
         const settings = branch.filter(entry => entry.type === "custom" && entry.customType.startsWith("pi-better-subagents-"));
         const payload = { version: 1, id, secretHash: createHash("sha256").update(secret).digest("hex"), instanceId: hello.instanceId,

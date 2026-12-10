@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { readMeta, processStartToken } from "./registry.domain.mjs";
 import { processExists } from "./spawn.domain.mjs";
 import { readConversationLease } from "./continuation.domain.mjs";
-/** Bearer capabilities are private runtime records, never metadata or transcript fields. */
 export function managedWorkerBridge(root) {
     const directory = join(root, "worker-bridge-admission");
     const socketDirectory = process.platform === "win32" ? undefined : `/tmp/pi-wb-${process.getuid?.() ?? "user"}-${createHash("sha256").update(root).digest("hex").slice(0, 20)}`;

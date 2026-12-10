@@ -13,7 +13,6 @@ const generations = new WeakMap();
 const listeners = new WeakMap();
 const subscribedClients = new WeakMap();
 const activityScopes = new WeakMap();
-/** Goal reads the subscribed observation, never a periodic full-state RPC. */
 export async function backgroundGoalObservation(pi, ctx, cachedOnly = false) {
     const scope = { background: true, cwd: ctx.cwd, sessionId: ctx.sessionManager?.getSessionId(), processId: process.pid };
     const key = JSON.stringify(scope);
@@ -41,7 +40,6 @@ export function backgroundListNeedsHistory(params) {
     return params.all === true || params.limit !== undefined || params.status !== undefined
         || typeof params.cursor === "string" && cursorKind(params.cursor) !== "s";
 }
-/** A query connection grants no supervisor, transcript writer or retention authority. */
 export function backgroundObservation(pi, ctx, history = false, all = false, page, wait) {
     const scope = { background: true, cwd: ctx.cwd, sessionId: ctx.sessionManager?.getSessionId(), processId: process.pid };
     const generation = generations.get(pi) ?? 0;

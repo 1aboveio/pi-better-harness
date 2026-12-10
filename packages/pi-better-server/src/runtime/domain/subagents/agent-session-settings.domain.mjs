@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/agent-session-settings.ts. Do not edit directly.
-/** Branch-local catalog preferences. Null removes a definition's own value. */
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { EFFORT_LEVELS } from "./catalog-schema.domain.mjs";
@@ -15,7 +14,6 @@ function valid(id, key, value) {
         (key === "model" ? /^[a-z0-9][a-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(value)
             : EFFORT_LEVELS.includes(value)));
 }
-/** The host must restore from the current context before constructing catalog hosts. */
 export function createAgentSessionSettings(pi) {
     let overrides = Object.freeze({});
     const apply = (id, key, value) => {
@@ -52,20 +50,17 @@ export function createAgentSessionSettings(pi) {
         change(id, key, value) {
             if (!valid(id, key, value))
                 throw new Error("Choose a catalog id and a valid model or effort. Nothing changed.");
-            // Append first: a persistence failure must not become an ephemeral edit.
             pi.appendEntry(AGENT_SESSION_SETTINGS_ENTRY, { version: 1, id, key, value });
             apply(id, key, value);
         },
         reset(id) {
             if (!validId(id))
                 throw new Error("Choose a valid catalog id. Nothing changed.");
-            // Append first, just like changes: failed persistence leaves the session intact.
             pi.appendEntry(AGENT_SESSION_SETTINGS_ENTRY, { version: 1, kind: "reset", id });
             reset(id);
         },
     };
 }
-/** Copy only preferences; never repair or bypass a catalog validation failure. */
 export function sessionPreferences(definition, settings = {}, saved = {}) {
     const own = { ...(definition.kind === "role" ? definition.defaults : definition.overrides) };
     const patch = { ...saved[definition.id], ...settings[definition.id] };
@@ -79,7 +74,6 @@ export function sessionPreferences(definition, settings = {}, saved = {}) {
     }
     return own;
 }
-/** A launch batch retains this immutable overlay, even if the UI changes later. */
 export function withAgentSessionSettings(snapshot, settings) {
     if (!settings || Object.keys(settings).length === 0)
         return snapshot;
@@ -90,7 +84,6 @@ export function withAgentSessionSettings(snapshot, settings) {
     const digest = contentDigest(JSON.stringify([snapshot.digest, ordered]));
     return Object.freeze({ ...snapshot, digest, revision: digest, sessionSettings: Object.freeze(ordered) });
 }
-/** Save selected preference edits without copying or rewriting Markdown definitions. */
 export function saveAgentSessionDefaults(snapshot, id, settings, location) {
     const entry = snapshot.roles.get(id) ?? snapshot.agents.get(id);
     if (!entry?.definition || !entry.structurallyValid || entry.duplicate) {

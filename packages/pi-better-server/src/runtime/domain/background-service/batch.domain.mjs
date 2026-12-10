@@ -4,12 +4,10 @@ import { readTaskIntent } from "./failures.domain.mjs";
 import { validateCommandSpec } from "./process.domain.mjs";
 import { resolveSshCommand } from "./shared-ssh-core/index.domain.mjs";
 import { spawnTask } from "./runtime.domain.mjs";
-/** Undefined inherits; false, zero, and explicit-null intent declarations override. */
 function mergeJob(shared, job) {
     return { ...shared, ...Object.fromEntries(Object.entries(job).filter(([, value]) => value !== undefined)) };
 }
 export function spawnTaskBatch(pi, params, defaultCwd, callbackOrigin, getActiveSession, dependencies = {}, runtime = { spawnTask }) {
-    // Jobs launch through the owning factory's runtime, never the default singleton.
     const spawnOne = runtime.spawnTask;
     if (!Array.isArray(params.jobs) || params.jobs.length < 1 || params.jobs.length > 100) {
         throw new Error("jobs must contain between 1 and 100 background tasks.");
@@ -19,7 +17,6 @@ export function spawnTaskBatch(pi, params, defaultCwd, callbackOrigin, getActive
             throw new Error(`Invalid batch shared field ${field}: each job must supply its own command, argv, and name; batch identity is assigned by the launcher.`);
         }
     }
-    // Preflight the whole batch before any process, task directory, or SSH connection exists.
     const jobs = params.jobs.map((job, index) => {
         try {
             if (!job || typeof job !== "object" || Array.isArray(job))
@@ -72,7 +69,6 @@ export function formatBatchLaunch(result) {
         "Inspect, log, or stop each task by its id. Do not wait or poll in the foreground.",
     ].join("\n");
 }
-// Node rejects NULs synchronously, even when the rest of the command spec is valid.
 function validateLaunchStrings(value, path = "launch") {
     if (typeof value === "string") {
         if (value.includes("\0"))

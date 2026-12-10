@@ -1,33 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/supervisor/runner.ts. Do not edit directly.
-/**
- * Detached local runner: one process or one command-watch loop, owned outside
- * the caller's process group.
- *
- * This module is the source of the emitted executable. Node refuses to strip
- * types for files under `node_modules`, so the shipped entrypoint is the
- * JavaScript closure under `generated/` (see `emit-runner.mjs`); this file is
- * what that closure is generated from and what tests and typechecking read.
- *
- * The runner:
- *
- * 1. re-reads and re-validates the immutable launch record,
- * 2. durably claims the launch token under the cross-process state fence, so a
- *    claim and a `lost` attestation cannot interleave (a lost launch can never
- *    be executed late),
- * 3. spawns the command in its own process group,
- * 4. owns the per-command cap, the watch cadence and the whole-task deadline, and
- * 5. publishes terminal evidence to `result.json` independently of the caller's
- *    lifetime.
- *
- * Signal authority is deliberately narrow:
- * - the direct child is signalled through the retained `ChildProcess` handle
- *   while it has not exited (the handle is the identity), and only if a recorded
- *   start token that is still readable agrees;
- * - the process group is signalled only inside a termination window, and the
- *   delayed escalation rechecks identity first;
- * - a stop or timeout is not published until the group is proven empty (or the
- *   cleanup deadline discloses it as unproven).
- */
 import { taskDeadline } from "../shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { spawn } from "node:child_process";
 import { closeSync, openSync, realpathSync } from "node:fs";
@@ -42,12 +13,10 @@ import { readProcessStartToken } from "../process-identity.domain.mjs";
 import { processGroupAlive } from "./identity.domain.mjs";
 import { appendEvent, appendStreamBytes, claimLaunch, ensureSupervisorTaskDir, readLaunchRecord, readStopRequest, writeCommandRecord, writeTerminalRecord, writeTextAtomic, } from "./store.domain.mjs";
 import { DEFAULT_TERMINAL_TAIL_BYTES, DEFAULT_WATCH_INTERVAL_MS, SUPERVISOR_GROUP_CLEANUP_DEADLINE_MS, SUPERVISOR_POLL_MS, SUPERVISOR_RECORD_VERSION, SUPERVISOR_RUNNER_VERSION, SUPERVISOR_TERMINATION_GRACE_MS, } from "./types.domain.mjs";
-/** How long the runner waits for `close` after the child reported `exit`. */
 const PIPE_CLOSE_GRACE_MS = 1_000;
 function createCapture() {
     return { chunks: [], stored: 0, discarded: 0, truncated: false };
 }
-/** Same bounded-capture rule as `runCommandOnce`: store a cap, count what was dropped. */
 function captureChunk(target, chunk, maxBytes) {
     if (target.truncated) {
         target.discarded += chunk.length;
@@ -78,7 +47,6 @@ function finishCapture(target) {
 function createStreamSink(path) {
     return { path, bytes: 0, discardedBytes: 0, tail: [], tailBytes: 0 };
 }
-/** Last `maxBytes` bytes without starting mid-codepoint. */
 function utf8Tail(buffer, maxBytes) {
     if (buffer.length <= maxBytes)
         return buffer;
@@ -87,16 +55,13 @@ function utf8Tail(buffer, maxBytes) {
         start += 1;
     return buffer.subarray(start);
 }
-/** Last `maxBytes` bytes of a stream, as text. */
 function sinkTailText(sink, maxBytes = DEFAULT_TERMINAL_TAIL_BYTES) {
     return utf8Tail(Buffer.concat(sink.tail, sink.tailBytes), maxBytes).toString("utf8");
 }
-/** Last `maxBytes` bytes of captured text, so the durable record stays bounded. */
 function tailText(text, maxBytes = DEFAULT_TERMINAL_TAIL_BYTES) {
     const buffer = Buffer.from(text, "utf8");
     return buffer.length <= maxBytes ? text : utf8Tail(buffer, maxBytes).toString("utf8");
 }
-/** Stream one chunk to its own log, capped per stream, keeping a bounded tail for evidence. */
 function streamChunk(sink, chunk, maxBytes) {
     if (chunk.length === 0)
         return;
@@ -111,14 +76,12 @@ function streamChunk(sink, chunk, maxBytes) {
         return;
     sink.tail.push(chunk.subarray(0, take));
     sink.tailBytes += take;
-    // Trim lazily so a chatty process does not recopy the tail on every chunk.
     if (sink.tailBytes > DEFAULT_TERMINAL_TAIL_BYTES * 2) {
         const keep = utf8Tail(Buffer.concat(sink.tail, sink.tailBytes), DEFAULT_TERMINAL_TAIL_BYTES);
         sink.tail = [keep];
         sink.tailBytes = keep.length;
     }
 }
-/** Coalesce stream bursts while retaining the timestamp of the last byte, including discarded output. */
 function progressRecorder(directory) {
     const path = join(directory, "progress.json");
     let pending;
@@ -162,14 +125,11 @@ function oneLine(text) {
 }
 function openStreams(directory, taskId) {
     const paths = ensureSupervisorTaskDir(directory, taskId);
-    // Create the evidence files up front: a consumer that sees a terminal record
-    // may read them, and a command that wrote nothing still has empty logs.
     for (const path of [paths.stdout, paths.stderr, paths.events]) {
         try {
             closeSync(openSync(path, "a", 0o600));
         }
         catch {
-            // An unwritable log is reported through the terminal record, not a crash.
         }
     }
     return {
@@ -178,7 +138,6 @@ function openStreams(directory, taskId) {
         stderr: createStreamSink(paths.stderr),
     };
 }
-/** True when a stop was requested, by the durable request file or by a signal to this runner. */
 function observeStop(ctx) {
     if (ctx.stopRequested)
         return true;
@@ -189,13 +148,6 @@ function observeStop(ctx) {
     appendEvent(ctx.paths.events, `stop request observed requested_at=${request.requestedAt}${request.reason ? ` reason=${oneLine(request.reason)}` : ""}`);
     return true;
 }
-/**
- * Run one command under termination and cleanup control.
- *
- * The resolved outcome always carries the cleanup verdict, so a caller can only
- * publish a stop/timeout after the process group was killed and proven empty
- * (or the cleanup deadline disclosed it as unproven).
- */
 function runChild(ctx, plan) {
     return new Promise((resolveOutcome) => {
         const stdoutCapture = createCapture();
@@ -249,18 +201,9 @@ function runChild(ctx, plan) {
         const timers = [];
         let groupPoll;
         let stopPoll;
-        /** First time the group looked empty; two spaced observations are required. */
         let firstEmptyAt;
-        /**
-         * Set once the runner can no longer prove the numeric pgid still names its
-         * group. A pgid is addressable evidence only while the group's leader is
-         * owned and verified; after that a recycled id is indistinguishable, so the
-         * cleanup is reported unproven and no further group signal is sent.
-         */
         let identityUnproven = false;
         const arm = (ms, fn) => {
-            // Kept referenced: after the child exits, these timers are what keep the
-            // runner alive long enough to finish group cleanup and publish evidence.
             const timer = setTimeout(fn, Math.max(1, ms));
             timers.push(timer);
             return timer;
@@ -273,9 +216,7 @@ function runChild(ctx, plan) {
             if (stopPoll)
                 clearInterval(stopPoll);
         };
-        /** The handle is the identity: only a child that has not exited is ours to signal. */
         const ownsDirect = () => child.exitCode === null && child.signalCode === null;
-        /** A recorded token must not disagree with the live process. */
         const tokenAgrees = () => {
             if (pid === undefined || ownedStartToken === undefined)
                 return true;
@@ -293,7 +234,6 @@ function runChild(ctx, plan) {
                 return false;
             }
         };
-        /** Stop addressing the numeric pgid; the cleanup will be reported unproven. */
         const markGroupUnproven = () => {
             identityUnproven = true;
             if (termination !== undefined && cleanup === "pending") {
@@ -301,13 +241,6 @@ function runChild(ctx, plan) {
                 tryPublish();
             }
         };
-        /**
-         * A group signal is authorized only while the leader is still owned by the
-         * retained handle and its recorded start token agrees. The leader is then a
-         * live member of the group, so the pgid cannot have been recycled. Once it
-         * exits, no surviving member's identity can be proven from here, so the
-         * runner refuses the group signal instead of risking a foreign group.
-         */
         const signalGroup = (signal) => {
             if (pid === undefined || !ownsDirect() || !tokenAgrees()) {
                 markGroupUnproven();
@@ -327,7 +260,6 @@ function runChild(ctx, plan) {
             if (settled || cleanup !== "pending")
                 return;
             if (process.platform === "win32") {
-                // The wrapper owns the sole job handle. Its exit closes the job and stops the tree.
                 if (!exited)
                     return;
                 cleanup = identityUnproven ? "unproven" : "empty";
@@ -337,24 +269,17 @@ function runChild(ctx, plan) {
             const observedAt = Date.now();
             const alive = pid !== undefined && processGroupAlive(pid);
             if (!alive) {
-                // One empty observation can be a transient (the group is reserved while a
-                // member is alive, so a single miss is not proof). Require it to hold
-                // across a short window before reporting the group empty.
                 firstEmptyAt ??= observedAt;
                 if (observedAt - firstEmptyAt < 50) {
                     groupPoll = setTimeout(pollGroupUntilEmpty, 25);
                     return;
                 }
-                // Empty is only "cleanup proven" when identity was never lost; after the
-                // leader exited the emptiness was not established by a proven cleanup.
                 cleanup = identityUnproven ? "unproven" : "empty";
                 tryPublish();
                 return;
             }
             firstEmptyAt = undefined;
             if (!(ownsDirect() && tokenAgrees())) {
-                // The leader is gone and the group still has members. Do not signal a
-                // pgid we cannot prove, and do not claim the cleanup.
                 markGroupUnproven();
                 return;
             }
@@ -375,21 +300,11 @@ function runChild(ctx, plan) {
                 identityUnproven = !direct;
             else
                 signalGroup("SIGTERM");
-            // Watch for an early, cooperative exit from the first millisecond; the
-            // group is only reported empty once it truly is.
             pollGroupUntilEmpty();
-            // Keep the escalation independent of the child's own exit: a TERM-resistant
-            // descendant must still be killed after the direct child is gone.
             arm(SUPERVISOR_TERMINATION_GRACE_MS, () => {
-                // Direct-child signals are authorized by the retained handle. The group
-                // signal is authorized only while that leader is still owned.
-                // Signal the verified group before killing its identity anchor. Killing
-                // the leader first lets the kernel reap it before group authorization.
                 signalGroup("SIGKILL");
                 signalDirect("SIGKILL");
             });
-            // Hard bound: never leave the caller waiting on a process the kernel keeps
-            // alive; disclose cleanup as unproven instead.
             arm(SUPERVISOR_GROUP_CLEANUP_DEADLINE_MS + PIPE_CLOSE_GRACE_MS, () => {
                 if (cleanup === "pending")
                     cleanup = "unproven";
@@ -470,7 +385,6 @@ function runChild(ctx, plan) {
             exitSignal = signal;
             if (process.platform === "win32" && cleanup === "pending")
                 pollGroupUntilEmpty();
-            // `close` waits for the pipes; a surviving grandchild can hold them past the exit.
             arm(PIPE_CLOSE_GRACE_MS, () => {
                 captureClosed = true;
                 tryPublish();
@@ -533,8 +447,6 @@ function finalize(ctx, terminal) {
             : { command: { pid: ctx.command.pid, pgid: ctx.command.pgid, pidStartTime: ctx.command.pidStartTime } }),
         ...(terminal.error === undefined ? {} : { error: terminal.error }),
     };
-    // The event line goes first: a reader that sees a terminal record can rely on
-    // the lifecycle trace already being present.
     appendEvent(ctx.paths.events, `terminal status=${record.status} attested_by=runner reason=${oneLine(record.reason)} exit=${record.exitCode ?? "null"} `
         + `signal=${record.signal ?? "null"} timed_out=${record.timedOut}`
         + `${record.groupCleanup === undefined ? "" : ` group_cleanup=${record.groupCleanup}`}`
@@ -588,7 +500,6 @@ function nextCheckDelay(intervalMs, deadlineAt) {
         return intervalMs;
     return Math.max(0, Math.min(intervalMs, deadlineAt - Date.now()));
 }
-/** Wait out the cadence, staying responsive to a stop request. True means stop. */
 async function waitForNextCheck(ctx, delayMs) {
     const until = Date.now() + delayMs;
     while (!ctx.finalized) {
@@ -642,7 +553,6 @@ async function runWatch(ctx) {
                     });
                 }
                 catch {
-                    // Recording the live identity is best effort; the check itself must still run.
                 }
             },
         });
@@ -650,7 +560,6 @@ async function runWatch(ctx) {
             return;
         ctx.checks += 1;
         ctx.progress(outcome.endedAt, watchOutcomeFingerprint({ ...asCommandResult(outcome), ...(outcome.spawnError ? { error: outcome.spawnError } : {}) }));
-        // Per-check output keeps the streams apart: stdout bytes in stdout.log, stderr in stderr.log.
         streamChunk(ctx.stdout, Buffer.from(outcome.stdout), ctx.launch.maxLogBytes);
         streamChunk(ctx.stderr, Buffer.from(outcome.stderr), ctx.launch.maxLogBytes);
         appendEvent(ctx.paths.events, `check #${ctx.checks} exit=${outcome.exitCode ?? "null"} signal=${outcome.exitSignal ?? "null"} `
@@ -687,9 +596,6 @@ async function runWatch(ctx) {
             });
             return;
         }
-        // Production ordering: validate both conditions, evaluate both, then let
-        // failure win before success. A JSON-path parse error keeps the watch
-        // running (the condition itself was valid at launch).
         const conditionErrors = [];
         for (const [name, condition] of [["success_when", ctx.launch.successWhen], ["failure_when", ctx.launch.failureWhen]]) {
             const invalid = condition ? validateCondition(condition) : undefined;
@@ -780,7 +686,6 @@ async function runProcess(ctx) {
                 });
             }
             catch {
-                // Identity is best effort; execution and terminal evidence are not.
             }
         },
     });
@@ -860,8 +765,6 @@ function main() {
         claimedAt: Date.now(),
     });
     if (claim.status !== "claimed") {
-        // Neither a lost launch, an existing claim, nor a terminal record may ever
-        // execute again. This is the durable refusal, not a heuristic.
         const detail = claim.status === "lost"
             ? "the launch is recorded lost; a late execution is refused"
             : claim.status === "terminal"
@@ -907,8 +810,6 @@ function main() {
         appendEvent(paths.events, `runner error: ${oneLine(message)}`);
         finalize(ctx, { status: "failed", reason: `supervisor runner error: ${message}`, exitCode: null, signal: null, timedOut: false, error: message });
     });
-    // The command's own child handle and timers keep this process alive after main
-    // returns; finalize() writes the terminal record and exits.
     return 0;
 }
 function invokedAsEntrypoint() {
@@ -941,7 +842,5 @@ if (invokedAsEntrypoint() && process.platform === "win32" && process.argv[2] ===
     }
 }
 else if (invokedAsEntrypoint()) {
-    // The runner's exit code reports runner health, not the command verdict: a
-    // recorded failure still exits 0 because the evidence was durably written.
     process.exitCode = main();
 }

@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/supervisor-recipient-hint.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/supervisor-recipient-hint.ts. Do not edit directly.
 import { createHash } from "node:crypto";
 import { lstatSync, lutimesSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -7,7 +6,6 @@ export function supervisorRecipientHintPath(root, { workspace, sessionId }) {
     const key = createHash("sha256").update(JSON.stringify([workspace, sessionId])).digest("hex");
     return join(root, "catalog-host-admission", `recipient-${key}.wake`);
 }
-/** Touch an existing listener's marker. Delivery never depends on this file. */
 export function hintSupervisorRecipient(database, scope) {
     if (database === ":memory:" || process.platform === "win32")
         return;
@@ -22,5 +20,5 @@ export function hintSupervisorRecipient(database, scope) {
         const now = new Date();
         lutimesSync(path, now, now);
     }
-    catch { /* Absent markers and lost hints are recovered from the durable revision. */ }
+    catch { }
 }

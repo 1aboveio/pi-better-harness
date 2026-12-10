@@ -1,9 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/shared-subagent-launch.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/shared-subagent-launch.ts. Do not edit directly.
 import { createHash, randomBytes } from "node:crypto";
 export const SHARED_EXECUTION_CAPACITY = 32;
 const sameWriter = (a, b) => a.instance === b.instance && a.pid === b.pid && a.start === b.start;
-// The base-36 timestamp has variable width. The suffix has fixed width.
 const attemptOrder = "printf('%04d', length(id)) || id";
 export function installSharedSubagentJournal(context) {
     context.transaction(() => context.db.exec(`
@@ -30,7 +28,6 @@ export function installSharedSubagentJournal(context) {
         CREATE INDEX IF NOT EXISTS shared_subagent_unbound_v1 ON shared_subagent_slots_v1(owner,key) WHERE id IS NULL;
     `));
 }
-/** The Background reservation table counts both kinds, including from earlier Background-only writers. */
 export class SharedSubagentLaunchJournal {
     context;
     alive;
@@ -136,8 +133,6 @@ export class SharedSubagentLaunchJournal {
     listPage(owners, outcomes, before, limit) {
         const anchor = before === undefined ? "\uffff" : `${String(before.length).padStart(4, "0")}${before}`;
         const count = Math.max(1, Math.min(101, limit));
-        // Merge only bounded range seeks. Sorting all rows for the union of
-        // ancestor owners would make each request grow with retained history.
         const rows = this.db.prepare(`SELECT json_extract(row.value,'$[0]') AS id, json_extract(row.value,'$[1]') AS outcome,
                 json_extract(row.value,'$[2]') AS page_key
             FROM json_each(?) AS owners CROSS JOIN json_each(?) AS outcomes, json_each((
@@ -239,8 +234,6 @@ export class SharedSubagentLaunchJournal {
             const child = row.attempt;
             const pid = child.writerPid ?? child.pid;
             const start = child.sharedWriterStart ?? child.sharedSpawnStart;
-            // Bootstrap uses this same transaction lock and refuses a settled
-            // attempt. A child that has yet to bootstrap cannot begin task code.
             if (pid !== undefined && !absent({ ...writer, pid, start: start ?? "" }))
                 return;
             this.settle(id, writer, "outcome_unknown");

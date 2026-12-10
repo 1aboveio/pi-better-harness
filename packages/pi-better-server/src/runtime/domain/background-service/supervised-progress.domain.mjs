@@ -13,8 +13,6 @@ export function supervisedProgress(source, now = Date.now()) {
             return;
     }
     catch (error) {
-        // Older process runners still have separate append-only streams. Older watches
-        // appended every poll, so their logs cannot establish a meaningful progress time.
         if (error.code !== "ENOENT" || source.kind !== "process")
             return;
         observedAt = source.claim.claimedAt;

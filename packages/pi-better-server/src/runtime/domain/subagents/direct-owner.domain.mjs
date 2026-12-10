@@ -14,8 +14,6 @@ export function stopDirectChild(id) {
         throw new Error("Direct worker ownership is unavailable.");
     child.stopOwnedChild();
 }
-// Shared POSIX temp directories can be traversable. Their owner must still
-// control every name beneath them. Individual Direct roots are owner-only.
 export function ensureOwnedDirectory(path) {
     mkdirSync(path, { recursive: true, mode: 0o700 });
     const stat = lstatSync(path);
@@ -24,7 +22,6 @@ export function ensureOwnedDirectory(path) {
         throw new Error(`Direct execution needs a user-owned temporary directory protected against other writers: ${path}`);
     }
 }
-/** A session owns capabilities (open pipes), never PIDs read from a run record. */
 export class DirectOwner {
     root;
     closed = false;

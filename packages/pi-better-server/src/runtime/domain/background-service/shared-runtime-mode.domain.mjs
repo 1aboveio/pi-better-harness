@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-runtime-mode.ts. Do not edit directly.
-// Generated from packages/harness-settings/runtime-mode.ts. Do not edit directly.
 import { join } from "node:path";
 export const EXECUTION_MODES = ["auto", "managed", "direct"];
 export const EXECUTION_OVERRIDES = ["inherit", ...EXECUTION_MODES];
@@ -17,7 +16,6 @@ export function resolveRuntimeMode(global, override) {
     return { requestedMode: "inherit", effectiveMode: "auto", source: "default" };
 }
 export const legacySubagentsModePath = (agentDir) => join(agentDir, "extensions", "pi-better-subagents-config.json");
-/** Resolve saved modes without locking, migrating, or writing settings. */
 export function readRuntimeModeSnapshot(agentDir, readJson) {
     function object(value) {
         if (!value || typeof value !== "object" || Array.isArray(value))
@@ -40,7 +38,7 @@ export function readRuntimeModeSnapshot(agentDir, readJson) {
         try {
             subagents = object(readJson(legacySubagentsModePath(agentDir)));
         }
-        catch { /* An unreadable legacy override leaves the modern settings in force. */ }
+        catch { }
     }
     const modeOf = (section) => section?.executionMode;
     const global = modeOf(harness.runtime);
@@ -51,7 +49,6 @@ export function readRuntimeModeSnapshot(agentDir, readJson) {
         subagentsLegacy,
     };
 }
-/** Use only at the canonical installer call, before the caller creates an admission grant. */
 export function managedStartupFailure(error) {
     if (!(error instanceof Error))
         return;

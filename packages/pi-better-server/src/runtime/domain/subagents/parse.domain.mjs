@@ -1,31 +1,10 @@
 // Generated fixed launch domain from packages/pi-better-subagents/parse.ts. Do not edit directly.
-/**
- * Parse a child run's `--mode json` NDJSON log into clean, human-facing text.
- *
- * The child streams one JSON event per line (message lifecycle + token deltas).
- * Non-JSON lines — pi's `[pi-warp] …` banner, `Warning: No project session …`,
- * any stray stderr — simply fail to parse and are skipped, so the noise that
- * polluted `--mode text` output never reaches the caller.
- *
- * Large logs: reading the whole file can exceed Node's max string length
- * (~536 MB) and makes live output expensive, so nothing here ever reads a whole
- * log. `tailLog` serves humans a bounded raw tail, and parseRun() folds the
- * stream INCREMENTALLY: each call reads only the bytes appended since the last
- * one (see log-cursor.ts) and merges them into the run's accumulated result.
- *
- * That is both cheaper and more accurate than the bounded tail it replaced.
- * Token spend accumulates from `message_end` events, so a tail-only parse
- * silently under-counted every run whose log outgrew the window — it said so in
- * a diagnostic, but the number was still wrong. An accumulating fold counts
- * every event it has ever seen, and only a bounded COLD start (a log already
- * huge the first time this process looks at it) leaves a gap.
- */
 import { closeSync, openSync, readSync, statSync, } from "node:fs";
 import { readBoundedTail, tailTerminalDisplay } from "./shared-log-utils.domain.mjs";
 import { readAppendedLines, parseLogEvent, logReadMetrics } from "./log-cursor.domain.mjs";
 import { evidenceLogPath } from "./registry.domain.mjs";
-const DEFAULT_PARSE_TAIL_BYTES = 32 * 1024 * 1024; // 32 MiB
-const DEFAULT_RAW_TAIL_BYTES = 256 * 1024; // 256 KiB
+const DEFAULT_PARSE_TAIL_BYTES = 32 * 1024 * 1024;
+const DEFAULT_RAW_TAIL_BYTES = 256 * 1024;
 function envBytes(name, fallback) {
     const raw = process.env[name];
     if (!raw)
@@ -51,12 +30,7 @@ function fmtBytes(n) {
     }
     return `${size.toFixed(1)} ${units[i]}`;
 }
-/**
- * Read at most `maxBytes` from the end of `path`. Avoids `readFileSync` so logs
- * larger than Node's max string length can still be tailed for live output.
- */
 const readTail = readBoundedTail;
-/** Last `n` terminal display rows of a run's log, or a placeholder if empty/unreadable. */
 export function tailLog(id, n, maxBytes = maxRawTailBytes()) {
     const tail = readTail(evidenceLogPath(id), maxBytes);
     if (tail.error || tail.text.trim() === "")
@@ -64,11 +38,6 @@ export function tailLog(id, n, maxBytes = maxRawTailBytes()) {
     const out = tailTerminalDisplay(tail.text, n).trim();
     return out === "" ? "(no output yet)" : out;
 }
-/**
- * Join the text blocks of a message verbatim. Leading indentation and trailing
- * newlines are part of the answer (Markdown, code); whitespace-only text is
- * treated as no text.
- */
 function messageText(msg) {
     if (!msg)
         return "";
@@ -93,7 +62,6 @@ function transcriptContent(msg) {
     return msg.content.filter((block) => block && ((block.type === "text" && typeof block.text === "string" && block.text.trim()) ||
         (block.type === "thinking" && typeof block.thinking === "string")));
 }
-/** Bounded, display-oriented transcript fold for the subagent detail view. */
 export function readRunTranscript(id, options = {}) {
     const maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_TRANSCRIPT_TAIL_BYTES);
     const maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_TRANSCRIPT_ENTRIES);
@@ -175,15 +143,8 @@ export function readRunTranscript(id, options = {}) {
         diagnostic: tail.truncated ? `Showing the latest ${fmtBytes(maxBytes)} of the transcript.` : undefined,
     };
 }
-/** Fixed read size for lifecycle authority scans. Exported for memory-bound tests. */
 export const LIFECYCLE_SCAN_CHUNK_BYTES = 64 * 1024;
-/**
- * Historical per-record prefix bound used by fixtures/tests. The structural
- * scanner no longer retains a record prefix; it streams with O(1) state and
- * only keeps top-level lifecycle field values after complete JSON grammar validity.
- */
 export const LIFECYCLE_RECORD_PREFIX_BYTES = 4 * 1024;
-/** Bound captured top-level lifecycle string values (type / toolCallId / toolName). */
 const LIFECYCLE_FIELD_VALUE_MAX_CHARS = 1024;
 const LIFECYCLE_FIELD_KEY_MAX_CHARS = 64;
 const LIFECYCLE_TOP_LEVEL_KEYS = new Set(["type", "toolCallId", "toolName"]);
@@ -223,7 +184,6 @@ function unescapeJsonStringContent(raw) {
         return null;
     }
 }
-/** Fail closed on pathological nesting; keeps container-stack memory bounded. */
 const LIFECYCLE_JSON_MAX_DEPTH = 1024;
 function createStructuralRecordScan() {
     return {
@@ -254,18 +214,9 @@ function depthOf(scan) {
 function markMalformed(scan) {
     scan.malformed = true;
 }
-/**
- * Decode a captured object-key buffer (escape sequences already retained as
- * JSON source fragments) into its semantic string. Returns null on bad escapes.
- */
 function decodeCapturedKey(raw) {
     return unescapeJsonStringContent(raw);
 }
-/**
- * Record a top-level lifecycle key. Duplicate semantic keys (including escaped
- * equivalent spellings) fail the record closed — no field evidence from an
- * ambiguous record may authorize terminal/tool balance.
- */
 function noteTopLevelLifecycleKey(scan, decodedKey) {
     if (!LIFECYCLE_TOP_LEVEL_KEYS.has(decodedKey))
         return;
@@ -279,7 +230,6 @@ function assignTopLevelLifecycleValue(scan) {
     const key = scan.currentKey;
     if (!key || !LIFECYCLE_TOP_LEVEL_KEYS.has(key))
         return;
-    // Duplicates are rejected when the key is observed; defensive guard here.
     if (!scan.seenLifecycleKeys.has(key)) {
         markMalformed(scan);
         return;
@@ -308,7 +258,6 @@ function finishPrimitive(scan) {
     if (!scan.inPrimitive || !scan.primitiveKind)
         return false;
     if (scan.primitiveKind === "number") {
-        // Number must end on a complete state (not after bare '-', '.', 'e', or sign).
         if (scan.numberState === "minus" ||
             scan.numberState === "fracDot" ||
             scan.numberState === "expE" ||
@@ -348,7 +297,6 @@ function startPrimitive(scan, ch) {
         scan.primitiveKind = "null";
         return;
     }
-    // number
     scan.primitiveKind = "number";
     if (ch === "-") {
         scan.numberState = "minus";
@@ -378,7 +326,6 @@ function feedPrimitiveChar(scan, ch) {
         scan.primitiveIndex++;
         return;
     }
-    // Streaming number grammar (JSON).
     switch (scan.numberState) {
         case "minus":
             if (ch === "0") {
@@ -392,7 +339,6 @@ function feedPrimitiveChar(scan, ch) {
             markMalformed(scan);
             return;
         case "intZero":
-            // Leading zero may only be followed by fraction/exponent, not more digits.
             if (ch === ".") {
                 scan.numberState = "fracDot";
                 return;
@@ -501,26 +447,22 @@ function popContainer(scan, kind) {
 function feedStructuralRecordChar(scan, ch) {
     if (scan.malformed || scan.finished || scan.skipLine)
         return;
-    // ── String body (including escape grammar) ─────────────────────────────
     if (scan.inString) {
         if (scan.escapeMode >= 2) {
-            // Collecting remaining \uXXXX hex digits (escapeMode = 2 + digitsSeen).
             if (!/[0-9a-fA-F]/.test(ch)) {
                 markMalformed(scan);
                 return;
             }
             appendCaptured(scan, ch);
             scan.escapeMode++;
-            // After 4 hex digits escapeMode reaches 6.
             if (scan.escapeMode >= 6)
                 scan.escapeMode = 0;
             return;
         }
         if (scan.escapeMode === 1) {
-            // Character immediately after backslash.
             if (ch === "u") {
                 appendCaptured(scan, "\\u");
-                scan.escapeMode = 2; // need 4 hex digits
+                scan.escapeMode = 2;
                 return;
             }
             if (ch === "\"" ||
@@ -554,8 +496,6 @@ function feedStructuralRecordChar(scan, ch) {
                         markMalformed(scan);
                         return;
                     }
-                    // Fail closed on duplicate semantic lifecycle keys before any
-                    // value is applied (escaped equivalents normalize first).
                     noteTopLevelLifecycleKey(scan, decoded);
                     if (scan.malformed)
                         return;
@@ -576,7 +516,6 @@ function feedStructuralRecordChar(scan, ch) {
             afterValueClosed(scan);
             return;
         }
-        // Unescaped control characters are invalid JSON.
         if (ch.charCodeAt(0) < 0x20) {
             markMalformed(scan);
             return;
@@ -584,7 +523,6 @@ function feedStructuralRecordChar(scan, ch) {
         appendCaptured(scan, ch);
         return;
     }
-    // ── Finish primitive on whitespace / delimiter ─────────────────────────
     if (scan.inPrimitive) {
         if (ch === " " || ch === "\t" || ch === "\r") {
             finishPrimitive(scan);
@@ -593,14 +531,12 @@ function feedStructuralRecordChar(scan, ch) {
         if (ch === "," || ch === "}" || ch === "]") {
             if (!finishPrimitive(scan))
                 return;
-            // Fall through to delimiter handling.
         }
         else {
             feedPrimitiveChar(scan, ch);
             return;
         }
     }
-    // ── Insignificant whitespace outside strings/primitives ────────────────
     if (ch === " " || ch === "\t" || ch === "\r")
         return;
     if (!scan.started) {
@@ -609,11 +545,9 @@ function feedStructuralRecordChar(scan, ch) {
             pushContainer(scan, "object");
             return;
         }
-        // Non-object NDJSON noise — ignore until the next record boundary.
         scan.skipLine = true;
         return;
     }
-    // ── Structural tokens ──────────────────────────────────────────────────
     if (ch === "\"") {
         const d = depthOf(scan);
         if (d >= 1 &&
@@ -668,7 +602,6 @@ function feedStructuralRecordChar(scan, ch) {
         return;
     }
     if (ch === "}") {
-        // Valid only for object containers in key-or-end or comma-or-end (not after bare comma).
         if (depthOf(scan) === 0 ||
             scan.containers[depthOf(scan) - 1] !== "object" ||
             (scan.expect !== "objectKeyOrEnd" && scan.expect !== "commaOrEnd")) {
@@ -686,7 +619,6 @@ function feedStructuralRecordChar(scan, ch) {
             return;
         }
         popContainer(scan, "array");
-        // Top-level arrays are not lifecycle objects (started only on `{`).
         if (depthOf(scan) === 0) {
             markMalformed(scan);
         }
@@ -699,30 +631,23 @@ function feedStructuralRecordChar(scan, ch) {
         }
         const cur = scan.containers[depthOf(scan) - 1];
         if (cur === "object") {
-            scan.expect = "objectKey"; // key required — trailing comma before } is invalid
+            scan.expect = "objectKey";
             scan.currentKey = null;
             return;
         }
         if (cur === "array") {
-            scan.expect = "value"; // value required — trailing comma before ] is invalid
+            scan.expect = "value";
             return;
         }
         markMalformed(scan);
         return;
     }
-    // Primitive value start.
     if (canStartValue(scan) && isValueStartChar(ch)) {
         startPrimitive(scan, ch);
         return;
     }
     markMalformed(scan);
 }
-/**
- * Stream the complete child log for lifecycle authority only.
- * Reads fixed-size chunks and walks each NDJSON record with bounded structural
- * state (no per-record payload retention). Top-level lifecycle fields are applied
- * only after a record is grammar-valid; unfinished/malformed records fail closed.
- */
 export function scanLifecycleEvidence(id) {
     const path = evidenceLogPath(id);
     let totalBytes = 0;
@@ -769,7 +694,6 @@ export function scanLifecycleEvidence(id) {
             scan = createStructuralRecordScan();
             return;
         }
-        // Grammar-valid object: apply only top-level lifecycle ownership.
         applyLifecycleFields({
             type: scan.type,
             toolCallId: scan.toolCallId,
@@ -792,7 +716,6 @@ export function scanLifecycleEvidence(id) {
             if (read <= 0)
                 break;
             offset += read;
-            // Decode chunk; structural state is O(1) so the chunk string is dropped each loop.
             const chunk = buf.toString("utf-8", 0, read);
             for (let i = 0; i < chunk.length; i++) {
                 const ch = chunk[i];
@@ -801,7 +724,6 @@ export function scanLifecycleEvidence(id) {
                     continue;
                 }
                 if (scan.finished) {
-                    // Trailing junk after a closed object before newline is malformed.
                     if (ch !== " " && ch !== "\t" && ch !== "\r") {
                         scan.malformed = true;
                     }
@@ -812,19 +734,15 @@ export function scanLifecycleEvidence(id) {
                 feedStructuralRecordChar(scan, ch);
             }
         }
-        // EOF: finalize any record lacking a trailing newline.
         if (scan.started || scan.malformed) {
             finishRecord();
         }
         else if (scan.skipLine) {
-            // Noise-only trailing content without a record — ignore.
         }
     }
     finally {
         closeSync(fd);
     }
-    // Fail closed: any unfinished/malformed record makes the stream untrusted, so
-    // terminal lifecycle evidence must not survive even if a later record looked valid.
     return {
         sawEnd: complete ? state.sawEnd : false,
         unmatchedToolCalls: [...openToolCalls.values()],
@@ -832,15 +750,12 @@ export function scanLifecycleEvidence(id) {
         diagnostics,
     };
 }
-/** Overlay full-stream lifecycle fields onto a bounded parseRun result. */
 export function withLifecycleEvidence(run, evidence) {
     const diagnostics = [...run.diagnostics];
     for (const d of evidence.diagnostics) {
         if (!diagnostics.includes(d))
             diagnostics.push(d);
     }
-    // When the full stream could not be read, refuse clean completion by clearing
-    // terminal evidence even if the bounded tail looked coherent.
     if (!evidence.complete) {
         return {
             ...run,
@@ -856,17 +771,9 @@ export function withLifecycleEvidence(run, evidence) {
         diagnostics,
     };
 }
-/** Bounded output parse + authoritative full-stream lifecycle evidence. */
 export function parseRunForLifecycle(id) {
     return withLifecycleEvidence(parseRun(id), scanLifecycleEvidence(id));
 }
-// ---- incremental parse state ----------------------------------------------
-//
-// A run's parsed result is an accumulating fold: `finalText` and `lastActivity`
-// are latest-wins, `usage` and `toolCalls` accumulate, `sawEnd` is sticky, and
-// open tool calls are a running map. So the whole thing folds forward over
-// appended bytes — no re-reading, and no window past which spend stops counting.
-/** Event types the fold below consumes. Everything else cannot move a field. */
 const PARSE_EVENT_TYPES = new Set([
     "agent_end",
     "agent_settled",
@@ -876,13 +783,10 @@ const PARSE_EVENT_TYPES = new Set([
     "tool_execution_start",
     "tool_execution_end",
 ]);
-/** Leading `{"type":"…"` of an NDJSON line, read without parsing it. */
 const LEADING_TYPE = /^\s*\{\s*"type"\s*:\s*"([A-Za-z0-9_.-]+)"/;
-/** The line's event type when it can be read cheaply, else undefined. */
 function peekType(line) {
     return LEADING_TYPE.exec(line)?.[1];
 }
-/** Runs tracked at once; a backstop against unbounded state, not a policy. */
 const MAX_TRACKED_PARSE_RUNS = 64;
 const parseStates = new Map();
 export function encodeParseLogState(state) {
@@ -894,7 +798,6 @@ export function decodeParseLogState(saved) {
         throw new Error("Invalid display checkpoint");
     return { ...saved, openToolCalls: new Map(saved.openToolCalls) };
 }
-/** Forget a run's accumulated parse (or all of them). */
 export function resetParseRunCursor(id) {
     if (id === undefined)
         parseStates.clear();
@@ -917,7 +820,6 @@ function freshState(cursor) {
         sawAnyEvent: false,
     };
 }
-/** Copy of the accumulated state, for folding an unterminated trailing line. */
 function speculativeCopy(state) {
     return {
         ...state,
@@ -936,19 +838,9 @@ function rememberParseState(id, state) {
         parseStates.delete(oldest.value);
     }
 }
-/**
- * Which lines of an appended batch must actually be parsed.
- *
- * Every fact-bearing line does, except `message_update` — the high-volume type,
- * ~98% of a log's bytes, whose only contribution is the latest-wins
- * `lastActivity` peek. Within one batch only the LAST update that yields text
- * can survive, so walk back from the end and keep the first that does. Earlier
- * updates are then provably unobservable, and are never parsed at all.
- */
 function selectParsableLines(lines) {
     const parsed = [];
     let liveUpdate;
-    // Backward pass: find the newest message_update that would set lastActivity.
     for (let i = lines.length - 1; i >= 0 && !liveUpdate; i--) {
         const s = lines[i].trim();
         if (!s || s[0] !== "{")
@@ -961,7 +853,6 @@ function selectParsableLines(lines) {
         if (activityTextOf(event) !== undefined)
             liveUpdate = { index: i, event };
     }
-    // Forward pass: everything else, in order, so relative ordering is exact.
     for (let i = 0; i < lines.length; i++) {
         if (liveUpdate && i === liveUpdate.index) {
             parsed.push(liveUpdate);
@@ -972,7 +863,7 @@ function selectParsableLines(lines) {
             continue;
         const type = peekType(s);
         if (type === "message_update")
-            continue; // superseded or textless
+            continue;
         if (type !== undefined && !PARSE_EVENT_TYPES.has(type))
             continue;
         const event = tryParse(s);
@@ -989,7 +880,6 @@ function tryParse(line) {
         return undefined;
     }
 }
-/** The live-progress text a `message_update` contributes, if any. */
 function activityTextOf(e) {
     const m = e.message;
     const t = messageText(m);
@@ -1002,12 +892,10 @@ function activityTextOf(e) {
     }
     return undefined;
 }
-/** Fold one event into the run's accumulated state. */
 function foldParseEvent(state, e) {
     logReadMetrics.displayFolded++;
     const type = e.type;
     state.sawAnyEvent = true;
-    // Authoritative final answer: the last assistant message at run end.
     if (type === "agent_end") {
         if (Array.isArray(e.messages)) {
             for (let i = e.messages.length - 1; i >= 0; i--) {
@@ -1024,24 +912,14 @@ function foldParseEvent(state, e) {
     }
     if (type === "agent_settled")
         state.sawEnd = true;
-    // Progress signal + fallback final: finalized assistant turns.
-    // Accumulate spend from `message_end` only (fires once per turn), so
-    // multi-turn tool-using runs sum correctly without double counting.
     if (type === "message_end") {
         const m = e.message;
         if (m?.role === "assistant") {
             const t = messageText(m);
-            // Latest finalized assistant text wins, so a run without a
-            // terminal `agent_end` still yields its LAST answer, not its first.
             if (t) {
                 state.lastActivity = t;
                 state.finalText = t;
             }
-            // A failed request is evidence until a later assistant turn proves the
-            // model serves again. Only the LAST request matters: earlier failures
-            // show up as `auto_retry_*` retries that already recovered. The stop
-            // reason decides, because Pi pairs `stopReason: "aborted"` with a real
-            // error message and an aborted turn is a stop, not a provider failure.
             const errorMessage = typeof m.errorMessage === "string" ? m.errorMessage.trim() : "";
             state.modelError = m.stopReason === "error"
                 ? errorMessage || "assistant stopReason=error"
@@ -1066,14 +944,11 @@ function foldParseEvent(state, e) {
             }
         }
     }
-    // Live streaming: latest partial text or thinking.
     if (type === "message_update") {
         const t = activityTextOf(e);
         if (t)
             state.lastActivity = t;
     }
-    // Tool activity. Pi emits a toolCallId for normal events; fall back to
-    // tool-name matching when replaying older/id-less streams.
     const toolCallId = typeof e.toolCallId === "string" ? e.toolCallId : undefined;
     if (type === "tool_execution_start") {
         const toolName = typeof e.toolName === "string" ? e.toolName : "unknown";
@@ -1096,14 +971,6 @@ function foldParseEvent(state, e) {
         }
     }
 }
-/**
- * Parse the log for run `id`. Tolerant of partial/streaming logs.
- *
- * Incremental: only bytes appended since the previous call for this id are read
- * and folded, so a live caller never re-reads a log that can reach gigabytes. A
- * rotated, truncated, or rewritten log is detected and re-read from a bounded
- * tail (see log-cursor.ts).
- */
 export function parseRun(id, options = {}) {
     const key = options.logPath ?? id;
     const states = options.states ?? parseStates;
@@ -1114,7 +981,7 @@ export function parseRun(id, options = {}) {
         try {
             catchUp = statSync(path).size > 1024 * 1024;
         }
-        catch { /* read reports errors */ }
+        catch { }
     }
     const read = readAppendedLines(path, previous?.cursor, catchUp ? Math.min(maxParseBytes(), 1024 * 1024) : maxParseBytes(), catchUp);
     const state = read.restarted || !previous ? freshState(read.cursor) : previous;
@@ -1143,11 +1010,6 @@ export function parseRun(id, options = {}) {
         state.lastActivity = "";
         state.toolCalls = state.toolCalls.slice(-256);
     }
-    // A log whose final line was never terminated — a writer mid-event, or one
-    // that simply did not end with a newline — still has to be readable. Fold it
-    // into a COPY: the cursor has not consumed those bytes, so the same line
-    // will arrive again as a complete line, and folding it durably here would
-    // double-count its spend.
     const view = read.partial ? speculativeCopy(state) : state;
     if (read.partial) {
         for (const { event } of selectParsableLines([read.partial]))
@@ -1185,7 +1047,6 @@ export function parseRun(id, options = {}) {
         diagnostics,
     };
 }
-/** Keep only the incremental facts needed by task-list displays. Detail reads use their own cursor. */
 export function parseRunDisplay(id, options) {
     const parsed = parseRun(id, options);
     const state = options.states.get(options.logPath ?? id);
@@ -1198,7 +1059,6 @@ export function parseRunDisplay(id, options) {
     }
     return { usage: parsed.usage, tool: parsed.toolCalls.at(-1) ?? "", diagnostics: parsed.diagnostics };
 }
-/** Build the human-readable body for subagent_output. Exported for unit testing. */
 export function formatSubagentOutputBody(head, tools, parsedBody, rawTail, diagnostics) {
     let body;
     if (parsedBody) {
@@ -1210,11 +1070,9 @@ export function formatSubagentOutputBody(head, tools, parsedBody, rawTail, diagn
             : `(no parsed output yet)\n\n--- raw log tail ---\n${rawTail}`;
     }
     const diag = diagnostics.length ? `\n[parser: ${diagnostics.join("; ")}]` : "";
-    // Ordinary ordered tool histories are omitted from default output (#312).
     void tools;
     return `${head}${diag}\n${body}`;
 }
-/** Build the human-readable body for subagent_result. Exported for unit testing. */
 export function formatSubagentResultBody(head, finalText, rawTail, diagnostics) {
     let body = finalText || `(no final answer parsed)\n\n--- raw log tail ---\n${rawTail}`;
     const diag = diagnostics.length ? `\n[parser: ${diagnostics.join("; ")}]` : "";

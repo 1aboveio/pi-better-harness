@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-callback-batcher.ts. Do not edit directly.
-// Generated from packages/callback-batcher/index.ts. Do not edit directly.
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting, } from "./shared-harness-settings.domain.mjs";
@@ -23,7 +22,6 @@ function parseCallbackPreferences(value) {
 function legacyCallbackPreferencesPath(seams) {
     return join((seams.agentDir ?? getAgentDir)(), "extensions", CALLBACK_PREFERENCES_FILE);
 }
-/** Branch history is authoritative; abandoned branches and invalid entries are ignored. */
 export function getCallbackSettings(ctx, seams = {}) {
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     for (let i = branch.length - 1; i >= 0; i--) {
@@ -58,7 +56,6 @@ function getSessionDefault(ctx, seams) {
         throw new Error(`${prefix} callback default at ${path}: ${String(error)}`, { cause: error });
     }
 }
-/** Saves only the future-session default; never changes the active branch or batcher. */
 export function saveCallbackDefault(mode, seams = {}) {
     if (!isDeliveryMode(mode))
         throw new Error("Invalid callback delivery mode. Nothing saved.");
@@ -70,7 +67,6 @@ export function saveCallbackDefault(mode, seams = {}) {
         throw new Error(`Cannot save callback default at ${path}: ${String(error)}`, { cause: error });
     }
 }
-/** Persist first so a failed append cannot become a transient delivery-mode change. */
 export function changeCallbackSetting(host, ctx, mode) {
     if (!isDeliveryMode(mode))
         throw new Error("Invalid callback delivery mode. Nothing changed.");
@@ -79,8 +75,6 @@ export function changeCallbackSetting(host, ctx, mode) {
         host.appendEntry(CALLBACK_SETTINGS_ENTRY, data);
     }
     catch (error) {
-        // Pi advances its in-memory branch before disk persistence. Invalidate
-        // our payload so that failed entry cannot become a restored setting.
         data.version = 0;
         throw error;
     }
@@ -93,18 +87,12 @@ const DEFAULT_WINDOW_MS = 100;
 const DEFAULT_RETRY_MS = 1_000;
 const MAX_LABEL_BYTES = 160;
 const MAX_ID_BYTES = 200;
-/**
- * Status field bound. Long statuses keep whole `; `-separated notes and say
- * how many were left out, instead of cutting mid-word (#323).
- */
 const MAX_STATUS_BYTES = 160;
 const MAX_FAILURE_BYTES = 400;
 const MAX_DECISION_BYTES = 400;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
-/** OUTPUT-POLICY default: UTF-8 bytes of one model-facing callback batch. */
 export const CALLBACK_BATCH_BUDGET_BYTES = 2 * 1024;
-/** Documented hard cap. Explicit larger pages clamp here. */
 export const CALLBACK_BATCH_MAX_BYTES = 8 * 1024;
 const RETRIEVAL_FOOTER = "Retrieve durable results/status with the listed tools using cursor/limit. Full results and logs are intentionally omitted.";
 export const CALLBACK_BATCH_WINDOW_ENV = "PI_BETTER_CALLBACK_BATCH_MS";
@@ -161,12 +149,6 @@ function boundedField(value, maxBytes) {
     const ellipsis = "...";
     return `${clipUtf8Prefix(oneLine, Math.max(0, maxBytes - utf8ByteLength(ellipsis)))}${ellipsis}`;
 }
-/**
- * The status field under MAX_STATUS_BYTES without losing meaning: the leading
- * lifecycle note is always kept, later `; `-separated notes are kept whole
- * while they fit, and anything left out is named with a count and the inspect
- * tool rather than an ellipsis.
- */
 function boundedStatus(value) {
     const status = String(value ?? "").replace(/\s+/g, " ").trim();
     if (utf8ByteLength(status) <= MAX_STATUS_BYTES)
@@ -195,10 +177,6 @@ function inspectFor(event) {
         ? `bg_task_status id=${id}`
         : `subagent_result id=${JSON.stringify(id)}`;
 }
-/**
- * Whole incident rows that fit `maxBytes`, one per line. A first row that does
- * not fit is shown as a clipped prefix and is NOT counted as shown.
- */
 function incidentLines(rows, total, maxBytes, indent) {
     const lines = [];
     let used = 0;
@@ -292,12 +270,6 @@ function eventPriority(event) {
         return 0;
     return 2;
 }
-/**
- * Urgent health/failure callback under the total budget. Order: header,
- * explanation, whole incident rows that fit, the incident count line (total,
- * shown, omitted, retrieval), and the inspect line. The count and inspect
- * lines are never dropped; unshown explanation bytes are counted.
- */
 export function formatUrgentCallback(event, options = {}) {
     const maxBytes = callbackBatchBudget(options.maxBytes);
     const target = event.inspectId ?? event.id;
@@ -326,7 +298,6 @@ export function formatUrgentCallback(event, options = {}) {
         .join("\n");
     const fixed = utf8ByteLength(render("", undefined, [])) + 16;
     const room = Math.max(0, maxBytes - fixed);
-    // The explanation keeps at least half the room when incident rows compete.
     const contentShare = rows.length ? Math.floor(room / 2) : room;
     let body = source;
     let note;
@@ -367,7 +338,6 @@ export function packCallbackBatch(events, options = {}) {
             continue;
         selected.delete(index);
         if (selected.size === 0) {
-            // One row alone exceeds the budget: shrink its detail, never its counts.
             const event = events[index];
             for (const detail of [MAX_FAILURE_BYTES, 200, 0]) {
                 const text = renderBatch([event], events.length - 1, detail);
@@ -444,7 +414,6 @@ export function createCallbackBatcher(host, options = {}) {
     const schedule = (delayMs) => {
         if (timer || pending.size === 0)
             return;
-        // Some idle transitions (manual compaction) have no agent_settled event.
         const delay = deliveryMode() ? delayMs : retryMs;
         timer = setTimeout(() => {
             timer = undefined;
@@ -543,18 +512,13 @@ export function createCallbackBatcher(host, options = {}) {
         }
         const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id) => Boolean(id)) };
         try {
-            // Pi may defer the requested run while settled handlers finish, leaving
-            // isIdle() true. Permit no second handoff until a run starts.
             awaitingRun = mode === "followUp" && gated;
             await host.sendMessage({
                 customType: "background-completion-batch",
                 content: packed.text,
                 display: true,
                 ...(receiptDetails.completionEventIds.length ? { details: receiptDetails } : {}),
-            }, 
-            // Newer Pi requires triggerTurn for steering too; false only appends
-            // a custom message at the turn boundary without continuing the agent.
-            { deliverAs: mode, triggerTurn: true });
+            }, { deliverAs: mode, triggerTurn: true });
         }
         catch {
             receiptDetails.completionEventIds.length = 0;
@@ -668,8 +632,6 @@ export function createCallbackBatcher(host, options = {}) {
                 return false;
             if (!ended)
                 return flushPromise ?? false;
-            // A timer may still be completing a deferred flush. Recheck after it so
-            // the tool boundary cannot lose the pending batch to that older attempt.
             if (flushPromise)
                 await flushPromise;
             return pending.size > 0 ? api.flush() : true;
@@ -709,15 +671,12 @@ export function cancelCallbackBatch(host) {
     batcher?.setAvailability(() => false);
     batcher?.cancel();
 }
-/** Restore current branch/default mode without resetting foreground tools or receipts. */
 export function setCallbackBatchContext(host, ctx, seams = {}) {
     const batcher = bindCallbackBatcher(host, ctx);
     let mode = "hold";
     try {
         const settings = getCallbackSettings(ctx, seams);
         if (settings.source === "session") {
-            // Capture the initial default even when an override currently hides it,
-            // so navigating to an unconfigured branch cannot inherit a later save.
             try {
                 getSessionDefault(ctx, seams);
             }
@@ -734,11 +693,9 @@ export function setCallbackBatchContext(host, ctx, seams = {}) {
         try {
             ctx.ui?.notify(`Callback delivery restored to hold: ${String(error)}`, "error");
         }
-        catch { /* A failing UI must not retain the prior session's delivery mode. */ }
+        catch { }
     }
     batcher.setWhileBusy(mode);
-    // Schedule rather than await delivery inside agent_settled: its handlers are
-    // still settling the previous run, and sendMessage may start a new one.
     batcher.setAvailability(() => ctx.isIdle());
 }
 function bindCallbackBatcher(host, ctx) {
@@ -760,19 +717,6 @@ function globalState() {
 function eventKey(event) {
     return `${event.source}\u0000${event.id}\u0000${event.status}`;
 }
-/**
- * Ordinary completion identity is the run/task id, not the status wording (#624).
- *
- * The status field is a snapshot taken when a notification is enqueued (failure
- * notes, observation gaps, timing reason). Including it in the key meant a
- * not-yet-delivered run whose status changed between enqueues entered the
- * pending map twice; one flush then rendered both rows and the caller saw one
- * completion twice. Urgent events keep the status in their key: those are
- * distinct transitions (orphaned, lost, a timing wake, a failure key), not
- * restatements of a single ordinary completion. The first queued snapshot is the
- * one delivered; a later status wording for the same id is dropped rather than
- * re-queued, and the durable result stays the authority for failure detail.
- */
 function completionKey(event) {
     return `${event.source}\u0000${event.id}`;
 }
@@ -805,7 +749,7 @@ function invokeSuppressed(event, reason, at) {
     try {
         event.onSuppressed?.(reason, at);
     }
-    catch { /* best effort durable suppression */ }
+    catch { }
 }
 function isPromiseLike(value) {
     return (typeof value === "object" || typeof value === "function")

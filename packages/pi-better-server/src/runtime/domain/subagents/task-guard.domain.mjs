@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/task-guard.ts. Do not edit directly.
-/** Installed as the final inline extension by the trusted native launcher. */
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import { deniedGitOperation, worktreeDenialText } from "./worktree-feedback.domain.mjs";
 import { canonicalizePath, compileWritePolicy, describeSandboxSupport } from "./shared-sandbox-core.domain.mjs";
@@ -13,7 +12,6 @@ import { fileURLToPath } from "node:url";
 import { claimTaskToolOwner } from "./task-tool-owner.domain.mjs";
 import { installChildCodemode } from "./child-codemode.domain.mjs";
 import { OPERATION_BRIDGE_TOOL_NAMES } from "./operation-bridge-types.domain.mjs";
-/** Bridge calls run only through the fixed parent-authenticated adapter, never an arbitrary trusted package. */
 export function operationBridgeToolAllowed(policy, name, sourcePath) {
     if (!policy.operationBridge || !policy.tools.includes(name) || !OPERATION_BRIDGE_TOOL_NAMES.includes(name) || !sourcePath)
         return false;
@@ -28,12 +26,6 @@ const TRUSTED_INLINE_SOURCE = "<inline:task-sandbox>";
 function inside(root, path) {
     return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
-/**
- * A trusted extension tool is admitted only when its name AND its canonical
- * source lie inside the package root the parent recorded, and a network tool
- * only while Network access is On. Another package registering the same name
- * is refused.
- */
 export function trustedToolRefusal(policy, name, sourcePath) {
     const entry = policy.extensionTools.find((tool) => tool.name === name);
     if (!entry)
@@ -95,16 +87,11 @@ export default function taskGuard(pi, input, fatal, ownedTools = false, admitsSu
     const installBoundary = () => installTaskTools(toolApi, { controller, cwd: process.cwd(), shellPath: () => shellPath,
         diagnostics,
         trustedSources: [ownedTools ? fileURLToPath(new URL("./task-tool-owner.ts", import.meta.url)) : TRUSTED_INLINE_SOURCE],
-        // Structured command intent (#315): validated before the confined command runs.
         bashDefinition: (cwd, operations) => intentBashDefinition(cwd, operations),
         applyPatch: policy.applyPatch,
         processAccess: () => policy.permissions.processAccess ?? "off",
-        // The disposition tool performs no file or command I/O; only this inline registration is admitted.
-        // Trusted tools are admitted by name and package (ADR 0009).
         admitExtensionTool: (name, _input, sourcePath) => ((name === DISPOSITION_TOOL || (name === "codemode" && codemode)) && sourcePath === TRUSTED_INLINE_SOURCE) ||
             admitsSupervisorEvidence?.(name, sourcePath) === true || operationBridgeToolAllowed(policy, name, sourcePath) || trustedToolRefusal(policy, name, sourcePath) === undefined, });
-    // Defer owned registrations until after SDK duplicate-name diagnostics.
-    // The final session_start handler still installs and verifies them before activation.
     let boundary = ownedTools ? undefined : installBoundary();
     pi.registerTool(failureDispositionTool(() => currentCwd));
     const profile = Object.freeze({ enabled: true, ...policy.permissions });
@@ -124,9 +111,6 @@ export default function taskGuard(pi, input, fatal, ownedTools = false, admitsSu
             boundary.register(ctx.cwd);
             const builtins = policy.applyPatch ? [...TASK_BUILTINS, ...GUARDED_TASK_TOOLS] : TASK_BUILTINS;
             const known = new Set(builtins);
-            // A newer shared task sandbox may install the guarded application adapter
-            // before its name reaches this vendored builtin list. Admission still runs:
-            // assertInstalled verifies the installed schema identity and source.
             if (!known.has(RUN_APPLICATION) && pi.getAllTools().some((tool) => tool.name === RUN_APPLICATION)) {
                 known.add(RUN_APPLICATION);
             }
@@ -165,7 +149,6 @@ export default function taskGuard(pi, input, fatal, ownedTools = false, admitsSu
                 throw new Error("SDK did not activate the guarded tool set; refusing to start the task.");
             }
             pi.events.emit(SANDBOX_POLICY_CHANNEL, status);
-            // A typed lifecycle marker, never inferred from assistant prose.
             process.stdout.write(`${JSON.stringify({ type: "task_sandbox_ready", root: policy.root, tools: selected,
                 ...(trusted.length ? { trusted } : {}), ...(refused.length ? { refused } : {}) })}\n`);
         }

@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/task-policy.ts. Do not edit directly.
-/** Immutable launch contract. This file contains policy, never credentials. */
 import { realpathSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,28 +8,8 @@ import { canonicalizePath, compileWritePolicy, describeSandboxSupport } from "./
 import { createTaskScratch, ensureHarnessRuntimeDirectories, runtimeCodeRoot, writableRuntimeAlias } from "./shared-task-sandbox.domain.mjs";
 import { isCommandTimeoutSeconds } from "./permission-policy.domain.mjs";
 import { OPERATION_BRIDGE_TOOL_NAMES } from "./operation-bridge-types.domain.mjs";
-/**
- * Guarded builtin for a shell-free task: `{ executable, args, timeout? }` runs one
- * already-installed program directly, with no shell interpretation. Its executor
- * is the shared task sandbox (packages/task-sandbox).
- */
 export const RUN_APPLICATION = "run_application";
-/**
- * Built-in tool names the SDK itself provides. `--tools` and extension resolution
- * take only these; run_application and process_list are task builtins the guard
- * installs and activates itself.
- */
 export const SDK_BUILTIN_TOOLS = Object.freeze(["read", "write", "edit", "bash"]);
-/**
- * Direct-only loadouts: when the Subagents shell switch is Off, a requested bash
- * cannot run, so the parent offers the guarded run_application builtin instead.
- *
- * This is a substitution, never a restoration: a caller that excluded bash or
- * run_application keeps that exclusion (an excluded bash is simply dropped, and
- * when run_application is excluded a requested bash is dropped rather than
- * restored or replaced by a different command capability). A loadout with no
- * bash, such as a read-only one, is untouched. Shell On is untouched as well.
- */
 export function applyDirectApplicationLoadout(tools, options) {
     if (options.shell)
         return Object.freeze({ tools: Object.freeze([...tools]), substituted: false, excluded: false });
@@ -43,7 +22,6 @@ export function applyDirectApplicationLoadout(tools, options) {
                 result.push(name);
             continue;
         }
-        // An explicitly excluded bash stays excluded: no capability is substituted for it.
         if (options.excluded?.has("bash"))
             continue;
         if (options.excluded?.has(RUN_APPLICATION)) {
@@ -56,12 +34,6 @@ export function applyDirectApplicationLoadout(tools, options) {
     }
     return Object.freeze({ tools: Object.freeze(result), substituted, excluded });
 }
-/**
- * The task tools a child activates: only requested builtins that this policy
- * permits. The commands master withholds both command tools, the shell switch
- * withholds bash (the direct-application adapter remains), and Process access
- * Off withholds the fixed inventory adapter.
- */
 export function selectTaskTools(policy, builtins) {
     const known = new Set(builtins);
     const commandsOn = policy.permissions.commands !== false;
@@ -71,11 +43,6 @@ export function selectTaskTools(policy, builtins) {
         (name !== "bash" || shellOn) &&
         (name !== "process_list" || policy.permissions.processAccess === "read"));
 }
-/**
- * The Subagents default: Project files = Write & delete, Outside project = Write
- * (broad writes across home and temp, removal only where it is disposable, and
- * the fixed deny list). Matches `pi-better-sandbox`'s default Subagents column.
- */
 export const DEFAULT_TASK_PERMISSIONS = Object.freeze({
     projectFiles: "read-write", outsideProject: "write", storedCredentials: "read-write", commands: true, network: true,
     processAccess: "off", shell: true, commandTimeoutSeconds: null,
@@ -130,7 +97,6 @@ export function parseTaskPolicy(value) {
             projectFiles: p.projectFiles, outsideProject: p.outsideProject, storedCredentials: p.storedCredentials,
             commands: p.commands, network: p.network,
             processAccess: p.processAccess ?? "off",
-            // Older policies predate the shell switch and the cap: absent keeps the historical behavior.
             shell: p.shell !== false,
             commandTimeoutSeconds: isCommandTimeoutSeconds(p.commandTimeoutSeconds) ? p.commandTimeoutSeconds : null,
         }),
@@ -164,8 +130,6 @@ export function prepareTaskRuntime(options) {
     mkdirSync(controlDir, { recursive: true });
     const sdkEntry = canonicalizePath(join(PiCodingAgent.getPackageDir(), "dist", "index.js"));
     const cliPaths = ["cli.js", join("bundle", "cli.js")].map((entry) => canonicalizePath(join(PiCodingAgent.getPackageDir(), "dist", entry)));
-    // The guarded runtime invokes this SDK directly. PATH may name a managed
-    // shell launcher, so only validate a CLI when the caller explicitly pins one.
     if (options.piBin !== undefined && !cliPaths.includes(canonicalizePath(options.piBin))) {
         throw new Error("Task sandbox requires the active Pi SDK CLI; a different pi executable is on PATH.");
     }
@@ -177,8 +141,6 @@ export function prepareTaskRuntime(options) {
         denyWrite: [...new Set([
                 ...(options.capturedDenyWrite ?? []),
                 controlDir, scratch.anchor, agentDir, ...runtimeDirectories, ...(options.runtimeRoots ?? []), join(root, ".pi"),
-                // Outside project = Write does not protect git hooks or config anywhere
-                // (ADR 0008): guarding the workspace's hooks would break `git init` there.
                 ...(permissions.outsideProject === "write" ? [] : [join(root, ".git", "hooks")]), join(root, ".env"), join(root, ".env.local"),
                 runtimeCodeRoot(sdkEntry), runtimeCodeRoot(ownEntry), ...(options.extensionPaths ?? []).map(runtimeCodeRoot),
             ])],

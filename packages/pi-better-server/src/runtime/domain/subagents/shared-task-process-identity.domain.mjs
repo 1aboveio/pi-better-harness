@@ -1,12 +1,9 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-task-process-identity.ts. Do not edit directly.
-// Generated from packages/task-sandbox/process-identity.ts. Do not edit directly.
-/** Darwin-only, fixed ps identity compatibility for confined task descendants. */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, lstat, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { compileWritePolicy } from "./shared-sandbox-core.domain.mjs";
-// This is trusted implementation source, never interpolated with task input.
 const SOURCE = String.raw `
 #include <libproc.h>
 #include <sys/proc_info.h>
@@ -49,8 +46,6 @@ int main(int argc, char **argv) {
 const UNAVAILABLE = '#!/bin/sh\nprintf "%s\\n" "Sandbox process identity unavailable: trusted helper build failed; check Xcode Command Line Tools and restart the session. No unconfined ps fallback was used." >&2\nexit 126\n';
 const helpers = new Map();
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
-// The trusted host compiles fixed source, with fixed argv and a minimal env.
-// The resulting helper, not the compiler, runs as the task under Seatbelt.
 async function compile(source, output) {
     return new Promise((resolve, reject) => {
         const child = spawn("/usr/bin/clang", ["-Wall", "-Wextra", "-Werror", "-O2", source, "-o", output], {
@@ -97,8 +92,6 @@ async function build(parent) {
             await compile(source, binary);
         }
         catch {
-            // Preserve all other commands when the optional compiler is absent.
-            // Identity requests still fail explicitly, never via a broader ps.
             await rm(binary, { force: true });
             await writeFile(binary, UNAVAILABLE, { mode: 0o700, flag: "wx" });
         }
@@ -117,7 +110,6 @@ export async function processIdentityDirectory(plan) {
     if (process.platform !== "darwin" || plan.policy.permissions?.processAccess !== "read")
         return undefined;
     const parent = await realpath(dirname(plan.profilePath));
-    // The controller's control directory must be protected even with broad writes.
     const policy = compileWritePolicy(plan.policy);
     if (!policy.denyWrite.some(root => parent === root || parent.startsWith(`${root}/`))) {
         throw new Error("Sandbox process identity requires a task-write-protected control directory.");

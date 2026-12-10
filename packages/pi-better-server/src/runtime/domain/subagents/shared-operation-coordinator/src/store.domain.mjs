@@ -1,13 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/store.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/store.ts. Do not edit directly.
-/**
- * The coordinator store handle.
- *
- * One `Store` is one SQLite database. Open it once per process path, hand the
- * handle to the hosting extension, and close it on extension unload. Every call is
- * synchronous and transactional; a refusal throws `StoreError` with a typed code
- * and leaves no partial record.
- */
 import { expireWaits, overdueOperations } from "./expiry.domain.mjs";
 import { setUpgradeFence } from "./upgrade.domain.mjs";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from "./background-parent-callbacks.domain.mjs";
@@ -139,7 +130,6 @@ export function openStore(options) {
             db.close();
         }
         catch {
-            // The schema refusal is the failure worth reporting.
         }
         throw error;
     }
@@ -442,7 +432,6 @@ export function openStore(options) {
     };
     return store;
 }
-/** Identity helper re-exported for callers that compare recorded owners. */
 export function ownerDiff(a, b) {
     return describeOwnerDiff(a, b);
 }

@@ -1,26 +1,9 @@
 // Generated fixed launch domain from packages/pi-better-subagents/child-incidents.ts. Do not edit directly.
-/**
- * Child-side structured failure intent (#315), installed by the trusted task runtime.
- *
- * - `bash` accepts optional `operationId`, `attemptId`, and `expectedExitCodes`. They are
- *   validated before the command runs. A declared exit code returns a non-error result
- *   whose details carry the structured exit code; every other non-zero exit, timeout, or
- *   abort stays an ordinary tool error.
- * - `failure_disposition` lets the agent that owns an incident classify it explicitly.
- *   It validates against the same incident model the parent scanner replays, so the
- *   parent journals exactly what the child accepted and nothing else.
- */
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
-// The intent validator is shared with background tasks through the vendored failure-observations module (#325).
 import { emptyFailureState, reduceFailure, INTENT_ID_PATTERN, MAX_EXPECTED_EXIT_CODES, readCommandIntent, withoutAbsentIntent } from "./shared-failure-observations.domain.mjs";
 import { DISPOSITION_TOOL, describeOpenTargets, foldToolEnd, foldToolStart, newIncidentModel, readDispositionRequest, resolveDisposition } from "./incident-model.domain.mjs";
 const { createBashToolDefinition } = PiCodingAgent;
 import { PERMISSION_RESOURCES } from "./shared-permission-blocker.domain.mjs";
-// Each intent field also admits `null`, which means "not declared" (withoutAbsentIntent). Models send
-// optional fields as explicit null; accepting it in the schema means Pi hands execute the same raw
-// arguments the process log and session record keep, on every Pi version (0.82 rejected a null
-// before execute, 0.87 silently drops it), so the child and the parent's replay read one input.
-// `anyOf` rather than a `type` array: Pi 0.82's TypeBox compiler crashes on `["array", "null"]` + `items`.
 const nullable = (schema) => ({ anyOf: [schema, { type: "null" }] });
 const intentProperties = {
     operationId: { ...nullable({ type: "string", pattern: INTENT_ID_PATTERN }),
@@ -28,17 +11,8 @@ const intentProperties = {
     attemptId: { ...nullable({ type: "string", pattern: INTENT_ID_PATTERN }),
         description: "Optional unique id for this execution, for use as evidence in failure_disposition." },
     expectedExitCodes: { ...nullable({ type: "array", items: { type: "integer", minimum: 0, maximum: 255 }, minItems: 1, maxItems: MAX_EXPECTED_EXIT_CODES }),
-        // Distinctness is enforced by readCommandIntent, not `uniqueItems`: OpenAI rejects that keyword
-        // in function schemas, which failed every confined child's first request.
         description: "Optional distinct non-zero exit codes that are intentional for this command (for example [1] for an rg/grep no-match or git diff --exit-code probe). 0 is allowed and ignored: exit 0 is already success. Declared before the command runs; the final shell exit code is what is classified." },
 };
-/**
- * Every tool call the child session has recorded, in append order, across all branches (#325).
- * The parent scans the child's whole process log, not one session branch, so the child reads the
- * whole session too: after a branch switch or compaction the two views still agree. Session
- * entries are a superset of the log's tool starts (an assistant message is recorded before its
- * tools run), so a reuse the parent sees is always one the child also saw and refused.
- */
 function sessionToolCalls(ctx) {
     const manager = ctx?.sessionManager;
     const branch = (manager?.getEntries?.() ?? manager?.getBranch?.() ?? []);
@@ -65,7 +39,6 @@ function sessionToolCalls(ctx) {
     flush();
     return rows;
 }
-/** Rebuild the child's view of its own incidents from the durable session record (every branch). */
 export function childIncidentView(ctx, cwd) {
     let state = emptyFailureState();
     let at = 0;
@@ -84,7 +57,6 @@ export function childIncidentView(ctx, cwd) {
     }
     return { model, state };
 }
-/** Bash with structured intent, delegating execution to the given operations. */
 export function intentBashDefinition(cwd, operations) {
     const base = createBashToolDefinition(cwd, { operations });
     const parameters = { ...base.parameters, properties: { ...base.parameters.properties, ...intentProperties } };

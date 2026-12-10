@@ -1,17 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/validate.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/validate.ts. Do not edit directly.
-/**
- * Input validation for the coordinator store.
- *
- * Two rules matter for durability:
- *
- * 1. Stored strings are bounded and single-line by default. Explicit message
- *    fields can preserve line breaks for delivery.
- * 2. Credential material is refused instead of stored. The API has no field for
- *    a token, key or environment value; these checks close the free-text and
- *    reference channels (`continuationNote`, `reason`, `summary`, `authorityRef`)
- *    that a caller could otherwise use to persist a secret.
- */
 import { isAbsolute } from "node:path";
 import { StoreError } from "./errors.domain.mjs";
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,199}$/;
@@ -54,10 +41,6 @@ const EVIDENCE_KINDS = [
     "artifact",
 ];
 const IDENTIFIER_FIELD = /^[A-Za-z][A-Za-z0-9._-]*$/;
-/**
- * High-confidence secret shapes. Prose notes stay usable; only material that is
- * unambiguously a credential is refused, with the field named in the message.
- */
 const SECRET_PATTERNS = [
     { label: "a private key block", pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
     { label: "a bearer token", pattern: /\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/i },
@@ -66,8 +49,6 @@ const SECRET_PATTERNS = [
     { label: "a JSON web token", pattern: /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\./ },
     {
         label: "an environment assignment",
-        // Only a name that actually denotes credential material. Generic
-        // `NAME=value` evidence (for example `HTTP_STATUS=500`) stays usable.
         pattern: /(?:^|[\s;,(])(?:[A-Za-z0-9]+[_-])*(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|AUTH[_-]?KEY|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY)(?:[_-][A-Za-z0-9]+)*\s*[=:]\s*\S+/i,
     },
     {
@@ -85,7 +66,6 @@ function assertPlainString(field, value, max, multiline = false) {
         fail(field, "must not be empty");
     if (value.length > max)
         fail(field, `must be at most ${max} characters`);
-    // eslint-disable-next-line no-control-regex
     const controls = multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/;
     if (controls.test(value))
         fail(field, multiline ? "must not contain control characters" : "must be a single line without control characters");
@@ -95,21 +75,17 @@ function assertPlainString(field, value, max, multiline = false) {
     }
     return value;
 }
-/** Bounded, single-line, secret-free text for notes, reasons and summaries. */
 export function requireText(field, value, max) {
     return assertPlainString(field, value, max).trim();
 }
-/** Keep the exact whitespace of bounded text that the operator reviews and sends. */
 export function requireMessageText(field, value, max) {
     const text = assertPlainString(field, value, max, true);
     if (!text.trim())
         fail(field, "must not be blank");
-    // SQLite would replace a lone surrogate, changing the approved message.
     if (/[\uD800-\uDFFF]/u.test(text))
         fail(field, "must be well-formed Unicode");
     return text;
 }
-/** Optional free text: `undefined`, `null` and `""` are recorded as null. */
 export function optionalText(field, value, max) {
     if (value === undefined || value === null)
         return null;
@@ -119,7 +95,6 @@ export function optionalText(field, value, max) {
         return null;
     return assertPlainString(field, value, max).trim();
 }
-/** Identifier-shaped string (session ids, task ids, operation ids, tokens). */
 export function requireId(field, value) {
     if (typeof value !== "string")
         fail(field, "must be a string");
@@ -135,7 +110,6 @@ export function requireId(field, value) {
     }
     return value;
 }
-/** Filesystem path for the store itself. Absolute or `:memory:`. */
 export function requirePath(field, value) {
     if (typeof value !== "string")
         fail(field, "must be a string");
@@ -145,7 +119,6 @@ export function requirePath(field, value) {
         fail(field, "must not be empty");
     if (value.length > 4096)
         fail(field, "must be at most 4096 characters");
-    // eslint-disable-next-line no-control-regex
     if (/[\u0000-\u001f\u007f]/.test(value))
         fail(field, "must not contain control characters");
     for (const { label, pattern } of SECRET_PATTERNS) {
@@ -154,10 +127,8 @@ export function requirePath(field, value) {
     }
     return value;
 }
-/** Workspace binding: an absolute path that may contain spaces. */
 export function requireWorkspace(value) {
     const workspace = assertPlainString("owner.workspace", value, TEXT_LIMITS.workspace).trim();
-    // Platform-aware: a Windows workspace is "C:\...", which never starts with "/".
     if (!isAbsolute(workspace))
         fail("owner.workspace", "must be an absolute path");
     return workspace;
@@ -179,7 +150,6 @@ export function requireEnum(field, value, allowed) {
         fail(field, `must be one of ${allowed.join(", ")}`);
     return value;
 }
-/** Counters are non-negative integers; SQLite stores them as INTEGER. */
 export function requireCounter(field, value) {
     if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
         fail(field, "must be a non-negative integer");
@@ -196,7 +166,6 @@ export function requireBoolean(field, value) {
         fail(field, "must be a boolean");
     return value;
 }
-/** Normalised owner identity. Branch and goal bindings are optional but stable. */
 export function normalizeOwner(field, value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
         fail(field, "must be an object");
@@ -225,11 +194,9 @@ export function requireObserver(field, value) {
         fail(`${field}.kind`, "must be an identifier");
     return { kind, version };
 }
-/** Stable key for one owner identity; the wait uniqueness index uses the same parts. */
 export function ownerKey(owner) {
     return [owner.kind, owner.sessionId, owner.branchId ?? ""].join("\u0000");
 }
-/** Full identity comparison, including the workspace and goal bindings. */
 export function sameOwner(a, b) {
     return a.kind === b.kind
         && a.sessionId === b.sessionId

@@ -7,7 +7,6 @@ import { inspectGitWorkspace, isIgnoredGitSubdirectory, syncGitRemotes } from ".
 import { restoreTree, snapshotTree, verifyTree } from "./workspace-files.domain.mjs";
 import { durableSubagentRoot, sharedSubagentStorage } from "./session-store.domain.mjs";
 import { taskWorkspaceDir } from "./registry.domain.mjs";
-// Every mutating git command uses an argv array. Restoring a checkout cannot run a post-checkout hook.
 function git(cwd, args, input) {
     return execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
         cwd,
@@ -45,7 +44,7 @@ export function workspaceChoice(source, owner, mode, tools, exclude) {
         .some((t) => ["write", "edit", "apply_patch", "multi_edit"].includes(t.trim()) && !disabled.has(t.trim())))
         return;
     if (!existsSync(source))
-        return; // The normal launcher reports a missing cwd.
+        return;
     let ancestor = realpathSync(source);
     while (!existsSync(join(ancestor, ".git"))) {
         const parent = dirname(ancestor);
@@ -86,7 +85,6 @@ export function createIsolatedWorkspace(w, reserved = false) {
     if (w.mode === "worktree")
         addLinked(w.source, root, w.base);
     else {
-        // Local source preserves unpublished commits and works offline. Separate objects protect the source from worker writes.
         git(w.source, ["clone", "--local", "--no-hardlinks", "--no-checkout", "--", w.source, root]);
         git(root, ["checkout", "--detach", w.base]);
         syncGitRemotes(w.source, root);
@@ -109,9 +107,6 @@ export function createIsolatedWorkspace(w, reserved = false) {
         throw new Error("Invalid workspace directory: " + cwd);
     return cwd;
 }
-// Move the intact checkout out of the canonical path before recursively removing it.
-// After a crash, admission and cleanup finish the same registered move and can restore
-// the verified copy without ever mistaking half a checkout for a live workspace.
 function finishRetirement(w) {
     const retired = paths(w).root + "-retired";
     if (!existsSync(retired))
@@ -192,7 +187,6 @@ function currentWorkspace(w) {
     if (!existsSync(join(record, "handoff")))
         return w;
     readCheckpoint(w);
-    // The marker precedes removal. A crash can leave the verified original in place.
     if (existsSync(root) && lstatSync(join(root, ".git")).isFile())
         return { ...w, mode: "worktree" };
     return { ...w, mode: "clone" };
@@ -216,18 +210,14 @@ function materializeClone(target, cp, store) {
     verifyTree(target, cp.files);
     const gitDir = join(target, ".git");
     if (cp.privateGit) {
-        // The linked checkout has its own HEAD and index. Prefer its per-worktree
-        // records over similarly named entries in the main worktree.
         const merged = new Map(cp.git.map((entry) => [entry.name, entry]));
         for (const entry of cp.privateGit)
             merged.set(entry.name, entry);
         const entries = [...merged.values()].sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
         restoreTree(gitDir, store, entries);
-        // verifyTree compares depth-first order. Verify the two inventories by name.
         const actual = snapshotTree(gitDir).sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
         if (JSON.stringify(actual) !== JSON.stringify(entries))
             throw new Error("Recovered Git metadata failed verification");
-        // A linked checkout may belong to a bare parent. The exported checkout owns its new working directory.
         git(target, ["config", "--file", join(gitDir, "config"), "core.bare", "false"]);
     }
     else {
@@ -239,8 +229,6 @@ function materializeClone(target, cp, store) {
         throw new Error("Recovered checkout refers to external Git metadata");
 }
 function checkIndependentHistory(proof, head, packPath) {
-    // Only inspect Git's object graph. Repository config, hooks and global config
-    // are not inputs to verification and must not run helpers on the worker's behalf.
     const config = join(proof, ".git", "config"), original = join(dirname(proof), "verification-config");
     renameSync(config, original);
     try {
@@ -309,7 +297,6 @@ function checkpoint(w, attempt) {
     const files = snapshotTree(root, store, withoutGit);
     if (files.some((e) => e.name.endsWith("/.git") && e.type !== "directory"))
         throw new Error("Nested worktree requires retaining " + root);
-    // Never archive another checkout's index, HEAD, in-progress operation, or registration.
     const commonGit = linked
         ? new Set([...readdirSync(info.commonGitDir).filter((name) => !sharedGitEntries.has(name)), "logs/HEAD"])
         : undefined;
@@ -368,8 +355,6 @@ export function reclaimWorkspace(original, attempt = original.owner) {
         finishRetirement(readCheckpoint(original).cp.workspace);
     const w = currentWorkspace(original);
     const { root, record } = paths(w);
-    // A continuation froze the previous attempt before accepting the next writer.
-    // Only an attempt without such a frozen result can own the remaining checkout.
     if (existsSync(attemptFile(record, attempt))) {
         readCheckpoint(w, attempt);
         if (!existsSync(root))
@@ -405,7 +390,6 @@ function finishPendingRestore(w) {
     rmSync(staging, { recursive: true, force: true });
     rmSync(marker);
 }
-// Called under the conversation lease, after confirming that the previous writer is gone.
 export function restoreWorkspace(original, inClone = false, prior = original.owner) {
     finishPendingRestore(original);
     if (existsSync(paths(original).root + "-retired"))
@@ -432,7 +416,6 @@ export function restoreWorkspace(original, inClone = false, prior = original.own
             renameSync(target, root);
         }
         else {
-            // Let Git enforce branch occupancy. The saved private HEAD and index replace the temporary checkout.
             if (cp.branch && value(w.source, ["rev-parse", "--verify", "refs/heads/" + cp.branch]) !== cp.head)
                 throw new Error("Worktree branch moved. The saved checkout is available in Clone.");
             git(w.source, [
@@ -456,8 +439,6 @@ export function restoreWorkspace(original, inClone = false, prior = original.own
                 git(target, verify);
             }
             catch {
-                // A detached commit or staged blob can be pruned while its checkout is reclaimed.
-                // Reintroduce its verified objects without updating any source branch or Git configuration.
                 const proof = join(staging, "proof");
                 const packPath = join(staging, "saved.pack");
                 materializeClone(proof, cp, store);
@@ -496,7 +477,6 @@ export function exportWorkspace(w, attempt, destination) {
     if (existsSync(dest))
         throw new Error("Choose a new destination directory.");
     const { cp } = readCheckpoint(w, attempt);
-    // Reserve the destination exclusively. A failed export has no effect on the saved copy.
     mkdirSync(dest, { mode: 0o700 });
     try {
         materializeClone(dest, cp, paths(w).store);

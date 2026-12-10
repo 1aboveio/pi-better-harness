@@ -4,8 +4,6 @@ import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-setti
 import { createRenderScheduler } from "./shared-render-scheduler.domain.mjs";
 import { setNavigatorPanel } from "./shared-navigator-panels.domain.mjs";
 export default function navigatorExtension() {
-    // Internal shared package. Pi may scan its symlink in the extension directory
-    // for sibling relative imports; loading it directly should be harmless.
 }
 export function getNavigatorView() { return state().view ?? "flatten"; }
 export function loadNavigatorView() {
@@ -19,7 +17,6 @@ export function setNavigatorView(value) {
     state().view = value;
     refreshBackgroundWorkNavigator();
 }
-/** UI time is independent of worker time; repeated refreshes never renew it. */
 export function createTerminalRowRetention(retentionMs = 30_000) {
     const held = new Map();
     const dismissed = new Set();
@@ -62,7 +59,6 @@ export function createTerminalRowRetention(retentionMs = 30_000) {
         },
     };
 }
-/** A frontend-only diagnostic, never an execution record or authority to retry. */
 export async function observeNavigatorLaunch(ctx, providerId, key, name, launch) {
     const scope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
     const report = (error) => {
@@ -75,7 +71,6 @@ export async function observeNavigatorLaunch(ctx, providerId, key, name, launch)
         const identity = rowKey(providerId, id);
         failures.set(identity, { providerId, id, name, status: "failed", statusTone: "failed", kind: "launch-error", elapsed: "", primary,
             secondary: "Launch failed or was not confirmed; inspect before retrying.", sortStartedAt: Date.now() });
-        // Diagnostics are session-local and bounded, including expired tombstones.
         if (failures.size > 128)
             failures.delete(failures.keys().next().value);
         refreshBackgroundWorkNavigator();
@@ -123,7 +118,7 @@ export function registerBackgroundWorkProvider(provider) {
         try {
             previousUnsub();
         }
-        catch { /* ignore */ }
+        catch { }
     }
     s.providers.set(provider.id, provider);
     if (typeof provider.onVisibleChanged === "function") {
@@ -138,7 +133,6 @@ export function registerBackgroundWorkProvider(provider) {
         s.unsubscribers.delete(provider.id);
     }
     refreshBackgroundWorkNavigator();
-    // A stale factory must not unregister its replacement from another cached module.
     return () => {
         if (state().registrationTokens?.get(provider.id) === token)
             unregisterBackgroundWorkProvider(provider.id);
@@ -151,7 +145,7 @@ export function unregisterBackgroundWorkProvider(id) {
         try {
             unsub();
         }
-        catch { /* ignore */ }
+        catch { }
     }
     s.unsubscribers.delete(id);
     s.providers.delete(id);
@@ -169,7 +163,6 @@ export function isNavigatorUiAvailable(ctx) {
     }
 }
 export function navigatorFooterHint(_count) {
-    // Retain the compatibility helper without publishing a badge.
     return null;
 }
 export function applyNavigatorFooter(ui, count) {
@@ -227,7 +220,7 @@ export function ensureBackgroundWorkNavigator(ctx, deps, owner) {
     try {
         setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined);
     }
-    catch { /* ignore */ }
+    catch { }
     s.mainListWidgetInstalled = false;
     s.mainListRequestRender = undefined;
     s.mainListRows = undefined;
@@ -241,24 +234,20 @@ export function ensureBackgroundWorkNavigator(ctx, deps, owner) {
 export function disposeBackgroundWorkNavigator(ctx, owner) {
     const s = state();
     if (owner !== undefined) {
-        // Only the factory that installed the current navigator may dispose it.
         if (s.uiOwner !== owner)
             return;
     }
     else if (s.uiOwner !== undefined) {
-        // Ownership is never inferred: an omitted owner must not clear a navigator
-        // another cached factory (or a headless child) owns.
         return;
     }
     else if (ctx !== undefined) {
-        // Unowned navigators stay releasable by a live, matching UI context.
         if (!isNavigatorUiAvailable(ctx) || (s.uiCtx && ctx.ui !== s.uiCtx.ui))
             return;
     }
     try {
         s.dispose?.();
     }
-    catch { /* ignore */ }
+    catch { }
     s.dispose = undefined;
     s.overlay = undefined;
     stopMainListWidget();
@@ -272,7 +261,7 @@ export function disposeBackgroundWorkNavigator(ctx, owner) {
         try {
             setNavigatorPanel(activeCtx, MAIN_LIST_WIDGET_KEY, undefined);
         }
-        catch { /* ignore */ }
+        catch { }
     }
     s.lastHint = undefined;
     s.lastMainListLines = undefined;
@@ -296,7 +285,7 @@ export function refreshBackgroundWorkNavigator(ctx) {
         refreshMainListWidget();
         s.overlay?.refreshDetail();
     }
-    catch { /* ignore */ }
+    catch { }
 }
 function providers() {
     return [...state().providers.values()].sort((a, b) => a.priority - b.priority || a.label.localeCompare(b.label));
@@ -339,7 +328,6 @@ function refreshMainListWidget() {
         return next === undefined ? row.expiresAt : Math.min(next, row.expiresAt);
     }, undefined);
     if (rows.length) {
-        // External writers cannot notify this host. Refresh independently of paint frequency.
         s.mainListDeadlineScheduler?.schedule(Math.min(MAIN_LIST_REFRESH_MS, nextExpiry === undefined ? Infinity : nextExpiry - now));
     }
     syncMainListSelection(rows);
@@ -361,7 +349,7 @@ function refreshMainListWidget() {
         try {
             setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined);
         }
-        catch { /* ignore */ }
+        catch { }
         s.mainListWidgetInstalled = false;
         s.mainListRequestRender = undefined;
         s.lastMainListSignature = undefined;
@@ -372,13 +360,13 @@ function refreshMainListWidget() {
             setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, (tui, theme, layout) => createMainListWidget(tui, theme, deps, layout), { placement: "aboveEditor" });
             s.mainListWidgetInstalled = true;
         }
-        catch { /* ignore */ }
+        catch { }
     }
     if (changed) {
         try {
             s.mainListRequestRender?.();
         }
-        catch { /* ignore */ }
+        catch { }
     }
 }
 function themeFg(ctx) {
@@ -394,7 +382,6 @@ function highlightPointerTarget(theme, line, width) {
     const colors = theme;
     const padded = line + " ".repeat(Math.max(0, width - piVisibleWidth(line)));
     const shaded = colors?.bg?.("selectedBg", padded);
-    // Pi's terminal theme can map the selected background to the default background.
     if (shaded && !shaded.startsWith("\x1b[49m"))
         return shaded;
     return colors?.inverse?.(padded) ?? themeFgFromTheme(theme)("accent", padded);
@@ -434,8 +421,6 @@ function toolStyleSwitch(width, compact, theme, hovered) {
     const size = piVisibleWidth(label);
     return { start: width - size, text: hovered ? highlightPointerTarget(theme, label, size) : label };
 }
-// Fullscreen Pi sends a move only to its destination component. Observe the
-// viewport dispatch while a Navigator target is highlighted to detect an exit.
 const HOVER_WATCH = Symbol.for("pi-better-harness.navigator.hover-watch");
 function watchPointerExit(host, leave) {
     const existing = host[HOVER_WATCH];
@@ -464,7 +449,6 @@ function watchPointerExit(host, leave) {
             return dispatch.call(this, data);
         }
         finally {
-            // The destination reclaims the watch in handleMouse if still hovered.
             if (watch.leave !== previous)
                 previous();
             watch.stop();
@@ -527,7 +511,6 @@ function createPointerNavigation(host, targetAt, activate) {
 function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: () => Infinity }) {
     const requestRender = () => tui.requestRender?.();
     state().mainListRequestRender = requestRender;
-    // navigatorId per rendered line, so a pointer row resolves by structure, never by row text.
     let lineOwners = [];
     let lineWidth = MAIN_LIST_FALLBACK_WIDTH;
     let layoutWidth = lineWidth;
@@ -584,7 +567,6 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
             }
             lineWidth = renderWidth(width);
             layoutWidth = lineWidth;
-            // The leading gap line belongs to the widget too, so its slot stays ownerless.
             let rawLines = rows.length ? ["", ...layout.lines] : layout.lines;
             lineOwners = rows.length ? [undefined, ...layout.owners] : layout.owners;
             const budget = Math.max(0, Math.floor(panelLayout.availableRows()));
@@ -593,7 +575,6 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
                 const count = Math.max(0, budget - 1);
                 const start = selected >= 0 ? Math.max(0, Math.min(selected - Math.floor(count / 2), rawLines.length - count)) : 2;
                 rawLines = rawLines.slice(start, start + count);
-                // The summary owns the layout switch in the clipped viewport.
                 lineOwners = lineOwners.slice(start, start + count).map(id => id === VIEW_TARGET ? undefined : id);
                 const visible = new Set(lineOwners.filter(Boolean));
                 if (budget > 0) {
@@ -706,7 +687,6 @@ function listRows(now = Date.now()) {
     const conversations = mergeAgentAttempts(rows);
     return getNavigatorView() === "tree" ? treeRows(conversations) : conversations;
 }
-/** A resumed execution is still the same agent in either layout. */
 export function mergeAgentAttempts(rows) {
     const latest = new Map();
     for (const row of rows) {
@@ -719,7 +699,6 @@ export function mergeAgentAttempts(rows) {
     }
     return rows.filter(row => row.providerId !== "subagents" || !row.agentId || latest.get(row.agentId) === row);
 }
-/** Two levels only: agents are peers, tasks attach by captured conversation. */
 export function treeRows(rows) {
     const agents = new Map();
     for (const row of rows.filter(row => row.providerId === "subagents")) {
@@ -736,7 +715,6 @@ export function treeRows(rows) {
         result.push({ ...agent, treeDepth: 0 });
         children.forEach((row, i) => { result.push({ ...row, treeDepth: 1, lastChild: i === children.length - 1 }); attached.add(row); });
     }
-    // Never hide live work when its owner's observation has not arrived yet.
     const missing = new Map();
     for (const row of tasks)
         if (!attached.has(row)) {
@@ -800,10 +778,6 @@ function unfocusMainList() {
 function buildMainListLines(rows, width, truncate, fg, options = {}) {
     return buildMainListLayout(rows, width, truncate, fg, options).lines;
 }
-/**
- * The list's lines plus the navigatorId each line shows, so pointer input maps a rendered row to its
- * stable row identity. Headers, separators and the shortcut line keep an undefined owner.
- */
 function buildMainListLayout(rows, width, truncate, fg, options = {}) {
     const lines = [];
     const owners = [];
@@ -869,7 +843,6 @@ function formatMainListRow(row, selected, fg, width) {
     const statusWidth = 2;
     const leftPrefixWidth = piVisibleWidth(prefix) + statusWidth + 1;
     const textWidth = Math.max(0, width - leftPrefixWidth - elapsedWidth - 2);
-    // Reserve a readable title when both texts are long. Each side can use the other's spare cells.
     const preferredNameWidth = Math.max(8, Math.ceil(textWidth / 3), textWidth - piVisibleWidth(summary));
     const nameWidth = Math.min(piVisibleWidth(name), textWidth, preferredNameWidth);
     const summaryWidth = textWidth - nameWidth;
@@ -997,7 +970,7 @@ function prepareDetail(navigatorId, options) {
     try {
         state().providers.get(providerId)?.prepareDetail?.(id, options);
     }
-    catch { /* observation failure retains cached detail */ }
+    catch { }
 }
 function detailFor(navigatorId, now = Date.now(), options) {
     const { providerId, id } = splitRowKey(navigatorId);
@@ -1079,8 +1052,6 @@ function wrapEditor(inner, deps) {
             const cached = methods.get(prop);
             if (cached && cached.original === value)
                 return cached.exposed;
-            // Capture the method before another editor decorator replaces it.
-            // A decorator can retain this wrapper and call it as its delegate.
             let exposed = value.bind(target);
             if (prop === "handleInput") {
                 exposed = (data) => {
@@ -1106,7 +1077,6 @@ function wrapEditor(inner, deps) {
             const restoring = cached !== undefined && value === cached.exposed;
             if (!Reflect.set(target, prop, restoring ? cached.original : value))
                 return false;
-            // Preserve replacement identity so the installing decorator can undo it.
             if (!restoring && typeof value === "function")
                 replacements.set(prop, value);
             else
@@ -1114,8 +1084,6 @@ function wrapEditor(inner, deps) {
             return true;
         },
     });
-    // Pi mounts and focuses whatever the factory returns; an extension that
-    // re-installs the editor replaces it, so this always names the live one.
     state().editorFocusTarget = proxy;
     return proxy;
 }
@@ -1127,7 +1095,6 @@ function handleMainListInput(data, deps) {
     }
     const rows = listRows();
     if (rows.length === 0) {
-        // Every row is gone, but an overlay that lost focus may still be mounted: Esc still closes it.
         if (s.overlay && deps.matchKey(data, "escape")) {
             unfocusMainList();
             dismissOverlay();
@@ -1176,12 +1143,6 @@ function handleMainListInput(data, deps) {
     }
     return false;
 }
-/**
- * Whether pi-tui has the editor our wrapper returned mounted (#332). Pi mounts whatever the factory
- * returns, so another extension's `setEditorComponent` (a foreign factory, or `undefined` for Pi's
- * default editor) unmounts it, and no key reaches our input handler after that. `undefined` means
- * the host cannot say (no `isComponentMounted`), and callers keep their earlier behaviour.
- */
 function liveEditorMounted(tui) {
     const live = state().editorFocusTarget;
     const check = tui?.isComponentMounted;
@@ -1194,7 +1155,6 @@ function liveEditorMounted(tui) {
         return undefined;
     }
 }
-/** Close a detail overlay that is still mounted while the editor has focus. */
 function dismissOverlay() {
     const s = state();
     if (!s.overlay)
@@ -1202,7 +1162,7 @@ function dismissOverlay() {
     try {
         s.dispose?.();
     }
-    catch { /* ignore */ }
+    catch { }
 }
 function handleMainListCloseKey() {
     const row = selectedMainListRow();
@@ -1228,10 +1188,6 @@ function handleMainListCloseKey() {
     s.mainListCloseArmTimer.unref?.();
     refreshMainListWidget();
 }
-/**
- * Open the shared detail overlay on the row a pointer chose. Setting the selection first keeps the
- * keyboard path identical: Enter, x and the overlay's own keys then act on the clicked row.
- */
 function openNavigatorRow(navigatorId) {
     const rows = listRows();
     if (!rows.some((row) => row.navigatorId === navigatorId))
@@ -1254,12 +1210,8 @@ function openNavigator() {
     if (rows.length === 0)
         return;
     const selectedId = selectedMainListRow()?.navigatorId ?? rows[0].navigatorId;
-    // An overlay that lost focus (another UI took it and handed it to the editor)
-    // is still mounted: switch its detail and focus it rather than stacking a
-    // second overlay over it, whose Esc would only reveal the stale one below.
     const mounted = s.overlay;
     if (mounted) {
-        // showDetail may close the overlay (and clear s.overlay); focus() is then a no-op.
         mounted.showDetail(selectedId);
         mounted.focus();
         return;
@@ -1268,7 +1220,7 @@ function openNavigator() {
         try {
             s.dispose?.();
         }
-        catch { /* ignore */ }
+        catch { }
         s.dispose = undefined;
         s.editorRenderedLastFrame = undefined;
         let disposeToken;
@@ -1281,19 +1233,12 @@ function openNavigator() {
         const opened = ctx.ui.custom((tui, theme, _keybindings, done) => {
             const component = createOverlayComponent(rows, deps, tui, theme, (value) => {
                 release();
-                // Pi restores focus to the editor that was focused when the overlay opened. If an
-                // extension re-installed the editor since, that instance is unmounted and every key
-                // would be lost; hand focus to the live editor before closing.
-                // Only an editor on screen can take focus: after another extension replaced ours, Pi already
-                // focused its replacement, and handing focus to our unmounted wrapper would swallow every key.
-                // An extension that wraps ours mounts its own component, so pi-tui does not find ours, but ours
-                // still renders and handles every key through it: that is still the live editor (#332).
                 const liveEditor = s.editorFocusTarget;
                 if (liveEditor && (liveEditorMounted(tui) !== false || s.editorRenderedLastFrame !== false)) {
                     try {
                         handle?.unfocus?.({ target: liveEditor });
                     }
-                    catch { /* ignore */ }
+                    catch { }
                 }
                 done(value);
             }, () => {
@@ -1309,7 +1254,7 @@ function openNavigator() {
                     try {
                         handle?.focus?.();
                     }
-                    catch { /* ignore */ }
+                    catch { }
                 },
             };
             s.overlay = overlayRef;
@@ -1324,12 +1269,11 @@ function openNavigator() {
         };
         void Promise.resolve(opened).then(clear, clear);
     }
-    catch { /* keep foreground usable */ }
+    catch { }
 }
 function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, initialDetailId) {
     let editorRendersSeen = state().editorRenders ?? 0;
     let sawLiveEditor = liveEditorMounted(tui) === true;
-    // The overlay only ever shows one row's detail; the rail below it is the list.
     const overlayState = { rows: initialRows, selected: 0 };
     let logTailRows = DEFAULT_LOG_TAIL_ROWS;
     const expandedSections = new Set();
@@ -1395,7 +1339,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         try {
             tui.requestRender();
         }
-        catch { /* ignore */ }
+        catch { }
     }
     const detailScheduler = createRenderScheduler(() => {
         if (closed)
@@ -1474,7 +1418,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         try {
             done(null);
         }
-        catch { /* ignore */ }
+        catch { }
     }
     function backToMain() {
         unfocusMainList();
@@ -1495,7 +1439,6 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             const nextId = neighbourCloseTarget(before, closedIdx, row.navigatorId, after);
             onClosed();
             if (!nextId) {
-                // Nothing left to show: hand the keyboard back to the editor.
                 unfocusMainList();
                 close();
                 return;
@@ -1517,11 +1460,6 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         closeArmTimer.unref?.();
         requestRender();
     }
-    /**
-     * Close when a replacement editor takes over while the sheet is open (#332).
-     * A wrapper inside another extension's editor still counts as live if it rendered since
-     * the last overlay frame. Pi renders the editor before it composites overlays.
-     */
     function closeIfEditorReplaced() {
         const renders = state().editorRenders ?? 0;
         const rendered = renders !== editorRendersSeen;
@@ -1536,7 +1474,6 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         }
         if (mounted !== false || !sawLiveEditor)
             return;
-        // Not from inside pi-tui's render pass: hiding an overlay there would change the stack it is drawing.
         queueMicrotask(() => {
             if (closed)
                 return;
@@ -1548,7 +1485,6 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     return {
         render(width) {
             closeIfEditorReplaced();
-            // The main-list refresh owns provider I/O; streaming paints reuse its snapshot.
             refreshRows(state().mainListRows ?? []);
             const rail = buildMainListLayout(overlayState.rows, width, deps.truncate, fg, {
                 selectedId: selectedRow()?.navigatorId,
@@ -1587,7 +1523,6 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             const contentTargets = fittedContent.map((_, index) => index === 1 ? BACK_TARGET : undefined);
             const allLines = [...fittedContent, ...bottomLines];
             const allTargets = [...contentTargets, ...rail.owners, ...editorLines.map(() => undefined)];
-            // Match hit targets to the same viewport clipping as the visible lines.
             const start = overlayRows === undefined ? 0 : Math.max(0, allLines.length - Math.max(1, overlayRows));
             pointerTargets = allTargets.slice(start);
             pointerWidth = renderWidth(width);
@@ -1668,9 +1603,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
                 backToMain();
             }
         },
-        /** Observation arrival updates this row without resetting selection or folded sections. */
         refreshDetail,
-        /** Show another row's detail in this overlay (the main list moved while it was unfocused). */
         showDetail(navigatorId) {
             if (closed)
                 return;
@@ -1682,7 +1615,6 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             state().mainListSelectedId = navigatorId;
             openDetail();
         },
-        /** Close the overlay (done), e.g. when the navigator is disposed. */
         dismiss() { close(); },
         invalidate() { pointer.reset(); pointerTargets = []; transcriptComponent?.invalidate(); },
         dispose() {
@@ -1695,11 +1627,6 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         },
     };
 }
-/**
- * After a confirmed close, the row whose detail the overlay shows next: the
- * nearest closable row below the closed one in the pre-close order, else the
- * nearest above it. `undefined` means nothing closable remains.
- */
 function neighbourCloseTarget(before, closedIdx, closedId, after) {
     const remaining = new Set(after.filter((row) => !row.parentRow && row.navigatorId !== closedId).map((row) => row.navigatorId));
     for (let i = closedIdx + 1; i < before.length; i += 1) {
@@ -1712,7 +1639,6 @@ function neighbourCloseTarget(before, closedIdx, closedId, after) {
         if (id && remaining.has(id))
             return id;
     }
-    // Rows that appeared since the last render.
     return after.find((row) => remaining.has(row.navigatorId))?.navigatorId;
 }
 function buildTranscriptDetailLines(detail, transcriptLines, width, truncate, fg, options = {}) {
@@ -1735,7 +1661,6 @@ function buildTranscriptDetailLines(detail, transcriptLines, width, truncate, fg
             transcriptHeader.push(`   ${dim(diagnosticRow, fg)}`);
         }
     }
-    // Metadata always renders; the transcript tail takes only the rows left over (the tail size is a cap, not a guarantee).
     lines.push(...optionalMetadata);
     if (options.maxRows !== undefined) {
         const transcriptBudget = Math.max(1, options.maxRows - lines.length - transcriptHeader.length - 1);
@@ -1775,7 +1700,7 @@ function renderEditorLines(width) {
         if (lines?.length)
             return lines;
     }
-    catch { /* use an empty editor-shaped fallback */ }
+    catch { }
     const border = "─".repeat(Math.max(1, width));
     return [border, "", border];
 }
@@ -1852,7 +1777,6 @@ function buildDetailLines(detail, width, truncate, fg, options = {}) {
         else {
             const wrapped = wrapEvidenceText(body, width - 6);
             let shown = wrapped.slice(0, tailRows);
-            // Same budget as the tail branch: the header row and the trailing blank come out of maxRows too.
             if (options.maxRows !== undefined)
                 shown = shown.slice(0, Math.max(1, options.maxRows - lines.length - 2));
             lines.push(dim(section(`${detail.evidence.label} · showing ${shown.length}/${wrapped.length} rows`, width), fg));
@@ -1868,7 +1792,6 @@ function buildDetailLines(detail, width, truncate, fg, options = {}) {
             ? wrapLogText(body, width - 6)
             : wrapEvidenceText(body, width - 6);
         let shown = tailEvidence ? wrapped.slice(-tailRows) : wrapped;
-        // Metadata above always renders; a tail that outgrows the remaining rows drops its oldest rows so the newest stay on screen (+1 for the trailing blank).
         if (tailEvidence && options.maxRows !== undefined)
             shown = shown.slice(-Math.max(1, options.maxRows - lines.length - 1));
         for (const raw of shown)
@@ -1899,8 +1822,6 @@ function applyDefaultExpandedSections(detail, expandedSections, initializedSecti
     for (const section of detail?.foldedSections ?? []) {
         if (initializedSections.has(section.id))
             continue;
-        // Details can arrive after a running row's fallback. Initialize each section
-        // on first arrival, then preserve the user's choice across observations.
         initializedSections.add(section.id);
         if (section.expandedByDefault)
             expandedSections.add(section.id);
@@ -1947,11 +1868,6 @@ function wrapEvidenceText(text, width) {
     }
     return rows.length ? rows : ["(no output yet)"];
 }
-/**
- * Wrap terminal log rows without flattening entries together. Continuations
- * retain the source indentation, and long paths/JSON tokens are hard-wrapped
- * so the final width guard never has to discard their suffix.
- */
 export function wrapLogText(text, width) {
     const max = Math.max(8, Math.floor(width));
     const rows = [];
@@ -1961,7 +1877,6 @@ export function wrapLogText(text, width) {
             continue;
         }
         const sourceIndent = source.match(/^[ \t]*/)?.[0] ?? "";
-        // Leave room for a full-width grapheme even on deeply indented log lines.
         const indent = sourceIndent.replace(/\t/g, "  ").slice(0, max - 2);
         let remaining = source.slice(sourceIndent.length);
         const contentWidth = Math.max(1, max - visibleWidth(indent));
@@ -2087,11 +2002,6 @@ function truncateVisible(value, width) {
         return str;
     return piTruncateToWidth(str, max);
 }
-/**
- * Render one provider detail with the overlay line builder and the main-list
- * row formatter. Callers must already be inside the process that registered
- * the provider. `rowLine` is null when the provider no longer lists the item.
- */
 export function renderRegisteredWorkDetail(providerId, id, width = 100) {
     const s = state();
     const deps = s.deps;

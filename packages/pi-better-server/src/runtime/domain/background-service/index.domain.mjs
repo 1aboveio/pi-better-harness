@@ -41,9 +41,6 @@ export default function backgroundTasksExtension(pi, options) {
     const registerReviewSetting = () => pi.events.emit("harness-settings:register", reviewSetting);
     let stopReviewSettings = pi.events.on("harness-settings:request", registerReviewSetting);
     registerReviewSetting();
-    // Sections on a host that renders them; text only where it renders none.
-    // Returning a prompt on modern pi would set forceSystemPrompt, and the request
-    // would then carry a snapshot, so sections published after it never arrive.
     pi.on("before_agent_start", (event) => {
         if (managedSelected() || directSelected())
             return deliverBackgroundTasksPrompt(event, directSelected() || embeddedSelected());
@@ -51,10 +48,7 @@ export default function backgroundTasksExtension(pi, options) {
     const directGoalActivity = () => directSelected() ? [...direct.records()] : undefined;
     registerBackgroundTasksGoalProvider(pi, directGoalActivity);
     navigator.ensureBackgroundTasksNavigatorProvider(pi);
-    // Subscribed at load so a sandbox extension that publishes later is heard, and
-    // asked for a snapshot in case one published before this extension existed.
     observeForegroundSandboxPolicy(pi);
-    // Registered before registerTools(pi), so this runs before running tasks are resumed.
     pi.on("session_start", async (_event, ctx) => {
         stopReviewSettings ??= pi.events.on("harness-settings:request", registerReviewSetting);
         registerReviewSetting();
@@ -67,14 +61,11 @@ export default function backgroundTasksExtension(pi, options) {
         stopReviewSettings?.();
         stopReviewSettings = undefined;
         closeBackgroundObservation(pi);
-        // /reload, session replacement, and quit load a fresh instance; stop this one's timers (#324).
         observedWaits.close();
         navigator.clearBackgroundTasksNavigatorSession();
         await direct.close(ctx);
     });
     registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, { resumeLocal: false, directLocal: direct.isLocal });
-    // Registered after registerTools so the callback batcher has its session
-    // context before a reconciled delivery can enqueue a parent notification.
     pi.on("session_start", (event, ctx) => {
         const session = startupSession = {};
         const restore = shouldRestoreWorkObservation(event, ctx.sessionManager);
@@ -96,9 +87,6 @@ export default function backgroundTasksExtension(pi, options) {
             }
         }).catch(() => { });
     });
-    // A fork or branch navigation does not restart the session, but it changes
-    // which continuation may receive a queued callback. Update the host snapshot
-    // on the same event the callback batcher uses.
     pi.on("session_tree", async (_event, ctx) => {
         direct.noteParentContext(ctx);
         observedWaits.noteParentContext(ctx);

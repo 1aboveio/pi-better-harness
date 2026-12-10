@@ -1,15 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/prompt.ts. Do not edit directly.
-/**
- * The operational prompt this package owns: how to wait, and how to launch.
- *
- * Published as a named section so pi can diff it. It exists because the tool
- * descriptions cannot carry it: a description explains one call, while the
- * failure this prevents is choosing `sleep` over a watcher in the first place.
- *
- * Instructions only. No rationale, no worked examples, and no defaults that the
- * tool schemas already state: the model has every schema in context, and repeated
- * reference just spends prefix tokens on text it can already read.
- */
 export const BACKGROUND_TASKS_SECTION = "background_tasks";
 import { EXECUTION_POLICY_TEXT, FOREGROUND_EXECUTION_POLICY_TEXT, publishExecutionPolicy, supportsPromptSections } from "./shared-execution-policy.domain.mjs";
 export const BACKGROUND_TASKS_PROMPT = [
@@ -28,21 +17,12 @@ export const BACKGROUND_TASKS_PROMPT = [
     "- Write the check so a broken check is visible; do not end it with `exit 0` or `|| true`.",
     "- Stop tasks you started for a turn-scoped purpose before finishing the turn.",
 ].join("\n");
-/** Publish the guidance into `options.sections`; assignment keeps it idempotent across turns. */
 export function publishBackgroundTasksGuidance(options, guidance = BACKGROUND_TASKS_PROMPT) {
     const target = options;
     const sections = (target.sections ??= {});
     sections[BACKGROUND_TASKS_SECTION] = guidance;
     return options;
 }
-/**
- * Deliver this package's guidance on both kinds of host.
- *
- * Modern pi renders custom sections, so publishing keeps the prompt structured
- * and lets pi diff it. Older pi (the packages declare support back to 0.84.4)
- * renders no sections at all, so publishing there would silently deliver nothing;
- * returning the text is the behaviour those hosts already had.
- */
 const DIRECT_GUIDANCE = BACKGROUND_TASKS_PROMPT
     .replace(". For a PR you just enqueued, `watch_delivery`.", ".")
     .replace("`bg_task_spawn`, then `wait_for_operations`. Do not sleep and re-read the log.", "`bg_task_spawn`, then keep Pi open for its completion callback. Inspect `bg_task_status` and the actual log evidence when notified.");
@@ -50,8 +30,6 @@ export function deliverBackgroundTasksPrompt(event, direct = false) {
     const guidance = direct ? DIRECT_GUIDANCE : BACKGROUND_TASKS_PROMPT;
     const executionPolicy = direct ? FOREGROUND_EXECUTION_POLICY_TEXT : EXECUTION_POLICY_TEXT;
     if (!supportsPromptSections(event.systemPromptOptions)) {
-        // Several packages carry the same policy, so appending blindly would print it
-        // once per publisher. The text path stays idempotent exactly as it used to be.
         const policy = event.systemPrompt.includes(executionPolicy) ? "" : `${executionPolicy}\n\n`;
         return { systemPrompt: `${event.systemPrompt}\n\n${policy}${event.systemPrompt.includes(guidance) ? "" : guidance}` };
     }

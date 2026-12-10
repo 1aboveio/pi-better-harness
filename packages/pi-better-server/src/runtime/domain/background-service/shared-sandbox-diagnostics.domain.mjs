@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-sandbox-diagnostics.ts. Do not edit directly.
-// Generated from packages/sandbox-diagnostics/index.ts. Do not edit directly.
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync, } from "node:fs";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
@@ -18,7 +17,6 @@ const BACKENDS = new Set(["macos-seatbelt", "linux-bubblewrap", "unknown", "unav
 const PLATFORMS = new Set(["aix", "android", "darwin", "freebsd", "linux", "openbsd", "sunos", "win32", "unknown"]);
 const CONTEXTS = new Set(["foreground", "worker", "background"]);
 const BASES = new Set(["policy-refusal", "os-permission-error", "agent-reported"]);
-// Do not accept arbitrary prerelease/build labels: they can contain paths or caller IDs.
 const VERSION = /^\d{1,6}(?:\.\d{1,6}){0,2}(?:-(?:alpha|beta|rc)(?:\.\d{1,6})?)?$/;
 const FP = /^[A-Za-z0-9_-]{43}$/;
 const REPORT_FIELDS = ["schema", "type", "tool", "resource", "version", "platform", "backend", "outcome", "operationFingerprint", "policyFingerprint", "idFingerprint"];
@@ -46,7 +44,6 @@ function digest(key, domain, value) {
 function authentic(key, domain, value, mac) {
     return typeof mac === "string" && FP.test(mac) && timingSafeEqual(Buffer.from(mac), Buffer.from(digest(key, domain, value)));
 }
-// Canonicalize only data, without invoking getters/toJSON or persisting any of it.
 function identity(value) {
     const seen = new Set();
     let nodes = 0;
@@ -95,7 +92,6 @@ export function diagnosticPackageVersion(manifest) {
         return "unknown";
     }
 }
-// Settings are atomically replaced by the parent. Workers must not acquire a writable settings lock.
 function relayEnabled(seams) {
     let settings;
     try {
@@ -204,8 +200,6 @@ function locked(dir, action) {
     const path = join(dir, "events.jsonl");
     const lockPath = `${path}.lock`;
     for (let attempt = 0; attempt < 500; attempt++) {
-        // A stopped synchronous writer cannot renew a lease. Never evict by age:
-        // an orphan blocks sampling until the human removes it with collectors stopped.
         try {
             mkdirSync(lockPath, { mode: 0o700 });
         }
@@ -355,7 +349,6 @@ function retain(journal, key, now) {
         if (!removed)
             return;
         journal.losses[reason]++;
-        // Recovery cannot outlive its evidence; count both discarded records.
         if (removed.outcome === "denied") {
             const recovery = journal.records.findIndex(r => r.recoveryOf === removed.fingerprint);
             if (recovery !== -1) {
@@ -373,7 +366,6 @@ function retain(journal, key, now) {
     }
     while (journal.records.length > MAX_ENTRIES)
         remove(0, "count");
-    // The full signed header and UTF-8 newlines count towards the byte limit.
     while (Buffer.byteLength(encode(journal, key)) > MAX_BYTES && journal.records.length)
         remove(0, "bytes");
     return changed;
@@ -396,11 +388,10 @@ export class SandboxDiagnostics {
     report(error) { try {
         this.options.onError?.(error);
     }
-    catch { /* Diagnostics never change tool outcomes. */ } }
+    catch { } }
     observe(input) {
         this.collect(input);
     }
-    /** Caller must gate this on parent-authored task runtime provenance, not a claim in the log. */
     observeReport(value, runIdentity) {
         try {
             if (!isDiagnosticReport(value) || typeof runIdentity !== "string" || !runIdentity || this.options.context !== "worker" || this.options.relay)
@@ -453,7 +444,6 @@ export class SandboxDiagnostics {
                 this.emit(input, tool, operation);
                 return;
             }
-            // Unrelated successes must not initialize diagnostics storage or evaluate policy.
             const dir = directory(this.options, input.outcome === "denied");
             if (!dir)
                 return;
@@ -465,7 +455,6 @@ export class SandboxDiagnostics {
                 const pruned = retain(journal, key, now);
                 const fingerprint = imported ? digest(key, "relay-event-identity", identity([imported.runIdentity, imported.value.idFingerprint])) :
                     digest(key, "event-identity", randomBytes(32).toString("hex"));
-                // Signed record identities survive parent reloads and full log rescans.
                 const duplicate = imported && journal.records.some(r => r.fingerprint === fingerprint);
                 const operationFingerprint = digest(key, "operation", operation);
                 const recovered = new Set(journal.records.flatMap(r => r.recoveryOf ? [r.recoveryOf] : []));

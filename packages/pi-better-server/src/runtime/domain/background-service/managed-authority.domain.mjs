@@ -7,10 +7,7 @@ import { readAdmissionStartToken, readProcessStartTokenFresh } from "./process-i
 const ordered = (value) => value === null || typeof value !== 'object' ? value : Array.isArray(value) ? value.map(ordered) : Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])]));
 export const backgroundDigest = (value) => createHash('sha256').update(JSON.stringify(ordered(value))).digest('hex');
 export const TASK_TIMEOUT_HELP = "Optional whole-task timeout in seconds. Command watchers default to 900 seconds when omitted; pass 0 to use the 24-hour maximum. Spawned processes also have a 24-hour maximum. When the Background tasks sandbox profile sets a command time limit, that cap applies to each actual command (and each watch check) independently: a smaller timeout_seconds still wins, and 0 does not disable the policy cap.";
-// Basalt 0.5.6 misreads an escaped dollar in nested tool schemas.
 export const JSON_PATH_ROOT_PATTERN = '^[$]';
-// Admission v1/v2 hashes the full schema. Use the published spelling of
-// equivalent patterns and timeout help so clients and servers can upgrade independently.
 const PUBLISHED_TIMEOUT_HELP = "Optional whole-task timeout in seconds. Command watchers default to 900 seconds when omitted; pass 0 to disable. Spawned processes have no default timeout. When the Background tasks sandbox profile sets a command time limit, that cap applies to each actual command (and each watch check) independently: a smaller timeout_seconds still wins, and 0 does not disable the policy cap.";
 export function backgroundParametersDigest(parameters) {
     const wire = JSON.stringify(ordered(parameters), (key, value) => {
@@ -38,13 +35,12 @@ export function canonicalSupervisorSessionFile(value) {
         if (!isBoundedAbsolutePath(canonical))
             return;
         const file = lstatSync(canonical);
-        // Pi can create group-readable transcripts. Confirmation relies on their integrity.
         const writerIsOwner = process.platform === 'win32' ? isPrivateRuntimePath(canonical, file) :
             file.uid === process.getuid?.() && !(file.mode & 0o022);
         if (file.isFile() && candidate.dev === file.dev && candidate.ino === file.ino && writerIsOwner)
             return canonical;
     }
-    catch { /* Optional evidence is unavailable. */ }
+    catch { }
 }
 export function readBackgroundAuthority(root, instance, authority, requireLive = true) {
     if (!authority || !/^[a-f0-9-]{36}$/.test(authority.id) || !/^[a-f0-9]{64}$/.test(authority.secret))

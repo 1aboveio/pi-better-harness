@@ -1,13 +1,10 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-runtime-fallback-state.ts. Do not edit directly.
-// Generated from packages/harness-settings/runtime-fallback-state.ts. Do not edit directly.
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
-/** The executable cache can be unavailable while task state and authority remain safe. */
 export async function verifyManagedFallbackState(agentDir, runtimeClient) {
     await verifySharedState(agentDir, runtimeClient);
 }
-/** Inspect a registered live owner without staging a runtime or claiming its transport. */
 export async function verifyExistingManagedOwner(agentDir, runtimeClient) {
     const { socketPathFor } = await import(new URL("socket.mjs", runtimeClient).href);
     const { inspectDaemonOwner, ownerIdentityVerified } = await import(new URL("../daemon-owner.mjs", runtimeClient).href);
@@ -15,7 +12,6 @@ export async function verifyExistingManagedOwner(agentDir, runtimeClient) {
     if (!registration)
         throw new Error("No existing runtime registration");
     const { serverDir } = registration;
-    // WorkClient verifies the actual Windows pipe handle before sending its hello.
     if (process.platform !== "win32") {
         const socket = socketPathFor(serverDir);
         const stat = lstatSync(socket);

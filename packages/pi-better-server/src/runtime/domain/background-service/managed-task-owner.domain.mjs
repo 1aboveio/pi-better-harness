@@ -7,7 +7,6 @@ import { SCHEMA_VERSION } from "./shared-operation-coordinator/src/types.domain.
 import { backgroundRequestStorageKey } from "./shared-operation-coordinator/src/background-requests.domain.mjs";
 const launchTools = new Set(['bg_task_spawn', 'bg_task_watch', 'bg_task_spawn_batch', 'bg_task']);
 const ownerToken = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-/** Find the original daemon in the receipt journal using the owning branch's exact launch key. */
 export function readManagedTaskOwner(root, workspace, sessionId, branch, taskId) {
     const refused = () => new Error('not_accepted: task belongs to another execution owner or its original Managed Background owner cannot be verified');
     const keys = new Map();
@@ -32,7 +31,6 @@ export function readManagedTaskOwner(root, workspace, sessionId, branch, taskId)
             const file = path + suffix, stat = lstatSync(file, { throwIfNoEntry: false });
             if (!stat && suffix)
                 return;
-            // Legacy POSIX coordinator files can be group-readable. They must exclude other writers.
             if (!stat?.isFile() || stat.nlink !== 1 || !(process.platform === 'win32' ? isPrivateRuntimePath(file, stat)
                 : stat.uid === process.getuid?.() && !(stat.mode & 0o022)))
                 throw refused();

@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/assignment-outcomes.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/assignment-outcomes.ts. Do not edit directly.
 import { createHash, randomUUID } from "node:crypto";
 import { StoreError } from "./errors.domain.mjs";
 import { columnText, getRow, getRows, run } from "./sqlite.domain.mjs";
@@ -84,7 +83,6 @@ export function recordAssignmentOutcome(ctx, input) {
                 throw new StoreError("wait-phase", "Success requires dependency interpretation.");
             return wait;
         });
-        // Reject omission of a known assignment wait: every dispatch path must close.
         for (const row of getRows(ctx, "SELECT wait_id, generation FROM waits WHERE owner_kind = ? AND owner_session_id = ? AND owner_workspace = ? AND json_extract(origin_json, '$.assignmentRef') = ?", owner.kind, owner.sessionId, owner.workspace, assignmentId)) {
             if (!waits.some((w) => w.waitId === row.wait_id && w.generation === row.generation))
                 throw new StoreError("validation", "Outcome omitted an assignment wait.");
@@ -102,7 +100,6 @@ export function recordAssignmentOutcome(ctx, input) {
             if (!["consumed", "cancelled"].includes(wait.phase)) {
                 run(ctx, "UPDATE waits SET dispatch_disarmed = 1, phase = 'held', phase_reason = ?, updated_at = ? WHERE wait_id = ? AND generation = ?", `assignment-terminal:${outcome}`, at, wait.waitId, wait.generation);
             }
-            // A published claim may still own a writer. Keep its lease and launch identity.
             run(ctx, "UPDATE resume_claims SET state = 'invalidated', invalidated_at = ?, reason = 'assignment-terminal' WHERE wait_id = ? AND generation = ? AND state = 'claimed'", at, wait.waitId, wait.generation);
         }
         for (const e of retained) {
@@ -120,7 +117,6 @@ export function inspectAssignmentOutcome(ctx, input) {
         return record;
     });
 }
-/** Call after reconciling the stable event ID with the recipient's durable transcript. */
 export function receiptAssignmentOutcome(ctx, input) {
     const entryId = requireId("entryId", input.entryId);
     return ctx.transaction(() => {

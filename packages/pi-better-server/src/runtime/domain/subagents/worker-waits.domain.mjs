@@ -1,30 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/worker-waits.ts. Do not edit directly.
-/**
- * Autonomous worker park/resume for Subagents.
- *
- * A supervised worker conversation may launch background operations, register an
- * all-settled wait on them, and park: its attempt completes cleanly with a
- * durable park disposition while the assignment keeps its native conversation,
- * launch recipe and saved history. When the dependency settles, the Background
- * host delivers the ready wait to this module's continuation adapter, which
- * admits exactly one continuation through the ordinary continuation launch path.
- *
- * Ownership split (ADR 0020, observed-waits design):
- *
- * - **Subagents (this module)** owns the trusted bridge host each worker child
- *   talks to, the per-run transport token, the child extension arguments,
- *   native-checkpoint validation against the trusted launch recipe, the park
- *   disposition on the run record, and resume admission/launch.
- * - **Background Tasks** owns the durable operation/wait/outbox records, the
- *   supervisor transport, permission intersection and dispatch. This module never
- *   opens that database and never imports Background code: it consumes the
- *   service object Background publishes on its versioned event channel.
- * - **Goal** controls parent execution only; assignment admission does not ask it.
- *
- * The service contract mirror below is intentionally structural: it names only
- * the members this module calls, so either package can load first and a missing
- * host reads as an unavailable capability instead of a broken import.
- */
 import { randomUUID } from "node:crypto";
 import { managedWorkerBridge } from "./managed-worker-bridge.domain.mjs";
 import { realpathSync } from "node:fs";
@@ -42,21 +16,9 @@ import { processExists } from "./spawn.domain.mjs";
 import { realProcessProbe } from "./health.domain.mjs";
 import { stopRun } from "./stop.domain.mjs";
 import { assertObservationStorage, pendingObservations, retainObservation, resolveObservation } from "./outage-observations.domain.mjs";
-// ---- Background service contract (versioned event bus) --------------------
-/**
- * Background publishes its operation service object here and answers a request
- * for it on the request channel. The shape mirrors `BackgroundOperationService`
- * in `pi-better-background-tasks/src/observed-waits.ts`; only the members this
- * module calls are declared.
- */
 export const OBSERVED_WAITS_SERVICE_CHANNEL = "pi-better-background-tasks:observed-waits-service";
 export const OBSERVED_WAITS_SERVICE_REQUEST_CHANNEL = "pi-better-background-tasks:observed-waits-service-request";
 export const OBSERVED_WAITS_SERVICE_VERSION = 2;
-/**
- * Request/reply surface Background publishes for the Subagents coordinator. It
- * carries the pieces the object service does not: run bindings for the worker's
- * captured policy, checkpoint staging, and the resume claim/publish/release fence.
- */
 export const WORKER_OPERATIONS_RPC_CHANNEL = "pi-better-background-tasks:observed-waits";
 export const WORKER_OPERATIONS_RPC_VERSION = 1;
 export class WorkerOperationsRefusal extends Error {
@@ -73,10 +35,6 @@ export class WorkerOperationsUnavailable extends Error {
         this.name = "WorkerOperationsUnavailable";
     }
 }
-/**
- * Bounded request/reply client. A missing or slow host is an explicit
- * unavailability, never an assumed success; a late reply is ignored.
- */
 export function createWorkerOperationsRpc(pi, options = {}) {
     const budgetFor = (override) => Math.max(50, Math.min(120_000, override ?? options.timeoutMs ?? 30_000));
     const call = (method, params, overrideMs) => {
@@ -126,7 +84,6 @@ export function createWorkerOperationsRpc(pi, options = {}) {
     };
     return { call };
 }
-/** Goal's admission gate; this module only asks, never decides. */
 export const OPERATION_RESUME_ADMISSION_EVENT = "pi-better-goal:operation-resume-admission";
 const serviceMirrors = new WeakMap();
 function serviceBusOf(pi) {
@@ -190,11 +147,6 @@ function mirrorOf(pi) {
     }
     return { mirror, bus };
 }
-/**
- * Resolve the Background operation service through its versioned channel. Pi's
- * bus dispatches synchronously, so a host that is already running answers before
- * this returns; `undefined` means this package runs alone (or the host closed).
- */
 export function getWorkerOperationService(pi) {
     const resolved = mirrorOf(pi);
     if (!resolved)
@@ -207,7 +159,6 @@ export function getWorkerOperationService(pi) {
     }
     return resolved.mirror.service;
 }
-/** Why the service request returned nothing, when a host refused to open. */
 export function workerOperationsUnavailableReason(pi) {
     const resolved = mirrorOf(pi);
     if (!resolved)
@@ -216,11 +167,10 @@ export function workerOperationsUnavailableReason(pi) {
         try {
             resolved.bus.emit(OBSERVED_WAITS_SERVICE_REQUEST_CHANNEL, { version: OBSERVED_WAITS_SERVICE_VERSION });
         }
-        catch { /* keep the previous reason */ }
+        catch { }
     }
     return resolved.mirror.reason;
 }
-/** Build the policy Background needs; `taskPolicy` is the immutable task launch contract. */
 export function captureWorkerPolicy(input) {
     const sandbox = input.sandbox && input.taskPolicy
         ? {
@@ -240,7 +190,6 @@ export function captureWorkerPolicy(input) {
         workspace: input.workspace,
     };
 }
-/** Refuse permission loss or widening when reconstructing a captured assignment. */
 export function assertAssignmentPermissionScope(captured, current, allowNarrowing = false) {
     if (!captured)
         throw new PreSpawnResumeError("Captured assignment permissions are missing");
@@ -276,8 +225,6 @@ export function assertAssignmentPermissionScope(captured, current, allowNarrowin
         throw new PreSpawnResumeError("Current permissions would change the captured assignment scope");
     }
 }
-// ---- child capability planning -------------------------------------------
-/** Fallback tool set for a supervised worker; user restrictions still subtract. */
 export const DEFAULT_WORKER_BRIDGE_TOOLS = [
     "bg_task_spawn",
     "bg_task_watch",
@@ -286,20 +233,6 @@ export const DEFAULT_WORKER_BRIDGE_TOOLS = [
     WAIT_OPERATIONS_TOOL,
     "acknowledge_operation_result",
 ];
-/**
- * Decide the worker's operation tools.
- *
- * - `clean` children keep their explicit no-ambient-capability loadout.
- * - An explicit `tools` allowlist only passes bridge tools the caller named.
- * - `exclude_tools` always wins.
- * - A sandboxed child is not treated differently here: its task policy enables
- *   the guarded bridge only when the fixed bridge adapter is present, and the
- *   task guard admits the tools by exact source. Withholding them here would
- *   silently disable a capability the sandbox already supports.
- * - Without any restriction, defaults get the full set; the Background host
- *   still intersects the run's captured task authority with the current profile
- *   before anything launches.
- */
 export function planWorkerBridgeTools(input) {
     const excluded = new Set(input.excluded.map((name) => name.trim()).filter(Boolean));
     const allow = new Set(input.allow.map((name) => name.trim()).filter(Boolean));
@@ -318,8 +251,6 @@ export function planWorkerBridgeTools(input) {
             withheld.push({ name, reason: "not in the launch's explicit tools list" });
             continue;
         }
-        // Background tools must be described by the production schemas the parent
-        // publishes; the bridge's own two tools carry their own contract.
         const backgroundTool = name !== WAIT_OPERATIONS_TOOL && name !== "acknowledge_operation_result";
         if (backgroundTool && input.productionSchemas && !input.productionSchemas.has(name)) {
             withheld.push({ name, reason: "the parent Background extension publishes no production schema for this tool" });
@@ -345,7 +276,6 @@ export function planWorkerBridgeTools(input) {
         capabilities,
     };
 }
-/** Production tool descriptors for bridge tools, from the parent's registrations. */
 export function resolveProductionSchemas(pi, names = DEFAULT_WORKER_BRIDGE_TOOLS) {
     const inventory = pi.getAllTools?.() ?? [];
     const schemas = new Map();
@@ -377,12 +307,6 @@ function canonical(path) {
         return path;
     }
 }
-/**
- * Default validator: the persisted point must be the trusted launch recipe's own
- * saved conversation (same directory, session id and workspace), and the captured
- * checkpoint must match the evidence the child reported. A file path plus a hash
- * the child chose is not proof.
- */
 export const recipeCheckpointEvidenceValidator = (input) => {
     const meta = readMeta(input.runId);
     const recipe = meta?.recipe;
@@ -449,15 +373,6 @@ function scopeOf(registration) {
         goalId: registration.goalId ?? null,
     };
 }
-/**
- * Trusted parent-side bridge host.
- *
- * One host per Pi process. It owns no task runner and no database: every launch,
- * observation, wait, checkpoint and interpretation call goes to the Background
- * service with the run's captured policy, and ownership is re-derived from the
- * durable store on each request (so an attempt resumed into a conversation still
- * sees the tasks that conversation launched earlier).
- */
 export function createWorkerOperationsHost(options) {
     const durable = options.managedRoot ? managedWorkerBridge(options.managedRoot) : undefined;
     const created = {};
@@ -525,9 +440,6 @@ export function createWorkerOperationsHost(options) {
             branchId: registration.branchId ?? null,
             goalId: registration.goalId ?? null,
         };
-        // The durable run binding captures the worker's task authority and the
-        // conversation identity. Every later tool call, checkpoint and resume fence
-        // is checked against it by the Background host.
         const registered = supervised ? await rpc.call("register-run", {
             runId: registration.runId,
             conversationId: registration.conversationId,
@@ -547,14 +459,9 @@ export function createWorkerOperationsHost(options) {
             try {
                 await rpc.call("release-run", { runId: registration.runId, reason: "assignment outcome capability mismatch" });
             }
-            catch { /* preserve the capability refusal */ }
+            catch { }
             throw new WorkerOperationsRefusal("service-unavailable", "Background host does not support durable assignment outcomes v1; upgrade the standalone packages together.");
         }
-        /**
-         * Ownership is re-derived from the durable store (by conversation), so an
-         * attempt resumed into this conversation still owns the tasks an earlier
-         * attempt launched. This is a transport guard; Background rechecks too.
-         */
         const ownsTask = (taskId) => {
             try {
                 return service?.ownsTask(scope, taskId) ?? false;
@@ -695,8 +602,6 @@ export function createWorkerOperationsHost(options) {
                 if (!waitId || !generation || !evidence || typeof evidence !== "object") {
                     throw new WorkerOperationsRefusal("checkpoint-invalid", "checkpoint needs wait_id, generation and evidence");
                 }
-                // Validate against the trusted recipe (session location, id and
-                // workspace) and re-capture the checkpoint from the file itself.
                 let captured;
                 try {
                     captured = await validate({
@@ -714,9 +619,6 @@ export function createWorkerOperationsHost(options) {
                 const note = waitNotes.get(`${waitId}:${generation}`);
                 assertObservationStorage();
                 const at = options.now?.() ?? Date.now();
-                // STAGED: the original writer is still alive, so the generation stays
-                // `parking`; Background records the evidence and the exit path proves
-                // writer exit before the wait can leave parking.
                 const staged = await rpc.call("checkpoint", {
                     runId: registration.runId,
                     conversationId: registration.conversationId,
@@ -817,7 +719,7 @@ export function createWorkerOperationsHost(options) {
         try {
             created.host?.unregisterRun(runId);
         }
-        catch { /* already gone */ }
+        catch { }
         if (capability.service)
             void rpc.call("release-run", { runId, reason }).catch(() => { });
     };
@@ -825,7 +727,7 @@ export function createWorkerOperationsHost(options) {
         try {
             await hosting.promise;
         }
-        catch { /* failed creation has no host to close */ }
+        catch { }
         const host = created.host;
         created.host = undefined;
         starting.promise = undefined;
@@ -852,7 +754,6 @@ export function createWorkerOperationsHost(options) {
         close,
     };
 }
-/** Environment handed to the child; the token is the only secret and is never persisted. */
 export function childEnvironment(token, endpoint, registration) {
     return {
         [OPERATIONS_ENABLED_ENV]: "1",
@@ -865,12 +766,9 @@ export function childEnvironment(token, endpoint, registration) {
         ...(registration.policy ? { [OPERATIONS_DEADLINE_AT_ENV]: String(registration.policy.deadlineAt ?? 0) } : {}),
     };
 }
-/** Writer-lease id for a parked attempt, when the continuation path holds one. */
 export function childWriterLeaseEnv(leaseId) {
     return leaseId ? { [OPERATIONS_WRITER_LEASE_ID_ENV]: leaseId } : {};
 }
-// ---- park record, disposition and post-exit finalization ------------------
-/** Phases a wait can report, mirrored into the park record. */
 export function phaseOf(phase) {
     switch (phase) {
         case "parking":
@@ -885,7 +783,6 @@ export function phaseOf(phase) {
             return "held";
     }
 }
-/** True when the recorded exit is a clean completed attempt. */
 export function isCleanParkExit(meta) {
     if (!meta)
         return false;
@@ -901,14 +798,6 @@ export function isCleanParkExit(meta) {
         return false;
     return meta.status === "completed";
 }
-/**
- * Decide the exit disposition for a run.
- *
- * A park is recognized only when the exit was clean, a durable park record
- * exists, its wait generation is still live, and the recorded checkpoint still
- * verifies against the saved conversation. A staged record (`parking`) counts:
- * the durable wait is finalized separately, after the writer exit is proven.
- */
 export function evaluateParkDisposition(input) {
     const record = readParkRecord(input.runId);
     if (!record)
@@ -943,15 +832,6 @@ export function evaluateParkDisposition(input) {
     }
     return { parked: true, record };
 }
-/**
- * The Background owner scope for a parked worker attempt.
- *
- * `record.ownerWorkspace` belongs to the FOREGROUND parent that owns the
- * assignment and is only used for resume admission. Background registered this
- * worker conversation under the WORKER's workspace (the `sandbox_dir` or clone the
- * child actually ran in), so ownership must use that; mixing the two makes every
- * post-exit operation foreign to the durable record.
- */
 export function backgroundScopeForMeta(meta, record) {
     const operations = meta.operations;
     const conversationId = operations?.conversationId ?? meta.sessionId;
@@ -967,15 +847,6 @@ export function backgroundScopeForMeta(meta, record) {
         goalId: record.ownerGoalId ?? null,
     };
 }
-/**
- * Finalize a staged park AFTER the child exited.
- *
- * Background requires three facts before a generation may leave `parking`:
- * the checkpoint was recorded (staged by the bridge while the child was alive),
- * the writer lease was released, and the original writer process is gone. This is
- * the only place that sends that proof; a missing or unproven fact holds the
- * generation instead of claiming a park.
- */
 export async function finalizeWorkerParkAfterExit(input) {
     const meta = readMeta(input.runId);
     const record = readParkRecord(input.runId);
@@ -1002,9 +873,6 @@ export async function finalizeWorkerParkAfterExit(input) {
     const scope = backgroundScopeForMeta(meta, record);
     if (!scope)
         return hold("this run records no conversation workspace for its park wait");
-    // A restart has no exit observation. The staged checkpoint plus a proven-dead
-    // writer is the strongest available evidence; an unknown exit code alone is
-    // never treated as success, but it does not strand a finished attempt either.
     const writerGone = input.writerPidGone ?? !processExists(meta.pid);
     const cleanExit = isCleanParkExit(meta) || (input.interrupted === true && writerGone);
     const disposition = evaluateParkDisposition({ runId: input.runId, cleanExit });
@@ -1055,15 +923,8 @@ export async function finalizeWorkerParkAfterExit(input) {
         return hold(`the Background host refused the park checkpoint: ${reasonOf(error)}`);
     }
 }
-/** Read-only mirror of Goal's public session-entry shape (no Goal import). */
 const GOAL_SESSION_ENTRY = "pi-better-goal";
 const LEGACY_GOAL_SESSION_ENTRY = "pi-codex-goal";
-/**
- * Current Goal binding for a foreground context, or null when no goal is
- * recorded. Only the id is read: status, holds and workflow gates stay Goal's
- * decision, answered through the admission event. An unreadable branch yields
- * `null`, so admission refuses instead of resuming against a guessed goal.
- */
 export function readGoalBinding(ctx) {
     if (!ctx)
         return { goalId: null, branchId: null };
@@ -1092,7 +953,6 @@ export function readGoalBinding(ctx) {
         return { goalId: null, branchId: null };
     }
 }
-/** True when the recorded branch anchor is still on the current branch. */
 export function branchContains(ctx, anchor) {
     try {
         return ctx.sessionManager.getBranch().some((entry) => entry.id === anchor);
@@ -1101,7 +961,6 @@ export function branchContains(ctx, anchor) {
         return false;
     }
 }
-/** Owner binding recorded at launch for a foreground context. */
 export function ownerBindingFromContext(ctx) {
     const { goalId, branchId } = readGoalBinding(ctx);
     let sessionId;
@@ -1113,10 +972,6 @@ export function ownerBindingFromContext(ctx) {
     }
     return { sessionId, workspace: ctx.cwd, branchId, goalId };
 }
-/**
- * Legacy parent Goal admission helper. Delegated assignments do not call this.
- * The owner binding is the one captured when the worker parked.
- */
 export async function requestResumeAdmission(pi, owner, options = {}) {
     const bus = serviceBusOf(pi);
     if (!bus) {
@@ -1194,7 +1049,6 @@ function parkedEntry(meta, record) {
         record,
     };
 }
-/** Parked runs whose wait can still resume (including held ones). */
 export function parkedWaits() {
     return listPendingParkedRuns().map(meta => parkedEntry(meta, meta.park));
 }
@@ -1203,7 +1057,6 @@ export function parkedWaitForRun(runId) {
     const record = meta && readParkRecord(runId);
     return meta && record && isPendingPark(record) ? parkedEntry(meta, record) : null;
 }
-/** A parked attempt's record for one wait generation, in any phase. */
 export async function parkedWaitByGeneration(waitId, generation) {
     for await (const { meta, record } of scanParkRecords()) {
         if (record.waitId !== waitId || record.generation !== generation)
@@ -1212,16 +1065,10 @@ export async function parkedWaitByGeneration(waitId, generation) {
     }
     return null;
 }
-/** Refusal text for a manual continuation of a conversation parked on a wait. */
 export function manualResumeRefusal(parked) {
     return `Cannot continue ${parked.runId} manually: it is parked on wait ${parked.waitId} generation ${parked.generation} (${parked.phase}) and will resume automatically when its dependency settles. ` +
         `To take over, run subagent_stop ${parked.runId} first; that cancels the pending automatic resume.`;
 }
-/**
- * Default owner-checked stopper: only a child this parent spawned, whose recorded
- * publication token matches, may be stopped. Anything else is reported as
- * `foreign` so no pid is signalled on a guess.
- */
 export function createOwnedAttemptStopper(options = {}) {
     const parentPid = options.parentPid ?? process.pid;
     const stop = options.stop ?? ((attemptId) => stopRun(attemptId));
@@ -1237,40 +1084,23 @@ export function createOwnedAttemptStopper(options = {}) {
         return outcome.action === "stopped" || outcome.action === "finalized" ? "stopped" : "aborted";
     };
 }
-/**
- * A continuation refused before any child could exist (planning, capacity,
- * current permission admission, writer lease). The launcher throws this only for
- * a proven pre-spawn failure; anything else is ambiguous and is held.
- */
 export class PreSpawnResumeError extends Error {
     constructor(message) {
         super(message);
         this.name = "PreSpawnResumeError";
     }
 }
-/**
- * Release one child: the synchronous dispatch guard runs with no await (and no
- * other code) between it and the spawn, so nothing can slip in after the guard.
- */
 export function releaseChild(guard, spawn) {
     if (typeof guard === "function")
         guard();
     return spawn();
 }
-/** A proven pre-spawn refusal from the final dispatch fence. */
 export class FinalDispatchRefusal extends PreSpawnResumeError {
     constructor(message) {
         super(message);
         this.name = "FinalDispatchRefusal";
     }
 }
-/**
- * Final dispatch fence.
- *
- * Final dispatch checks the compatible host, captured permission scope, durable
- * claim, cancellation epoch, launch identity and capacity. Parent Goal, session
- * and branch changes do not revoke an existing assignment.
- */
 export async function assertFinalResumeDispatch(input) {
     const refusal = (message) => {
         throw new FinalDispatchRefusal(message);
@@ -1286,15 +1116,6 @@ export async function assertFinalResumeDispatch(input) {
             refusal("The Background host does not support assignment-local continuation");
         }
     };
-    /**
-     * The only durable confirmation that matters at release time.
-     *
-     * `listWorkerWaits` is synchronous, so it runs after every await and directly
-     * before the spawn with no window for cancellation, a claim change or a parent
-     * switch to hide inside. The store enforces one active claim per generation, and
-     * the async part above already replayed `publish-resume` with the exact token,
-     * so phase + cancellation epoch identify this publication.
-     */
     const durableGuard = () => {
         const service = input.service();
         if (!service)
@@ -1330,11 +1151,8 @@ export async function assertFinalResumeDispatch(input) {
         }
         durableGuard();
         input.extraCheck?.();
-        // Identity can only change synchronously through this process, so one final
-        // read after the durable check closes the guard.
         assertIdentity("release");
     };
-    // Synchronous identity and captured policy first: cheap and fail-closed.
     assertIdentity("preparation");
     if (!input.permissionsUnchanged()) {
         refusal("The worker's permissions changed while the resume was being prepared; the continuation was not started");
@@ -1342,7 +1160,6 @@ export async function assertFinalResumeDispatch(input) {
     if (!input.capacityAvailable()) {
         refusal("Capacity changed while the resume was being prepared; the continuation was not started");
     }
-    // Durable claim, phase and cancellation epoch (async pre-check).
     const snapshot = await input.rpc.call("wait-snapshot", {
         waitId: input.park.waitId,
         generation: input.park.generation,
@@ -1357,8 +1174,6 @@ export async function assertFinalResumeDispatch(input) {
     if (!active || active.state !== "published" || active.attemptId !== input.claim.attemptId) {
         refusal("The published resume claim no longer names this attempt; the continuation was not started");
     }
-    // Exact launch token: replaying the publication is idempotent only for the
-    // same (claim, token, attempt, launch token) tuple.
     await input.rpc.call("publish-resume", {
         runId: input.park.runId,
         waitId: input.park.waitId,
@@ -1368,22 +1183,9 @@ export async function assertFinalResumeDispatch(input) {
         attemptId: input.claim.attemptId,
         launchToken: input.claim.launchToken,
     });
-    // Parent workflow state is provenance, not assignment authority.
-    // Validate the synchronous guard once here (so the returned guard is known to
-    // hold after the last await) and hand it back for the release point.
     guard();
     return guard;
 }
-/**
- * One resume at a time, through the existing continuation launch path.
- *
- * Order is fixed: capacity is reserved with the ordinary gate, captured assignment
- * scope is restored, the durable wait is
- * re-read, the attempt id/token are written to the park record, and only then is
- * a child spawned. A full capacity defers delivery without touching the wait, so
- * a queued resume never becomes "held". A proven pre-spawn failure holds the wait
- * with its reason; an ambiguous failure holds without relaunching.
- */
 export function createResumeOrchestration(options) {
     const inFlight = new Set();
     const now = options.now ?? (() => Date.now());
@@ -1397,14 +1199,14 @@ export function createResumeOrchestration(options) {
                 authorityReference: park.meta.operations?.authorityReference ?? `worker:${park.runId}`,
             }, { waitId: park.waitId, generation: park.generation, reason });
         }
-        catch { /* the park record still shows the hold */ }
+        catch { }
         if (park.meta.assignment)
             commitAssignmentTerminal({ ...park.meta, status: "failed", failureReason: reason }, true);
         try {
             if (!options.notifyWhen || options.notifyWhen(park.meta))
                 options.notify?.(`Subagent ${park.runId} wait ${park.waitId} is held: ${reason}`, "warning");
         }
-        catch { /* ignore UI failures */ }
+        catch { }
         return "held";
     };
     const resumeInScope = async (park) => {
@@ -1416,10 +1218,6 @@ export function createResumeOrchestration(options) {
         let reserved = false;
         try {
             capacity = typeof options.capacity === "function" ? options.capacity(park) : options.capacity;
-            // The durable wait is the authority for readiness (checked below). A
-            // record that is in flight or already held must never start another
-            // automatic attempt: `resuming` has a published attempt, and `held`
-            // waits for its owner's interpretation.
             if (park.record.phase === "resuming" || park.record.phase === "held")
                 return "skipped";
             const ctx = options.context(park);
@@ -1446,9 +1244,6 @@ export function createResumeOrchestration(options) {
             if (!park.record.ownerSessionId && !park.meta.callbackOrigin?.sessionId) {
                 return hold(park, "The captured assignment recipient is missing; migration refused");
             }
-            // Capacity FIRST: a saturated pool leaves the generation ready and the
-            // delivery pending, so a queued resume never becomes "held" and no
-            // unresumable claim is published.
             if (!capacity.tryReserve())
                 return "skipped";
             reserved = true;
@@ -1457,7 +1252,6 @@ export function createResumeOrchestration(options) {
                 reserved = false;
                 return "skipped";
             }
-            // Captured recipient metadata is never replaced by the host's session.
             const owner = {
                 sessionId: park.record.ownerSessionId ?? park.meta.callbackOrigin.sessionId,
                 workspace: park.record.ownerWorkspace ?? park.meta.callbackOrigin?.cwd ?? current.workspace,
@@ -1465,8 +1259,6 @@ export function createResumeOrchestration(options) {
                 goalId: park.record.ownerGoalId ?? null,
             };
             const admission = { revision: 0 };
-            // Rehydrate the parked attempt's run binding: the claim fence is
-            // addressed by run id and requires a binding for this conversation.
             await options.rpc.call("register-run", {
                 runId: park.runId,
                 conversationId: scope.conversationId,
@@ -1508,7 +1300,6 @@ export function createResumeOrchestration(options) {
                 return "skipped";
             }
             if (snapshot.claim) {
-                // Another supervisor holds or published this generation.
                 capacity.release();
                 reserved = false;
                 return "skipped";
@@ -1556,11 +1347,9 @@ export function createResumeOrchestration(options) {
                         reason: reasonOf(error),
                     });
                 }
-                catch { /* the claim stays for reconciliation */ }
+                catch { }
                 return hold(park, reasonOf(error));
             }
-            // Mirror the published attempt identity into the park record. The store
-            // claim is the cross-process fence; this keeps the local record readable.
             updateParkRecord(park.runId, {
                 phase: "resuming",
                 resumedAt: now(),
@@ -1587,9 +1376,6 @@ export function createResumeOrchestration(options) {
             }
             catch (error) {
                 const reason = reasonOf(error);
-                // A published claim cannot be released; the durable record holds it
-                // for recovery. Capacity and admission already succeeded, so this is a
-                // spawn-time failure, not a queue condition.
                 updateParkRecord(park.runId, { phase: "held", heldReason: reason });
                 if (park.meta.assignment)
                     commitAssignmentTerminal({ ...park.meta, status: "lost", failureReason: `Published launch could not be proved: ${reason}` }, true);
@@ -1656,22 +1442,14 @@ export function createResumeOrchestration(options) {
             try {
                 options.service()?.unregisterContinuationAdapter(adapter.id);
             }
-            catch { /* host already gone */ }
+            catch { }
         },
     };
 }
 function reasonOf(error) {
     return error instanceof Error ? error.message : String(error);
 }
-/**
- * Cancel a parked assignment's automatic resume. Called by `subagent_stop`.
- * The durable wait is cancelled first; the run record is marked so nothing
- * resumes it.
- */
 export async function cancelParkedWait(service, park, reason, options = {}) {
-    // Cancel the durable wait first: no new claim can be published after this.
-    // The registered continuation adapter is notified by the host and performs the
-    // same follow-up, so an already-recorded cancellation is left alone.
     const scope = backgroundScopeForMeta(park.meta, park.record);
     const at = (options.now ?? Date.now)();
     if (park.meta.assignment) {
@@ -1713,14 +1491,6 @@ export async function cancelParkedWait(service, park, reason, options = {}) {
     }
     throw new Error("Durable cancellation unavailable: the original worker scope and observed-waits service are required.");
 }
-/**
- * Follow a cancelled generation to the attempt it already published.
- *
- * A `resuming` record with no registered attempt is a pre-dispatch abort: nothing
- * was spawned. A record whose attempt exists is stopped only through the injected
- * owner-checked seam; an unattributable identity is reported as `foreign` and left
- * alone, never signalled by pid guesswork.
- */
 async function stopPublishedAttempt(park, reason, stopAttempt, now) {
     const attemptId = park.record.resumedBy;
     if (!attemptId)
@@ -1745,27 +1515,6 @@ async function stopPublishedAttempt(park, reason, stopAttempt, now) {
         return "foreign";
     }
 }
-/**
- * Reconcile parked generations at session start.
- *
- * A `resuming` record with no attempt metadata is the crash window between the
- * durable pre-spawn write and the spawn: it is held, never relaunched. A ready
- * generation whose delivery was missed (inactive owner, host restart) is resumed
- * here. Everything else mirrors the durable phase.
- */
-/**
- * Retry a staged park after a restart.
- *
- * Evidence required: the staged checkpoint still verifies, the recorded writer
- * process is gone, and no live conversation writer lease remains. A live writer,
- * a lease held by a live process, or a missing/foreign identity is reported as an
- * explicit hold, never left indistinguishable from a healthy `parking` wait.
- */
-/**
- * Whether the recorded writer process is still alive, proven independently of the
- * recorded status. `unverified` means a live pid exists but its process-start
- * identity cannot be compared, so neither "gone" nor "the same writer" is proven.
- */
 export function writerPresence(meta, probe = realProcessProbe) {
     if (!Number.isInteger(meta.pid) || meta.pid <= 0)
         return "absent";
@@ -1776,15 +1525,11 @@ export function writerPresence(meta, probe = realProcessProbe) {
     const token = probe.startToken?.(meta.pid);
     if (token === undefined)
         return "unverified";
-    // A different start token is a recycled pid: the recorded writer is gone.
     return token === meta.pidStartTime ? "alive" : "absent";
 }
 export async function recoverStagedPark(park, service, options = {}) {
     const writer = writerPresence(park.meta, options.probe ?? realProcessProbe);
     if (writer === "alive") {
-        // A supervised running attempt still has its exit handler; anything else
-        // may still be appending to the saved conversation, and a fresh writer has
-        // no lease, so a live process is the only reliable evidence.
         if (park.meta.status === "running")
             return "skipped";
         updateParkRecord(park.runId, {
@@ -1830,17 +1575,14 @@ export async function recoverStagedPark(park, service, options = {}) {
         return "ready";
     return "parked";
 }
-/** Every park record (any phase) that published `attemptId` as its resume. */
 export function parkedWaitsForResumedAttempt(attemptId) {
     return listParkRecordCandidates(undefined, record => record.resumedBy === attemptId)
         .map(meta => parkedEntry(meta, meta.park));
 }
-/** Terminal for the purposes of "this attempt will never interpret the wait again". */
 export function isTerminalAttempt(meta) {
     const status = effectiveStatus(meta);
     return status !== "running" && status !== "orphaned";
 }
-/** True when a lease payload still names a live writer for the conversation. */
 export function conversationWriterLeaseLive(sessionId, probe = { pidExists: processExists, startToken: processStartToken }) {
     const lease = readConversationLease(sessionId);
     if (!lease)
@@ -1852,22 +1594,6 @@ export function conversationWriterLeaseLive(sessionId, probe = { pidExists: proc
     const current = probe.startToken?.(lease.pid);
     return current === undefined || current === lease.start;
 }
-/**
- * Hold the unconsumed generation that a published resume attempt was admitted for,
- * after that attempt exited without interpreting it.
- *
- * This is a HOLD, not a cancellation: the store keeps the cancellation epoch and
- * the evidence pins, records the failure reason, and invalidates the publish-only
- * claim. Assignment-capable hosts instead atomically admit one bounded repair or
- * retain terminal failure through the coordinator. This requires the exact
- * published identity (generation, claim id/token persisted with the attempt,
- * attempt id, launch token) and proven writer exit plus a free writer lease. An
- * ambiguous identity (live or unverifiable writer, live lease, missing claim
- * identity, missing host capability) is reported as a local hold and the durable
- * generation is left untouched with its live writer — never a fallback cancel.
- * An interpreted generation needs only claim cleanup; its receipt and assignment
- * remain unchanged, even if writer exit cannot yet be proved.
- */
 export async function settleResumedAttemptExit(input) {
     if (input.priorPark) {
         const { runId, waitId, generation } = input.priorPark;
@@ -1920,7 +1646,6 @@ async function settleResumedAttemptExitForParks(input, candidates) {
             input.notify?.(`Subagent ${park.runId}: ${detail}`, "warning");
             result = { outcome: "deferred", reason: detail };
         };
-        // The publication token is what identifies THIS resume of the record.
         const recordedToken = park.record.resumeLaunchToken;
         const attemptToken = attempt?.operations?.resumeLaunchToken;
         if (recordedToken && attemptToken && recordedToken !== attemptToken) {
@@ -1983,7 +1708,6 @@ async function settleResumedAttemptExitForParks(input, candidates) {
             continue;
         }
         try {
-            // A held terminal writer needs proof-only reconciliation, not admission.
             const reconcileOnly = interpreted || park.record.phase === "cancelled" || wait?.phase === "held";
             if (!reconcileOnly && attempt.assignment && !input.service.repairFailedResumeForWorker) {
                 holdLocally("this Background host does not support bounded autonomous repair");
@@ -2029,15 +1753,12 @@ async function settleResumedAttemptExitForParks(input, candidates) {
             result = { outcome: "settled", waitPhase: phase, reason };
         }
         catch (error) {
-            // The store refused (stale identity, terminal generation, unproven exit).
-            // Never fall back to cancellation: report the local hold and leave the
-            // durable generation exactly as it is.
             let durablePhase;
             try {
                 durablePhase = input.service.listWorkerWaits(scope)
                     .find((entry) => entry.waitId === park.waitId && entry.generation === park.generation)?.phase;
             }
-            catch { /* durable state unreadable */ }
+            catch { }
             if (!durablePhase) {
                 retainUnverified(`the coordinator could not verify the exit (${reasonOf(error)})`);
                 continue;
@@ -2072,7 +1793,6 @@ export async function reconcileParkedWaits(service, outerOptions) {
                         continue;
                     const current = service.listWorkerWaits(scope).find((wait) => wait.waitId === report.record.waitId && wait.generation === report.observedRevision.generation);
                     if (!current) {
-                        // Missing required history is assignment failure, not process-exit proof.
                         if (report.meta.assignment && commitAssignmentTerminal({ ...report.meta, status: "lost",
                             failureReason: "Required authoritative wait history is missing after coordinator recovery; writer termination remains unproven." }, true)) {
                             if (!readMeta(report.meta.id))
@@ -2084,7 +1804,6 @@ export async function reconcileParkedWaits(service, outerOptions) {
                     const cached = readParkRecord(report.meta.id);
                     const cancelled = (cached ?? report.record).phase === "cancelled";
                     if ((cancelled || current.phase === "consumed") && report.attempt && current.publishedClaimId === report.record.resumeClaimId) {
-                        // Terminal waits still retain independent writer-exit proof.
                         if (!readMeta(report.meta.id))
                             writeMeta(report.meta, { ifAbsent: true });
                         if (!cached)
@@ -2110,7 +1829,6 @@ export async function reconcileParkedWaits(service, outerOptions) {
                         resolveObservation(report);
                         continue;
                     }
-                    // Restore missing conversation evidence, never replace a newer local publication.
                     if (!readMeta(report.meta.id))
                         writeMeta(report.meta, { ifAbsent: true });
                     if (!readParkRecord(report.meta.id))
@@ -2141,15 +1859,12 @@ export async function reconcileParkedWaits(service, outerOptions) {
             options.notify?.(`Degraded supervision: outage replay unavailable (${reasonOf(error)}).`, "warning");
         }
     }
-    // Consumed waits cannot resume, but a missed exit observer may have left
-    // their published writer claim behind. Reconcile that exact claim once.
     const candidates = [];
     const needsReconciliation = (record) => isPendingPark(record) || (record.phase === "consumed"
         && !!record.resumedBy && !!record.resumeClaimId && record.resumeExitReconciledClaimId !== record.resumeClaimId);
     for await (const { meta, record } of scanParkRecords(undefined, needsReconciliation)) {
         candidates.push(parkedEntry(meta, record));
     }
-    // Release earlier writers before admitting later waits in the conversation.
     candidates.sort((a, b) => a.record.parkedAt - b.record.parkedAt);
     for (const park of candidates) {
         const options = scopedOptions(park.meta);
@@ -2172,8 +1887,6 @@ export async function reconcileParkedWaits(service, outerOptions) {
                     held += 1;
                     continue;
                 }
-                // A missed exit needs either unconsumed-wait recovery or proof-only
-                // cleanup of a consumed wait's writer claim.
                 const consumedWriterGone = park.record.phase === "consumed" && attempt.pid > 0 && writerPresence(attempt) === "absent";
                 if (isTerminalAttempt(attempt) || consumedWriterGone) {
                     const settled = await settleResumedAttemptExitForParks({
@@ -2214,7 +1927,6 @@ export async function reconcileParkedWaits(service, outerOptions) {
             const wait = service.listWorkerWaits(scope)
                 .find((entry) => entry.waitId === park.waitId && entry.generation === park.generation);
             if (!wait) {
-                // A missing generation is not an interpretation receipt.
                 retainObservation(park.meta, park.record);
                 updateParkRecord(park.runId, { heldReason: "Coordinator generation is unverified; retained observation awaits reconciliation." });
                 skipped += 1;
@@ -2230,9 +1942,6 @@ export async function reconcileParkedWaits(service, outerOptions) {
                 continue;
             }
             if (wait.phase === "resuming" || (wait.phase === "held" && park.record.resumedBy)) {
-                // A published attempt owns this generation. If it already ended (or
-                // its record vanished), the unconsumed generation is settled
-                // explicitly; nothing else may resume or mirror it.
                 const attemptId = park.record.resumedBy ?? "";
                 const attempt = attemptId ? readMeta(attemptId) : undefined;
                 if (!attempt || isTerminalAttempt(attempt)) {
@@ -2242,16 +1951,12 @@ export async function reconcileParkedWaits(service, outerOptions) {
                         status: attempt ? effectiveStatus(attempt) : "missing",
                         ...(options.notify ? { notify: options.notify } : {}),
                     }, [park]);
-                    // `deferred` means the local record was held while the durable
-                    // generation could not be proven (ambiguous identity/capability);
-                    // it is never a silent success.
                     if (settled.outcome === "settled" || settled.outcome === "deferred")
                         held += 1;
                     else
                         skipped += 1;
                     continue;
                 }
-                // The attempt is still live; it will acknowledge or exit.
                 skipped += 1;
                 continue;
             }
@@ -2266,10 +1971,6 @@ export async function reconcileParkedWaits(service, outerOptions) {
                 continue;
             }
             if (wait.phase === "parking") {
-                // The exit proof is normally sent by the run's exit handler. After a
-                // restart that handler is gone, so the staged checkpoint is retried
-                // here against real writer and lease evidence. Anything ambiguous is
-                // held explicitly instead of parking forever.
                 const recovered = await recoverStagedPark(park, service);
                 if (recovered === "parked" || recovered === "ready")
                     resumed += 1;
@@ -2297,11 +1998,6 @@ export async function reconcileParkedWaits(service, outerOptions) {
     }
     return { resumed, held, skipped };
 }
-/**
- * Prompt for the continuation attempt. It restates the durable wait identity and
- * the next reasoning step only: it changes no tool, model, role, permission,
- * workspace or authorization, and it does not tell the worker the outcome.
- */
 export function resumePrompt(park) {
     const note = park.record.continuationNote ?? "Continue the assignment you were working on.";
     return [
@@ -2312,11 +2008,9 @@ export function resumePrompt(park) {
         `Next reasoning step recorded when you parked: ${note}`,
     ].join("\n");
 }
-/** Child bridge extension path inside this package. */
 export function childBridgeExtensionPath(packageDir) {
     return join(packageDir, "child-operations.ts");
 }
-/** True when `taskId` appeared in a launch result (used by the host's ownership seam). */
 export function launchedTaskIds(result) {
     return extractResultTaskIds(result);
 }

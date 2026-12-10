@@ -14,12 +14,6 @@ export function backgroundTaskStallThresholds() {
         stallMs: durationEnv("PI_BETTER_STALL_MS"),
     };
 }
-/**
- * Process logs are the only external progress evidence available for detached
- * commands. Watches instead advance only when a poll observes a changed
- * outcome: poll scheduling and a watch's own poll log writes are activity, not
- * progress, so a watch that reports the same thing can still go quiet.
- */
 export function backgroundTaskProgressAt(meta) {
     if (meta.kind === "command_watch")
         return meta.lastProgressAt ?? meta.startedAt;
@@ -50,7 +44,6 @@ export function formatProgressDuration(ms) {
     const seconds = Math.max(0, Math.round(ms / 1000));
     return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${(seconds % 60).toString().padStart(2, "0")}s`;
 }
-/** Silence is an observation, not proof that the process is hung. */
 export function formatBackgroundTaskStall(observation) {
     if (observation.state !== "quiet" && observation.state !== "stalled")
         return undefined;

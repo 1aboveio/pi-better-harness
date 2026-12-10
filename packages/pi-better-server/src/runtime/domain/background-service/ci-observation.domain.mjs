@@ -2,7 +2,6 @@
 import { readHarnessSettings } from "./shared-harness-settings.domain.mjs";
 export const supervisorConsultTool = 'supervisor_consult';
 export const supervisorRecoveryType = 'background-ci-observation-recovery';
-/** Ask the existing Goal gate, including workflow holds, before waking an idle owner. */
 export function requestCiRecoveryWake(pi, ctx, branchId, validUntil) {
     let goalId = null;
     for (const entry of ctx.sessionManager.getBranch()) {
@@ -59,10 +58,8 @@ export function ciObservationRevision(sessionId, seams) {
         }
         return typeof setting.revision === 'string' ? setting.revision : 'initial';
     }
-    catch { /* An unreadable setting cannot enable a recovery. */ }
+    catch { }
 }
-// Only the current Outcome entry and bounded criteria cross the native grant.
-// Never send the branch transcript or infer an Outcome from tool output.
 export function supervisorOutcome(branch) {
     let entry;
     for (let index = branch.length - 1; index >= 0; index--) {
@@ -83,8 +80,6 @@ export function validCiRun(run) {
     return /^[\w-]+\/[\w.-]+$/.test(run.repo) && !run.repo.endsWith('/.') && !run.repo.endsWith('/..')
         && /^[1-9]\d{0,14}$/.test(run.runId) && Number.isSafeInteger(run.attempt) && run.attempt > 0;
 }
-// Accept a single invocation containing only literal, space-separated words.
-// No shell parsing or execution is needed to identify the run.
 export function ciObserverArgv(spec) {
     if (spec.shell === false)
         return spec.argv;
@@ -93,7 +88,6 @@ export function ciObserverArgv(spec) {
         return;
     return command.trim().split(/ +/);
 }
-/** Recognize known observer invocations, never their stdout or a caller-supplied URL. */
 export function ciRunFromArgv(kind, argv) {
     const script = argv?.[1] ?? '';
     const repositoryWatcher = /^(?:\.\/)?scripts\/watch-github-run\.mjs$/.test(script);

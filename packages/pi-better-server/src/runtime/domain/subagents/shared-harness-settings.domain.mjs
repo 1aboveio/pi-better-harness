@@ -1,10 +1,8 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-harness-settings.ts. Do not edit directly.
-// Generated from packages/harness-settings/index.ts. Do not edit directly.
 import { existsSync, lstatSync, realpathSync, readFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-// A static import lets the compiled Pi loader resolve dependencies of the settings lock.
 import lockfile from "proper-lockfile";
 const NAMESPACE = "piBetterHarness";
 export function harnessSettingsPath(seams = {}) {
@@ -29,7 +27,6 @@ function section(settings) {
     return Object.hasOwn(settings, NAMESPACE) ? object(settings[NAMESPACE], NAMESPACE) : {};
 }
 function acquire(path) {
-    // A live writer can be briefly descheduled; allow contention without stealing its lock.
     const maxAttempts = 100;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
         try {
@@ -64,7 +61,6 @@ function writeDestination(path) {
             return path;
         throw error;
     }
-    // Keep managed dotfiles links intact. A dangling link fails rather than being replaced.
     return stat.isSymbolicLink() ? realpathSync(path) : path;
 }
 function mutate(seams, change) {
@@ -73,7 +69,6 @@ function mutate(seams, change) {
     const release = acquire(path);
     let pending;
     try {
-        // Read inside the lock so another session's settings are never replaced by a stale snapshot.
         const settings = readSettings(path);
         const values = section(settings);
         const result = change(values);
@@ -95,7 +90,6 @@ function mutate(seams, change) {
     }
 }
 export function readHarnessSettings(seams = {}) {
-    // Writers publish the entire document by rename. A snapshot needs no write lock.
     return section(readSettings(harnessSettingsPath(seams)));
 }
 export function readHarnessSetting(key, seams = {}, legacy) {

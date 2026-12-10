@@ -6,11 +6,9 @@ import { join, resolve } from "node:path";
 export const DEFAULT_SSH_CONNECT_TIMEOUT_SECONDS = 10;
 export const DEFAULT_SSH_CONTROL_PERSIST_SECONDS = 600;
 export const MAX_SSH_CONTROL_PATH_BYTES = 100;
-/** The longest socket name under a ControlPath root: `cm-` plus a 32-char hash. */
 const MUX_CONTROL_PATH_NAME_TEMPLATE = `cm-${"0".repeat(32)}`;
 export const DEFAULT_TMUX_BOOTSTRAP_TIMEOUT_MS = 120_000;
 export class SshMuxError extends Error {
-    // Declared, not a parameter property: Node's native type stripping (pi-better-server) cannot run those.
     commandResult;
     constructor(message, commandResult) {
         super(message);
@@ -123,18 +121,12 @@ export function wrapRemoteBashCommand(input) {
 export function defaultSshControlPathRoot() {
     const agentDirectory = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
     const root = resolve(agentDirectory, "ssh-control");
-    // A long agent directory would push the socket past the unix path limit; fall back to a short per-user root.
     if (Buffer.byteLength(join(root, MUX_CONTROL_PATH_NAME_TEMPLATE)) <= MAX_SSH_CONTROL_PATH_BYTES)
         return root;
     return join("/tmp", `pi-ssh-${process.getuid?.() ?? "user"}`);
 }
-/**
- * Manages connection reuse for short synchronous SSH commands only.
- * Durable remote jobs must remain correct when no ControlMaster exists.
- */
 export function createSshMuxController(options) {
     const sessionScope = requireValue(options.sessionScope, "ssh mux sessionScope is required").trim();
-    // Native Windows OpenSSH cannot provide a working ControlMaster socket.
     if ((options.platform ?? process.platform) === "win32") {
         const commandResult = {
             exitCode: null, signal: null, stdout: "", stderr: "", startedAt: 0, endedAt: 0,
@@ -211,7 +203,7 @@ export function createSshMuxController(options) {
         controlPath,
         status,
         forwardUnixSocket: async (localPath, remotePath) => {
-            rmSync(localPath, { force: true }); // ssh will not bind over a stale socket file
+            rmSync(localPath, { force: true });
             return await forwardOperation("forward", localPath, remotePath);
         },
         cancelUnixSocketForward: (localPath, remotePath) => forwardOperation("cancel", localPath, remotePath),

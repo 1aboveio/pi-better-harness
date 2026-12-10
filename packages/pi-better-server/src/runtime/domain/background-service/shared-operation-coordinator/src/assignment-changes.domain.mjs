@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/assignment-changes.ts. Do not edit directly.
-/** Additive observation journal. Triggers also cover already-running old writers. */
 export function ensureAssignmentChanges(ctx) {
     ctx.transaction(() => {
         ctx.db.exec(`CREATE TABLE IF NOT EXISTS assignment_change_source (
@@ -16,8 +15,6 @@ export function ensureAssignmentChanges(ctx) {
                 operation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS assignment_changes_retention AFTER INSERT ON assignment_changes
             BEGIN DELETE FROM assignment_changes WHERE seq <= NEW.seq - 4096; END;`);
-        // Repair is an operation-ID keyset, not an observer equality lookup.
-        // A leading observer column competes with the ordered recent-terminal index.
         if (ctx.db.prepare("PRAGMA index_info(background_operation_repair)").all().length > 1)
             ctx.db.exec("DROP INDEX background_operation_repair");
         ctx.db.exec("CREATE INDEX IF NOT EXISTS background_operation_repair ON operations(operation_id) WHERE observer_kind='local-supervisor'");
@@ -34,8 +31,6 @@ export function ensureAssignmentChanges(ctx) {
                 const records = action === "UPDATE" ? ["OLD", "NEW"] : [action === "DELETE" ? "OLD" : "NEW"];
                 ctx.db.exec(`CREATE TRIGGER IF NOT EXISTS assignment_change_${table}_${action.toLowerCase()} AFTER ${action} ON ${table} BEGIN ${records.map(r => `INSERT INTO assignment_changes(entity,entity_id,assignment_id,session_id,workspace) ${select(r)};`).join(" ")} END;`);
             }
-        // An idle scan may span several pages. Insertions and authority transfers can
-        // put a new candidate behind its cursor; deleting completed work cannot.
         const advanceCleanup = `INSERT INTO coordinator_state VALUES ('server-assignment-cleanup-revision', '1')
             ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1;`;
         ctx.db.exec(`CREATE TRIGGER IF NOT EXISTS server_cleanup_added AFTER INSERT ON assignment_cleanup_pending
@@ -43,14 +38,11 @@ export function ensureAssignmentChanges(ctx) {
             CREATE TRIGGER IF NOT EXISTS server_cleanup_transferred AFTER UPDATE OF supervision_host_id ON assignment_cleanup_pending
             WHEN NEW.supervision_host_id GLOB 'server:*' AND NEW.supervision_host_id IS NOT OLD.supervision_host_id
             BEGIN ${advanceCleanup} END;`);
-        // The result grant can arrive after the assignment already ended.
         for (const event of ["INSERT", "UPDATE"])
             ctx.db.exec(`CREATE TRIGGER IF NOT EXISTS server_cleanup_grant_${event}
             AFTER ${event} ON coordinator_state WHEN NEW.key GLOB 'result-supervision-v1:*' AND EXISTS (
                 SELECT 1 FROM assignment_cleanup_pending WHERE operation_id=substr(NEW.key,length('result-supervision-v1:')+1)
                 AND supervision_host_id GLOB 'server:*') BEGIN ${advanceCleanup} END`);
-        // A foreground polls the branch views of one parent. Keep their durable
-        // recovery revision even after older entries roll out of the change journal.
         ctx.db.exec(`CREATE TABLE IF NOT EXISTS background_recovery_scopes (
             workspace TEXT NOT NULL, session_id TEXT NOT NULL, revision INTEGER NOT NULL,
             PRIMARY KEY(workspace,session_id)) WITHOUT ROWID`);
@@ -68,8 +60,6 @@ export function ensureAssignmentChanges(ctx) {
                 BEGIN INSERT INTO background_recovery_scopes VALUES(${workspace},${session},1)
                 ON CONFLICT(workspace,session_id) DO UPDATE SET revision=revision+1; END`);
         }
-        // These are observation inputs, not execution or delivery authority. Old
-        // cooperative SQL writers inherit the same atomic invalidation triggers.
         const backgroundSources = [
             { table: "operations", select: (r) => `SELECT ${r}.operation_id, 1 WHERE ${r}.observer_kind='local-supervisor'` },
             { table: "waits", select: (r) => `SELECT d.operation_id, 1 FROM wait_dependencies d JOIN operations o ON o.operation_id=d.operation_id WHERE d.wait_id=${r}.wait_id AND d.generation=${r}.generation AND o.observer_kind='local-supervisor'` },
@@ -77,8 +67,6 @@ export function ensureAssignmentChanges(ctx) {
             { table: "background_parent_callbacks", select: (r) => `SELECT ${r}.operation_id, 1 WHERE 1` },
             { table: "coordinator_state", select: (r) => `SELECT o.operation_id, 1 FROM operations o WHERE ${r}.key LIKE 'result-supervision-v1:%' AND o.operation_id=substr(${r}.key,length('result-supervision-v1:')+1) AND o.observer_kind='local-supervisor'` },
         ];
-        // Version 1 installed one-column SELECTs into a two-column INSERT. Replace
-        // only these owned triggers, atomically, without resetting source positions.
         const replaceBackgroundTriggers = ctx.db.prepare("SELECT value FROM schema_meta WHERE key='background_input_triggers_version'").get()?.value !== "2";
         for (const { table, select } of backgroundSources)
             for (const action of ["INSERT", "UPDATE", "DELETE"]) {

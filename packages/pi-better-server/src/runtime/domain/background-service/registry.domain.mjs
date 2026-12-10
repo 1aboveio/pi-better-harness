@@ -8,8 +8,6 @@ import { join } from "node:path";
 import { isTerminalStatus } from "./types.domain.mjs";
 let seq = 0;
 const metaCache = new Map();
-// Owned snapshots are process-resident. A cheap directory signature catches
-// cross-process index changes before any cached IDs are reused.
 const indexIdsCache = new Map();
 const initializedIndexes = new Set();
 const metaChangedListeners = new Set();
@@ -48,13 +46,6 @@ export function metaPathFor(id) {
 export function logPathFor(id) {
     return join(taskDir(id), "output.log");
 }
-/**
- * Where a task keeps the generated sandbox profile it launched under.
- *
- * It lives beside the task's own log and metadata so it survives exactly as long
- * as the task does: a watch resumed in a later Pi session re-reads the profile it
- * started with instead of a profile some other session has since rewritten.
- */
 export function sandboxProfilePathFor(id) {
     return join(taskDir(id), "sandbox.sb");
 }
@@ -75,7 +66,7 @@ export function writeMeta(meta) {
         try {
             listener(meta);
         }
-        catch { /* best effort */ }
+        catch { }
     }
 }
 export function onMetaChanged(listener) {
@@ -88,7 +79,6 @@ export function readMeta(id) {
 function errorText(error) {
     return error instanceof Error ? error.message : String(error);
 }
-/** Parsed JSON that lacks the identifying fields is corrupt, not a task. */
 function metaShapeProblem(meta, id) {
     if (!meta || typeof meta !== "object" || Array.isArray(meta))
         return "not an object";
@@ -103,10 +93,6 @@ function metaShapeProblem(meta, id) {
         return "missing startedAt";
     return undefined;
 }
-/**
- * Distinguish missing, unreadable, and healthy metadata. Callers must not treat
- * an unreadable file as proof that a task does not exist.
- */
 export function inspectMeta(id) {
     if (directRegistry.getStore() && !/^bg_direct_[a-z0-9]+_[a-z0-9]+_\d+$/.test(id)) {
         return { id, found: false, readable: false };
@@ -149,7 +135,6 @@ export function inspectMeta(id) {
         return { id, found: true, readable: false, error: errorText(error) };
     }
 }
-/** List every task directory, including unreadable metadata. */
 export function listTaskRecords() {
     let ids;
     try {
@@ -181,7 +166,7 @@ export function removeMeta(meta) {
             try {
                 listener(meta);
             }
-            catch { /* best effort */ }
+            catch { }
         }
         return true;
     }
@@ -216,7 +201,6 @@ export function listMetasForOrigin(origin) {
         .filter((meta) => meta !== undefined && belongsToOrigin(meta, origin))
         .sort((a, b) => b.startedAt - a.startedAt);
 }
-/** Durable pending callbacks are independent of the Navigator's terminal retention. */
 export function listPendingCallbackMetasForOrigin(origin) {
     const directory = join(baseDir(), 'by-origin-callback', originKey(origin));
     if (!initializedIndexes.has(directory)) {
@@ -243,7 +227,6 @@ export function listActiveMetasForOrigin(origin) {
         .filter((meta) => meta !== undefined && meta.status === "running" && belongsToOrigin(meta, origin))
         .sort((a, b) => b.startedAt - a.startedAt);
 }
-/** Passive shared-runtime query: no backfill, cache repair, or completed-history scan. */
 export function observeMetasForOrigin(origin, activeOnly = true) {
     const directory = activeOnly ? originActiveIndexDir(origin) : originIndexDir(origin);
     let ids;
@@ -295,7 +278,6 @@ function recentEntries(origin) {
 export function recentMetaDeadline(origin) {
     return recentEntries(origin).map(entry => entry.observedAt + RECENT_MS);
 }
-/** Read each task once, even when its active and recent pointers overlap. */
 export function observeOriginActivity(origin, retained = [], exactId) {
     let active;
     let recent;
@@ -339,7 +321,6 @@ export function observeOriginActivity(origin, retained = [], exactId) {
     }
     return { rows, deadline: deadlines.length ? Math.min(...deadlines) : null };
 }
-/** Exact cooperative source identity; no metadata or historical enumeration. */
 export function observationRevisionForOrigin(origin) {
     return observedIndexRevision(originKey(origin));
 }
@@ -349,8 +330,6 @@ function observedIndexRevision(key) {
     return [join(root, "by-origin-active", key), join(root, "by-origin-recent", key)]
         .map(path => indexDirectorySignature(path, true)).join(";");
 }
-/** A missing origin directory cannot appear without changing its parent. Existing directories
- * still need exact checks because writes to their children do not change the parent's stamp. */
 export function beginOriginIndexScan(previous) {
     const roots = observedIndexRevision("");
     const missing = new Set();
@@ -370,7 +349,6 @@ export function beginOriginIndexScan(previous) {
     }
     return { state: { roots, missing }, revision };
 }
-/** Bounded cooperative writes, including results written before the first reader. */
 export function observeRecentMetasForOrigin(origin) {
     return recentEntries(origin).map(entry => {
         const record = inspectMeta(entry.id);
@@ -429,8 +407,6 @@ function indexMeta(meta) {
             removeIndexEntry(activeDirectory, meta.id);
         const origin = originOf(meta), recentDirectory = recentPath(origin);
         mkdirSync(recentDirectory, { recursive: true });
-        // Independent pointers preserve concurrent writers; prune only this bounded
-        // recent-write accelerator, never the authoritative metadata or history.
         const candidates = readdirSync(recentDirectory).filter(id => !id.startsWith("."));
         const retained = new Set(recentEntries(origin).filter(entry => entry.id !== meta.id).slice(0, RECENT_LIMIT - 1).map(entry => entry.id));
         for (const id of candidates)
@@ -441,7 +417,6 @@ function indexMeta(meta) {
         renameSync(temporary, join(recentDirectory, meta.id));
     }
     catch {
-        // Indexes are accelerators; meta.json remains authoritative.
     }
 }
 function ensureOriginIndex(origin, directory) {
@@ -453,7 +428,6 @@ function ensureOriginIndex(origin, directory) {
         return;
     }
     catch {
-        // Existing registries are backfilled once for each session origin.
     }
     indexIdsCache.delete(directory);
     const owned = listMetas().filter((meta) => belongsToOrigin(meta, origin));
@@ -472,7 +446,6 @@ function ensureOriginActiveIndex(origin, directory) {
         return;
     }
     catch {
-        // Existing registries are backfilled once for this origin's active set.
     }
     indexIdsCache.delete(directory);
     const owned = listMetasForOrigin(origin).filter((meta) => meta.status === "running");
@@ -523,7 +496,7 @@ function removeIndexEntry(directory, id) {
     try {
         unlinkSync(join(directory, id));
     }
-    catch { /* stale index entries are harmless */ }
+    catch { }
     if (cached && cacheWasCurrent) {
         cached.ids.delete(id);
         cached.signature = indexDirectorySignature(directory);

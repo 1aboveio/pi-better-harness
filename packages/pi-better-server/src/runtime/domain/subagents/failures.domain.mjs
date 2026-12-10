@@ -22,11 +22,8 @@ export function readRunFailures(id) {
     return readFailureState(retained ? join(retained, "failures.jsonl") : failurePath(id));
 }
 const scans = new Map();
-/** When each run's trust first could not be read, for the bounded wait (#325). */
 const trustUnknownSince = new Map();
-/** How long a running scan waits for unreadable trust before scanning under the exact-retry rule. */
 export const TRUST_WAIT_MS = 30_000;
-/** Drop an in-memory scan cursor (e.g. on reload); the journal remains authoritative. */
 export function resetFailureScanCursor(id) {
     if (id === undefined) {
         scans.clear();
@@ -98,13 +95,6 @@ function fold(id, scan, row, offset, cwd) {
         ++model.sequence;
     }
 }
-/**
- * Close an inherited metadata gap unless an exact-rule leftover still needs it. A leftover counts only
- * when its attempt declared intent (operationId, attemptId, or expectedExitCodes): its event id is
- * already consumed under the exact rule, so this trusted scan cannot re-key it, and a declared retry
- * or expected exit cannot resolve it. A plain failure reads the same under either rule and never
- * holds the gap. Once the leftover is resolved (an exact retry or a disposition), the gap closes.
- */
 function settleMetadataGap(id, scan) {
     const gap = scan.gap;
     const state = readRunFailures(id);
@@ -124,12 +114,6 @@ function settleMetadataGap(id, scan) {
     observeFailures(failurePath(id), [{ id: failureIdentity("run-metadata-readable", gap.id), operation: "run-metadata", kind: "recovered", incidents: [gap.id] }]);
     scan.gap = undefined;
 }
-/**
- * Scan-period markers (#332). While a "run metadata could not be read" gap is open, each scan that
- * starts under a different rule from the last marked one journals a no-op marker (a `delivered`
- * event naming no incident) whose id records the rule: `run-metadata-scan:<rule>:<journal length>`.
- * The ids are read back by prefix, so they are plain strings, not `failureIdentity` hashes.
- */
 const SCAN_MARKER_PREFIX = "run-metadata-scan:";
 function scanRuleAt(marker) {
     if (!marker.startsWith(SCAN_MARKER_PREFIX))
@@ -137,7 +121,6 @@ function scanRuleAt(marker) {
     const rule = marker.slice(SCAN_MARKER_PREFIX.length).split(":")[0];
     return rule === "exact" || rule === "trusted" ? rule : undefined;
 }
-/** Journal that a scan under `rule` begins, unless the last marked period already used it. */
 function markScanPeriod(path, state, rule) {
     let last;
     for (let i = state.seen.length - 1; i >= 0 && !last; i -= 1)
@@ -146,14 +129,6 @@ function markScanPeriod(path, state, rule) {
         return state;
     return observeFailures(path, [{ id: `${SCAN_MARKER_PREFIX}${rule}:${state.seen.length}`, operation: "run-metadata", kind: "delivered", incidents: [] }]);
 }
-/**
- * The unresolved tool incidents first journaled by an exact-rule scan, which a trusted scan cannot
- * re-key. Each incident belongs to the period of the last marker before it, so a failure from a
- * trusted period is never mistaken for a leftover, however often the scan is rebuilt (a parent
- * restart, `/reload`, or cache eviction), and a later exact-rule period's failures always are. An
- * incident before every marker is a leftover only when the journal has no exact-rule marker at all
- * (the first trusted scan of a gap, or a journal from before the markers existed).
- */
 function exactRuleLeftovers(path, prior) {
     const state = markScanPeriod(path, prior, "trusted");
     const period = new Map();
@@ -177,7 +152,6 @@ function exactRuleLeftovers(path, prior) {
     return new Set(Object.values(state.observations)
         .filter((x) => x.category === "tool" && x.status === "unresolved" && leftover(x.id)).map((x) => x.id));
 }
-/** Scan complete source records, independent of the finite progress/transcript tail. */
 export function collectRunFailures(id, cwd, terminal = false, assertCurrent = () => { }) {
     assertCurrent();
     if (!existsSync(runDir(id))) {
@@ -213,14 +187,6 @@ export function collectRunFailures(id, cwd, terminal = false, assertCurrent = ()
             observeFailures(path, [{ id: failureIdentity("log-rewritten", scan.head, scan.offset), operation: "child-log", kind: "incomplete", summary: "Child log was truncated or rewritten; observations may be incomplete" }]);
             scan = undefined;
         }
-        // Structured intent and dispositions are honoured only for runs launched on the trusted task
-        // runtime, whose bash and failure_disposition tools are the guarded ones. Trust needs the
-        // parent-authored provenance record as well as `meta.taskRuntime` (#325). It is decided once
-        // per scan model, and only from a definite answer: while metadata or provenance cannot be read
-        // the scan waits (nothing is folded, so a brief read failure pins nothing to the exact rule).
-        // The wait is bounded: at a terminal read, or once trust has been unreadable for
-        // TRUST_WAIT_MS, the log is scanned under the exact-retry rule (untrusted) so real failures
-        // stay visible, and an observation gap says the metadata could not be read.
         if (!scan) {
             const trust = taskRuntimeTrust(id);
             if (trust === "unknown") {
@@ -244,9 +210,6 @@ export function collectRunFailures(id, cwd, terminal = false, assertCurrent = ()
             else {
                 trustUnknownSince.delete(id);
                 scan = { offset: 0, head, identity, model: newIncidentModel(trust === "trusted", id) };
-                // The gap is settled after this scan has folded the log (settleMetadataGap), and again after
-                // every later scan, once no leftover of the exact-rule scan that trust would have read
-                // differently is still unresolved (#332).
                 const prior = readRunFailures(id);
                 const deferred = prior.observations[failureIdentity("run-metadata")];
                 if (deferred && deferred.status === "unresolved")
@@ -276,8 +239,6 @@ export function collectRunFailures(id, cwd, terminal = false, assertCurrent = ()
                     if (line.startsWith("{")) {
                         try {
                             const row = JSON.parse(line);
-                            // Separate sampling from the incident model. Even a trusted worker log
-                            // only supplies agent-reported evidence, never a policy decision.
                             if (row?.type === "sandbox_diagnostic_report") {
                                 if (taskRuntimeTrust(id) === "trusted" && isDiagnosticReport(row))
                                     workerDiagnostics.observeReport(row, id);
@@ -340,11 +301,6 @@ export function collectRunFailures(id, cwd, terminal = false, assertCurrent = ()
     }
     return readRunFailures(id);
 }
-/**
- * The one presentation of a run's reduced incident state for the navigator. Running: prioritized
- * active rows. Terminal: actionable and incomplete rows, with unclassified agent tool failures
- * counted rather than presented as the run's outcome (#315).
- */
 export function runFailureFacts(state, terminal) {
     if (!terminal)
         return formatFailureSummary(state);
@@ -353,11 +309,6 @@ export function runFailureFacts(state, terminal) {
 export function failureSummary(id, cwd, terminal = false) {
     return failureView(id, cwd, terminal).text;
 }
-/**
- * The failure facts plus whether anything needs action. A navigator row leads with failure text only
- * when something does; a quiet "No failures need action · … (history)" line never displaces the
- * row's model, tool, and spend columns (#332).
- */
 export function failureView(id, cwd, terminal = false) {
     const state = collectRunFailures(id, cwd, terminal);
     return { text: runFailureFacts(state, terminal), actionable: actionableFailures(state).length > 0 };
@@ -365,7 +316,6 @@ export function failureView(id, cwd, terminal = false) {
 export function prependFailureSummary(body, summary) {
     if (!summary)
         return body;
-    // Keep the established status header first; failure evidence still precedes assistant progress.
     const header = /^(\[[^\n]+\])\n/.exec(body);
     return header ? `${header[1]}\n${summary}\n${body.slice(header[0].length)}` : `${summary}\n${body}`;
 }

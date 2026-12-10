@@ -1,5 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-operation-coordinator/src/background-retention-transition.ts. Do not edit directly.
-// Generated from packages/operation-coordinator/src/background-retention-transition.ts. Do not edit directly.
 import { BACKGROUND_RETENTION_TABLE } from "./background-retention-evidence.domain.mjs";
 import { getRow, RETENTION_WRITER_FUNCTION, run } from "./sqlite.domain.mjs";
 import { SCHEMA_VERSION } from "./types.domain.mjs";
@@ -21,7 +20,6 @@ export function requireBackgroundRetentionOptIn(ctx) {
         throw new Error("background-history-retention: unverified writer gate");
     }
 }
-/** Fence previously open connections before admitting the first removal. */
 export function enableBackgroundRetention(ctx, installFence) {
     if (ctx.transactionDepth)
         throw new Error("Background history opt-in requires an independent commit");

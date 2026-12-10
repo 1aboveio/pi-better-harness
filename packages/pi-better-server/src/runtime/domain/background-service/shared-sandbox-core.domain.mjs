@@ -1,28 +1,8 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-sandbox-core.ts. Do not edit directly.
-// Generated from packages/sandbox-core/index.ts. Do not edit directly.
-/**
- * OS-level write sandbox mechanism shared by Pi extensions.
- *
- * Legacy policies are write-only: a sandboxed process may READ anywhere and use
- * the network, but may only WRITE under a canonical root plus runtime paths.
- * Optional permissions add capability restrictions for reads, writes, launches
- * and network access. They cover known credential files, not OS keychains,
- * credential services, or tokens inherited in the child environment.
- *
- * This module owns the mechanism only: backend discovery, canonical path
- * containment, write-deny compilation, macOS SBPL profile construction, Linux
- * Bubblewrap mount construction, ordered executable/argv wrapping, and support
- * diagnostics. It owns no Pi tool, TUI, background-task, or subagent lifecycle
- * policy — callers decide when a sandbox is requested and what it may write.
- *
- * Every platform/filesystem dependency is reachable through the optional
- * `SandboxSeams` argument so callers can plan deterministically in tests.
- */
 import { spawn, spawnSync } from "node:child_process";
 import { platform as osPlatform } from "node:os";
 import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync, } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-/** Whether a file access level allows creating and overwriting files. */
 export function canWrite(mode) {
     return mode === "write" || mode === "read-write";
 }
@@ -30,8 +10,6 @@ export const SHELL_EXECUTABLE_NAMES = Object.freeze([
     "sh", "bash", "zsh", "dash", "ksh", "ksh93", "mksh", "pdksh", "ash", "csh", "tcsh", "fish",
     "yash", "posh", "rbash", "busybox", "pwsh", "powershell", "cmd",
 ]);
-// Fixed runtime code starts after confinement. The launch data is JSON, never
-// env/shell syntax. Native execve never falls back to a command interpreter.
 const APPLICATION_RUNNER = `
 const fs = require("node:fs");
 const path = require("node:path");
@@ -99,13 +77,10 @@ try {
     process.exitCode = 126;
 }
 `;
-/** The helper runs fixed JavaScript inside confinement. Only the host selects its runtime. */
 function applicationRunnerExecutable() {
     const host = canonicalizePath(process.execPath);
     if (!process.versions.bun)
         return host;
-    // A compiled Bun host interprets --eval as Pi input. Use a Node installation
-    // selected by the operator or a system prefix, independently of the task's PATH.
     const configured = process.env.PI_BETTER_SANDBOX_NODE;
     const candidates = configured ? [configured] : ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node", "/bin/node"];
     const hostFile = statSync(host, { bigint: true, throwIfNoEntry: false });
@@ -120,12 +95,11 @@ function applicationRunnerExecutable() {
             accessSync(path, constants.X_OK);
             return path;
         }
-        catch { /* This installation may be absent or inaccessible. */ }
+        catch { }
     }
     throw new Error("Direct application execution under standalone Pi requires Node.js with process.execve (22.15+ or 24+). " +
         "Set PI_BETTER_SANDBOX_NODE to the absolute path of your Node.js executable.");
 }
-/** Fixed post-boundary launcher for literal argv, without env assignment or shell fallback. */
 export function directApplicationTarget(executable, args, env, shell) {
     return { execPath: applicationRunnerExecutable(), execArgs: ["--eval", APPLICATION_RUNNER,
             JSON.stringify({ executable, args, env, shell, shellNames: SHELL_EXECUTABLE_NAMES })] };
@@ -135,18 +109,11 @@ const CREDENTIAL_LOCATIONS = [
     ".ssh", ".aws", ".config/gh", ".config/gcloud", ".azure", ".kube",
     ".docker/config.json", ".npmrc", ".netrc", ".git-credentials", ".pi/agent/auth.json",
 ];
-/** Credential stores added to the Stored credentials row by the broad-write profile. */
 const BROAD_CREDENTIAL_LOCATIONS = [
     "Library/Keychains", ".claude/.credentials.json", ".claude.json", ".gnupg",
     ".codex/auth.json", ".cargo/credentials.toml", ".cargo/credentials", ".pgpass", ".config/rclone",
 ];
 export const STORED_CREDENTIAL_LOCATIONS = [...CREDENTIAL_LOCATIONS, ...BROAD_CREDENTIAL_LOCATIONS];
-/**
- * Code that runs later: shell startup files, agent/harness configuration and
- * login agents. The broad-write profile keeps them readable (skills and
- * extension sources are read by confined tasks) but never writable, removable
- * or renamable. This list is fixed; callers extend it with `denyWrite`.
- */
 const CODE_LATER_LOCATIONS = [
     ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile",
     ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
@@ -155,7 +122,6 @@ const CODE_LATER_LOCATIONS = [
     ".local/bin", "bin", ".git-templates", ".oh-my-zsh/custom", ".gradle/init.d",
     ".cargo/config.toml", ".cargo/config",
 ];
-/** Deny-list entries that are directories when they exist (Linux materializes them as such). */
 const DIRECTORY_LOCATIONS = new Set([
     ".ssh", ".aws", ".config/gh", ".config/gcloud", ".azure", ".kube", "Library/Keychains",
     ".config/fish", ".config/git", ".config/systemd/user", ".config/autostart",
@@ -166,11 +132,6 @@ const BROAD_TEMP_ROOTS = {
     darwin: ["/private/tmp", "/private/var/folders", "/private/var/tmp"],
     linux: ["/tmp", "/var/tmp", "/dev/shm"],
 };
-// Executables, dynamic libraries and OS frameworks needed to start a child.
-// This deliberately excludes the home directory, /etc, and credential stores.
-// A process relying on /etc or /proc configuration (DNS, certificates, NSS)
-// may not start or function under Linux outsideProject=off; callers must not
-// silently remount these broad host trees to work around that failure.
 const RUNTIME_ROOTS = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/System/Library", "/System/Cryptexes", "/Library/Apple", "/Library/Developer", "/opt/homebrew"];
 const TEMP_ROOTS = ["/private/var/folders", "/private/tmp", "/tmp", "/dev"];
 const READ_RUNTIME_ROOTS = [...RUNTIME_ROOTS, "/dev"];
@@ -197,7 +158,6 @@ function compatibilityPaths(policy, seams) {
             raw.split("/").some((part) => part === "." || part === "..")) {
             throw new Error(`Invalid ${key} runtime directory`);
         }
-        // getconf returns /var/folders on macOS; /var is a system alias for /private/var.
         const normalized = resolve(raw.replace(/^\/var\/folders\//, "/private/var/folders/"));
         const expected = /^\/private\/var\/folders\/[^/]+\/[^/]+\/[TC]$/.test(normalized) &&
             normalized.endsWith(key === "DARWIN_USER_TEMP_DIR" ? "/T" : "/C");
@@ -208,14 +168,12 @@ function compatibilityPaths(policy, seams) {
         }
         paths.push(leaf ? join(canonical, leaf) : canonical);
     }
-    // An existing MDS symlink must not redirect the narrow write allowance.
     const mds = paths[2];
     if (!mds || canonicalizePath(mds, seams) !== mds || contains(mds, project) || contains(project, mds)) {
         throw new Error("Unsafe MDS runtime directory");
     }
     return [...new Set(paths)];
 }
-/** Only known on-disk credentials: keychains, services and inherited env tokens are out of scope. */
 export function credentialFilePaths(home, seams = {}, { includeBroadStores = false } = {}) {
     const locations = includeBroadStores ? STORED_CREDENTIAL_LOCATIONS : CREDENTIAL_LOCATIONS;
     const paths = locations.map((name) => join(home, name));
@@ -228,18 +186,11 @@ export function credentialFilePaths(home, seams = {}, { includeBroadStores = fal
 function currentPlatform(seams) {
     return (seams.platform ?? osPlatform)();
 }
-/**
- * Resolve `path` to an absolute canonical path. Symlinks are resolved on the
- * longest existing ancestor so a target that does not exist yet still
- * canonicalizes through its real parent chain.
- */
 export function canonicalizePath(path, seams = {}) {
     const canonicalize = seams.canonicalize ?? realpathSync.native;
     const absolute = resolve(path);
     try {
         const resolved = canonicalize(absolute);
-        // APFS firmlinks are not resolved by realpath. Normalize the Data-volume
-        // alias only when both names demonstrably refer to the same inode.
         const dataPrefix = "/System/Volumes/Data";
         if (!seams.canonicalize && currentPlatform(seams) === "darwin" && resolved.startsWith(`${dataPrefix}/`)) {
             const candidate = resolved.slice(dataPrefix.length);
@@ -249,12 +200,11 @@ export function canonicalizePath(path, seams = {}) {
                 if (source.dev === alias.dev && source.ino === alias.ino)
                     return realpathSync.native(candidate);
             }
-            catch { /* An unrelated Data-volume path keeps its original identity. */ }
+            catch { }
         }
         return resolved;
     }
     catch {
-        // Not created yet (or unreadable): canonicalize the parent instead.
     }
     const parent = dirname(absolute);
     if (parent === absolute)
@@ -262,14 +212,9 @@ export function canonicalizePath(path, seams = {}) {
     return join(canonicalizePath(parent, seams), basename(absolute));
 }
 function compile(policy, seams, strictRoot) {
-    // The Linux backend has always required the writable root to exist before it
-    // bind-mounts it; the macOS backend has always tolerated a not-yet-created
-    // one. Keep both behaviors rather than unifying them here.
     const writableRoot = strictRoot
         ? (seams.canonicalize ?? realpathSync.native)(policy.writableRoot)
         : canonicalizePath(policy.writableRoot, seams);
-    // The broad profile also keeps each literal entry: its removal grants would
-    // otherwise let a task replace a symlinked control path.
     const lexicalDeny = isBroadWritePermissions(policy.permissions);
     const denyWrite = [
         ...new Set((policy.denyWrite ?? []).flatMap((entry) => lexicalDeny
@@ -294,35 +239,16 @@ function compile(policy, seams, strictRoot) {
         }),
     };
 }
-/** True when a permission profile selects the broad-write profile. */
 export function isBroadWritePermissions(permissions) {
     return permissions?.outsideProject === "write";
 }
 function expandHome(path, home) {
     return path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
 }
-/**
- * A fixed-list location both as the literal entry under the canonical home and
- * as the path it resolves to. A dotfiles manager (stow, chezmoi) makes
- * `~/.zshrc` a symlink into an ordinary folder: guarding only the target would
- * let a task remove the link and put a real file in its place.
- */
 function lexicalAndCanonical(home, name, seams) {
     const lexical = join(canonicalizePath(home, seams), name);
     return [lexical, ...symlinkHops(lexical), canonicalizePath(lexical, seams)];
 }
-/**
- * Every symlink directory entry met while resolving `path`, component by
- * component (as `readlink` would follow them), plus where a dangling chain
- * would land. A chain such as
- * `~/.zshrc -> ~/.dotfiles/zshrc -> ~/dotfiles/zshrc` has an intermediate link
- * in a removable directory; replacing it would retarget the protected entry, so
- * each hop the user could replace is protected too. When a followed link
- * points at something missing, creating it would give the entry content, so
- * the first missing component (which covers every missing directory below it)
- * and the full path it would resolve to are protected as well. Bounded: a loop
- * or more than 40 hops stops the walk (such a path resolves to nothing).
- */
 function symlinkHops(path) {
     const { hops, unresolved } = walkSymlinks(path);
     return [...hops, ...unresolved];
@@ -348,8 +274,6 @@ function walkSymlinks(path) {
             link = lstatSync(entry).isSymbolicLink();
         }
         catch {
-            // Missing. Only a followed link makes this a dangling target; a
-            // plain absent path is guarded as it is.
             return { hops, unresolved: followed ? [...new Set([entry, resolve(entry, ...pending)])] : [] };
         }
         if (!link) {
@@ -359,12 +283,11 @@ function walkSymlinks(path) {
         if (++followed > 40 || seen.has(entry))
             break;
         seen.add(entry);
-        // Only a link the user can replace matters (not e.g. macOS's root-owned /tmp -> private/tmp).
         try {
             accessSync(current, constants.W_OK);
             hops.push(entry);
         }
-        catch { /* immutable entry */ }
+        catch { }
         let target;
         try {
             target = readlinkSync(entry);
@@ -382,7 +305,6 @@ function walkSymlinks(path) {
     }
     return { hops, unresolved: [] };
 }
-/** Whether a symlink resolves to nothing: dangling (ENOENT), or looping or over 40 hops (ELOOP). */
 function unresolvable(path) {
     try {
         statSync(path);
@@ -429,23 +351,17 @@ function compileBroadWrite(policy, writableRoot, runtimeWrite, seams) {
         codePaths,
     };
 }
-/** Inside a git worktree folder (`.worktrees/`, `*-worktrees/`) below `root`: its contents, not the folder. */
 function insideWorktreeFolder(path, root) {
     if (!contains(root, path) || path === root)
         return false;
     return path.slice(root.length + 1).split(sep).slice(0, -1)
         .some((part) => part === ".worktrees" || /^[^/]+-worktrees$/.test(part));
 }
-/** Hidden entries of home, and git worktree folders anywhere under it. */
 function disposableHomePath(path, home) {
     if (!contains(home, path) || path === home)
         return false;
     return path.slice(home.length + 1).startsWith(".") || insideWorktreeFolder(path, home);
 }
-/**
- * Canonicalize a write policy once so containment checks and backend rules
- * agree on exactly which paths they are talking about.
- */
 export function compileWritePolicy(policy, seams = {}) {
     return compile(policy, seams, false);
 }
@@ -454,16 +370,6 @@ function contains(root, target) {
         return true;
     return target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
-/**
- * Spell `path` the way the policy spells it when they differ only in case, on
- * macOS. `canonicalizePath` fixes the case of every existing component on a
- * case-insensitive volume, but a missing tail (`~/.NPMRC` while `~/.npmrc` is
- * absent) keeps the caller's case, and the kernel still treats it as the
- * protected name. Seatbelt matches paths case-insensitively on every volume,
- * case-sensitive APFS included, so this folds on darwin without probing the
- * volume: the pre-check decides as the kernel does (#354, #358). The longest
- * policy path that matches case-insensitively wins. Other platforms never fold.
- */
 function alignCaseToPolicy(path, policy, seams) {
     if (currentPlatform(seams) !== "darwin")
         return path;
@@ -490,12 +396,10 @@ function isCredential(path, policy) {
     return (policy.credentialPaths ?? []).some((credential) => contains(credential, path));
 }
 function runtimeRoots(seams) {
-    // Windows resolves Unix root-relative names against the current drive.
     if (currentPlatform(seams) === "win32")
         return [];
     return [...new Set(READ_RUNTIME_ROOTS.map((path) => canonicalizePath(path, seams)))];
 }
-/** Decide read access using the same canonical path and capability precedence as writes. */
 export function evaluateReadAccess(target, policy, seams = {}) {
     const path = alignCaseToPolicy(canonicalizePath(target, seams), policy, seams);
     const permissions = policy.permissions;
@@ -514,11 +418,6 @@ export function evaluateReadAccess(target, policy, seams = {}) {
                         : permissions.outsideProject;
     return mode === "off" ? { allowed: false, path, reason: "read-denied" } : { allowed: true, path };
 }
-/**
- * Decide whether an in-process write to `target` is permitted by a compiled
- * policy. This is the same containment rule the kernel backends enforce, for
- * callers that mutate files directly instead of spawning a child.
- */
 export function evaluateWriteAccess(target, policy, seams = {}) {
     const path = alignCaseToPolicy(canonicalizePath(target, seams), policy, seams);
     if (policy.broad)
@@ -561,8 +460,6 @@ function evaluateBroadWrite(path, policy, broad, seams) {
         return { allowed: true, path };
     }
     if (contains(broad.home, path)) {
-        // Linux cannot separate removal from writing, so its fallback keeps
-        // ordinary (non-dot) top-level home folders read-only instead.
         if (currentPlatform(seams) === "linux" && !disposableHomePath(path, broad.home)) {
             return { allowed: false, path, reason: "permission-denied" };
         }
@@ -570,11 +467,6 @@ function evaluateBroadWrite(path, policy, broad, seams) {
     }
     return { allowed: false, path, reason: "permission-denied" };
 }
-/**
- * Decide whether `target` may be removed or renamed away (unlink, rmdir,
- * rename of the source, or rename over an existing destination). Outside the
- * broad-write profile removal follows write access.
- */
 export function evaluateDeleteAccess(target, policy, seams = {}) {
     const write = evaluateWriteAccess(target, policy, seams);
     const broad = policy.broad;
@@ -582,8 +474,6 @@ export function evaluateDeleteAccess(target, policy, seams = {}) {
         return write;
     const path = write.path;
     if (!broad) {
-        // Project files = Write outside the broad profile: nothing in the
-        // project is removable except worktree folders' contents.
         return policy.permissions?.projectFiles === "write" && contains(policy.writableRoot, path) &&
             !insideWorktreeFolder(path, policy.writableRoot)
             ? { allowed: false, path, reason: "delete-denied" } : write;
@@ -601,13 +491,6 @@ export function evaluateDeleteAccess(target, policy, seams = {}) {
     }
     return { allowed: false, path, reason: "delete-denied" };
 }
-/**
- * Whether an already-canonical path lies where a Write level still allows
- * removal: temp, hidden home entries, worktree folders, a Write & delete
- * workspace and runtime scratch (broad profile), or a worktree folder inside a
- * Project files = Write workspace. The leaf is not re-resolved, so a caller can
- * ask about a symlink's own directory entry.
- */
 export function isRemovableUnderWrite(path, policy) {
     const broad = policy.broad;
     if (broad) {
@@ -647,16 +530,6 @@ function runLocalSnapshot() {
             : { ok: false, detail: output.trim() || `tmutil exited ${code}` }));
     });
 }
-/**
- * Start an APFS local snapshot (`tmutil localsnapshot`) before a confined run
- * whose Outside project level lets it change files outside the project: Write
- * & delete can remove them, and Write can still truncate, chmod or chflags
- * them in place. macOS only; it needs no elevated privileges. The snapshot
- * runs in the background and never blocks or fails the run; callers log a
- * failed outcome. Snapshots are volume-wide and purgeable, so one per 15
- * minutes per process is enough. `PI_SANDBOX_RECOVERY_SNAPSHOT=off` disables it
- * (test suites set it so they do not create real snapshots).
- */
 export function takeRecoverySnapshot(permissions, seams = {}) {
     if (!canWrite(permissions?.outsideProject) || process.env.PI_SANDBOX_RECOVERY_SNAPSHOT === "off") {
         return { started: false, reason: "not-needed" };
@@ -677,7 +550,6 @@ export function takeRecoverySnapshot(permissions, seams = {}) {
     }
     return { started: true, done };
 }
-/** Test hook: forget the last snapshot time. */
 export function resetRecoverySnapshotClock() {
     lastRecoverySnapshot = 0;
 }
@@ -686,7 +558,6 @@ function broadProtectedPaths(policy, broad) {
         ...(policy.permissions?.storedCredentials === "read-write" ? [] : policy.credentialPaths ?? []), ...broad.codePaths,
         ...(!canWrite(policy.permissions?.projectFiles) ? [policy.writableRoot] : [])];
 }
-/** Quote a path as an SBPL string literal. */
 function sbpl(path) {
     return `"${path.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
@@ -726,8 +597,6 @@ function buildPermissionProfile(policy, seams) {
     }
     if (permissions.outsideProject === "read-write")
         rules.push("(allow file-write*)");
-    // Temporary host paths are not granted for off/read: doing so would expose
-    // other users' files in temp. /dev remains necessary for basic shell I/O.
     for (const root of TEMP_ROOTS.filter((path) => permissions.outsideProject === "read-write" || path === "/dev")
         .map((path) => canonicalizePath(path, seams))) {
         rules.push(`(allow file-write* (subpath ${sbpl(root)}))`);
@@ -742,14 +611,11 @@ function buildPermissionProfile(policy, seams) {
         else
             rules.push(`(deny file-write* (subpath ${sbpl(root)}))`);
     };
-    // Last matching SBPL rule wins. Credential rules override project and outside;
-    // explicit denyWrite entries always override every write allowance.
     for (const path of policy.compatibilityWrite ?? [])
         scoped(path, "read-write");
     scoped(policy.writableRoot, permissions.projectFiles);
     if (permissions.projectFiles === "write" && !TEMP_ROOTS.filter((root) => root !== "/dev")
         .some((root) => contains(canonicalizePath(root, seams), policy.writableRoot))) {
-        // Write without delete: only a worktree folder's contents stay removable.
         const project = sbplRegexPath(policy.writableRoot);
         rules.push(`(deny file-write-unlink (subpath ${sbpl(policy.writableRoot)}))`, `(allow file-write-unlink (regex #"^${project}/(.+/)?[.]worktrees/."))`, `(allow file-write-unlink (regex #"^${project}/(.+/)?[^/]+-worktrees/."))`);
     }
@@ -757,15 +623,11 @@ function buildPermissionProfile(policy, seams) {
         scoped(path, "read-write");
     for (const path of policy.credentialPaths ?? [])
         scoped(path, permissions.storedCredentials);
-    // Explicit unlink denials too: a `file-write-unlink` allowance above would
-    // otherwise outrank a `file-write*` denial.
     for (const path of policy.denyWrite) {
         rules.push(`(deny file-write* (subpath ${sbpl(path)}))`);
         if (permissions.projectFiles === "write")
             rules.push(`(deny file-write-unlink (subpath ${sbpl(path)}))`);
     }
-    // Protect the directory entries, not their contents: unrelated children can
-    // still be created, while renaming a parent cannot move a denied subtree.
     for (const path of protectedAncestors(protectedPaths))
         rules.push(`(deny file-write-unlink (literal ${sbpl(path)}))`);
     for (const path of policy.compatibilityWrite ?? [])
@@ -774,19 +636,9 @@ function buildPermissionProfile(policy, seams) {
         rules.push("(deny network*)");
     return [...rules, ""].join("\n");
 }
-/** Escape a canonical path for an SBPL regular expression literal. */
 function sbplRegexPath(path) {
     return path.replace(/[\\.^$|?*+()[\]{}"]/g, (char) => `\\${char}`);
 }
-/**
- * The broad-write profile on Seatbelt.
- *
- * Seatbelt has no separate rename operation: `file-write-unlink` guards unlink,
- * rmdir, the source of a rename, and an existing destination a rename replaces.
- * Denying it outside the disposable roots therefore refuses `rm`, `rm -rf` and
- * `mv dir elsewhere`, and also a save that renames a temp file over an existing
- * file there. Writing a file in place (truncate + write) stays allowed.
- */
 function buildBroadProfile(policy, seams) {
     const permissions = policy.permissions;
     const broad = policy.broad;
@@ -805,10 +657,6 @@ function buildBroadProfile(policy, seams) {
     }
     const home = sbplRegexPath(broad.home);
     rules.push(`(allow file-write-unlink (regex #"^${home}/[.][^/]+$"))`, `(allow file-write-unlink (regex #"^${home}/[.][^/]+/"))`, `(allow file-write-unlink (regex #"^${home}/(.+/)?[.]worktrees/."))`, `(allow file-write-unlink (regex #"^${home}/(.+/)?[^/]+-worktrees/."))`);
-    // Write-denied controls and credentials override every broad grant above. A rule naming
-    // `file-write-unlink` outranks a `file-write*` wildcard whatever their
-    // order (verified on the real kernel), so each protected path also gets an
-    // explicit unlink denial; otherwise the removal grants above would reopen it.
     const denyWrite = (path) => rules.push(`(deny file-write* (subpath ${sbpl(path)}))`, `(deny file-write-unlink (subpath ${sbpl(path)}))`);
     if (!canWrite(permissions.projectFiles))
         denyWrite(project);
@@ -822,8 +670,6 @@ function buildBroadProfile(policy, seams) {
     }
     for (const path of policy.denyWrite)
         denyWrite(path);
-    // Renaming an ancestor would move a protected subtree to an unprotected path,
-    // and renaming the workspace's ancestors could redirect the next launch.
     const anchors = [...broadProtectedPaths(policy, broad), project];
     for (const path of [...new Set([...protectedAncestors(anchors), project])]) {
         rules.push(`(deny file-write-unlink (literal ${sbpl(path)}))`);
@@ -832,23 +678,18 @@ function buildBroadProfile(policy, seams) {
         rules.push("(deny network*)");
     return [...rules, ""].join("\n");
 }
-/** Build the macOS sandbox-exec wrapper and its SBPL profile. */
 function buildMacOSSandboxCommand(args, seams) {
-    // Match on the real (symlink-resolved) path — sandbox-exec evaluates the
-    // canonical path, so /tmp/x must be written as /private/tmp/x.
     const policy = compile(args.policy, seams, false);
     const profile = policy.broad ? buildBroadProfile(policy, seams)
         : policy.permissions ? buildPermissionProfile(policy, seams) : [
             "(version 1)",
-            "(allow default)", // permissive base: reads, exec, network
-            "(deny file-write*)", // ...then deny all writes...
-            `(allow file-write* (subpath ${sbpl(policy.writableRoot)}))`, // ...except here
-            `(allow file-write* (subpath ${sbpl(`${policy.home}/.pi`)}))`, // pi state
-            '(allow file-write* (subpath "/private/var/folders"))', // macOS temp / our runtime
+            "(allow default)",
+            "(deny file-write*)",
+            `(allow file-write* (subpath ${sbpl(policy.writableRoot)}))`,
+            `(allow file-write* (subpath ${sbpl(`${policy.home}/.pi`)}))`,
+            '(allow file-write* (subpath "/private/var/folders"))',
             '(allow file-write* (subpath "/private/tmp"))',
-            '(allow file-write* (subpath "/dev"))', // /dev/null etc.
-            // Deny rules come last: SBPL applies the last matching rule, so these
-            // carve holes back out of the allowances above.
+            '(allow file-write* (subpath "/dev"))',
             ...policy.denyWrite.map((path) => `(deny file-write* (subpath ${sbpl(path)}))`),
             "",
         ].join("\n");
@@ -863,9 +704,7 @@ const macOSSandboxBackend = {
     executable: MACOS_SANDBOX_EXEC,
     buildCommand: buildMacOSSandboxCommand,
 };
-/** Resolve only a root-owned system executable; never inspect task PATH. */
 function systemSandboxExecutable(name) {
-    // Never resolve the host-side confinement launcher through task-influenced PATH.
     for (const directory of ["/usr/bin", "/bin"]) {
         const candidate = join(directory, name);
         try {
@@ -875,7 +714,7 @@ function systemSandboxExecutable(name) {
             accessSync(candidate, constants.X_OK);
             return candidate;
         }
-        catch { /* Try the next system location. */ }
+        catch { }
     }
     return undefined;
 }
@@ -892,39 +731,10 @@ export function executableFromPath(name) {
             return candidate;
         }
         catch {
-            // A PATH entry may disappear or be inaccessible between lookup and use.
         }
     }
     return undefined;
 }
-/**
- * Give an absent denied path something the kernel can hold out.
- *
- * A mount needs a mount point. `--ro-bind-try` skips a source that does not
- * exist, so before this a denied path that had not been created yet was not
- * denied at all: inside the sandbox `echo secret > .env.local` simply created
- * it. `.env` and `.env.local` are absent in most projects, which made the
- * packaged defaults hold on macOS — SBPL denies by resolved path, existing or
- * not — and not on Linux.
- *
- * Nothing bubblewrap offers closes that without a mount point, and every
- * bubblewrap operation that would create one (`--dir`, `--file`, `--tmpfs`)
- * creates it through the read-write bind of the project, which is to say on the
- * real filesystem anyway. So the placeholder is created here, deliberately and
- * visibly, rather than as a side effect of a mount operation.
- *
- * An empty regular file is the least destructive placeholder: a later
- * `cp .env.example .env` overwrites it, where an empty *directory* at that path
- * would fail. Callers whose denied entry has to be a directory create it before
- * building the command, and an entry that already exists — file or directory —
- * is bound as it is. The file is created with O_EXCL, so anything that appears
- * in the meantime is bound rather than clobbered, and it is left in place
- * afterwards because a resumed task re-runs the launch vector it captured and
- * its `--ro-bind` sources have to still be there.
- *
- * Returns false when the placeholder could not be created. Callers must fail
- * closed for writable regions: a task may replace or chmod the blocking parent.
- */
 function materializeDenyPath(path) {
     if (existsSync(path))
         return true;
@@ -934,30 +744,13 @@ function materializeDenyPath(path) {
         return true;
     }
     catch {
-        // Re-check rather than trust the errno. EEXIST from the O_EXCL create
-        // means the path appeared in between, which is the outcome we wanted and
-        // not ours to overwrite; EEXIST from the mkdir means a parent is a
-        // regular file, and nothing can exist under it. Only the first leaves a
-        // source a bind can use.
         return existsSync(path);
     }
 }
-/**
- * Whether a denied path lies in a region this backend binds read-write.
- *
- * Everywhere else is already covered by the read-only bind of `/`, so a
- * placeholder there would deny nothing that is not denied already — and would
- * scatter empty files across the host for the sake of it. Materializing is
- * confined to the two regions that are genuinely writable inside the sandbox:
- * the writable root, and the `/tmp` rebind that pi's own tooling needs.
- */
 function writableInsideLinuxSandbox(path, writableRoot) {
     return contains(writableRoot, path) || contains("/tmp", path);
 }
 function buildLinuxSandboxCommand(bwrap, args, seams) {
-    // The caller creates the selected work directory before it reaches this
-    // boundary. Canonicalizing it before bind-mounting keeps symlink aliases from
-    // widening the writable root.
     const policy = compile(args.policy, seams, true);
     if (policy.broad)
         return buildLinuxBroadCommand(bwrap, args, policy, seams);
@@ -977,11 +770,6 @@ function buildLinuxSandboxCommand(bwrap, args, seams) {
             "--bind", policy.writableRoot, policy.writableRoot,
             "--bind", "/tmp", "/tmp",
             "--dev", "/dev",
-            // Layered last so a denied path wins over every writable bind above.
-            // A denied path need not exist yet, so one inside a writable region
-            // is materialized first; `-try` remains for the paths that are
-            // read-only regardless. A writable region whose guard cannot be
-            // materialized must fail before launching the task.
             ...denyBinds,
             "--",
             args.execPath, ...args.execArgs,
@@ -1005,8 +793,6 @@ function buildLinuxPermissionCommand(bwrap, args, policy, seams) {
     if (writableProject && policy.denyWrite.some((path) => contains(path, project))) {
         throw new Error("Linux bubblewrap cannot make a project writable inside a write-denied directory.");
     }
-    // Protected leaves and their writable ancestors become mount points below.
-    // Linux refuses renaming mount points, preventing ancestor replacement.
     if (permissions.outsideProject === "read-write" && (permissions.projectFiles !== "read-write" || permissions.storedCredentials !== "read-write" ||
         policy.denyWrite.length > 0)) {
         throw new Error("Linux bubblewrap cannot enforce restricted project/credential/denyWrite paths under a writable outsideProject mount.");
@@ -1049,8 +835,6 @@ function buildLinuxPermissionCommand(bwrap, args, policy, seams) {
     const mounts = permissions.outsideProject === "off" ? ["--tmpfs", "/"]
         : [permissions.outsideProject === "read" ? "--ro-bind" : "--bind", "/", "/"];
     if (permissions.outsideProject === "off") {
-        // Bounded system executable/library roots only. /tmp is private, not a
-        // host bind: otherwise outsideProject=off would expose user temp data.
         for (const root of RUNTIME_ROOTS) {
             if (existsSync(root))
                 mounts.push("--ro-bind", root, root);
@@ -1076,9 +860,6 @@ function buildLinuxPermissionCommand(bwrap, args, policy, seams) {
                 readOnlyGuards.add(path);
         }
     }
-    // A broad /tmp bind is already present for visible outside roots. Cover
-    // existing leaves and absent leaves via a read-only existing ancestor; do
-    // not create credential or control files in host runtime directories.
     const compatibility = policy.compatibilityWrite ?? [];
     if (compatibility.length) {
         const tmp = canonicalizePath("/tmp", seams);
@@ -1108,9 +889,6 @@ function buildLinuxPermissionCommand(bwrap, args, policy, seams) {
             }
             readOnlyGuards.add(guard);
         }
-        // A writable /tmp can rename any directory above the captured project
-        // root, then substitute a symlink before the next launch. Anchor each
-        // ancestor even when there are no explicit control or credential guards.
         if (permissions.projectFiles !== "off" && contains(tmp, project)) {
             for (const parent of protectedAncestors([project]).filter((path) => contains(tmp, path) && path !== tmp)) {
                 writableAncestors.add(parent);
@@ -1145,10 +923,6 @@ function buildLinuxPermissionCommand(bwrap, args, policy, seams) {
         for (const path of leaves)
             readOnlyGuards.add(path);
     }
-    // A nearest-existing guard can be an ancestor of an unrelated writable
-    // project (e.g. absent ~/.npmrc with a project under ~/work). Mount that
-    // broad guard in path order, keeping its intervening anchors read-only;
-    // only the disjoint project subtree may be rebound writable afterwards.
     const ancestorGuards = [...readOnlyGuards].filter((guard) => scopedMounts.some(({ option, path }) => option === "--bind" && guard !== path && contains(guard, path)));
     for (const guard of ancestorGuards) {
         scopedMounts.push({ option: "--ro-bind", path: guard });
@@ -1180,11 +954,6 @@ function systemListDirectory(path) {
         return [];
     }
 }
-/**
- * Worktree folders (`.worktrees`, `*-worktrees`) within three levels of home.
- * Bounded so a large home cannot stall a launch; a folder created after launch
- * or deeper than that stays read-only on Linux.
- */
 function discoverWorktreeFolders(home, list) {
     const found = [];
     let budget = 4000;
@@ -1202,7 +971,6 @@ function discoverWorktreeFolders(home, list) {
     walk(home, 1);
     return found;
 }
-/** Empty, mode-000 mask sources a hidden credential is bound over. */
 function maskSources(profilePath) {
     const base = join(dirname(profilePath), ".pi-sandbox-mask");
     mkdirSync(base, { recursive: true, mode: 0o700 });
@@ -1220,23 +988,6 @@ function maskSources(profilePath) {
     }
     return { directory, file };
 }
-/**
- * The broad-write profile on Bubblewrap.
- *
- * Mount namespaces cannot separate removal from writing, and Landlock is not
- * reachable from Node or bwrap here, so Linux uses the documented fallback:
- * the root is read-only; temp, the workspace, hidden home entries and worktree
- * folders are writable (removal included); ordinary top-level home folders and
- * home itself stay read-only, so sibling repositories cannot even be edited in
- * place there. Off credentials are masked by empty mode-000 mounts, Read
- * credentials are read-only binds, and Read / write credentials follow the
- * surrounding broad-write rules. Code that runs later and caller-denied paths
- * are read-only binds. Every writable bind and protected leaf is a mount point,
- * which Linux refuses to rename. A protected
- * symlink inside a writable directory (a stow link in `~/.config`) makes that
- * directory read-only with each existing entry bound writable again, so only
- * new top-level entries there are refused.
- */
 function buildLinuxBroadCommand(bwrap, args, policy, seams) {
     const permissions = policy.permissions;
     const broad = policy.broad;
@@ -1289,16 +1040,9 @@ function buildLinuxBroadCommand(bwrap, args, policy, seams) {
     const readOnly = new Set();
     const directoryLocation = (path) => [...DIRECTORY_LOCATIONS]
         .some((name) => canonicalizePath(join(broad.home, name), seams) === path);
-    // The literal fixed-list entry (a dangling `~/.ssh` link) or its canonical path.
     const directoryEntry = (path) => directoryLocation(path) ||
         [...DIRECTORY_LOCATIONS].some((name) => join(broad.home, name) === path);
-    // Directories holding a protected symlink: read-only, so the link cannot be
-    // replaced, with their existing entries bound writable again below.
     const linkParents = new Set();
-    // Where dangling links would land. Only the first missing component of each
-    // needs a guard: nothing can be created below a read-only mount or a locked
-    // parent. It is a directory when more of the path lies below it, or when the
-    // link is a directory-type entry (`~/.ssh -> ~/work/ssh`).
     const firstMissing = new Map();
     const belowFirstMissing = new Set();
     for (const path of protectedPaths) {
@@ -1319,34 +1063,20 @@ function buildLinuxBroadCommand(bwrap, args, policy, seams) {
         try {
             link = lstatSync(path).isSymbolicLink();
         }
-        catch { /* absent or intermediate link */ }
+        catch { }
         if (canonicalizePath(path, seams) !== path || (link && unresolvable(path))) {
-            // A literal twin of a canonical deny entry: its target is guarded on
-            // its own. A looping link resolves to nothing (ELOOP), and a dangling
-            // one's missing target is guarded below, so only the link itself
-            // needs guarding here. A symlink leaf inside a writable root could be
-            // replaced, so its directory is protected; home already is.
             if (link && dirname(path) !== broad.home && writableAt(dirname(path)))
                 linkParents.add(dirname(path));
             return;
         }
         if (belowFirstMissing.has(path) && !firstMissing.has(path))
-            return; // Its first missing component is guarded.
+            return;
         if (firstMissing.has(path)) {
-            // Where a dangling link would land: nothing may be created there.
-            // A missing directory gets an empty read-only placeholder directory,
-            // so only that one name is taken, not every new entry beside it
-            // (`~/.cache/<tool>/…` would otherwise lock all of `~/.cache`). A
-            // missing file is not planted in the user's files: its parent is
-            // locked instead (entries stay writable, see below), except in the
-            // workspace root and temp, which must keep accepting new entries,
-            // so the file placeholder is bound there. Each placeholder made is
-            // reported, and the workspace and temp fail closed without one.
             if (!writableAt(path))
                 return;
             const ancestor = dirname(path);
             if (ancestor === broad.home)
-                return; // Home is read-only already.
+                return;
             const failClosed = ancestor === project || broad.tempRoots.includes(ancestor);
             const directory = firstMissing.get(path);
             if (directory || failClosed) {
@@ -1356,7 +1086,7 @@ function buildLinuxBroadCommand(bwrap, args, policy, seams) {
                     try {
                         makeDirectory(path);
                     }
-                    catch { /* Re-checked below. */ }
+                    catch { }
                     made = exists(path);
                 }
                 else {
@@ -1376,7 +1106,7 @@ function buildLinuxBroadCommand(bwrap, args, policy, seams) {
         }
         if (!exists(path)) {
             if (!writableAt(path))
-                return; // Nothing inside the sandbox can create it.
+                return;
             let ancestor = dirname(path);
             while (!exists(ancestor) && dirname(ancestor) !== ancestor)
                 ancestor = dirname(ancestor);
@@ -1412,11 +1142,6 @@ function buildLinuxBroadCommand(bwrap, args, policy, seams) {
         guard(path, false);
     if (permissions.projectFiles === "read")
         readOnly.add(project);
-    // A read-only link parent keeps its existing entries writable: each one is
-    // bound back read-write (a mount point, so it cannot be renamed away either).
-    // Only new top-level entries in that directory are lost. Protected entries
-    // keep their own mounts, and a symlink entry is never bound: a bind follows
-    // it, and writes through it already meet its target's own mounts.
     const rebound = new Set();
     for (const parent of linkParents)
         readOnly.add(parent);
@@ -1430,8 +1155,6 @@ function buildLinuxBroadCommand(bwrap, args, policy, seams) {
             rebound.add(path);
         }
     }
-    // Intermediate directories between a writable root and anything bound
-    // inside it become mount points too, so none of them can be renamed away.
     const anchors = new Set();
     for (const target of [...writableRoots, ...readOnly, ...hidden.map((entry) => entry.path)]) {
         for (const parent of protectedAncestors([target])) {
@@ -1443,7 +1166,6 @@ function buildLinuxBroadCommand(bwrap, args, policy, seams) {
     const mounts = [
         ...[...anchors].map((path) => ({ option: "--bind", source: path, path, rank: 0 })),
         ...writableRoots.map((path) => ({ option: "--bind", source: path, path, rank: 1 })),
-        // `-try`: an entry removed before a resumed launch stays read-only instead of failing it.
         ...[...rebound].map((path) => ({ option: "--bind-try", source: path, path, rank: 1 })),
         ...[...readOnly].map((path) => ({ option: "--ro-bind", source: path, path, rank: 2 })),
         ...hidden.map(({ path, source }) => ({ option: "--ro-bind", source, path, rank: 3 })),
@@ -1484,11 +1206,6 @@ function selectedSandboxBackend(seams) {
         return linuxSandboxBackend(seams);
     return undefined;
 }
-/**
- * Why no backend applies here. The requirement only: what a caller can do
- * instead is a property of that caller's surface, not of the platform, and is
- * supplied through `SandboxRequest.remedy`.
- */
 function unavailableMessage(platform) {
     if (platform === "linux") {
         return "Linux sandbox requires executable bubblewrap (bwrap) in /usr/bin or /bin. Install bubblewrap to enable it.";
@@ -1498,7 +1215,6 @@ function unavailableMessage(platform) {
     }
     return `sandbox is unsupported on ${platform}.`;
 }
-/** Report which backend this platform would select, and why it would not. */
 export function describeSandboxSupport(seams = {}) {
     const platform = currentPlatform(seams);
     const backend = selectedSandboxBackend(seams);
@@ -1513,19 +1229,12 @@ export function describeSandboxSupport(seams = {}) {
     }
     return { supported: true, platform, backend: backend.id, executable: backend.executable };
 }
-/** The message explaining why no backend is available on this platform. */
 export function sandboxUnavailableMessage(seams = {}) {
     return unavailableMessage(currentPlatform(seams));
 }
-/** True when an OS write-sandbox backend can be applied on this platform. */
 export function sandboxSupported(seams = {}) {
     return selectedSandboxBackend(seams) !== undefined;
 }
-/**
- * Resolve the caller's default-on, explicit-request, and opt-out policy before
- * spawning. A selected backend always returns its wrapper; callers never retry
- * the child directly when that wrapper exits or cannot initialize.
- */
 export function maybeBuildSandboxCommand(args, request, seams = {}) {
     if (args.policy.permissions?.commands === false) {
         throw new Error("Sandbox commands permission is off; enable commands before launching a sandboxed process (including bootstrap).");
@@ -1545,10 +1254,6 @@ export function maybeBuildSandboxCommand(args, request, seams = {}) {
     }
     return backend.buildCommand(args, seams);
 }
-/**
- * Return the selected backend's executable and ordered argv wrapper around the
- * target. Windows requires a Windows backend, including for legacy policies.
- */
 export function buildSandboxCommand(args, seams = {}) {
     if (args.policy.permissions?.commands === false) {
         throw new Error("Sandbox commands permission is off; enable commands before launching a sandboxed process (including bootstrap).");

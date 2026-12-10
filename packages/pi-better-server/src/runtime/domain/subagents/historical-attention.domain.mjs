@@ -4,7 +4,6 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { durableSubagentRoot } from "./session-store.domain.mjs";
 import { parkedWaits } from "./worker-waits.domain.mjs";
-/** Discovery is not adoption: the captured owner and wait evidence stay untouched. */
 export function historicalWaits(origin) {
     if (!origin)
         return [];

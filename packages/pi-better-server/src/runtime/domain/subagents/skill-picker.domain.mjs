@@ -1,11 +1,4 @@
 // Generated fixed launch domain from packages/pi-better-subagents/skill-picker.ts. Do not edit directly.
-/**
- * Shared searchable skill checkbox picker.
- *
- * Both selected-skill entry points use this component: `/subagents settings`
- * for the global default and `/agents` for a role or named agent. It only
- * renders metadata and returns paths; it never loads a model or writes files.
- */
 import { existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import * as Tui from "@earendil-works/pi-tui";
@@ -44,7 +37,6 @@ export function createSkillPicker(options) {
     const checked = new Map();
     for (const path of options.selected)
         checked.set(pathKey(path), path);
-    // Keep saved/manual rows available even after they are unchecked.
     const extraPaths = new Map(checked);
     const skills = [...options.skills].sort((left, right) => left.name.localeCompare(right.name) || left.path.localeCompare(right.path));
     function request() {

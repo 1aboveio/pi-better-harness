@@ -12,7 +12,6 @@ function buildDiagnostics(run, exitCode, status) {
         status,
     };
 }
-/** Classify a child process exit before persisting its run metadata. */
 export function classifyChildExit(code, run) {
     const diagnostics = buildDiagnostics(run, code);
     const exitedSuccessfully = code === 0 || code === null;
@@ -43,10 +42,6 @@ export function classifyChildExit(code, run) {
             verdict: `! incomplete child exit (exit ${code})`,
         };
     }
-    // A zero exit with terminal evidence still proves nothing about the model: Pi
-    // ends the loop normally when the last request could not be served, and the
-    // stream is coherent. Without this check such a run is reported as ✓ completed
-    // with whatever partial text preceded the error.
     if (run.modelError) {
         return {
             status: "failed",
@@ -64,10 +59,6 @@ export function classifyChildExit(code, run) {
         verdict: "✓ completed",
     };
 }
-/**
- * Resolve lifecycle validation for any terminal/persisted run.
- * Prefer a stored classification when present; otherwise derive from status + log.
- */
 export function resolveLifecycle(meta, run) {
     const diagnostics = buildDiagnostics(run, meta.exitCode, meta.status);
     if (meta.status === "killed") {
@@ -79,8 +70,6 @@ export function resolveLifecycle(meta, run) {
         };
     }
     if (meta.lifecycleClassification) {
-        // Never trust a stored "complete" without re-checking stream evidence.
-        // Fresh finalization and result formatting both require current log authority.
         if (meta.lifecycleClassification === "complete") {
             const exitCode = meta.exitCode === undefined ? 0 : meta.exitCode;
             const outcome = classifyChildExit(exitCode, run);
@@ -101,9 +90,6 @@ export function resolveLifecycle(meta, run) {
             summary: summaryFor(classification),
         };
     }
-    // Backward-compatible derivation for older meta without lifecycleClassification.
-    // Never trust a bare "completed" status alone — re-validate against log evidence
-    // so pre-#86 false-completed records cannot render as clean final answers.
     if (meta.failureReason === "incomplete-stream") {
         const classification = !run.sawEnd
             ? "incomplete_no_terminal_event"
@@ -118,8 +104,6 @@ export function resolveLifecycle(meta, run) {
     if (meta.status === "completed" || meta.status === "failed") {
         const exitCode = meta.exitCode === undefined ? 0 : meta.exitCode;
         const outcome = classifyChildExit(exitCode, run);
-        // Preserve distinct killed path above; here only completed/failed remain.
-        // Nonzero exits stay failed_exit even if status was mis-recorded completed.
         return {
             classification: outcome.classification,
             incomplete: outcome.incomplete,
@@ -127,7 +111,6 @@ export function resolveLifecycle(meta, run) {
             summary: summaryFor(outcome.classification),
         };
     }
-    // running / exited fallbacks — not clean completion.
     return {
         classification: "lost",
         incomplete: false,
@@ -157,7 +140,6 @@ function summaryFor(classification) {
             return "lifecycle lost";
     }
 }
-/** Render diagnostics block shared by incomplete and general result formatting. */
 export function formatLifecycleDiagnostics(lifecycle) {
     const d = lifecycle.diagnostics;
     const unmatched = d.unmatchedTools.length
@@ -170,7 +152,6 @@ export function formatLifecycleDiagnostics(lifecycle) {
         ...modelError,
     ].join("\n");
 }
-/** Render the evidence for a child that exited before producing a final answer. */
 export function formatIncompleteResult(run, rawLogTail, lifecycle) {
     const validation = lifecycle ?? {
         classification: !run.sawEnd ? "incomplete_no_terminal_event" : "incomplete_open_tools",
@@ -199,15 +180,9 @@ export function formatIncompleteResult(run, rawLogTail, lifecycle) {
         rawLogTail,
     ].join("\n");
 }
-/** Best-effort parsed body shared by incomplete / orphaned / lost diagnostics. */
 function bestParsedOutput(run) {
     return run.finalText || run.lastActivity || "(no parsed assistant output)";
 }
-/**
- * Non-final diagnostic for an orphaned run (#65).
- * Supervision is broken; related process-group work may still be alive.
- * Surfaces best-CURRENT artifacts without pretending the run finished.
- */
 export function formatOrphanedResult(run, rawLogTail) {
     return [
         "Run is orphaned — non-final. Supervision was lost; related processes may still be alive.",
@@ -220,11 +195,6 @@ export function formatOrphanedResult(run, rawLogTail) {
         rawLogTail,
     ].join("\n");
 }
-/**
- * Terminal-unknown diagnostic for a lost run (#65).
- * No related process remains and no coherent terminal completion was observed.
- * Surfaces best-AVAILABLE artifacts without claiming normal completion/failure.
- */
 export function formatLostResult(run, rawLogTail) {
     return [
         "Run is lost: no related process remains and no coherent terminal completion was observed.",
@@ -237,20 +207,12 @@ export function formatLostResult(run, rawLogTail) {
         rawLogTail,
     ].join("\n");
 }
-/**
- * Format `subagent_result` body. Incomplete classifications never present
- * progress text as a clean final answer; all paths include lifecycle diagnostics.
- * Lost runs use the dedicated #65 diagnostic so best-available artifacts stay
- * consistent with the registered tool path.
- */
 export function formatSubagentResult(input) {
     const { id, status, exitCode, statSeg, run, rawLogTail, lifecycle } = input;
-    // Ordinary ordered tool histories are omitted from the head (#312).
     const head = `[${id} · ${status} · exit ${exitCode}${statSeg} · lifecycle ${lifecycle.classification}]`;
     if (lifecycle.incomplete) {
         return `${head}\n${formatIncompleteResult(run, rawLogTail, lifecycle)}`;
     }
-    // Terminal lost: dedicated diagnostic + best-available artifacts (#65).
     if (status === "lost" || lifecycle.classification === "lost") {
         return `${head}\n${formatLostResult(run, rawLogTail)}`;
     }

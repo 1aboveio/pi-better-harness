@@ -80,7 +80,6 @@ function canonicalRoot(root) {
         return resolve(root);
     }
 }
-/** Fixed runtime adapter borrows its mutation connection; it retains ownership. */
 export function bindRuntimeOutcomeStore(root, store) {
     const key = canonicalRoot(root);
     let entry = runtimeStores.get(key);
@@ -105,7 +104,6 @@ export function registerAssignmentAttempt(binding, attemptId) {
         throw new Error("Unsupported assignment outcome capability.");
     withStore((store) => store.registerAssignment({ ...binding, attemptId }));
 }
-/** Called before any completion handoff, including callback:false and inactive parents. */
 export function commitAssignmentTerminal(meta, recoveryFailure = false) {
     const binding = meta.assignment;
     if (!binding)
@@ -117,10 +115,8 @@ export function commitAssignmentTerminal(meta, recoveryFailure = false) {
         if (!["failed", "completed", "killed", "lost"].includes(meta.status) || (meta.status === "completed" && meta.park))
             return null;
         const waits = store.listWaits({ owner: binding.owner }).filter((w) => w.origin?.assignmentRef === binding.assignmentId);
-        // A published automatic attempt's exit belongs to bounded recovery first.
         if (!recoveryFailure && meta.status !== "killed" && meta.operations?.resumeLaunchToken && waits.some((w) => !w.acknowledgement && ["resuming", "ready"].includes(w.phase)))
             return null;
-        // A coherent attempt exit does not establish interpretation or completion.
         if (meta.status === "completed" && waits.some((w) => !w.acknowledgement))
             return null;
         let report = null;
@@ -150,9 +146,6 @@ export function commitAssignmentTerminal(meta, recoveryFailure = false) {
                 waits: waits.map((w) => ({ waitId: w.waitId, generation: w.generation, cancelEpoch: w.cancelEpoch })), });
         }
         catch (error) {
-            // A competing finalizer may commit after our initial read. The store
-            // still refuses rewrites; return only the same captured binding's winner.
-            // Borrowed runtime stores use a different coordinator module's StoreError constructor.
             if (error instanceof Error && error.name === "StoreError" && "code" in error
                 && error.code === "validation" && error.message === "A terminal assignment cannot be rewritten or reopened.") {
                 const winner = store.getAssignmentOutcome(binding.assignmentId);
@@ -258,7 +251,6 @@ export function inspectOutcome(meta, input) {
                 }
             });
         }
-        // Check retained references before recording an inspection, never a worker read.
         const unavailableEvidence = [];
         for (const pin of [...outcome.evidence, ...store.listEvidencePins({ waitId: outcome.eventId, generation: 1 })]) {
             if ((pin.kind === "log" || pin.kind === "artifact") && isAbsolute(pin.ref)) {

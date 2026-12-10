@@ -60,7 +60,6 @@ export function captureGapsFor(meta) {
     }
     return gaps;
 }
-/** Page retained raw bytes with this task's generation and disclosed capture/retention loss. */
 export function pageTaskLog(meta, request = {}) {
     return pageRetainedFile(meta.logPath, {
         ...request,
@@ -75,10 +74,6 @@ export function resolveMaxLogBytes(value) {
         return DEFAULT_MAX_LOG_BYTES;
     return Math.max(64 * 1024, Math.floor(value));
 }
-/**
- * Compact in place so detached children keep writing to the same inode. A
- * rename-based rotation would leave their inherited descriptor unbounded.
- */
 export function retainLogTail(logPath, maxBytes) {
     let size;
     try {
@@ -112,7 +107,7 @@ export function retainLogTail(logPath, maxBytes) {
             try {
                 closeSync(fd);
             }
-            catch { /* best effort */ }
+            catch { }
         }
     }
     const discardedBytes = Math.max(0, size - retained.length);
