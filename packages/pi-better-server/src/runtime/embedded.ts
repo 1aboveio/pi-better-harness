@@ -293,7 +293,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         if (stopping) throw new Error("Embedded runtime is stopping");
         if (Date.now() < backgroundRetryAt) throw new Error(backgroundFailure);
         background ??= createBackgroundTools(root, instance, () => Boolean(stopping), observe,
-          undefined, undefined, undefined, undefined, () => connect(), shared, generationLease).then(opened => {
+          undefined, undefined, undefined, undefined, { openCancellationClient: () => connect(), shared, generationLease }).then(opened => {
           backgroundFailure = undefined;
           return openedBackground = opened;
         }).catch(error => {

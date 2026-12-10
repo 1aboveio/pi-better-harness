@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -14,6 +15,9 @@ import { OwnershipStore } from "../src/core/ownership.ts";
 import { ownershipPathFor } from "../src/paths.ts";
 import { Client, makeEnv, waitFor } from "./helpers.ts";
 import { onlyStatusProbeRemains } from "./support/runtime-status.ts";
+import { backgroundParametersDigest } from "../../pi-better-background-tasks/src/managed-authority.ts";
+import { ListParams } from "../../pi-better-background-tasks/src/list-schema.ts";
+import { readAdmissionStartToken } from "../../pi-better-background-tasks/src/process-identity.ts";
 
 test("real SQLite runner obligations exclude terminal history, unread waits and corrupt records", { timeout: 25_000 }, async t => {
   const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
@@ -324,6 +328,58 @@ test("registered work connection retains runtime without hosted ownership; probe
   now += 99; await daemon.sweepIdle(); assert.equal(existsSync(daemon.socketPath), true);
   now++; await daemon.sweepIdle(); await daemon.closed;
   assert.equal(existsSync(daemon.socketPath), false);
+});
+
+test("first Daemon Background list leaves the Server eligible for idle shutdown on caller exit", { timeout: 15_000 }, async t => {
+  const env = makeEnv();
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = env.agentDir;
+  t.after(() => {
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgent;
+  });
+  // The test base may be deep enough to exceed the Unix socket path limit.
+  const serverDir = process.env.PI_SERVER_TEST_SOCKET_DIR ?? env.serverDir;
+  let now = 1000;
+  const daemon = await startDaemon({ serverDir, runtimeIdleMs: 100, startupGraceMs: 0, now: () => now });
+  const caller = new WorkClient(daemon.socketPath, env.agentDir, ["runtime-background-execution-v1"]);
+  const probe = await Client.connect(daemon.socketPath);
+  t.after(async () => { probe.close(); caller.close(); await daemon.stop(); });
+  const { instanceId } = await caller.ready;
+  await probe.request({ type: "hello", protocolVersion: 1, runtimeRoot: env.agentDir });
+  const status = async () => {
+    const response = await probe.request({ type: "runtime_get_status" });
+    assert.equal(response.success, true, response.error);
+    return response.data;
+  };
+  const clientId = "foreground-list-caller";
+  await caller.request("runtime_register_client", { clientId });
+  const id = randomUUID(), secret = randomBytes(32).toString("hex");
+  const grants = join(env.agentDir, "background-tool-admission");
+  mkdirSync(grants, { mode: 0o700 });
+  writeFileSync(join(grants, `${id}.json`), JSON.stringify({
+    id, version: 2, instanceId, secretHash: createHash("sha256").update(secret).digest("hex"),
+    key: id, tool: "bg_task_list", params: {}, parametersDigest: backgroundParametersDigest(ListParams),
+    owner: { kind: "parent-session", workspace: env.cwd, sessionId: "caller-session" }, branchIds: [],
+    pid: process.pid, start: readAdmissionStartToken(process.pid), projectTrusted: true,
+  }), { mode: 0o600 });
+  const listed = await caller.request("runtime_background_tool", { authority: { id, secret } });
+  assert.match(listed.content[0].text, /No background tasks found/);
+  now += 100;
+  await daemon.sweepIdle();
+  assert.equal((await status()).nextIdleDeadline, null, "the registered caller retains the Server");
+  caller.close();
+  const disconnected = await waitFor("caller disconnect", async () => {
+    const live = await status();
+    return !live.livenessReasons.some((reason: { kind: string; id: string }) => reason.kind === "connection" && reason.id === clientId) && live;
+  }, 2000);
+  assert.equal(disconnected.nextIdleDeadline, now + 100, `idle deadline after caller exit, liveness: ${JSON.stringify(disconnected.livenessReasons)}`);
+  now += 100;
+  await daemon.sweepIdle();
+  await daemon.closed;
+  const checkpoint = JSON.parse(readFileSync(join(daemon.serverDir, "clean-stop.json"), "utf8"));
+  assert.equal(checkpoint.reason, "clean-stop");
+  assert.equal(checkpoint.token, instanceId);
 });
 
 test("100 runtime registration/shutdown races accept or reject for reconnect", { timeout: 60_000 }, async () => {
