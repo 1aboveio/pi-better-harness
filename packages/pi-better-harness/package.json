@@ -65,6 +65,7 @@
     "CHANGELOG.md",
     "bin/*.mjs",
     "lib/*.mjs",
+    "lib/experiments.d.mts",
     "lib/codex-models/**",
     "lib/prompt.html",
     "lib/console.html",
@@ -75,7 +76,6 @@
     "lib/console-icons.svg",
     "lib/instructions.d.mts",
     "lib/prompt-tools.d.mts",
-    "lib/experiments.d.mts",
     "extensions/**/*.ts",
     "extensions/harness-instructions/**/*.md"
   ],

@@ -107,6 +107,39 @@ test("reopen and repeat a paired Request reconstructed from the selected native 
   assert.equal(await readFile(manager.getSessionFile(), "utf8"), before);
 });
 
+test("repeat rejects a changed historical original before executing or scoring either arm", async t => {
+  const original = { output: "baseline", evidence: evidence({ ...source, entryId: "original-reply", cutoff: after }) };
+  let historical = original;
+  let scores = 0;
+  const { experiments, spec } = await fixture(t, {
+    resolve: ({ source: point }) => ({ ...ready(point), ...(historical && { historical }) }),
+    score: pair => {
+      scores++;
+      return { baseline: pair.baseline.output === pair.historical.output ? "pass" : "fail",
+        candidate: pair.candidate.output === pair.historical.output ? "pass" : "fail", evidence: pair.historical.evidence };
+    },
+  });
+  spec.rubric = await experiments.saveRubric({ name: "Match historical reply", review: { reviewer: "independent", revision: "v1" },
+    expectations: [{ caseId: "status", criteria: "Match the original reply", source: "Independent acceptance check", evidence: original.evidence }] });
+  const first = await experiments.run(spec);
+  assert.equal(first.summary.regressed, 1);
+  const matched = await experiments.repeat(first.id);
+  assert.equal(matched.summary.regressed, 1);
+  assert.deepEqual(matched.cases[0].reconstruction.historical, original);
+
+  for (const changed of [{ ...original, output: "candidate" },
+    { ...original, evidence: evidence({ ...source, entryId: "different-reply", cutoff: after }) }, undefined]) {
+    historical = changed;
+    const repeat = await experiments.repeat(first.id);
+    assert.equal(repeat.status, "unscorable");
+    assert.equal(repeat.summary.improved, 0);
+    assert.equal(repeat.summary.attempted, 0);
+    assert.match(repeat.cases[0].reconstruction.gaps[0], /historical original or its evidence changed/i);
+  }
+  assert.equal(scores, 2);
+  assert.deepEqual(await experiments.open(first.id), first);
+});
+
 test("pin reviewed rubric versions and score only matched arms from cutoff-safe input", async t => {
   const jobs = [], scores = [];
   const late = { ...source, entryId: "later-observation", cutoff: after };

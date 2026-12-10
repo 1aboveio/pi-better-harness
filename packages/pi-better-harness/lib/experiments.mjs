@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { experimentDigest, experimentStore, snapshotExperimentData } from "./experiment-store.mjs";
 import { assertEvidence, assertScope, fields, pinSpec, requireExperiment, text,
   validateDataset, validateRubric, verifyReconstruction } from "./experiment-spec.mjs";
@@ -114,6 +115,8 @@ export function createExperiments({ directory, scope, reconstruction: native, ex
           if (prior?.inputDigest && (prior.inputDigest !== reconstruction.inputDigest ||
               experimentDigest(prior.evidence) !== experimentDigest(reconstruction.evidence)))
             throw Error("Native input or evidence changed since the recorded run");
+          if (prior?.inputDigest && !isDeepStrictEqual(prior.historical, reconstruction.historical))
+            throw Error("Historical original or its evidence changed since the recorded run");
         }
       } catch (error) {
         reconstruction = { source: item.source, fidelity: "incomplete", gaps: [errorMessage(error)], evidence: [] };
