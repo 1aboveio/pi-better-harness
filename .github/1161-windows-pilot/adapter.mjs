@@ -3,28 +3,59 @@ import { createHash } from 'node:crypto';
 
 export const driverSha256 = '224701e7e9b307a20c236397529dd5f8c6795f253df28afa0820966ed586be86';
 
-export function adaptDriver(retained, samplerUrl, verifyClientUrl) {
+export function adaptDriver(retained, samplerUrl, verifyClientUrl, daemonUrl) {
   assert.equal(createHash('sha256').update(retained).digest('hex'), driverSha256);
   const installStart = retained.indexOf('function installPackages(input, expectedArtifact, logName) {');
   const installEnd = retained.indexOf('\nasync function measure() {', installStart);
-  assert.ok(installStart >= 0 && installEnd > installStart);
+  const cleanupStart = retained.indexOf('      const daemonLog = join(transport, "daemon.log");');
+  const cleanupEnd = retained.indexOf('      rmSync(transport, { recursive: true });', cleanupStart);
+  assert.ok(installStart >= 0 && installEnd > installStart && cleanupStart >= 0 && cleanupEnd > cleanupStart);
   const changes = [
     ['import assert from "node:assert/strict";', `import assert from "node:assert/strict";
 import { windowsAccounting } from ${JSON.stringify(samplerUrl)};
 import { verifyClient } from ${JSON.stringify(verifyClientUrl)};
-let accounting, sampleJob;`],
+import { daemonIdleMs, warmDaemon } from ${JSON.stringify(daemonUrl)};
+let accounting, sampleJob, warm;`],
     ['const fake = fileURLToPath(new URL("../../packages/pi-better-server/test/fixtures/agent/extensions/fake.ts", import.meta.url));',
       'const fake = join(prepared, "pi", "fake.ts");'],
     ['const env = { PATH:', `const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.SystemRoot, ComSpec: process.env.ComSpec,
-  USERPROFILE: home, LOCALAPPDATA: join(home, "AppData", "Local"), APPDATA: join(home, "AppData", "Roaming"), PATH:`],
+  USERPROFILE: home, LOCALAPPDATA: join(home, "AppData", "Local"), APPDATA: join(home, "AppData", "Roaming"),
+  PI_SERVER_RUNTIME_ROOT: process.env.PI_SERVER_RUNTIME_ROOT, PI_SERVER_NODE_VERSION: "24.14.1", PATH:`],
     ['for (const path of [root, home, temp, samples, ...(reopenFrom ? [] : [agent, project])]) mkdirSync(path, { mode: 0o700 });',
-      `assert.ok(mode === "direct" && scenario === "idle" && count === 1 && !reopenFrom && !nextGeneration && !directObservation);
+      `assert.ok(mode === "daemon" && daemonManifest && scenario === "idle" && count === 1 && windowMs === 3000 && !reopenFrom && !nextGeneration && !directObservation);
 assert.deepEqual(readdirSync(root), ["agent"], "Expected fresh trial state with only a preinstalled agent");
 assert.deepEqual(readdirSync(agent).sort(), ["npm", "tarballs"], "Unexpected initial agent state");
 for (const path of [home, temp, samples, project]) mkdirSync(path, { mode: 0o700 });`],
     ['if (process.platform === "win32") return null;', 'assert.notEqual(process.platform, "win32", "Windows must use native snapshots");'],
     ['function capture() {\n  const at = Date.now();',
       'function capture() {\n  if (process.platform === "win32") return accounting.capture(sampleJob, process.pid, hosts.map(host => host.child.pid));\n  const at = Date.now();'],
+    ['const child = spawn(node, args, { cwd: transport, env, stdio: ["ignore", fd, fd] });',
+      `const child = spawn(node, args, { cwd: transport, windowsHide: true,
+      env: { ...env, PI_SERVER_DAEMON_IDLE_MS: String(daemonIdleMs) }, stdio: ["ignore", fd, fd] });
+    report.daemonLaunch.pid = child.pid;`],
+    [`    launchStagedDaemon(npm);
+    save();
+    await until("verified staged daemon transport", () => {
+      assert.ok(!report.daemonLaunch.error && !report.daemonLaunch.exit, JSON.stringify(report.daemonLaunch));
+      return verifiedDaemon();
+    }, 10000);`,
+      `    const deadline = performance.now() + 10000;
+    launchStagedDaemon(npm);
+    save();
+    warm = await warmDaemon(agent, transport, report.daemonLaunch.build, report.daemonLaunch, until, deadline);
+    report.warmReady = warm.ready;`],
+    [`    const daemon = inspectDaemonOwner(transport);
+    assert.equal(daemon.status, "live", JSON.stringify(daemon));
+    assert.ok(ownerIdentityVerified(daemon.owner));
+    assert.ok(!hosts.some(host => host.child.pid === daemon.owner.pid));
+    report.daemonOwners = [daemon, inspectDaemonOwner(transport, "guardian-owner")].flatMap(entry => entry.owner ? [entry.owner] : []);`,
+      `    report.warmAttached = await warm.verify();
+    report.daemonOwners = [report.warmAttached.server, report.warmAttached.guardian];`],
+    ['  if (directObservation) {\n    stage = "direct-observation";',
+      '  report.warmAfterTool = await warm.verify();\n  if (directObservation) {\n    stage = "direct-observation";'],
+    [retained.slice(cleanupStart, cleanupEnd), `      assert.ok(warm, "Warm daemon readiness failed; the Job Object owns fallback cleanup");
+      report.warmStop = await warm.cleanStop();
+`],
     [retained.slice(installStart, installEnd), `function installPackages(input, expectedArtifact, logName) {
   assert.equal(input, prepared);
   assert.equal(expectedArtifact, artifact);

@@ -11,6 +11,7 @@ import { adaptDriver, driverSha256 } from './adapter.mjs';
 import { idleAccounting, windowsAccounting } from './native.mjs';
 import { offlineInstall } from './npm-offline.mjs';
 import { verifyClient } from './verify-client.mjs';
+import { labelWarmProcesses } from './warm-daemon.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const [side, username, profile] = process.argv.slice(2);
@@ -91,35 +92,51 @@ const driverRoot = join(root, 'fixture');
 cpSync(join(here, 'fixture'), driverRoot, { recursive: true });
 const retained = join(driverRoot, 'scripts/performance/measure-installed-runtime.mjs');
 const driver = join(dirname(retained), 'measure-windows-pilot.mjs');
-const adjusted = adaptDriver(read(retained).toString(), new URL('./native.mjs', import.meta.url).href, new URL('./verify-client.mjs', import.meta.url).href);
+const adjusted = adaptDriver(read(retained).toString(), new URL('./native.mjs', import.meta.url).href,
+  new URL('./verify-client.mjs', import.meta.url).href, new URL('./warm-daemon.mjs', import.meta.url).href);
 writeFileSync(driver, adjusted);
 const api = windowsAccounting(binding);
 const jobName = String.raw`Local\pi1161-${randomUUID()}`;
 const job = api.create(jobName);
-const args = [driver, prepared, result, 'direct', '1', '3000'];
+const runtimeRoot = join(root, 'managed');
+const buildId = pins.windowsDaemonBuilds[side];
+const stageArgs = [join(here, 'stage-daemon.mjs'), agent, join(here, 'node-v24.14.1-win-x64.zip'), runtimeRoot, exchange, buildId];
+const args = [driver, prepared, result, 'daemon', '1', '3000'];
 save('command.json', { ordinaryAccountVerified: true, hostNode: process.execPath, driverSha256, adaptedSha256: hash(adjusted), args,
+  stageArgs, stageOuterMs: 410000, driverOuterMs: 150000,
   toolchain: { hostNode: process.version, npm: '11.19.1' }, cpu: 'GetProcessTimes 100ns user+kernel', memory: 'GetProcessMemoryInfo working set and PrivateUsage (private commit)' });
-let child, closed, timer;
+let child, closed;
 let assigned = false;
-try {
-  child = fork(join(here, 'blocked-driver.mjs'), args, { cwd: driverRoot, execArgv: [], windowsHide: true,
-    env: { ...env, PI_BASELINE_SCENARIO: 'idle', PI_BASELINE_SHUTDOWN_BATCH: '2', PI_WINDOWS_PILOT_JOB: jobName,
-      PI_WINDOWS_PILOT_BINDING: binding }, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+async function runInJob(childArgs, childEnv, outerMs, evidenceFile) {
+  assigned = false;
+  child = closed = undefined;
+  child = fork(join(here, 'blocked-driver.mjs'), childArgs, { cwd: driverRoot, execArgv: [], windowsHide: true,
+    env: childEnv, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
   closed = once(child, 'close');
-  assert.ok(child.pid, 'Driver did not start');
+  assert.ok(child.pid, 'Fixture subprocess did not start');
   api.assign(job, child.pid);
   assigned = true;
   child.send('assigned');
-  timer = setTimeout(() => api.terminate(job), 150000);
-  const [code, signal] = await closed;
-  clearTimeout(timer);
-  save('driver-exit.json', { code, signal });
-  const survivors = api.ids(job);
-  const cleanup = api.totals(job);
-  save('cleanup.json', { survivors, job: cleanup });
-  assert.deepEqual(survivors, [], 'Fixture left live processes after driver exit');
-  assert.equal(cleanup.activeProcesses, 0, 'Fixture job still has active processes');
-  assert.deepEqual({ code, signal }, { code: 0, signal: null });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; api.terminate(job); }, outerMs);
+  try {
+    const [code, signal] = await closed;
+    const survivors = api.ids(job);
+    const totals = api.totals(job);
+    save(evidenceFile, { code, signal, timedOut, survivors, job: totals });
+    assert.deepEqual(survivors, [], 'Fixture left live processes after subprocess exit');
+    assert.equal(totals.activeProcesses, 0, 'Fixture job still has active processes');
+    assert.deepEqual({ code, signal, timedOut }, { code: 0, signal: null, timedOut: false });
+  } finally { clearTimeout(timer); }
+}
+try {
+  await runInJob(stageArgs, env, 410000, 'stage-exit.json');
+  const staged = json(join(exchange, 'stage-verification.json'));
+  assert.equal(staged.build.contentId, buildId);
+  await runInJob(args, { ...env, PI_BASELINE_SCENARIO: 'idle', PI_BASELINE_SHUTDOWN_BATCH: '2', PI_WINDOWS_PILOT_JOB: jobName,
+    PI_WINDOWS_PILOT_BINDING: binding, PI_SERVER_RUNTIME_ROOT: runtimeRoot, PI_BASELINE_DAEMON_RUNTIME_MANIFEST: staged.manifestPath },
+  150000, 'driver-exit.json');
+  save('cleanup.json', { survivors: api.ids(job), job: api.totals(job) });
   const report = json(join(result, 'report.json'));
   assert.equal(report.source, pin.source);
   assert.equal(report.machine.platform, 'win32');
@@ -127,7 +144,7 @@ try {
   assert.equal(report.machine.node, 'v24.22.3');
   assert.deepEqual(report.pi, pi);
   assert.deepEqual(report.packages, packages);
-  assert.equal(report.mode, 'direct');
+  assert.equal(report.mode, 'daemon');
   assert.equal(report.scenario, 'idle');
   assert.equal(report.count, 1);
   assert.equal(report.windowMs, 3000);
@@ -137,13 +154,19 @@ try {
   assert.equal(report.install.command, 'verify-preinstalled-client');
   assert.equal(report.install.cwd, agentNpm);
   assert.deepEqual(report.cleanupFailures, []);
-  assert.ok(!report.firstFailure && !report.daemonOwners?.length && !existsSync(report.transport), 'Direct produced a transport or failed');
+  assert.ok(!report.firstFailure && !existsSync(report.transport), 'Daemon left a transport or failed');
+  assert.equal(report.provision.daemonManifest, staged.manifestPath);
+  assert.equal(report.provision.daemonForegroundOrder, 'all Pi processes attach');
+  assert.deepEqual(report.daemonLaunch.build, staged.build);
+  assert.deepEqual(report.warmReady.build, staged.build);
+  assert.equal(report.warmStop.pipeAbsent, true);
+  assert.deepEqual(report.daemonOwners, [report.warmReady.server, report.warmReady.guardian]);
   assert.equal(report.foregrounds.length, 1);
   const [foreground] = report.foregrounds;
   assert.deepEqual(foreground.exit, { code: 0, signal: null });
   assert.ok(foreground.exitMs >= 0 && foreground.exitMs < 5000 && foreground.firstToolMs > 0 && foreground.startupMs > 0);
-  assert.ok(foreground.doctor.some(row => /execution\.process\.background-tasks.*backend=direct/.test(row)));
-  assert.ok(foreground.doctor.some(row => /execution\.process \(process-mode\).*backend=direct/.test(row)));
+  assert.ok(foreground.doctor.some(row => /execution\.process\.background-tasks.*backend=managed/.test(row)));
+  assert.ok(foreground.doctor.some(row => /execution\.process \(process-mode\).*backend=managed/.test(row)));
   const [start, end] = [report.windows.idle.start, report.windows.idle.end];
   assert.equal(start.driver.pid, child.pid);
   assert.equal(end.driver.pid, child.pid);
@@ -157,11 +180,12 @@ try {
     const observations = read(join(result, 'samples', name)).toString().trim().split('\n').map(JSON.parse);
     if (observations.some(row => row.at >= start.at && row.at <= end.at)) assert.ok(start.processes.some(row => row.pid === pid), 'In-window sampler PID missing from fixture job');
   }
+  assert.ok(report.warmReady.at <= report.warmAttached.at && report.warmAttached.at <= start.at && end.at <= report.warmAfterTool.at);
+  const idle = labelWarmProcesses(idleAccounting(start, end, foreground.pid), foreground.pid, report.warmReady);
   assert.equal(verifyClient(prepared, agent, metadata), binding);
-  save('verification.json', { verified: true, source: pin.source, mode: report.mode, machine: report.machine, pi, startupMs: foreground.startupMs,
-    firstToolMs: foreground.firstToolMs, exitMs: foreground.exitMs, idle: idleAccounting(start, end, foreground.pid) });
+  save('verification.json', { verified: true, source: pin.source, mode: report.mode, machine: report.machine, pi, staged,
+    startupMs: foreground.startupMs, firstToolMs: foreground.firstToolMs, exitMs: foreground.exitMs, idle });
 } finally {
-  clearTimeout(timer);
   try {
     if (assigned && api.ids(job).length) {
       api.terminate(job);
@@ -173,7 +197,7 @@ try {
     if (closed) await closed;
   } finally {
     api.close(job);
-    for (const name of ['report.json', 'install.log', 'pi-0.jsonl', 'pi-0.stderr', 'samples']) {
+    for (const name of ['report.json', 'install.log', 'daemon.log', 'pi-0.jsonl', 'pi-0.stderr', 'samples']) {
       const source = resolve(result, name);
       if (existsSync(source)) cpSync(source, join(exchange, name), { recursive: true });
     }

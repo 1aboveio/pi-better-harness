@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
     throw 'This pilot requires its GitHub-hosted Windows x64 job.'
 }
-$root = Join-Path $env:RUNNER_TEMP '1161-windows-pilot'
+$root = Join-Path $env:RUNNER_TEMP '1161-windows-warm-daemon'
 $evidence = Join-Path $root 'evidence'
 New-Item -ItemType Directory -Path $root | Out-Null
 New-Item -ItemType Directory -Path $evidence | Out-Null
@@ -40,6 +40,12 @@ if ($LASTEXITCODE -ne 0 -or $npmHash -ne 'ztsxKxt/kkIaAs+2i0GU6I+DRmUdrNasxTZKJe
 }
 tar.exe -xzf $archive -C $tool
 if ($LASTEXITCODE -ne 0) { throw 'npm archive extraction failed.' }
+$daemonNodeName = 'node-v24.14.1-win-x64.zip'
+$daemonNode = Join-Path $root $daemonNodeName
+Invoke-WebRequest "https://nodejs.org/dist/v24.14.1/$daemonNodeName" -OutFile $daemonNode -TimeoutSec 60
+if ((Get-FileHash -LiteralPath $daemonNode).Hash.ToLowerInvariant() -ne '6e50ce5498c0cebc20fd39ab3ff5df836ed2f8a31aa093cecad8497cff126d70') {
+    throw 'Unexpected official Windows private Node archive.'
+}
 $seed = Join-Path $root 'npm-seed'
 & $node "$PSScriptRoot/seed-cache.mjs" "$tool/package/bin/npm-cli.js" $seed > "$evidence/seed.stdout" 2> "$evidence/seed.stderr"
 if ($LASTEXITCODE -ne 0) { throw "Public npm seed failed with exit $LASTEXITCODE. See seed.stdout and seed.stderr." }
@@ -70,11 +76,13 @@ foreach ($side in @('baseline', 'candidate')) {
     $output = Join-Path $evidence $side
     New-Item -ItemType Directory -Path $fixture,$exchange,$output | Out-Null
     Copy-Item -LiteralPath $node -Destination "$fixture/node.exe"
+    Copy-Item -LiteralPath $daemonNode -Destination $fixture
     Copy-Item -LiteralPath $tool -Destination "$fixture/npm-tool" -Recurse
     # Each ordinary account receives only the verified content bytes, under its existing fixture ACL.
     Copy-Item -LiteralPath $seedContent -Destination "$fixture/seed-content-v2" -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot/$side","$PSScriptRoot/pi" -Destination $fixture -Recurse
-    foreach ($file in @('pins.json','adapter.mjs','native.mjs','blocked-driver.mjs','run.mjs','npm-offline.mjs','verify-client.mjs')) {
+    foreach ($file in @('pins.json','adapter.mjs','native.mjs','blocked-driver.mjs','run.mjs','npm-offline.mjs','verify-client.mjs',
+        'stage-daemon.mjs','warm-daemon.mjs')) {
         Copy-Item -LiteralPath "$PSScriptRoot/$file" -Destination $fixture
     }
     foreach ($file in $files) {
@@ -105,7 +113,8 @@ foreach ($side in @('baseline', 'candidate')) {
             -Credential $credential -LoadUserProfile -WorkingDirectory $fixture -PassThru `
             -RedirectStandardOutput "$output/worker.stdout" -RedirectStandardError "$output/worker.stderr"
         $null = $child.Handle
-        if (!$child.WaitForExit(570000)) { throw 'Ordinary-user benchmark exceeded its outer deadline.' }
+        # The original 570 s trial envelope plus the separate 410 s staging subprocess cap.
+        if (!$child.WaitForExit(980000)) { throw 'Ordinary-user staging and benchmark exceeded their combined outer deadline.' }
         $child.ExitCode | Set-Content -LiteralPath "$output/account-exit.txt"
         Snapshot "$output/after.json"
         if ($child.ExitCode -ne 0) { throw "Ordinary-user $side benchmark failed with exit $($child.ExitCode)." }
@@ -114,6 +123,7 @@ foreach ($side in @('baseline', 'candidate')) {
         if ($child -and !$child.HasExited) { $child.Kill($true); if (!$child.WaitForExit(10000)) { throw 'Ordinary-user launcher still live.' } }
         if ($child) { $child.Dispose() }
         foreach ($allowed in @('prepared.json','command.json','driver-exit.json','cleanup.json','verification.json','forced-cleanup.json',
+            'staged.json','reuse-check.json','stage-verification.json','stage-exit.json','daemon.log',
             'report.json','install.log','pi-0.jsonl','pi-0.stderr','samples','pi-install.log','client-install.log')) {
             if (Test-Path -LiteralPath "$exchange/$allowed") { Copy-Item -LiteralPath "$exchange/$allowed" -Destination $output -Recurse }
         }

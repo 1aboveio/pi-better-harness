@@ -6,10 +6,10 @@ permissions:
   contents: read
 
 jobs:
-  windows-installed-direct-idle-pilot:
+  windows-installed-warm-daemon-idle-pilot:
     if: github.repository == '1aboveio/pi-better-harness' && github.ref == 'refs/heads/ci/measure/1161-windows-direct-idle-pilot'
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 40
     env:
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: core.autocrlf
@@ -31,14 +31,14 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24.22.3
-      - name: Run the matched ordinary-user Direct pilot
+      - name: Run the matched ordinary-user warm Daemon pilot
         shell: pwsh
         run: ./.github/1161-windows-pilot/launch.ps1
       - name: Retain pilot evidence, including failed trials
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: 1161-windows-direct-idle-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/1161-windows-pilot/evidence/
+          name: 1161-windows-warm-daemon-idle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/1161-windows-warm-daemon/evidence/
           if-no-files-found: error
           retention-days: 14
