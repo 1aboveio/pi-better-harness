@@ -65,6 +65,7 @@
     "CHANGELOG.md",
     "bin/*.mjs",
     "lib/*.mjs",
+    "lib/experiments.d.mts",
     "lib/codex-models/**",
     "lib/prompt.html",
     "lib/console.html",
