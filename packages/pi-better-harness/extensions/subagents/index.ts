@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
-import { retainInstalledGeneration } from "../runtime-generation/generation.ts";
+import { resolveRetainedDependency, retainInstalledGeneration } from "../runtime-generation/generation.ts";
 
 export default async function subagents(pi: ExtensionAPI) {
   const agent = getAgentDir();
@@ -16,7 +16,7 @@ export default async function subagents(pi: ExtensionAPI) {
     try { retained = retainInstalledGeneration(agent, installed); } catch { /* The installed extension still registers its tools. */ }
   }
   const { default: activate } = retained
-    ? await import(pathToFileURL(join(retained.root, "node_modules/pi-better-subagents/index.ts")).href)
-    : await import("../../node_modules/pi-better-subagents/index.ts");
+    ? await import(pathToFileURL(resolveRetainedDependency(retained.root, "pi-better-subagents/index.ts")).href)
+    : await import("pi-better-subagents/index.ts");
   activate(pi);
 }

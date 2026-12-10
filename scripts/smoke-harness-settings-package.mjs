@@ -3,12 +3,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { selectPackedResult } from "./stage-harness-dependencies.mjs";
+import { selectPackedResult } from "./npm-pack-result.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dir = mkdtempSync(join(tmpdir(), "harness-settings-pack-"));
 try {
-  const tarballs = ["pi-better-harness", "pi-better-server"].map(name => {
+  const tarballs = ["pi-better-harness", "pi-better-server", "pi-better-subagents", "pi-better-background-tasks", "pi-better-goal"].map(name => {
     const output = execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["pack", "--json", "--pack-destination", dir, "-w", name], {
       cwd: root, encoding: "utf8", shell: process.platform === "win32", stdio: ["ignore", "pipe", "inherit"],
     });

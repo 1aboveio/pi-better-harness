@@ -25,10 +25,12 @@ test("generation A reifies the Pi package closure and reports bounded npm failur
     writeFileSync(join(stage, "package.json"), JSON.stringify({ name, version, dependencies }));
     return join(root, runNpm(stage, "pack", "--pack-destination", root, "--quiet").trim());
   };
-  const original = pack("pi-better-harness", "1.0.0"), update = pack("pi-better-harness", "2.0.0");
+  const runtimeDeps = { "pi-better-server": "1.0.0", "pi-better-background-tasks": "1.0.0", "pi-better-subagents": "1.0.0" };
+  const original = pack("pi-better-harness", "1.0.0", runtimeDeps), update = pack("pi-better-harness", "2.0.0", runtimeDeps);
   const server = pack("pi-better-server", "1.0.0");
-  const standalone = pack("pi-better-subagents", "1.0.0", { "pi-fixture-uncached": "1.0.0" });
-  const setup = spawnSync(process.execPath, [fixture, "--install-generation-a", agent, npm, original, server, standalone], {
+  const background = pack("pi-better-background-tasks", "1.0.0");
+  const subagents = pack("pi-better-subagents", "1.0.0");
+  const setup = spawnSync(process.execPath, [fixture, "--install-generation-a", agent, npm, original, server, background, subagents], {
     cwd: common, env, encoding: "utf8", timeout: 15000,
   });
   assert.equal(setup.status, 0, setup.stderr);
@@ -39,8 +41,10 @@ test("generation A reifies the Pi package closure and reports bounded npm failur
   const row = "node_modules/pi-better-harness";
   const locked = json(join(prefix, "package-lock.json"));
   assert.equal(locked.packages[row].resolved, "file:../packs/pi-better-harness-1.0.0.tgz");
-  assert.equal(locked.packages["node_modules/pi-better-server"].resolved, "file:../packs/pi-better-server-1.0.0.tgz");
-  assert.deepEqual(Object.keys(locked.packages).sort(), ["", row, "node_modules/pi-better-server"]);
+  assert.deepEqual(Object.keys(locked.packages).sort(), ["", row, ...Object.keys(runtimeDeps).map(name => `node_modules/${name}`)].sort());
+  for (const name of Object.keys(runtimeDeps)) {
+    assert.equal(locked.packages[`node_modules/${name}`].resolved, `file:../packs/${name}-1.0.0.tgz`);
+  }
   assert.deepEqual(locked.packages[row], json(join(prefix, "node_modules/.package-lock.json")).packages[row]);
   assert.equal(json(installed).version, "1.0.0");
   runNpm(prefix, "install", "--save-exact", update);
@@ -49,7 +53,7 @@ test("generation A reifies the Pi package closure and reports bounded npm failur
   assert.equal(json(installed).version, "1.0.0");
 
   const missingInput = pack("pi-better-harness", "3.0.0", { "pi-fixture-uncached": "1.0.0" });
-  const missing = spawnSync(process.execPath, [fixture, "--install-generation-a", join(root, "incomplete"), npm, missingInput, server], {
+  const missing = spawnSync(process.execPath, [fixture, "--install-generation-a", join(root, "incomplete"), npm, missingInput, server, background, subagents], {
     cwd: common, env: { ...env, npm_config_registry: "http://127.0.0.1:1/", npm_config_fetch_retries: "10" },
     encoding: "utf8", timeout: 15000,
   });

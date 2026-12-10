@@ -2,14 +2,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "../packages/pi-better-server/test/support/subagent-offline-model.ts";
 
 const install = resolve(process.argv[2]);
 const harness = join(install, "node_modules/pi-better-harness");
-const workers = join(harness, "node_modules/pi-better-subagents");
+const workers = dirname(createRequire(join(harness, "package.json")).resolve("pi-better-subagents/package.json"));
 const { childRuntimeCommand, spawnDetached } = await import(pathToFileURL(join(workers, "spawn.ts")).href);
 const sdkRoot = join(install, "node_modules/@earendil-works/pi-coding-agent");
 const sdk = JSON.parse(readFileSync(join(sdkRoot, "package.json"), "utf8"));

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { closeSync, constants, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -25,6 +26,14 @@ function within(root: string, path: string) {
 type PackageEntry = { version?: string; optional?: boolean; os?: string[]; cpu?: string[]; link?: boolean };
 export type Generation = { root: string; leaseFd: number; bytes: number; reclaimed: string[] };
 type CheckWindowsPath = (path: string, directory: boolean) => void;
+
+export function resolveRetainedDependency(root: string, specifier: string): string {
+  const resolved = realpathSync(createRequire(join(root, "package.json")).resolve(specifier));
+  if (!within(realpathSync(dirname(root)), resolved)) {
+    throw new Error(`Runtime dependency escapes the retained npm tree: ${specifier}`);
+  }
+  return resolved;
+}
 
 function safeFile(path: string, checkWindowsPath?: CheckWindowsPath) {
   const stat = lstatSync(path, { bigint: true });

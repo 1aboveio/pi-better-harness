@@ -28,17 +28,14 @@ export default function (pi: ExtensionAPI) {
       phase("sessionStart");
       const harness = process.env.SHARED_SUBAGENT_INSTALLED === "1"
         ? join(getAgentDir(), "npm/node_modules/pi-better-harness") : undefined;
-      let generation;
-      if (harness) {
-        const { retainInstalledGeneration } = await import(pathToFileURL(join(harness, "extensions/runtime-generation/generation.ts")).href);
-        generation = retainInstalledGeneration(getAgentDir(), harness);
-      }
+      const generationApi = harness && await import(pathToFileURL(join(harness, "extensions/runtime-generation/generation.ts")).href);
+      const generation = generationApi && generationApi.retainInstalledGeneration(getAgentDir(), harness);
       const { startSharedEmbeddedBackground } = await import(generation
         ? pathToFileURL(join(generation.root, "../pi-better-server/src/runtime/embedded.ts")).href
         : "../../src/runtime/embedded.ts");
       phase("embeddedModule");
       const launchClient = generation
-        ? pathToFileURL(join(generation.root, "node_modules/pi-better-subagents/managed-launch-client.ts")).href
+        ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-subagents/managed-launch-client.ts")).href
         : "../../../pi-better-subagents/managed-launch-client.ts";
       host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, generationLease: generation?.leaseFd });
       const hello = await host!.client.ready;

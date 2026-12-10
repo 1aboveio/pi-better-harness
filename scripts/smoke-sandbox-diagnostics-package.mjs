@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { selectPackedResult } from "./stage-harness-dependencies.mjs";
+import { selectPackedResult } from "./npm-pack-result.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dir = mkdtempSync(join(tmpdir(), "sandbox-diagnostics-pack-"));
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const consumers = ["pi-better-sandbox", "pi-better-subagents", "pi-better-background-tasks"];
-const names = [...consumers, "pi-better-server", "pi-better-harness"];
+const names = [...consumers, "pi-better-server", "pi-better-goal", "pi-better-harness"];
 try {
   const tarballs = names.map(name => {
     const output = execFileSync(npm, ["pack", "--json", "--pack-destination", dir, "-w", `packages/${name}`], {
@@ -20,10 +21,6 @@ try {
     assert.ok(packed?.filename, `${name} must produce a tarball`);
     const prefix = name === "pi-better-background-tasks" ? "src/" : "";
     if (consumers.includes(name)) assert.ok(packed.files.some(file => file.path === `${prefix}shared-sandbox-diagnostics.ts`));
-    if (name === "pi-better-harness") for (const consumer of consumers) {
-      const prefix = consumer === "pi-better-background-tasks" ? "src/" : "";
-      assert.ok(packed.files.some(file => file.path === `node_modules/${consumer}/${prefix}shared-sandbox-diagnostics.ts`));
-    }
     return join(dir, packed.filename);
   });
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "sandbox-diagnostics-install-smoke", private: true,
@@ -31,8 +28,14 @@ try {
   execFileSync(npm, ["install", "--prefix", dir, "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/", ...tarballs], {
     cwd: dir, shell: process.platform === "win32", stdio: "inherit",
   });
-  const modules = consumers.map(name => pathToFileURL(join(dir, "node_modules", name,
-    name === "pi-better-background-tasks" ? "src/shared-sandbox-diagnostics.ts" : "shared-sandbox-diagnostics.ts")).href);
+  const require = createRequire(join(dir, "node_modules/pi-better-harness/package.json"));
+  const harness = require("./package.json");
+  const modules = consumers.map(name => {
+    const manifest = require.resolve(`${name}/package.json`);
+    assert.equal(require(manifest).version, harness.dependencies[name], name);
+    return pathToFileURL(join(dirname(manifest),
+      name === "pi-better-background-tasks" ? "src/shared-sandbox-diagnostics.ts" : "shared-sandbox-diagnostics.ts")).href;
+  });
   const fixture = join(dir, "installed-diagnostics.mjs");
   writeFileSync(fixture, `import assert from 'node:assert/strict';
     const seams={agentDir:()=>${JSON.stringify(join(dir, "agent"))}};

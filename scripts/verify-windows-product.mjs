@@ -234,9 +234,20 @@ function verifyGeneration(directory) {
   });
 }
 try {
+  let installed;
   if (directSuite !== "standalone") {
     mkdirSync(install);
     npmRun(install, ["install", ...candidates, ...sdk]);
+    const manifest = join(install, "node_modules/pi-better-harness/package.json");
+    const harness = JSON.parse(readFileSync(manifest));
+    installed = createRequire(manifest);
+    if (registry) assert.equal(harness.version, process.argv[3]);
+    console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
+    for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
+      const dependency = JSON.parse(readFileSync(installed.resolve(name + "/package.json")));
+      assert.equal(dependency.version, harness.dependencies[name], name);
+      console.log(name, dependency.version);
+    }
     if (directSuite === "harness") {
       const failures = [];
       for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration]]) {
@@ -266,16 +277,6 @@ try {
     }
   } else {
     if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
-    const manifest = join(install, "node_modules/pi-better-harness/package.json");
-    const harness = JSON.parse(readFileSync(manifest));
-    const installed = createRequire(manifest);
-    if (registry) assert.equal(harness.version, process.argv[3]);
-    console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
-    for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
-      const dependency = JSON.parse(readFileSync(installed.resolve(name + "/package.json")));
-      assert.equal(dependency.version, harness.dependencies[name]);
-      console.log(name, dependency.version);
-    }
     if (!baseline && sandboxBaseline) {
       const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
       console.log("Host Node", process.version, process.arch, "Pi", pi.version);

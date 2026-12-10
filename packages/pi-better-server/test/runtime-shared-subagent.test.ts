@@ -218,7 +218,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const artifacts = read(process.env.SHARED_SUBAGENT_ARTIFACTS!);
     const verifyInstalled = (generation: Record<string, string>) => {
       const lock = read(join(agent, "npm", "package-lock.json")).packages;
-      return Object.fromEntries(["pi-better-harness", "pi-better-server"].map(name => {
+      return Object.fromEntries(["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents"].map(name => {
         const pkg = lock[`node_modules/${name}`];
         const integrity = artifacts.integrity[`${name}@${generation[name]}`];
         assert.ok(integrity);

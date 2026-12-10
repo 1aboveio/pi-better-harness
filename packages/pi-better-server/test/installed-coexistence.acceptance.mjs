@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -23,10 +23,14 @@ const settings = join(agent, "settings.json");
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const names = ["pi-better-background-tasks", "pi-better-subagents"];
 const harness = "pi-better-harness";
-const components = directory => installed ? join(directory, harness, "node_modules") : directory;
+function componentManifest(directory, name) {
+  const nested = join(directory, harness, "node_modules", name, "package.json");
+  // The fixture inspects this same path across npm updates. Node can cache require.resolve results.
+  return installed && existsSync(nested) ? nested : join(directory, name, "package.json");
+}
 const server = "pi-better-server";
 const fullVersion = directory => Object.fromEntries([...names, server].map(name => [name,
-  json(join(names.includes(name) ? components(directory) : directory, name, "package.json")).version]));
+  json(componentManifest(directory, name)).version]));
 const artifacts = installed ? json(join(root, "artifacts.json")) : undefined;
 const componentVersions = generation => [...names, server].map(name => generation[name]);
 const versionsA = installed ? componentVersions(artifacts.baseline) : ["0.23.1", "0.44.1", "0.14.1"];
@@ -108,9 +112,11 @@ function packageCommand(label, args = ["update", "--extensions", "--no-approve"]
 }
 function verifyInstalledArtifacts(generation) {
   const lock = json(join(npm, "package-lock.json")).packages;
-  for (const name of [harness, server]) {
+  for (const name of [harness, server, ...(generation[harness] === artifacts.baseline[harness] ? [] : names)]) {
     const version = generation[name];
-    const entry = lock[`node_modules/${name}`];
+    const path = name === harness ? join(modules, harness, "package.json") : componentManifest(modules, name);
+    const entry = lock[relative(npm, dirname(path))];
+    assert.equal(json(path).version, version, path);
     assert.equal(entry.version, version, name);
     assert.equal(entry.integrity, artifacts.integrity[`${name}@${version}`], name);
     assert.ok(entry.resolved.startsWith(env.npm_config_registry + "/"), entry.resolved);
@@ -135,7 +141,7 @@ const marker = path => createHash("sha256").update(readFileSync(path)).digest("h
 const workerPidFile = join(root, "worker-pids.jsonl");
 const modelCalls = () => readFileSync(workerPidFile, "utf8").trim().split("\n").map(JSON.parse);
 const markers = directory => ({ module: marker(join(directory, "pi-better-server/src/version.ts")),
-  resource: marker(join(components(directory), names[0], `runtime-client/artifacts/${process.platform}-${process.arch}.json`)) });
+  resource: marker(join(dirname(componentManifest(directory, names[0])), `runtime-client/artifacts/${process.platform}-${process.arch}.json`)) });
 const workerEvidence = async (host, result) => {
   const runId = result?.details?.runId;
   if (!runId) return { result };

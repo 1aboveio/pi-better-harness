@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
@@ -234,8 +235,8 @@ async function navigator(coordinatorPath) {
 
 async function legacyResume(config, coordinatorPath) {
   const entry = fileURLToPath(new URL("./support/owned-daemon.ts", import.meta.url));
-  const pinned = json(join(agent, "npm/node_modules/pi-better-harness/node_modules/pi-better-background-tasks/runtime-client/artifacts",
-    `${process.platform}-${process.arch}.json`)).build.nodeVersion;
+  const harnessRequire = createRequire(join(agent, "npm/node_modules/pi-better-harness/package.json"));
+  const pinned = json(harnessRequire.resolve(`pi-better-background-tasks/runtime-client/artifacts/${process.platform}-${process.arch}.json`)).build.nodeVersion;
   const daemonLog = join(root, "legacy-daemon.log");
   const serverDir = join(root, "legacy-server");
   const daemon = spawn(process.execPath, ["--import", "tsx", entry, "--installed-background-fixture"], {
