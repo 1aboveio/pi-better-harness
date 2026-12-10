@@ -96,5 +96,5 @@ export function stageHarnessDependencies({ harnessRoot = harnessDir, ignoreScrip
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  stageHarnessDependencies();
+  stageHarnessDependencies({ ignoreScripts: process.env.npm_config_ignore_scripts === "true" });
 }
