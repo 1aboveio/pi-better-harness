@@ -7,8 +7,8 @@ const observer = `globalThis[Symbol.for(${JSON.stringify(key)})]`;
 // Pin the raw LF pack members and the CRLF members packed from the Windows checkout.
 const sources = {
   "runtime-generation/generation.ts": {
-    lf: "1aebcad9e14cf97472605c55e8e38065356e9c8a575768b148234e843621e762",
-    crlf: "8bdd3fabb7e00cd9b282a7841d959ea3469f0044e62916d71fa12100d67a929f",
+    lf: "910349d91e7c94699152ac78acba3239ba1de36020dd0986548d273c068fa1b0",
+    crlf: "c5200963dc849b8e30349a55b4fa5bd611c5eba2a7eecbc63d653e7f6ffcb7bd",
   },
   "runtime-generation/index.ts": {
     lf: "d000e5835088eb169d1ce242738a2e5a4ddc175030c8c526594a14bb90d4bbc8",
@@ -19,8 +19,8 @@ const sources = {
     crlf: "36bbd99c18f813bf4cd54397f2e5c5abf143138744fa3babc9d0e2225bae3482",
   },
   "runtime/windows-directory.ts": {
-    lf: "23523e579b04069ea6a84bd17c17ece36c47d634a16f0750b5bd052a73439682",
-    crlf: "8a5ea0c9e1c6215a407c9a15993f44013120e67835fac0eb65ea37c0cbcc62fe",
+    lf: "d72ac8411b06667d68dcea81dde0ad8dec6292043d20d44b73c0d0f2ed882cb0",
+    crlf: "8879fa8d10b030f6a12d9929eeeb9bef3e48b1065ed4d7bf49aa2b086077e606",
   },
 };
 export function startupTimingRecord(event, fields) {
@@ -51,21 +51,29 @@ export function startupTimingTransform({ filename = "", source }) {
     source = source.replaceAll(expression, `${observer}.time(${JSON.stringify(name)}, () => ${expression})`);
   };
   if (name === "runtime-generation/generation.ts") {
-    phase('const { ensureWindowsCodeDirectory, checkWindowsPrivateChild } = await import("pi-better-server/src/runtime/windows-directory.ts");\n    const { createWindowsGenerationLease, reclaimWindowsGenerations } = await import("./windows-lease.ts");', "retention-imports");
-    phase('const before = installedTree(npm, checkWindowsPrivateChild);', "tree-before", ", { bytes: before.bytes }");
+    phase('const { ensureWindowsCodeDirectory, checkWindowsPrivateChild, openWindowsPrivateFile } = await import("pi-better-server/src/runtime/windows-directory.ts");\n    const { createWindowsGenerationLease, reclaimWindowsGenerations } = await import("./windows-lease.ts");', "retention-imports");
+    phase('const before = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile);', "tree-before", ", { bytes: before.bytes }");
     phase('cpSync(installed, join(published, "node_modules"), { recursive: true, force: false, errorOnExist: true });', "copy");
-    phase('const snapshot = installedTree(npm, checkWindowsPrivateChild, published);', "tree-snapshot", ", { bytes: snapshot.bytes }");
-    phase('const after = installedTree(npm, checkWindowsPrivateChild);', "tree-after", ", { bytes: after.bytes }");
-    time('contentHash?.update(createHash("sha256").update(readFileSync(path)).digest())', "read-and-hash");
-    time('readFileSync(path)', "content-read");
+    phase('const snapshot = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, published);', "tree-snapshot", ", { bytes: snapshot.bytes }");
+    phase('const after = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile);', "tree-after", ", { bytes: after.bytes }");
+    time('openFile(path)', "verified-file-open");
+    time('fstatSync(fd, { bigint: true })', "descriptor-stat");
+    time('lstatSync(path, { bigint: true })', "path-stat");
+    time('hash.update(buffer.subarray(0, bytesRead))', "content-hash");
+    time('closeSync(fd)', "data-fd-close");
+    source = source.replace('await readBytes(fd, buffer, 0, length, null)',
+      `await ${observer}.read(() => readBytes(fd, buffer, 0, length, null))`);
   } else if (name === "runtime/windows-directory.ts") {
-    time('os.openPipe(win32.toNamespacedPath(path), 0x20080, 7, null, 3, 0x02200000, null)', "handle-open");
+    time('os.openPipe(win32.toNamespacedPath(path), 0x20080, 7, null, 3, 0x02200000, null)', "metadata-handle-open");
+    time('os.openPipe(win32.toNamespacedPath(path), 0x20081, 7, null, 3, 0x02200000, null)', "data-handle-open");
     time('os.info(handle, 9 /* FileAttributeTagInfo */, info, info.length)', "handle-attributes");
     time('os.close(handle)', "handle-close");
     time('os.handleSecurity(handle, 1, 5, owner, null, dacl, null, descriptor)', "security-descriptor");
     time('sidString(owner.readBigUInt64LE())', "sid-conversion");
     time('sidString(ace + 8n)', "sid-conversion");
     time('checkObject(handle, path, false, directory)', "object-check");
+    time('checkObject(handle, path, false, false)', "object-check");
+    time('os.fileDescriptor(handle)', "descriptor-adoption");
   } else if (name === "runtime-generation/index.ts") {
     phase('const generation = process.platform === "win32" ? await retainWindowsInstalledGeneration(agent, installed) : retainInstalledGeneration(agent, installed);', "retention");
     phase('const { default: activate } = await import(pathToFileURL(join(generation.root, "extensions/runtime-generation/activate.ts")).href);', "retained-activate-import");
@@ -81,14 +89,29 @@ export function startStartupTiming() {
   const phases = new Map();
   let tree;
   const report = (event, entry, details) => {
-    // Object checks include attribute, descriptor and SID work. Read-and-hash includes the read.
+    // Synchronous open and object-check buckets are inclusive. Async latencies overlap.
+    const now = performance.now();
+    const round = value => Math.round(value * 100) / 100;
     const operations = Object.fromEntries(Object.entries(entry.operations).map(([name, { calls, ms }]) => [name, { calls, ms: Math.round(ms * 100) / 100 }]));
-    startupTimingRecord(event, { phase: entry.phase, elapsedMs: Math.round(performance.now() - entry.start), operations, ...details });
+    const reads = entry.reads;
+    const asyncReads = entry.phase.startsWith("tree-") ? {
+      issued: reads.issued, completed: reads.completed, failed: reads.failed, bytes: reads.bytes,
+      inFlight: reads.inFlight, peakInFlight: reads.peakInFlight,
+      sumCompletedMs: round(reads.sumCompletedMs),
+      busyWallMs: round(reads.busyWallMs + (reads.inFlight ? now - reads.busySince : 0)),
+    } : undefined;
+    startupTimingRecord(event, { phase: entry.phase, elapsedMs: Math.round(now - entry.start), operations, asyncReads, ...details });
+  };
+  const progress = (entry, now) => {
+    if (now < entry.nextReport) return;
+    entry.nextReport = now + 5000;
+    report("progress", entry);
   };
   const timing = {
     begin(phase) {
       const start = performance.now();
-      const entry = { phase, start, operations: {}, nextReport: start + 5000 };
+      const entry = { phase, start, operations: {}, nextReport: start + 5000,
+        reads: { issued: 0, completed: 0, failed: 0, bytes: 0, inFlight: 0, peakInFlight: 0, sumCompletedMs: 0, busyWallMs: 0, busySince: 0 } };
       phases.set(phase, entry);
       if (phase.startsWith("tree-")) tree = entry;
       startupTimingRecord("begin", { phase });
@@ -100,18 +123,39 @@ export function startStartupTiming() {
       report("end", entry, details);
     },
     time(name, fn) {
-      if (!tree) return fn();
+      const entry = tree;
+      if (!entry) return fn();
       const started = performance.now();
       try { return fn(); }
       finally {
         const now = performance.now();
-        const total = tree.operations[name] ??= { calls: 0, ms: 0 };
+        const total = entry.operations[name] ??= { calls: 0, ms: 0 };
         total.calls++;
         total.ms += now - started;
-        if (now >= tree.nextReport && name === "read-and-hash") {
-          tree.nextReport = now + 5000;
-          report("progress", tree);
-        }
+        progress(entry, now);
+      }
+    },
+    async read(fn) {
+      const entry = tree;
+      if (!entry) return fn();
+      const started = performance.now();
+      const reads = entry.reads;
+      if (reads.inFlight++ === 0) reads.busySince = started;
+      reads.issued++;
+      reads.peakInFlight = Math.max(reads.peakInFlight, reads.inFlight);
+      try {
+        const result = await fn();
+        reads.bytes += result.bytesRead;
+        return result;
+      } catch (error) {
+        reads.failed++;
+        throw error;
+      } finally {
+        const now = performance.now();
+        reads.completed++;
+        reads.sumCompletedMs += now - started;
+        if (--reads.inFlight === 0) reads.busyWallMs += now - reads.busySince;
+        progress(entry, now);
       }
     },
   };
