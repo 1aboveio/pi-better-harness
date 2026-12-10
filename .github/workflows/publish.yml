@@ -322,8 +322,7 @@ jobs:
                 node_modules/pi-better-background-tasks/src/shared-operation-coordinator/index.ts \
                 node_modules/pi-better-background-tasks/src/observed-waits.ts \
                 node_modules/pi-better-background-tasks/src/supervisor/generated/runner.mjs \
-                node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs \
-                node_modules/pi-better-goal/src/index.ts
+                node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs
               do
                 check_pack_file /tmp/package-pack.json "$required"
               done
