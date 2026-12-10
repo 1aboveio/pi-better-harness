@@ -742,6 +742,12 @@ try {
     await doctor(resumed, artifacts.next);
     assert.equal(existsSync(generationA), false);
     assert.equal(existsSync(generationB), false);
+    // Doctor can respond during the automatic completion turn. Wait for that
+    // turn's post-run hooks to settle before prompting for the recovered result.
+    const completionId = `background-terminal:${pending.result.details.operationId}`;
+    const completionTurn = await resumed.find(event => event.type === "agent_end" && event.messages.some(message =>
+      message.customType === "background-completion-batch" && message.details?.completionEventIds?.includes(completionId)));
+    await resumed.find(event => event.type === "agent_settled", resumed.events.indexOf(completionTurn) + 1);
     const recovered = await resumed.tool("bg_task_status", { id: pending.result.details.id, verbose: true });
     assert.match(recovered.result.content[0].text, /succeeded/i);
     assert.equal(readFileSync(pendingMarker, "utf8"), "started\n");
