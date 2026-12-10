@@ -11,7 +11,7 @@ import { adaptDriver, driverSha256 } from './adapter.mjs';
 import { idleAccounting, windowsAccounting } from './native.mjs';
 import { offlineInstall } from './npm-offline.mjs';
 import { verifyClient } from './verify-client.mjs';
-import { labelWarmProcesses } from './warm-daemon.mjs';
+import { labelWarmProcesses, stopIdleMs } from './warm-daemon.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const [side, username, profile] = process.argv.slice(2);
@@ -117,13 +117,19 @@ async function runInJob(childArgs, childEnv, outerMs, evidenceFile) {
   api.assign(job, child.pid);
   assigned = true;
   child.send('assigned');
-  let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; api.terminate(job); }, outerMs);
+  let outerTermination = null;
+  const timer = setTimeout(() => {
+    const at = Date.now();
+    try { outerTermination = { at, memberPids: api.ids(job) }; }
+    catch (error) { outerTermination = { at, error: String(error) }; }
+    api.terminate(job);
+  }, outerMs);
   try {
     const [code, signal] = await closed;
     const survivors = api.ids(job);
     const totals = api.totals(job);
-    save(evidenceFile, { code, signal, timedOut, survivors, job: totals });
+    const timedOut = outerTermination !== null;
+    save(evidenceFile, { code, signal, timedOut, outerTermination, survivors, job: totals });
     assert.deepEqual(survivors, [], 'Fixture left live processes after subprocess exit');
     assert.equal(totals.activeProcesses, 0, 'Fixture job still has active processes');
     assert.deepEqual({ code, signal, timedOut }, { code: 0, signal: null, timedOut: false });
@@ -159,11 +165,17 @@ try {
   assert.equal(report.provision.daemonForegroundOrder, 'all Pi processes attach');
   assert.deepEqual(report.daemonLaunch.build, staged.build);
   assert.deepEqual(report.warmReady.build, staged.build);
+  assert.equal(report.warmReady.lifecycle.runtimeIdleMs, stopIdleMs);
+  assert.equal(report.warmReady.lifecycle.daemonIdleMs, stopIdleMs);
   assert.equal(report.warmStop.pipeAbsent, true);
   assert.deepEqual(report.daemonOwners, [report.warmReady.server, report.warmReady.guardian]);
   assert.equal(report.foregrounds.length, 1);
   const [foreground] = report.foregrounds;
   assert.deepEqual(foreground.exit, { code: 0, signal: null });
+  assert.equal(report.warmStopObservation.foregroundExitedAt, foreground.exitedAt);
+  assert.ok(foreground.exitedAt <= report.warmStopObservation.first.at);
+  assert.equal(report.warmStopObservation.last.guardianExitedAt, report.daemonLaunch.exitedAt);
+  assert.deepEqual(report.warmStopObservation.last.checkpoint, report.warmStop.checkpoint);
   assert.ok(foreground.exitMs >= 0 && foreground.exitMs < 5000 && foreground.firstToolMs > 0 && foreground.startupMs > 0);
   assert.ok(foreground.doctor.some(row => /execution\.process\.background-tasks.*backend=managed/.test(row)));
   assert.ok(foreground.doctor.some(row => /execution\.process \(process-mode\).*backend=managed/.test(row)));

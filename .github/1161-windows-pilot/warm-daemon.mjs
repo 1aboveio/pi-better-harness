@@ -3,7 +3,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const daemonIdleMs = 12000;
+export const stopIdleMs = 12000;
 
 export async function warmDaemon(agent, transport, build, launch, until, deadline) {
   const client = join(agent, 'npm/node_modules/pi-better-harness/node_modules/pi-better-background-tasks/runtime-client');
@@ -30,9 +30,13 @@ export async function warmDaemon(agent, transport, build, launch, until, deadlin
     assert.deepEqual(live.build, build);
     assert.equal(live.serverDir, realpathSync(transport));
     assert.equal(live.instanceId, serverOwner.token);
-    assert.equal(live.lifecycle.daemonIdleMs, daemonIdleMs);
+    assert.equal(live.lifecycle.runtimeIdleMs, stopIdleMs);
+    assert.equal(live.lifecycle.daemonIdleMs, stopIdleMs);
     assert.deepEqual(owners(), records, 'Owner changed during authenticated status');
-    return { at: Date.now(), pipe, build: live.build, instanceId: live.instanceId, server: serverOwner, guardian };
+    const { lifecycle, hostedSessions, livenessReasons, nextIdleDeadline, workObservation } = live;
+    return { at: Date.now(), pipe, build: live.build, instanceId: live.instanceId, server: serverOwner, guardian,
+      lifecycle, hostedSessions, nextIdleDeadline, workObservation,
+      livenessReasons: livenessReasons.slice(0, 16), livenessReasonCount: livenessReasons.length };
   };
   const ready = await until('verified staged daemon transport', () => {
     const remaining = deadline - performance.now();
@@ -40,23 +44,48 @@ export async function warmDaemon(agent, transport, build, launch, until, deadlin
     return status(Math.min(2000, remaining));
   }, 10000);
   assert.ok(performance.now() < deadline, 'Verified staged daemon transport exceeded 10000 ms');
+  async function verify() {
+    const current = await status();
+    assert.ok(current, 'Previously authenticated warm daemon is unavailable');
+    assert.deepEqual(current.server, ready.server);
+    assert.deepEqual(current.guardian, ready.guardian);
+    return current;
+  }
+  const json = name => JSON.parse(readFileSync(join(transport, name), 'utf8'));
+  function observeFile(name) {
+    try { return json(name); }
+    catch (error) { return error.code === 'ENOENT' ? null : { error: String(error) }; }
+  }
+  function observeStop() {
+    const [server, guardian] = owners();
+    return { at: Date.now(), server, guardian, guardianExit: launch.exit ?? null, guardianExitedAt: launch.exitedAt ?? null,
+      intent: observeFile('idle-stop-intent.json'), checkpoint: observeFile('clean-stop.json') };
+  }
   return {
     ready,
-    async verify() {
-      const current = await status();
-      assert.ok(current, 'Previously authenticated warm daemon is unavailable');
-      assert.deepEqual(current.server, ready.server);
-      assert.deepEqual(current.guardian, ready.guardian);
-      return current;
-    },
-    async cleanStop() {
+    verify,
+    async cleanStop(observation, save) {
       // Windows signals terminate Node. Let the packaged idle lifecycle write its clean-stop evidence.
-      await until('clean daemon and guardian exit', () => {
-        if (!launch.exit) return false;
-        assert.deepEqual(launch.exit, { code: 0, signal: null });
-        return owners().every(row => row.status === 'missing');
-      }, 45000);
-      const json = name => JSON.parse(readFileSync(join(transport, name), 'utf8'));
+      try {
+        await until('clean daemon and guardian exit', async () => {
+          if (!observation.first) {
+            observation.first = observeStop();
+            save();
+            if (observation.idleEndedAt && observation.foregroundExitedAt && observation.first.server.status === 'live') {
+              // runtimeStatus sends hello with a runtimeRoot and one status request, then closes without registering a lease.
+              try { observation.afterForeground = await verify(); }
+              catch (error) { observation.afterForeground = { at: Date.now(), error: String(error) }; }
+              save();
+            }
+          }
+          if (!launch.exit) return false;
+          assert.deepEqual(launch.exit, { code: 0, signal: null });
+          return owners().every(row => row.status === 'missing');
+        }, 45000);
+      } finally {
+        observation.last = observeStop();
+        save();
+      }
       const checkpoint = json('clean-stop.json');
       const intent = json('idle-stop-intent.json');
       assert.deepEqual(intent, { token: ready.server.token, pid: ready.server.pid });

@@ -14,7 +14,7 @@ export function adaptDriver(retained, samplerUrl, verifyClientUrl, daemonUrl) {
     ['import assert from "node:assert/strict";', `import assert from "node:assert/strict";
 import { windowsAccounting } from ${JSON.stringify(samplerUrl)};
 import { verifyClient } from ${JSON.stringify(verifyClientUrl)};
-import { daemonIdleMs, warmDaemon } from ${JSON.stringify(daemonUrl)};
+import { stopIdleMs, warmDaemon } from ${JSON.stringify(daemonUrl)};
 let accounting, sampleJob, warm;`],
     ['const fake = fileURLToPath(new URL("../../packages/pi-better-server/test/fixtures/agent/extensions/fake.ts", import.meta.url));',
       'const fake = join(prepared, "pi", "fake.ts");'],
@@ -31,8 +31,16 @@ for (const path of [home, temp, samples, project]) mkdirSync(path, { mode: 0o700
       'function capture() {\n  if (process.platform === "win32") return accounting.capture(sampleJob, process.pid, hosts.map(host => host.child.pid));\n  const at = Date.now();'],
     ['const child = spawn(node, args, { cwd: transport, env, stdio: ["ignore", fd, fd] });',
       `const child = spawn(node, args, { cwd: transport, windowsHide: true,
-      env: { ...env, PI_SERVER_DAEMON_IDLE_MS: String(daemonIdleMs) }, stdio: ["ignore", fd, fd] });
+      env: { ...env, PI_SERVER_RUNTIME_IDLE_MS: String(stopIdleMs), PI_SERVER_DAEMON_IDLE_MS: String(stopIdleMs) },
+      stdio: ["ignore", fd, fd] });
     report.daemonLaunch.pid = child.pid;`],
+    ['    child.on("exit", (code, signal) => { report.daemonLaunch.exit = { code, signal }; });',
+      `    child.on("exit", (code, signal) => {
+      report.daemonLaunch.exit = { code, signal };
+      report.daemonLaunch.exitedAt = Date.now();
+    });`],
+    ['        proof.exitMs = performance.now() - began;',
+      '        proof.exitMs = performance.now() - began;\n        proof.exitedAt = Date.now();'],
     [`    launchStagedDaemon(npm);
     save();
     await until("verified staged daemon transport", () => {
@@ -54,7 +62,9 @@ for (const path of [home, temp, samples, project]) mkdirSync(path, { mode: 0o700
     ['  if (directObservation) {\n    stage = "direct-observation";',
       '  report.warmAfterTool = await warm.verify();\n  if (directObservation) {\n    stage = "direct-observation";'],
     [retained.slice(cleanupStart, cleanupEnd), `      assert.ok(warm, "Warm daemon readiness failed; the Job Object owns fallback cleanup");
-      report.warmStop = await warm.cleanStop();
+      report.warmStopObservation = { idleEndedAt: report.windows.idle?.end?.at ?? null,
+        foregroundExitedAt: hosts[0]?.proof.exitedAt ?? null };
+      report.warmStop = await warm.cleanStop(report.warmStopObservation, save);
 `],
     [retained.slice(installStart, installEnd), `function installPackages(input, expectedArtifact, logName) {
   assert.equal(input, prepared);
