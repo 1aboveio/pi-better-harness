@@ -98,15 +98,23 @@ if (mode === 'inventory') {
 } else if (mode === 'report') {
   const [prepared, resultDir] = [first, second];
   const count = Number(third);
-  assert.ok([1, 4, 16].includes(count), 'Expected a supported report count');
+  const job = process.argv[6];
+  const protocol = {
+    'direct-idle': { mode: 'direct', scenario: 'idle', count: 1 },
+    'warm-daemon-idle': { mode: 'daemon', scenario: 'idle', count: 1 },
+    'ordered-historical': { mode: 'embedded', scenario: 'historical', count: 17 },
+  }[job];
+  assert.ok(protocol && count === protocol.count, 'Expected a supported pair');
+  const historical = protocol.scenario === 'historical';
   const expected = json(join(prepared, 'prepared.json'));
   const report = json(join(resultDir, 'report.json'));
-  for (const key of ['source', 'packages', 'pi', 'embeddedServerIdentity']) assert.deepEqual(report[key], expected[key]);
+  for (const key of ['source', 'packages', 'pi']) assert.deepEqual(report[key], expected[key]);
+  if (!historical) assert.equal(report.embeddedServerIdentity, expected.embeddedServerIdentity);
   assert.equal(report.machine.platform, 'linux');
   assert.equal(report.machine.arch, 'x64');
   assert.equal(report.machine.node, 'v24.22.3');
-  assert.equal(report.mode, 'embedded');
-  assert.equal(report.scenario, 'idle');
+  assert.equal(report.mode, protocol.mode);
+  assert.equal(report.scenario, protocol.scenario);
   assert.equal(report.count, count);
   assert.equal(report.windowMs, 3000);
   assert.equal(report.shutdownBatch, 2);
@@ -114,13 +122,13 @@ if (mode === 'inventory') {
   assert.equal(report.verified, true);
   assert.ok(!report.firstFailure && !report.followupFailure);
   assert.deepEqual(report.cleanupFailures, []);
-  assert.ok(!report.daemonOwners?.length && !existsSync(report.transport));
+  assert.ok(!existsSync(report.transport));
   assert.equal(report.foregrounds.length, count);
   const foregroundPids = new Set(report.foregrounds.map(pi => pi.pid));
   assert.equal(foregroundPids.size, count);
   const { start, end } = report.windows.idle;
   assert.ok(end.at - start.at >= 3000);
-  const pidSets = [start, end].map(point => {
+  function verifyPoint(point) {
     const present = new Set(point.processes.map(row => row.pid));
     assert.equal(present.size, point.processes.length);
     for (const pid of foregroundPids) assert.ok(present.has(pid), `Missing foreground ${pid} at ${point.at}`);
@@ -128,8 +136,63 @@ if (mode === 'inventory') {
       assert.ok(row.rssKiB > 0 && /^\d+:\d+:\d+$/.test(row.cpuTime) && Number.isFinite(row.pssKiB) && Number.isFinite(row.privateKiB), 'Missing Linux process accounting');
     }
     return point.processes.map(row => row.pid).sort();
-  });
+  }
+  const pidSets = [start, end].map(verifyPoint);
   assert.deepEqual(...pidSets, 'Process population changed across the idle window');
+  let daemon, history;
+  if (protocol.mode === 'daemon') {
+    const manifest = json(report.provision.daemonManifest);
+    assert.equal(report.provision.nodeArchive, null);
+    assert.equal(report.provision.daemonForegroundOrder, 'all Pi processes attach');
+    assert.deepEqual(manifest.build, expected.provenance.linuxPin.build);
+    assert.equal(report.provision.daemonManifest, manifest.manifestPath);
+    assert.equal(report.daemonLaunch.command, manifest.node);
+    assert.deepEqual(report.daemonLaunch.args, [manifest.entrypoint, '--agent', 'pi']);
+    assert.deepEqual(report.daemonLaunch.build, manifest.build);
+    assert.deepEqual(report.daemonLaunch.exit, { code: 0, signal: null });
+    assert.equal(report.daemonOwners.length, 2);
+    assert.equal(new Set(report.daemonOwners.map(owner => owner.pid)).size, 2);
+    daemon = report.daemonOwners.map((owner, index) => {
+      assert.ok(owner.token && /^\d+$/.test(owner.start) && !foregroundPids.has(owner.pid));
+      const before = start.processes.find(row => row.pid === owner.pid);
+      const after = end.processes.find(row => row.pid === owner.pid);
+      assert.ok(before && after, `Missing daemon/guardian samples for ${owner.pid}`);
+      const seconds = row => row.cpuTime.split(':').reduce((total, field) => total * 60 + Number(field), 0);
+      const cpuSeconds = seconds(after) - seconds(before);
+      assert.ok(cpuSeconds >= 0);
+      return { role: index === 0 ? 'daemon' : 'guardian', owner, cpuSeconds, before, after };
+    });
+  } else {
+    assert.ok(!report.daemonOwners?.length && !report.provision.daemonManifest);
+  }
+  if (historical) {
+    const { batch, gate, batches } = report.startupControl;
+    assert.equal(batch, 2);
+    assert.equal(gate, 'get_state');
+    assert.equal(batches.length, 9);
+    for (const [index, row] of batches.entries()) {
+      assert.equal(row.firstIndex, index * 2);
+      assert.equal(row.count, Math.min(2, count - row.firstIndex));
+      assert.ok(row.readyAt >= row.startedAt && row.startedAt >= (batches[index - 1]?.readyAt ?? 0));
+    }
+    assert.equal(report.history.terminal, 2558);
+    assert.equal(report.history.runningTarget, 11);
+    assert.deepEqual(report.history.atActiveWindow, { running: 11, terminal: 2558 });
+    const active = report.windows.active;
+    assert.ok(active.end.at - active.start.at >= 3000);
+    verifyPoint(active.start);
+    verifyPoint(active.end);
+    assert.equal(report.tasks.length, 11);
+    assert.equal(new Set(report.tasks.map(task => task.id)).size, 11);
+    for (const task of report.tasks) {
+      const terminal = JSON.parse(task.terminal);
+      assert.equal(terminal.id, task.id);
+      assert.equal(terminal.status, 'succeeded');
+      assert.equal(terminal.terminalRevision, 1);
+      assert.equal(read(task.marker).toString(), 'started\nfinished\n');
+    }
+    history = { batch, gate, batches, ...report.history.atActiveWindow, completions: report.tasks.length };
+  }
   const sampleDir = join(resultDir, 'samples');
   const inWindow = row => row.at >= start.at && row.at <= end.at;
   const processes = report.foregrounds.map(pi => {
@@ -170,7 +233,7 @@ if (mode === 'inventory') {
     sumDeltaMicros: Object.fromEntries(['user', 'system'].map(key => [key, processes.reduce((sum, row) => sum + row.deltaMicros[key], 0)])),
     processes,
   };
-  console.log(JSON.stringify({ verified: true, source: report.source, count, idleMs: end.at - start.at, pids: pidSets[0], piProcessCpuInWindow }));
+  console.log(JSON.stringify({ verified: true, source: report.source, case: job, count, idleMs: end.at - start.at, pids: pidSets[0], piProcessCpuInWindow, daemon, history }));
 } else if (mode === 'cleanup') {
   const [resultDir, sessionFile] = [first, second];
   const session = Number(read(sessionFile));

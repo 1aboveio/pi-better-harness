@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-count=${1:-}
-case "$count" in
-  4|16) ;;
-  *) printf 'Expected a Pi count of 4 or 16\n' >&2; exit 2 ;;
+pilot_case=${1:-}
+case "$pilot_case" in
+  direct-idle) mode=direct; scenario=idle; count=1; command_seconds=150 ;;
+  warm-daemon-idle) mode=daemon; scenario=idle; count=1; command_seconds=150 ;;
+  ordered-historical) mode=embedded; scenario=historical; count=17; command_seconds=215 ;;
+  *) printf 'Expected direct-idle, warm-daemon-idle or ordered-historical\n' >&2; exit 2 ;;
 esac
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && $(uname -s) == Linux && $(uname -m) == x86_64 && $(id -u) -ne 0 ]]
 [[ $(node -v) == v24.22.3 ]]
@@ -42,11 +44,25 @@ measured=01f92a0245ef1b0056bd35bc939a46e3f9e61ebf
 [[ $(sha256sum "$candidate/$runner" | cut -d ' ' -f 1) == "$runner_hash" ]]
 git -C "$candidate" diff --quiet HEAD
 git -C "$baseline" diff --quiet HEAD
+if [[ "$scenario" == historical ]]; then
+  # The archive contains the exact ordered driver and its two differing imports.
+  cp "$pilot/historical/"{measure-installed-runtime,installed-runtime-probe}.mjs "$candidate/scripts/performance/"
+  fake=packages/pi-better-server/test/fixtures/agent/extensions/fake.ts
+  cp "$pilot/historical/fake.ts" "$candidate/$fake"
+  (
+    cd "$candidate"
+    sha256sum -c <<'PINS'
+88aa7bb6254e1ad881d615caeb365099d9d9ce1335700e4bab9947bba4982139  scripts/performance/measure-installed-runtime.mjs
+9837895e3d63cb1362dde4ada133164bdeb94f4d021222c582be943937ba2057  scripts/performance/installed-runtime-probe.mjs
+552afcf628570495d73829da849c79b8bc4939ce349da05e51dff9c686f30d53  packages/pi-better-server/test/fixtures/agent/extensions/fake.ts
+PINS
+  ) > "$evidence/ordered-toolchain.txt"
+fi
 # Install and measurement subprocesses get a small environment with no Actions or npm credentials.
 isolated=(env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=$TMPDIR" LC_ALL=C "npm_config_cache=$npm_config_cache"
   "npm_config_userconfig=$npm_config_userconfig" "npm_config_globalconfig=$npm_config_globalconfig")
 {
-  printf 'Scope: GitHub-hosted Ubuntu x64, ordinary-user, %s idle Embedded Pi per side\n' "$count"
+  printf 'Scope: GitHub-hosted Ubuntu x64, ordinary-user, %s Pi per side, %s\n' "$count" "$pilot_case"
   printf 'Pilot: %s  Candidate measured source: %s\n' "$(git rev-parse HEAD)" "$measured"
   id
   uname -a
@@ -89,6 +105,17 @@ for side in baseline candidate; do
   node "$pilot/verify.mjs" installed "$fixture" > "$side_evidence/prepared-check.log" 2>&1
 done
 
+if [[ "$mode" == daemon ]]; then
+  node_archive="$root/node-v24.14.1-linux-x64.tar.gz"
+  curl --fail --silent --show-error --proto '=https' --max-time 60 \
+    https://nodejs.org/dist/v24.14.1/node-v24.14.1-linux-x64.tar.gz -o "$node_archive"
+  [[ $(sha256sum "$node_archive" | cut -d ' ' -f 1) == ace9fa104992ed0829642629c46ca7bd7fd6e76278cb96c958c4b387d29658ea ]]
+  for side in baseline candidate; do
+    "${isolated[@]}" bash "$pilot/stage-daemon.sh" "$root/prepared-$side" "$root/warm-$side" "$evidence/$side" "$node_archive" \
+      > "$evidence/$side/staging.log" 2>&1
+  done
+fi
+
 snapshot() {
   date -u +'%FT%TZ'
   uptime
@@ -112,17 +139,23 @@ for side in baseline candidate; do
   fixture="$root/prepared-$side"
   result="$root/run-$side"
   side_evidence="$evidence/$side"
-  command=("${isolated[@]}" PI_BASELINE_SCENARIO=idle PI_BASELINE_SHUTDOWN_BATCH=2
-    node "$runner" "$fixture" "$result" embedded "$count" 3000)
+  trial_env=("PI_BASELINE_SCENARIO=$scenario" PI_BASELINE_SHUTDOWN_BATCH=2)
+  if [[ "$scenario" == historical ]]; then trial_env+=(PI_BASELINE_STARTUP_BATCH=2); fi
+  transport=()
+  if [[ "$mode" == daemon ]]; then
+    trial_env+=("PI_BASELINE_DAEMON_RUNTIME_MANIFEST=$(< "$side_evidence/manifest-path.txt")")
+    transport+=("$root/d-$side")
+  fi
+  command=("${isolated[@]}" "${trial_env[@]}" node "$runner" "$fixture" "$result" "$mode" "$count" 3000 "${transport[@]}")
   printf '%q ' "${command[@]}" > "$side_evidence/command.txt"
   printf '\n' >> "$side_evidence/command.txt"
   snapshot > "$side_evidence/before.txt"
   status=0
-  (cd "$candidate" && setsid --wait bash -c 'printf "%s\n" "$$" > "$1"; shift; exec timeout --kill-after=10s 150s "$@"' \
-    pilot "$side_evidence/session-id" "${command[@]}") > "$side_evidence/runner.log" 2>&1 || status=$?
+  (cd "$candidate" && setsid --wait bash -c 'printf "%s\n" "$$" > "$1"; shift; exec timeout --kill-after=10s "$@"' \
+    pilot "$side_evidence/session-id" "${command_seconds}s" "${command[@]}") > "$side_evidence/runner.log" 2>&1 || status=$?
   printf '%s\n' "$status" > "$side_evidence/runner-exit"
   snapshot > "$side_evidence/after.txt"
-  for file in report.json install.log samples; do
+  for file in report.json install.log daemon.log samples; do
     if [[ -e "$result/$file" ]]; then cp -R "$result/$file" "$side_evidence/"; fi
   done
   for (( index=0; index<count; index++ )); do
@@ -133,7 +166,12 @@ for side in baseline candidate; do
   done
   node "$pilot/verify.mjs" cleanup "$result" "$side_evidence/session-id" > "$side_evidence/cleanup.json"
   [[ "$status" == 0 ]]
-  node "$pilot/verify.mjs" report "$fixture" "$result" "$count" > "$side_evidence/verification.json"
+  if [[ "$scenario" == historical ]]; then
+    for marker in "$result"/worker-*.txt; do
+      if [[ -f "$marker" ]]; then cp "$marker" "$side_evidence/"; fi
+    done
+  fi
+  node "$pilot/verify.mjs" report "$fixture" "$result" "$count" "$pilot_case" > "$side_evidence/verification.json"
   node "$pilot/verify.mjs" installed "$fixture" "$result/agent/npm"
 done
 node "$candidate/scripts/performance/summarize-installed-runtime.mjs" "$root/run-baseline" "$root/run-candidate" > "$evidence/comparison.json"
@@ -153,5 +191,5 @@ assert.equal(summary.runs.length, 2);
 assert.deepEqual(summary.runs.map(run => run.source), [baseline.source, candidate.source]);
 assert.ok(summary.runs.every(run => run.count === count && run.gracefulExits === count));
 assert.deepEqual(summary.budgets, []);
-console.log(`Verified one hosted idle pair at ${count} Pi per side. The comparison has no budget verdict.`);
+console.log(`Verified one hosted pair at ${count} Pi per side. The comparison has no budget verdict.`);
 NODE
