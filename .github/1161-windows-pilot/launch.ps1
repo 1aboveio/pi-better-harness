@@ -74,7 +74,7 @@ foreach ($side in @('baseline', 'candidate')) {
     # Each ordinary account receives only the verified content bytes, under its existing fixture ACL.
     Copy-Item -LiteralPath $seedContent -Destination "$fixture/seed-content-v2" -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot/$side","$PSScriptRoot/pi" -Destination $fixture -Recurse
-    foreach ($file in @('pins.json','adapter.mjs','native.mjs','blocked-driver.mjs','run.mjs','npm-offline.mjs')) {
+    foreach ($file in @('pins.json','adapter.mjs','native.mjs','blocked-driver.mjs','run.mjs','npm-offline.mjs','verify-client.mjs')) {
         Copy-Item -LiteralPath "$PSScriptRoot/$file" -Destination $fixture
     }
     foreach ($file in $files) {
