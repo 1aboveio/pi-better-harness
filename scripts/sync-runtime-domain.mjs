@@ -27,6 +27,15 @@ const subagents = join(target, "subagents");
 const backgroundSource = join(root, "packages/pi-better-background-tasks/src");
 const backgroundService = join(target, "background-service");
 mkdirSync(subagents, { recursive: true });
+// These Subagents modules are loaded through their emitted .domain.mjs files.
+// Keep the other TypeScript copies, including the worker extension entrypoints.
+const emittedOnlySubagents = new Set([
+  "continuation-authority.ts",
+  "managed-launch-host.ts",
+  "managed-launch-ownership.ts",
+  "managed-launch-recovery.ts",
+  "sandbox.ts",
+]);
 function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
   mkdirSync(destination, { recursive: true });
   for (const entry of readdirSync(source, { withFileTypes: true })) {
@@ -39,7 +48,8 @@ function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
     }
     if (destination === join(backgroundService, "supervisor") && entry.name === "emit-runner.mjs") continue;
     if (!/\.(ts|mjs|md)$/.test(entry.name) && !["config.json", "package.json"].includes(entry.name)) continue;
-    if (copyTypeScript || !entry.name.endsWith(".ts")) cpSync(from, to);
+    const emittedOnly = destination === subagents && emittedOnlySubagents.has(entry.name);
+    if (!emittedOnly && (copyTypeScript || !entry.name.endsWith(".ts"))) cpSync(from, to);
     if (!/\.(ts|mjs)$/.test(entry.name)) continue;
     const output = ts.transpileModule(readFileSync(from, "utf8"), {
       // TypeScript source remains beside its generated JavaScript. Keep comments
