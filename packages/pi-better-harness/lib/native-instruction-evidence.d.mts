@@ -1,7 +1,7 @@
 import type { ReadonlySessionManager } from "@earendil-works/pi-coding-agent";
 
 export type NativeInstructionSource = { workspace: string; sessionId: string; branchId: string } &
-  ({ entryId: string; at?: never } | { at: number; entryId?: never });
+  ({ entryId: string; at?: number } | { at: number; entryId?: never });
 
 export type NativeInstructionEvidence = {
   source: NativeInstructionSource;

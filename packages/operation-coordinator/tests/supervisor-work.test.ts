@@ -11,7 +11,7 @@ test("durable Supervisor work fences a replaced claimant and accounts for the en
     const first = h.reopen({ now: () => now });
     const scope = { workspace: "/work", sessionId: "one" };
     const event = first.supervisorEvents().record(scope, {
-        id: "stall", at: now, branch: "branch", subjectId: "subject", trigger: "repeated-read", outcome: "revision",
+        id: "stall", at: now, branch: "branch", evidenceEntryId: "observation-entry", subjectId: "subject", trigger: "repeated-read", outcome: "revision",
         outcomeRevision: "revision", evidenceRevision: "observation", settingsRevision: "selected", evidence: "Repeated reads",
         timing: "Idle", gate: { source: "Rule", result: "review", reason: "Investigate repeated reads" },
     })!;
@@ -23,7 +23,9 @@ test("durable Supervisor work fences a replaced claimant and accounts for the en
     assert.equal(other.claim("new"), undefined);
     const rootAttempt = q.reserve(old, "branch")!;
     const launch = { runId: "run-1", attemptId: "attempt-1", launchEpoch: 4 };
-    assert.ok(q.recordLaunch(old, rootAttempt.slot, launch));
+    const links = { targetLog: { ...scope, branchId: "branch", entryId: "branch" },
+        investigationLog: { workspace: scope.workspace, sessionId: "native-worker-session" } };
+    assert.ok(q.recordLaunch(old, rootAttempt.slot, launch, links));
     now += 7_000;
     assert.ok(q.renew(old));
     now += 4_000;
@@ -32,13 +34,19 @@ test("durable Supervisor work fences a replaced claimant and accounts for the en
     const replacement = other.claim("new")!;
     assert.equal(replacement.id, old.id);
     assert.deepEqual(other.attempt(replacement)?.launch, launch);
-    const result: Parameters<typeof q.accept>[1] = { version: 1, status: "accepted", ...launch, decision: {
+    const observed = host.supervisorEvents().get(scope, event.id)!;
+    assert.deepEqual(observed.targetLog, { ...scope, branchId: "observation-entry", entryId: "observation-entry" });
+    assert.deepEqual(observed.investigation?.targetLog, links.targetLog);
+    assert.deepEqual(observed.investigation?.investigationLog, links.investigationLog);
+    assert.equal(host.supervisorEvents().get({ ...scope, sessionId: "unrelated" }, event.id), undefined);
+    const result: Parameters<typeof q.accept>[1] = { version: 1, status: "accepted", ...launch, ...links, decision: {
         disposition: "no-action", summary: "Check for progress later", evidence: [],
         followUp: { earliestAt: now + 1_000, reason: "Build is still pending", question: "Did the build finish?", evidence: [] },
     } };
     assert.equal(q.accept(old, result, false), undefined);
     const accepted = other.accept(replacement, result, false)!;
     assert.equal(accepted.work?.status, "ran");
+    assert.deepEqual(accepted.investigation?.investigationLog, links.investigationLog);
     assert.equal(other.accept(replacement, result, false), undefined);
     const child = accepted.nextCheck!;
     assert.equal(child.due, now + 1_000);

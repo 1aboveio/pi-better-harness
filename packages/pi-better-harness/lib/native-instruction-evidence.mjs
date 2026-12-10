@@ -12,7 +12,7 @@ export function reconstructNativeInstructions(manager, source, verifiedRequest) 
   }
   if (!manager) return gap("session-unavailable");
   if (manager.getSessionId() !== source.sessionId || manager.getCwd() !== source.workspace) return gap("session-scope-mismatch");
-  if (!source.branchId || (source.entryId !== undefined) === (source.at !== undefined) ||
+  if (!source.branchId || (source.entryId === undefined && source.at === undefined) ||
       (source.at !== undefined && !Number.isFinite(source.at))) return gap("invalid-cutoff");
 
   const branch = [];
@@ -37,14 +37,14 @@ export function reconstructNativeInstructions(manager, source, verifiedRequest) 
   let recorded;
   let native;
   let checkpointMissing;
-  function apply(message, entryId) {
+  function apply(message, entryId, modelRevision) {
     native = entryId;
     const text = typeof message.content === "string" ? message.content
       : message.content?.filter(part => part.type === "text").map(part => part.text).join("\n");
     if (text) content.push({ name: "system", text, entryId });
     for (const [name, text] of Object.entries(message.sections ?? {})) {
       if (text === null) sections.delete(name);
-      else sections.set(name, { name, text, entryId, ...(name === "model_instructions" && codex && { revision: codex }) });
+      else sections.set(name, { name, text, entryId, ...(name === "model_instructions" && modelRevision && { revision: modelRevision }) });
     }
     for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
     for (const tool of message.toolsAdded ?? []) tools.set(tool.name, { declaration: tool, entryId });
@@ -64,16 +64,20 @@ export function reconstructNativeInstructions(manager, source, verifiedRequest) 
     } else if (entry.type === "thinking_level_change") {
       result.effort = { level: entry.thinkingLevel, entryId: entry.id };
     } else if (entry.type === "compaction") {
+      const modelInstructions = sections.get("model_instructions");
+      const checkpointRevision = modelInstructions?.text === entry.systemMessage?.sections?.model_instructions
+        ? modelInstructions?.revision : undefined;
       sections.clear();
       tools.clear();
       content.length = 0;
       native = undefined;
       checkpointMissing = entry.systemMessage ? undefined : entry.id;
-      if (entry.systemMessage) apply(entry.systemMessage, entry.id);
+      if (entry.systemMessage) apply(entry.systemMessage, entry.id, checkpointRevision);
     } else if (entry.type === "message" && entry.message?.role === "system") {
-      apply(entry.message, entry.id);
+      apply(entry.message, entry.id, codex);
     }
   }
+  if (source.entryId !== undefined && result.entryId !== source.entryId) return gap("entry-after-cutoff", true, source.entryId);
 
   // A caller can supply a separately verified, immutable original capture.
   // Bind it to the resolved cut point; do not use a later request on this branch.
@@ -103,5 +107,7 @@ export function reconstructNativeInstructions(manager, source, verifiedRequest) 
     if (!recorded) gap("forced-prompt-coverage-unavailable", false, native);
   }
   result.fidelity = "reconstructed";
+  // Provider serialization and extension-only request transformations are not
+  // represented by the native section/tool projection.
   return gap("provider-request-not-retained", false);
 }

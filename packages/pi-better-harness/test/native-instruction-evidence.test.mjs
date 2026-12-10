@@ -124,7 +124,13 @@ test("reconstruction fences branch, time, compaction and scoped original capture
   assert.deepEqual(use(other).sections.map(section => [section.text, section.entryId]), [
     ["Initial", oldSystem], ["On the other branch", other],
   ]);
+  const visited = [];
+  const scoped = { getSessionId: () => source.sessionId, getCwd: () => source.workspace,
+    getEntry(id) { visited.push(id); return manager.getEntry(id); } };
+  reconstructNativeInstructions(scoped, { ...source, entryId: oldSystem });
+  assert.deepEqual(visited, [other, oldSystem, oldUser]);
   assert.equal(reconstructNativeInstructions(manager, { ...source, at: 0 }).fidelity, "incomplete");
+  assert.equal(reconstructNativeInstructions(manager, { ...source, entryId: other, at: 0 }).gaps[0].code, "entry-after-cutoff");
   assert.equal(reconstructNativeInstructions(manager, { ...source, at: Date.parse(manager.getEntry(other).timestamp) }).entryId, other);
   const capture = { ...source, entryId: other, captureId: "fixture", systemPrompt: "Verified original", tools: [] };
   assert.equal(use(oldSystem, source, capture).fidelity, "reconstructed");
