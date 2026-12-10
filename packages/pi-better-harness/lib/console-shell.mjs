@@ -5,6 +5,7 @@ const sections = [
   ["server", "Server", "server"], ["sessions", "Sessions", "panels-top-left"],
   ["supervisor/pending", "Supervisor Pending", "bell"],
   ["supervisor/events", "Supervisor Events", "list"],
+  ["supervisor/profiles", "Supervisor Profiles", "sliders-horizontal"],
   ["supervisor/settings", "Supervisor Settings", "sliders-horizontal"],
   ["prompts/edit", "Prompts", "sliders-horizontal"], ["catalog", "Agent Catalog", "layout-grid"],
   ["experiments", "Experiments", "flask-conical"],

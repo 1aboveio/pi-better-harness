@@ -31,6 +31,7 @@ async function listen(dispatch, ui = false, agentDir) {
       "/prompts/templates":["prompt.html","text/html"],
       "/console.js":["console-ui.mjs","text/javascript"],
       "/experiments-ui.mjs":["experiments-ui.mjs","text/javascript"],
+      "/experiments-result.mjs":["experiments-result.mjs","text/javascript"],
       "/console-shell.mjs":["console-shell.mjs","text/javascript"],
       "/supervisor-ui.mjs":["supervisor-ui.mjs","text/javascript"],
       "/local-session-ui.mjs":["local-session-ui.mjs","text/javascript"],
@@ -43,7 +44,7 @@ async function listen(dispatch, ui = false, agentDir) {
       "/markdown.mjs":[import.meta.resolve("marked"),"text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
     const pathname = req.url.split("?")[0];
-    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor(?:\/(?:settings|events|pending))?|experiments(?:\/(?:replay|datasets|results|history))?|catalog|skills|tools|mcp|settings)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
+    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor(?:\/(?:settings|events|pending|profiles))?|experiments(?:\/(?:replay|datasets|results|history))?|catalog|skills|tools|mcp|settings)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
     if (ui && req.method === "GET" && page && Array.isArray(page)) {
       const [file, type] = page;
       try {
@@ -110,10 +111,20 @@ function connections(dir, id) {
     catch (e) { if (e.code !== "ENOENT") throw e; return []; }
   });
 }
-export async function startPromptWeb(dir, catalogContext, promptConnection) {
+export async function startPromptWeb(dir, catalogContext, promptConnection, experimentPorts) {
   const inventory = hostInventories(dir);
   const authenticate = mcpAuthenticator(dir);
-  return listen(async args => {
+  let experiments;
+  const web = await listen(async args => {
+    if (args.action === "experiments") {
+      const eventRequest = async (op, fields) => {
+        const { consoleDaemon } = await import("./console-daemon.mjs");
+        return consoleDaemon(dir, {action:"supervisor_reviews", op, ...fields});
+      };
+      experiments ??= import("./console-experiments.mjs").then(({createConsoleExperiments}) =>
+        createConsoleExperiments(dir, {inventory, eventRequest, ...experimentPorts}));
+      return (await experiments).dispatch(args);
+    }
     if (args.action === "supervisor_settings" || args.action === "supervisor_catalog") {
       const { supervisorSettingsAction } = await import("./console-supervisor-settings.mjs");
       return supervisorSettingsAction(dir, args);
@@ -205,6 +216,7 @@ export async function startPromptWeb(dir, catalogContext, promptConnection) {
     }
     return { ...await managerAction(dir, args, session), agentDir: dir, problem, connections: list.map(({ id, name }) => ({ id, name })) };
   }, true, dir);
+  return { ...web, close() { experiments?.then(service => service.close(), () => {}); web.close(); } };
 }
 
 export function openConsolePage(web, path, stdout) {

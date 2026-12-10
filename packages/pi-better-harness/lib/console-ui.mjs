@@ -15,6 +15,7 @@ const pages = {
   supervisor: ["Supervisor", "Steering reviews"],
   "supervisor-events": ["Supervisor Events", "Observations and decisions"],
   "supervisor-pending": ["Supervisor Pending", "Steering reviews and operation authorizations"],
+  "supervisor-profiles": ["Supervisor Profiles", ""],
   "supervisor-settings": ["Supervisor Settings", "Agent directory preferences"],
   catalog: ["Agent Catalog", "Roles and named agents"],
   experiments: ["Experiments", ""],
@@ -148,11 +149,19 @@ function sessions() {
       }
       const folder = tr.insertCell(), pill = box("span","pill");
       tr.insertCell().append(pill);
-      view = { key:groupKey,tr,a,name,folder,pill,time:tr.insertCell(),reviewLink };
+      const replay = page === "sessions" && box("a", "session-review-link", "Replay from here");
+      if (replay) cell.append(replay);
+      view = { key:groupKey,tr,a,name,folder,pill,time:tr.insertCell(),reviewLink,replay };
       visible.set(id,view);
     }
     const route = local ? "local-" + local.id : id;
     view.a.href = "/sessions/" + encodeURIComponent(route);
+    if (view.replay) {
+      const nativeId = localInventorySessionId(local ?? {}) || remote?.sessionId;
+      view.replay.hidden = !nativeId;
+      if (nativeId) view.replay.href = "/experiments/replay?" + new URLSearchParams({target:"instruction", sessionId:nativeId,
+        ...(local?.branchId && {branchId:local.branchId})});
+    }
     view.name.data = (local?.name !== id && local?.name) || remote?.name || local?.name || id;
     view.folder.textContent = cwd.split("/").filter(Boolean).at(-1) || cwd; view.folder.title = cwd;
     view.pill.textContent = status; view.pill.classList.toggle("attention",status === "Needs input");
@@ -601,6 +610,13 @@ async function inventory() {
       }
       const raw = node("details"); raw.append(node("summary","Full record"),node("pre",JSON.stringify(row,null,2)));
       inspector.append(facts);
+      if (page === "catalog" || page === "skills") {
+        const isSupervisor = row.id === "role.supervisor" || row.roleId === "role.supervisor";
+        inspector.append(link(page === "catalog" ? "Evaluate role" : "Evaluate skill", "/experiments/replay?" + new URLSearchParams({
+          target:isSupervisor ? "supervisor" : "instruction", kind:isSupervisor ? "profile" : page === "catalog" ? "role" : "skill-content",
+          candidate:isSupervisor ? "custom" : row.id || row.name,
+        })));
+      }
       if (editor && row.fields) inspector.append(catalogDefaults(row, editor, async () => {
         const updated = await read();
         if (version !== observation) return;
@@ -749,9 +765,10 @@ async function overview(action = "console_status") {
   sessionList?.updateDaemon(data);
   if (data.status !== "Running" && !inspect) { el("notice").textContent = data.reason || data.status; return; }
 }
-if (page === "experiments") {
+if (page === "experiments" || page === "supervisor-profiles") {
   if (token) loadReviews().catch(() => {});
-  import("/experiments-ui.mjs").then(({mountExperiments}) => mountExperiments({content, controls, api})).catch(report);
+  import("/experiments-ui.mjs").then(({mountExperiments, mountProfiles}) =>
+    (page === "experiments" ? mountExperiments : mountProfiles)({content, controls, api, status:el("notice")})).catch(report);
 } else if (page === "settings") {
   const appearance = box("section", "settings-appearance");
   appearance.setAttribute("aria-labelledby", "settings-appearance-title");

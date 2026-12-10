@@ -122,4 +122,5 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   <line x1="4" x2="20" y1="6" y2="6" />
   <line x1="4" x2="20" y1="18" y2="18" />
 </symbol>
+<symbol id="flask-conical" viewBox="0 0 24 24"><path d="M10 2v7.31l-5.74 9.17A2 2 0 0 0 6 22h12a2 2 0 0 0 1.74-3.52L14 9.31V2M8.5 2h7M7 16h10"/></symbol>
 </svg>

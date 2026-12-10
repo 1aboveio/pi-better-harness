@@ -152,7 +152,7 @@ export function registerLocalSessions(pi, agentDir) {
     const row = () => {
       const sessionId = manager.getSessionId?.();
       sessionName ??= manager.getSessionName?.() || "";
-      return { id, sessionId, name: sessionName || sessionId, cwd: ctx.cwd, running, updatedAt, conversation: canReadConversation };
+      return { id, sessionId, branchId:manager.getLeafId?.(), name: sessionName || sessionId, cwd: ctx.cwd, running, updatedAt, conversation: canReadConversation };
     };
     function conversationFrame() {
       const session = row();

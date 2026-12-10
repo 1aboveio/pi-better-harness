@@ -82,7 +82,13 @@ export default function registerPromptTools(pi) {
     if (path.startsWith("/prompts/")) promptContext = ctx;
     if (path === "/catalog") catalogContext = ctx;
     const module = import("./prompt-web.mjs");
-    const opening = consoleWeb ??= module.then(({startPromptWeb}) => startPromptWeb(dir, () => catalogContext, promptConnection));
+    const opening = consoleWeb ??= module.then(({startPromptWeb}) => startPromptWeb(dir, () => catalogContext, promptConnection, {
+      openCheckpoint(source) {
+        if (!task?.complete || task.problem || !capture?.reference || capture.session !== source.sessionId ||
+            task.finalEntry !== source.entryId) return;
+        return task.snapshot;
+      },
+    }));
     try {
       const [{openConsolePage}, web] = await Promise.all([module, opening]);
       if (consoleWeb === opening) openConsolePage(web, path, { write: line => ctx.ui.notify(line.trim(), "info") });
@@ -315,9 +321,13 @@ export default function registerPromptTools(pi) {
     capture.loaded = loadedBlock(ctx);
     capture.model = structuredClone(ctx.model);
   });
-  pi.on("agent_end", () => {
+  pi.on("agent_end", (_event, ctx) => {
     if (capture) capture.recording = false;
-    if (task) { task.next = true; task.complete = task.inputs.length === task.snapshot.spec.turns; }
+    if (task) {
+      task.next = true;
+      task.complete = task.inputs.length === task.snapshot.spec.turns;
+      if (task.complete) task.finalEntry = ctx?.sessionManager?.getLeafId?.();
+    }
   });
   pi.on("message_end", event => {
     if (capture?.payload && !capture.reference && event.message.role === "assistant") {

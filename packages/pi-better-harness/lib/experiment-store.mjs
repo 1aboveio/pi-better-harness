@@ -48,6 +48,14 @@ export function experimentStore(root, scope) {
   }
 
   return {
+    async listVersions(kind) {
+      try {
+        return (await readdir(join(directory, kind))).filter(name => /^[a-f0-9]{64}\.json$/.test(name)).map(name => name.slice(0, -5));
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        return [];
+      }
+    },
     async saveVersion(kind, value) {
       const version = experimentDigest(value);
       await mkdir(join(directory, kind), { recursive: true, mode: 0o700 });
