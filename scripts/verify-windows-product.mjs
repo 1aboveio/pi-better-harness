@@ -229,9 +229,12 @@ function verifyStartupProfile(directory, entries, modes) {
 }
 function verifyGeneration(directory) {
   const fixture = "windows-runtime-generation.mjs";
-  copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
+  for (const path of [fixture, "windows-startup-timing.mjs"]) {
+    copyFileSync(fileURLToPath(new URL(`./fixtures/${path}`, import.meta.url)), join(directory, path));
+  }
+  const generationEnv = { ...env, PI_FIXTURE_WINDOWS_STARTUP_TIMING: process.argv.includes("--measure-startup") ? "1" : "0" };
   execFileSync(process.execPath, [fixture, "--generation-test", join(root, "generation"), npm, ...candidates], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
+    cwd: directory, env: generationEnv, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
 }
 function verifyEmbedded(directory) {

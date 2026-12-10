@@ -7,6 +7,7 @@ param(
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(ParameterSetName='Provision')][ValidateSet('harness', 'standalone')][string] $DirectSuite,
     [Parameter(ParameterSetName='Provision')][switch] $SeedNpmCache,
+    [Parameter(ParameterSetName='Provision')][switch] $MeasureStartup,
     [Parameter(ParameterSetName='Provision')][switch] $SealedRuntimeProbe,
     [Parameter(Mandatory,ParameterSetName='Peer')][string] $ObservePipeIn
 )
@@ -15,6 +16,7 @@ if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'Corpora
 if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the packaged staging fixture.' }
 if ($DirectSuite -and (!$Product -or !$DirectOnly -or $CorporateProfile)) { throw 'DirectSuite requires Product and DirectOnly without CorporateProfile.' }
 if ($SeedNpmCache -and !$DirectSuite) { throw 'SeedNpmCache requires DirectSuite.' }
+if ($MeasureStartup -and $DirectSuite -ne 'harness') { throw 'MeasureStartup requires the installed Harness suite.' }
 
 function Test-ForeignPipe([string] $exchange) {
     $endpoint = [IO.File]::ReadAllText("$exchange/pipe.txt")
@@ -148,7 +150,11 @@ try {
         Copy-Item "$PSScriptRoot/fixtures/windows-auto-subagents.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/startup-runtime-profile.mjs" $fixtures.FullName
         if ($DirectSuite -eq 'harness') {
-            Copy-Item "$PSScriptRoot/fixtures/windows-runtime-generation.mjs" $fixtures.FullName
+            Copy-Item "$PSScriptRoot/fixtures/windows-runtime-generation.mjs","$PSScriptRoot/fixtures/windows-startup-timing.mjs" $fixtures.FullName
+            # Enable the opt-in sample on the existing Windows lane for this diagnostic branch.
+            if ($MeasureStartup -or ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_HEAD_REF -eq 'feat/runtime-1146')) {
+                $productArgs += '--measure-startup'
+            }
             $serverTests = "$PSScriptRoot/../packages/pi-better-server/test"
             $targetTests = New-Item -ItemType Directory -Path "$root/packages/pi-better-server/test/fixtures/agent/extensions" -Force
             Copy-Item "$serverTests/fixtures/agent/extensions/fake.ts" $targetTests.FullName

@@ -34,7 +34,7 @@ export async function generationOwnerMessage(owner, ownerExit, agent, action) {
   }
 }
 
-function retainedEntryLoader() {
+function retainedEntryLoader(transform) {
   // A native import from this .mjs probe would leave Pi's extension loader.
   // Give this probe's loader the peers from the same SDK that owns the CLI.
   const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
@@ -47,7 +47,11 @@ function retainedEntryLoader() {
     alias[specifier] = fileURLToPath(host.esmResolve(peer === "pi-ai" ? `${specifier}/compat` : specifier));
   }
   for (const peer of ["typebox", "typebox/compile", "typebox/value"]) alias[peer] = require.resolve(peer);
-  return createJiti(sdk, { moduleCache: false, alias });
+  if (!transform) return createJiti(sdk, { moduleCache: false, alias });
+  const babel = require(resolve(dirname(require.resolve("jiti")), "../dist/babel.cjs"));
+  return createJiti(sdk, { moduleCache: false, alias, fsCache: false, transform(options) {
+    return babel({ ...options, source: transform(options) });
+  } });
 }
 
 // The configured offline provider runs inside the real Direct Pi worker, after
@@ -100,10 +104,16 @@ export default async function probe(pi) {
     return Reflect.get(target, name);
   } });
   const entry = realpathSync(join(harnessAt(agent), "extensions/runtime-generation/index.ts"));
+  const diagnostic = process.env.PI_FIXTURE_WINDOWS_STARTUP_TIMING === "1" ? await import("./windows-startup-timing.mjs") : undefined;
+  const timing = diagnostic?.startStartupTiming();
   checkpoint("retained-entry-import");
-  const activate = await retainedEntryLoader().import(entry, { default: true });
+  timing?.begin("retained-entry-import");
+  const activate = await retainedEntryLoader(diagnostic?.startupTimingTransform).import(entry, { default: true });
+  timing?.end("retained-entry-import");
   checkpoint("retained-entry-activate");
+  timing?.begin("retained-entry-activate");
   await activate(api);
+  timing?.end("retained-entry-activate");
   checkpoint("retained-entry-activated");
   pi.on("session_start", async (_event, ctx) => {
     checkpoint("session-start");
@@ -426,6 +436,7 @@ async function run(agent, npm, packs) {
   const pi = join(cwd, "node_modules", "@earendil-works", "pi-coding-agent");
   const bin = json(join(pi, "package.json")).bin;
   const piEntry = realpathSync(join(pi, typeof bin === "string" ? bin : bin.pi));
+  const diagnostic = env.PI_FIXTURE_WINDOWS_STARTUP_TIMING === "1" ? await import("./windows-startup-timing.mjs") : undefined;
   delete env.PI_SUBAGENT_PREFLIGHT;
   const owner = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), piEntry,
     "--mode", "rpc", "--no-extensions", "--extension", fixture], {
@@ -439,7 +450,12 @@ async function run(agent, npm, packs) {
   let interrupted;
   let firstFailure;
   try {
-    const a = await message();
+    const selectionStarted = diagnostic && performance.now();
+    let a;
+    try { a = await message(); }
+    finally {
+      diagnostic?.recordStartupInput(join(npmRoot, "node_modules", ".package-lock.json"), Math.round(performance.now() - selectionStarted), a ? "received" : "failed");
+    }
     assert.equal(a.pid, owner.pid);
     assert.equal(a.node, process.execPath);
     const { stale, unrelated } = await message("stale");
