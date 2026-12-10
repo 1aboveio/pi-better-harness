@@ -110,6 +110,15 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
   return row;
 }
 
+function retainedGeneration(doctorRow, pid, expectedPackage) {
+  const generation = doctorRow.match(/\bretainedGeneration=(live-\d+-[A-Za-z0-9]{6})\b/)?.[1];
+  assert.ok(generation?.startsWith(`live-${pid}-`), doctorRow);
+  const path = join(agent, "runtime-generations-wave0", generation);
+  assert.equal(json(join(path, "node_modules/pi-better-harness/package.json")).version,
+    expectedPackage["pi-better-harness"]);
+  return path;
+}
+
 async function close(host) {
   host.child.stdin.end();
   const timer = setTimeout(() => host.child.kill("SIGKILL"), 5000);
@@ -350,7 +359,10 @@ try {
   const inspection = new DatabaseSync(coordinatorPath, { readOnly: true });
   const attempt = id => JSON.parse(inspection.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
   const notification = id => inspection.prepare("SELECT claimed,entry FROM shared_subagent_notifications_v1 WHERE id=?").get(id);
-  const originalWorker = attempt(subagentId);
+  const originalWorker = await until("Original Subagent did not complete admission", () => {
+    const worker = attempt(subagentId);
+    return worker.bootstrapped && worker;
+  });
   children.add(originalWorker.writerPid);
   assert.equal(originalWorker.sdkMain, realpathSync(join(dirname(pi), "../@earendil-works/pi-coding-agent/dist/main.js")));
   const { SessionManager } = await import(pathToFileURL(join(dirname(pi), "../@earendil-works/pi-coding-agent/dist/index.js")).href);
@@ -365,6 +377,14 @@ try {
   siblingSession.appendCustomEntry("fixture-subagent-sibling", {});
   // Advance the owner transcript across the anchor and let B load that branch.
   report.stage = "update-with-active-A";
+  const generationA = retainedGeneration(report.a.doctor, a.child.pid, artifacts.candidate);
+  const beforeUpdate = await a.tool("bg_task_status", { id });
+  assert.equal(beforeUpdate.isError, false, JSON.stringify(beforeUpdate));
+  assert.match(beforeUpdate.result.content[0].text, /running/);
+  assert.equal(inspection.prepare("SELECT outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(subagentId).outcome, null);
+  assert.equal(notification(subagentId), undefined);
+  report.beforeUpdate = { generation: generationA, background: id, subagent: subagentId, writerPid: originalWorker.writerPid };
+  saveReport();
   writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
   const update = spawn(pi, ["update", "--extensions", "--no-approve"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
   const updateExit = opened(update);
@@ -378,6 +398,10 @@ try {
   await b.rpc("get_state");
   report.b = { pid: b.child.pid, startupMs: performance.now() - b.start };
   report.b.doctor = await doctor(b, artifacts.next, a.child.pid);
+  const generationB = retainedGeneration(report.b.doctor, b.child.pid, artifacts.next);
+  assert.notEqual(generationA, generationB);
+  assert.equal(retainedGeneration(report.a.doctor, a.child.pid, artifacts.candidate), generationA);
+  report.retention = { a: generationA, b: generationB, reclaimed: [] };
   assert.notEqual(artifacts.serverIdentities[artifacts.candidate["pi-better-server"]], artifacts.serverIdentities[artifacts.next["pi-better-server"]]);
   assert.equal(await doctor(a, artifacts.candidate), report.a.doctor);
   report.stage = "ordinary-subagent-cross-generation";
@@ -460,9 +484,15 @@ try {
   assert.match(stopped.result.content[0].text, /stop|cancel/i);
   assert.equal(readFileSync(marker, "utf8"), "started\n");
   report.b.stopped = id;
+  const callbackId = `background-terminal:${original.result.details.operationId}`;
+  const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const callbacks = () => entries(session).filter(entry => entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(callbackId));
   if (ordinaryOnly) {
+    await until("No native Background completion", () => callbacks().length);
     await close(b);
     await close(a);
+    assert.equal(callbacks().length, 1);
+    report.backgroundCompletion = callbacks()[0].id;
   } else {
     report.stage = "contention";
     const lock = new DatabaseSync(coordinatorPath);
@@ -482,9 +512,6 @@ try {
       assert.equal(existsSync(blockedMarker), false);
       report.contention = { launchMs: performance.now() - at, inputMs, requestRefused: true, started: false };
     } finally { lock.close(); }
-    const callbackId = `background-terminal:${original.result.details.operationId}`;
-    const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
-    const callbacks = () => entries(session).filter(entry => entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(callbackId));
     await until("No native Background completion", () => callbacks().length);
     assert.equal(callbacks().length, 1);
     assert.equal(entries(session).filter(entry => entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`)).length, 1);
@@ -599,6 +626,13 @@ try {
   assert.match(denied.result.content[0].text, /sandbox|commands|permission/i);
   assert.equal(denied.result.details?.id, undefined);
   assert.equal(existsSync(deniedMarker), false);
+  if (ordinaryOnly) {
+    report.stage = "retained-generation-reclamation";
+    for (const path of [generationA, generationB]) {
+      assert.equal(existsSync(path), false, `Released generation still exists after the next installed Auto startup: ${path}`);
+      report.retention.reclaimed.push(path);
+    }
+  }
   report.policy = { denied: denied.result.content[0].text, directDurableWaits: false };
   await close(restricted);
   report.stage = "coordination-refusal";
