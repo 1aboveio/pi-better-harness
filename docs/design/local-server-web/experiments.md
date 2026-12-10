@@ -26,6 +26,34 @@ flowchart TD
 
 Native Pi only. Host topology is not a target. No instruction snapshot store, no mandatory daemon or Durable/P4 work. A dataset holds source references and reviewed labels, not duplicated session logs. Supervisor journal links to target and investigation logs.
 
+## Web Console navigation
+
+Place **Experiments** immediately after **Agent Catalog**, before **MCP**, as a first-level sidebar destination. It is a shared workspace, not a child of either Prompts or Supervisor. Use a single selected sidebar item throughout the four tabs (Replay, Datasets, Results, History).
+
+Recommended light grouping (preserve existing route and pending-count behavior):
+
+| Group | Destinations in order |
+| --- | --- |
+| Runtime | Server, Sessions |
+| Supervisor | Pending, Events, Profiles, Settings |
+| Agent Configuration | Prompts, Agent Catalog, **Experiments** |
+| Resources | MCP, Skills, Tools |
+| Global | Settings |
+
+Grouping is a lightweight UX improvement; adding Experiments at the approved position must not wait for a broad navigation refactor. Profiles is planned under #1212, not an assertion about existing implementation. Tabs belong in the page header, not as extra sidebar rows.
+
+| Origin | Contextual action | Preselection |
+| --- | --- | --- |
+| Sessions | Replay from here | Session, branch and selected entry |
+| Prompts | Replay candidate | Instruction / Harness revision |
+| Model Templates | Compare templates | Instruction / model template |
+| Agent Catalog | Evaluate role | Instruction / role (Supervisor for its supervision role) |
+| Skills | Evaluate skill | Instruction / skill |
+| Supervisor Profiles | Evaluate profile | Supervisor / profile revision |
+| Supervisor Events | Replay event / Add to dataset | Supervisor / event, or dataset annotation of that event |
+
+All actions lead to the same workspace. Carry only scoped references, revalidate access and reconstructability, keep candidate selection and tab state on navigation, and require explicit run confirmation. Verify direct links, back navigation, keyboard focus, active sidebar and tab states, narrow layout, and no model calls on entry.
+
 ## Interaction
 
 - Replay: select Instruction or Supervisor, then source/configuration, candidate, level, recommended historical point or dataset, samples and budget. Show effective frozen inputs and missing evidence before execution. Do not start models on page entry. Supervisor displays Shadow only.
