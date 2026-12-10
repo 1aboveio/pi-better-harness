@@ -77,6 +77,7 @@
     "lib/instructions.d.mts",
     "lib/prompt-tools.d.mts",
     "lib/native-instruction-evidence.d.mts",
+    "lib/instruction-replay.d.mts",
     "extensions/**/*.ts",
     "extensions/harness-instructions/**/*.md"
   ],

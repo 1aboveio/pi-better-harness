@@ -116,7 +116,8 @@ export interface ReplayJob extends ReconstructionRequest {
   sample: number;
   arm: Arm;
   controls: ExperimentControls;
-  override?: Override & { value: Revision };
+  settingOverride?: "model" | "effort";
+  override?: Override & { value: Revision; pairedValue?: Revision };
   input: Json;
   evidence: EvidenceRef[];
 }
