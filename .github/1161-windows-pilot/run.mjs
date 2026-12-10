@@ -180,6 +180,20 @@ try {
   assert.ok(foreground.doctor.some(row => /execution\.process\.background-tasks.*backend=managed/.test(row)));
   assert.ok(foreground.doctor.some(row => /execution\.process \(process-mode\).*backend=managed/.test(row)));
   const [start, end] = [report.windows.idle.start, report.windows.idle.end];
+  const lease = report.startupLease;
+  assert.match(lease.clientId, /^1161-warm-start-[0-9a-f-]{36}$/);
+  assert.equal(lease.beforePi.startupLeaseConnections, 1);
+  assert.equal(lease.beforeRelease.startupLeaseConnections, 1);
+  assert.equal(lease.afterRelease.startupLeaseConnections, 0);
+  assert.equal(report.warmAfterTool.startupLeaseConnections, 0);
+  assert.ok(report.warmReady.at <= lease.registeredAt && lease.registeredAt <= lease.beforePi.at);
+  assert.ok(lease.beforePi.at <= report.piLaunchAt && report.piLaunchAt <= lease.beforeRelease.at);
+  assert.ok(lease.beforeRelease.at <= lease.closeRequestedAt && lease.closeRequestedAt <= lease.afterRelease.at);
+  assert.ok(lease.afterRelease.at <= start.at);
+  for (const status of [lease.beforePi, lease.beforeRelease, lease.afterRelease, report.warmAfterTool]) {
+    assert.deepEqual(status.server, report.warmReady.server);
+    assert.deepEqual(status.guardian, report.warmReady.guardian);
+  }
   assert.equal(start.driver.pid, child.pid);
   assert.equal(end.driver.pid, child.pid);
   const samples = readdirSync(join(result, 'samples'));
@@ -195,7 +209,7 @@ try {
   assert.ok(report.warmReady.at <= report.warmAttached.at && report.warmAttached.at <= start.at && end.at <= report.warmAfterTool.at);
   const idle = labelWarmProcesses(idleAccounting(start, end, foreground.pid), foreground.pid, report.warmReady);
   assert.equal(verifyClient(prepared, agent, metadata), binding);
-  save('verification.json', { verified: true, source: pin.source, mode: report.mode, machine: report.machine, pi, staged,
+  save('verification.json', { verified: true, source: pin.source, mode: report.mode, machine: report.machine, pi, staged, startupLease: lease,
     startupMs: foreground.startupMs, firstToolMs: foreground.firstToolMs, exitMs: foreground.exitMs, idle });
 } finally {
   try {

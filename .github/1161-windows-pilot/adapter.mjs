@@ -41,6 +41,9 @@ for (const path of [home, temp, samples, project]) mkdirSync(path, { mode: 0o700
     });`],
     ['        proof.exitMs = performance.now() - began;',
       '        proof.exitMs = performance.now() - began;\n        proof.exitedAt = Date.now();'],
+    ['  const child = spawn(process.execPath, args, { cwd: project, env: foregroundEnv, stdio: ["pipe", "pipe", "pipe"] });',
+      `  report.piLaunchAt = Date.now();
+  const child = spawn(process.execPath, args, { cwd: project, env: foregroundEnv, stdio: ["pipe", "pipe", "pipe"] });`],
     [`    launchStagedDaemon(npm);
     save();
     await until("verified staged daemon transport", () => {
@@ -51,16 +54,24 @@ for (const path of [home, temp, samples, project]) mkdirSync(path, { mode: 0o700
     launchStagedDaemon(npm);
     save();
     warm = await warmDaemon(agent, transport, report.daemonLaunch.build, report.daemonLaunch, until, deadline);
-    report.warmReady = warm.ready;`],
+    report.warmReady = warm.ready;
+    report.startupLease = warm.startupLease;
+    save();
+    await warm.holdStartupLease();
+    save();`],
     [`    const daemon = inspectDaemonOwner(transport);
     assert.equal(daemon.status, "live", JSON.stringify(daemon));
     assert.ok(ownerIdentityVerified(daemon.owner));
     assert.ok(!hosts.some(host => host.child.pid === daemon.owner.pid));
     report.daemonOwners = [daemon, inspectDaemonOwner(transport, "guardian-owner")].flatMap(entry => entry.owner ? [entry.owner] : []);`,
-      `    report.warmAttached = await warm.verify();
+      `    report.warmAttached = await warm.releaseStartupLease();
     report.daemonOwners = [report.warmAttached.server, report.warmAttached.guardian];`],
     ['  if (directObservation) {\n    stage = "direct-observation";',
-      '  report.warmAfterTool = await warm.verify();\n  if (directObservation) {\n    stage = "direct-observation";'],
+      '  report.warmAfterTool = await warm.verify();\n  assert.equal(report.warmAfterTool.startupLeaseConnections, 0);\n  if (directObservation) {\n    stage = "direct-observation";'],
+    ['  stage = "cleanup";\n  save();', `  stage = "cleanup";
+  try { warm?.closeStartupLease(); }
+  catch (error) { report.cleanupFailures.push(String(error.stack ?? error)); }
+  save();`],
     [retained.slice(cleanupStart, cleanupEnd), `      assert.ok(warm, "Warm daemon readiness failed; the Job Object owns fallback cleanup");
       report.warmStopObservation = { idleEndedAt: report.windows.idle?.end?.at ?? null,
         foregroundExitedAt: hosts[0]?.proof.exitedAt ?? null };
