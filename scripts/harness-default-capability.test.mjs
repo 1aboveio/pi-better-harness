@@ -273,7 +273,9 @@ test("the bundled tarball loads the default extensions and shares one verified s
       carries(path);
     }
 
-    assert.ok(!packed.some(path => path.startsWith("node_modules/pi-better-ssh/")), "npm installs SSH from its own package");
+    for (const name of ["pi-better-ssh", "pi-better-goal"]) {
+      assert.ok(!packed.some(path => path.startsWith(`node_modules/${name}/`)), `npm installs ${name} from its own package`);
+    }
 
     // Plan is retired: no staged package and no extension shim may come back.
     for (const path of packed) {
