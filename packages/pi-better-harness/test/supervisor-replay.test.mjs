@@ -253,3 +253,47 @@ test("unknown coverage stays partial, master opt-in stays Off, and profile revis
   assert.equal(f.modelCalls.length, 0);
   assert.deepEqual(run.cases[0].samples[0].candidate.output.effects, allEffectsZero);
 });
+
+test("only an active turn can cross the virtual no-progress deadline", async t => {
+  for (const reason of ["stop", "aborted", "error", "length", "toolUse"]) {
+    await t.test(reason, async t => {
+      const f = await fixture(t);
+      f.user(0, "Finish the task.");
+      const continuing = reason === "toolUse";
+      const entry = f.assistant(10, continuing ? [{ type: "toolCall", id: "read", name: "read", arguments: { path: "docs/work.md" } }] : [], reason);
+      const run = await f.run("session", [f.point(entry, start + 700_000)]);
+      const arm = run.cases[0].samples[0].candidate;
+      assert.deepEqual(gates(arm).filter(step => step.trigger === "no-progress").map(step => step.at), continuing ? [start + 600_000] : []);
+      assert.deepEqual(f.modelCalls.length, continuing ? 2 : 0);
+      assert.deepEqual(arm.output.effects, allEffectsZero);
+    });
+  }
+});
+
+test("an unavailable requested read leaves Context and Session partial even when the diagnosis returns normally", async t => {
+  const read = { type: "tool-intent", name: "supervisor_read_session", arguments: { entry: "progress" } };
+  const extra = {};
+  const f = await fixture(t, { extra, provider: input => input.exchanges.length ? noAction : read });
+  const entry = f.user(0, "Finish the task.");
+  const later = f.assistant(20, [{ type: "text", text: "Historical reply." }]);
+  f.record("scope", entry, "scope-review");
+
+  const context = await f.run("context", [f.point(entry)], { tools: [read.name] });
+  // Available by the Session cutoff, but later than the investigation's observation.
+  extra.reads = [{ ...read, content: "LATER EVIDENCE", evidence: { id: "later-read", kind: "recorded-read", source: f.point(entry, start + 10) } }];
+  const session = await f.run("session", [f.point(later)], { tools: [read.name] });
+
+  for (const run of [context, session]) {
+    assert.equal(run.status, "partial");
+    const { baseline, candidate } = run.cases[0].samples[0];
+    for (const arm of [baseline, candidate]) {
+      assert.equal(arm.status, "partial");
+      const investigation = arm.output.timeline.find(step => step.kind === "investigate");
+      assert.equal(investigation.decision.disposition, "no-action");
+      assert.match(investigation.reason, /historical read was unavailable/);
+      assert.deepEqual(arm.usage, { modelCalls: 2, toolCalls: 1 });
+      assert.deepEqual(arm.output.effects, allEffectsZero);
+    }
+  }
+  assert.deepEqual(f.modelCalls.flatMap(call => call.exchanges.map(exchange => exchange.result)), Array(4).fill({ availability: "unavailable" }));
+});

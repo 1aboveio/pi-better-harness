@@ -93,6 +93,7 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
   let clock = 0;
   let entryId = input.start;
   let waiting: SupervisorDependency | undefined;
+  let turnActive = false;
   let deadline = Infinity;
   let activeRevision: string | undefined;
   let repeatedFingerprint: string | undefined;
@@ -137,6 +138,7 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
     const prompt = investigationPrompt(job.source.sessionId, subject.instruction, row, true, next?.check.question);
     const exchanges: Exchange[] = [];
     const reads = new Map<string, EvidenceRef>();
+    let missingRead = false;
     let decision: Decision | undefined;
     try {
       for (let round = 0; round < policy.budget.modelRounds; round++) {
@@ -160,6 +162,7 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
         const read = input.reads.find(item => item.name === reply.name && input.subjects[item.evidence.source.entryId]?.revision === revision &&
           Date.parse(item.evidence.source.cutoff) <= candidate.at && isDeepStrictEqual(item.arguments, reply.arguments));
         if (read) reads.set(read.evidence.id, read.evidence);
+        else missingRead = true;
         exchanges.push({ request: reply, result: read ? { reference: read.evidence.id, content: read.content } : { availability: "unavailable" } });
       }
     } catch {
@@ -176,7 +179,8 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
       return;
     }
     const evidence = [...stepEvidence(step), ...cited.flatMap(id => reads.get(id) ?? [])];
-    add({ ...step, kind: "investigate", decision }, evidence);
+    analysisGap ||= missingRead;
+    add({ ...step, kind: "investigate", decision, ...(missingRead && { reason: "A requested historical read was unavailable at the observation" }) }, evidence);
     const proposal = decision.steering;
     let proposed = false;
     if (proposal?.intervention && policy.scenarios.includes(proposal.intervention) && !subject.assigned) {
@@ -327,12 +331,21 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
     }
     if (entry.type !== "message") continue;
     const { message } = entry;
-    if (message.role === "user") deadline = clock + policy.thresholds.noProgressMs;
+    if (message.role === "user") {
+      turnActive = true;
+      deadline = clock + policy.thresholds.noProgressMs;
+    }
     if (message.role === "assistant") {
-      for (const block of message.content) if (block.type === "toolCall") callArguments.set(block.id, block.arguments);
-      if (message.stopReason === "stop") {
+      let hasToolCalls = false;
+      for (const block of message.content) {
+        if (block.type !== "toolCall") continue;
+        hasToolCalls = true;
+        callArguments.set(block.id, block.arguments);
+      }
+      if (message.stopReason === "aborted" || message.stopReason === "error" || !hasToolCalls) {
+        turnActive = false;
         deadline = Infinity;
-        if (subject && policy.scenarios.includes(eventScenario(handoffTrigger))) {
+        if (message.stopReason === "stop" && subject && policy.scenarios.includes(eventScenario(handoffTrigger))) {
           const assessment = handoffEvidence({ cwd: input.workspace, sessionManager: {
             getLeafEntry: () => entry, getEntry: (id: string) => byId.get(id),
           } }, input.readAvailable);
@@ -356,10 +369,10 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
       const result = message.details as Partial<SupervisorDependency> | undefined;
       if (result?.waitId === waiting.waitId && result.generation === waiting.generation) {
         waiting = undefined;
-        deadline = clock + policy.thresholds.noProgressMs;
+        if (turnActive) deadline = clock + policy.thresholds.noProgressMs;
       }
     }
-    if (!message.isError && ["edit", "write", "update_todo"].includes(message.toolName)) deadline = clock + policy.thresholds.noProgressMs;
+    if (turnActive && !message.isError && ["edit", "write", "update_todo"].includes(message.toolName)) deadline = clock + policy.thresholds.noProgressMs;
     const args = callArguments.get(message.toolCallId);
     const value = args && readFingerprint({ ...message, input: args });
     if (!value) recentReads.reset();
