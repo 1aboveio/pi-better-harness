@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
-import { assertOwnedProcessesGone, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun } from "./support/installed-embedded-stages.mjs";
+import { assertOwnedProcessesGone, attestInstalledPackages, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun } from "./support/installed-embedded-stages.mjs";
 
 const [pi, root, mode] = process.argv.slice(2);
 const windows = mode === "windows-embedded";
@@ -384,17 +384,11 @@ const launch = (host, marker, hold) => host.tool("bg_task_spawn", { shell: false
     }
     check();` : ""}`, marker] });
 function installed(generation) {
-  const lock = json(join(agent, "npm/package-lock.json")).packages;
-  const hidden = windows ? json(join(agent, "npm/node_modules/.package-lock.json")).packages : undefined;
-  for (const name of ["pi-better-harness", "pi-better-server"]) {
-    const version = generation[name];
-    assert.equal(lock[`node_modules/${name}`].version, version);
-    assert.equal(lock[`node_modules/${name}`].integrity, artifacts.integrity[`${name}@${version}`]);
-    if (hidden) {
-      assert.equal(hidden[`node_modules/${name}`].version, version);
-      assert.equal(hidden[`node_modules/${name}`].integrity, artifacts.integrity[`${name}@${version}`]);
-    }
-  }
+  const goal = generation["pi-better-goal"];
+  const witness = artifacts.goalArchives?.[goal];
+  if (goal) assert.ok(witness, "Missing exact Goal archive binding");
+  attestInstalledPackages(join(agent, "npm"), generation, artifacts.integrity, { hidden: windows,
+    goalPermissionSha256: witness?.permissionSha256, goalTarball: witness && new URL(witness.tarball, process.env.COEXIST_REGISTRY).href });
 }
 
 async function navigator(coordinatorPath) {

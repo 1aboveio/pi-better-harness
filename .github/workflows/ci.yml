@@ -344,6 +344,8 @@ jobs:
           npm run pack:compact-background -- packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:SUITE -eq 'harness') {
+            npm pack -w pi-better-goal --pack-destination packs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             npm pack -w pi-better-harness --pack-destination packs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

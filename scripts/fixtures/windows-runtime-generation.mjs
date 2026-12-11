@@ -290,11 +290,11 @@ async function runEmbedded(root, npm, packs, options) {
   delete env.PI_EMBEDDED_CAPTURE_SOURCE_SHA256;
   if (protectedPipe) env.PI_EMBEDDED_PROTECTED_PIPE = "1";
   const updateNeeded = stageName !== "worker-readiness";
-  const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
-  const witness = paths => Object.fromEntries([...paths].sort().map(path => [basename(path), digest(path)]));
+  const digestFile = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  const witness = paths => Object.fromEntries([...paths].sort().map(path => [basename(path), digestFile(path)]));
   const candidateManifest = { a: witness(packs), b: nextPacks ? witness(nextPacks) : null, pi: piManifest.version, node: process.version,
     fixture: [fileURLToPath(import.meta.url), helper, ...["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts",
-      "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"].map(name => join(process.cwd(), "test", name))].map(digest) };
+      "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"].map(name => join(process.cwd(), "test", name))].map(digestFile) };
   const sourceArgs = [stageSource, stageSourceSha256, attempt];
   if (sourceArgs.some(value => value !== undefined)) assert.ok(protectedPipe && !hosted && stageName !== "full" && sourceArgs.every(Boolean),
     "Bound stage capture requires a protected pipe, original source and attempt");
@@ -307,8 +307,10 @@ async function runEmbedded(root, npm, packs, options) {
   // npm can satisfy a tarball by integrity from a previous local fixture run.
   const updateFixture = randomUUID();
   const artifacts = [];
-  const candidate = {}, next = {}, serverIdentities = {}, integrity = {};
+  const candidate = {}, next = {}, serverIdentities = {}, integrity = {}, goalArchives = {};
   const components = ["pi-better-background-tasks", "pi-better-subagents"];
+  const goal = "pi-better-goal";
+  const dependencies = [...components, goal];
   const packsFor = (files, packageName) => files.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
   const harnessManifest = files => {
     const matches = packsFor(files, name);
@@ -318,18 +320,22 @@ async function runEmbedded(root, npm, packs, options) {
   const harnessA = harnessManifest(packs);
   const harnessB = nextPacks ? harnessManifest(nextPacks) : harnessA;
   const bundled = (harness, component) => harness.bundledDependencies?.includes(component);
-  const externalA = components.filter(component => !bundled(harnessA, component));
-  const externalB = components.filter(component => !bundled(harnessB, component));
-  function record(file, manifest) {
+  const external = harness => dependencies.filter(component =>
+    (component !== goal || harness.dependencies?.[goal] !== undefined) && !bundled(harness, component));
+  const externalA = external(harnessA);
+  const externalB = external(harnessB);
+  if (harnessA.dependencies?.[goal] !== undefined) assert.ok(harnessB.dependencies?.[goal], "B Harness lost its Goal pin");
+  function record(file, manifest, directory) {
     const bytes = readFileSync(file);
     const digest = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
     integrity[`${manifest.name}@${manifest.version}`] = digest;
-    artifacts.push({ manifest, bytes, digest, path: `/${manifest.name}/-/${basename(file)}` });
+    const tarball = `/${manifest.name}/-/${basename(file)}`;
+    if (manifest.name === goal) goalArchives[manifest.version] = { tarball, permissionSha256: digestFile(join(directory, "src", "permission-hold.ts")) };
+    artifacts.push({ manifest, bytes, digest, path: tarball });
   }
-  const serverIdentity = path => createHash("sha256").update(readFileSync(path)).digest("hex");
-  for (const packageName of [server, ...components.filter(component => externalA.includes(component) || externalB.includes(component)), name]) {
-    const needsA = !components.includes(packageName) || externalA.includes(packageName);
-    const needsB = !components.includes(packageName) || externalB.includes(packageName);
+  for (const packageName of [server, ...dependencies.filter(component => externalA.includes(component) || externalB.includes(component)), name]) {
+    const needsA = !dependencies.includes(packageName) || externalA.includes(packageName);
+    const needsB = !dependencies.includes(packageName) || externalB.includes(packageName);
     const stage = join(root, `pack-${packageName}`);
     const manifestPath = join(stage, "package.json");
     let original;
@@ -340,10 +346,13 @@ async function runEmbedded(root, npm, packs, options) {
       execFileSync(tar, ["-xf", matches[0], "--strip-components=1", "-C", stage], { windowsHide: true, timeout: 30000 });
       original = json(manifestPath);
       assert.equal(original.name, packageName);
-      if (components.includes(packageName)) assert.equal(original.version, harnessA.dependencies[packageName]);
-      record(matches[0], original);
+      if (dependencies.includes(packageName)) assert.equal(original.version, harnessA.dependencies?.[packageName], `A Harness pin for ${packageName}`);
+      if (packageName === name || components.includes(packageName)) {
+        assert.equal(original.dependencies?.[server], candidate[server], `A ${packageName} pin for ${server}`);
+      }
+      record(matches[0], original, stage);
       candidate[packageName] = original.version;
-      if (packageName === server) serverIdentities[original.version] = serverIdentity(join(stage, "src", "version.ts"));
+      if (packageName === server) serverIdentities[original.version] = digestFile(join(stage, "src", "version.ts"));
     }
     if (!needsB) continue;
     if (nextPacks) {
@@ -356,15 +365,15 @@ async function runEmbedded(root, npm, packs, options) {
       assert.equal(manifest.name, packageName);
       if (packageName === server || packageName === name) assert.notEqual(manifest.version, original.version, `B must identify a distinct ${packageName} release`);
       else {
-        assert.equal(manifest.version, harnessB.dependencies[packageName]);
-        assert.equal(manifest.dependencies[server], next[server]);
+        assert.equal(manifest.version, harnessB.dependencies?.[packageName], `B Harness pin for ${packageName}`);
         if (manifest.version === original?.version) assert.deepEqual(readFileSync(replacements[0]), artifacts.find(item => item.manifest === original).bytes,
           `Same-version ${packageName} must have identical bytes`);
       }
       next[packageName] = manifest.version;
-      if (packageName === server) serverIdentities[manifest.version] = serverIdentity(join(replacement, "src", "version.ts"));
-      else assert.equal(manifest.dependencies[server], next[server]);
-      if (updateNeeded && manifest.version !== original?.version) record(replacements[0], manifest);
+      if (packageName === server) serverIdentities[manifest.version] = digestFile(join(replacement, "src", "version.ts"));
+      if (packageName === name || components.includes(packageName)) assert.equal(manifest.dependencies?.[server], next[server], `B ${packageName} pin for ${server}`);
+      if (packageName === goal) digestFile(join(replacement, "src", "permission-hold.ts"));
+      if (updateNeeded && manifest.version !== original?.version) record(replacements[0], manifest, replacement);
       continue;
     }
     if (!updateNeeded) continue;
@@ -372,17 +381,17 @@ async function runEmbedded(root, npm, packs, options) {
     const manifest = { ...original, version: nextVersion, dependencies: { ...original.dependencies }, updateFixture };
     if (packageName === server) {
       const source = join(stage, "src", "version.ts");
-      serverIdentities[original.version] = serverIdentity(source);
+      serverIdentities[original.version] = digestFile(source);
       const before = readFileSync(source, "utf8");
       const after = before.replace(JSON.stringify(original.version), JSON.stringify(nextVersion));
       assert.notEqual(after, before, "Server version source did not match the candidate manifest");
       writeFileSync(source, after);
-      serverIdentities[nextVersion] = serverIdentity(source);
-    } else {
-      assert.equal(original.dependencies[server], candidate[server]);
+      serverIdentities[nextVersion] = digestFile(source);
+    } else if (packageName !== goal) {
       manifest.dependencies[server] = nextVersion;
     }
     if (packageName === name) {
+      if (externalB.includes(goal)) manifest.dependencies[goal] = nextVersion;
       for (const component of components) {
         manifest.dependencies[component] = nextVersion;
         if (!bundled(harnessA, component)) continue;
@@ -398,10 +407,10 @@ async function runEmbedded(root, npm, packs, options) {
     execFileSync(process.execPath, [npm, "pack", "--quiet", "--ignore-scripts", "--pack-destination", root], {
       cwd: stage, env: { ...env, npm_config_cache: join(root, "pack-cache") }, windowsHide: true, stdio: "inherit", timeout: 60000,
     });
-    record(join(root, `${packageName}-${nextVersion}.tgz`), manifest);
+    record(join(root, `${packageName}-${nextVersion}.tgz`), manifest, stage);
   }
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
-    candidate, next, serverIdentities, integrity, scenario: stageName, candidateManifest, approvalSha256 }));
+    candidate, next, serverIdentities, integrity, goalArchives, scenario: stageName, candidateManifest, approvalSha256 }));
   const npmRoot = join(agent, "npm");
   mkdirSync(npmRoot, { recursive: true, mode: 0o700 });
   writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
@@ -423,6 +432,8 @@ async function runEmbedded(root, npm, packs, options) {
     } else if (item) {
       fetched.add(item.path);
       res.end(item.bytes);
+    } else if (new URL(req.url, "http://127.0.0.1").pathname.split("/")[1] === goal) {
+      res.writeHead(404).end();
     } else {
       res.writeHead(307, { location: `https://registry.npmjs.org${req.url}` }).end();
     }

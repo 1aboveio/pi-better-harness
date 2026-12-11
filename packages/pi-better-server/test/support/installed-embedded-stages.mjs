@@ -1,8 +1,52 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
-import { dirname, join, win32 } from "node:path";
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { dirname, join, relative, sep, win32 } from "node:path";
+
+export function attestInstalledPackages(npm, generation, integrity, { hidden = false, goalPermissionSha256, goalTarball } = {}) {
+  const json = path => JSON.parse(readFileSync(path, "utf8"));
+  const root = realpathSync(npm);
+  const harnessPath = join(root, "node_modules/pi-better-harness/package.json");
+  const harness = json(harnessPath);
+  const names = Object.keys(generation).filter(name => name !== "pi-better-harness");
+  const goal = "pi-better-goal";
+  const permissionPath = "pi-better-goal/src/permission-hold.ts";
+  // A and B reuse the npm prefix. Resolve in a fresh process after each reification.
+  const specifiers = [...names.map(name => `${name}/package.json`), ...(names.includes(goal) ? [permissionPath] : [])];
+  const resolved = JSON.parse(execFileSync(process.execPath, ["-e", `
+    const requireFromHarness = require('node:module').createRequire(process.argv[1]);
+    const specifiers = JSON.parse(process.argv[2]);
+    process.stdout.write(JSON.stringify(Object.fromEntries(specifiers.map(specifier => [specifier, requireFromHarness.resolve(specifier)]))));
+  `, harnessPath, JSON.stringify(specifiers)], { encoding: "utf8", windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 }));
+  const locks = ["package-lock.json", ...(hidden ? ["node_modules/.package-lock.json"] : [])];
+  const packages = locks.map(path => json(join(root, path)).packages);
+  for (const [name, version] of Object.entries(generation)) {
+    const manifest = realpathSync(name === "pi-better-harness" ? harnessPath : resolved[`${name}/package.json`]);
+    const directory = dirname(manifest);
+    const key = relative(root, directory).split(sep).join("/");
+    const hoisted = `node_modules/${name}`;
+    assert.ok(key === hoisted || key === `node_modules/pi-better-harness/${hoisted}`, `Unexpected installed location for ${name}: ${key}`);
+    const installed = json(manifest);
+    assert.equal(installed.name, name);
+    assert.equal(installed.version, version, `Installed version for ${name}`);
+    if (name !== "pi-better-harness") assert.equal(harness.dependencies?.[name], version, `Harness pin for ${name}`);
+    const expected = integrity[`${name}@${version}`];
+    assert.match(expected ?? "", /^sha512-[A-Za-z0-9+/]+=*$/, `Missing archive witness for ${name}@${version}`);
+    for (const [index, lock] of packages.entries()) {
+      const label = `${locks[index]} ${key}`;
+      assert.equal(lock[key]?.version, version, `${label} version`);
+      assert.equal(lock[key]?.integrity, expected, `${label} archive integrity`);
+      if (name === "pi-better-goal" && goalTarball) assert.equal(lock[key]?.resolved, goalTarball, `${label} Goal archive source`);
+    }
+    if (name === "pi-better-goal") {
+      assert.match(goalPermissionSha256 ?? "", /^[a-f0-9]{64}$/, "Missing Goal permission-hold witness");
+      const permission = realpathSync(resolved[permissionPath]);
+      assert.equal(permission, join(directory, "src", "permission-hold.ts"), "Goal permission-hold escaped the resolved package");
+      assert.equal(createHash("sha256").update(readFileSync(permission)).digest("hex"), goalPermissionSha256, "Installed Goal permission-hold bytes");
+    }
+  }
+}
 
 export const targetedStages = ["worker-readiness", "active-update", "ownership", "cancellation", "result-delivery"];
 const update = ["worker-ready", "b-ready", "live-owner"];

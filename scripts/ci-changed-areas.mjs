@@ -97,6 +97,8 @@ const AREA_PATTERNS = {
     "packages/pi-better-server/test/installed-embedded-stages.test.ts",
     "packages/pi-better-server/test/support/installed-embedded-stages.mjs",
     "packages/pi-better-server/test/support/installed-embedded-stages.d.mts",
+    "packages/pi-better-goal/src/permission-hold.ts",
+    "packages/pi-better-goal/package.json",
     "packages/pi-better-server/test/support/installed-embedded-reload.ts",
     "packages/pi-better-server/test/fixtures/agent/extensions/fake.ts",
     "packages/pi-better-server/test/support/subagent-offline-model.ts",

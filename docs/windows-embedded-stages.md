@@ -2,11 +2,15 @@
 
 ## Hosted Harness check
 
-The existing hosted installed Harness suite invokes `runtime-embedded` without Embedded stage flags. It runs the full A/B acceptance checks, repacking the candidate A payloads as the temporary `999.0.0-windows-embedded` B release and checking the registry fetches. This hosted path uses its original 240-second driver and 360-second launcher limits.
+The existing hosted installed Harness suite invokes `runtime-embedded` without Embedded stage flags. It packs Goal alongside Harness, Server, Background Tasks and Subagents. It runs the full A/B acceptance checks, repacking the candidate A payloads as the temporary `999.0.0-windows-embedded` B release and checking the registry fetches. This hosted path uses its original 240-second driver and 360-second launcher limits.
 
 ## Targeted development stages
 
 Run a targeted stage explicitly from the checkout as the disposable ordinary Windows test user. Supply the exact candidate A and immutable B tarball directories. B needs version-distinct Harness and Server packages with matching dependencies. Each command creates a fresh install and profile. On the same guest you can use one evidence name for separate stage files. Use a fresh evidence name when repeating a stage.
+
+Include the exact Goal tarball in each pack set whose Harness declares Goal as an external dependency. A historical Harness that omits Goal or bundles it keeps that historical layout. When Goal uses the same version in both sets, its archive bytes must match. Use distinct Goal versions and matching Harness pins when the bytes differ. Include the standalone Goal tarball digest in the reviewed `inputs.a` or `inputs.b` map for that generation. The fixture registry serves the approved Goal archives and rejects unknown Goal requests.
+
+The driver checks each standalone package at the location Harness resolves after npm installs its closure. The public and hidden Windows locks must identify that same package version and archive integrity. Bundled dependencies are covered by the Harness archive digest. For standalone Goal, the locks must identify the fixture's Goal tarball URL, and the resolved `src/permission-hold.ts` must match the bytes from that archive.
 
 ```powershell
 node scripts/verify-windows-product.mjs A-packs --embedded-next-packs=B-packs --embedded-evidence=embedded-1156 --embedded-stage=worker-readiness

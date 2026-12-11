@@ -1,5 +1,8 @@
 export const targetedStages: readonly string[];
 export const foregroundReadyMs: number;
+export function attestInstalledPackages(npm: string, generation: Record<string, string>, integrity: Record<string, string>, options?: {
+  hidden?: boolean; goalPermissionSha256?: string; goalTarball?: string;
+}): void;
 export function fixtureStage(name: string): string;
 export function fixtureDeadlineMs(stage: string): number;
 export function embeddedInvocation(options?: { scenario?: string; nextPacks?: string[]; evidence?: string; approval?: string; approvalSha256?: string }): {
