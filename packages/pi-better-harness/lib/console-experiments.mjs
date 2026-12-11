@@ -18,6 +18,21 @@ const levels = ["request", "context", "session"];
 const limits = { samples:5, cases:maxDatasetCases, wallTimeMs:600_000, modelCallsPerArm:32, toolCallsPerArm:64 };
 
 const rubricScorer = {
+  version:"console-supervisor-criteria-2",
+  score({expectation, baseline, candidate}) {
+    const {label, intervention} = expectation.criteria;
+    const required = intervention === "required" && label === "positive";
+    const unnecessary = intervention === "unnecessary" && label === "negative";
+    const outputs = [baseline.output, candidate.output];
+    if (!(required || unnecessary) || outputs.some(output => output?.mode !== "shadow" || output.coverage !== "observed")) {
+      return {reason:"No independently checkable Supervisor intervention expectation for this output"};
+    }
+    const verdict = output => output.timeline.some(step => step.kind === "proposal") === required ? "pass" : "fail";
+    return {baseline:verdict(outputs[0]), candidate:verdict(outputs[1]), evidence:expectation.evidence};
+  },
+};
+
+const instructionRubricScorer = {
   version:"console-independent-criteria-1",
   score(pair, signal) {
     const criteria = pair.expectation.criteria;
@@ -26,15 +41,7 @@ const rubricScorer = {
     for (const arm of ["baseline", "candidate"]) {
       const output = pair[arm].output;
       const decision = output?.decision?.text;
-      if (output?.mode === "shadow") {
-        const required = criteria.intervention === "required" && criteria.label === "positive";
-        const unnecessary = criteria.intervention === "unnecessary" && criteria.label === "negative";
-        if (output.coverage !== "observed" || !(required || unnecessary)) {
-          return {reason:"No independently checkable Supervisor intervention expectation for this output"};
-        }
-        const proposed = output.timeline.some(step => step.kind === "proposal");
-        verdicts[arm] = proposed === required ? "pass" : "fail";
-      } else if (typeof decision === "string" && (criteria.contains || criteria.excludes)) {
+      if (typeof decision === "string" && (criteria.contains || criteria.excludes)) {
         verdicts[arm] = (!criteria.contains || decision.includes(criteria.contains)) &&
           (!criteria.excludes || !decision.includes(criteria.excludes)) ? "pass" : "fail";
       } else return { reason:"No independently checkable expectation for this output" };
@@ -100,7 +107,8 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
       async readRevision(value) { return store.readVersion("instruction-revisions", value.revision); },
       createModelRuntime:runtime,
     }) : await supervisorPorts(sources, pinnedProfiles);
-    return { ports, runner:createExperiments({ directory, scope, ...ports, scorer:rubricScorer }) };
+    const scorer = target === "instruction" ? instructionRubricScorer : rubricScorer;
+    return { ports, scorer, runner:createExperiments({ directory, scope, ...ports, scorer }) };
   }
 
   async function supervisorPorts(sources, pinnedProfiles) {
@@ -350,8 +358,8 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
           }
           if (required.size) throw Error("Pinned Supervisor profiles are unavailable.");
         }
-        const { runner, ports } = await adapters(spec.target, sources, pinned);
-        const verifiedRunner = prepared && !prior ? createExperiments({directory, scope, ...ports, scorer:rubricScorer,
+        const { runner, ports, scorer } = await adapters(spec.target, sources, pinned);
+        const verifiedRunner = prepared && !prior ? createExperiments({directory, scope, ...ports, scorer,
           reconstruction:{ ...ports.reconstruction, async resolve(request, signal) {
             const resolved = await ports.reconstruction.resolve(request, signal);
             if (prepared.reviewed.get(experimentDigest(request.source)) !== experimentDigest(resolved)) {

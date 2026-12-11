@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,12 +9,12 @@ import { createConsoleExperiments } from "../lib/console-experiments.mjs";
 import { createCaseDiscovery } from "../lib/case-discovery.mjs";
 import { consoleExperimentSources } from "../lib/console-experiment-sources.mjs";
 import { experimentStore } from "../lib/experiment-store.mjs";
-import { behavior, discoverySession } from "./fixtures/discovery.mjs";
+import { behavior, discoverySession, localDiscoveryModel } from "./fixtures/discovery.mjs";
 
-async function fixture(t) {
+async function fixture(t, ports) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "reviewed-discovery-")));
   t.after(() => rm(root, {recursive:true, force:true}));
-  const host = await createConsoleExperiments(root);
+  const host = await createConsoleExperiments(root, ports);
   t.after(() => host.close());
   const call = (op, args = {}) => host.dispatch({op, ...args});
   async function found(session, options = {}) {
@@ -137,6 +138,75 @@ test("reviewed append resolves a legacy manual task family and keeps its behavio
   const legacy = await call("collection", {version:previous});
   assert.equal(legacy.supervisorRubric, undefined);
   assert.deepEqual(legacy.rubric.expectations, [expectation]);
+});
+
+test("Console Repeat keeps Instruction on its original scorer and refuses an old Supervisor scorer pin", {timeout:10_000}, async t => {
+  let modelRuntime;
+  const {root, call, found} = await fixture(t, {
+    createModelRuntime:async () => modelRuntime,
+    eventRequest:async () => ({events:[]}),
+    readSupervisorCatalog:async () => ({row:{id:"role.supervisor", instructions:"Review the local fixture in shadow.",
+      fields:{model:{value:"fixture/local"}, effort:{value:"off"}}}}),
+  });
+  const {runtime, requests} = await localDiscoveryModel(t, root, () => "Deliver now.");
+  modelRuntime = runtime;
+  const item = await found(await discoverySession(root, {retainedInputs:true}), {contains:"Deliver"});
+  const checked = await call("review-draft", {name:"Repeat scorer fixture", reviewer:"Operator", cases:[item]});
+  const saved = await call("save-draft", {id:checked.id, confirmed:true});
+  const collection = await call("collection", saved);
+  const store = experimentStore(join(root, "harness-experiments"), item.reference.source.scope);
+
+  async function launch(args) {
+    const {id} = await call("start", {confirmed:true, ...args});
+    const deadline = AbortSignal.timeout(5_000);
+    let task;
+    do {
+      deadline.throwIfAborted();
+      await setImmediate();
+      task = await call("status", {id});
+    } while (task.status === "running");
+    return task;
+  }
+
+  const options = {collection:saved.version, samples:1};
+  for (const args of [
+    {target:"instruction", level:"request", kind:"system-addendum", candidate:"draft", draft:"Deliver when checks pass.",
+      budget:{wallTimeMs:5000, modelCallsPerArm:1, toolCallsPerArm:0}},
+    {target:"supervisor", level:"context", kind:"profile", candidate:"balanced",
+      budget:{wallTimeMs:5000, modelCallsPerArm:0, toolCallsPerArm:0}},
+  ]) {
+    const {preparation, unavailable} = await call("prepare", {...options, ...args});
+    assert.ok(preparation, unavailable);
+    const initial = await launch({preparation});
+    assert.ok(initial.runId, initial.reason);
+    const repeated = await launch({repeat:initial.runId});
+    assert.ok(repeated.runId, repeated.reason);
+    const current = await call("run", {id:initial.runId});
+    const matched = await call("run", {id:repeated.runId});
+    assert.equal(matched.repeatedFrom, current.id);
+    assert.deepEqual(matched.spec, current.spec);
+    assert.deepEqual(matched.adapters, current.adapters);
+
+    const legacyScorer = "console-independent-criteria-1";
+    if (args.target === "instruction") {
+      assert.equal(matched.adapters.scorer, legacyScorer);
+      assert.equal(matched.summary.scored, 1);
+      continue;
+    }
+
+    const header = (await call("runs")).find(run => run.id === current.id);
+    const legacy = {...header, id:randomUUID(), cases:collection.dataset.cases,
+      adapters:{...header.adapters, scorer:legacyScorer}};
+    await store.start(legacy);
+    const previousRuns = await call("runs");
+    const refused = await launch({repeat:legacy.id});
+    assert.equal(refused.status, "error");
+    assert.match(refused.reason, /Recorded adapter versions are unavailable/);
+    assert.deepEqual(await call("runs"), previousRuns);
+    assert.equal((await call("run", {id:legacy.id})).adapters.scorer, legacyScorer);
+  }
+  assert.equal(requests.length, 4);
+  assert.deepEqual(await call("collection", saved), collection);
 });
 
 test("reviewing one exact case reads one log with 1 or 16 unrelated sessions", async t => {
