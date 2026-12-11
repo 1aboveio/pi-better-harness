@@ -70,11 +70,13 @@ async function readDiscoveryLog(path, id, workspace, allowance, signal, onBytes 
       onBytes(read.bytesRead);
     }
     signal.throwIfAborted();
-    if (newline < 0) return { status:bytes === allowance || before.size > bytes ? "truncated" : "unreadable", bytes };
+    if (newline < 0) return { status:bytes === allowance || before.size > bytes ? "truncated" : "unreadable", bytes,
+      budgetLimited:bytes === allowance && before.size > allowance };
     const header = JSON.parse(headerBuffer.toString("utf8", 0, newline));
     if (header?.type !== "session" || header.id !== id || typeof header.cwd !== "string") return { status:"unreadable", bytes };
     if (workspace && workspace !== header.cwd) return { status:"excluded", bytes };
-    if (before.size > Math.min(allowance, discoveryLogBytes)) return { status:"truncated", eligible:true, bytes };
+    if (before.size > Math.min(allowance, discoveryLogBytes)) return { status:"truncated", eligible:true, bytes,
+      budgetLimited:before.size > allowance && before.size <= discoveryLogBytes };
     const buffer = Buffer.alloc(before.size);
     headerBuffer.copy(buffer, 0, 0, bytes);
     while (bytes < buffer.length) {

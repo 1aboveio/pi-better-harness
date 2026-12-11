@@ -30,6 +30,7 @@ test("Console browser discovers native behavior, returns from the original entry
   const seed = await discoverySession(dir);
   const similar = await discoverySession(dir, {issue:"#42", phrase:"For #42, validate the widget and wrap up on green."});
   const control = await discoverySession(dir, {issue:"#43", kind:"control"});
+  const unknown = await discoverySession(dir, {issue:"#44", kind:"unknown"});
   const previous = process.env.PI_HARNESS_WEB_UI;
   process.env.PI_HARNESS_WEB_UI = "1";
   t.after(() => {
@@ -77,16 +78,35 @@ test("Console browser discovers native behavior, returns from the original entry
     await browser("find", "label", "Counterexamples", "fill", "fixture edit");
     await click("Find similar");
     await waitText(`Inspect positive case ${similar.observation.entry}`);
+    const unknownButton = `Inspect unknown case ${unknown.first.entry}`;
+    await waitText(unknownButton);
+    const candidateLabel = "select[aria-label='Candidate label']";
+    await browser("select", candidateLabel, "unknown");
+    await browser("wait", "--fn", `document.querySelector('.discovery-candidates button')?.textContent === ${JSON.stringify(unknownButton)}`);
+    assert.equal(await browser("eval", "document.querySelectorAll('.discovery-candidates button').length"), "1");
+    await waitText(`Positive · Supervisor intervention unknown · Entry ${seed.observation.entry}`);
+    await browser("select", candidateLabel, "control");
+    await waitText("No control candidates.");
+    await browser("select", candidateLabel, "");
+    await waitText(`Inspect positive case ${similar.observation.entry}`);
     await click("Find counterexamples");
     await waitText(`Inspect control case ${control.observation.entry}`);
     await browser("set", "viewport", "390", "844");
     await click(`Inspect control case ${control.observation.entry}`);
     await waitText("Updated the requested fixture");
+    await waitText("edit: example.txt");
     assert.equal(await browser("eval", "document.documentElement.scrollWidth <= innerWidth"), "true");
     if (process.env.PI_DISCOVERY_SCREENSHOTS) await browser("screenshot", join(process.env.PI_DISCOVERY_SCREENSHOTS, "discovery-narrow.png"));
     await click("Back to candidates");
     await waitText("Supervisor intervention unknown");
     assert.equal(await browser("eval", "document.activeElement.textContent"), `"Inspect control case ${control.observation.entry}"`);
+    await click(`Inspect control case ${control.observation.entry}`);
+    await waitText("edit: example.txt");
+    await clickLink("Open original session");
+    await waitText(`Selected entry ${control.observation.entry}`);
+    await waitText("edit: example.txt");
+    await clickLink("Back to Discover cases");
+    await waitText("edit: example.txt");
     await clickLink("Back to datasets");
     await waitText("Save annotation");
   } catch (error) {

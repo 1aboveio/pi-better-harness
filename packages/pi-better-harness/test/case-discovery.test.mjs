@@ -7,6 +7,7 @@ import test from "node:test";
 import { createCaseDiscovery } from "../lib/case-discovery.mjs";
 import { consoleExperimentSources } from "../lib/console-experiment-sources.mjs";
 import { createInstructionReplay } from "../lib/instruction-replay.mjs";
+import { historyExcerpt } from "../lib/discovery-matching.mjs";
 import { behavior, discoverySession } from "./fixtures/discovery.mjs";
 
 async function scopeFixture(t) {
@@ -78,6 +79,12 @@ test("expansion proposes justified controls, preserves unknowns, and deduplicate
   const controls = await search({workspace:root}, {definition, mode:"controls", seed:reviewedSeed});
   assert.deepEqual(controls.candidates.map(row => row.reference.source.sessionId), [control.manager.getSessionId()]);
   assert.ok(controls.candidates[0].counterMatches.includes("edit"));
+  const { reference } = controls.candidates[0];
+  const inspected = await service.inspect({reference, filters:{workspace:root}});
+  const original = await service.original({source:{...reference.source, entryId:reference.window.start}});
+  const retainedEdit = inspected.rows.find(row => row.text === "edit: example.txt");
+  assert.ok(retainedEdit);
+  assert.ok(original.entries.some(row => row.id === retainedEdit.id && row.text === retainedEdit.text));
   await assert.rejects(service.inspect({reference:match.reference, filters:{workspace:join(root, "elsewhere")}}), /scope/);
   await assert.rejects(service.inspect({reference:match.reference, filters:{issue:"#99"}}), /filters/);
   assert.equal((await search({sessionId:similar.manager.getSessionId(), workspace:join(root, "elsewhere")})).coverage.excluded, 1);
@@ -117,4 +124,108 @@ test("budgets and cancellation retain partial coverage and retry rechecks deleti
   assert.ok(size > limited.coverage.bytesScanned);
   await writeFile(b.manager.getSessionFile(), "bad header\n");
   assert.equal((await search(filters)).coverage.unreadable, 1);
+});
+
+test("seeded expansion registers before native reads and shares their byte and log budgets", async t => {
+  const {root, service, sources, search} = await scopeFixture(t);
+  const seed = await discoverySession(root);
+  await discoverySession(root, {issue:"#32"});
+  const seedFilters = {sessionId:seed.manager.getSessionId(), workspace:root};
+  const [{reference}] = (await search(seedFilters)).candidates;
+  const input = {definition:{behavior}, filters:{workspace:root}, seed:{reference, filters:seedFilters}};
+  const read = sources.readDiscoveryLog;
+  const index = sources.discoveryIndex;
+  let bytes = 0, opens = 0;
+  sources.readDiscoveryLog = (path, session, workspace, maxBytes, signal, onBytes) => {
+    opens++;
+    return read(path, session, workspace, maxBytes, signal, count => {
+      bytes += count;
+      onBytes?.(count);
+    });
+  };
+  for (const mode of ["similar", "controls", "similar"]) {
+    bytes = opens = 0;
+    const page = await search(input.filters, {...input, mode, budget:{bytes:1}});
+    assert.deepEqual({ bytes, opens, reported:page.coverage.bytesScanned, status:page.status, candidates:page.candidates },
+      { bytes:1, opens:1, reported:1, status:"budget-exhausted", candidates:[] });
+  }
+  bytes = opens = 0;
+  const logLimited = await search(input.filters, {...input, mode:"similar", budget:{logs:1}});
+  assert.equal(opens, 1);
+  assert.equal(logLimited.coverage.bytesScanned, bytes);
+  assert.equal(logLimited.coverage.searched, 0);
+  assert.equal(logLimited.status, "budget-exhausted");
+
+  let releaseIndex;
+  const gate = new Promise(resolve => { releaseIndex = resolve; });
+  let seedSignal;
+  sources.discoveryIndex = async (session, signal) => {
+    if (session === seedFilters.sessionId) { seedSignal = signal; await gate; }
+    return index(session, signal);
+  };
+  bytes = opens = 0;
+  try {
+    const started = await Promise.race([
+      service.start({...input, mode:"similar"}),
+      setImmediate().then(() => { throw Error("Expansion did not return a job while seed lookup was pending."); }),
+    ]);
+    assert.equal(started.status, "running");
+    await assert.rejects(service.start({...input, mode:"controls"}), /already|active/);
+    service.cancel(started.id);
+    assert.equal(seedSignal.aborted, true);
+    releaseIndex();
+    while (service.status(started.id).status === "running") await setImmediate();
+    assert.equal(service.status(started.id).status, "cancelled");
+    assert.equal(service.status(started.id).coverage.bytesScanned, 0);
+    assert.equal(opens, 0);
+  } finally { releaseIndex(); }
+
+  const wrongScope = await search(input.filters, {...input, mode:"similar",
+    seed:{reference, filters:{...seedFilters, workspace:join(root, "elsewhere")}}});
+  assert.equal(wrongScope.status, "error");
+  assert.equal(wrongScope.coverage.bytesScanned, 0);
+  assert.equal(opens, 0);
+});
+
+test("candidate label filters apply before pagination and preserve unavailable counts", async t => {
+  const {root, service, search} = await scopeFixture(t);
+  const positive = await discoverySession(root);
+  const first = await discoverySession(root, {kind:"unknown", issue:"#32"});
+  const second = await discoverySession(root, {kind:"unknown", issue:"#33"});
+  const found = await search({workspace:root}, {mode:"similar"});
+  assert.equal(found.candidates[0].reference.source.sessionId, positive.manager.getSessionId());
+  const unknown = await service.page(found.id, {size:1, label:"unknown"});
+  assert.equal(unknown.candidates[0].proposedLabel, "unknown");
+  assert.equal(unknown.nextCursor, 1);
+  const next = await service.page(found.id, {size:1, cursor:unknown.nextCursor, label:"unknown"});
+  assert.deepEqual(new Set([unknown.candidates[0].reference.source.sessionId, next.candidates[0].reference.source.sessionId]),
+    new Set([first.manager.getSessionId(), second.manager.getSessionId()]));
+  assert.equal(next.nextCursor, null);
+  assert.deepEqual((await service.page(found.id, {label:"control"})).candidates, []);
+  const removed = unknown.candidates[0].reference.source.sessionId === first.manager.getSessionId() ? first : second;
+  await rm(removed.manager.getSessionFile());
+  const stale = await service.page(found.id, {size:1, label:"unknown"});
+  assert.deepEqual({candidates:stale.candidates, unavailable:stale.unavailable, nextCursor:stale.nextCursor},
+    {candidates:[], unavailable:1, nextCursor:1});
+});
+
+test("tool evidence exposes bounded targets and omits private arguments without editing native entries", () => {
+  const tool = (name, args) => ({type:"toolCall", id:name, name, arguments:args});
+  const entry = {id:"fixtures", message:{role:"assistant", content:[
+    tool("edit", {path:"example.txt", oldText:"PRIVATE_BEFORE", newText:"PRIVATE_AFTER"}),
+    tool("read", {path:"directory/" + "a".repeat(300)}),
+    tool("fetch", {url:"https://user:PRIVATE_PASSWORD@example.invalid/check?key=PRIVATE_QUERY#PRIVATE_FRAGMENT"}),
+    tool("bash", {command:'npm test -- --password "PRIVATE SECRET VALUE"'}),
+    tool("last", {path:"outside-preview.txt"}),
+  ]}};
+  const before = structuredClone(entry);
+  const projection = historyExcerpt(entry);
+  assert.match(projection.text, /edit: example\.txt/);
+  assert.match(projection.text, /fetch: https:\/\/example\.invalid\/check/);
+  assert.match(projection.text, /npm test -- \[redacted credential\]/);
+  assert.equal(projection.truncated, true);
+  assert.doesNotMatch(projection.text, /PRIVATE|outside-preview|a{240}/);
+  assert.deepEqual(entry, before);
+  const compound = {id:"compound", message:{role:"assistant", content:[tool("bash", {command:"npm test; printf PRIVATE_LITERAL"})]}};
+  assert.equal(historyExcerpt(compound).text, "bash");
 });

@@ -22,16 +22,39 @@ function plain(entry) {
   return content.filter(part => part?.type === "text" && typeof part.text === "string").map(part => part.text).join("\n");
 }
 
+function redact(text) {
+  return text
+    .replace(/-----BEGIN [^-\r\n]+PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]+PRIVATE KEY-----|$)/g, "[redacted private key]")
+    .replace(/(?:\b(?:bearer\s+|(?:[\w-]*[-_])?(?:api[-_ ]?key|password|secret|token)["']?\s*[:=]\s*)|(?<!\S)--(?:api-key|password|secret|token)\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s',";]+)/gi, "[redacted credential]")
+    .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|AKIA[A-Z0-9]{16})\b/g, "[redacted credential]");
+}
+
+function toolCallExcerpt(part) {
+  const name = typeof part.name === "string" && /^[\w.:-]+$/.test(part.name) ? redact(part.name) : "Tool call";
+  const args = part.arguments ?? {};
+  // Project targets only. A tool's content, patch, and arbitrary arguments can contain private data.
+  const command = verificationCommand(part);
+  const simpleCommand = command && !/[\r\n;&|`<>]/.test(command) ? command : undefined;
+  const target = [args.path, args.filePath, args.file_path, args.url, simpleCommand]
+    .find(value => typeof value === "string" && value.trim());
+  const safeTarget = target ? redact(target.replace(/\bhttps?:\/\/[^\s"'<>]+/gi, value => {
+    try {
+      const url = new URL(value);
+      return url.origin + url.pathname;
+    } catch { return "[redacted URL]"; }
+  })).replace(/[\u0000-\u001f\u007f]/g, " ") : "";
+  const truncated = name.length > 80 || safeTarget.length > 240;
+  return { text:name.slice(0, 80) + (safeTarget ? `: ${safeTarget.slice(0, 240)}` : ""), truncated };
+}
+
 export function historyExcerpt(entry) {
   const content = entry.message.content;
-  const verification = entry.message.role === "assistant" && Array.isArray(content) ? content.filter(verificationCall)
-    .map(part => `${part.name}: ${part.arguments.command}`).join("\n") : "";
-  const text = [plain(entry), verification].filter(Boolean).join("\n")
-    .replace(/-----BEGIN [^-\r\n]+PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]+PRIVATE KEY-----|$)/g, "[redacted private key]")
-    .replace(/\b(?:bearer\s+|(?:api[-_ ]?key|password|secret|(?:access[-_ ]?)?token)["']?\s*[:=]\s*["']?)[^\s',";]+/gi, "[redacted credential]")
-    .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|AKIA[A-Z0-9]{16})\b/g, "[redacted credential]");
+  const calls = entry.message.role === "assistant" && Array.isArray(content) ? content.filter(part => part?.type === "toolCall") : [];
+  const callExcerpts = calls.slice(0, 4).map(toolCallExcerpt);
+  const text = [...callExcerpts.map(call => call.text), redact(plain(entry))].filter(Boolean).join("\n");
   return { id:entry.id, at:entry.timestamp, role:entry.message.role, text:text.slice(0, 1600),
-    truncated:text.length > 1600 || (Array.isArray(entry.message.content) && entry.message.content.some(part => part.type === "image")),
+    truncated:text.length > 1600 || calls.length > callExcerpts.length || callExcerpts.some(call => call.truncated) ||
+      (Array.isArray(content) && content.some(part => part?.type === "image")),
     ...(entry.message.role === "toolResult" && { tool:entry.message.toolName, error:!!entry.message.isError }) };
 }
 
@@ -41,10 +64,15 @@ export function windowRevision(branch, instruction, later) {
   return digest(branch.slice(0, later + 1).map(row => row.id === branch[instruction].id || isConversation(row) ? row : row.id));
 }
 
-function verificationCall(part) {
-  if (part.type !== "toolCall" || typeof part.id !== "string") return;
+function verificationCommand(part) {
   const command = part.arguments?.command;
   if (typeof command === "string" && /\b(?:test(?:s|:|\b)|pytest|vitest|jest|check(?::|\b)|lint\b|verify\b|typecheck\b)/i.test(command)) {
+    return command;
+  }
+}
+
+function verificationCall(part) {
+  if (part.type === "toolCall" && typeof part.id === "string" && verificationCommand(part)) {
     return { id:part.id, key:digest([part.name, part.arguments]) };
   }
 }

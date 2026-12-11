@@ -27,10 +27,13 @@ export async function mountDiscovery({ content, read, action, onSelectionChange 
   ].map(([key, title]) => [key, [title, textInput(state.filters?.[key], ["since", "until"].includes(key) ? "date" : "text")]]));
   const currentFilters = () => Object.fromEntries(Object.entries(filters).map(([key, [, field]]) => [key, field.value.trim()]));
   const definition = () => ({ behavior:query.value, requiredEvidence:required.value, counterexamples:counterexamples.value });
+  const candidateLabel = select([["", "All labels"], ...Object.entries(names)], state.candidateLabel ?? "");
+  candidateLabel.setAttribute("aria-label", "Candidate label");
   let id = state.id, cursor = state.cursor ?? 0, inspected = state.inspected, seed = state.seed;
-  let disposed = false, checkTimer, busy = false, inspectRequest = 0, activeButton, nextCursor = null;
+  candidateLabel.disabled = !id;
+  let disposed = false, checkTimer, busy = false, inspectRequest = 0, pageRequest = 0, activeButton, nextCursor = null;
   function remember() {
-    sessionStorage.setItem(storageKey, JSON.stringify({id, cursor, inspected, seed, selections:[...selections],
+    sessionStorage.setItem(storageKey, JSON.stringify({id, cursor, inspected, seed, selections:[...selections], candidateLabel:candidateLabel.value,
       definition:definition(), filters:currentFilters(), lastSearch:state.lastSearch}));
   }
   addEventListener("pagehide", event => {
@@ -158,16 +161,20 @@ export async function mountDiscovery({ content, read, action, onSelectionChange 
     notices.textContent = statusLabel[data.status];
     coverage.textContent = `Local matching · ${c.searched} searched · ${c.eligible} known eligible · ${c.examined}/${c.discovered} examined · ` +
       `${c.unreadable} unreadable · ${c.truncated} limited · ${c.bytesScanned.toLocaleString()}/${data.budget.bytes.toLocaleString()} bytes · ${c.elapsedMs} ms` +
+      (c.seedReads ? ` · ${c.seedReads} seed read` : "") +
       (c.enumerationLimited || c.unreadableDirectories ? " · Incomplete directory coverage" : "") +
       (c.roleUnknown ? ` · Role unavailable in ${c.roleUnknown} sessions` : "") +
       (c.resultLimited ? " · Candidate limit reached" : "");
     busy = data.status === "running";
+    candidateLabel.disabled = busy;
     cancel.hidden = !busy;
     for (const button of [discover, similar, controls, retry]) button.disabled = busy;
   }
 
   async function loadPage(next = cursor) {
-    const data = await read("discover-page", {id, cursor:next});
+    const request = ++pageRequest;
+    const data = await read("discover-page", {id, cursor:next, label:candidateLabel.value || undefined});
+    if (disposed || request !== pageRequest) return;
     if (data.status === "running") return refresh();
     cursor = next;
     nextCursor = data.nextCursor;
@@ -184,13 +191,25 @@ export async function mountDiscovery({ content, read, action, onSelectionChange 
         node("p", candidate.reason));
       return row;
     }));
-    if (!list.children.length) list.append(node("li", "No available candidates on this page."));
+    if (!list.children.length) list.append(node("li", candidateLabel.value && !data.unavailable ?
+      `No ${candidateLabel.value} candidates.` : "No available candidates on this page."));
     if (data.unavailable) list.append(node("li", `${data.unavailable} sources changed or were deleted. Search again to refresh.`));
     more.hidden = nextCursor === null;
     previous.hidden = cursor === 0;
     retry.hidden = false;
     remember();
   }
+
+  candidateLabel.onchange = async () => {
+    if (!id) return;
+    cursor = 0;
+    closeDetail();
+    list.replaceChildren();
+    more.hidden = previous.hidden = true;
+    remember();
+    try { await loadPage(); }
+    catch (error) { notices.textContent = error.message; }
+  };
 
   async function refresh() {
     if (disposed || !id) return;
@@ -214,7 +233,9 @@ export async function mountDiscovery({ content, read, action, onSelectionChange 
     const result = await read("discover-start", request);
     state.lastSearch = request;
     id = result.id;
+    pageRequest++;
     cursor = 0;
+    candidateLabel.value = "";
     closeDetail();
     list.replaceChildren();
     more.hidden = previous.hidden = retry.hidden = true;
@@ -243,7 +264,7 @@ export async function mountDiscovery({ content, read, action, onSelectionChange 
   expansion.querySelector("h2").tabIndex = -1;
   expansion.append(seedStatus, clearSeed, label("Required evidence", required), label("Counterexamples", counterexamples), similar, controls);
   pageControls.append(previous, more, retry);
-  results.append(list, pageControls);
+  results.append(label("Candidate label", candidateLabel), list, pageControls);
   const split = node("div", undefined, "experiment-split discovery-split");
   split.append(results, inspector);
   content.append(overview, split, expansion, selection);
