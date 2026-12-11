@@ -18,7 +18,26 @@
         "gpt-5.5": "2351631dfc5644dc5a45eaaca4139475bd02810ee6cb792d058b551559b3242e",
         "codex-auto-review": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415"
       }
+    },
+    "rust-v0.177.0": {
+      "commit": "bc9a4ef2a0554de1e1f8f31733098cf4879efcab",
+      "models": {
+        "gpt-6.2-sol": "aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623",
+        "gpt-6.2-astra": "aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623",
+        "gpt-6-astra": "4ddce5803b638f01342f657002289d1307634c677df840eeefdd4bc5b451276d",
+        "gpt-6.1-sol": "d12e6dbdfd4a4ddb26a1f6048b69a32b8b32f74e4add9791d1dff7f4cac0b032",
+        "gpt-6.1-terra": "4ddce5803b638f01342f657002289d1307634c677df840eeefdd4bc5b451276d",
+        "gpt-6-sol": "a8567d97e0fb03f19942650430e0905fd2e092f102e8d98c03fc1b89995619c2",
+        "gpt-6-luna": "e52174f354e3970ad8de5935fff8d04ddf2890a35659283d163befb56490198c",
+        "gpt-5.6-sol": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+        "gpt-5.6-terra": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+        "gpt-5.6-luna": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+        "gpt-daybreak-blue-latest": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+        "gpt-daybreak-red-latest": "0972574f9d43b6c30321624b9ba5eec3a47db32251b7ba6d94807bf5295170e3",
+        "gpt-5.5": "2351631dfc5644dc5a45eaaca4139475bd02810ee6cb792d058b551559b3242e",
+        "codex-auto-review": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415"
+      }
     }
   },
-  "active": "rust-v0.173.0"
+  "active": "rust-v0.177.0"
 }
