@@ -656,18 +656,20 @@ jobs:
           TEST_LANE: ${{ matrix.lane }}
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test --test-concurrency=1 --test-shard="${TEST_LANE#scripts-}/4" scripts/*.test.mjs
 
-      - name: Supervisor Console browser acceptance
+      - name: Supervisor and Experiments Console browser acceptance
         if: matrix.lane == 'workspaces-1'
         timeout-minutes: 5
         env:
           PI_CONSOLE_BROWSER_ACCEPTANCE: '1'
           PI_SUPERVISOR_SCREENSHOTS: ${{ runner.temp }}/supervisor-console
+          PI_DISCOVERY_SCREENSHOTS: ${{ runner.temp }}/supervisor-console
         run: |
           npm install --prefix "$RUNNER_TEMP/supervisor-browser" agent-browser@0.41.0
           export PATH="$RUNNER_TEMP/supervisor-browser/node_modules/.bin:$PATH"
           agent-browser install --with-deps
           mkdir -p "$PI_SUPERVISOR_SCREENSHOTS"
           node --test packages/pi-better-harness/test/supervisor-console.test.mjs
+          node --test --test-name-pattern='Console browser discovers' packages/pi-better-harness/test/prompt-experiments.test.mjs
 
       - name: Upload Supervisor Console browser evidence
         if: ${{ always() && matrix.lane == 'workspaces-1' }}
