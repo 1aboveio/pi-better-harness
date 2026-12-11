@@ -14,9 +14,14 @@ const healthy = /\b(?:still (?:investigating|running|working)|(?:currently|activ
 const readDenied = /\b(?:EACCES|EPERM|(?:access|permission) (?:is )?denied|operation not permitted|forbidden)\b/i;
 type ReadOutcome = "read" | "denied";
 type TranscriptContext = Pick<ExtensionContext, "cwd" | "sessionManager">;
+type HandoffContext = Pick<TranscriptContext, "cwd"> & { sessionManager: Pick<TranscriptContext["sessionManager"], "getLeafEntry" | "getEntry"> };
 
 export const handoffDispositions = ["verified external blocker", "unverified blocker or premature delegation",
   "productive investigation or healthy wait", "insufficient evidence"] as const;
+
+export function handoffAccountsForReport(result: ReturnType<typeof handoffEvidence>) {
+  return !!result && result.disposition !== handoffDispositions[3];
+}
 
 export function assessHandoff(report: string, instruction: string, outcomes: string[], waiting: boolean, hasRead: boolean,
   reads?: ReadonlyMap<string, ReadOutcome>) {
@@ -48,7 +53,7 @@ export function assessHandoff(report: string, instruction: string, outcomes: str
   return { disposition, evidence, verificationPath };
 }
 
-function* recent(ctx: TranscriptContext) {
+function* recent(ctx: HandoffContext) {
   const manager = ctx.sessionManager;
   let entry = manager.getLeafEntry();
   for (let i = 0; entry && i < limit; i++) {
@@ -77,7 +82,7 @@ function readTarget(cwd: string, path: unknown) {
   if (target && !isAbsolute(target) && !target.startsWith("..")) return target.split(sep).join("/");
 }
 
-export function handoffEvidence(ctx: TranscriptContext, hasRead: boolean) {
+export function handoffEvidence(ctx: HandoffContext, hasRead: boolean) {
   let report: { id: string; text: string } | undefined;
   let waiting = false;
   const outcomes: string[] = [];

@@ -18,9 +18,11 @@ import { digest, ENTRY, matchesEvidenceScope, observeSupervisorSubject, readFing
 import { foregroundProfile, isHostedRuntime, type RuntimeOwner } from "../shared-runtime-profile.ts";
 import type { SupervisorEvent, SupervisorInvestigation, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import { SupervisorClassifier } from "./classifier.ts";
-import { handoffScenario, handoffTrigger, isOwnerReviewScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { canClassifyObservation, observationGate, observationRule } from "./gate.ts";
+import { eventScenario, handoffScenario, handoffTrigger, isOwnerReviewScenario, outcomeRecoveryScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { outcomeRecoveryEvidence } from "pi-better-server/src/runtime/supervisor-outcome-recovery.ts";
 import { supervisorWait } from "pi-better-server/src/runtime/supervisor-scope.ts";
-import { handoffDispositions, handoffEvidence, observedHandoffRead } from "./handoff.ts";
+import { handoffAccountsForReport, handoffDispositions, handoffEvidence, observedHandoffRead } from "./handoff.ts";
 
 const prompts = {
   "commitment-followup": "The owner tried an accepted recovery and recorded an observed failure. Recommend a materially different remedy only when the new evidence supports it. Suppress rewordings of the accepted action or any previous remedy, untested guesses and status-only updates.",
@@ -67,6 +69,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   embedded?: import("../shared-runtime-profile.ts").EmbeddedHost) {
   const attachRecipient = registerSupervisorRecipient(pi, owner, {
     verify(ctx, id, branch, trigger) {
+      if (trigger === outcomeRecoveryScenario) return recoveryFresh(ctx, id, branch);
       return trigger && isOwnerReviewScenario(trigger) ? ownerReviewFresh(ctx, id, trigger, branch) : stallFresh(ctx, id) || handoffFresh(ctx, id, branch);
     },
     settingsChanged(ctx) {
@@ -100,7 +103,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   let gateTool: string | undefined;
   let pending: AbortController | undefined;
   let available: Promise<void> | undefined;
-  let pendingScenario: Scenario | undefined;
+  let pendingScenario: Scenario | typeof outcomeRecoveryScenario | undefined;
   let readKey: string | undefined;
   let readSettingsRevision: string | undefined;
   let reviewedShape: string | undefined;
@@ -179,13 +182,14 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   const diagnose = (eventId: string, diagnosis: string, draft?: {originalText: string; verification: string}) =>
     attachRecipient.eventRequest("event-diagnose", { eventId, diagnosis, ...draft });
 
-  async function investigate(scopeRevision: string, eventId?: string, consult = false, caller?: AbortSignal) {
+  async function investigate(scopeRevision: string, eventId?: string, consult = false, caller?: AbortSignal,
+    scenario: typeof stall | typeof outcomeRecoveryScenario = stall) {
     if (pending) return;
     const controller = new AbortController();
     const signal = caller ? AbortSignal.any([controller.signal, caller]) : controller.signal;
     if (signal.aborted) return;
     pending = controller;
-    pendingScenario = stall;
+    pendingScenario = scenario;
     const requestId = randomUUID();
     const request = attachRecipient.eventRequest("event-investigate", { requestId, scopeRevision, eventId, consult });
     const cancel = () => { void attachRecipient.eventRequest("event-cancel-investigation", { requestId }).catch(() => {}); };
@@ -199,6 +203,28 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       signal.removeEventListener("abort", cancel);
       if (pending === controller) { pending = undefined; available = undefined; }
     }
+  }
+
+  function recoveryCandidate(ctx: ExtensionContext, anchor?: string) {
+    if (turnActive) return;
+    const manager = ctx.sessionManager;
+    const evidence = outcomeRecoveryEvidence(manager.getLeafEntry(), id => manager.getEntry(id), () => {
+      const branch = manager.getBranch();
+      if (anchor && !branch.some(entry => entry.id === anchor)) return;
+      const scope = scopeEvidence(ctx, branch);
+      if (!scope?.assignmentId) return scope;
+    });
+    return evidence && { ...evidence, trigger: outcomeRecoveryScenario,
+      timing: "Observed at the end of the owning agent's turn." };
+  }
+
+  function recoveryFresh(ctx: ExtensionContext, id: string, anchor?: string) {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const revision = scenarioRevision(outcomeRecoveryScenario, sessionId);
+    if (!revision || turnActive) return false;
+    if (scenarioRevision(handoffScenario, sessionId) && handoffAccountsForReport(handoffEvidence(ctx, pi.getActiveTools().includes("read")))) return false;
+    const candidate = recoveryCandidate(ctx, anchor);
+    return !!candidate && observationId(ctx, candidate.trigger, revision, candidate.scope.revision, candidate.identity) === id;
   }
 
   async function runStall(ctx: ExtensionContext, row: SupervisorEvent) {
@@ -452,58 +478,53 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     identity: unknown; ruleReview?: string; ruleSkip: string; cooldownKey?: string; fingerprint?: string; tool?: string;
     branch?: string; verificationPath?: string;
   };
-  async function observe(ctx: ExtensionContext, candidate: Candidate, setting: NonNullable<ReturnType<typeof observationSettings>>) {
+  async function observe(ctx: ExtensionContext, candidate: Candidate, setting: NonNullable<ReturnType<typeof observationSettings>>,
+    existingScope?: ReturnType<typeof scopeEvidence>) {
     const branch = candidate.branch ?? ctx.sessionManager.getLeafId();
     if (!branch || observations.size >= 8) return;
-    const scope = scopeEvidence(ctx);
+    const scope = existingScope ?? scopeEvidence(ctx);
     const sessionId = ctx.sessionManager.getSessionId();
     const isHandoff = candidate.trigger === handoffTrigger;
-    const scenario = isHandoff ? handoffScenario : stall;
+    const isRecovery = candidate.trigger === outcomeRecoveryScenario;
+    const scenario = eventScenario(candidate.trigger);
     if (isHandoff && !scope) return;
     const id = observationId(ctx, candidate.trigger, setting.revision, scope?.revision, candidate.identity);
     if (observations.has(id)) return;
     observations.add(id);
     const at = Date.now();
-    const mode = setting.gate.mode;
+    const evidenceEntryId = ctx.sessionManager.getLeafId() ?? undefined;
+    const mode = isRecovery ? "Rule" : setting.gate.mode;
     const generation = observationGeneration;
-    const rule: SupervisorObservation["gate"] = scope && candidate.ruleReview ? { source: "Rule", result: "review", reason: candidate.ruleReview } :
-      { source: "Rule", result: "skip", reason: candidate.ruleSkip };
+    const rule = observationRule(candidate, !!scope);
     // A known Rule skip only writes an observation. It neither uses nor waits for the analysis slot.
-    const canAnalyze = candidate.trigger !== "healthy-wait" && (!isHandoff || rule.result === "review");
+    const canAnalyze = canClassifyObservation(candidate.trigger, rule);
     const needsAnalysis = !!scope && canAnalyze && (mode !== "Rule" || rule.result === "review");
     const busy = classifying || !!pending;
     const controller = needsAnalysis && !busy ? new AbortController() : undefined;
     if (controller) { classifying = true; activeGate = controller; gateTool = candidate.tool; }
     const fresh = () => generation === observationGeneration && ctx.sessionManager.getSessionId() === sessionId &&
       scenarioRevision(scenario, sessionId) === setting.revision &&
-      (isHandoff ? handoffFresh(ctx, id, branch) : scopeEvidence(ctx)?.revision === scope?.revision);
+      (isHandoff ? handoffFresh(ctx, id, branch) : isRecovery ? recoveryFresh(ctx, id, branch) : scopeEvidence(ctx)?.revision === scope?.revision);
     try {
       if (await attachRecipient.eventRequest("event-lookup", { eventId: id })) return;
       const cooldownKey = `${setting.revision}/${scope?.revision}/${candidate.cooldownKey ?? candidate.trigger}`;
-      const prior = cooldowns.get(cooldownKey);
-      let gate: SupervisorObservation["gate"] = { ...rule, mode };
-      if (!fresh()) {
-        gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed before classification." };
-      } else if (scope && canAnalyze) {
-        const activeAnalysis = needsAnalysis && busy;
-        if (activeAnalysis || prior !== undefined && at - prior < setting.gate.cooldownSeconds * 1000) {
-          gate = { source: "Policy", mode, result: "suppressed", reason: activeAnalysis ? "Another Supervisor analysis is running." : "This trigger is within the review cooldown." };
-        } else if (mode !== "Rule" && controller) {
-          gate = await classifier.gate(ctx.modelRegistry, mode, setting.gate.classifier, candidate, rule, controller.signal, async signal => {
-            const client = await connect(pi, ctx, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-            try {
-            const { token } = await client.review(scenario, "begin", undefined, scope.revision);
-              if (token) return async () => {
-                try { await client.review(scenario, "release", token, scope.revision); } catch { /* The lease expires independently. */ }
-                finally { client.close(); }
-              };
-              client.close();
-            } catch (error) { client.close(); throw error; }
-          }).catch((): SupervisorObservation["gate"] => ({ source: "Policy", mode, result: "suppressed", reason: "Evidence or classifier admission is unavailable." }));
-        }
+      let gate = observationGate(rule, mode, { eligible: !!scope && canAnalyze, fresh: fresh(), busy: needsAnalysis && busy,
+        at, prior: cooldowns.get(cooldownKey), cooldownSeconds: setting.gate.cooldownSeconds });
+      if (!gate) {
+        gate = await classifier.gate(ctx.modelRegistry, mode, setting.gate.classifier, candidate, rule, controller!.signal, async signal => {
+          const client = await connect(pi, ctx, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+          try {
+            const { token } = await client.review(scenario, "begin", undefined, scope!.revision);
+            if (token) return async () => {
+              try { await client.review(scenario, "release", token, scope!.revision); } catch { /* The lease expires independently. */ }
+              finally { client.close(); }
+            };
+            client.close();
+          } catch (error) { client.close(); throw error; }
+        }).catch((): SupervisorObservation["gate"] => ({ source: "Policy", mode, result: "suppressed", reason: "Evidence or classifier admission is unavailable." }));
       }
       if (!fresh()) gate = { source: "Policy", mode, result: "suppressed", reason: "Evidence or settings changed during classification." };
-      const observation: SupervisorObservation = { id, at, branch, subjectId: scope?.id, trigger: candidate.trigger, outcome: scope?.revision ?? "none",
+      const observation: SupervisorObservation = { id, at, branch, evidenceEntryId, subjectId: scope?.id, trigger: candidate.trigger, outcome: scope?.revision ?? "none",
         outcomeRevision: scope?.revision ?? "none", settingsRevision: setting.revision, evidenceRevision: digest(id),
         evidence: candidate.evidence, timing: candidate.timing, gate, ...(candidate.verificationPath && { verificationPath: candidate.verificationPath }) };
       const row: SupervisorEvent = await attachRecipient.eventRequest("event-record", { observation });
@@ -513,8 +534,12 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       }
       if (cooldowns.size >= 64) cooldowns.delete(cooldowns.keys().next().value!);
       cooldowns.set(cooldownKey, at);
+      if (isRecovery && scope) {
+        await investigate(scope.revision, id, false, undefined, outcomeRecoveryScenario);
+        return;
+      }
       if (isHandoff) {
-        const result = await review(ctx, scenario, row.evidence, false, undefined, row);
+        const result = await review(ctx, handoffScenario, row.evidence, false, undefined, row);
         if (result === undefined) await diagnose(id, fresh() ? "Diagnosis unavailable" : "Evidence or settings changed");
         return;
       }
@@ -594,9 +619,15 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     stopTurn();
     await observeHead(ctx);
     if ("aborted" in _event && _event.aborted === true) return;
-    const settings = observationSettings(ctx.sessionManager.getSessionId(), handoffScenario);
+    const sessionId = ctx.sessionManager.getSessionId();
+    const settings = observationSettings(sessionId, handoffScenario);
+    const candidate = settings && handoffEvidence(ctx, pi.getActiveTools().includes("read"));
+    const recoverySettings = observationSettings(sessionId, outcomeRecoveryScenario);
+    if (recoverySettings && !handoffAccountsForReport(candidate)) {
+      const recovery = recoveryCandidate(ctx);
+      if (recovery) void observe(ctx, recovery, recoverySettings, recovery.scope);
+    }
     if (!settings) return;
-    const candidate = handoffEvidence(ctx, pi.getActiveTools().includes("read"));
     if (candidate) void observe(ctx, { ...candidate, cooldownKey: candidate.identity,
       ruleReview: candidate.verificationPath ? "An observed unsigned context was treated as an external blocker despite an available user-authorized check." : undefined,
       ruleSkip: candidate.disposition, timing: "Observed at the end of the owning agent's turn." }, settings);

@@ -2,10 +2,10 @@ import type { SupervisorEvent, SupervisorEvents, SupervisorEventFilters, Supervi
 import type { SupervisorReviewRecord } from "../../../operation-coordinator/src/supervisor-reviews.ts";
 import { readSupervisorSettings, reviewRevision } from "./supervisor-admission.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
-import { eventScenario, isEventScenario, isOwnerReviewScenario, handoffTrigger } from "./supervisor-scenarios.ts";
+import { eventScenario, isEventScenario, isOwnerReviewScenario, handoffTrigger, outcomeRecoveryScenario } from "./supervisor-scenarios.ts";
 import { unknownSupervisorObservation } from "./supervisor-scope.ts";
 
-const triggers = ["healthy-wait", "repeated-read", "commit-change", "tool-outcome", "no-progress", handoffTrigger, "scope-review", "commitment-followup"];
+const triggers = ["healthy-wait", "repeated-read", "commit-change", "tool-outcome", "no-progress", handoffTrigger, "scope-review", "commitment-followup", outcomeRecoveryScenario];
 function text(value: unknown, name: string, max = 256) {
   if (typeof value !== "string" || !value.trim() || value.length > max) throw new Error(`Invalid ${name}.`);
   return value;
@@ -34,6 +34,7 @@ function observation(value: unknown): SupervisorObservation {
       verificationPath.split("/").some(part => !part || part === "." || part === ".."))) throw new Error("Invalid Supervisor verification path.");
   if (row.subjectId !== undefined && !/^[a-f0-9]{64}$/.test(row.subjectId)) throw new Error("Invalid Supervisor subject ID.");
   return { id: text(row.id, "event ID"), trigger, at: row.at, branch: text(row.branch, "branch"),
+    ...(row.evidenceEntryId !== undefined && { evidenceEntryId: text(row.evidenceEntryId, "evidence entry ID") }),
     subjectId: row.subjectId,
     outcome: text(row.outcome, "Outcome"), outcomeRevision: text(row.outcomeRevision, "Outcome revision"),
     evidenceRevision: text(row.evidenceRevision, "evidence revision"), settingsRevision: text(row.settingsRevision, "settings revision"),
@@ -125,6 +126,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       const draft = command.originalText === undefined ? undefined : {
         originalText: text(command.originalText, "draft", 8192), verification: text(command.verification, "verification", 2048),
       };
+      if (row.trigger === outcomeRecoveryScenario) throw new Error("Outcome recovery requires a scoped investigation.");
       if (draft && row.trigger === handoffTrigger && (!row.verificationPath || row.gate.result !== "review"))
         throw new Error("The blocker handoff has no supported verification step.");
       const revision = setting(scope.sessionId, row.trigger);
@@ -208,7 +210,7 @@ export function supervisorEventRuntime(root: string, journal: SupervisorEvents, 
       }
       if (command.op === "event-missed") return publicEvent(journal.reportMissed(row));
       if (command.op !== "event-review") throw new Error("Unknown Supervisor event operation.");
-      if (row.trigger === handoffTrigger || isOwnerReviewScenario(row.trigger)) throw new Error("A new owner observation is required to reconsider this event.");
+      if (row.trigger === handoffTrigger || row.trigger === outcomeRecoveryScenario || isOwnerReviewScenario(row.trigger)) throw new Error("A new owner observation is required to reconsider this event.");
       if (row.work && row.investigation?.status !== "accepted") return publicEvent(row);
       if (row.investigation) return publicEvent(row.investigation.status === "accepted" && !row.reviewId
         ? journal.publishInvestigationReview(row, row.id) ?? row : row);

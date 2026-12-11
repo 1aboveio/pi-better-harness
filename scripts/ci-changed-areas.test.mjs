@@ -47,11 +47,10 @@ test("a background-task edit adds sandbox, windows, extensions and installed gen
   ]);
 });
 
-test("installed generation checks follow the selector and package staging inputs", () => {
+test("installed generation checks follow the generation entry and archive inputs", () => {
   for (const path of [
     "packages/pi-better-harness/extensions/runtime-generation/generation.ts",
     "packages/pi-better-server/test/support/run-installed-generation-update.mjs",
-    "scripts/stage-harness-dependencies.mjs",
     "scripts/sync-runtime-client.mjs",
   ]) assert.equal(selectAreas([path]).server, true, path);
 });
@@ -68,7 +67,8 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-server/src/runtime/domain/subagents/spawn.domain.mjs",
     "packages/pi-better-server/src/runtime/guardian.ts",
     "packages/pi-better-harness/extensions/background-tasks/index.ts",
-    "scripts/stage-harness-dependencies.mjs",
+    "packages/pi-better-harness/extensions/runtime-generation/generation.ts",
+    "scripts/npm-pack-result.mjs",
     "scripts/sync-runtime-domain.mjs",
     "packages/sandbox-core/index.ts",
     "packages/pi-better-sandbox/test/extension.test.ts",

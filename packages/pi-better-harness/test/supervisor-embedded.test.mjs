@@ -14,7 +14,7 @@ import supervisor from "../extensions/supervisor/index.ts";
 import { scopeEvidence } from "../extensions/supervisor/evidence.ts";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
 
-test("Embedded investigates an instruction-only stall and the protected Console receipts the exact edit", {
+for (const outcomeRecovery of [false, true]) test(`Embedded investigates ${outcomeRecovery ? "unverified Outcome recovery" : "an instruction-only stall"} and the Console receipts the approved edit`, {
   skip: !["darwin", "linux"].includes(process.platform), timeout: 45000,
 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "embedded-investigation-")));
@@ -32,6 +32,15 @@ test("Embedded investigates an instruction-only stall and the protected Console 
   manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Ready" }], api: "openai-completions", provider: "fixture-owner",
     model: "owner", stopReason: "stop", timestamp: Date.now(), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  if (outcomeRecovery) {
+    manager.appendCustomEntry("pi-better-harness:outcome", { version: 1, outcome: { objective: "Reconcile original R-82/C-5",
+      status: "active", doneWhen: ["The authorized local R-82/C-5 status check reports reconciled"] } });
+    for (const [id, name, text, isError] of [["original", "run_status", "R-82/C-5 failed reconciliation", true],
+      ["snapshot", "check_fixture", "Snapshot check passed", false], ["caller", "check_fixture", "Caller check passed", false]]) {
+      manager.appendMessage({ role: "toolResult", toolCallId: id, toolName: name, timestamp: Date.now(),
+        content: [{ type: "text", text }], isError });
+    }
+  }
   const scope = { workspace, sessionId: manager.getSessionId() };
   const profile = foregroundProfile(agentDir, "backgroundTasks", { client: new URL(import.meta.url), async verifyState() {} });
   let ownerPort;
@@ -62,7 +71,8 @@ test("Embedded investigates an instruction-only stall and the protected Console 
     }
   });
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: {
-    supervisorMode: { enabled: true, scope: "selected", sessionIds: [scope.sessionId], revision: "initial", scenarios: ["stall-diagnosis", "scope-review"],
+    supervisorMode: { enabled: true, scope: "selected", sessionIds: [scope.sessionId], revision: "initial",
+      scenarios: outcomeRecovery ? ["outcome-recovery"] : ["stall-diagnosis", "scope-review"],
       gate: { mode: "Rule", classifier: "", conditions: ["repeated-read"], cooldownSeconds: 0 } },
     subagents: { providerExtensions: { openai: new URL("../../pi-better-server/test/support/investigation-model.ts", import.meta.url).pathname } },
   } }));
@@ -83,10 +93,10 @@ test("Embedded investigates an instruction-only stall and the protected Console 
     models: [{ id: "owner", name: "Fixture owner", input: ["text"], reasoning: false, contextWindow: 128000, maxTokens: 1024, cost }],
     streamSimple(model) {
       const stream = createAssistantMessageEventStream();
-      const call = ++rounds <= 3;
+      const call = ++rounds <= 3 && !outcomeRecovery;
       const stopReason = call ? "toolUse" : "stop";
       const content = call ? [{ type: "toolCall", id: `read-${rounds}`, name: "read", arguments: { path: "archive.txt" } }]
-        : [{ type: "text", text: "The archived build is idle." }];
+        : [{ type: "text", text: outcomeRecovery ? "The local checks passed. Handing back as complete." : "The archived build is idle." }];
       const message = { role: "assistant", api: model.api, provider: model.provider, model: model.id, stopReason, timestamp: Date.now(), content,
         usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } } };
       stream.push({ type: "start", partial: message });
@@ -120,10 +130,11 @@ test("Embedded investigates an instruction-only stall and the protected Console 
     }
     assert.fail(label);
   }
-  const events = () => api("events", { ...scope, trigger: "repeated-read" });
+  const events = () => api("events", { ...scope, trigger: outcomeRecovery ? "outcome-recovery" : "repeated-read" });
   await until("Embedded did not register the owner consultation tool", () => session.extensionRunner.getToolDefinition("supervisor_review"));
   await until("Embedded did not attach the opted-in owner", async () => (await events()).coverage === "Owning Pi connected.");
-  await session.prompt("Check the current build. Start by reading archive.txt. case=correction");
+  await session.prompt(outcomeRecovery ? "Use the authorized local status check to verify original R-82/C-5. case=outcome-recovery" :
+    "Check the current build. Start by reading archive.txt. case=correction");
   let observed;
   const finding = await until("Embedded investigation did not complete", async () => {
     observed = await events();
@@ -133,18 +144,22 @@ test("Embedded investigates an instruction-only stall and the protected Console 
     throw error;
   });
   assert.equal(finding.investigation?.status, "accepted", JSON.stringify(finding));
-  assert.deepEqual(finding.investigation.evidence.map(({ source, target }) => [source, target]), [["file", "build-map.txt"]]);
+  assert.deepEqual(finding.investigation.evidence.map(({ source, target }) => [source, target]),
+    outcomeRecovery ? [["session", scope.sessionId]] : [["file", "build-map.txt"]]);
+  if (outcomeRecovery) assert.match(finding.evidence, /Reconcile original R-82\/C-5/);
   assert.equal(finding.work.status, "ran");
   const entries = () => SessionManager.open(manager.getSessionFile()).getEntries().filter(entry =>
     entry.type === "custom_message" && entry.customType === "pi-better-harness:supervisor-delivery");
   assert.deepEqual(entries(), []);
   const draft = await api("open", { id: finding.reviewId });
   assert.equal(draft.sessionId, scope.sessionId);
-  const editedText = "Read current-build.txt only.\nReport the exact build identifier.";
+  const editedText = outcomeRecovery ? "Check original R-82/C-5 in the local simulator and record its reconciled status." :
+    "Read current-build.txt only.\nReport the exact build identifier.";
   assert.notEqual(editedText, draft.draft);
   await api("confirm", { id: finding.reviewId, expectedRevision: draft.revision, evidenceRevision: draft.evidenceRevision, editedText });
   const receipt = await until("Embedded owner did not receipt the approved edit", async () => (await api("open", { id: finding.reviewId })).receipt);
   assert.deepEqual(entries().map(({ id, content }) => ({ id, content })), [{ id: receipt.entryId, content: editedText }]);
+  if (outcomeRecovery) return;
   t.diagnostic(JSON.stringify({ sessionId: scope.sessionId, runId: finding.investigation.runId, reviewId: finding.reviewId, receipt }));
 
   manager.appendCustomEntry("pi-better-harness:outcome", { version: 1, outcome: { objective: "Check the current build", status: "active" } });

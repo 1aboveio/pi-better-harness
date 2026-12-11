@@ -5,12 +5,21 @@ import type { SupervisorWork, SupervisorWorkClaim } from "../../../operation-coo
 // @ts-expect-error Generated canonical coordinator.
 import { supervisorLaunchBudget, supervisorWorkBatch } from "./domain/coordinator/src/supervisor-work.mjs";
 import { readSupervisorSettings, type SupervisorAdmission } from "./supervisor-admission.ts";
-import { canonicalSupervisorSessionFile, investigationPrompt, readInvestigationDecision, type InvestigationSources, type SupervisionRequest } from "./supervisor-investigation.ts";
+import { canonicalSupervisorSessionFile, investigationLogLinks, investigationPrompt, readInvestigationDecision, type InvestigationSources, type SupervisionRequest } from "./supervisor-investigation.ts";
 import type { SupervisorRecipientRuntime } from "./supervisor-recipient.ts";
 import { supervisorSubject } from "./supervisor-scope.ts";
+import { eventScenario, outcomeRecoveryScenario } from "./supervisor-scenarios.ts";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
-const scenario = "stall-diagnosis";
 const catchUpMs = 5_000;
+const scenarioFor = (row: SupervisorEvent) => row.followUpScenario ?? eventScenario(row.trigger);
+const hasSubject = (row: SupervisorEvent, branch: SessionEntry[], root: string) => {
+  const subject = supervisorSubject({ agentDir: root, workspace: row.workspace, sessionId: row.sessionId }, branch);
+  if (!subject || subject.id !== row.subjectId || subject.revision !== row.outcomeRevision ||
+      !subject.instructionId || !branch.some(entry => entry.id === row.branch)) return;
+  if (scenarioFor(row) === outcomeRecoveryScenario ? !subject.outcomeId : subject.goalId || subject.outcomeId) return;
+  return subject;
+};
 
 export function supervisorWorkRuntime(root: string, queue: SupervisorWork, events: SupervisorEvents, recipients: SupervisorRecipientRuntime,
   admission: SupervisorAdmission, sources: InvestigationSources & { available(): boolean;
@@ -23,7 +32,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
   const requests = new Map<string, { socket: object; eventId: string; controller: AbortController }>();
   const settingsFor = (row: SupervisorEvent) => {
     const settings = readSupervisorSettings(root);
-    if (settings?.revision === row.settingsRevision && settings.scenarios.includes(scenario) &&
+    if (settings?.revision === row.settingsRevision && settings.scenarios.includes(scenarioFor(row)) &&
         (settings.sessionIds?.has(row.sessionId) ?? true) && sources.allowed(row.sessionId)) return settings;
   };
 
@@ -37,16 +46,16 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
     const writerId = recipients.scopeWriter(row);
     if (writerId === undefined) return;
     const scopeOnly = !!claim.parent || row.gate.result !== "review";
-    const verified = scopeOnly ? recipients.verifyScope(row, row.branch, row.outcomeRevision) : recipients.verifyEvent(row, row.id, row.branch);
+    const verified = scopeOnly ? recipients.verifyScope(row, row.branch, row.outcomeRevision) : recipients.verifyEvent(row, row.id, row.branch,
+      row.trigger === outcomeRecoveryScenario ? outcomeRecoveryScenario : undefined);
     if (sources.scopes && !verified) return;
     if (verified && await verified !== true) {
       sources.log(`Supervisor work ${claim.id} was not verified by the current recipient`);
       return;
     }
     const branch = await sources.branch(row, claim.sessionFile);
-    const subject = branch && supervisorSubject({ agentDir: root, workspace: row.workspace, sessionId: row.sessionId }, branch);
-    if (!branch || !subject || subject.id !== row.subjectId || subject.revision !== row.outcomeRevision ||
-        subject.goalId || subject.outcomeId || !subject.instructionId || !branch.some(entry => entry.id === row.branch)) {
+    const subject = branch && hasSubject(row, branch, root);
+    if (!branch || !subject) {
       sources.log(`Supervisor work ${claim.id} subject or branch could not be verified`);
       return;
     }
@@ -82,6 +91,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
     renew.unref();
     try {
       const scope = { cwd: row.workspace, sessionId: row.sessionId };
+      const scenario = scenarioFor(row);
       const admissionFields = { scenario, scopeRevision: row.outcomeRevision };
       if (settleInvalid()) return;
       const admitted = admission.request(scope, { ...admissionFields, action: "begin" });
@@ -110,7 +120,7 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
           const parent = claim.parent && events.get(row, claim.parent);
           const question = parent && parent.investigation?.decision?.followUp;
           const prompt = investigationPrompt(row.sessionId, live.subject.instruction, row, !claim.parent && row.gate.result !== "review",
-            question ? { ...question, evidence: parent.investigation?.evidence?.filter(ref => question.evidence.includes(ref.id)) } : undefined);
+            question ? { ...question, evidence: parent.investigation?.evidence?.filter(ref => question.evidence.includes(ref.id)) } : undefined, scenario);
           try { await host.launchSupervision({ ...input, prompt, maxMinutes: 0.5, limits: supervisorLaunchBudget }); }
           catch (error) {
             launch = host.reconcileSupervision(input);
@@ -129,11 +139,12 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
         }
         const { runId, attemptId } = launch;
         stopRun = () => launchedBy.stopSupervision(input, runId);
-        if (!queue.recordLaunch(claim, attempt.slot, launch)) {
+        const links = investigationLogLinks({ workspace: row.workspace, sessionId: row.sessionId }, attempt.branch, launch.sessionId);
+        if (!queue.recordLaunch(claim, attempt.slot, launch, links)) {
           if (settleInvalid()) return;
           throw new Error("Supervisor launch evidence does not match the original request");
         }
-        runningResult = { version: 1, runId, attemptId, status: "running" };
+        runningResult = { version: 1, runId, attemptId, status: "running", ...links };
         while (["running", "orphaned"].includes(host.readSupervisionStatus(input, runId))) {
           await delay(300, undefined, { signal });
           assertCurrent();
@@ -159,7 +170,9 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
           assertCurrent();
           const intervention = accepted.decision.steering?.intervention;
           return queue.accept(claim, { ...runningResult!, status: "accepted", ...accepted },
-            (!!claim.parent || row.gate.result === "review") && !!intervention && settingsFor(row)?.scenarios.includes(intervention) === true);
+            (!!claim.parent || row.gate.result === "review") && !!intervention &&
+            (scenario === outcomeRecoveryScenario ? !claim.parent : intervention !== outcomeRecoveryScenario) &&
+            settingsFor(row)?.scenarios.includes(intervention) === true);
         }, fresh.writerId);
         if (!saved) { queue.defer(claim, 500); return; }
         try { events.publishInvestigationReview(saved, saved.id); }
@@ -228,9 +241,8 @@ export function supervisorWorkRuntime(root: string, queue: SupervisorWork, event
       try {
         const file = canonicalSupervisorSessionFile(path);
         const branch = file && await sources.branch(row, file);
-        const subject = branch && supervisorSubject({ agentDir: root, workspace: row.workspace, sessionId: row.sessionId }, branch);
-        if (!file || !branch || !subject || subject.revision !== row.outcomeRevision || subject.goalId || subject.outcomeId || !subject.instructionId ||
-            !branch.some(entry => entry.id === row.branch) || !settingsFor(row) || signal.aborted) return { status: "stale" };
+        const subject = branch && hasSubject(row, branch, root);
+        if (!file || !subject || !settingsFor(row) || signal.aborted) return { status: "stale" };
         recipients.eventBinding(socket);
         if (!queue.enqueue(row, file, subject.id)) return { status: "unavailable" };
         wake();

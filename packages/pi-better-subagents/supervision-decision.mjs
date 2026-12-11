@@ -9,7 +9,7 @@ const decision = Type.Object({
     summary: text,
     evidence,
     steering: Type.Optional(Type.Object({ text, expectedResult: text, verification: Type.String(),
-        intervention: Type.Optional(Type.Union([Type.Literal("stall-diagnosis"), Type.Literal("scope-review")])) }, { additionalProperties: false })),
+        intervention: Type.Optional(Type.Union([Type.Literal("stall-diagnosis"), Type.Literal("scope-review"), Type.Literal("outcome-recovery")])) }, { additionalProperties: false })),
     followUp: Type.Optional(Type.Object({ earliestAt: Type.Integer({ minimum: 0, maximum: 8_640_000_000_000_000 }), reason: text, question: text, evidence }, { additionalProperties: false })),
 }, { additionalProperties: false });
 

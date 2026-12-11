@@ -12,12 +12,206 @@ import { manageInstructions, currentInstructions } from "../lib/instructions.mjs
 import { activeRevision, begin, end } from "../lib/prompt-revisions.mjs";
 import { replayTurn } from "../lib/prompt-turn.mjs";
 import { shareSession, startPromptWeb } from "../lib/prompt-web.mjs";
+import { behavior, discoverySession, localDiscoveryModel } from "./fixtures/discovery.mjs";
 
 const text = content => ({ role: "assistant", content });
 const user = content => ({ role: "user", content });
 const action = (name, args) => ({ id: "fixture-" + name, type: "function", function: { name, arguments: JSON.stringify(args) } });
 const toolReply = (call, content) => ({ role: "tool", tool_call_id: call.id, content });
 const edited = "Answer narrow status questions directly. Keep material qualifications.";
+
+test("Console browser discovers native behavior, returns from the original entry, and expands a seed", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:120_000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "discover-browser-"));
+  t.after(() => rm(dir, { force:true, recursive:true }));
+  const config = join(dir, "browser.json");
+  await writeFile(config, "{}");
+  const seed = await discoverySession(dir, {retainedInputs:true});
+  const similar = await discoverySession(dir, {issue:"#42", phrase:"For #42, validate the widget and wrap up on green."});
+  const control = await discoverySession(dir, {issue:"#43", kind:"control", retainedInputs:true});
+  const unknown = await discoverySession(dir, {issue:"#44", kind:"unknown"});
+  const previous = process.env.PI_HARNESS_WEB_UI;
+  process.env.PI_HARNESS_WEB_UI = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_HARNESS_WEB_UI;
+    else process.env.PI_HARNESS_WEB_UI = previous;
+  });
+  const {runtime, requests} = await localDiscoveryModel(t, dir, () => "Deliver now.");
+  const web = await startPromptWeb(dir, undefined, undefined, {
+    createModelRuntime:async () => runtime,
+    eventRequest:async () => ({events:[]}),
+    readSupervisorCatalog:async () => ({row:{id:"role.supervisor", instructions:"Review the evaluation fixture in shadow.",
+      fields:{model:{value:"fixture/local"}, effort:{value:"off"}}}}),
+  });
+  t.after(() => web.close());
+  const url = new URL(web.url);
+  const session = "discover-" + process.pid;
+  const browser = async (...args) => (await promisify(execFile)("agent-browser", ["--config", config, "--session", session, ...args], {timeout:20000})).stdout.trim();
+  const click = name => browser("find", "role", "button", "click", "--name", name, "--exact");
+  const clickLink = name => browser("find", "role", "link", "click", "--name", name, "--exact");
+  const waitText = text => browser("wait", "--text", text);
+  let failure;
+  try {
+    await browser("open", url.origin + "/experiments/datasets" + url.hash);
+    await waitText("Dataset annotation");
+    await clickLink("Discover cases");
+    await browser("set", "viewport", "1280", "900");
+    await browser("find", "label", "Describe the behavior", "fill", behavior);
+    await browser("click", "summary");
+    await browser("find", "label", "Session ID", "fill", seed.manager.getSessionId());
+    await click("Discover");
+    const seedButton = `Inspect positive case ${seed.observation.entry}`;
+    await waitText(seedButton);
+    await browser("focus", `.discovery-candidates button`);
+    await browser("press", "Enter");
+    await waitText("SCORER_ONLY");
+    assert.equal(await browser("eval", "document.activeElement.textContent"), '"Conversation and evidence"');
+    assert.equal(await browser("eval", "[...document.querySelectorAll('[data-phase=\"scorer-only\"]')].some(row => row.textContent.includes('SCORER_ONLY'))"), "true");
+    if (process.env.PI_DISCOVERY_SCREENSHOTS) await browser("screenshot", join(process.env.PI_DISCOVERY_SCREENSHOTS, "discovery-desktop.png"));
+    await clickLink("Open original session");
+    await waitText(`Selected entry ${seed.observation.entry}`);
+    assert.match(await browser("get", "url"), new RegExp(`${seed.manager.getSessionId()}.*branchId=${seed.correction}.*entryId=${seed.observation.entry}`));
+    await clickLink("Back to Discover cases");
+    await waitText("SCORER_ONLY");
+    assert.equal(await browser("eval", "document.querySelector('.experiment-panel textarea').value"), JSON.stringify(behavior));
+    await browser("select", "select[aria-label='Behavior label']", "positive");
+    await click("Keep reviewed case");
+    await click("Confirm seed");
+    await waitText(`Seed confirmed · Entry ${seed.observation.entry}`);
+    await browser("find", "label", "Session ID", "fill", "");
+    await browser("find", "label", "Required evidence", "fill", "passing checks");
+    await browser("find", "label", "Counterexamples", "fill", "fixture edit");
+    await click("Find similar");
+    await waitText(`Inspect positive case ${similar.observation.entry}`);
+    const unknownButton = `Inspect unknown case ${unknown.first.entry}`;
+    await waitText(unknownButton);
+    const candidateLabel = "select[aria-label='Candidate label']";
+    await browser("select", candidateLabel, "unknown");
+    await browser("wait", "--fn", `document.querySelector('.discovery-candidates button')?.textContent === ${JSON.stringify(unknownButton)}`);
+    assert.equal(await browser("eval", "document.querySelectorAll('.discovery-candidates button').length"), "1");
+    await waitText(`Positive · Supervisor intervention unknown · Entry ${seed.observation.entry}`);
+    await browser("select", candidateLabel, "control");
+    await waitText("No control candidates.");
+    await browser("select", candidateLabel, "");
+    await waitText(`Inspect positive case ${similar.observation.entry}`);
+    await click("Find counterexamples");
+    await waitText(`Inspect control case ${control.observation.entry}`);
+    await browser("set", "viewport", "390", "844");
+    await click(`Inspect control case ${control.observation.entry}`);
+    await waitText("Updated the requested fixture");
+    await waitText("edit: example.txt");
+    assert.equal(await browser("eval", "document.documentElement.scrollWidth <= innerWidth"), "true");
+    if (process.env.PI_DISCOVERY_SCREENSHOTS) await browser("screenshot", join(process.env.PI_DISCOVERY_SCREENSHOTS, "discovery-narrow.png"));
+    await click("Back to candidates");
+    await waitText("Supervisor intervention unknown");
+    assert.equal(await browser("eval", "document.activeElement.textContent"), `"Inspect control case ${control.observation.entry}"`);
+    await browser("press", "Enter");
+    await waitText("edit: example.txt");
+    await clickLink("Open original session");
+    await waitText(`Selected entry ${control.observation.entry}`);
+    await waitText("edit: example.txt");
+    await clickLink("Back to Discover cases");
+    await waitText("edit: example.txt");
+    await browser("select", "select[aria-label='Behavior label']", "control");
+    await click("Keep reviewed case");
+    await click("Review dataset draft");
+    await browser("wait", ".reviewed-draft select:enabled");
+    assert.equal(await browser("eval", "document.activeElement.textContent"), '"Review dataset draft"');
+    assert.equal(await browser("eval", "document.documentElement.scrollWidth <= innerWidth"), "true");
+    await browser("find", "label", "Dataset name", "fill", "Verification behavior");
+    await browser("find", "label", "Reviewer", "fill", "Browser operator");
+    await browser("click", ".reviewed-draft li a");
+    await waitText(`Selected entry ${seed.observation.entry}`);
+    await clickLink("Back to dataset draft");
+    await browser("wait", ".reviewed-draft select:enabled");
+    assert.equal(await browser("get", "value", ".reviewed-draft input"), "Verification behavior");
+    await click("Check draft sources");
+    await waitText("2 cases ready for confirmation");
+    assert.equal(await browser("eval", "document.activeElement.type"), '"checkbox"');
+    assert.equal(await browser("eval", "[...document.querySelectorAll('button')].find(b => b.textContent === 'Save reviewed version').disabled"), "true");
+    if (process.env.PI_DISCOVERY_SCREENSHOTS) {
+      await browser("screenshot", "--full", join(process.env.PI_DISCOVERY_SCREENSHOTS, "reviewed-draft-narrow.png"));
+      await browser("set", "viewport", "1280", "900");
+      await browser("eval", "document.querySelector('.reviewed-draft h2').scrollIntoView()");
+      await browser("screenshot", "--full", join(process.env.PI_DISCOVERY_SCREENSHOTS, "reviewed-draft-desktop.png"));
+    }
+    await browser("find", "label", "Confirm these cases and save a dataset version", "check");
+    await click("Save reviewed version");
+    await waitText("Dataset 2 cases");
+    const savedUrl = await browser("get", "url");
+    const version = new URL(savedUrl).searchParams.get("collection");
+    assert.match(version, /^[a-f0-9]{64}$/);
+    await browser("reload");
+    await waitText("Supervisor rubric");
+    await waitText("Save annotation");
+    assert.deepEqual(JSON.parse(await browser("eval", "[...document.querySelectorAll('.experiment-tabs a')].map(a => a.textContent)")),
+      ["Replay", "Datasets", "Results", "History"]);
+    await clickLink("Use in Instruction Replay");
+    const choose = (name, value) => browser("eval", `(() => { const field = [...document.querySelectorAll('label')].find(l => l.firstChild?.textContent === ${JSON.stringify(name)}).querySelector('select'); field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+    await waitText("Review inputs");
+    await choose("Configuration", "system-addendum");
+    await browser("find", "label", "Candidate addendum", "fill", "Finish after the required checks pass.");
+    await click("Review inputs");
+    await waitText("Exact run configuration");
+    const pins = async () => JSON.parse(JSON.parse(await browser("eval", "[...document.querySelectorAll('details')].find(d => d.firstChild.textContent === 'Exact run configuration').querySelector('pre').textContent")));
+    const instruction = await pins();
+    assert.equal(instruction.target, "instruction");
+    const start = async () => {
+      await browser("find", "label", "Confirm these inputs and start a new experiment", "check");
+      await click("Start experiment");
+      await waitText("Open results");
+      await clickLink("Open results");
+      await waitText("Run, dataset, rubric and adapter versions");
+    };
+    await start();
+    assert.equal(requests.length, 4);
+    assert.doesNotMatch(JSON.stringify(requests), /passed again|SCORER_ONLY/);
+    assert.match(JSON.stringify(requests), /All 6 checks passed/);
+    await clickLink("Datasets");
+    await waitText("Dataset 2 cases");
+    await clickLink("Use in Supervisor Replay");
+    await waitText("Review inputs");
+    await browser("find", "label", "Model calls per arm", "fill", "0");
+    await browser("find", "label", "Time budget (seconds)", "fill", "15");
+    await click("Review inputs");
+    await waitText("Exact run configuration");
+    const supervisor = await pins();
+    assert.equal(supervisor.target, "supervisor");
+    assert.equal(supervisor.dataset, instruction.dataset);
+    assert.notEqual(supervisor.rubric, instruction.rubric);
+    await start();
+    await waitText("Proposals are counterfactual");
+    assert.equal(requests.length, 4);
+    await clickLink("Datasets");
+    await waitText("Dataset 2 cases");
+    const annotation = await discoverySession(dir, {issue:"#31"});
+    await browser("find", "label", "Search authorized sessions", "fill", annotation.manager.getSessionId());
+    await click("Find sessions");
+    await waitText("Use selected session");
+    await click("Use selected session");
+    await waitText("Evidence cutoff");
+    await browser("find", "label", "Reviewer", "fill", "Manual operator");
+    await choose("Label", "positive");
+    await choose("Split", "holdout");
+    await click("Save annotation");
+    await waitText("Related tasks and retries must remain in one split.");
+    assert.equal(new URL(await browser("get", "url")).searchParams.get("collection"), version);
+    await choose("Split", "train");
+    await click("Save annotation");
+    await waitText("Dataset 3 cases");
+  } catch (error) {
+    failure = error;
+    t.diagnostic(await browser("snapshot").catch(error => error.message));
+    throw error;
+  } finally {
+    try { await browser("close"); }
+    catch (error) {
+      if (!failure) throw error;
+      t.diagnostic(`Browser cleanup: ${error.message}`);
+    }
+  }
+});
 
 async function fixture(t, respond, sharedDir) {
   const root = await mkdtemp(join(tmpdir(), "prompt-experiment-"));
@@ -225,7 +419,9 @@ test("Web evaluates a recommended set of complete sessions against their predecl
     assert.ok(s.calls.every(body=>!JSON.stringify(body.messages).includes("acceptance.json") && !JSON.stringify(body).includes("Original answer")));
   }
   if (process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1") {
-    const browser = async (...args) => (await promisify(execFile)("agent-browser",["--session","epic-"+process.pid,...args],
+    const browserConfig = join(f.dir, "browser-test.json");
+    await writeFile(browserConfig, "{}");
+    const browser = async (...args) => (await promisify(execFile)("agent-browser",["--config",browserConfig,"--session","epic-"+process.pid,...args],
       {timeout:30000})).stdout.trim();
     try {
       await browser("open",url.origin+"/prompts/edit"+url.hash);

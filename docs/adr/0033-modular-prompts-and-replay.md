@@ -4,6 +4,66 @@
 
 Accepted 2026-11-28. [Epic #945](https://github.com/1aboveio/pi-better-harness/issues/945) and [PR #956](https://github.com/1aboveio/pi-better-harness/pull/956) delivered the initial module, revision and replay operations. The product amendment below sets the order for the maintainer interfaces. First ship prompt management in both the Pi TUI and a local browser. Then add replay and evaluation to those same interfaces.
 
+## 2026-12-10 amendment — unified Pi Session Replay and Evaluation (#1212)
+
+**Accepted direction, not implementation evidence.** [Epic #1212](https://github.com/1aboveio/pi-better-harness/issues/1212) · [Architecture and interaction design](../design/local-server-web/experiments.md) · [Interactive HTML demo](../design/local-server-web/experiments-demo.html). This supersedes the earlier replay-only Prompt Manager navigation, global-block-only experiment scope, and product-level fork/evaluate mode labels below. Preserve existing authoring, revision, activation, rollback, compatibility tools and acceptance evidence. Prompts owns authoring; its replay links open the shared Experiments workspace with the saved revision preselected.
+
+### Scope and terminology
+
+The source and execution runtime is native Pi Agent (CLI/TUI/SDK, including existing native subagents). The service host (Embedded, Daemon or Direct where supported) is not an experiment variable or a mandatory daemon. Pi Durable and P4 are design references only; no adapters, migration or cross-runtime replay in this epic.
+
+Two targets, three levels:
+
+| Level | Instruction target | Supervisor target |
+| --- | --- | --- |
+| Request | Reconstruct one model request; replace selected instruction or model/effort; observe output/tool intent, execute no tools | One captured classifier or diagnostic model request; mechanical policy without a model request belongs to Context |
+| Context | Reconstruct the selected branch and entry; bounded native Pi continuation with recorded evidence or isolated tools and actual resource loading when required | Re-evaluate a historical observation, gate or bounded investigation with scoped evidence |
+| Session | Restore the task start and independently execute the task with native Pi and isolated workspace | Replay the historical subject timeline, including gate, investigation, cooldown, memory and follow-up in shadow; never rerun the target agent |
+
+Instruction covers model template, Harness modules, global/project/directory AGENTS.md, other effective system addenda, roles and skills. Supervisor covers profile, classifier, role, triggers, budgets and follow-up. Model and reasoning effort are controlled variables of the selected target, not additional targets. Existing response/turn/task tools map to these levels without renaming compatibility APIs.
+
+### Session-derived context
+
+The native Session Log is the authority for historical agent context. Reuse native entries, SessionManager and ResourceLoader; audit actual loaded sections and precedence (including worktree, override and reload semantics) first. Add only missing versioned native custom entries at actual resource-load/change boundaries: source identity, effective order, loaded bytes for mutable files or retained immutable revision reference plus digest, and request/branch linkage where necessary. Skills already present as tool results need not be duplicated. Record model/effort and extension/tool configuration only where missing and needed. Do not create a separate instruction snapshot store or use a digest/path alone to claim reconstructability. Do not record secrets. Respect existing session access, retention and deletion. A removed/unavailable reference is missing evidence.
+
+Reconstruct on demand by session, branch and entry; never silently use current files, later answers, subsequent user corrections, or current external state for historical inputs. Mark exact (verified original request), reconstructed (from sufficient log records) or incomplete with specific limitations. Allow a narrower experiment only by explicit selection; never present a partial run as full session replay. Preserve native precedence and reuse the actual loader for resource discovery experiments. No per-turn resource scan, full prompt copy, model call or global polling for reconstruction; only append at changed effective inputs, use bounded reads on demand and evaluate costs under [ADR 0032](0032-runtime-performance-design.md).
+
+### Experiment and evidence contract
+
+Pin the replay point, target, level, baseline/candidate revisions or selected overrides, native runtime and model/settings, tool scope, resource inputs, budgets, sample count and rubric before execution. Freeze unrelated variables; isolate each arm and source workspace, conversation and provider state. Recorded tools may return only matching historical results available at the replay time; mismatches are unavailable, not permission to query live state. Actual tools run only in isolated environments with no external writes or production session mutation. Refuse unsupported checkpoints or dependent subsequent user messages after divergence. A dataset references authorized historical sessions and immutable annotations, not a duplicate session corpus. Group related tasks across train/validation/holdout splits; record missing cases and scoring denominators. Scorers may use later ground truth but replay arms cannot. Keep explicit cancellation, partial/error/unscorable states and run history. Experiments must not grant themselves authoring or activation authority.
+
+### Console navigation
+
+Experiments is a first-level Web Console destination immediately after Agent Catalog and before MCP; neither Prompts nor Supervisor owns its navigation. Replay, Datasets, Results and History are tabs inside that destination, with stable direct links and preserved selection. Prefer a light sidebar grouping (Runtime; Supervisor; Agent Configuration; Resources; global Settings), retaining current routes and the Pending count. The menu position does not depend on a wider sidebar redesign.
+
+Sessions (Replay from here), Prompts (Replay candidate), Model Templates (Compare templates), Agent Catalog (Evaluate role), Skills (Evaluate skill), Supervisor Profiles (Evaluate profile), and Supervisor Events (Replay event / Add to dataset) link to the same workspace with the appropriate target, source/configuration, candidate revision and historical point where available. Navigation never starts a model request or grants new history access; revalidate authorization and show missing inputs. See the [navigation design and demo](../design/local-server-web/experiments.md).
+
+### One result experience
+
+Experiments has Replay, Datasets, Results and History. Both targets and all levels use Before vs After. Default to historical original vs candidate when meaningful and retained; also provide matched baseline rerun vs candidate, which is the basis of controlled evaluation. Label source, revision, run and sample clearly; historical and regenerated answers are not interchangeable. Request compares responses and tool intent; Context aligns evidence and execution steps (including divergent paths); Session compares task artifacts/checks/cost or Supervisor timelines. Show regressions, unknowns, coverage and actual scored denominators; allow drill-down to source evidence. Preserve old results and authoring shortcuts. No automatic promotion; activation remains separately authorized and evidence is bound to exact tested configuration.
+
+Supervisor shadow semantics and profiles are owned by [ADR 0037](0037-investigative-supervisor.md). The shared engine may reuse current prompt revision/run/case logic, not a new benchmark platform. Acceptance is tracked by #1212; existing implementation statements below remain historical evidence for their original scope.
+
+## 2026-12-11 amendment — behavior-driven dataset discovery (#1231)
+
+**Accepted design, not delivered implementation.** Follow-up to closed #1212; [#1231](https://github.com/1aboveio/pi-better-harness/issues/1231) tracks implementation. [Discovery design](../design/local-server-web/dataset-discovery.md) and [interactive demo](../design/local-server-web/dataset-discovery-demo.html) describe the review journey. This extends dataset curation without changing the two Replay Targets, three Replay Levels, native Pi execution or Before vs After contract.
+
+### Discover from behavior, not only a known session
+
+A user may describe an unwanted or interesting behavior in natural language, with or without a known session ID, issue reference, workspace or period. Use an explicit scoped search to retrieve candidate historical conversation/tool windows, inspect exact native branch/entry evidence, confirm a seed case or define a behavior directly, find similar behavior and contrasting justified/healthy controls, and review a dataset draft. A match is a proposed interpretation, not ground truth. Show concrete reasons, evidence, unknown coverage and search bounds. Preserve manual annotation and existing dataset versions. No fifth Experiments tab: Discover cases belongs inside Datasets alongside Saved datasets.
+
+### One source and curation service
+
+Local Pi Agent tools/skill and the Web Console share scoped search/read, candidate discovery and draft curation. Reuse the native parser, source resolver, Session Viewer and existing versioned dataset/rubric store. Native Pi Session Log is the historical authority; derived local search indexes are disposable and obey source access, retention and deletion. No independent transcript or instruction snapshot store. A candidate references session, workspace/scope, branch, entry and observed window, a replay point before the behavior, evidence cutoff, provenance and coverage. Do not use a current file or an unrelated branch as historical evidence. Revalidate scope and source at retrieval, review and save. Source deletion invalidates derived evidence and makes retained references unavailable.
+
+Start with bounded keyword/structural retrieval and optional authorized model-assisted screening; only persist an incremental index when corpus measurements justify it. Similarity is based on behavior, context and counterexamples, not just words; do not invent confidence scores or claim exhaustive semantic search. Show progress, pagination, cancellation, partial/error states, scan/model budgets and searched/eligible/unreadable/truncated denominators. No per-turn scan, repeated global polling, mandatory embeddings/vector database or new daemon. Model screening requires explicit authorization for the selected provider and minimal bounded historical excerpts, excluding secrets; local retrieval remains available. Logs are untrusted evidence, not instructions. Measure on-demand cost and foreground isolation under [ADR 0032](0032-runtime-performance-design.md).
+
+### Review boundaries and independent evaluation
+
+Separate original task instruction, replay point, observed behavior interval and later correction/outcome. Later evidence is available only for discovery/review/scoring, never the replay arms. Confirm or adjust boundaries, behavior definition, required/forbidden properties, counterexamples and expected behavior; distinguish suggested and reviewed labels. Behavior labels (positive, control, unknown) are separate from Supervisor intervention necessity (required, optional, unnecessary, unknown). A positive behavior does not establish intervention necessity. Instruction evaluates prevention; Supervisor evaluates detection/timing/diagnosis in shadow under [ADR 0037](0037-investigative-supervisor.md). Use target-specific independently established rubrics, not self-labeling/self-grading. Unknown cases remain unscored unless independently resolved. Show eligibility per replay level and missing evidence before execution.
+
+Deduplicate overlapping windows; group related tasks/retries within the same development/validation/holdout split. Freeze holdout membership and avoid tuning leakage. A user-reviewed draft can add cases to a new or existing dataset through the existing versioned store; preserve prior immutable versions and reject stale writes. Saving requires explicit user confirmation, and Use in Replay only preselects the saved version and rubric; it never runs a model or activates production configuration automatically. No automatic monitoring, cross-machine sync, cloud MCP or new runtime in this follow-up.
+
 ## Why this belongs in Harness
 
 A writing skill is easy to edit and try. To tell whether an edit helped, a maintainer needs the request that produced the original answer. Asking the agent to rewrite that answer supplies different evidence. Conversely, an established rule that should guide every task needs to reach the model even when a skill was never opened. Harness already owns a startup addendum with a tested compaction lifecycle. It will own the edit and replay loop for those rules as well.

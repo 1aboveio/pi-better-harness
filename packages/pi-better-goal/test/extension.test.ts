@@ -17,7 +17,7 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import extension, { goalArgumentCompletions, toolContext } from "./extension-fixture.js";
 import { goalPreferencesPath } from "../src/preferences.js";
 import type { PermissionHold } from "../src/permission-hold.js";
-import { bundledProducerSource, installedHarnessFixture, registeredProducerTools } from "./permission-producer-fixture.js";
+import { harnessProducerSource, installedHarnessFixture, registeredProducerTools } from "./permission-producer-fixture.js";
 import { invokeBeforeAgentStart } from "./before-agent-start.js";
 
 interface SessionEntry {
@@ -965,8 +965,8 @@ test("untrusted, malformed, foreground, and prose reports add no diagnostics", a
 test("trusted harness producers record diagnostics without gating continuation", async (t) => {
   const fixture = installedHarnessFixture();
   t.after(fixture.cleanup);
-  for (const source of [bundledProducerSource(fixture.installed), join(fixture.installed, "node_modules/pi-better-subagents/index.ts")]) {
-    await t.test(source.includes("extensions/") ? "bundled wrapper" : "standalone entry", async (subtest) => {
+  for (const source of [harnessProducerSource(fixture.installed), fixture.subagents]) {
+    await t.test(source === fixture.subagents ? "standalone entry" : "Harness wrapper", async (subtest) => {
       const registeredTools = await registeredProducerTools(source, fixture.root);
       subtest.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
       const h = createContinuationHarness(undefined, { registeredTools });
@@ -980,7 +980,7 @@ test("trusted harness producers record diagnostics without gating continuation",
         assert.deepEqual((await inspectPermissionHold(h)).blockers, fixtureBlockers());
       }
       await h.handlers.get("tool_result")?.({ toolName: "subagent_output", details: { permissionBlockersOmitted: 1 } }, h.ctx);
-      assert.equal((await inspectPermissionHold(h)).saturated, true, "bundled omission handling remains visible as incomplete observation");
+      assert.equal((await inspectPermissionHold(h)).saturated, true, "omitted reports remain visible as incomplete observation");
       await h.handlers.get("agent_start")?.({}, h.ctx);
       await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
       await h.handlers.get("agent_settled")?.({}, h.ctx);
@@ -1004,6 +1004,7 @@ test("forged or altered harness sources add no diagnostics", async (t) => {
     { name: "wrong wrapper path", path: "extensions/pretend-subagents/index.ts" },
     { name: "wrapper has executable suffix", body: `${body}\nthrow new Error("forged");` },
     { name: "generation-aware wrapper has altered source", body: `${retainedWrapper}\n// fixture alteration` },
+    { name: "current wrapper resolves the wrong version", body: retainedWrapper, targetVersion: "0.13.2", missingBundle: true },
     { name: "reexport only in prose", body: `// ${body}` },
     { name: "dynamic import", body: 'export default (await import("../../node_modules/pi-better-subagents/index.ts")).default;' },
     { name: "different target", body: 'export { default } from "../../node_modules/pi-better-subagents/other.ts";' },
@@ -1025,7 +1026,9 @@ test("forged or altered harness sources add no diagnostics", async (t) => {
         bundledDependencies: input.missingBundle ? [] : ["pi-better-subagents"],
       }));
       writeFileSync(source, input.body ?? body);
-      writeFileSync(join(root, "node_modules/pi-better-subagents/package.json"), JSON.stringify({ name: input.targetOwner ?? "pi-better-subagents" }));
+      writeFileSync(join(root, "node_modules/pi-better-subagents/package.json"), JSON.stringify({
+        name: input.targetOwner ?? "pi-better-subagents", version: input.targetVersion ?? "0.13.1",
+      }));
       if (!input.missingTarget) writeFileSync(join(root, "node_modules/pi-better-subagents/index.ts"), "export default function () {}\n");
       const h = createContinuationHarness(undefined, { producerPath: source });
       subtest.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));

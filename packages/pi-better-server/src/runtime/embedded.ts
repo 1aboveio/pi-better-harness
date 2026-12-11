@@ -367,7 +367,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
           if (action === "attach" && supervisorAvailable && command.events === true && result?.status === "attached") {
             const scope = recipient.eventScope(attachment);
             const settings = readSupervisorSettings(shared.agentDir);
-            if (settings?.scenarios.includes("stall-diagnosis") && (settings.sessionIds?.has(scope.sessionId) ?? true)) {
+            if (settings?.scenarios.some(scenario => scenario === "stall-diagnosis" || scenario === "outcome-recovery") &&
+                (settings.sessionIds?.has(scope.sessionId) ?? true)) {
               supervisorScopes.set(attachment, scope);
               void openSupervisor().then(runtime => runtime.work.start(), error => log(`Embedded Supervisor unavailable: ${String(error)}`));
             }

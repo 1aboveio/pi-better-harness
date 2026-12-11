@@ -6,6 +6,7 @@ import { SupervisorReviews, type SupervisorReviewOwner } from "./supervisor-revi
 import type { SupervisorWorkView } from "./supervisor-work.ts";
 
 export type SupervisorEventScope = { workspace: string; sessionId: string };
+export type SupervisorTargetLog = SupervisorEventScope & { branchId: string; entryId: string };
 export type SupervisorHistoryScope = SupervisorEventScope & { subjectId: string; branch?: string };
 export type SupervisorEventFilters = Partial<SupervisorEventScope> & { trigger?: string; result?: string };
 export type SupervisorEffectFeedback = { behavior: "observed" | "unchanged" | "unknown"; evidence?: string; at: number };
@@ -22,12 +23,14 @@ export type SupervisorInvestigation = {
     runId: string;
     attemptId: string;
     status: "running" | "accepted" | "invalid" | "stale" | "cancelled" | "unavailable";
+    targetLog?: SupervisorTargetLog;
+    investigationLog?: SupervisorEventScope;
     elapsedMs?: number;
     decision?: {
         disposition: "no-action" | "insufficient-evidence" | "escalate" | "propose-steering";
         summary: string;
         evidence: string[];
-        steering?: { text: string; expectedResult: string; verification: string; intervention?: "stall-diagnosis" | "scope-review" };
+        steering?: { text: string; expectedResult: string; verification: string; intervention?: "stall-diagnosis" | "scope-review" | "outcome-recovery" };
         followUp?: { earliestAt: number; reason: string; question: string; evidence: string[] };
     };
     evidence?: { id: string; source: string; target: string; toolCallId?: string; excerpt?: string; truncated?: boolean }[];
@@ -37,6 +40,7 @@ export type SupervisorObservation = {
     trigger: string;
     at: number;
     branch: string;
+    evidenceEntryId?: string;
     subjectId?: string;
     outcome: string;
     outcomeRevision: string;
@@ -44,6 +48,7 @@ export type SupervisorObservation = {
     settingsRevision: string;
     evidence: string;
     timing: string;
+    followUpScenario?: "outcome-recovery";
     gate: SupervisorGate;
     verificationPath?: string;
     repeatedAdvice?: boolean;
@@ -57,12 +62,15 @@ export type SupervisorObservation = {
 
 function event(row: Record<string, unknown>) {
     const { publishReview: _, ...observation } = columnJson<SupervisorObservation & { publishReview?: boolean }>(row, "observation_json")!;
+    const workspace = row.workspace as string;
+    const sessionId = row.session_id as string;
+    const entryId = observation.evidenceEntryId ?? observation.branch;
     return {
         ...observation,
         subjectId: observation.subjectId ?? observation.outcomeRevision,
         sequence: row.seq as number,
-        workspace: row.workspace as string,
-        sessionId: row.session_id as string,
+        workspace, sessionId,
+        targetLog: { workspace, sessionId, branchId: entryId, entryId } satisfies SupervisorTargetLog,
         diagnosis: row.diagnosis as string | null,
         requested: row.requested === 1,
         reviewId: row.review_id as string | null,
@@ -331,7 +339,7 @@ export class SupervisorEvents {
     private source(row: SupervisorEvent) {
         const owner: SupervisorReviewOwner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
         const scenario = row.trigger === "blocker-handoff" ? "unverified-handoff" :
-            row.trigger === "scope-review" || row.trigger === "commitment-followup" ? row.trigger : "stall-diagnosis";
+            row.trigger === "scope-review" || row.trigger === "commitment-followup" || row.trigger === "outcome-recovery" ? row.trigger : "stall-diagnosis";
         return { owner, scenario, subject: row.id, outcomeRevision: row.outcome,
             evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] },
             reason: row.trigger === "repeated-read" ? "Repeated-read stall" : `${row.trigger.charAt(0).toUpperCase()}${row.trigger.slice(1).replaceAll("-", " ")}` };

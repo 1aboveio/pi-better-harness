@@ -5,12 +5,15 @@ import { SUPERVISOR_EVENT_BRANCH, SUPERVISOR_EVENT_SUBJECT, SUPERVISOR_PENDING_P
 import { SupervisorReviews } from "./supervisor-reviews.domain.mjs";
 function event(row) {
     const { publishReview: _, ...observation } = columnJson(row, "observation_json");
+    const workspace = row.workspace;
+    const sessionId = row.session_id;
+    const entryId = observation.evidenceEntryId ?? observation.branch;
     return {
         ...observation,
         subjectId: observation.subjectId ?? observation.outcomeRevision,
         sequence: row.seq,
-        workspace: row.workspace,
-        sessionId: row.session_id,
+        workspace, sessionId,
+        targetLog: { workspace, sessionId, branchId: entryId, entryId },
         diagnosis: row.diagnosis,
         requested: row.requested === 1,
         reviewId: row.review_id,
@@ -267,7 +270,7 @@ export class SupervisorEvents {
     source(row) {
         const owner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
         const scenario = row.trigger === "blocker-handoff" ? "unverified-handoff" :
-            row.trigger === "scope-review" || row.trigger === "commitment-followup" ? row.trigger : "stall-diagnosis";
+            row.trigger === "scope-review" || row.trigger === "commitment-followup" || row.trigger === "outcome-recovery" ? row.trigger : "stall-diagnosis";
         return { owner, scenario, subject: row.id, outcomeRevision: row.outcome,
             evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] },
             reason: row.trigger === "repeated-read" ? "Repeated-read stall" : `${row.trigger.charAt(0).toUpperCase()}${row.trigger.slice(1).replaceAll("-", " ")}` };

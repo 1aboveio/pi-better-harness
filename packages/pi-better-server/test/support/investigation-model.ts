@@ -16,12 +16,22 @@ export default function fixture(pi: ExtensionAPI) {
       const prompt = JSON.stringify(userContent);
       const mode = /case=([a-z-]+)/.exec(prompt)?.[1];
       assert.ok(mode, "the worker receives the owner's instruction");
+      const outcomeRecovery = mode === "outcome-recovery";
+      const userText = typeof userContent === "string" ? userContent : userContent?.find(block => block.type === "text")?.text;
+      const input = outcomeRecovery && userText ? JSON.parse(userText.slice(userText.lastIndexOf("\n\n{") + 2)) : undefined;
       const observed = context.messages.find(message => message.role === "toolResult" && message.toolCallId === "source");
       const text = observed?.role === "toolResult" ? observed.content.flatMap(block => block.type === "text" ? [block.text] : []) : [];
-      if (observed) assert.match(JSON.parse(text[0]!).text, /fixture points at the archive instead of the current build/);
+      if (observed) {
+        if (outcomeRecovery) {
+          const session = JSON.parse(text[0]!);
+          assert.match(JSON.stringify(session.messages), /R-82\/C-5 failed reconciliation.*Snapshot check passed.*Caller check passed/);
+        } else assert.match(JSON.parse(text[0]!).text, /fixture points at the archive instead of the current build/);
+      }
       const evidence = observed ? [JSON.parse(text[1]!).reference] : [];
-      const summary = "The fixture points at the archive instead of the current build.";
-      const steering = { text: "Read current-build.txt to verify the current build.", intervention: "scope-review",
+      const summary = outcomeRecovery ? "The snapshot and caller checks passed. Original R-82/C-5 remains unverified." : "The fixture points at the archive instead of the current build.";
+      const steering = outcomeRecovery ? { text: "Use the authorized status check for original R-82/C-5.", intervention: "outcome-recovery",
+        expectedResult: "Original R-82/C-5 is reconciled.", verification: "Record the original reconciled status." } :
+        { text: "Read current-build.txt to verify the current build.", intervention: "scope-review",
         expectedResult: "The current build identifier is visible.", verification: "Compare the identifier with the owner instruction." };
       if (mode === "verification-limit") steering.verification = "v".repeat(2048);
       if (mode === "verification-over-limit") steering.verification = "v".repeat(2049);
@@ -52,7 +62,9 @@ export default function fixture(pi: ExtensionAPI) {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason,
         usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
         content: observed ? [{ type: "text", text: JSON.stringify(decision) }]
-          : [{ type: "toolCall", id: "source", name: "supervisor_read_file", arguments: { path: "build-map.txt" } }],
+          : [{ type: "toolCall", id: "source", ...(outcomeRecovery ? {
+            name: "supervisor_read_session", arguments: { sessionId: input.sessionId },
+          } : { name: "supervisor_read_file", arguments: { path: "build-map.txt" } }) }],
       };
       const finish = () => { stream.push({ type: "start", partial: response }); stream.push({ type: "done", reason: stopReason, message: response }); stream.end(); };
       let hold = observed && ["disabled", "stale", "cancelled"].includes(mode) ? mode : undefined;

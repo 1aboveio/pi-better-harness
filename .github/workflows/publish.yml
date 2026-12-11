@@ -131,12 +131,6 @@ jobs:
           npm pack "pi-better-harness@$BASE" --registry=https://registry.npmjs.org/ --ignore-scripts --pack-destination "$base_dir"
           tar -xzf "$base_dir/pi-better-harness-$BASE.tgz" -C "$base_dir"
           diff -u <(jq -S 'del(.version, .pi.video)' "$base_dir/package/package.json") <(jq -S 'del(.version, .pi.video)' "$WORKSPACE/package.json")
-          mkdir -p "$WORKSPACE/node_modules"
-          for component in "$base_dir/package/node_modules/"*; do
-            destination="$WORKSPACE/node_modules/$(basename "$component")"
-            rm -rf "$destination"
-            cp -a "$component" "$destination"
-          done
           node scripts/generate-harness-changelog.mjs
           cp "$WORKSPACE/README.md" "$WORKSPACE/CHANGELOG.md" "$WORKSPACE/package.json" "$base_dir/package/"
           archive="$candidate_dir/pi-better-harness-docs.tgz"
@@ -177,16 +171,7 @@ jobs:
             'length == 1 and .[0].name == $package and .[0].version == $version' /tmp/package-pack.json
           case "$PACKAGE" in
             pi-better-background-tasks)
-              check_pack_file /tmp/package-pack.json src/shared-navigator.ts
-              check_pack_file /tmp/package-pack.json src/shared-sandbox-core.ts
-              check_pack_file /tmp/package-pack.json src/shared-sandbox-diagnostics.ts
-              check_pack_file /tmp/package-pack.json src/shared-failure-observations.ts
-              check_pack_file /tmp/package-pack.json src/shared-callback-batcher.ts
-              check_pack_file /tmp/package-pack.json src/shared-execution-policy.ts
-              check_pack_file /tmp/package-pack.json src/shared-operation-coordinator/index.ts
-              check_pack_file /tmp/package-pack.json src/observed-waits.ts
-              check_pack_file /tmp/package-pack.json src/supervisor/generated/runner.mjs
-              check_pack_file /tmp/package-pack.json src/supervisor/generated/store.mjs
+              node scripts/verify-runtime-pack.mjs /tmp/package-pack.json "$PACKAGE"
               check_pack_file /tmp/package-pack.json src/shared-log-utils.compact.mjs
               check_pack_file /tmp/package-pack.json src/shared-log-utils.compact.d.mts
               ;;
@@ -206,23 +191,8 @@ jobs:
               check_pack_file /tmp/package-pack.json src/index.ts
               check_pack_file /tmp/package-pack.json src/shared-ssh-core/index.ts
               ;;
-            pi-better-subagents)
-              check_pack_file /tmp/package-pack.json shared-navigator.ts
-              check_pack_file /tmp/package-pack.json shared-sandbox-core.ts
-              check_pack_file /tmp/package-pack.json shared-sandbox-diagnostics.ts
-              check_pack_file /tmp/package-pack.json shared-task-sandbox.ts
-              check_pack_file /tmp/package-pack.json shared-task-files.ts
-              check_pack_file /tmp/package-pack.json shared-task-exec.ts
-              check_pack_file /tmp/package-pack.json shared-task-application.ts
-              check_pack_file /tmp/package-pack.json task-runtime.mjs
-              check_pack_file /tmp/package-pack.json task-guard.ts
-              check_pack_file /tmp/package-pack.json task-policy.ts
-              check_pack_file /tmp/package-pack.json shared-failure-observations.ts
-              check_pack_file /tmp/package-pack.json shared-callback-batcher.ts
-              check_pack_file /tmp/package-pack.json shared-execution-policy.ts
-              check_pack_file /tmp/package-pack.json shared-operation-coordinator/index.ts
-              check_pack_file /tmp/package-pack.json child-operations.ts
-              check_pack_file /tmp/package-pack.json worker-waits.ts
+            pi-better-subagents|pi-better-harness)
+              node scripts/verify-runtime-pack.mjs /tmp/package-pack.json "$PACKAGE"
               ;;
             pi-better-goal)
               check_pack_file /tmp/package-pack.json src/index.ts
@@ -251,99 +221,6 @@ jobs:
               check_pack_file /tmp/package-pack.json scripts/private-runtime/installer.ts
               check_pack_file /tmp/package-pack.json scripts/private-runtime/package.json
               check_pack_file /tmp/package-pack.json scripts/private-runtime/package-lock.json
-              ;;
-            pi-better-harness)
-              for required in \
-                bin/pi-better-harness.mjs \
-                lib/cli.mjs \
-                extensions/sandbox/index.ts \
-                extensions/subagents/index.ts \
-                extensions/background-tasks/index.ts \
-                extensions/ssh/index.ts \
-                extensions/server/remote.ts \
-                extensions/server/detach.ts \
-                bin/pi-remote.mjs \
-                extensions/goal/index.ts \
-                extensions/task-context/index.ts \
-                extensions/project-context/index.ts \
-                extensions/worktree-context.ts \
-                extensions/minimal-output/index.ts \
-                extensions/tool-call-guard/index.ts \
-                extensions/tool-call-guard/waits.ts \
-                extensions/recap/index.ts \
-                extensions/supervisor/index.ts \
-                extensions/harness-server/index.ts \
-                node_modules/pi-better-subagents/supervisor-client.mjs \
-                extensions/recap/summary.ts \
-                extensions/settings/index.ts \
-                extensions/runtime-doctor/index.ts \
-                bin/pi-better-doctor.mjs \
-                lib/runtime-doctor.mjs \
-                extensions/harness-instructions/index.ts \
-                extensions/harness-instructions/AGENTS.md \
-                extensions/harness-instructions/modules/communication.md \
-                extensions/harness-instructions/modules/decisions.md \
-                extensions/harness-instructions/modules/engineering.md \
-                extensions/harness-instructions/modules/ownership.md \
-                extensions/harness-instructions/modules/verification.md \
-                extensions/harness-instructions/modules/collaboration.md \
-                extensions/execution-policy.ts \
-                node_modules/pi-better-subagents/index.ts \
-                node_modules/pi-better-subagents/shared-sandbox-core.ts \
-                node_modules/pi-better-subagents/shared-sandbox-diagnostics.ts \
-                node_modules/pi-better-subagents/shared-task-sandbox.ts \
-                node_modules/pi-better-subagents/shared-task-files.ts \
-                node_modules/pi-better-subagents/shared-task-exec.ts \
-                node_modules/pi-better-subagents/shared-task-application.ts \
-                node_modules/pi-better-subagents/task-runtime.mjs \
-                node_modules/pi-better-subagents/task-guard.ts \
-                node_modules/pi-better-subagents/task-policy.ts \
-                node_modules/pi-better-subagents/shared-failure-observations.ts \
-                node_modules/pi-better-subagents/shared-callback-batcher.ts \
-                node_modules/pi-better-subagents/shared-execution-policy.ts \
-                node_modules/pi-better-subagents/shared-worktree-context.ts \
-                node_modules/pi-better-subagents/shared-operation-coordinator/index.ts \
-                node_modules/pi-better-subagents/child-operations.ts \
-                node_modules/pi-better-subagents/worker-waits.ts \
-                node_modules/pi-better-background-tasks/src/index.ts \
-                node_modules/pi-better-background-tasks/src/shared-sandbox-core.ts \
-                node_modules/pi-better-background-tasks/src/shared-sandbox-diagnostics.ts \
-                node_modules/pi-better-background-tasks/src/shared-failure-observations.ts \
-                node_modules/pi-better-background-tasks/src/shared-callback-batcher.ts \
-                node_modules/pi-better-background-tasks/src/shared-execution-policy.ts \
-                node_modules/pi-better-background-tasks/src/shared-operation-coordinator/index.ts \
-                node_modules/pi-better-background-tasks/src/observed-waits.ts \
-                node_modules/pi-better-background-tasks/src/supervisor/generated/runner.mjs \
-                node_modules/pi-better-background-tasks/src/supervisor/generated/store.mjs
-              do
-                check_pack_file /tmp/package-pack.json "$required"
-              done
-              # Presence is not version: a stale staged component would ship a bundle that
-              # declares one version and carries another. Compare the Harness manifest and the
-              # packed tree against each workspace manifest.
-              # JavaScript template literals must reach Node without shell expansion.
-              # shellcheck disable=SC2016
-              node -e '
-                const { readFileSync } = require("node:fs");
-                const harness = JSON.parse(readFileSync("packages/pi-better-harness/package.json", "utf8"));
-                for (const name of harness.bundledDependencies) {
-                  const workspace = JSON.parse(readFileSync(`packages/${name}/package.json`, "utf8")).version;
-                  const declared = harness.dependencies?.[name];
-                  if (declared !== workspace) {
-                    throw new Error(`${name}: Harness declares ${declared}, workspace is ${workspace}`);
-                  }
-                  let staged;
-                  try {
-                    staged = JSON.parse(readFileSync(`packages/pi-better-harness/node_modules/${name}/package.json`, "utf8")).version;
-                  } catch {
-                    throw new Error(`${name}: not staged into packages/pi-better-harness/node_modules`);
-                  }
-                  if (staged !== workspace) {
-                    throw new Error(`${name}: staged ${staged} is not the workspace ${workspace}`);
-                  }
-                }
-                console.log("bundled component versions match their workspaces");
-              '
               ;;
           esac
           echo "RELEASE_TARBALL=$tarball" >> "$GITHUB_ENV"

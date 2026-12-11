@@ -11,7 +11,18 @@ import { codexTemplateCatalog, readCodexTemplate } from "./codex-model-prompt.mj
 import { evaluateSessions, sessionSelection } from "./prompt-sessions.mjs";
 import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
 
-async function listen(dispatch, ui = false, agentDir) {
+async function readJson(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 8 * 1024 * 1024) throw Error("Request exceeds 8 MiB");
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks));
+}
+
+async function listen(dispatch, ui = false, agentDir, standaloneCatalog = false) {
   if (!webUiEnabled()) throw Error(webUiDisabledMessage);
   const token = randomBytes(32).toString("hex");
   let origin;
@@ -30,6 +41,10 @@ async function listen(dispatch, ui = false, agentDir) {
       "/prompts/edit":["prompt.html","text/html"], "/prompts/replay":["prompt.html","text/html"],
       "/prompts/templates":["prompt.html","text/html"],
       "/console.js":["console-ui.mjs","text/javascript"],
+      "/experiments-ui.mjs":["experiments-ui.mjs","text/javascript"],
+      "/experiments-result.mjs":["experiments-result.mjs","text/javascript"],
+      "/discovery-ui.mjs":["discovery-ui.mjs","text/javascript"],
+      "/dataset-draft-ui.mjs":["dataset-draft-ui.mjs","text/javascript"],
       "/console-shell.mjs":["console-shell.mjs","text/javascript"],
       "/supervisor-ui.mjs":["supervisor-ui.mjs","text/javascript"],
       "/local-session-ui.mjs":["local-session-ui.mjs","text/javascript"],
@@ -42,7 +57,7 @@ async function listen(dispatch, ui = false, agentDir) {
       "/markdown.mjs":[import.meta.resolve("marked"),"text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
     const pathname = req.url.split("?")[0];
-    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor(?:\/(?:settings|events|pending))?|catalog|skills|tools|mcp|settings)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
+    const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor(?:\/(?:settings|events|pending|profiles))?|experiments(?:\/(?:replay|datasets|results|history))?|catalog|skills|tools|mcp|settings)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
     if (ui && req.method === "GET" && page && Array.isArray(page)) {
       const [file, type] = page;
       try {
@@ -62,23 +77,27 @@ async function listen(dispatch, ui = false, agentDir) {
       }
       return;
     }
-    if (req.method !== "POST" || req.url !== "/api" || req.headers.authorization !== "Bearer " + token ||
-        req.headers.origin !== origin || req.headers["content-type"] !== "application/json") {
+    const roleDefaults = standaloneCatalog && req.url === "/api/role-defaults";
+    const readDefaults = roleDefaults && req.method === "GET";
+    const saveDefaults = roleDefaults && req.method === "PUT";
+    const actionRequest = req.method === "POST" && req.url === "/api";
+    // Same-origin GET may omit Origin. Mutations still require it.
+    const allowedOrigin = req.headers.origin === origin || (readDefaults && req.headers.origin === undefined);
+    if ((!readDefaults && !saveDefaults && !actionRequest) || req.headers.authorization !== "Bearer " + token ||
+        !allowedOrigin || (!readDefaults && req.headers["content-type"] !== "application/json")) {
       res.writeHead(403).end(); return;
     }
     try {
-      const chunks = [];
-      let size = 0;
-      for await (const chunk of req) {
-        size += chunk.length;
-        if (size > 8 * 1024 * 1024) throw Error("Request exceeds 8 MiB");
-        chunks.push(chunk);
-      }
-      const args = JSON.parse(Buffer.concat(chunks));
-      const result = await dispatch(args);
+      const args = readDefaults ? undefined : await readJson(req);
+      let result;
+      if (roleDefaults) {
+        const catalog = await import("./console-catalog.mjs");
+        result = readDefaults ? await catalog.readRoleDefaults(agentDir) : await catalog.saveRoleDefaults(agentDir, args);
+      } else result = await dispatch(args);
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ result }));
     } catch (e) {
-      res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: e.message }));
+      const status = saveDefaults && e.message.startsWith("catalog-conflict:") ? 409 : 400;
+      res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: e.message }));
     }
   });
   await new Promise((ok, fail) => server.once("error", fail).listen(0, "127.0.0.1", ok));
@@ -109,10 +128,20 @@ function connections(dir, id) {
     catch (e) { if (e.code !== "ENOENT") throw e; return []; }
   });
 }
-export async function startPromptWeb(dir, catalogContext, promptConnection) {
+export async function startPromptWeb(dir, catalogContext, promptConnection, experimentPorts) {
   const inventory = hostInventories(dir);
   const authenticate = mcpAuthenticator(dir);
-  return listen(async args => {
+  let experiments;
+  const web = await listen(async args => {
+    if (args.action === "experiments") {
+      const eventRequest = async (op, fields) => {
+        const { consoleDaemon } = await import("./console-daemon.mjs");
+        return consoleDaemon(dir, {action:"supervisor_reviews", op, ...fields});
+      };
+      experiments ??= import("./console-experiments.mjs").then(({createConsoleExperiments}) =>
+        createConsoleExperiments(dir, {inventory, eventRequest, ...experimentPorts}));
+      return (await experiments).dispatch(args);
+    }
     if (args.action === "supervisor_settings" || args.action === "supervisor_catalog") {
       const { supervisorSettingsAction } = await import("./console-supervisor-settings.mjs");
       return supervisorSettingsAction(dir, args);
@@ -120,7 +149,7 @@ export async function startPromptWeb(dir, catalogContext, promptConnection) {
     if (args.action === "mcp_authenticate") return authenticate(args.server);
     if (args.action === "save_personal_defaults" || (args.action === "host_inventory" && args.inventory === "catalog")) {
       const ctx = catalogContext?.();
-      if (ctx) {
+      if (ctx || (!catalogContext && args.action === "host_inventory")) {
         const { personalCatalogEditor, savePersonalDefaults } = await import("./console-catalog.mjs");
         return args.action === "save_personal_defaults" ? savePersonalDefaults(dir, ctx, args) : personalCatalogEditor(dir, ctx);
       }
@@ -203,7 +232,8 @@ export async function startPromptWeb(dir, catalogContext, promptConnection) {
       catch (e) { problem = e.message; session = null; }
     }
     return { ...await managerAction(dir, args, session), agentDir: dir, problem, connections: list.map(({ id, name }) => ({ id, name })) };
-  }, true, dir);
+  }, true, dir, !catalogContext);
+  return { ...web, close() { experiments?.then(service => service.close(), () => {}); web.close(); } };
 }
 
 export function openConsolePage(web, path, stdout) {

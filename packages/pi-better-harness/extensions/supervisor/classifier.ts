@@ -13,7 +13,7 @@ type DecisionResult = {
 };
 
 // The supported Pi range includes versions before modelRegistry.classify.
-type DecisionRegistry = {
+export type DecisionRegistry = {
   findOfType?(type: "classifier", provider: string, model: string): object | undefined;
   classify?(model: object, context: { state: Evidence; questions: {
     gate: { type: "choice"; instructions: string; criteria: { skip: string; review: string } };
@@ -35,7 +35,7 @@ export class SupervisorClassifier {
 
   constructor(private readonly timeoutMs = 3000, private readonly now = Date.now) {}
 
-  async gate(registry: ExtensionContext["modelRegistry"], mode: ClassifierMode, modelId: string, evidence: Evidence,
+  async gate(registry: ExtensionContext["modelRegistry"] | DecisionRegistry | undefined, mode: ClassifierMode, modelId: string, evidence: Evidence,
     rule: SupervisorGate, signal: AbortSignal, admit: (signal: AbortSignal) => Promise<(() => Promise<void>) | undefined>): Promise<SupervisorGate> {
     if (mode === "Rule") return { ...rule, mode };
     const source = modelId || "Pi classifier";

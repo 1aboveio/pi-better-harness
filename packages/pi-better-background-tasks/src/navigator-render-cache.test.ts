@@ -19,6 +19,47 @@ afterEach(() => {
 const navigatorState = () => (globalThis as any)[Symbol.for("pi-better-harness.navigator.state")];
 
 describe("background-work navigator projection cache", () => {
+  it.each([1, 16])("delivers one connection change only to its navigator with %i unrelated sessions", (unrelated) => {
+    const ui = { setStatus() {}, setWidget() {}, setEditorComponent() {} };
+    const ctx = {
+      cwd: "/fixture/workspace", mode: "tui", hasUI: true, ui,
+      sessionManager: { getSessionId: () => "owner-session" },
+    } as unknown as ExtensionContext;
+    const navigator = createBackgroundTasksNavigator();
+    navigator.ensureBackgroundTasksNavigator(ctx);
+    cleanups.push(navigator.clearBackgroundTasksNavigatorSession);
+    let notifications = 0;
+    let reads = 0;
+    let changed: (() => void) | undefined;
+    let status = "waiting for login";
+    const provider = {
+      id: "fixture-ssh", label: "Background Tasks", priority: 21, visibleCount: () => 1,
+      listRows() {
+        reads++;
+        return [{ id: "ssh-1", providerId: "fixture-ssh", status, statusTone: "running" as const,
+          kind: "ssh connection", elapsed: "", primary: status, sortStartedAt: 1 }];
+      },
+      detail: () => null,
+      armCloseLabel: () => "x again to disconnect",
+      close: (id: string) => ({ id, providerId: "fixture-ssh", action: "requested" }),
+      onVisibleChanged(notify: () => void) {
+        changed = () => { notifications++; notify(); };
+        return () => { changed = undefined; };
+      },
+    };
+    expect(navigator.registerSessionProvider(ctx, provider)).toBeTypeOf("function");
+    for (let index = 0; index < unrelated; index++) {
+      const foreign = { ...ctx, sessionManager: { getSessionId: () => `foreign-${index}` } } as ExtensionContext;
+      expect(navigator.registerSessionProvider(foreign, provider)).toBeUndefined();
+    }
+    reads = 0;
+    status = "connected";
+    changed!();
+    expect(notifications).toBe(1);
+    expect(reads).toBe(1);
+    expect(navigatorState().mainListRows).toMatchObject([{ id: "ssh-1", status: "connected" }]);
+  });
+
   it("reuses unchanged durable rows across panel redraws without reading unrelated history", async () => {
     const root = mkdtempSync(join(tmpdir(), "navigator-render-cache-"));
     const events = new EventEmitter();

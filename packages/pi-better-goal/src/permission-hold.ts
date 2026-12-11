@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
+import { basename, dirname, join } from "node:path";
 import { isPermissionBlocker, permissionBlockerKey, type PermissionBlocker } from "./shared-permission-blocker.js";
 import { EXTENSION_NAME } from "./types.js";
 
@@ -19,6 +20,10 @@ export const MAX_PERMISSION_RECORDS = 128;
 const RETAINED_SUBAGENT_WRAPPERS = new Set([
   "23ce692833e895663ed6a959d4e1487c69860b40ae80494dbdfed30b1a9301fe",
   "ea856c55f9b1142bea01e9ad143d305aa4233e2102c56d1b300d6cdff4e1fcc8",
+]);
+const PINNED_SUBAGENT_WRAPPERS = new Set([
+  "ff4da3c016eb1ef31f81465ad442468d370aa336ecbe5ca264637480f815b256",
+  "21e617801fa3068070229b4e57e0eb638fdf016edb73bb2039e5b4e4ed0b4abb",
 ]);
 
 export type PermissionRecord =
@@ -109,15 +114,25 @@ export function isParentBlockerProducer(pi: ExtensionAPI, toolName: string): boo
     const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
       pi?: { extensions?: unknown }; dependencies?: Record<string, unknown>; bundledDependencies?: unknown;
     };
+    const pinnedVersion = manifest.dependencies?.["pi-better-subagents"];
     if (!Array.isArray(manifest.pi?.extensions) || !manifest.pi.extensions.includes("extensions/subagents/index.ts") ||
-        typeof manifest.dependencies?.["pi-better-subagents"] !== "string" ||
-        !Array.isArray(manifest.bundledDependencies) || !manifest.bundledDependencies.includes("pi-better-subagents")) return false;
+        typeof pinnedVersion !== "string") return false;
     // The SDK attributes tools to the loaded wrapper. Require known shipped source.
     const wrapper = readFileSync(path, "utf8").trim();
     const digest = createHash("sha256").update(wrapper.replaceAll("\r\n", "\n")).digest("hex");
+    const nested = join(root, "node_modules", "pi-better-subagents", "index.ts");
+    if (PINNED_SUBAGENT_WRAPPERS.has(digest)) {
+      const entry = realpathSync(createRequire(join(root, "package.json")).resolve("pi-better-subagents/index.ts"));
+      const npm = dirname(root);
+      const isHoisted = basename(npm) === "node_modules" && entry === join(npm, "pi-better-subagents", "index.ts");
+      if ((entry !== nested && !isHoisted) || !isSubagentEntry(entry)) return false;
+      const component = JSON.parse(readFileSync(join(dirname(entry), "package.json"), "utf8")) as { version?: unknown };
+      return component.version === pinnedVersion;
+    }
+    if (!Array.isArray(manifest.bundledDependencies) || !manifest.bundledDependencies.includes("pi-better-subagents")) return false;
     if (wrapper !== 'export { default } from "../../node_modules/pi-better-subagents/index.ts";' &&
         !RETAINED_SUBAGENT_WRAPPERS.has(digest)) return false;
-    return isSubagentEntry(realpathSync(join(root, "node_modules/pi-better-subagents/index.ts")));
+    return isSubagentEntry(realpathSync(nested));
   } catch {
     return false;
   }

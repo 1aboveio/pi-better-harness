@@ -22,7 +22,7 @@ test("each targeted stage proves its own ordered live prerequisites", () => {
   for (const name of targetedStages) {
     const run = stageRun(name);
     assert.throws(() => run.finish());
-    for (const phase of plans[name]) {
+    for (const phase of plans[name]!) {
       assert.ok(run.needs(phase));
       run.mark(phase);
     }
@@ -95,7 +95,7 @@ test("a fresh guest admits only the exact approved controller receipts", async (
     const source = join(directory, "source.json");
     receipt.sourceSha256 = await hashFile(source, { stage: receipt.stage, fixtureRevision: fixture, candidateRevision: candidate, inputs });
     verifyCaptureSource(source, receipt.sourceSha256, receipt.attempt, receipt.stage, inputs);
-    const result = stageResultRow(receipt.stage, rowAttempt, receipt.sourceSha256, plans[receipt.stage].map(phase => ({ phase })));
+    const result = stageResultRow(receipt.stage, rowAttempt, receipt.sourceSha256, plans[receipt.stage]!.map(phase => ({ phase })));
     const prefix = "ordinary-untrusted\t2040-01-01T00:00:00.000Z\t";
     const failure = failed ? `${prefix}PI_EMBEDDED_FAILURE\tlaunch-A\tERR_ASSERTION\tunknown\n` : "";
     await writeFile(join(directory, "embedded-stage.tsv"), `${failure}${prefix}${result}\n`);
@@ -116,7 +116,8 @@ test("a fresh guest admits only the exact approved controller receipts", async (
       assert.throws(() => requireTargetedPasses(changed, path, reapproved), /Protected stage source inputs differ/);
     }
     await publish();
-    const first = receipts[0];
+    const [first, second] = receipts;
+    assert.ok(first && second);
     await writeFile(join(root, `${first.attempt}.terminal.json`), JSON.stringify({ ...first, exitCode: 1 }));
     assert.throws(() => requireTargetedPasses(inputs, path, digest), /checksum mismatch/);
     for (const failure of [{ exitCode: 1 }, { status: "timeout" }, { cleanup: { ...cleanup, holdsClosed: false } },
@@ -128,7 +129,7 @@ test("a fresh guest admits only the exact approved controller receipts", async (
     receipts[0] = first;
     const wrongStage = await publish("ownership");
     assert.throws(() => requireTargetedPasses(inputs, path, wrongStage), /Controller stage mismatch/);
-    await packExport(first, receipts[1].attempt);
+    await packExport(first, second.attempt);
     const wrongAttempt = await publish();
     assert.throws(() => requireTargetedPasses(inputs, path, wrongAttempt), /Protected checkpoint evidence differs/);
     await packExport(first, first.attempt, true);
@@ -170,8 +171,8 @@ test("identity evidence preserves full paths and distinguishes absent, inaccessi
     { ProcessId: 2, ParentProcessId: 4, ExecutablePath: "D:\\node\\node.exe" }, { ProcessId: 3 }];
   const output = [1, 2, 3, 4].map(pid => executableIdentity("writer", pid, expected, rows, resolve));
   assert.deepEqual(output.map(row => row.status), ["match", "mismatch", "inaccessible", "missing"]);
-  assert.equal(output[1].expected, expected);
-  assert.equal(output[1].actual, "D:\\node\\node.exe");
+  assert.equal(output[1]?.expected, expected);
+  assert.equal(output[1]?.actual, "D:\\node\\node.exe");
   const fullPath = `D:\\${"long-folder\\".repeat(40)}node.exe`;
   assert.equal(executableIdentity("B", 2, expected, [{ ProcessId: 2, ExecutablePath: fullPath }], resolve).actual, fullPath);
   assert.equal(executableIdentity("B", 2, expected, undefined, resolve).status, "inaccessible");

@@ -65,7 +65,9 @@ async function workerProvider(pi) {
       contextWindow: 16000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
     streamSimple(model) {
       const extension = realpathSync(process.argv.find(arg => basename(arg) === "child-ownership.ts"));
-      const root = join(dirname(extension), "../..");
+      const componentModules = dirname(dirname(extension));
+      const enclosingPackage = dirname(componentModules);
+      const root = basename(enclosingPackage) === "pi-better-harness" ? enclosingPackage : join(componentModules, "pi-better-harness");
       const lease = fstatSync(4, { bigint: true });
       if (process.platform === "win32") {
         const expected = lstatSync(join(root, "../..", "lease-v1"), { bigint: true });
@@ -151,10 +153,10 @@ export default async function probe(pi) {
           process.send({ status: result.details?.status, text: result.content[0]?.text });
         } else if (action === "background-supervisor-control") {
           // Separate lifetime control for a runner allowed to outlive Pi.
-          const { retainWindowsInstalledGeneration } = await load(join(paths.root, "extensions/runtime-generation/generation.ts"));
+          const { resolveRetainedDependency, retainWindowsInstalledGeneration } = await load(join(paths.root, "extensions/runtime-generation/generation.ts"));
           const generation = await retainWindowsInstalledGeneration(agent, harnessAt(agent));
           assert.equal(generation.root, paths.root);
-          const { createLocalSupervisor } = await load(join(paths.root, "node_modules/pi-better-background-tasks/src/supervisor/supervisor.ts"));
+          const { createLocalSupervisor } = await load(resolveRetainedDependency(paths.root, "pi-better-background-tasks/src/supervisor/supervisor.ts"));
           const supervisor = createLocalSupervisor({ directory: join(ctx.cwd, "supervisor"), generationLease: generation.leaseFd });
           const result = await supervisor.start({ token: "generation-retention", cwd: ctx.cwd, timeoutSeconds: 150,
             argv: [process.execPath, "-e", waitForFile, join(ctx.cwd, "release-runner"), join(paths.root, "package.json")] });
@@ -240,9 +242,8 @@ function installGenerationA(agent, npm, packs, env) {
   mkdirSync(agent, { recursive: true });
   agent = realpathSync(agent);
   const npmRoot = join(agent, "npm"), localPacks = join(agent, "packs");
-  // Pi uses the host SDK. Harness already bundles Subagents and Background.
-  // Only the two npm inputs for this closure need to be reified in the agent.
-  const local = ["pi-better-harness", "pi-better-server"].map(name => {
+  // Pi uses the host SDK. Install the matching local tarballs for the owned runtime dependencies.
+  const local = ["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents"].map(name => {
     const candidates = packs.filter(pack => basename(pack).startsWith(name + "-") && pack.endsWith(".tgz"));
     assert.equal(candidates.length, 1, `Expected one candidate tarball for ${name}`);
     const source = candidates[0];
@@ -307,6 +308,18 @@ async function runEmbedded(root, npm, packs, options) {
   const updateFixture = randomUUID();
   const artifacts = [];
   const candidate = {}, next = {}, serverIdentities = {}, integrity = {};
+  const components = ["pi-better-background-tasks", "pi-better-subagents"];
+  const packsFor = (files, packageName) => files.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
+  const harnessManifest = files => {
+    const matches = packsFor(files, name);
+    assert.equal(matches.length, 1, `Expected one exact tarball for ${name}`);
+    return JSON.parse(execFileSync(tar, ["-xOf", matches[0], "package/package.json"], { windowsHide: true, timeout: 30000 }));
+  };
+  const harnessA = harnessManifest(packs);
+  const harnessB = nextPacks ? harnessManifest(nextPacks) : harnessA;
+  const bundled = (harness, component) => harness.bundledDependencies?.includes(component);
+  const externalA = components.filter(component => !bundled(harnessA, component));
+  const externalB = components.filter(component => !bundled(harnessB, component));
   function record(file, manifest) {
     const bytes = readFileSync(file);
     const digest = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
@@ -314,30 +327,44 @@ async function runEmbedded(root, npm, packs, options) {
     artifacts.push({ manifest, bytes, digest, path: `/${manifest.name}/-/${basename(file)}` });
   }
   const serverIdentity = path => createHash("sha256").update(readFileSync(path)).digest("hex");
-  for (const packageName of [server, name]) {
-    const matches = packs.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
-    assert.equal(matches.length, 1, `Expected one exact A tarball for ${packageName}`);
+  for (const packageName of [server, ...components.filter(component => externalA.includes(component) || externalB.includes(component)), name]) {
+    const needsA = !components.includes(packageName) || externalA.includes(packageName);
+    const needsB = !components.includes(packageName) || externalB.includes(packageName);
     const stage = join(root, `pack-${packageName}`);
-    mkdirSync(stage);
-    execFileSync(tar, ["-xf", matches[0], "--strip-components=1", "-C", stage], { windowsHide: true });
-    const manifestPath = join(stage, "package.json"), original = json(manifestPath);
-    assert.equal(original.name, packageName);
-    record(matches[0], original);
-    candidate[packageName] = original.version;
-    if (packageName === server) serverIdentities[original.version] = serverIdentity(join(stage, "src", "version.ts"));
+    const manifestPath = join(stage, "package.json");
+    let original;
+    if (needsA) {
+      const matches = packsFor(packs, packageName);
+      assert.equal(matches.length, 1, `Expected one exact A tarball for ${packageName}`);
+      mkdirSync(stage);
+      execFileSync(tar, ["-xf", matches[0], "--strip-components=1", "-C", stage], { windowsHide: true, timeout: 30000 });
+      original = json(manifestPath);
+      assert.equal(original.name, packageName);
+      if (components.includes(packageName)) assert.equal(original.version, harnessA.dependencies[packageName]);
+      record(matches[0], original);
+      candidate[packageName] = original.version;
+      if (packageName === server) serverIdentities[original.version] = serverIdentity(join(stage, "src", "version.ts"));
+    }
+    if (!needsB) continue;
     if (nextPacks) {
-      const replacements = nextPacks.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
+      const replacements = packsFor(nextPacks, packageName);
       assert.equal(replacements.length, 1, `Expected one exact B tarball for ${packageName}`);
       const replacement = join(root, `next-${packageName}`);
       mkdirSync(replacement);
       execFileSync(tar, ["-xf", replacements[0], "--strip-components=1", "-C", replacement], { windowsHide: true, timeout: 30000 });
       const manifest = json(join(replacement, "package.json"));
       assert.equal(manifest.name, packageName);
-      assert.notEqual(manifest.version, original.version, `B must identify a distinct ${packageName} release`);
+      if (packageName === server || packageName === name) assert.notEqual(manifest.version, original.version, `B must identify a distinct ${packageName} release`);
+      else {
+        assert.equal(manifest.version, harnessB.dependencies[packageName]);
+        assert.equal(manifest.dependencies[server], next[server]);
+        if (manifest.version === original?.version) assert.deepEqual(readFileSync(replacements[0]), artifacts.find(item => item.manifest === original).bytes,
+          `Same-version ${packageName} must have identical bytes`);
+      }
       next[packageName] = manifest.version;
       if (packageName === server) serverIdentities[manifest.version] = serverIdentity(join(replacement, "src", "version.ts"));
       else assert.equal(manifest.dependencies[server], next[server]);
-      if (updateNeeded) record(replacements[0], manifest);
+      if (updateNeeded && manifest.version !== original?.version) record(replacements[0], manifest);
       continue;
     }
     if (!updateNeeded) continue;
@@ -352,13 +379,17 @@ async function runEmbedded(root, npm, packs, options) {
       writeFileSync(source, after);
       serverIdentities[nextVersion] = serverIdentity(source);
     } else {
+      assert.equal(original.dependencies[server], candidate[server]);
       manifest.dependencies[server] = nextVersion;
-      for (const bundled of ["pi-better-background-tasks", "pi-better-subagents"]) {
-        const file = join(stage, "node_modules", bundled, "package.json");
+    }
+    if (packageName === name) {
+      for (const component of components) {
+        manifest.dependencies[component] = nextVersion;
+        if (!bundled(harnessA, component)) continue;
+        const file = join(stage, "node_modules", component, "package.json");
         const inner = json(file);
         assert.equal(inner.dependencies[server], candidate[server]);
         inner.version = nextVersion;
-        manifest.dependencies[bundled] = nextVersion;
         inner.dependencies[server] = nextVersion;
         writeFileSync(file, JSON.stringify(inner));
       }
@@ -380,14 +411,15 @@ async function runEmbedded(root, npm, packs, options) {
   const registry = createServer((req, res) => {
     const packageName = req.url.slice(1);
     const item = artifacts.find(artifact => artifact.path === req.url);
-    if (packageName === name || packageName === server) {
+    if (artifacts.some(artifact => artifact.manifest.name === packageName)) {
       const base = `http://127.0.0.1:${registry.address().port}`;
       const versions = Object.fromEntries(artifacts.filter(({ manifest }) => manifest.name === packageName)
         .map(({ manifest, digest, path }) => [manifest.version, { ...manifest, dist: { integrity: digest, tarball: base + path } }]));
       res.setHeader("content-type", "application/json");
       res.setHeader("cache-control", "no-store");
       const latest = existsSync(updateMarker) ? next : candidate;
-      res.end(JSON.stringify({ name: packageName, "dist-tags": { latest: latest[packageName] }, versions }));
+      res.end(JSON.stringify({ name: packageName,
+        "dist-tags": { latest: latest[packageName] ?? candidate[packageName] ?? next[packageName] }, versions }));
     } else if (item) {
       fetched.add(item.path);
       res.end(item.bytes);
@@ -434,7 +466,7 @@ async function runEmbedded(root, npm, packs, options) {
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
       project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false", ...(stageSource && {
         PI_EMBEDDED_CAPTURE_ATTEMPT: attempt, PI_EMBEDDED_CAPTURE_SOURCE_SHA256: stageSourceSha256 }) }, driverMs);
-    for (const pkg of hosted ? [name, server] : []) {
+    for (const pkg of hosted ? [name, server, ...externalB] : []) {
       const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
       assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
     }

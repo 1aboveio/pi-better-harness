@@ -16,6 +16,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import test, { after, before } from "node:test";
 
@@ -132,11 +133,12 @@ before(async () => {
   // when pi is launched from a project directory.
   process.chdir(projectRoot);
 
-  // Stage current workspace packages, then execute the actual published shims.
-  // A comment containing an import path must never count as a loaded extension.
-  execFileSync(process.execPath, [join(repoRoot, "scripts/stage-harness-dependencies.mjs")], {
-    cwd: repoRoot, stdio: "pipe",
-  });
+  const require = createRequire(join(repoRoot, "packages/pi-better-harness/package.json"));
+  const { dependencies } = require("./package.json");
+  for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
+    const installed = require(`${name}/package.json`);
+    assert.equal(installed.version, dependencies[name], `${name} must load at the version pinned by Harness`);
+  }
   runtimeOwner = await prepareOwnedRuntime(agentDir);
   const factories = [];
   for (const source of defaultExtensionEntries()) {

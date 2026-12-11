@@ -18,6 +18,16 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
     let navigatorContext;
     let piRef;
     let activeNavigatorOrigin;
+    const sessionProviders = new Set();
+    function registerSessionProvider(ctx, provider) {
+        if (!navigatorContext || ctx.ui !== navigatorContext.ui || ctx.cwd !== activeNavigatorOrigin?.cwd ||
+            ctx.sessionManager.getSessionId() !== activeNavigatorOrigin.sessionId)
+            return;
+        const remove = registerBackgroundWorkProvider(provider);
+        const dispose = () => { sessionProviders.delete(dispose); remove(); };
+        sessionProviders.add(dispose);
+        return dispose;
+    }
     function ensureBackgroundTasksNavigatorProvider(pi) {
         if (!navigatorContext) {
             piRef = pi;
@@ -38,10 +48,15 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
     function ensureBackgroundTasksNavigator(ctx) {
         if (!isNavigatorUiAvailable(ctx))
             return;
+        const origin = getNavigatorOrigin(ctx);
+        if (navigatorContext?.ui !== ctx.ui || activeNavigatorOrigin?.cwd !== origin.cwd || activeNavigatorOrigin.sessionId !== origin.sessionId) {
+            for (const dispose of sessionProviders)
+                dispose();
+        }
         navigatorContext = ctx;
         if (piRef)
             ensureBackgroundTasksNavigatorProvider(piRef);
-        activeNavigatorOrigin = getNavigatorOrigin(ctx);
+        activeNavigatorOrigin = origin;
         ensureBackgroundWorkNavigator(ctx, {
             createDefaultEditor: (tui, theme, keybindings) => new CustomEditor(tui, theme, keybindings),
             isOpenTrigger: (data) => matchesKey(data, Key.left),
@@ -51,6 +66,8 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
     }
     function clearBackgroundTasksNavigatorSession() {
         activeNavigatorOrigin = undefined;
+        for (const dispose of sessionProviders)
+            dispose();
         unregister?.();
         unregister = undefined;
         if (navigatorContext)
@@ -342,7 +359,7 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
             return false;
         return meta.cwd === active.cwd;
     }
-    return { ensureBackgroundTasksNavigatorProvider, ensureBackgroundTasksNavigator, clearBackgroundTasksNavigatorSession, refreshBackgroundTasksNavigator };
+    return { ensureBackgroundTasksNavigatorProvider, ensureBackgroundTasksNavigator, clearBackgroundTasksNavigatorSession, refreshBackgroundTasksNavigator, registerSessionProvider };
 }
 const defaultNavigator = createBackgroundTasksNavigator();
 export const { ensureBackgroundTasksNavigatorProvider, ensureBackgroundTasksNavigator, clearBackgroundTasksNavigatorSession, refreshBackgroundTasksNavigator } = defaultNavigator;

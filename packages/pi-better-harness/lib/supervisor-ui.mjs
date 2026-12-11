@@ -464,7 +464,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   for (const [key, label, choices] of [["workspace", "Workspace"], ["sessionId", "Session"],
     ["trigger", "Trigger", [["", "All triggers"], ["healthy-wait", "Healthy wait"], ["repeated-read", "Repeated read"],
       ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress", "No progress"], ["blocker-handoff", "Blocker handoff"],
-      ["scope-review", "Scope review"], ["commitment-followup", "Commitment follow-up"]]],
+      ["scope-review", "Scope review"], ["commitment-followup", "Commitment follow-up"], ["outcome-recovery", "Outcome recovery"]]],
     ["result", "Gate result", [["", "All results"], ["skip", "Skip"], ["review", "Review"], ["suppressed", "Suppressed"], ["failure", "Failure"]]]]) {
     const field = element("label", label), input = element(choices ? "select" : "input");
     if (choices) input.append(...choices.map(([value, text]) => new Option(text, value)));
@@ -538,6 +538,13 @@ export function mountSupervisorEvents({request, content, actions, status}) {
     const heading = element("summary", label, "supervisor-event-heading");
     heading.append(element("span", `${row.gate.source} ${state(row.gate.result)}`, "pill"), instant(row.at));
     details.append(heading, element("p", row.gate.reason));
+    const experimentSource = new URLSearchParams({target:"supervisor", kind:"profile", sessionId:row.sessionId, eventId:row.id});
+    if (row.targetLog?.branchId) experimentSource.set("branchId", row.targetLog.branchId);
+    if (row.targetLog?.entryId) experimentSource.set("entryId", row.targetLog.entryId);
+    const experimentActions = element("div", undefined, "actions");
+    experimentActions.append(link("Replay event", "/experiments/replay?" + experimentSource),
+      link("Add to dataset", "/experiments/datasets?" + experimentSource));
+    details.append(experimentActions);
     if (row.gate.mode) appendRecord(details, "Gate", {
       Mode: row.gate.mode,
       ...(row.gate.failure && { [row.gate.mode === "Auto" ? "Fallback reason" : "Classifier failure"]: row.gate.failure }),
@@ -661,7 +668,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       }
     };
     if (row.reviewId) controls.append(link("Open steering review", reviewHref(row.reviewId)));
-    else if (!row.requested && !["blocker-handoff", "scope-review", "commitment-followup"].includes(row.trigger) && !row.work) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
+    else if (!row.requested && !["blocker-handoff", "scope-review", "commitment-followup", "outcome-recovery"].includes(row.trigger) && !row.work) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
     if (row.missedId) controls.append(link("View missed-trigger report", reviewHref(row.missedId)));
     else controls.append(button("Report missed trigger", invoke("event-missed", "Missed trigger recorded.")));
     details.append(controls);

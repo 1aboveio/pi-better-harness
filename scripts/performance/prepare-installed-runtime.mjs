@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, openSync, closeSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { mkdirSync, openSync, closeSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageHarnessDependencies } from "../stage-harness-dependencies.mjs";
 
 const [directory, cache] = process.argv.slice(2);
 assert.ok(directory && cache, "Usage: node prepare-installed-runtime.mjs NEW_DIRECTORY NPM_CACHE");
@@ -42,11 +41,8 @@ try {
   npm("build-doctor", ["run", "build:doctor", "-w", server]);
   npm("build-web", ["run", "build:web", "-w", harness]);
   const packageDir = name => join(checkout, "packages", name);
-  const stage = join(root, "pack-harness");
-  cpSync(packageDir(harness), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
-  report.commands.push({ stage: "bundle-harness", command: "stageHarnessDependencies", args: [{ harnessRoot: stage, ignoreScripts: true }], cwd: checkout });
-  stageHarnessDependencies({ harnessRoot: stage, ignoreScripts: true });
-  const tarballs = [packageDir(server), stage].map((path, index) => {
+  const candidatePackages = [server, harness, "pi-better-subagents", "pi-better-background-tasks", "pi-better-goal"];
+  const tarballs = candidatePackages.map(packageDir).map((path, index) => {
     const [packed] = JSON.parse(npm(`pack-${index}`, ["pack", "--json", "--ignore-scripts", "--pack-destination", join(root, "tarballs"), path]));
     const { name, version, integrity, filename } = packed;
     report.packages[name] = { version, integrity };

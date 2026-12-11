@@ -12,7 +12,7 @@ import { readGoalPreferences } from "pi-better-goal/src/preferences.ts";
 import { createCallbackRunBoundary } from "pi-better-background-tasks/src/shared-callback-batcher.ts";
 import { restoreOutcome } from "../task-context/outcome-state.ts";
 import { scenarioRevision } from "../settings/supervisor.ts";
-import { handoffScenario, isEventScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { handoffScenario, isEventScenario, outcomeRecoveryScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { isSupervisorScopeRevision, matchesSupervisorScope, supervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
 import { reconcileSupervisorDelivery, SUPERVISOR_DELIVERY } from "./delivery.ts";
@@ -91,9 +91,10 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   }
   const available = () => {
     const sessionId = ctx?.sessionManager.getSessionId();
-    if (embedded) return !!sessionId && !!events && !!scenarioRevision("stall-diagnosis", sessionId);
+    if (embedded) return !!sessionId && !!events && !!(scenarioRevision("stall-diagnosis", sessionId) || scenarioRevision(outcomeRecoveryScenario, sessionId));
     return !!sessionId && !!(scenarioRevision(scenario, sessionId) || scenarioRevision("commitment-followup", sessionId) ||
-      events && (scenarioRevision("stall-diagnosis", sessionId) || scenarioRevision("scope-review", sessionId) || scenarioRevision(handoffScenario, sessionId)));
+      events && (scenarioRevision("stall-diagnosis", sessionId) || scenarioRevision("scope-review", sessionId) || scenarioRevision(handoffScenario, sessionId) ||
+        scenarioRevision(outcomeRecoveryScenario, sessionId)));
   };
 
   async function eventRequest(action: string, fields: Record<string, unknown>) {

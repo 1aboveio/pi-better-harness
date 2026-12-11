@@ -1,5 +1,5 @@
 import { agentDirectory, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
-import { localInventorySessionId, sessionDetail } from "/local-session-ui.mjs";
+import { localInventorySessionId, mountHistoricalConversation, sessionDetail } from "/local-session-ui.mjs";
 import { historyHref, mountSupervisor, mountSupervisorEvents, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
 import { themePreference } from "/session-theme.mjs";
 const el = id => document.getElementById(id);
@@ -9,14 +9,17 @@ history.replaceState(null,"",location.pathname + location.search);
 const [,section,detailId] = location.pathname.split("/");
 const page = section === "supervisor" && detailId ? "supervisor-" + detailId : section;
 const sessionId = section === "sessions" ? detailId : undefined;
+const archivedSession = sessionId && new URLSearchParams(location.search).get("history") === "1";
 const pages = {
   server: ["Server overview", "Local runtime and sessions"],
   sessions: ["Sessions", "Sessions by workspace"],
   supervisor: ["Supervisor", "Steering reviews"],
   "supervisor-events": ["Supervisor Events", "Observations and decisions"],
   "supervisor-pending": ["Supervisor Pending", "Steering reviews and operation authorizations"],
+  "supervisor-profiles": ["Supervisor Profiles", ""],
   "supervisor-settings": ["Supervisor Settings", "Agent directory preferences"],
   catalog: ["Agent Catalog", "Roles and named agents"],
+  experiments: ["Experiments", ""],
   mcp: ["MCP", "Servers configured on this host"],
   skills: ["Skills", "Skills installed on this host"],
   tools: ["Tools", "Tools available on this host"],
@@ -31,13 +34,17 @@ function node(tag,text) {
   if (text !== undefined) n.textContent = text;
   return n;
 }
-async function api(action,args = {}) {
-  const res = await fetch("/api",{method:"POST",headers:{authorization:"Bearer " + token,"content-type":"application/json"},body:JSON.stringify({action,...args})});
+async function requestJson(path, method, body) {
+  const headers = {authorization:"Bearer " + token};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(path, {method, headers, body:JSON.stringify(body)});
   if (res.status === 403) throw Error("Open the private URL printed by the launcher.");
   const data = await res.json();
+  if (res.status === 409) throw Error(data.error + " Refresh to load the latest catalog.");
   if (!res.ok) throw Error(data.error);
   return data.result;
 }
+function api(action,args = {}) { return requestJson("/api", "POST", {action,...args}); }
 function report(error) { el("notice").textContent = error.message; }
 function button(text,fn) { const b = node("button",text); b.onclick = () => Promise.resolve().then(fn).catch(report); return b; }
 function link(label,url) { const a = node("a",label); a.href = url; return a; }
@@ -147,11 +154,19 @@ function sessions() {
       }
       const folder = tr.insertCell(), pill = box("span","pill");
       tr.insertCell().append(pill);
-      view = { key:groupKey,tr,a,name,folder,pill,time:tr.insertCell(),reviewLink };
+      const replay = page === "sessions" && box("a", "session-review-link", "Replay from here");
+      if (replay) cell.append(replay);
+      view = { key:groupKey,tr,a,name,folder,pill,time:tr.insertCell(),reviewLink,replay };
       visible.set(id,view);
     }
     const route = local ? "local-" + local.id : id;
     view.a.href = "/sessions/" + encodeURIComponent(route);
+    if (view.replay) {
+      const nativeId = localInventorySessionId(local ?? {}) || remote?.sessionId;
+      view.replay.hidden = !nativeId;
+      if (nativeId) view.replay.href = "/experiments/replay?" + new URLSearchParams({target:"instruction", sessionId:nativeId,
+        ...(local?.branchId && {branchId:local.branchId})});
+    }
     view.name.data = (local?.name !== id && local?.name) || remote?.name || local?.name || id;
     view.folder.textContent = cwd.split("/").filter(Boolean).at(-1) || cwd; view.folder.title = cwd;
     view.pill.textContent = status; view.pill.classList.toggle("attention",status === "Needs input");
@@ -235,11 +250,13 @@ function detail() {
   addEventListener("pageshow",e=>{ if(e.persisted) read(); });
   read();
 }
-function catalogDefaults(row, editor, refresh, supervisor = false) {
+function catalogDefaults(row, editor, refresh, { modelOnly = false, supervisor = false, savePreferences } = {}) {
   const form = box("fieldset", "catalog-defaults");
-  form.append(node("legend", "Personal defaults"));
+  form.append(node("legend", modelOnly ? "Catalog default model" : "Personal defaults"));
   const fields = new Map();
-  for (const [key, label, choices] of [["model", "Model", editor.models], ["effort", "Reasoning effort", editor.efforts]]) {
+  const defaults = [["model", "Model", editor.models]];
+  if (!modelOnly) defaults.push(["effort", "Reasoning effort", editor.efforts]);
+  for (const [key, label, choices] of defaults) {
     const current = row.fields?.[key]?.value ?? "inherited";
     const input = select([["", "Keep current · " + current], ["inherit", "Inherit"], ...choices.map(value => [value, value])]);
     input.name = key;
@@ -251,12 +268,13 @@ function catalogDefaults(row, editor, refresh, supervisor = false) {
   const submit = async (op, preferences) => {
     form.disabled = true;
     try {
-      await api(supervisor ? "supervisor_catalog" : "save_personal_defaults", {id:row.id, op, revision:editor.revision, preferences});
+      if (savePreferences) await savePreferences(preferences);
+      else await api(supervisor ? "supervisor_catalog" : "save_personal_defaults", {id:row.id, op, revision:editor.revision, preferences});
       await refresh();
     } catch (error) { status.textContent = error.message; }
     finally { form.disabled = false; }
   };
-  const save = button("Save personal defaults", async () => {
+  const save = button(modelOnly ? "Save default model" : "Save personal defaults", async () => {
     const preferences = {};
     for (const [key, input] of fields) if (input.value) preferences[key] = input.value === "inherit" ? null : input.value;
     await submit("preferences", preferences);
@@ -511,7 +529,7 @@ async function supervisorSettings() {
       await overview();
       el("notice").textContent = "Supervisor diagnostic preferences saved.";
     };
-    diagnostic.append(values, catalogDefaults(row, editor, refresh, true), supervisorInstructions(row, editor, refresh));
+    diagnostic.append(values, catalogDefaults(row, editor, refresh, {supervisor:true}), supervisorInstructions(row, editor, refresh));
   } else diagnostic.append(node("p", data.catalogError ?? row?.validation?.[0]?.message ?? "Supervisor role unavailable."));
   content.append(settings, capability, diagnostic);
 }
@@ -545,10 +563,10 @@ function supervisorInstructions(row, editor, refresh) {
 async function inventory() {
   const version = observation;
   el("notice").textContent = "Loading…";
-  const read = () => api("host_inventory",{inventory:page});
-  let {dir, rows, editor, needsServer} = await read();
+  const read = () => api("host_inventory", {inventory:page});
+  let {dir, rows, editor, needsServer, roleEditor, roleEditorError} = await read();
   if (version !== observation) return;
-  el("notice").textContent = "";
+  el("notice").textContent = roleEditorError ? "Could not load role model choices. " + roleEditorError : "";
   agentDirectory(dir);
   if (needsServer) {
     el("notice").textContent = "Start the local server to edit personal agent defaults.";
@@ -584,6 +602,16 @@ async function inventory() {
   if (page === "tools") controls.append(field("View",format));
   const expandedTools = new Set();
   let selected;
+  const refreshDefaults = async (row, message) => {
+    if (version !== observation) return;
+    const updated = await read();
+    if (version !== observation) return;
+    ({rows, editor, roleEditor} = updated);
+    selected = rows.find(item => item.id === selected?.id);
+    draw();
+    el("notice").textContent = message + row.name + "." +
+      (updated.roleEditorError ? " Could not reload role model choices. " + updated.roleEditorError : "");
+  };
   const draw = () => {
     content.replaceChildren();
     const search = query.value.trim().toLowerCase();
@@ -600,15 +628,22 @@ async function inventory() {
       }
       const raw = node("details"); raw.append(node("summary","Full record"),node("pre",JSON.stringify(row,null,2)));
       inspector.append(facts);
-      if (editor && row.fields) inspector.append(catalogDefaults(row, editor, async () => {
-        const updated = await read();
-        if (version !== observation) return;
-        rows = updated.rows;
-        editor = updated.editor;
-        selected = rows.find(item => item.id === selected?.id);
-        draw();
-        el("notice").textContent = "Saved personal defaults for " + row.name + ".";
-      }));
+      if (page === "catalog" || page === "skills") {
+        const isSupervisor = row.id === "role.supervisor" || row.roleId === "role.supervisor";
+        inspector.append(link(page === "catalog" ? "Evaluate role" : "Evaluate skill", "/experiments/replay?" + new URLSearchParams({
+          target:isSupervisor ? "supervisor" : "instruction", kind:isSupervisor ? "profile" : page === "catalog" ? "role" : "skill-content",
+          candidate:isSupervisor ? "custom" : row.id || row.name,
+        })));
+      }
+      if (editor && row.fields) {
+        inspector.append(catalogDefaults(row, editor, () => refreshDefaults(row, "Saved personal defaults for ")));
+      } else if (roleEditor && row.kind === "role" && row.fields) {
+        const {revision} = roleEditor;
+        inspector.append(catalogDefaults(row, roleEditor, () => refreshDefaults(row, "Saved default model for "), {
+          modelOnly:true,
+          savePreferences:preferences => requestJson("/api/role-defaults", "PUT", {id:row.id, revision, preferences})
+        }));
+      }
       inspector.append(raw);
       for (const item of results.querySelectorAll("button")) item.setAttribute("aria-pressed",String(item.dataset.name === row.name));
     };
@@ -748,7 +783,13 @@ async function overview(action = "console_status") {
   sessionList?.updateDaemon(data);
   if (data.status !== "Running" && !inspect) { el("notice").textContent = data.reason || data.status; return; }
 }
-if (page === "settings") {
+if (archivedSession) {
+  mountHistoricalConversation({content, api, sessionId, title:el("title"), subtitle:el("subtitle")}).catch(report);
+} else if (page === "experiments" || page === "supervisor-profiles") {
+  if (token) loadReviews().catch(() => {});
+  import("/experiments-ui.mjs").then(({mountExperiments, mountProfiles}) =>
+    (page === "experiments" ? mountExperiments : mountProfiles)({content, controls, api, status:el("notice")})).catch(report);
+} else if (page === "settings") {
   const appearance = box("section", "settings-appearance");
   appearance.setAttribute("aria-labelledby", "settings-appearance-title");
   const heading = node("h2", "Appearance"); heading.id = "settings-appearance-title";

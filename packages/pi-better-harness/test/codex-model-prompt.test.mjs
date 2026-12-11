@@ -10,14 +10,17 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { deliverBackgroundTasksPrompt } from "../../pi-better-background-tasks/src/prompt.ts";
+import { reconstructNativeInstructions } from "../lib/native-instruction-evidence.mjs";
 import { installCatalog } from "../../../scripts/sync-codex-model-prompts.mjs";
-import register from "../lib/codex-model-prompt.mjs";
+import register, { readCodexTemplate } from "../lib/codex-model-prompt.mjs";
 import { shareSession, startPromptWeb } from "../lib/prompt-web.mjs";
 
 const assets = fileURLToPath(new URL("../lib/codex-models/", import.meta.url));
 const snapshot = JSON.parse(readFileSync(join(assets, "catalog.json")));
 const models = snapshot.releases[snapshot.active].models;
-const idA = Object.keys(models)[0];
+const astra = "gpt-6.3-astra";
+const idA = Object.hasOwn(models, astra) ? astra : Object.keys(models)[0];
 const idB = Object.keys(models).find(id => models[id] !== models[idA]);
 const body = id => readFileSync(join(assets, "texts", models[id] + ".md"), "utf8");
 const sha = text => createHash("sha256").update(text).digest("hex");
@@ -168,6 +171,21 @@ test("named section keeps unrelated sections and chooses the exact provider and 
   assert.equal(inspect({ includeText: true }), null);
 });
 
+test("the pinned Astra template preserves the upstream bytes and Pi guidance on older hosts", () => {
+  const upstream = readCodexTemplate("rust-v0.177.3", astra);
+  assert.equal(upstream.commit, "58a34cdec07973026e933ce8ee6d436df11d22b9");
+  assert.equal(sha(upstream.text), "6e6fec53f844610a8e2283eb363f6796ac96ae04a6ac9cdbaab04edc1b968655");
+
+  const handlers = {};
+  register({ on: (name, callback) => { handlers[name] = callback; }, appendEntry() {} }, () => true);
+  handlers.session_start({ reason: "resume" }, { sessionManager: { getBranch: () => [{
+    type: "custom", customType: "pi-better-harness:official-codex-release", data: { tag: upstream.tag },
+  }] } });
+  const result = handlers.before_agent_start({ systemPrompt: "Pi base" }, { model: { provider: "openai-codex", id: astra } });
+  assert.ok(result.systemPrompt.startsWith(`Pi base\n\n<model_instructions>\n${upstream.text}\n</model_instructions>`));
+  assert.match(result.systemPrompt, /<model_instructions_pi_scope>[\s\S]*permission, and approval rules[\s\S]*completion-notification guidance[\s\S]*Do not sleep or poll in the foreground/);
+});
+
 test("recorded Pi requests use the official text through switch, compact, resume and fork", async t => {
   const dir = temp(t);
   useAgentDir(t, dir);
@@ -193,10 +211,14 @@ test("recorded Pi requests use the official text through switch, compact, resume
     api: "openai-completions", apiKey: "local-test", models: ids.map(id => ({ id, name: id })) } } }));
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), refreshOnCreate: false, modelsPath, modelsStorePath: join(dir, "store.json") });
   const settings = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 24 } });
+  let forcedPrompt;
   async function open(manager, id, child = false) {
     const path = child ? "../extensions/codex-model-prompt/index.ts" : "../extensions/harness-instructions/index.ts";
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings, noExtensions: true, noSkills: true,
-      noThemes: true, noPromptTemplates: true, additionalExtensionPaths: [fileURLToPath(new URL(path, import.meta.url))] });
+      noThemes: true, noPromptTemplates: true, additionalExtensionPaths: [fileURLToPath(new URL(path, import.meta.url))],
+      extensionFactories: [pi => pi.on("before_agent_start", event => forcedPrompt
+        ? { systemPrompt: forcedPrompt }
+        : deliverBackgroundTasksPrompt(event))] });
     await loader.reload();
     const { session } = await createAgentSession({ cwd: dir, agentDir: dir, resourceLoader: loader, settingsManager: settings,
       sessionManager: manager, modelRuntime: runtime, model: runtime.getModel("openai", id) });
@@ -210,16 +232,45 @@ test("recorded Pi requests use the official text through switch, compact, resume
     assert.equal(requests.length, before + 1, session.messages.at(-1)?.errorMessage);
     const prompt = requests.at(-1).messages[0].content;
     assert.ok(prompt.includes("Preserve Pi native context."));
+    assert.ok(prompt.includes("Background tasks: never wait in the foreground."));
     assert.ok(!prompt.includes("LOCAL_CACHE_TRAP"));
     for (const known of [idA, idB]) assert.equal(prompt.split(body(known)).length - 1, Number(known === id));
+    assert.equal(prompt.includes("<model_instructions_pi_scope>"), id === astra);
+    return requests.at(-1);
   }
   const preference = enabled => writeFileSync(join(dir, "settings.json"),
     JSON.stringify({ piBetterHarness: { openaiModelInstructionTemplate: enabled } }));
+  const disabledSession = await open(SessionManager.create(dir, dir), idA);
+  const disabled = await check(disabledSession, undefined);
+  preference(true);
   const manager = SessionManager.create(dir, dir);
   const session = await open(manager, idA);
-  await check(session, undefined);
-  preference(true);
-  await check(session, idA);
+  const enabled = await check(session, idA);
+  assert.equal(enabled.model, idA);
+  assert.deepEqual(enabled.tools, disabled.tools);
+  if (idA === astra && snapshot.active === "rust-v0.177.3") {
+    const prompt = enabled.messages[0].content;
+    for (const guidance of [
+      "explain your reasoning and approach",
+      "evaluate the feedback on its merits",
+      "Work through any blockers",
+      "meaningfully improve, complete, or verify the requested result",
+      "brief commentary update roughly every 60 seconds",
+      "Leave out irrelevant background, internal deliberations",
+    ]) assert.ok(prompt.includes(guidance), guidance);
+    assert.ok(!prompt.includes("You are now in persistent mode"));
+    assert.ok(!prompt.includes("24-hour time budget"));
+    assert.ok(!prompt.includes("## Confirmation Behavior Guidelines"));
+  }
+  const evidenceAtLeaf = () => {
+    const entryId = manager.getLeafId();
+    return reconstructNativeInstructions(manager, { workspace: dir, sessionId: manager.getSessionId(), branchId: entryId, entryId });
+  };
+  const official = evidenceAtLeaf().sections.find(section => section.name === "model_instructions");
+  if (manager.getBranch().some(entry => entry.type === "message" && entry.message.role === "system")) {
+    assert.match(official?.text, /<model_instructions>/);
+    assert.equal(official.revision?.tag, snapshot.active);
+  }
   const first = requests.at(-1).messages[0].content;
   await check(session, idA);
   assert.equal(requests.at(-1).messages[0].content, first);
@@ -228,6 +279,7 @@ test("recorded Pi requests use the official text through switch, compact, resume
   await session.setModel(runtime.getModel("openai", idB));
   await check(session, idB);
   await session.compact();
+  if (official) assert.equal(evidenceAtLeaf().sections.find(section => section.name === "model_instructions")?.revision?.tag, official.revision.tag);
   await check(session, idB);
   const path = manager.getSessionFile();
   await check(await open(SessionManager.open(path), idB), idB);
@@ -239,4 +291,22 @@ test("recorded Pi requests use the official text through switch, compact, resume
   preference(true);
   await check(session, idB);
   await check(worker, idB);
+
+  if (idA === astra) {
+    const pinnedManager = SessionManager.create(dir, dir);
+    const pinEntry = "pi-better-harness:official-codex-release";
+    pinnedManager.appendCustomEntry(pinEntry, { tag: "rust-v0.173.0" });
+    const pinned = await open(pinnedManager, astra);
+    await check(pinned, undefined);
+    assert.equal(pinnedManager.getBranch().findLast(entry => entry.customType === pinEntry).data.tag, "rust-v0.173.0");
+    await pinned.reload();
+    await check(pinned, astra);
+
+    await session.setModel(runtime.getModel("openai", astra));
+    forcedPrompt = "Pi custom system prompt.";
+    await session.prompt("Check the forced system prompt.");
+    assert.equal(requests.at(-1).messages[0].content, forcedPrompt);
+    forcedPrompt = undefined;
+    await check(session, astra);
+  }
 });

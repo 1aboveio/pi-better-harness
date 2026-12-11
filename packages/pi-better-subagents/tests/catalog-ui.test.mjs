@@ -18,6 +18,27 @@ const entry = (id, name, status = null) => ({
 });
 
 describe("catalog command surface", () => {
+    it("can select and save a default model for Supervisor", () => {
+        const role = entry("role.supervisor", "Supervisor");
+        role.identity.scope = "bundled";
+        role.definitionValid = true;
+        const catalog = { entries: [role], diagnostics: [] };
+        const changes = [], saves = [];
+        const editor = {
+            get: () => catalog, models: () => ["openai/beta"], settings: () => ({}),
+            change: (...args) => { changes.push(args); },
+            save: id => { saves.push(id); return { ok: true, message: "Saved." }; },
+        };
+        const component = createCatalogComponent(catalog, theme, () => {}, () => {}, role.id, editor, () => 30);
+        component.handleInput("\r");
+        assert.match(component.render(80).join("\n"), /Agents \/ model/);
+        component.handleInput("beta");
+        component.handleInput("\r");
+        assert.deepEqual(changes, [[role.id, "model", "openai/beta"]]);
+        component.handleInput("\x13");
+        assert.deepEqual(saves, [role.id]);
+    });
+
     it("separates Settings, Instructions, and Files while Ctrl+S remains the only save control", () => {
         const role = entry("role.developer", "Developer");
         role.identity.scope = "bundled";

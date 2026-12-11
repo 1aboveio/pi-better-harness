@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { userInfo } from "node:os";
 import { tmpdir } from "node:os";
@@ -30,9 +31,10 @@ mkdirSync(serverDir);
 const pipeHash = createHash("sha256").update(userInfo().homedir.toLowerCase()).update("\0").update(serverDir.toLowerCase()).digest("hex");
 const socketPath = process.platform === "win32" ? "\\\\.\\pipe\\pi-better-server-" + pipeHash : join(serverDir, "pi-server.sock");
 const manifestName = `${process.platform}-${process.arch}.json`;
-const manifestPath = [join(dirname(extension), "runtime-client/artifacts", manifestName),
-    resolve(dirname(extension), "../../node_modules/pi-better-subagents/runtime-client/artifacts", manifestName)].find(existsSync);
-assert.ok(manifestPath, "Missing installed runtime manifest");
+const directManifest = join(dirname(extension), "runtime-client/artifacts", manifestName);
+const manifestPath = existsSync(directManifest) ? directManifest
+    : join(dirname(createRequire(extension).resolve("pi-better-subagents/package.json")), "runtime-client/artifacts", manifestName);
+assert.ok(existsSync(manifestPath), `Missing installed runtime manifest ${manifestPath}`);
 const { build } = JSON.parse(readFileSync(manifestPath, "utf8"));
 let managedConnections = 0;
 let runtime = "offline";

@@ -13,6 +13,8 @@ import { readBackgroundReviewInterval, saveBackgroundReviewInterval } from "./re
 import { createDirectBackgroundFrontend } from "./direct-frontend.js";
 import { foregroundProfile, isHostedRuntime } from "./shared-runtime-profile.ts";
 import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { BackgroundWorkProvider } from "./shared-navigator.ts";
 
 export default function backgroundTasksExtension(pi: ExtensionAPI, options?: { observeDirectTask?: Parameters<typeof createDirectBackgroundFrontend>[1] }): void {
   if (typeof pi.registerCommand === "function") harnessMenu(pi);
@@ -24,6 +26,15 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: { o
   const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask);
   const {host: observedWaits, proxy, ui, directSelected, managedSelected, embeddedSelected} = createManagedBackgroundFrontend(pi, { direct, profile });
   const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
+  pi.events.on("pi-better-background-tasks:register-session-provider", (event: unknown) => {
+    const { ctx, provider, registered } = event as {
+      ctx: ExtensionContext;
+      provider: BackgroundWorkProvider;
+      registered(dispose: () => void): void;
+    };
+    const dispose = navigator.registerSessionProvider(ctx, provider);
+    if (dispose) registered(dispose);
+  });
   initializeNavigatorPanels(pi);
   const intervalLabel = (minutes: number) => `${minutes} minute${minutes === 1 ? "" : "s"}`;
   const reviewSetting = {

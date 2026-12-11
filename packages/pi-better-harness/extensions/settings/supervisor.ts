@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { harnessSettingsPath, readHarnessSettings, updateHarnessSetting, type HarnessSettingsSeams } from "../shared-harness-settings.ts";
-import { handoffScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { handoffScenario, outcomeRecoveryScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 
 const key = "supervisorMode";
 type SupervisorScope = "all" | "selected";
@@ -9,6 +9,7 @@ export const supervisorScenarios = new Map([
   ["ci-observation", "CI observation recovery"],
   ["stall-diagnosis", "Diagnose stalled Goals"],
   [handoffScenario, "Review unverified blocker handoffs"],
+  [outcomeRecoveryScenario, "Review unverified Outcome recovery"],
   ["scope-review", "Review Goal scope"],
   ["shared-fault", "Shared daemon fault diagnosis"],
   ["shared-decisions", "Consolidate authorization requests"],
@@ -22,7 +23,7 @@ type TriggerCondition = typeof triggerConditions[number];
 const defaultConditions: TriggerCondition[] = ["repeated-read", "commit-change", "tool-error", "no-progress"];
 export const defaultGate = { mode: "Auto" as ClassifierMode, classifier: "", cooldownSeconds: 45, conditions: defaultConditions };
 
-function gateSettings(raw: unknown) {
+export function gateSettings(raw: unknown) {
   if (typeof raw !== "object" || raw === null) throw Error("Invalid Supervisor trigger settings.");
   const { mode, classifier, cooldownSeconds, conditions } = raw as typeof defaultGate;
   if (mode !== "Auto" && mode !== "Decision" && mode !== "Rule") throw Error("Choose Auto, Decision or Rule.");

@@ -45,6 +45,16 @@ let unregister: (() => void) | undefined;
 let navigatorContext: ExtensionContext | undefined;
 let piRef: ExtensionAPI | undefined;
 let activeNavigatorOrigin: BackgroundTaskCallbackOrigin | undefined;
+const sessionProviders = new Set<() => void>();
+
+function registerSessionProvider(ctx: ExtensionContext, provider: BackgroundWorkProvider): (() => void) | undefined {
+  if (!navigatorContext || ctx.ui !== navigatorContext.ui || ctx.cwd !== activeNavigatorOrigin?.cwd ||
+    ctx.sessionManager.getSessionId() !== activeNavigatorOrigin.sessionId) return;
+  const remove = registerBackgroundWorkProvider(provider);
+  const dispose = () => { sessionProviders.delete(dispose); remove(); };
+  sessionProviders.add(dispose);
+  return dispose;
+}
 function ensureBackgroundTasksNavigatorProvider(pi: ExtensionAPI): void {
   // Provider registration is deferred until an actual TUI session owns it, so a
   // headless child sharing the cached module cannot replace the parent's provider.
@@ -66,9 +76,13 @@ function ensureBackgroundTasksNavigatorProvider(pi: ExtensionAPI): void {
 
 function ensureBackgroundTasksNavigator(ctx: ExtensionContext): void {
   if (!isNavigatorUiAvailable(ctx)) return;
+  const origin = getNavigatorOrigin(ctx);
+  if (navigatorContext?.ui !== ctx.ui || activeNavigatorOrigin?.cwd !== origin.cwd || activeNavigatorOrigin.sessionId !== origin.sessionId) {
+    for (const dispose of sessionProviders) dispose();
+  }
   navigatorContext = ctx;
   if (piRef) ensureBackgroundTasksNavigatorProvider(piRef);
-  activeNavigatorOrigin = getNavigatorOrigin(ctx);
+  activeNavigatorOrigin = origin;
   ensureBackgroundWorkNavigator(ctx, {
     createDefaultEditor: (tui, theme, keybindings) => new CustomEditor(tui as never, theme as never, keybindings as never),
     isOpenTrigger: (data) => matchesKey(data, Key.left),
@@ -79,6 +93,7 @@ function ensureBackgroundTasksNavigator(ctx: ExtensionContext): void {
 
 function clearBackgroundTasksNavigatorSession(): void {
   activeNavigatorOrigin = undefined;
+  for (const dispose of sessionProviders) dispose();
   unregister?.();
   unregister = undefined;
   if (navigatorContext) disposeBackgroundWorkNavigator(navigatorContext, owner);
@@ -362,7 +377,7 @@ function belongsToActiveNavigatorSession(meta: BackgroundTaskMeta): boolean {
   return meta.cwd === active.cwd;
 }
 
-return { ensureBackgroundTasksNavigatorProvider, ensureBackgroundTasksNavigator, clearBackgroundTasksNavigatorSession, refreshBackgroundTasksNavigator };
+return { ensureBackgroundTasksNavigatorProvider, ensureBackgroundTasksNavigator, clearBackgroundTasksNavigatorSession, refreshBackgroundTasksNavigator, registerSessionProvider };
 }
 const defaultNavigator = createBackgroundTasksNavigator();
 export const { ensureBackgroundTasksNavigatorProvider, ensureBackgroundTasksNavigator, clearBackgroundTasksNavigatorSession, refreshBackgroundTasksNavigator } = defaultNavigator;

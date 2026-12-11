@@ -94,6 +94,14 @@ activate Main or Background confinement by default.
 
 ## Remote SSH
 
+### Managed SSH connections
+
+With `pi-better-ssh` installed, a managed SSH connection has one Background Tasks row. It shows when login or handoff is pending, when the connection is ready, and when it closes. The row includes the requested target, the confirmed host and effective account, and the bastion if you used one. Completing an identity or disk diagnostic leaves the row connected.
+
+Focus Background Tasks with **Left** from an empty editor and press **Enter** on the SSH row. Press **o** for **Open terminal** to reattach to the same connection. Press **x** twice for **Disconnect**. If SSH exits, the row changes to **closed** automatically. Menu bastion rows show when the one-time snapshot was collected. If collection is interrupted, return to Pi and it closes the connection. If an already verified shell returns to the menu, choose **No** at the shell confirmation when you return to Pi. Login stays in the local terminal.
+
+### Remote commands and watches
+
 For short synchronous remote commands that should return output in the current
 turn, install `pi-better-ssh` and use `remote_bash`. Use background tasks for
 long-running or durable remote jobs and asynchronous health watches.

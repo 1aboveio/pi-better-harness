@@ -9,6 +9,29 @@ const observedSessionId = row => row.sessionId || (/^[a-f0-9-]{36}$/i.test(row.n
 // Earlier terminals reported the session UUID as their name when the session was unnamed.
 export const localInventorySessionId = row => row.sessionId || (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(row.name) ? row.name : undefined);
 
+export async function mountHistoricalConversation({content, api, sessionId, title, subtitle}) {
+  title.textContent = "Original session";
+  subtitle.textContent = "Read-only native conversation";
+  const page = new URLSearchParams(location.search);
+  const draft = page.get("draft") === "1";
+  const back = element("a", draft ? "Back to dataset draft" : "Back to Discover cases");
+  back.href = "/experiments/datasets?view=discover" + (draft ? "&draft=1" : "");
+  back.className = "detail-back";
+  content.append(back);
+  const branchId = page.get("branchId"), entryId = page.get("entryId");
+  const record = await api("experiments", {op:"discover-original", source:{ sessionId, branchId, entryId }});
+  const meta = element("p", `${record.workspace} · Session ${sessionId} · Branch ${branchId} · Entry ${entryId}`);
+  meta.className = "discovery-identity";
+  const css = element("link"); css.rel = "stylesheet"; css.href = "/session-chat.css";
+  document.head.append(css);
+  const transcript = element("section"); transcript.className = "session-chat archived-conversation";
+  content.append(meta, transcript);
+  const { mountSessionChat } = await import("/session-chat.mjs");
+  mountSessionChat(transcript).draw({ limited:record.truncated, selectedEntry:entryId, entries:record.entries.map(row =>
+    row.role === "toolResult" ? { id:row.id, role:"tool", name:row.tool ?? "Tool result", status:row.error ? "error" : "completed",
+      output:row.text, outputClipped:row.truncated } : row) });
+}
+
 export function sessionDetail(interactive, observeSession) {
   const back = element("a","Back to sessions");
   const previous = JSON.parse(sessionStorage.getItem("console-back") || "null");
@@ -38,10 +61,23 @@ export function sessionDetail(interactive, observeSession) {
   status.setAttribute("role","status"); foot.className = "detail-footer"; foot.append(status);
   panel.append(bar,screen,foot);
   const meta = element("dl"); info.append(element("h2","Session details"),meta); grid.append(panel,info);
+  const replay = element("a", "Replay from here");
+  replay.hidden = true;
+  info.append(replay);
   document.getElementById("content").append(grid);
   const observe = observeSession?.(info);
   function describe(row) {
     const id = observedSessionId(row);
+    replay.hidden = !id;
+    if (id) {
+      const selection = new URLSearchParams({target:"instruction", sessionId:id});
+      const page = new URLSearchParams(location.search);
+      for (const key of ["branchId", "entryId"]) {
+        const value = page.get(key) || row[key];
+        if (value) selection.set(key, value);
+      }
+      replay.href = "/experiments/replay?" + selection;
+    }
     const folder = row.cwd?.split("/").filter(Boolean).at(-1);
     const title = row.name && row.name !== id ? row.name : folder ? "Session in " + folder : "Session";
     document.getElementById("title").textContent = title;

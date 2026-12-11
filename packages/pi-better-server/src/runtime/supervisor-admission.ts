@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { handoffScenario } from "./supervisor-scenarios.ts";
+import { handoffScenario, isEventScenario, outcomeRecoveryScenario } from "./supervisor-scenarios.ts";
 import { isSupervisorScopeRevision } from "./supervisor-scope.ts";
 
-export type ReviewScenario = "stall-diagnosis" | "scope-review" | "commitment-followup" | typeof handoffScenario;
+export type ReviewScenario = "stall-diagnosis" | "scope-review" | "commitment-followup" | typeof handoffScenario | typeof outcomeRecoveryScenario;
 type SupervisorSettings = { revision: string; scenarios: readonly unknown[]; sessionIds?: ReadonlySet<string> };
 export function readSupervisorSettings(agentDir: string): SupervisorSettings | undefined {
   try {
@@ -42,7 +42,7 @@ export class SupervisorAdmission {
     const scenario = command.scenario;
     const scopeRevision = command.scopeRevision;
     if (scopeRevision !== undefined && !isSupervisorScopeRevision(scopeRevision)) throw new Error("Invalid Supervisor scope revision");
-    if (scenario !== "stall-diagnosis" && scenario !== "scope-review" && scenario !== "commitment-followup" && scenario !== handoffScenario) throw new Error("Unsupported Supervisor scenario");
+    if (typeof scenario !== "string" || !isEventScenario(scenario)) throw new Error("Unsupported Supervisor scenario");
     const lease = this.lease;
     const settings = this.settings();
     const revision = ownerRevision(settings, scenario, owner.sessionId);
@@ -51,7 +51,7 @@ export class SupervisorAdmission {
     if (command.action === "begin") {
       if (this.lease) return { status: "busy" };
       const token = randomUUID();
-      this.lease = { owner, scenario, token, revision, scopeRevision, expires: this.now() + 45_000 };
+      this.lease = { owner, scenario: scenario as ReviewScenario, token, revision, scopeRevision, expires: this.now() + 45_000 };
       return { status: "admitted", token };
     }
     if (command.action !== "finish" && command.action !== "release") throw new Error("Unsupported Supervisor action");

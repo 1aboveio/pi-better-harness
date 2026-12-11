@@ -1,6 +1,6 @@
 # pi-better-ssh
 
-`pi-better-ssh` runs short synchronous remote commands over safe, reusable SSH connections. It adds explicit remote tools; Pi's built-in `bash` remains local and is never overridden.
+`pi-better-ssh` opens managed interactive SSH connections and runs short synchronous remote commands. Pi's built-in `bash` stays local.
 
 ![Pi Better SSH package preview](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-ssh.png)
 
@@ -36,9 +36,22 @@ Use `remote_bash` when the foreground turn should wait for a short remote comman
 
 | Tool | Purpose |
 | --- | --- |
+| `ssh_session` | Open a persistent SSH terminal and run approved identity and root filesystem checks. |
 | `remote_bash` | Run one short remote bash command and wait for its result. |
 | `ssh_profile` | List SSH aliases or manage the active session's host, workdir, and environment defaults. |
 | `ssh_mux` | Inspect or stop reusable ControlMaster connections. |
+
+## Keep An SSH Connection Open
+
+Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. The selected host needs a POSIX-compatible shell and `hostname`, `id`, and `df`. The flow uses ordinary SSH terminal input and output, including on menu bastions that strip terminal title sequences or ignore window resizes. Install `pi-better-background-tasks` to manage the connection from the navigator, or use the `terminal` and `disconnect` actions of `ssh_session`.
+
+1. For an ordinary key-authenticated host, ask Pi to open a managed connection to `ops@build.example`. For a menu bastion, ask it to reach `build.example` via `gateway.example` using a managed connection. Use the `bastion` field for an interactive menu, and an ordinary SSH alias for an OpenSSH `ProxyJump` route.
+2. Approve the connection. Complete any password or MFA prompts in the SSH terminal. For a menu bastion, select the target and account. From the shell, press **F12**, or **Fn-F12** on Macs that require it. The fallback is **Ctrl+B**, release both keys, then press **D**. The green footer stays visible through remote redraws. SSH stays connected.
+3. **Direct SSH:** Approve the identity check and confirm the hostname and SSH login account. Ask Pi for `identity` or `disk` with the connection ID. Each approved read runs on the same SSH connection in a separate command channel under the SSH login account. The disk command checks that account and hostname before running `df -Pk /`.
+4. **Menu bastion:** Pi displays one collector command after you return from login. Copy it, approve the collection, then run that command once at the selected shell prompt. Return to Pi when it finishes. Pi reads the two results automatically and asks you to confirm the hostname and effective account. Later requests for `identity` or `disk` share that same timestamped snapshot with approval. To collect a new snapshot, open a new managed connection.
+5. In Background Tasks, select the connection and press **o** to reopen the same terminal. When returning from a bastion, confirm you are still at the original shell. Press **x** twice to disconnect.
+
+Managed SSH follows the Main sandbox admission rules for SSH. With Main confinement enabled, Pi refuses to open, reattach to, or run a diagnostic on a managed terminal. Login stays private. Bastion collection starts after login and retains only a complete diagnostic result. If the collection is interrupted, return to Pi and it closes the connection without retrying. If a bastion returns to its menu after collection, choose **No** at the next shell confirmation to close the connection. Pi never types into the shared terminal. Quitting, reloading Pi, replacing the Pi session, or exiting SSH closes the managed connection.
 
 ## SSH Hosts
 

@@ -36,6 +36,15 @@ Open **Prompts → Model instruction templates** in the Web console to toggle th
 read its loaded version. The viewer includes the upstream commit and SHA-256.
 Sessions pin the release on first use and retain it across resume and fork.
 Use `/reload` after upgrading Harness to adopt a newer packaged release.
+Choosing a Codex template is independent of model selection and Pi's custom
+system prompt configuration.
+
+The GPT-6.3 Astra template first shipped in `rust-v0.177.3`. Harness includes it
+verbatim and adds a Pi section directing the model to use the current session's
+tools, permission rules, and background notifications. Codex's optional
+`persistent_instructions`, `confirmation_policies`, and `persistent_turn_budget`
+are specific to Codex modes and are excluded. Pi's forced system prompt override
+still supplies the entire prompt when set.
 
 The daily synchronization workflow resolves the latest stable release of
 `openai/codex` to its commit and proposes a snapshot update. A repository can
@@ -409,8 +418,10 @@ To open either editor from Pi, start `PI_HARNESS_WEB_UI=1 pi`, run
 first row of **Agents** or **Prompts**. **Edit agent defaults** saves the
 model and reasoning effort for a personal role or named agent. It uses
 the models available to the current Pi session. **Manage prompts**
-opens the prompt revision editor. The standalone web console opens the
-catalog in view-only mode. All use the current Pi agent directory
+opens the prompt revision editor. In the standalone Web Console, open **Agent Catalog**
+to set the default model for any personal catalog role, including Supervisor.
+In the TUI, select the role and model, then press **Ctrl+S** to save the same personal default.
+All use the current Pi agent directory
 (`PI_CODING_AGENT_DIR`). The CLI prints a
 private loopback URL and opens the browser. Set `BROWSER=none` to print
 the URL only. Stop the CLI to close the server.
@@ -488,6 +499,8 @@ A requested tool ends that arm and is reported for turn replay. Comparisons
 and revision history are saved under `<agent-dir>/harness-prompt-revisions`.
 The offline walkthrough runs with `node --test packages/pi-better-harness/test/harness-instructions.test.mjs` from the repository root.
 
+In **Experiments → Datasets**, discover behavior in scoped Pi history and save reviewed cases for Instruction or Supervisor Replay. The local Pi extension supports the same workflow from a conversation. [Discover and review cases](docs/case-discovery.md)
+
 ### Replay a turn or task
 
 After `/harness-settings prompt-capture`, let the original turn finish. Ask for
@@ -564,6 +577,7 @@ The page shows availability and the personal Catalog values for the `role.superv
 | CI observation recovery | A suggestion to resume observation of the original GitHub run when its local watcher exits and a fresh check confirms the run is active. Use `supervisor_consult` for the managed observer. |
 | Diagnose stalled Goals | **Supervisor Events** records repeated reads, healthy waits, commit changes, selected tool outcomes and no-progress deadlines. **Supervisor Pending** holds any resulting steering draft for approval. |
 | Review unverified blocker handoffs | **Supervisor Events** records selected terminal blocker reports on active Outcomes. A supported check appears in **Supervisor Pending** as a steering draft for the original owner. |
+| Review unverified Outcome recovery | **Supervisor Events** shows whether successful local fixes leave the original Outcome unverified. When the session records an authorized verification step for the original operation, a draft can appear in **Supervisor Pending**. The original owner carries out the check. |
 | Review Goal scope | A review of changed Todo steps against the latest user instruction and Goal. The owner chooses which steps to keep or prune. Use `supervisor_review` for an on-demand review. |
 | Shared daemon fault diagnosis | A shared read-plane diagnosis with an owner-specific verification step when a runtime read fails and the daemon confirms degraded or rebuilding inventory. |
 | Consolidate authorization requests | Owners in a trusted workspace can use `supervisor_request_decision` for the same proposal. **Supervisor Pending** shows the affected owners, trusted workspace, exact operation, host, resource, side effect and expiry. Execution still needs the permissions normally required by the tool. |
@@ -571,6 +585,8 @@ The page shows availability and the personal Catalog values for the `role.superv
 | Review repeated merge-queue failures | Review drafts from qualifying `watch_delivery` evidence appear in **Supervisor Pending**. Use **Record verified PR progress** in the owner's **Supervisor Events** to attest evidence for the bound PR, full head SHA and Outcome criterion. |
 
 Use **Event triggers** in Supervisor Settings to select the conditions and set the review cooldown. Commit changes are sampled at owner turn boundaries. The no-progress deadline uses the Goal stall interval while the owner is running. A registered healthy wait is always recorded as a Rule skip.
+
+Harness also exposes an offline Supervisor adapter for paired Experiments. The Conservative, Balanced and Intensive `0.1` profiles are unvalidated hypotheses. Custom can capture the current settings or pin an advanced configuration. Profile replay is independent of the live master switch and session selection. [Offline replay integration](docs/supervisor-replay.md)
 
 **Review unverified blocker handoffs** is opt-in. The initial scenario looks for an unsigned CLI result followed by a terminal handoff with an untested premise. It can suggest reading a repository Markdown file when the user has explicitly asked the owner to read that file and the read tool is available. Mandatory approvals, credential custody, user-only consent, access denial, approved delegation, active investigation and legitimate waits suppress steering. The classifier can skip an observation, and the configured Supervisor role can withhold a draft. The draft cites the observed unsigned context and offers a read-only check. Unknown capability stays unknown. A read or a different principal's result cannot establish the intended principal's export or write authority.
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync, writeSync } from "node:fs";
-import { findPackageJSON } from "node:module";
+import { createRequire, findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
@@ -36,6 +36,7 @@ const startPi = (args, options) => windows
   ? spawn(process.execPath, [pi, ...args], { ...options, windowsHide: true })
   : spawn(pi, args, options);
 const hosts = [];
+const posixWorkers = new Set();
 const ownedProcesses = ownedProcessLedger();
 let initialWindows;
 const identitySubjects = new Map();
@@ -226,6 +227,15 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
     assert.match(owners ?? "", new RegExp(`owners=${executionOwnerPid}/[a-f0-9-]{36}/verified`));
   }
   return row;
+}
+
+function retainedGeneration(doctorRow, pid, expectedPackage) {
+  const generation = doctorRow.match(/\bretainedGeneration=(live-\d+-[A-Za-z0-9]{6})\b/)?.[1];
+  assert.ok(generation?.startsWith(`live-${pid}-`), doctorRow);
+  const path = join(agent, "runtime-generations-wave0", generation);
+  assert.equal(json(join(path, "node_modules/pi-better-harness/package.json")).version,
+    expectedPackage["pi-better-harness"]);
+  return path;
 }
 
 async function close(host) {
@@ -443,8 +453,8 @@ async function navigator(coordinatorPath) {
 
 async function legacyResume(config, coordinatorPath) {
   const entry = fileURLToPath(new URL("./support/owned-daemon.ts", import.meta.url));
-  const pinned = json(join(agent, "npm/node_modules/pi-better-harness/node_modules/pi-better-background-tasks/runtime-client/artifacts",
-    `${process.platform}-${process.arch}.json`)).build.nodeVersion;
+  const harnessRequire = createRequire(join(agent, "npm/node_modules/pi-better-harness/package.json"));
+  const pinned = json(harnessRequire.resolve(`pi-better-background-tasks/runtime-client/artifacts/${process.platform}-${process.arch}.json`)).build.nodeVersion;
   const daemonLog = join(root, "legacy-daemon.log");
   const serverDir = join(root, "legacy-server");
   const daemon = spawn(process.execPath, ["--import", "tsx", entry, "--installed-background-fixture"], {
@@ -537,7 +547,8 @@ async function runAcceptance() {
   const id = original?.result.details.id;
   report.a.task = id;
   report.a.doctor = await doctor(a, artifacts.candidate);
-  const generationA = windows ? generationRoot(report.a.doctor, artifacts.candidate["pi-better-harness"]) : undefined;
+  const generationA = windows ? generationRoot(report.a.doctor, artifacts.candidate["pi-better-harness"])
+    : retainedGeneration(report.a.doctor, a.child.pid, artifacts.candidate);
   const workerEntry = generation => join(generation, "node_modules/pi-better-server/src/runtime/domain/subagents/managed-worker.mjs");
   const readStart = windows ? (await import(pathToFileURL(join(dirname(workerEntry(generationA)), "shared-windows-native.mjs")).href)).windowsProcessStart : undefined;
   failureReadStart = readStart;
@@ -590,7 +601,9 @@ async function runAcceptance() {
   }
   const requestedAt = modelRequestTimes.get(prompt);
   report.originalModelGate = { requestedAtMs: requestedAt };
+  await until("Original Subagent did not complete admission", () => attempt(subagentId).bootstrapped);
   const originalWorker = verifiedWorker(subagentId);
+  if (!windows) posixWorkers.add(originalWorker.writerPid);
   const heldOriginal = () => {
     const row = inspection.prepare("SELECT outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(subagentId);
     report.originalModelGate.observation = { ...offline.gate(prompt), outcome: row?.outcome, emissions: modelRequests.filter(request => request === prompt).length };
@@ -626,6 +639,15 @@ async function runAcceptance() {
   siblingSession.appendCustomEntry("fixture-subagent-sibling", {});
   // Advance the owner transcript across the anchor and let B load that branch.
   report.stage = "update-with-active-A";
+  if (!windows) {
+    const beforeUpdate = await a.tool("bg_task_status", { id });
+    assert.equal(beforeUpdate.isError, false, JSON.stringify(beforeUpdate));
+    assert.match(beforeUpdate.result.content[0].text, /running/);
+    heldOriginal();
+    assert.equal(notification(subagentId), undefined);
+    report.beforeUpdate = { generation: generationA, background: id, subagent: subagentId, writerPid: originalWorker.writerPid };
+    saveReport();
+  }
   const updateBudget = stages?.remaining(60000) ?? 25000;
   writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
   const update = startPi(["update", "--extensions", "--no-approve"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -644,15 +666,16 @@ async function runAcceptance() {
     report.b.startupMs = performance.now() - b.start;
     report.originalModelGate.bReadyElapsedMs = performance.now() - requestedAt;
     report.b.doctor = await doctor(b, artifacts.next, original ? a.child.pid : undefined);
-    if (windows) generationB = generationRoot(report.b.doctor, artifacts.next["pi-better-harness"]);
+    generationB = windows ? generationRoot(report.b.doctor, artifacts.next["pi-better-harness"])
+      : retainedGeneration(report.b.doctor, b.child.pid, artifacts.next);
     if (windows) identitySubjects.get("embedded-B").generation = generationB;
   } catch (error) {
     if (windows) report.b.startupObservedMs = performance.now() - b.start;
     throw error;
   }
+  assert.notEqual(generationA, generationB);
   if (windows) {
     stages.mark("b-ready");
-    assert.notEqual(generationA, generationB);
     generationRoot(report.a.doctor, artifacts.candidate["pi-better-harness"]);
     const active = windowsInventory([a.child.pid, b.child.pid, originalWorker.writerPid]);
     report.windowsActive = { generationA, generationB, ...inventoryEvidence(active) };
@@ -662,6 +685,9 @@ async function runAcceptance() {
     assert.deepEqual(active.pipes, initialWindows.pipes);
     assert.deepEqual(active.tcp, []);
     assert.equal(active.owned.some(proc => /(?:daemon-entry|guardian-entry|private-runtime)/i.test(proc.CommandLine ?? "")), false);
+  } else {
+    assert.equal(retainedGeneration(report.a.doctor, a.child.pid, artifacts.candidate), generationA);
+    report.retention = { a: generationA, b: generationB, reclaimed: [] };
   }
   assert.notEqual(artifacts.serverIdentities[artifacts.candidate["pi-better-server"]], artifacts.serverIdentities[artifacts.next["pi-better-server"]]);
   assert.equal(await doctor(a, artifacts.candidate), report.a.doctor);
@@ -744,6 +770,7 @@ async function runAcceptance() {
     offline.release(prompt);
     report.originalModelGate.releasedElapsedMs = performance.now() - requestedAt;
     const receipt = await until("Ordinary owner completion was not persisted and receipted", () => notification(subagentId)?.entry);
+    posixWorkers.delete(originalWorker.writerPid);
     const transcriptCallbacks = () => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
       entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
     assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
@@ -825,6 +852,10 @@ async function runAcceptance() {
   assert.match(stopped.result.content[0].text, /stop|cancel/i);
   assert.equal(readFileSync(marker, "utf8"), "started\n");
   report.b.stopped = id;
+  const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const callbackId = `background-terminal:${original.result.details.operationId}`;
+  const callbacks = () => entries(session).filter(entry =>
+    entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(callbackId));
   if (windows) {
     checkpoint("verify-background-cancellation");
     const stopId = `background-terminal:${original.result.details.operationId}`;
@@ -897,8 +928,11 @@ async function runAcceptance() {
       survivingBackgroundTask: pending.result.details.id, afterExit: inventoryEvidence(afterExit), afterCleanup: inventoryEvidence(ended) };
   } else if (ordinaryOnly) {
     checkpoint("close-last-foregrounds");
+    await until("No native Background completion", () => callbacks().length);
     await close(b);
     await close(a);
+    assert.equal(callbacks().length, 1);
+    report.backgroundCompletion = callbacks()[0].id;
   } else {
     report.stage = "contention";
     const lock = new DatabaseSync(coordinatorPath);
@@ -918,9 +952,6 @@ async function runAcceptance() {
       assert.equal(existsSync(blockedMarker), false);
       report.contention = { launchMs: performance.now() - at, inputMs, requestRefused: true, started: false };
     } finally { lock.close(); }
-    const callbackId = `background-terminal:${original.result.details.operationId}`;
-    const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
-    const callbacks = () => entries(session).filter(entry => entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(callbackId));
     await until("No native Background completion", () => callbacks().length);
     assert.equal(callbacks().length, 1);
     assert.equal(entries(session).filter(entry => entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`)).length, 1);
@@ -1036,6 +1067,13 @@ async function runAcceptance() {
   assert.match(denied.result.content[0].text, /sandbox|commands|permission/i);
   assert.equal(denied.result.details?.id, undefined);
   assert.equal(existsSync(deniedMarker), false);
+  if (!windows && ordinaryOnly) {
+    report.stage = "retained-generation-reclamation";
+    for (const path of [generationA, generationB]) {
+      assert.equal(existsSync(path), false, `Released generation still exists after the next installed Auto startup: ${path}`);
+      report.retention.reclaimed.push(path);
+    }
+  }
   report.policy = { denied: denied.result.content[0].text, directDurableWaits: false };
   if (windows) {
     const prompt = "Required Windows Subagent confinement";
@@ -1183,6 +1221,11 @@ try {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
   }, 5000);
+  for (const pid of posixWorkers) {
+    try { process.kill(-pid, "SIGKILL"); }
+    catch (error) { if (error.code !== "ESRCH") report.cleanupFailure = { stage: "POSIX worker shutdown", code: error.code }; }
+  }
+  if (report.cleanupFailure) process.exitCode = 1;
   await offline.close();
   report.exits = await Promise.all(hosts.map(host => host.exit));
   clearTimeout(timer);

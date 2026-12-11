@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { loadCatalog } from "../catalog-store.ts";
 import { inspectCatalog } from "../catalog-resolver.ts";
-import { AGENT_SESSION_SETTINGS_ENTRY, createAgentSessionSettings, withAgentSessionSettings } from "../agent-session-settings.ts";
+import { AGENT_SESSION_SETTINGS_ENTRY, createAgentSessionSettings, saveAgentSessionDefaults, withAgentSessionSettings } from "../agent-session-settings.ts";
 import { writeCatalogPreferences } from "../catalog-preferences.ts";
 
 const role = `---\nschema: pi-agent/v1\nkind: role\nid: role.work\nname: Worker\ndefaults:\n  model: openai/alpha\n  effort: medium\n---\nCurrent bundled prompt.\n`;
@@ -40,6 +40,15 @@ test("saved fields layer by scope below branch settings without pinning other de
     const untrusted = inspectCatalog(loadCatalog({ ...f.loc, projectTrusted: false }), "role.work");
     assert.equal(untrusted.fields.effort.value, "medium", "untrusted project config is never consumed");
     assert.equal(untrusted.fields.model.value, "openai/beta");
+});
+test("a project effort override does not redirect a personal model edit", t => {
+    const f = fixture(t);
+    writeCatalogPreferences(f.project, "role.work", { effort: "high" });
+    const saved = saveAgentSessionDefaults(loadCatalog(f.loc), "role.work", { "role.work": { model: "openai/beta" } }, f.loc);
+    assert.equal(saved.scope, "user");
+    const personal = loadCatalog({ ...f.loc, projectTrusted: false });
+    assert.equal(inspectCatalog(personal, "role.work").fields.model.value, "openai/beta");
+    assert.equal(inspectCatalog(loadCatalog(f.loc), "role.work").fields.effort.value, "high");
 });
 test("user preferences cannot override a project-owned definition", t => {
     const f = fixture(t);

@@ -324,10 +324,25 @@ async function runProductAcceptance() {
     await verifyEmbedded(install, embeddedStage);
     return;
   }
+  let installed;
   if (directSuite !== "standalone") {
     record("npm-candidate", () => {
       mkdirSync(install);
       npmRun(install, ["install", ...candidates, ...sdk]);
+    });
+    const manifest = join(install, "node_modules/pi-better-harness/package.json");
+    installed = record("installed-package-checks", () => {
+      if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
+      const harness = JSON.parse(readFileSync(manifest));
+      const resolveInstalled = createRequire(manifest);
+      if (registry) assert.equal(harness.version, process.argv[3]);
+      console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
+      for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
+        const dependency = JSON.parse(readFileSync(resolveInstalled.resolve(name + "/package.json")));
+        assert.equal(dependency.version, harness.dependencies[name], name);
+        console.log(name, dependency.version);
+      }
+      return resolveInstalled;
     });
     if (directSuite === "harness") {
       const failures = [];
@@ -357,20 +372,6 @@ async function runProductAcceptance() {
       verifyStartupProfile(standalone, ["node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts"], ["auto"]);
     }
   } else {
-    const manifest = join(install, "node_modules/pi-better-harness/package.json");
-    const installed = record("installed-package-checks", () => {
-      if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
-      const harness = JSON.parse(readFileSync(manifest));
-      const resolveInstalled = createRequire(manifest);
-      if (registry) assert.equal(harness.version, process.argv[3]);
-      console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
-      for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
-        const dependency = JSON.parse(readFileSync(resolveInstalled.resolve(name + "/package.json")));
-        assert.equal(dependency.version, harness.dependencies[name]);
-        console.log(name, dependency.version);
-      }
-      return resolveInstalled;
-    });
     if (!baseline && sandboxBaseline) {
       const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
       console.log("Host Node", process.version, process.arch, "Pi", pi.version);

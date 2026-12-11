@@ -1,38 +1,32 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 // @ts-expect-error The shared npm pack parser is a JavaScript build helper.
-import { selectPackedResult } from "../../../scripts/stage-harness-dependencies.mjs";
+import { selectPackedResult } from "../../../scripts/npm-pack-result.mjs";
 import { discoverAndLoadExtensions, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-/** Exercise the shipped staging script and npm bundle without touching workspace dependencies or running sync hooks. */
+/** Load both packed extension entries with normal sibling dependency resolution. */
 export function installedHarnessFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-goal-installed-harness-")));
   const repo = fileURLToPath(new URL("../../../", import.meta.url));
   try {
-    cpSync(join(repo, "packages"), join(root, "packages"), {
-      recursive: true, filter: (source) => basename(source) !== "node_modules",
-    });
-    mkdirSync(join(root, "scripts"));
-    cpSync(join(repo, "scripts/stage-harness-dependencies.mjs"), join(root, "scripts/stage-harness-dependencies.mjs"));
-    const env = { ...process.env, npm_config_ignore_scripts: "true" };
-    // Staging now includes the router's third-party Ollama dependency. Make
-    // installed external dependencies available before assembling the bundle;
-    // bundled first-party packages still become real extracted files below.
+    // Host and external libraries resolve through the fixture's parent.
     symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
-    execFileSync(process.execPath, [join(root, "scripts/stage-harness-dependencies.mjs")], {
-      cwd: root, env, stdio: "pipe",
-    });
-    const output = execFileSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", root], {
-      cwd: join(root, "packages/pi-better-harness"), env, encoding: "utf8", stdio: "pipe",
-    });
-    const packed = selectPackedResult(output);
-    if (!packed?.filename) throw new Error("npm pack did not return the harness tarball filename");
-    execFileSync("tar", ["-xzf", join(root, packed.filename), "-C", root], { stdio: "pipe" });
-    // The SDK host and external libraries resolve through the link above.
-    return { root, installed: join(root, "package"), cleanup: () => rmSync(root, { recursive: true, force: true }) };
+    const modules = join(root, "project", "node_modules");
+    for (const name of ["pi-better-harness", "pi-better-subagents"]) {
+      const output = execFileSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", root, "-w", name], {
+        cwd: repo, encoding: "utf8", stdio: "pipe",
+      });
+      const packed = selectPackedResult(output);
+      if (!packed?.filename) throw new Error(`npm pack did not return a tarball for ${name}`);
+      const installed = join(modules, name);
+      mkdirSync(installed, { recursive: true });
+      execFileSync("tar", ["-xzf", join(root, packed.filename), "--strip-components=1", "-C", installed], { stdio: "pipe" });
+    }
+    return { root, installed: join(modules, "pi-better-harness"), subagents: join(modules, "pi-better-subagents/index.ts"),
+      cleanup: () => rmSync(root, { recursive: true, force: true }) };
   } catch (error) {
     rmSync(root, { recursive: true, force: true });
     throw error;
@@ -50,7 +44,7 @@ export async function registeredProducerTools(source: string, cwd: string): Prom
   })));
 }
 
-export function bundledProducerSource(installed: string): string {
+export function harnessProducerSource(installed: string): string {
   const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8")) as { pi: { extensions: string[] } };
   const entry = manifest.pi.extensions.find((path) => path === "extensions/subagents/index.ts");
   if (!entry) throw new Error("Installed harness does not expose its subagents extension");

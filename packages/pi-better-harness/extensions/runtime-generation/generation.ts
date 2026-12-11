@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { closeSync, constants, cpSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, read, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, type BigIntStats } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 
@@ -49,6 +50,14 @@ export function retainForegroundGeneration(agent: string, installed: string) {
     windowsSelections.set(key, pending);
   }
   return pending;
+}
+
+export function resolveRetainedDependency(root: string, specifier: string): string {
+  const resolved = realpathSync(createRequire(join(root, "package.json")).resolve(specifier));
+  if (!within(realpathSync(dirname(root)), resolved)) {
+    throw new Error(`Runtime dependency escapes the retained npm tree: ${specifier}`);
+  }
+  return resolved;
 }
 
 function safeFile(path: string, checkWindowsPath?: CheckWindowsPath) {
