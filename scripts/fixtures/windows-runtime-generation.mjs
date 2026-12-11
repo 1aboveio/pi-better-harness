@@ -256,7 +256,7 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
-async function runEmbedded(root, npm, packs, { scenario, nextPacks, evidence } = {}) {
+async function runEmbedded(root, npm, packs, options) {
   const { createServer } = await import("node:http");
   const { createHash } = await import("node:crypto");
   const agent = join(root, "agent");
@@ -271,19 +271,16 @@ async function runEmbedded(root, npm, packs, { scenario, nextPacks, evidence } =
   const name = "pi-better-harness", server = "pi-better-server";
   const windows = process.platform === "win32";
   const helper = join(process.cwd(), "test/support/installed-embedded-stages.mjs");
-  const { fixtureStage, fixtureDeadlineMs, requireTargetedPasses } = await import(pathToFileURL(helper).href);
-  const stageName = fixtureStage(scenario ?? (windows ? "worker-readiness" : "full"));
+  const { embeddedInvocation, requireTargetedPasses } = await import(pathToFileURL(helper).href);
+  const { stage: stageName, hosted, driverMs } = embeddedInvocation(options);
+  const { nextPacks, evidence, approval, approvalSha256 } = options;
   const updateNeeded = stageName !== "worker-readiness";
   const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
   const witness = paths => Object.fromEntries([...paths].sort().map(path => [basename(path), digest(path)]));
   const candidateManifest = { a: witness(packs), b: nextPacks ? witness(nextPacks) : null, pi: piManifest.version, node: process.version,
     fixture: [fileURLToPath(import.meta.url), helper, ...["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts",
       "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"].map(name => join(process.cwd(), "test", name))].map(digest) };
-  if (windows && updateNeeded) assert.ok(nextPacks?.length && evidence, "Windows update stages require exact B packs and a local evidence directory");
-  if (windows && stageName === "full") requireTargetedPasses(candidateManifest, stage => {
-    const receipt = join(evidence, `${stage}.json`);
-    return existsSync(receipt) ? json(receipt) : undefined;
-  });
+  if (!hosted && stageName === "full") requireTargetedPasses(candidateManifest, approval, approvalSha256);
   if (!windows) for (const directory of ["home", "tmp"]) mkdirSync(join(root, directory), { mode: 0o700 });
   const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
   const nextVersion = "999.0.0-windows-embedded";
@@ -354,7 +351,7 @@ async function runEmbedded(root, npm, packs, { scenario, nextPacks, evidence } =
     record(join(root, `${packageName}-${nextVersion}.tgz`), manifest);
   }
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
-    candidate, next, serverIdentities, integrity, scenario: stageName, candidateManifest }));
+    candidate, next, serverIdentities, integrity, scenario: stageName, candidateManifest, approvalSha256 }));
   const npmRoot = join(agent, "npm");
   mkdirSync(npmRoot, { recursive: true, mode: 0o700 });
   writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
@@ -416,12 +413,14 @@ async function runEmbedded(root, npm, packs, { scenario, nextPacks, evidence } =
     const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
-      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, windows ? fixtureDeadlineMs(stageName) + 90000 : 240000);
-    for (const pkg of !windows && updateNeeded ? [name, server] : []) {
+      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, driverMs);
+    for (const pkg of hosted ? [name, server] : []) {
       const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
       assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
     }
-    assert.equal(json(join(root, "embedded.json")).stage, "done");
+    const completed = json(join(root, "embedded.json"));
+    assert.ok(completed.stage === "done" && completed.verified === true && !completed.firstFailure && !completed.cleanupFailure,
+      "Installed Embedded driver did not record a clean pass");
     passed = true;
   } finally {
     try {
@@ -449,6 +448,7 @@ async function runEmbedded(root, npm, packs, { scenario, nextPacks, evidence } =
       else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
     } catch (error) {
       console.error("Failed to retain installed Embedded evidence:", error.message);
+      if (evidence) process.exitCode = 1;
     } finally {
       registry.closeAllConnections();
       await new Promise(resolve => registry.close(resolve));
@@ -623,10 +623,18 @@ if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(pro
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
 if (process.argv[2] === "--embedded-test") {
   const args = process.argv.slice(5);
-  const option = prefix => args.find(arg => arg.startsWith(prefix))?.slice(prefix.length);
-  const replacement = option("--next-packs=");
+  const supported = new Set(["--stage", "--evidence", "--next-packs", "--approval", "--approval-sha256"]);
+  const flags = new Map();
+  for (const arg of args.filter(arg => arg.startsWith("--"))) {
+    const separator = arg.indexOf("=");
+    const name = arg.slice(0, separator);
+    assert.ok(separator > 0 && supported.has(name) && !flags.has(name) && arg.length > separator + 1, "Invalid Embedded fixture option");
+    flags.set(name, arg.slice(separator + 1));
+  }
+  const replacement = flags.get("--next-packs");
   await runEmbedded(resolve(process.argv[3]), process.argv[4], args.filter(arg => !arg.startsWith("--")), {
-    scenario: option("--stage="), evidence: option("--evidence="),
+    scenario: flags.get("--stage"), evidence: flags.get("--evidence"),
+    approval: flags.get("--approval"), approvalSha256: flags.get("--approval-sha256"),
     nextPacks: replacement && readdirSync(replacement).filter(name => name.endsWith(".tgz")).map(name => join(replacement, name)),
   });
 }

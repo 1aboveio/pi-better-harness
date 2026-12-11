@@ -37,6 +37,8 @@ const startPi = (args, options) => windows
   : spawn(pi, args, options);
 const hosts = [];
 let initialWindows;
+const identitySubjects = new Map();
+let failureWorker, failureReadStart;
 const modelRequests = [];
 const modelRequestTimes = new Map();
 const offline = await startContinuationModel(root, prompt => {
@@ -45,7 +47,7 @@ const offline = await startContinuationModel(root, prompt => {
 });
 writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offline.baseUrl)), { mode: 0o600 });
 const workerParams = { model: "test/model", clean: true, tools: "read", skills: [], isolation: false };
-const report = { stage: "startup", scenario, candidate: artifacts.candidateManifest, checkpoints: stages?.checkpoints,
+const report = { stage: "startup", scenario, candidate: artifacts.candidateManifest, approvalSha256: artifacts.approvalSha256, checkpoints: stages?.checkpoints,
   native: `${process.platform}-${process.arch}`, pi: artifacts.piVersion, node: process.version };
 const saveReport = () => writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
 const progressPath = join(root, "embedded-progress.jsonl");
@@ -115,6 +117,9 @@ function foreground(label, session, extraEnv = {}) {
   const args = ["--mode", "rpc", "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe];
   if (session) args.push("--session", session);
   const child = startPi(args, { cwd, env: { ...env, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
+  if (windows && (label === "embedded-A" || label === "embedded-B")) {
+    identitySubjects.set(label, { role: label.at(-1), pid: child.pid, parentPid: process.pid });
+  }
   const exit = opened(child), log = join(root, `${label}.log`), events = [];
   const start = performance.now();
   const early = windows && label === "embedded-A";
@@ -238,13 +243,18 @@ function generationRoot(doctorRow, version) {
   return retained;
 }
 
-function windowsInventory(foregroundPids) {
-  const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^(?:pi-better-(?:server|operations|worker)-|pi-wb-)/i.test(name)).sort();
+function windowsProcesses() {
   const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const sample = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command",
-    "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate)"],
+    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
+      "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate)"],
   { encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024 });
-  const processes = JSON.parse(sample);
+  return JSON.parse(sample);
+}
+
+function windowsInventory(foregroundPids) {
+  const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^(?:pi-better-(?:server|operations|worker)-|pi-wb-)/i.test(name)).sort();
+  const processes = windowsProcesses();
   const pids = new Set(foregroundPids);
   // An Embedded Background runner may be detached. Include fixture command
   // paths as well as descendants of the foregrounds.
@@ -267,23 +277,28 @@ function inventoryEvidence({ owned, pipes, tcp }) {
   return { pids: owned.map(proc => proc.ProcessId), pipeCount: pipes.length, listenerCount: tcp.length };
 }
 
-function requireIdentities(specs, inventory, readStart, gate, worker) {
-  const rows = specs.map(({ role, pid, parentPid, generation, workerEntry }) => {
-    const proc = inventory.owned.find(row => row.ProcessId === pid);
+function identityRows(specs, processes, readStart) {
+  return specs.map(({ role, pid, parentPid, generation, workerEntry, recordedStart }) => {
+    const proc = processes?.find(row => row.ProcessId === pid);
     let start = null;
-    try { start = readStart(pid) ?? null; } catch { /* The recorded identity stays unknown. */ }
-    return { ...executableIdentity(role, pid, process.execPath, inventory.owned), generation, start,
-      recordedStart: workerEntry ? worker?.sharedWriterStart ?? null : undefined,
+    try { start = readStart?.(pid) ?? null; } catch { /* The recorded identity stays unknown. */ }
+    return { ...executableIdentity(role, pid, process.execPath, processes), generation, start, recordedStart,
       parentMatches: proc && parentPid ? proc.ParentProcessId === parentPid : false,
       entryMatches: workerEntry ? proc?.CommandLine?.toLowerCase().includes(workerEntry.toLowerCase()) ?? false : undefined };
   });
+}
+
+function requireIdentities(specs, inventory, readStart, gate, worker) {
+  const subjects = specs.map(spec => ({ ...spec, recordedStart: spec.workerEntry ? worker?.sharedWriterStart ?? null : undefined }));
+  for (const spec of subjects) identitySubjects.set(spec.role === "A" || spec.role === "B" ? `embedded-${spec.role}` : `${spec.role}-${spec.pid}`, spec);
+  const rows = identityRows(subjects, inventory.owned, readStart);
   const observation = { check: report.stage, gate, worker: worker && {
     pid: worker.writerPid, bootstrapped: worker.bootstrapped, state: worker.state,
     sdkMain: worker.sdkMain }, rows };
   (report.windowsIdentities ??= []).push(observation);
   const failed = rows.find(row => row.status !== "match" || !row.parentMatches || !row.start ||
     (row.entryMatches !== undefined && (!row.entryMatches || row.start !== row.recordedStart)));
-  if (failed) report.identityFailure = { role: failed.role, pid: failed.pid, status: failed.status,
+  if (failed) report.identityFailure ??= { role: failed.role, pid: failed.pid, status: failed.status,
     parentMatches: failed.parentMatches, entryMatches: failed.entryMatches, startMatches: failed.start === failed.recordedStart };
   saveReport();
   assert.ok(!failed, `Executable/owner check failed for ${failed?.role} PID ${failed?.pid} (${failed?.status})`);
@@ -517,6 +532,8 @@ async function runAcceptance() {
   const generationA = windows ? generationRoot(report.a.doctor, artifacts.candidate["pi-better-harness"]) : undefined;
   const workerEntry = generation => join(generation, "node_modules/pi-better-server/src/runtime/domain/subagents/managed-worker.mjs");
   const readStart = windows ? (await import(pathToFileURL(join(dirname(workerEntry(generationA)), "shared-windows-native.mjs")).href)).windowsProcessStart : undefined;
+  failureReadStart = readStart;
+  if (windows) identitySubjects.get("embedded-A").generation = generationA;
   const timings = [];
   for (let index = 0; !windows && index < 12; index++) {
     const at = performance.now();
@@ -541,6 +558,7 @@ async function runAcceptance() {
   const { runId: subagentId, sessionId: conversation } = firstLaunch.result.details;
   assert.ok(subagentId && conversation, JSON.stringify(firstLaunch));
   const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
+  if (windows) failureWorker = { id: subagentId, coordinatorPath, generation: generationA, parentPid: a.child.pid, workerEntry: workerEntry(generationA) };
   const inspection = new DatabaseSync(coordinatorPath, { readOnly: true });
   const attempt = id => JSON.parse(inspection.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
   const verifiedWorker = id => {
@@ -562,9 +580,8 @@ async function runAcceptance() {
       const pid = worker.writerPid ?? worker.pid;
       report.workerAdmission = { pid, state: worker.state, bootstrapped: worker.bootstrapped ?? false, sdkMain: worker.sdkMain,
         start: worker.sharedWriterStart, outcome: inspection.prepare("SELECT outcome FROM shared_subagent_attempts_v1 WHERE id=?").get(subagentId)?.outcome };
-      if (windows) requireIdentities([{ role: "A", pid: a.child.pid, generation: generationA, parentPid: process.pid },
-        { role: "writer", pid, generation: generationA, parentPid: a.child.pid, workerEntry: workerEntry(generationA) }],
-        windowsInventory([a.child.pid, pid].filter(Boolean)), readStart, report.originalModelGate.observation, worker);
+      if (windows) identitySubjects.set(`writer-${pid}`, { role: "writer", pid, generation: generationA,
+        parentPid: a.child.pid, workerEntry: workerEntry(generationA), recordedStart: worker.sharedWriterStart });
     } catch { /* The gate deadline remains the first failure. */ }
     throw error;
   }
@@ -626,12 +643,9 @@ async function runAcceptance() {
     report.originalModelGate.bReadyElapsedMs = performance.now() - requestedAt;
     report.b.doctor = await doctor(b, artifacts.next, original ? a.child.pid : undefined);
     if (windows) generationB = generationRoot(report.b.doctor, artifacts.next["pi-better-harness"]);
+    if (windows) identitySubjects.get("embedded-B").generation = generationB;
   } catch (error) {
-    if (windows) {
-      report.b.startupObservedMs = performance.now() - b.start;
-      try { identities(windowsInventory([a.child.pid, b.child.pid, originalWorker.writerPid]), b, generationB); }
-      catch { /* Retain the readiness or attestation error as the first failure. */ }
-    }
+    if (windows) report.b.startupObservedMs = performance.now() - b.start;
     throw error;
   }
   if (windows) {
@@ -1115,6 +1129,24 @@ try {
   const location = String(error.stack ?? "").match(/installed-embedded\.acceptance\.mjs:\d+:\d+/)?.[0];
   report.firstFailure = windows ? { stage: report.stage, code: error.code ?? error.name, location, identity: report.identityFailure } : String(error.stack ?? error);
   saveReport();
+  if (windows && identitySubjects.size) {
+    if (failureWorker && ![...identitySubjects.values()].some(spec => spec.role === "writer" && spec.parentPid === failureWorker.parentPid)) {
+      const { id, coordinatorPath, ...subject } = failureWorker;
+      try {
+        const db = new DatabaseSync(coordinatorPath, { readOnly: true, timeout: 0 });
+        try {
+          const worker = JSON.parse(db.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
+          subject.pid = worker.writerPid ?? worker.pid;
+          subject.recordedStart = worker.sharedWriterStart;
+        } finally { db.close(); }
+      } catch { /* Leave the writer PID unavailable if admission did not publish it. */ }
+      identitySubjects.set("original-writer", { ...subject, role: "writer" });
+    }
+    let processes;
+    try { processes = windowsProcesses(); } catch { /* Mark an unavailable query separately from an absent PID. */ }
+    report.failureIdentities = identityRows([...identitySubjects.values()], processes, failureReadStart);
+    saveReport();
+  }
   console.error(`Installed Embedded failed at ${report.stage}`, report.firstFailure);
   process.exitCode = 1;
 } finally {

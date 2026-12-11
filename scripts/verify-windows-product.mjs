@@ -28,7 +28,9 @@ const option = name => {
 const embeddedStage = option("--embedded-stage");
 const embeddedNext = option("--embedded-next-packs");
 const embeddedEvidence = option("--embedded-evidence");
-if ([embeddedStage, embeddedNext, embeddedEvidence].some(value => value !== undefined)) {
+const embeddedApproval = option("--embedded-approval");
+const embeddedApprovalSha256 = option("--embedded-approval-sha256");
+if ([embeddedStage, embeddedNext, embeddedEvidence, embeddedApproval, embeddedApprovalSha256].some(value => value !== undefined)) {
   assert.ok(embeddedStage && embeddedNext && embeddedEvidence && !registry && !corporate && !baseline && !directOnly && !sandboxBaseline,
     "Use --embedded-stage, --embedded-next-packs and --embedded-evidence together with local A packs");
 }
@@ -282,9 +284,10 @@ function privateEmbeddedEvidence(name) {
   `], { env: { ...process.env, PI_EMBEDDED_EVIDENCE: path, PI_EMBEDDED_SID: sid }, windowsHide: true, timeout: 10000 });
   return path;
 }
-async function verifyEmbedded(directory, stage = "worker-readiness") {
-  const { fixtureStage, fixtureDeadlineMs } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
-  fixtureStage(stage);
+async function verifyEmbedded(directory, scenario) {
+  const { embeddedInvocation } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
+  const { stage, hosted, launcherMs } = embeddedInvocation({ scenario, nextPacks: embeddedNext, evidence: embeddedEvidence,
+    approval: embeddedApproval, approvalSha256: embeddedApprovalSha256 });
   const tests = join(directory, "test");
   mkdirSync(tests);
   // The staged TypeScript fixtures import the ESM-only Pi SDK packages.
@@ -301,8 +304,9 @@ async function verifyEmbedded(directory, stage = "worker-readiness") {
   const evidence = embeddedEvidence && privateEmbeddedEvidence(embeddedEvidence);
   if (evidence) assert.ok(!existsSync(join(evidence, `${stage}.json`)), `Evidence already exists for ${stage}`);
   execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates,
-    `--stage=${stage}`, ...(evidence ? [`--evidence=${evidence}`, `--next-packs=${resolve(embeddedNext)}`] : [])], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: fixtureDeadlineMs(stage) + 270000,
+    ...(hosted ? [] : [`--stage=${stage}`, `--evidence=${evidence}`, `--next-packs=${resolve(embeddedNext)}`]),
+    ...(embeddedApproval ? [`--approval=${resolve(embeddedApproval)}`, `--approval-sha256=${embeddedApprovalSha256}`] : [])], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: launcherMs,
   });
 }
 async function runProductAcceptance() {

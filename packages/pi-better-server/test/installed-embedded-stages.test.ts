@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, requireTargetedPasses, stageRun, targetedStages } from "./support/installed-embedded-stages.mjs";
+import { embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, requireTargetedPasses, stageRun, targetedStages } from "./support/installed-embedded-stages.mjs";
 import { startContinuationModel } from "./support/subagent-offline-model.ts";
 
 const owner = ["worker-ready", "b-ready", "live-owner", "ownership-checked"];
@@ -50,16 +50,65 @@ test("after 98 seconds B can still validate a waiting A, but a timer or missing 
   assert.throws(() => run.assertLiveOwner(waiting), /watchdog expired/);
 });
 
-test("full requires all five native passes with the exact fixture and candidate", () => {
-  const candidate = { a: "a", b: "b", fixture: "fixture" };
-  const receipts = new Map(targetedStages.map(stage => [stage, {
-    native: "win32-x64", scenario: stage, stage: "done", verified: true, candidate,
-    checkpoints: plans[stage].map(phase => ({ phase })),
-  }]));
-  assert.throws(() => requireTargetedPasses(candidate, stage => stage === "ownership" ? undefined : receipts.get(stage)), /ownership receipt/);
-  assert.throws(() => requireTargetedPasses({ ...candidate, b: "different" }, stage => receipts.get(stage)), /Candidate changed/);
-  assert.throws(() => requireTargetedPasses(candidate, stage => ({ ...receipts.get(stage), cleanupFailure: { stage: "cleanup" } })), /passing native/);
-  requireTargetedPasses(candidate, stage => receipts.get(stage));
+test("the hosted install keeps full active A/B coverage and uses the same candidate packs", () => {
+  const hosted = embeddedInvocation({});
+  assert.deepEqual(hosted, { stage: "full", hosted: true, driverMs: 240_000, launcherMs: 360_000 });
+  assert.ok(stageRun(hosted.stage).needs("live-owner"));
+  assert.ok(stageRun(hosted.stage).needs("full-checks"));
+  const targeted = { scenario: "worker-readiness", nextPacks: ["B"], evidence: "local-output" };
+  assert.equal(embeddedInvocation(targeted).hosted, false);
+  assert.throws(() => embeddedInvocation({ ...targeted, scenario: undefined }), /explicit stage/);
+  assert.throws(() => embeddedInvocation({ ...targeted, scenario: "full" }), /controller-approved manifest/);
+});
+
+test("a fresh guest admits only the exact approved controller receipts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "embedded-import-"));
+  const path = join(root, "full-approval.json");
+  const inputs = { a: { "a.tgz": "a".repeat(64) }, b: { "b.tgz": "b".repeat(64) }, fixture: ["f".repeat(64)], pi: "1.7.0", node: "v24.14.1" };
+  const fixture = "a".repeat(40), candidate = "b".repeat(40), session = "12345678-0000-4000-8000-000000000000";
+  const cleanup = Object.fromEntries(["ordinaryProfileRemoved", "ordinaryAccountRemoved", "jobsAndProcessesGone", "schedulerTasksAbsent",
+    "holdsClosed", "generationLeasesClosed", "databaseAndSidecarsRemoved", "attemptSecretsRemoved", "transportQuiescent"].map(key => [key, true]));
+  const hashFile = async (file: string, json: object) => {
+    const bytes = JSON.stringify(json);
+    await writeFile(file, bytes);
+    return createHash("sha256").update(bytes).digest("hex");
+  };
+  const receipts = targetedStages.map((stage, index) => {
+    const attempt = `${session.slice(0, -1)}${index + 1}`;
+    return { stage, attempt, fixture, candidate, session, instance: "ins-fixture", archiveSha256: "a".repeat(64),
+      sourceSha256: "b".repeat(64), bindingSha256: "c".repeat(64), evidenceSha256: "d".repeat(64),
+      evidenceName: `dev-${session}-${attempt}.tar.gz`, ordinarySid: `S-1-5-21-100-200-300-${1000 + index}`, ordinaryBatchVerified: true,
+      protectedCaptureVerified: true, status: "exited", exitCode: 0, reusable: true, startedAt: 1000, endedAt: 2000, cleanup };
+  });
+  const publish = async (overrideStage?: string) => {
+    const entries = await Promise.all(receipts.map(async (receipt, index) => {
+      const { stage, attempt, archiveSha256, sourceSha256, bindingSha256, evidenceSha256 } = receipt;
+      return { stage, attempt, archiveSha256, sourceSha256, bindingSha256, evidenceSha256,
+        terminalSha256: await hashFile(join(root, `${attempt}.terminal.json`), index === 0 && overrideStage ? { ...receipt, stage: overrideStage } : receipt) };
+    }));
+    return hashFile(path, { schema: 1, scenario: "full", fixture, candidate, inputs, entries });
+  };
+  try {
+    const digest = await publish();
+    requireTargetedPasses(inputs, path, digest);
+    assert.throws(() => requireTargetedPasses(inputs, path, "0".repeat(64)), /checksum mismatch/);
+    assert.throws(() => requireTargetedPasses({ ...inputs, b: inputs.a }, path, digest), /bytes changed/);
+    const first = receipts[0];
+    await writeFile(join(root, `${first.attempt}.terminal.json`), JSON.stringify({ ...first, exitCode: 1 }));
+    assert.throws(() => requireTargetedPasses(inputs, path, digest), /checksum mismatch/);
+    for (const failure of [{ exitCode: 1 }, { status: "timeout" }, { cleanup: { ...cleanup, holdsClosed: false } },
+      { protectedCaptureVerified: false }, { firstError: "fixture failed" }]) {
+      receipts[0] = { ...first, ...failure };
+      const badDigest = await publish();
+      assert.throws(() => requireTargetedPasses(inputs, path, badDigest), /did not verify a clean worker-readiness pass/);
+    }
+    receipts[0] = first;
+    const wrongStage = await publish("ownership");
+    assert.throws(() => requireTargetedPasses(inputs, path, wrongStage), /Controller stage mismatch/);
+    receipts.pop();
+    const incomplete = await publish();
+    assert.throws(() => requireTargetedPasses(inputs, path, incomplete), /Expected five approved stages/);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("identity evidence preserves full paths and distinguishes absent, inaccessible and different processes", () => {
@@ -71,6 +120,9 @@ test("identity evidence preserves full paths and distinguishes absent, inaccessi
   assert.deepEqual(output.map(row => row.status), ["match", "mismatch", "inaccessible", "missing"]);
   assert.equal(output[1].expected, expected);
   assert.equal(output[1].actual, "D:\\node\\node.exe");
+  const fullPath = `D:\\${"long-folder\\".repeat(40)}node.exe`;
+  assert.equal(executableIdentity("B", 2, expected, [{ ProcessId: 2, ExecutablePath: fullPath }], resolve).actual, fullPath);
+  assert.equal(executableIdentity("B", 2, expected, undefined, resolve).status, "inaccessible");
   assert.equal(executableIdentity("writer", 1, expected, rows, () => { throw Object.assign(new Error(), { code: "EACCES" }); }).status, "inaccessible");
 });
 
