@@ -25,7 +25,7 @@ function plain(entry) {
 function redact(text) {
   return text
     .replace(/-----BEGIN [^-\r\n]+PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]+PRIVATE KEY-----|$)/g, "[redacted private key]")
-    .replace(/(?:\b(?:bearer\s+|(?:[\w-]*[-_])?(?:api[-_ ]?key|password|secret|token)["']?\s*[:=]\s*)|(?<!\S)--(?:api-key|password|secret|token)\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s',";]+)/gi, "[redacted credential]")
+    .replace(/(?:\b(?:bearer\s+|(?:[\w-]*[-_])?(?:api[-_ ]?key|password|secret|(?:access[-_ ]?)?token)["']?\s*[:=]\s*)|(?<!\S)--(?:api-key|password|secret|(?:access[-_]?)?token)\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s',";]+)/gi, "[redacted credential]")
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|AKIA[A-Z0-9]{16})\b/g, "[redacted credential]");
 }
 

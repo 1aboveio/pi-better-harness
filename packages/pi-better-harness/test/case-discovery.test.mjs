@@ -229,3 +229,36 @@ test("tool evidence exposes bounded targets and omits private arguments without 
   const compound = {id:"compound", message:{role:"assistant", content:[tool("bash", {command:"npm test; printf PRIVATE_LITERAL"})]}};
   assert.equal(historyExcerpt(compound).text, "bash");
 });
+
+test("historical message and tool excerpts redact access-token values without dropping bounded evidence", () => {
+  const credentials = [
+    "--accessToken=FABRICATED_MARKER",
+    'ACCESS_TOKEN="FABRICATED MARKER"',
+    "--access-token='FABRICATED MARKER'",
+    "access token: FABRICATED_MARKER",
+    '--accessToken "FABRICATED MARKER"',
+  ];
+  for (const credential of credentials) {
+    const command = `npm test ${credential}`;
+    const content = [
+      {type:"text", text:`Recorded ${command} followed by a passing check.`},
+      {type:"toolCall", id:"check", name:"bash", arguments:{command}},
+    ];
+    for (const part of content) {
+      const excerpt = historyExcerpt({id:"verification", message:{role:"assistant", content:[part]}});
+      assert.doesNotMatch(excerpt.text, /FABRICATED|MARKER/, part.type);
+      assert.match(excerpt.text, /npm test .*\[redacted credential\]/, part.type);
+      if (part.type === "toolCall") assert.match(excerpt.text, /^bash: /);
+      else assert.match(excerpt.text, /followed by a passing check\.$/);
+    }
+  }
+
+  const command = `npm test --accessToken="${"FABRICATED_".repeat(160)}" ${"a".repeat(300)}`;
+  const clipped = historyExcerpt({id:"long-target", message:{role:"assistant", content:[
+    {type:"toolCall", id:"check", name:"bash", arguments:{command}},
+  ]}});
+  assert.match(clipped.text, /^bash: npm test .*\[redacted credential\]/);
+  assert.doesNotMatch(clipped.text, /FABRICATED/);
+  assert.ok(clipped.text.length <= 246);
+  assert.equal(clipped.truncated, true);
+});
