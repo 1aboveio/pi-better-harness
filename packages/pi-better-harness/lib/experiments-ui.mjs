@@ -104,7 +104,10 @@ async function sourceFields(read, action, changed) {
 }
 
 function updateTabs() {
-  for (const a of document.querySelectorAll(".experiment-tabs a")) a.href = experimentHref(a.dataset.page);
+  const current = location.pathname.split("/")[2] || "replay";
+  for (const a of document.querySelectorAll(".experiment-tabs a")) {
+    a.href = experimentHref(a.dataset.page, a.dataset.page === current ? {} : {view:null, draft:null});
+  }
 }
 
 function collectionOptions(picker, emptyLabel, items, pinned) {
@@ -283,7 +286,22 @@ async function replay({content, read, action, status}) {
 async function datasets({content, read, action}) {
   if (params().get("view") === "discover") {
     const { mountDiscovery } = await import("/discovery-ui.mjs");
-    return mountDiscovery({content, read, action});
+    const discovery = node("div"), draft = node("div");
+    content.append(discovery, draft);
+    return mountDiscovery({content:discovery, read, action, async openDraft(selections, caller) {
+      const { mountDatasetDraft } = await import("/dataset-draft-ui.mjs");
+      history.replaceState(null, "", experimentHref("datasets", {draft:"1"}));
+      updateTabs();
+      discovery.hidden = true;
+      draft.hidden = false;
+      await mountDatasetDraft({content:draft, read, action, selections, back() {
+        history.replaceState(null, "", experimentHref("datasets", {draft:null}));
+        updateTabs();
+        draft.hidden = true;
+        discovery.hidden = false;
+        caller.focus();
+      }});
+    }});
   }
   const existing = panel("Saved datasets"), annotate = panel("Dataset annotation");
   existing.append(link("Discover cases", experimentHref("datasets", {view:"discover"})));
@@ -315,7 +333,8 @@ async function datasets({content, read, action}) {
     if (request !== previewRequest) return;
     availabilityStatus.textContent = "";
     name.value = saved.dataset.name;
-    preview.append(node("p", `Dataset ${saved.dataset.cases.length} cases · rubric ${saved.collection.rubric.slice(0, 10)}`));
+    preview.append(node("p", `Dataset ${saved.dataset.cases.length} cases · Instruction rubric ${saved.collection.rubric.slice(0, 10)}` +
+      (saved.collection.supervisorRubric ? ` · Supervisor rubric ${saved.collection.supervisorRubric.slice(0, 10)}` : "")));
     const list = node("ul");
     for (const item of saved.dataset.cases) {
       const expectation = saved.rubric.expectations.find(entry => entry.caseId === item.id);
@@ -325,7 +344,14 @@ async function datasets({content, read, action}) {
       row.append(details("Case evidence and reviewed expectation", { source:item.source, ...annotation, ...expectation }));
       list.append(row);
     }
-    preview.append(list, link("Use dataset in Replay", experimentHref("replay", {collection:selected.value})), exportButton(saved, "dataset-" + selected.value.slice(0, 10), action));
+    const shortcuts = node("div", undefined, "discovery-actions");
+    if (saved.collection.supervisorRubric) {
+      for (const [target, title, level] of [["instruction", "Instruction", "request"], ["supervisor", "Supervisor", "context"]]) {
+        shortcuts.append(link(`Use in ${title} Replay`, experimentHref("replay", {collection:version, target, level,
+          candidate:null, revision:null, tag:null, kind:null, ...Object.fromEntries(sourceKeys.map(key => [key, null]))})));
+      }
+    } else shortcuts.append(link("Use dataset in Replay", experimentHref("replay", {collection:version})));
+    preview.append(list, shortcuts, exportButton(saved, "dataset-" + selected.value.slice(0, 10), action));
   }
   selected.onchange = () => {
     history.replaceState(null, "", experimentHref("datasets", {collection:selected.value}));
@@ -383,7 +409,7 @@ export async function mountExperiments({content, controls, api, status}) {
   const nav = node("nav", undefined, "tabs experiment-tabs");
   nav.setAttribute("aria-label", "Experiments pages");
   for (const label of pages) {
-    const id = label.toLowerCase(), a = link(label, experimentHref(id, id === tab ? {} : {view:null})); a.dataset.page = id;
+    const id = label.toLowerCase(), a = link(label, experimentHref(id, id === tab ? {} : {view:null, draft:null})); a.dataset.page = id;
     if (tab === id) a.setAttribute("aria-current", "page");
     nav.append(a);
   }

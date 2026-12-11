@@ -12,11 +12,12 @@ export const localInventorySessionId = row => row.sessionId || (/^[a-f\d]{8}(?:-
 export async function mountHistoricalConversation({content, api, sessionId, title, subtitle}) {
   title.textContent = "Original session";
   subtitle.textContent = "Read-only native conversation";
-  const back = element("a", "Back to Discover cases");
-  back.href = "/experiments/datasets?view=discover";
+  const page = new URLSearchParams(location.search);
+  const draft = page.get("draft") === "1";
+  const back = element("a", draft ? "Back to dataset draft" : "Back to Discover cases");
+  back.href = "/experiments/datasets?view=discover" + (draft ? "&draft=1" : "");
   back.className = "detail-back";
   content.append(back);
-  const page = new URLSearchParams(location.search);
   const branchId = page.get("branchId"), entryId = page.get("entryId");
   const record = await api("experiments", {op:"discover-original", source:{ sessionId, branchId, entryId }});
   const meta = element("p", `${record.workspace} · Session ${sessionId} · Branch ${branchId} · Entry ${entryId}`);

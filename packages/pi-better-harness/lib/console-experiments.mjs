@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { register } from "tsx/esm/api";
 import { ModelRuntime, VERSION } from "@earendil-works/pi-coding-agent";
 import { readCodexTemplate } from "./codex-model-prompt.mjs";
 import { consoleExperimentSources } from "./console-experiment-sources.mjs";
-import { createCaseDiscovery } from "./case-discovery.mjs";
-import { experimentDigest, experimentStore } from "./experiment-store.mjs";
+import { createReviewedDatasets, inheritedSupervisorExpectations, maxDatasetCases } from "./reviewed-datasets.mjs";
+import { experimentDigest } from "./experiment-store.mjs";
 import { pinSpec } from "./experiment-spec.mjs";
 import { createExperiments } from "./experiments.mjs";
 import { createInstructionReplay, instructionArtifactScorer, retainedAgentsFile } from "./instruction-replay.mjs";
@@ -15,9 +15,24 @@ import { begin, catalog, end, readRevision } from "./prompt-revisions.mjs";
 const ref = ({ id, revision }) => ({ id, revision });
 const kinds = ["harness", "model-template", "role", "skill-content", "agents-md", "system-addendum"];
 const levels = ["request", "context", "session"];
-const limits = { samples:5, cases:40, wallTimeMs:600_000, modelCallsPerArm:32, toolCallsPerArm:64 };
+const limits = { samples:5, cases:maxDatasetCases, wallTimeMs:600_000, modelCallsPerArm:32, toolCallsPerArm:64 };
 
 const rubricScorer = {
+  version:"console-supervisor-criteria-2",
+  score({expectation, baseline, candidate}) {
+    const {label, intervention} = expectation.criteria;
+    const required = intervention === "required" && label === "positive";
+    const unnecessary = intervention === "unnecessary" && label === "negative";
+    const outputs = [baseline.output, candidate.output];
+    if (!(required || unnecessary) || outputs.some(output => output?.mode !== "shadow" || output.coverage !== "observed")) {
+      return {reason:"No independently checkable Supervisor intervention expectation for this output"};
+    }
+    const verdict = output => output.timeline.some(step => step.kind === "proposal") === required ? "pass" : "fail";
+    return {baseline:verdict(outputs[0]), candidate:verdict(outputs[1]), evidence:expectation.evidence};
+  },
+};
+
+const instructionRubricScorer = {
   version:"console-independent-criteria-1",
   score(pair, signal) {
     const criteria = pair.expectation.criteria;
@@ -29,32 +44,26 @@ const rubricScorer = {
       if (typeof decision === "string" && (criteria.contains || criteria.excludes)) {
         verdicts[arm] = (!criteria.contains || decision.includes(criteria.contains)) &&
           (!criteria.excludes || !decision.includes(criteria.excludes)) ? "pass" : "fail";
-      } else if (output?.mode === "shadow" && output.coverage === "observed" && ["positive", "negative"].includes(criteria.label)) {
-        const proposed = output.timeline.some(step => step.kind === "proposal");
-        verdicts[arm] = proposed === (criteria.label === "positive") ? "pass" : "fail";
       } else return { reason:"No independently checkable expectation for this output" };
     }
     return { ...verdicts, evidence:pair.expectation.evidence };
   },
 };
 
-export async function createConsoleExperiments(agentDirectory, { eventRequest, inventory, createModelRuntime, openCheckpoint, verifiedRequest } = {}) {
-  const agentDir = await realpath(agentDirectory).catch(error => { if (error.code !== "ENOENT") throw error; return resolve(agentDirectory); });
-  const scope = experimentDigest(agentDir);
-  const directory = join(agentDir, "harness-experiments");
-  const store = experimentStore(directory, scope);
+export async function createConsoleExperiments(agentDirectory, { eventRequest, inventory, createModelRuntime, openCheckpoint, verifiedRequest,
+  readSupervisorCatalog = async dir => (await import("./console-catalog.mjs")).supervisorCatalog(dir) } = {}) {
+  const curation = await createReviewedDatasets(agentDirectory);
+  const {agentDir, scope, directory, store, discovery, load:loadCollection} = curation;
   const history = createExperiments({ directory, scope });
-  const discovery = createCaseDiscovery(consoleExperimentSources(agentDir, scope), scope);
   const preparations = new Map(), tasks = new Map();
   let active, closed = false;
 
   async function profiles() {
     register();
-    const [{ supervisorProfileCatalog, captureCurrentSupervisorProfile }, { readSupervisorSettings }, { DEFAULT_STALL_THRESHOLDS }, { supervisorCatalog }] = await Promise.all([
+    const [{ supervisorProfileCatalog, captureCurrentSupervisorProfile }, { readSupervisorSettings }, { DEFAULT_STALL_THRESHOLDS }, { row }] = await Promise.all([
       import("../extensions/supervisor/profiles.ts"), import("../extensions/settings/supervisor.ts"),
-      import("pi-better-goal/src/shared-stall-detector.ts"), import("./console-catalog.mjs"),
+      import("pi-better-goal/src/shared-stall-detector.ts"), readSupervisorCatalog(agentDir),
     ]);
-    const { row } = await supervisorCatalog(agentDir);
     if (!row.instructions) throw Error("The Supervisor role is unavailable.");
     const settings = readSupervisorSettings({agentDir:() => agentDir});
     const role = { id:row.id, revision:experimentDigest(row.instructions), instructions:row.instructions };
@@ -98,7 +107,8 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
       async readRevision(value) { return store.readVersion("instruction-revisions", value.revision); },
       createModelRuntime:runtime,
     }) : await supervisorPorts(sources, pinnedProfiles);
-    return { ports, runner:createExperiments({ directory, scope, ...ports, scorer:rubricScorer }) };
+    const scorer = target === "instruction" ? instructionRubricScorer : rubricScorer;
+    return { ports, scorer, runner:createExperiments({ directory, scope, ...ports, scorer }) };
   }
 
   async function supervisorPorts(sources, pinnedProfiles) {
@@ -224,17 +234,6 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
     for (const item of data.cases) await sources.resolve(item.source);
   }
 
-  async function loadCollection(version) {
-    // Keep storage paths private and identify the exact unavailable pin in the Console.
-    const unavailable = (label, id) => () => { throw Error(`${label} version ${id} is unavailable.`); };
-    const collection = await store.readVersion("collections", version).catch(unavailable("Dataset collection", version));
-    const [dataset, rubric] = await Promise.all([
-      history.readDataset(collection.dataset).catch(unavailable("Dataset", collection.dataset)),
-      history.readRubric(collection.rubric).catch(unavailable("Rubric", collection.rubric)),
-    ]);
-    return {version, collection, dataset, rubric};
-  }
-
   async function prepare(args, sources) {
     const { target, level } = args;
     if (!["instruction", "supervisor"].includes(target) || !levels.includes(level)) throw Error("Select an experiment target and level.");
@@ -246,7 +245,9 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
     const data = saved?.dataset ?? { name:"Selected replay point", cases:[{
       id:"selected", source:opened.source, taskGroup:opened.source.sessionId, split:"train",
     }] };
-    await verifyCases(data, sources);
+    if (saved) {
+      if ((await curation.availability(saved, sources)).some(item => !item.available)) throw Error("A dataset case source is unavailable.");
+    } else await verifyCases(data, sources);
     const pinned = config.selectable?.list ?? [];
     if (target === "supervisor" && args.custom) {
       const { customSupervisorProfile } = await import("../extensions/supervisor/profiles.ts");
@@ -287,7 +288,9 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
       if (level === "session") controls.tools = {mode:"isolated", names:["read", "write"].filter(name => input.tools.some(item => item.declaration.name === name))};
     }
     const spec = pinSpec({ target, level, change, controls, budget, samples:args.samples,
-      dataset:saved?.collection.dataset ?? await history.saveDataset(data), ...(saved && {rubric:saved.collection.rubric}) });
+      dataset:saved?.collection.dataset ?? await history.saveDataset(data), ...(saved && {
+        rubric:target === "supervisor" ? saved.collection.supervisorRubric ?? saved.collection.rubric : saved.collection.rubric,
+      }) });
     const id = randomUUID();
     const pins = pinned.map(profile => ({...ref(profile), version:experimentDigest(profile)}));
     preparations.set(id, { spec, pins, reviewed, expires:Date.now() + 120_000 });
@@ -295,32 +298,36 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
   }
 
   async function annotate(args, sources) {
-    const { source, workspace, event, branch } = await sources.resolve(args.source ?? {});
+    const opened = await sources.resolve(args.source ?? {});
+    const { source, workspace, event, branch } = opened;
     const name = args.name?.trim();
     const saved = args.collection ? await loadCollection(args.collection) : undefined;
     const prior = saved?.collection;
     if (!name || name.length > 160 || !["positive", "negative", "unknown"].includes(args.label) || !args.reviewer?.trim())
       throw Error("Enter a dataset name, reviewed label and reviewer.");
     const data = saved?.dataset ?? { name, cases:[] };
-    await verifyCases(data, sources);
     if (data.cases.length >= limits.cases) throw Error("Dataset case limit reached.");
     const startEntry = args.startEntry || undefined;
     if (startEntry && !branch.slice(0, branch.findIndex(item => item.id === source.entryId) + 1).some(item => item.id === startEntry))
       throw Error("Interval start is outside the selected point's ancestry.");
     const id = randomUUID();
     const taskGroup = args.taskGroup?.trim() || source.sessionId;
-    if (data.cases.some(item => item.source.sessionId === source.sessionId && item.split !== args.split))
-      throw Error("Cases from the same session must stay in the same split.");
     const criteria = { label:args.label, expected:args.expected || "", ...(args.contains && {contains:args.contains}),
       ...(args.excludes && {excludes:args.excludes}), ...(args.files && {files:args.files}) };
     const evidence = [{kind:event ? "supervisor-event" : "native-entry", id:event?.id ?? source.entryId, source}];
-    const expectations = saved?.rubric.expectations ?? [];
-    const dataset = await history.saveDataset({name, cases:[...data.cases, {id, source, taskGroup, split:args.split}]});
-    const rubric = await history.saveRubric({name, review:{reviewer:args.reviewer.trim(), revision:id},
-      expectations:[...expectations, {caseId:id, criteria, source:"Console operator review", evidence}]});
-    const value = { name, dataset, rubric, ...(prior && {previous:args.collection}), annotations:[...(prior?.annotations ?? []),
-      { id, workspace, reviewer:args.reviewer.trim(), ...(startEntry && {startEntry}), ...(event && {eventId:event.id}) }] };
-    return {version:await store.saveVersion("collections", value), ...value};
+    return curation.writeCollection(args.collection, async () => {
+      await curation.verifyManualAppend(saved, sources, {opened, taskGroup, split:args.split});
+      const expectation = {caseId:id, criteria, source:"Console operator review", evidence};
+      const review = {reviewer:args.reviewer.trim(), revision:id};
+      const dataset = await history.saveDataset({name, cases:[...data.cases, {id, source, taskGroup, split:args.split}]});
+      const rubric = await history.saveRubric({name, review, expectations:[...(saved?.rubric.expectations ?? []), expectation]});
+      const supervisorRubric = saved?.supervisorRubric && await history.saveRubric({name, review,
+        expectations:[...inheritedSupervisorExpectations(saved), {...expectation, criteria:{label:"unknown", intervention:"unknown"}}]});
+      const value = { name, dataset, rubric, ...(supervisorRubric && {supervisorRubric}), ...(prior && {previous:args.collection}),
+        annotations:[...(prior?.annotations ?? []), { id, workspace, reviewer:args.reviewer.trim(),
+          ...(startEntry && {startEntry}), ...(event && {eventId:event.id}) }] };
+      return {version:await store.saveVersion("collections", value), ...value};
+    });
   }
 
   async function launch(args, sources) {
@@ -351,8 +358,8 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
           }
           if (required.size) throw Error("Pinned Supervisor profiles are unavailable.");
         }
-        const { runner, ports } = await adapters(spec.target, sources, pinned);
-        const verifiedRunner = prepared && !prior ? createExperiments({directory, scope, ...ports, scorer:rubricScorer,
+        const { runner, ports, scorer } = await adapters(spec.target, sources, pinned);
+        const verifiedRunner = prepared && !prior ? createExperiments({directory, scope, ...ports, scorer,
           reconstruction:{ ...ports.reconstruction, async resolve(request, signal) {
             const resolved = await ports.reconstruction.resolve(request, signal);
             if (prepared.reviewed.get(experimentDigest(request.source)) !== experimentDigest(resolved)) {
@@ -384,6 +391,8 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
       if (args.op === "discover-inspect") return discovery.inspect(args);
       if (args.op === "discover-original") return discovery.original({ source:{ ...args.source, scope } });
       const sources = consoleExperimentSources(agentDir, scope, eventRequest);
+      if (args.op === "review-draft") return curation.review(args, sources);
+      if (args.op === "save-draft") return curation.save(args, sources);
       if (args.op === "search") return sources.search(String(args.query ?? ""));
       if (args.op === "source") {
         const { workspace, source, event, points } = await sources.resolve(args.source ?? {});
@@ -412,19 +421,14 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
           store.readVersion("instruction-revisions", pin.revision).catch(error => { if (error.code !== "ENOENT") throw error; }))) : undefined;
         return { ...run, revisions, rubric:run.spec.rubric ? await history.readRubric(run.spec.rubric) : undefined };
       }
-      if (args.op === "collections") {
-        const versions = await store.listVersions("collections");
-        return Promise.all(versions.map(async version => ({version, ...await store.readVersion("collections", version)})));
-      }
+      if (args.op === "collections") return curation.list();
       if (args.op === "check-collection") {
         await loadCollection(args.version);
         return true;
       }
       if (args.op === "collection") {
         const saved = await loadCollection(args.version);
-        const availability = await Promise.all(saved.dataset.cases.map(async item => ({ id:item.id,
-          available:await sources.resolve(item.source).then(() => true, () => false) })));
-        return { ...saved, availability };
+        return { ...saved, availability:await curation.availability(saved, sources) };
       }
       if (args.op === "annotate") return annotate(args, sources);
       throw Error("Unknown Experiments action.");
