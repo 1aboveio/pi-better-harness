@@ -1,4 +1,5 @@
-import { lstat, readFile, readdir, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open as openFile, opendir, readFile, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import { assertSource } from "./experiment-spec.mjs";
@@ -6,6 +7,86 @@ import { assertSource } from "./experiment-spec.mjs";
 const sessionId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const logName = /_([a-f0-9-]{36})\.jsonl$/i;
 const maxLogBytes = 64 * 1024 * 1024;
+const discoveryLogBytes = 2 * 1024 * 1024;
+const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+  a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+
+function nativeManager(header, rows) {
+  const byId = new Map(rows.filter(row => row?.id).map(row => [row.id, row]));
+  return { getSessionId:() => header.id, getCwd:() => header.cwd, getEntry:entry => byId.get(entry),
+    getLeafId:() => rows.findLast(row => row?.id)?.id, getSessionName:() => rows.findLast(row => row?.type === "session_info")?.name };
+}
+
+async function retainedFile(path) {
+  const stat = await lstat(path);
+  if (!stat.isFile() || await realpath(path) !== path) throw Error("Native session source is unavailable.");
+  return stat;
+}
+
+// The directory capability comes from the host; a filter never supplies a filesystem path.
+async function discoveryIndex(root, id, signal) {
+  const paths = new Map();
+  let visited = 0, limited = false, unreadable = 0;
+  async function list(directory, top) {
+    signal.throwIfAborted();
+    try {
+      if (await realpath(directory) !== directory) return;
+      for await (const item of await opendir(directory)) {
+        signal.throwIfAborted();
+        if (++visited > 8192) { limited = true; return; }
+        const path = join(directory, item.name);
+        if (top && item.isDirectory()) await list(path, false);
+        const candidate = item.isFile() && logName.exec(item.name)?.[1];
+        if (candidate && sessionId.test(candidate) && (!id || id === candidate)) {
+          paths.set(candidate, paths.has(candidate) ? null : path);
+        }
+        if (limited) return;
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error.code !== "ENOENT") unreadable++;
+    }
+  }
+  await list(root, true);
+  return { paths, limited, unreadable };
+}
+
+async function readDiscoveryLog(path, id, workspace, allowance, signal) {
+  let file, bytes = 0;
+  try {
+    signal.throwIfAborted();
+    const before = await retainedFile(path);
+    file = await openFile(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    if (!sameFile(before, await file.stat()) || await realpath(path) !== path) return { status:"unreadable", bytes };
+    const headerBuffer = Buffer.alloc(Math.min(8192, before.size, allowance));
+    bytes = (await file.read(headerBuffer, 0, headerBuffer.length, 0)).bytesRead;
+    signal.throwIfAborted();
+    const newline = headerBuffer.subarray(0, bytes).indexOf(10);
+    if (newline < 0) return { status:bytes === allowance || before.size > bytes ? "truncated" : "unreadable", bytes };
+    const header = JSON.parse(headerBuffer.toString("utf8", 0, newline));
+    if (header?.type !== "session" || header.id !== id || typeof header.cwd !== "string") return { status:"unreadable", bytes };
+    if (workspace && workspace !== header.cwd) return { status:"excluded", bytes };
+    if (before.size > Math.min(allowance, discoveryLogBytes)) return { status:"truncated", eligible:true, bytes };
+    const buffer = Buffer.alloc(before.size);
+    headerBuffer.copy(buffer, 0, 0, bytes);
+    while (bytes < buffer.length) {
+      signal.throwIfAborted();
+      const read = await file.read(buffer, bytes, Math.min(64 * 1024, buffer.length - bytes), bytes);
+      if (!read.bytesRead) return { status:"unreadable", eligible:true, bytes };
+      bytes += read.bytesRead;
+    }
+    if (!sameFile(before, await retainedFile(path))) return { status:"unreadable", eligible:true, bytes };
+    const log = buffer.toString("utf8");
+    const [parsed, ...rows] = parseSessionEntries(log);
+    if (parsed?.id !== id || rows.length > 5000 || !log.endsWith("\n") || rows.length !== log.trimEnd().split("\n").length - 1) {
+      return { status:"truncated", eligible:true, bytes };
+    }
+    return { status:"read", eligible:true, bytes, stat:before, rows, manager:nativeManager(header, rows) };
+  } catch {
+    signal.throwIfAborted();
+    return { status:"unreadable", bytes };
+  } finally { await file?.close(); }
+}
 
 async function entries(path) {
   try { return await readdir(path, { withFileTypes:true }); }
@@ -46,9 +127,7 @@ export function consoleExperimentSources(agentDir, scope, eventRequest) {
       // Opening a writable SessionManager can migrate the original log.
       const [header, ...rows] = parseSessionEntries(await readFile(path, "utf8"));
       if (header?.type !== "session" || header.id !== id || typeof header.cwd !== "string") return;
-      const byId = new Map(rows.filter(row => row.id).map(row => [row.id, row]));
-      const manager = { getSessionId:() => id, getCwd:() => header.cwd, getEntry:entry => byId.get(entry),
-        getLeafId:() => [...byId.keys()].at(-1), getSessionName:() => rows.findLast(row => row.type === "session_info")?.name };
+      const manager = nativeManager(header, rows);
       managers.set(id, manager);
       return manager;
     } catch (error) {
@@ -59,6 +138,11 @@ export function consoleExperimentSources(agentDir, scope, eventRequest) {
   async function resolve(selection) {
     if (selection.scope !== undefined && selection.scope !== scope) throw Error("Source is outside this Console's agent directory.");
     const manager = await open(selection.sessionId);
+    return resolveSelection(selection, manager);
+  }
+
+  async function resolveSelection(selection, manager) {
+    if (selection.scope !== undefined && selection.scope !== scope) throw Error("Source is outside this Console's agent directory.");
     if (!manager || selection.workspace && manager.getCwd() !== selection.workspace) throw Error("Scoped native session is unavailable.");
     let { branchId, entryId, cutoff } = selection;
     let event;
@@ -100,6 +184,13 @@ export function consoleExperimentSources(agentDir, scope, eventRequest) {
   }
   return {
     resolve,
+    discoveryIndex:(id, signal) => discoveryIndex(root, id, signal),
+    readDiscoveryLog,
+    resolveDiscovery:resolveSelection,
+    async unchanged(path, stat) {
+      try { return sameFile(stat, await retainedFile(path)); }
+      catch { return false; }
+    },
     async search(query) {
       const results = [];
       const needle = query.trim().toLowerCase();

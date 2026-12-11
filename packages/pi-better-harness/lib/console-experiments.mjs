@@ -5,6 +5,7 @@ import { register } from "tsx/esm/api";
 import { ModelRuntime, VERSION } from "@earendil-works/pi-coding-agent";
 import { readCodexTemplate } from "./codex-model-prompt.mjs";
 import { consoleExperimentSources } from "./console-experiment-sources.mjs";
+import { createCaseDiscovery } from "./case-discovery.mjs";
 import { experimentDigest, experimentStore } from "./experiment-store.mjs";
 import { pinSpec } from "./experiment-spec.mjs";
 import { createExperiments } from "./experiments.mjs";
@@ -43,6 +44,7 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
   const directory = join(agentDir, "harness-experiments");
   const store = experimentStore(directory, scope);
   const history = createExperiments({ directory, scope });
+  const discovery = createCaseDiscovery(consoleExperimentSources(agentDir, scope), scope);
   const preparations = new Map(), tasks = new Map();
   let active, closed = false;
 
@@ -373,8 +375,14 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
   }
 
   return {
-    close() { closed = true; active?.controller.abort(Error("Console closed during experiment")); },
+    close() { closed = true; discovery.close(); active?.controller.abort(Error("Console closed during experiment")); },
     async dispatch(args) {
+      if (args.op === "discover-start") return discovery.start(args);
+      if (args.op === "discover-status") return discovery.status(args.id);
+      if (args.op === "discover-cancel") return discovery.cancel(args.id);
+      if (args.op === "discover-page") return discovery.page(args.id, args);
+      if (args.op === "discover-inspect") return discovery.inspect(args);
+      if (args.op === "discover-original") return discovery.original({ source:{ ...args.source, scope } });
       const sources = consoleExperimentSources(agentDir, scope, eventRequest);
       if (args.op === "search") return sources.search(String(args.query ?? ""));
       if (args.op === "source") {
