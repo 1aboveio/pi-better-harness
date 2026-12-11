@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { fields } from "./experiment-spec.mjs";
+import { assertSource, fields } from "./experiment-spec.mjs";
 import { discoveryMatcher, historyExcerpt, isConversation, windowRevision } from "./discovery-matching.mjs";
+import { createInstructionReplay } from "./instruction-replay.mjs";
 
 const maximum = { logs:128, bytes:16 * 1024 * 1024, wallTimeMs:10_000 };
 const defaults = { logs:64, bytes:8 * 1024 * 1024, wallTimeMs:4000 };
@@ -67,7 +68,7 @@ function branchWindows(rows, manager) {
     else limited = true;
     if (!remaining) break;
   }
-  return { branches, limited };
+  return { branches, limited:limited || branches.length < leaves.length };
 }
 
 function scopedInstruction(entry, filter) {
@@ -77,8 +78,15 @@ function scopedInstruction(entry, filter) {
 }
 
 function branchRole(rows) {
-  // Role is only known when retained by the native catalog spawn record.
+  // Older Pi sessions may carry no role provenance. A title is not a role.
   return rows.findLast(row => row?.type === "custom" && row.customType === "agent-catalog-provenance")?.data?.roleId;
+}
+
+function modelAt(branch, position) {
+  const row = branch.slice(0, position + 1).findLast(row => row.type === "model_change" ||
+    row.message?.role === "assistant" && row.message.provider && row.message.model);
+  if (row?.type === "model_change") return `${row.provider}/${row.modelId}`;
+  if (row) return `${row.message.provider}/${row.message.model}`;
 }
 
 function originalLink(reference) {
@@ -91,10 +99,19 @@ export function createCaseDiscovery(sources, scope) {
   const jobs = new Map();
   let active, closed = false;
 
-  async function inspect({ reference, filters:rawFilters, replayEntryId, originalEntryId }) {
+  async function openEntry(source, workspace, signal) {
+    const lookup = await sources.discoveryIndex(source.sessionId, signal);
+    const path = lookup.paths.get(source.sessionId);
+    if (!path || lookup.limited || lookup.unreadable) throw Error("Scoped native session is unavailable.");
+    const log = await sources.readDiscoveryLog(path, source.sessionId, workspace, maximum.bytes, signal);
+    return sources.resolveDiscovery({ ...source, workspace }, log.manager);
+  }
+
+  async function inspect({ reference, filters:rawFilters, replayEntryId }) {
     const filters = filtersOf(rawFilters);
     fields(reference, ["version", "source", "workspace", "window", "revision"], "discovery case reference");
     const { source, workspace, window, revision } = reference;
+    assertSource(source, scope);
     fields(window, ["instruction", "start", "end", "later"], "discovery evidence window");
     if (reference.version !== 1 || !source || source.scope !== scope || !uuid.test(source.sessionId) ||
         ![source.branchId, source.entryId, ...Object.values(window)].every(id) || typeof revision !== "string" ||
@@ -102,11 +119,7 @@ export function createCaseDiscovery(sources, scope) {
       throw Error("Case is outside the selected discovery scope or is unavailable.");
     }
     const signal = AbortSignal.timeout(maximum.wallTimeMs);
-    const lookup = await sources.discoveryIndex(source.sessionId, signal);
-    const path = lookup.paths.get(source.sessionId);
-    if (!path || lookup.limited || lookup.unreadable) throw Error("Scoped native session is unavailable.");
-    const log = await sources.readDiscoveryLog(path, source.sessionId, workspace, maximum.bytes, signal);
-    const opened = await sources.resolveDiscovery({ ...source, workspace }, log.manager);
+    const opened = await openEntry(source, workspace, signal);
     const { branch } = opened;
     const index = entry => branch.findIndex(row => row.id === entry);
     const [instruction, start, end, later, replay] = [window.instruction, window.start, window.end, window.later, source.entryId].map(index);
@@ -114,16 +127,16 @@ export function createCaseDiscovery(sources, scope) {
         branch[instruction].message?.role !== "user" || !isConversation(branch[start]) ||
         revision !== windowRevision(branch, instruction, later)) throw Error("Native case evidence changed. Discover the case again.");
     const at = Date.parse(branch[start].timestamp);
-    const model = branch.slice(0, start + 1).findLast(row => row.message?.role === "assistant" && row.message.provider && row.message.model)?.message;
+    const model = modelAt(branch, start);
     if (!scopedInstruction(branch[instruction], filters.issue).included || filters.role && branchRole(branch) !== filters.role ||
-        filters.model && (!model || `${model.provider}/${model.model}` !== filters.model) ||
+        filters.model && model !== filters.model ||
         filters.since && !(at >= Date.parse(filters.since)) || filters.until && !(at < Date.parse(filters.until))) {
       throw Error("Case is outside the selected discovery filters.");
     }
     const point = replayEntryId === undefined ? replay : index(replayEntryId);
     if (point < instruction || point >= start || !isConversation(branch[point])) throw Error("Replay point must precede the observed behavior on this task branch.");
     const resolved = point === replay ? opened : await sources.resolveDiscovery({ ...source, workspace,
-      entryId:branch[point].id, cutoff:new Date(branch[point].timestamp).toISOString() }, log.manager);
+      entryId:branch[point].id, cutoff:new Date(branch[point].timestamp).toISOString() }, opened.manager);
     const conversation = branch.slice(instruction, later + 1).filter(isConversation);
     const rows = [...new Set([...conversation.slice(0, 12), branch[point], branch[start], branch[end], branch[later], ...conversation.slice(-12)])]
       .sort((a, b) => index(a.id) - index(b.id)).filter(isConversation).map(row => {
@@ -135,10 +148,15 @@ export function createCaseDiscovery(sources, scope) {
     if (!rows.some(row => row.role === "toolResult" && row.phase === "observed")) gaps.push("No tool result retained in the observed window.");
     if (later === end) gaps.push("No later correction or outcome retained in this window.");
     if (rows.some(row => row.truncated) || rows.length < conversation.length) gaps.push("Some evidence exceeds the excerpt limits.");
+    const replayAdapter = createInstructionReplay({ openSource:() => resolved });
+    const request = await replayAdapter.reconstruction.resolve({ source:resolved.source, target:"instruction", level:"request" }, signal);
+    const requestAvailable = request.fidelity !== "incomplete";
+    if (!requestAvailable) gaps.push(...request.gaps.map(gap => `Instruction Replay: ${gap}`));
     const points = branch.slice(instruction, start).filter(isConversation).slice(-100).map(({ id, timestamp, message }) => ({id, at:timestamp, role:message.role}));
     return { reference:{ ...reference, source:resolved.source }, workspace, rows, points, gaps,
-      eligibility:{request:"requires retained request inputs", context:"requires retained context and tool evidence", session:"requires independent reconstruction"},
-      original:originalLink(reference), ...(originalEntryId && { originalEntryId }) };
+      eligibility:{request:requestAvailable ? "Instruction inputs reconstructable" : "Instruction inputs incomplete",
+        context:requestAvailable ? "Request inputs available; context resources and tools need verification" : "Instruction inputs incomplete",
+        session:"Task-start checkpoint and complete trajectory need verification"}, original:originalLink(reference) };
   }
 
   async function original({ source, workspace }) {
@@ -146,11 +164,8 @@ export function createCaseDiscovery(sources, scope) {
       throw Error("Scoped native session is unavailable.");
     }
     const signal = AbortSignal.timeout(maximum.wallTimeMs);
-    const lookup = await sources.discoveryIndex(source.sessionId, signal);
-    const path = lookup.paths.get(source.sessionId);
-    if (!path || lookup.limited || lookup.unreadable) throw Error("Scoped native session is unavailable.");
-    const log = await sources.readDiscoveryLog(path, source.sessionId, workspace, maximum.bytes, signal);
-    const opened = await sources.resolveDiscovery({ ...source, workspace, cutoff:undefined }, log.manager);
+    const { sessionId, branchId, entryId } = source;
+    const opened = await openEntry({ scope, sessionId, branchId, entryId }, workspace, signal);
     const messages = opened.branch.filter(isConversation);
     const position = messages.findIndex(row => row.id === source.entryId);
     if (position < 0) throw Error("Native conversation entry is unavailable.");
@@ -173,8 +188,8 @@ export function createCaseDiscovery(sources, scope) {
         signal.throwIfAborted();
         if (coverage.examined >= budget.logs || coverage.bytesScanned >= budget.bytes) { job.status = "budget-exhausted"; break; }
         coverage.examined++;
-        const log = path ? await sources.readDiscoveryLog(path, sessionId, filters.workspace, budget.bytes - coverage.bytesScanned, signal) : {status:"unreadable", bytes:0};
-        coverage.bytesScanned += log.bytes;
+        const log = path ? await sources.readDiscoveryLog(path, sessionId, filters.workspace, budget.bytes - coverage.bytesScanned,
+          signal, count => { coverage.bytesScanned += count; }) : {status:"unreadable"};
         if (log.status === "excluded") { coverage.excluded++; continue; }
         if (log.eligible) coverage.eligible++;
         if (log.status !== "read") { coverage[log.status]++; continue; }
@@ -182,6 +197,7 @@ export function createCaseDiscovery(sources, scope) {
         const workspace = log.manager.getCwd();
         const { branches, limited } = branchWindows(log.rows, log.manager);
         if (limited) coverage.truncated++;
+        if (filters.role && branches.some(branch => !branchRole(branch))) coverage.roleUnknown++;
         const local = [];
         for (const branch of branches) {
           const times = branch.map(row => Date.parse(row.timestamp));
@@ -240,7 +256,7 @@ export function createCaseDiscovery(sources, scope) {
   function compare(a, b) { return b.rank - a.rank || b.at - a.at || a.reference.window.start.localeCompare(b.reference.window.start); }
   const progress = job => ({ id:job.id, status:job.status, mode:job.mode, budget:job.budget, coverage:{ ...job.coverage },
     partial:job.status !== "complete" || !!(job.coverage.unreadable || job.coverage.unreadableDirectories || job.coverage.truncated ||
-      job.coverage.enumerationLimited || job.coverage.resultLimited), method:"local-heuristic" });
+      job.coverage.roleUnknown || job.coverage.enumerationLimited || job.coverage.resultLimited), method:"local-heuristic" });
 
   function jobFor(jobId) {
     const job = jobs.get(jobId);
@@ -261,7 +277,7 @@ export function createCaseDiscovery(sources, scope) {
         // Seed terms come from the confirmed evidence, within the same scoped projection used for inspection.
         definition.requiredEvidence ||= snapshot.rows.filter(row => row.phase === "observed" && row.role === "toolResult")
           .map(row => row.text).join(" ").slice(0, 800);
-        seed = { taskGroup, signals:[] };
+        seed = { taskGroup, tool:snapshot.rows.find(row => row.phase === "observed" && row.role === "toolResult")?.tool };
       }
       if (active || closed) throw Error("A discovery attempt is active or this Console has closed.");
       for (const [key, job] of jobs) if (job.expires < Date.now()) jobs.delete(key);
@@ -270,7 +286,7 @@ export function createCaseDiscovery(sources, scope) {
       const job = { id:randomUUID(), mode, filters, definition, budget, controller, status:"running", rows:[], files:new Map(),
         signal:AbortSignal.any([controller.signal, AbortSignal.timeout(budget.wallTimeMs)]), expires:Infinity,
         coverage:{ discovered:0, examined:0, eligible:0, excluded:0, searched:0, unreadable:0, truncated:0,
-          unreadableDirectories:0, enumerationLimited:false, resultLimited:false, deduplicated:0, bytesScanned:0, elapsedMs:0,
+          unreadableDirectories:0, roleUnknown:0, enumerationLimited:false, resultLimited:false, deduplicated:0, bytesScanned:0, elapsedMs:0,
           modelCalls:0, modelTokens:0 } };
       active = job;
       jobs.set(job.id, job);

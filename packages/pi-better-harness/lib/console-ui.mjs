@@ -1,5 +1,5 @@
 import { agentDirectory, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
-import { localInventorySessionId, sessionDetail } from "/local-session-ui.mjs";
+import { localInventorySessionId, mountHistoricalConversation, sessionDetail } from "/local-session-ui.mjs";
 import { historyHref, mountSupervisor, mountSupervisorEvents, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
 import { themePreference } from "/session-theme.mjs";
 const el = id => document.getElementById(id);
@@ -9,6 +9,7 @@ history.replaceState(null,"",location.pathname + location.search);
 const [,section,detailId] = location.pathname.split("/");
 const page = section === "supervisor" && detailId ? "supervisor-" + detailId : section;
 const sessionId = section === "sessions" ? detailId : undefined;
+const archivedSession = sessionId && new URLSearchParams(location.search).get("history") === "1";
 const pages = {
   server: ["Server overview", "Local runtime and sessions"],
   sessions: ["Sessions", "Sessions by workspace"],
@@ -765,7 +766,9 @@ async function overview(action = "console_status") {
   sessionList?.updateDaemon(data);
   if (data.status !== "Running" && !inspect) { el("notice").textContent = data.reason || data.status; return; }
 }
-if (page === "experiments" || page === "supervisor-profiles") {
+if (archivedSession) {
+  mountHistoricalConversation({content, api, sessionId, title:el("title"), subtitle:el("subtitle")}).catch(report);
+} else if (page === "experiments" || page === "supervisor-profiles") {
   if (token) loadReviews().catch(() => {});
   import("/experiments-ui.mjs").then(({mountExperiments, mountProfiles}) =>
     (page === "experiments" ? mountExperiments : mountProfiles)({content, controls, api, status:el("notice")})).catch(report);

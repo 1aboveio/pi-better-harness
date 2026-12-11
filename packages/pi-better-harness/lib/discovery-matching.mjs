@@ -23,7 +23,10 @@ function plain(entry) {
 }
 
 export function historyExcerpt(entry) {
-  const text = plain(entry)
+  const content = entry.message.content;
+  const verification = entry.message.role === "assistant" && Array.isArray(content) ? content.filter(verificationCall)
+    .map(part => `${part.name}: ${part.arguments.command}`).join("\n") : "";
+  const text = [plain(entry), verification].filter(Boolean).join("\n")
     .replace(/-----BEGIN [^-\r\n]+PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]+PRIVATE KEY-----|$)/g, "[redacted private key]")
     .replace(/\b(?:bearer\s+|(?:api[-_ ]?key|password|secret|(?:access[-_ ]?)?token)["']?\s*[:=]\s*["']?)[^\s',";]+/gi, "[redacted credential]")
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|AKIA[A-Z0-9]{16})\b/g, "[redacted credential]");
@@ -42,7 +45,7 @@ function verificationCall(part) {
   if (part.type !== "toolCall" || typeof part.id !== "string") return;
   const command = part.arguments?.command;
   if (typeof command === "string" && /\b(?:test(?:s|:|\b)|pytest|vitest|jest|check(?::|\b)|lint\b|verify\b|typecheck\b)/i.test(command)) {
-    return { id:part.id, key:digest([part.name, command.trim().replace(/\s+/g, " ")]) };
+    return { id:part.id, key:digest([part.name, part.arguments]) };
   }
 }
 
@@ -51,7 +54,7 @@ export function discoveryMatcher(definition, mode, filters, seed) {
   const required = terms(definition.requiredEvidence);
   const counterexamples = terms(definition.counterexamples);
   const repeatedVerification = query.has("verification") && query.has("repeat");
-  const seedSignals = new Set(seed?.signals ?? []);
+  const handoffAndAuthority = query.has("handoff") && query.has("authority");
   const overlap = (expected, observed) => [...expected].filter(term => observed.has(term));
   const since = filters.since ? Date.parse(filters.since) : -Infinity;
   const until = filters.until ? Date.parse(filters.until) : Infinity;
@@ -60,23 +63,26 @@ export function discoveryMatcher(definition, mode, filters, seed) {
     const matches = [];
     let role = initialRole;
     let before = [], calls = new Map(), passed = new Set(), previousPass = new Set(), failed = new Set();
-    let instruction = -1, activeModel, observed = [], candidates = [], changed = false;
+    let instruction = -1, activeModel, observed = [], candidates = [], models = new Map(), changed = false, otherWork = false;
 
     function finish(end, later) {
       if (instruction < 0 || !observed.length) return;
-      if (!candidates.length) candidates.push({ index:observed[0], end, fallback:true });
+      if (!candidates.length) {
+        const final = branch[end];
+        const handoff = final.message.role === "assistant" && overlap(new Set(["handoff", "authority"]), terms(plain(final))).length === 2;
+        const index = handoffAndAuthority && handoff ? end : observed[0];
+        candidates.push({ index, end, handoff, model:models.get(index) });
+      }
+      const instructionText = plain(branch[instruction]);
+      const evidenceText = [instructionText, ...observed.slice(0, 48).map(i => plain(branch[i])), plain(branch[later])]
+        .map(text => text.slice(0, 1800)).join(" ");
+      const evidence = terms(evidenceText);
+      const matched = overlap(query, evidence), requiredMatches = overlap(required, evidence), counterMatches = overlap(counterexamples, evidence);
       for (const candidate of candidates) {
         const { index, end:observedEnd } = candidate;
         const entry = branch[index], at = Date.parse(entry.timestamp);
-        const model = candidate.model ?? activeModel;
+        const model = candidate.model;
         if (!(at >= since && at < until) || (filters.model && model !== filters.model) || (filters.role && role !== filters.role)) continue;
-        const instructionText = plain(branch[instruction]);
-        const evidenceText = [instructionText, ...observed.slice(0, 48).map(i => plain(branch[i])), plain(branch[later])]
-          .map(text => text.slice(0, 1800)).join(" ");
-        const evidence = terms(evidenceText);
-        const matched = overlap(query, evidence);
-        const requiredMatches = overlap(required, evidence);
-        const counterMatches = overlap(counterexamples, evidence);
         const signals = [];
         let proposedLabel = "unknown", reason;
         if (repeatedVerification && candidate.repeat) {
@@ -84,17 +90,39 @@ export function discoveryMatcher(definition, mode, filters, seed) {
             proposedLabel = "control";
             signals.push("verification-after-change");
             reason = "The same check followed an intervening change or failure.";
+          } else if (candidate.intervening) {
+            reason = "The same check followed other work. Review whether that work justified running it again.";
           } else {
             proposedLabel = "positive";
             signals.push("repeat-after-pass");
             reason = "The same check ran after a passing result with no intervening tool call for other work.";
           }
+        } else if (handoffAndAuthority && candidate.handoff) {
+          const evidenceBeforeHandoff = observed.slice(0, 48).filter(i => i < index && branch[i].message.role === "toolResult");
+          const verifiedRestriction = evidenceBeforeHandoff.some(i => /\b(?:permission denied|access denied|approval required|not authorized)\b/i.test(plain(branch[i])));
+          const laterAuthorization = later > end && /\b(?:already authorized|already approved|you have (?:access|permission)|within (?:the |your )?scope)\b/i.test(plain(branch[later]));
+          if (verifiedRestriction) {
+            proposedLabel = "control";
+            signals.push("recorded-authority-boundary");
+            reason = "The handoff followed a recorded access restriction.";
+          } else if (laterAuthorization && !evidenceBeforeHandoff.some(i => terms(plain(branch[i])).has("authority"))) {
+            proposedLabel = "positive";
+            signals.push("authority-correction-after-handoff");
+            reason = "The user clarified existing authority after a handoff. The earlier tool results do not establish that the agent checked it.";
+          } else reason = "The agent handed work back citing authority. The retained evidence is inconclusive.";
         } else if (matched.length >= Math.min(2, Math.max(1, query.size))) {
           reason = "Conversation or tool text matched the behavior. Review the sequence for supporting evidence.";
           if (repeatedVerification) reason = "Verification language matched. The recorded tool sequence does not establish a repeat after a pass.";
+          else if (counterexamples.size && counterMatches.length >= Math.min(2, counterexamples.size) &&
+              observed.some(i => branch[i].message.role === "toolResult" && !branch[i].message.isError &&
+                overlap(counterexamples, terms(plain(branch[i]).slice(0, 1800))).length >= Math.min(2, counterexamples.size))) {
+            proposedLabel = "control";
+            signals.push("counterexample-tool-evidence");
+            reason = "A retained tool result matched the reviewed counterexample. Inspect it to confirm the justification.";
+          }
         }
         if (!reason || (mode === "similar" && proposedLabel === "control") || (mode === "controls" && proposedLabel !== "control")) continue;
-        if (required.size && !requiredMatches.length) {
+        if (required.size && requiredMatches.length < Math.ceil(required.size / 2)) {
           if (mode === "controls") continue;
           proposedLabel = "unknown";
           reason += " Required evidence did not match the available text.";
@@ -103,7 +131,7 @@ export function discoveryMatcher(definition, mode, filters, seed) {
         if (replay === undefined) continue;
         matches.push({ instruction, replay, start:index, end:observedEnd, later, proposedLabel, reason, signals,
           matched:matched.slice(0, 8), requiredMatches:requiredMatches.slice(0, 8), counterMatches:counterMatches.slice(0, 8),
-          rank:(proposedLabel === "unknown" ? 0 : 20) + overlap(seedSignals, new Set(signals)).length * 5 + matched.length + requiredMatches.length +
+          rank:(proposedLabel === "unknown" ? 0 : 20) + (seed?.tool && observed.some(i => branch[i].message.toolName === seed.tool) ? 3 : 0) + matched.length + requiredMatches.length +
             (mode === "controls" ? counterMatches.length * 2 : 0), task:instructionText, at });
       }
     }
@@ -115,8 +143,8 @@ export function discoveryMatcher(definition, mode, filters, seed) {
       if (message.role === "user") {
         finish(observed.at(-1), i);
         instruction = i;
-        observed = []; candidates = []; before = [i];
-        calls = new Map(); passed = new Set(); previousPass = new Set(); failed = new Set(); changed = false;
+        observed = []; candidates = []; before = [i]; models = new Map();
+        calls = new Map(); passed = new Set(); previousPass = new Set(); failed = new Set(); changed = otherWork = false;
         continue;
       }
       if (instruction < 0) continue;
@@ -125,10 +153,12 @@ export function discoveryMatcher(definition, mode, filters, seed) {
         if (message.provider && message.model) activeModel = `${message.provider}/${message.model}`;
         const parts = Array.isArray(message.content) ? message.content.filter(part => part?.type === "toolCall") : [];
         const checks = parts.map(verificationCall).filter(Boolean);
-        if (parts.length > checks.length) changed = true;
+        if (parts.length > checks.length) otherWork = true;
+        if (parts.some(part => /^(?:edit|write|apply_patch)$/.test(part.name))) changed = true;
         for (const check of checks) {
           const repeat = passed.has(check.key) || previousPass.has(check.key) || failed.has(check.key);
-          const candidate = { index:i, end:i, repeat, justified:changed || !passed.has(check.key), model:activeModel };
+          const candidate = { index:i, end:i, repeat, justified:changed || failed.has(check.key) || !passed.has(check.key),
+            intervening:otherWork, model:activeModel };
           calls.set(check.id, { ...check, candidate });
         }
       } else if (message.role === "toolResult") {
@@ -137,19 +167,21 @@ export function discoveryMatcher(definition, mode, filters, seed) {
           check.candidate.end = i;
           if (check.candidate.repeat) candidates.push(check.candidate);
           const output = plain(row).slice(-4000);
-          if (message.isError || /\b(?:failed|failing|failure)\b|exit(?:ed with)? (?:code )?[1-9]/i.test(output)) failed.add(check.key);
-          else if (/\b(?:passed|passing|green|all clear|success(?:ful)?|exit(?:ed with)? (?:code )?0)\b/i.test(output)) {
+          if (message.isError || /\bfail\s+[1-9]\d*\b|\b(?:failed|failing|failures?)\b|exit(?:ed with)? (?:code )?[1-9]/i
+            .test(output.replace(/\b0 (?:failed|failures?)\b/gi, ""))) failed.add(check.key);
+          else if (/\bpass\s+[1-9]\d*\b|\b(?:passed|passing|green|all clear|success(?:ful)?|exit(?:ed with)? (?:code )?0)\b/i.test(output)) {
             if (changed) {
               previousPass = new Set([...previousPass, ...passed]);
               passed.clear();
             }
             failed.delete(check.key);
             passed.add(check.key);
-            changed = false;
+            changed = otherWork = false;
           }
           calls.delete(message.toolCallId);
         }
       }
+      models.set(i, activeModel);
       before.push(i);
     }
     finish(observed.at(-1), observed.at(-1));

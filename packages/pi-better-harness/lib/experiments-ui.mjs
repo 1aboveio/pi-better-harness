@@ -28,10 +28,10 @@ export function select(choices, value) {
   if (value !== undefined) field.value = value;
   return field;
 }
-function label(text, field) { const wrapper = node("label", text); wrapper.append(field); return wrapper; }
-function textInput(value = "", type = "text") { const field = node("input"); field.type = type; field.value = value; return field; }
+export function label(text, field) { const wrapper = node("label", text); wrapper.append(field); return wrapper; }
+export function textInput(value = "", type = "text") { const field = node("input"); field.type = type; field.value = value; return field; }
 function numberInput(value, min, max) { const field = textInput(value, "number"); field.min = min; field.max = max; field.required = true; return field; }
-function panel(title) { const out = node("section", undefined, "panel experiment-panel"); out.append(node("h2", title)); return out; }
+export function panel(title) { const out = node("section", undefined, "panel experiment-panel"); out.append(node("h2", title)); return out; }
 function exportButton(value, name, action) {
   return action("Export JSON", () => {
     const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], {type:"application/json"}));
@@ -281,7 +281,12 @@ async function replay({content, read, action, status}) {
 }
 
 async function datasets({content, read, action}) {
+  if (params().get("view") === "discover") {
+    const { mountDiscovery } = await import("/discovery-ui.mjs");
+    return mountDiscovery({content, read, action});
+  }
   const existing = panel("Saved datasets"), annotate = panel("Dataset annotation");
+  existing.append(link("Discover cases", experimentHref("datasets", {view:"discover"})));
   const source = await sourceFields(read, action, () => {});
   const options = await read("collections");
   const selected = select([]);
@@ -378,7 +383,7 @@ export async function mountExperiments({content, controls, api, status}) {
   const nav = node("nav", undefined, "tabs experiment-tabs");
   nav.setAttribute("aria-label", "Experiments pages");
   for (const label of pages) {
-    const id = label.toLowerCase(), a = link(label, experimentHref(id)); a.dataset.page = id;
+    const id = label.toLowerCase(), a = link(label, experimentHref(id, id === tab ? {} : {view:null})); a.dataset.page = id;
     if (tab === id) a.setAttribute("aria-current", "page");
     nav.append(a);
   }

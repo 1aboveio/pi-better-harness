@@ -46,14 +46,15 @@ function Message({ entry }) {
   </article>;
 }
 
-function Chat({ entries, limited }) {
-  return <Scroller.Provider autoScroll defaultScrollPosition="end">
+function Chat({ entries, limited, selectedEntry }) {
+  return <Scroller.Provider autoScroll={!selectedEntry} defaultScrollPosition={selectedEntry ? "start" : "end"}>
     <Scroller.Root className="chat-scroller">
       <Scroller.Viewport className="chat-viewport" aria-label="Conversation transcript" role="region" tabIndex={0}>
         <Scroller.Content className="chat-transcript">
           {!entries ? <p className="chat-empty" role="status">Loading conversation...</p> :
             (limited || !entries.length) && <p className="chat-empty">{limited ? (entries.length ? "Showing a limited preview of recent history." : "No messages in recent history.") : "No messages yet."}</p>}
           {entries?.map(entry => <Scroller.Item key={entry.id} messageId={entry.id} scrollAnchor={entry.role === "user"}>
+            {entry.id === selectedEntry && <p className="archived-entry" tabIndex={-1} ref={node => node?.focus()}>Selected entry {entry.id}</p>}
             {entry.role === "tool" ? <Tool entry={entry} /> : <Message entry={entry} />}
           </Scroller.Item>)}
         </Scroller.Content>
@@ -66,7 +67,7 @@ function Chat({ entries, limited }) {
 export function mountSessionChat(target) {
   const root = createRoot(target);
   return {
-    draw(frame = {}) { root.render(<Chat entries={frame.entries} limited={frame.limited} />); },
+    draw(frame = {}) { root.render(<Chat entries={frame.entries} limited={frame.limited} selectedEntry={frame.selectedEntry} />); },
     close() { root.unmount(); },
   };
 }

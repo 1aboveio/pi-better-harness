@@ -51,7 +51,7 @@ async function discoveryIndex(root, id, signal) {
   return { paths, limited, unreadable };
 }
 
-async function readDiscoveryLog(path, id, workspace, allowance, signal) {
+async function readDiscoveryLog(path, id, workspace, allowance, signal, onBytes = () => {}) {
   let file, bytes = 0;
   try {
     signal.throwIfAborted();
@@ -59,9 +59,17 @@ async function readDiscoveryLog(path, id, workspace, allowance, signal) {
     file = await openFile(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     if (!sameFile(before, await file.stat()) || await realpath(path) !== path) return { status:"unreadable", bytes };
     const headerBuffer = Buffer.alloc(Math.min(8192, before.size, allowance));
-    bytes = (await file.read(headerBuffer, 0, headerBuffer.length, 0)).bytesRead;
+    let newline = -1;
+    while (bytes < headerBuffer.length && newline < 0) {
+      signal.throwIfAborted();
+      const read = await file.read(headerBuffer, bytes, Math.min(512, headerBuffer.length - bytes), bytes);
+      if (!read.bytesRead) break;
+      newline = headerBuffer.subarray(bytes, bytes + read.bytesRead).indexOf(10);
+      if (newline >= 0) newline += bytes;
+      bytes += read.bytesRead;
+      onBytes(read.bytesRead);
+    }
     signal.throwIfAborted();
-    const newline = headerBuffer.subarray(0, bytes).indexOf(10);
     if (newline < 0) return { status:bytes === allowance || before.size > bytes ? "truncated" : "unreadable", bytes };
     const header = JSON.parse(headerBuffer.toString("utf8", 0, newline));
     if (header?.type !== "session" || header.id !== id || typeof header.cwd !== "string") return { status:"unreadable", bytes };
@@ -74,6 +82,7 @@ async function readDiscoveryLog(path, id, workspace, allowance, signal) {
       const read = await file.read(buffer, bytes, Math.min(64 * 1024, buffer.length - bytes), bytes);
       if (!read.bytesRead) return { status:"unreadable", eligible:true, bytes };
       bytes += read.bytesRead;
+      onBytes(read.bytesRead);
     }
     if (!sameFile(before, await retainedFile(path))) return { status:"unreadable", eligible:true, bytes };
     const log = buffer.toString("utf8");

@@ -25,7 +25,7 @@ async function scopeFixture(t) {
 
 test("behavior search finds a scoped native case with replay before its observed behavior", async t => {
   const {root, scope, sources, service, search} = await scopeFixture(t);
-  const { manager, first, observation, correction, instruction } = await discoverySession(root);
+  const { manager, first, observation, correction, instruction } = await discoverySession(root, {retainedInputs:true});
   const filters = {workspace:root};
   const page = await search(filters);
   assert.equal(page.candidates.length, 1);
@@ -49,7 +49,11 @@ test("behavior search finds a scoped native case with replay before its observed
     const opened = await sources.resolve(source);
     return {manager:opened.manager, workspace:root, agentDirectory:root, projectRoot:root};
   }});
-  const reconstructed = await replay.reconstruction.resolve({source:candidate.reference.source, level:"request"}, new AbortController().signal);
+  const reconstructed = await replay.reconstruction.resolve({source:candidate.reference.source, target:"instruction", level:"request"}, new AbortController().signal);
+  assert.equal(reconstructed.fidelity, "reconstructed");
+  assert.equal(snapshot.eligibility.request, "Instruction inputs reconstructable");
+  assert.match(JSON.stringify(reconstructed.input), /All 6 checks passed/);
+  assert.doesNotMatch(JSON.stringify(reconstructed.input), /passed again/);
   assert.doesNotMatch(JSON.stringify(reconstructed), /SCORER_ONLY/);
   assert.ok(!reconstructed.evidence.some(item => item.id === correction || item.id === observation.entry));
 });
@@ -64,6 +68,7 @@ test("expansion proposes justified controls, preserves unknowns, and deduplicate
   await discoverySession(root, {issue:"#45", kind:"unrelated", phrase:"For #45, edit the documentation index."});
   const seedFilters = {sessionId:seed.manager.getSessionId(), workspace:root};
   const [match] = (await search(seedFilters)).candidates;
+  assert.equal((await service.inspect({reference:match.reference, filters:seedFilters})).eligibility.request, "Instruction inputs incomplete");
   const reviewedSeed = {reference:match.reference, filters:seedFilters, label:"positive"};
   const definition = {behavior, requiredEvidence:"pass", counterexamples:"fixture edit"};
   const expanded = await search({workspace:root}, {definition, mode:"similar", seed:reviewedSeed});

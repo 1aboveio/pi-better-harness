@@ -12,12 +12,95 @@ import { manageInstructions, currentInstructions } from "../lib/instructions.mjs
 import { activeRevision, begin, end } from "../lib/prompt-revisions.mjs";
 import { replayTurn } from "../lib/prompt-turn.mjs";
 import { shareSession, startPromptWeb } from "../lib/prompt-web.mjs";
+import { behavior, discoverySession } from "./fixtures/discovery.mjs";
 
 const text = content => ({ role: "assistant", content });
 const user = content => ({ role: "user", content });
 const action = (name, args) => ({ id: "fixture-" + name, type: "function", function: { name, arguments: JSON.stringify(args) } });
 const toolReply = (call, content) => ({ role: "tool", tool_call_id: call.id, content });
 const edited = "Answer narrow status questions directly. Keep material qualifications.";
+
+test("Console browser discovers native behavior, returns from the original entry, and expands a seed", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1",
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "discover-browser-"));
+  t.after(() => rm(dir, { force:true, recursive:true }));
+  const config = join(dir, "browser.json");
+  await writeFile(config, "{}");
+  const seed = await discoverySession(dir);
+  const similar = await discoverySession(dir, {issue:"#42", phrase:"For #42, validate the widget and wrap up on green."});
+  const control = await discoverySession(dir, {issue:"#43", kind:"control"});
+  const previous = process.env.PI_HARNESS_WEB_UI;
+  process.env.PI_HARNESS_WEB_UI = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_HARNESS_WEB_UI;
+    else process.env.PI_HARNESS_WEB_UI = previous;
+  });
+  const web = await startPromptWeb(dir);
+  t.after(() => web.close());
+  const url = new URL(web.url);
+  const session = "discover-" + process.pid;
+  const browser = async (...args) => (await promisify(execFile)("agent-browser", ["--config", config, "--session", session, ...args], {timeout:20000})).stdout.trim();
+  const click = name => browser("find", "role", "button", "click", "--name", name, "--exact");
+  const clickLink = name => browser("find", "role", "link", "click", "--name", name, "--exact");
+  const waitText = text => browser("wait", "--text", text);
+  let failure;
+  try {
+    await browser("open", url.origin + "/experiments/datasets" + url.hash);
+    await waitText("Dataset annotation");
+    await clickLink("Discover cases");
+    await browser("set", "viewport", "1280", "900");
+    await browser("find", "label", "Describe the behavior", "fill", behavior);
+    await browser("click", "summary");
+    await browser("find", "label", "Session ID", "fill", seed.manager.getSessionId());
+    await click("Discover");
+    const seedButton = `Inspect positive case ${seed.observation.entry}`;
+    await waitText(seedButton);
+    await browser("focus", `.discovery-candidates button`);
+    await browser("press", "Enter");
+    await waitText("SCORER_ONLY");
+    assert.equal(await browser("eval", "document.activeElement.textContent"), '"Conversation and evidence"');
+    assert.equal(await browser("eval", "[...document.querySelectorAll('[data-phase=\"scorer-only\"]')].some(row => row.textContent.includes('SCORER_ONLY'))"), "true");
+    if (process.env.PI_DISCOVERY_SCREENSHOTS) await browser("screenshot", join(process.env.PI_DISCOVERY_SCREENSHOTS, "discovery-desktop.png"));
+    await clickLink("Open original session");
+    await waitText(`Selected entry ${seed.observation.entry}`);
+    assert.match(await browser("get", "url"), new RegExp(`${seed.manager.getSessionId()}.*branchId=${seed.correction}.*entryId=${seed.observation.entry}`));
+    await clickLink("Back to Discover cases");
+    await waitText("SCORER_ONLY");
+    assert.equal(await browser("eval", "document.querySelector('.experiment-panel textarea').value"), JSON.stringify(behavior));
+    await browser("select", "select[aria-label='Behavior label']", "positive");
+    await click("Keep reviewed case");
+    await click("Confirm seed");
+    await waitText(`Seed confirmed · Entry ${seed.observation.entry}`);
+    await browser("find", "label", "Session ID", "fill", "");
+    await browser("find", "label", "Required evidence", "fill", "passing checks");
+    await browser("find", "label", "Counterexamples", "fill", "fixture edit");
+    await click("Find similar");
+    await waitText(`Inspect positive case ${similar.observation.entry}`);
+    await click("Find counterexamples");
+    await waitText(`Inspect control case ${control.observation.entry}`);
+    await browser("set", "viewport", "390", "844");
+    await click(`Inspect control case ${control.observation.entry}`);
+    await waitText("Updated the requested fixture");
+    assert.equal(await browser("eval", "document.documentElement.scrollWidth <= innerWidth"), "true");
+    if (process.env.PI_DISCOVERY_SCREENSHOTS) await browser("screenshot", join(process.env.PI_DISCOVERY_SCREENSHOTS, "discovery-narrow.png"));
+    await click("Back to candidates");
+    await waitText("Supervisor intervention unknown");
+    assert.equal(await browser("eval", "document.activeElement.textContent"), `"Inspect control case ${control.observation.entry}"`);
+    await clickLink("Back to datasets");
+    await waitText("Save annotation");
+  } catch (error) {
+    failure = error;
+    t.diagnostic(await browser("snapshot").catch(error => error.message));
+    throw error;
+  } finally {
+    try { await browser("close"); }
+    catch (error) {
+      if (!failure) throw error;
+      t.diagnostic(`Browser cleanup: ${error.message}`);
+    }
+  }
+});
 
 async function fixture(t, respond, sharedDir) {
   const root = await mkdtemp(join(tmpdir(), "prompt-experiment-"));
@@ -225,7 +308,9 @@ test("Web evaluates a recommended set of complete sessions against their predecl
     assert.ok(s.calls.every(body=>!JSON.stringify(body.messages).includes("acceptance.json") && !JSON.stringify(body).includes("Original answer")));
   }
   if (process.env.PI_CONSOLE_BROWSER_ACCEPTANCE === "1") {
-    const browser = async (...args) => (await promisify(execFile)("agent-browser",["--session","epic-"+process.pid,...args],
+    const browserConfig = join(f.dir, "browser-test.json");
+    await writeFile(browserConfig, "{}");
+    const browser = async (...args) => (await promisify(execFile)("agent-browser",["--config",browserConfig,"--session","epic-"+process.pid,...args],
       {timeout:30000})).stdout.trim();
     try {
       await browser("open",url.origin+"/prompts/edit"+url.hash);
