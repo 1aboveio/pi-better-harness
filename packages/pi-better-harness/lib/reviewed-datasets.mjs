@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import lockfile from "proper-lockfile";
-import { createCaseDiscovery } from "./case-discovery.mjs";
+import { createCaseDiscovery, nativeTaskGroup } from "./case-discovery.mjs";
 import { consoleExperimentSources } from "./console-experiment-sources.mjs";
 import { fields, validateDataset, validateRubric } from "./experiment-spec.mjs";
 import { experimentDigest, experimentStore, snapshotExperimentData } from "./experiment-store.mjs";
@@ -11,6 +11,12 @@ export const maxDatasetCases = 40;
 const splits = ["train", "validation", "holdout"];
 const labels = ["positive", "control", "unknown"];
 const interventions = ["required", "optional", "unnecessary", "unknown"];
+
+export function inheritedSupervisorExpectations(saved) {
+  const expectations = (saved?.supervisorRubric ?? saved?.rubric)?.expectations ?? [];
+  return expectations.map(expectation => interventions.includes(expectation.criteria?.intervention) ? expectation
+    : { ...expectation, criteria:{label:"unknown", intervention:"unknown"} });
+}
 
 function text(value, limit, name, required = false) {
   if (typeof value !== "string" || value.length > limit || required && !value.trim()) throw Error(`Enter a valid ${name}.`);
@@ -69,7 +75,7 @@ export async function createReviewedDatasets(agentDirectory) {
     } finally { await release(); }
   }
 
-  async function checkSources(items, saved, sources, workspace) {
+  async function checkSources(items, saved, sources, {workspace, manual} = {}) {
     const prior = saved?.dataset.cases ?? [];
     const annotations = new Map(saved?.collection.annotations.map(item => [item.id, item]));
     if (workspace && prior.some(item => annotations.get(item.id)?.workspace !== workspace)) {
@@ -79,7 +85,8 @@ export async function createReviewedDatasets(agentDirectory) {
       const annotation = annotations.get(item.id);
       return annotation?.reviewed ? [{...annotation.reviewed, id:item.id}] : [];
     });
-    const results = await discovery.verifyReview([...items, ...retained]);
+    const references = [...items, ...retained];
+    const results = references.length ? await discovery.verifyReview(references) : [];
     const rows = [];
     const errors = [];
     const occupied = new Map();
@@ -96,11 +103,18 @@ export async function createReviewedDatasets(agentDirectory) {
     const priorReviews = new Map(retained.map((item, index) => [item.id, results[items.length + index]]));
     for (const item of prior) {
       const checked = priorReviews.get(item.id);
-      if (checked ? !checked.available : !await sources.resolve(item.source).then(() => true, () => false)) {
+      const opened = checked ? undefined : await sources.resolve(item.source).catch(() => undefined);
+      if (checked ? !checked.available : !opened) {
         errors.push(`Existing case ${item.id} has an unavailable source.`);
         continue;
       }
-      const conflict = track(item.source, item.taskGroup, checked?.taskGroup, item.split, checked?.observedIds);
+      const relatedGroup = checked ? checked.taskGroup : nativeTaskGroup(opened);
+      const conflict = track(item.source, item.taskGroup, relatedGroup, item.split, checked?.observedIds);
+      if (conflict) errors.push(conflict);
+    }
+    if (manual) {
+      const {opened, taskGroup, split} = manual;
+      const conflict = track(opened.source, taskGroup, nativeTaskGroup(opened), split);
       if (conflict) errors.push(conflict);
     }
     for (const [index, item] of items.entries()) {
@@ -124,7 +138,7 @@ export async function createReviewedDatasets(agentDirectory) {
     const name = saved?.collection.name ?? text(args.name, 160, "dataset name", true);
     const cases = items.map(item => draftCase(item, workspace));
     if ((saved?.dataset.cases.length ?? 0) + cases.length > maxDatasetCases) throw Error("Dataset case limit reached.");
-    const {rows, errors} = await checkSources(cases, saved, sources, workspace);
+    const {rows, errors} = await checkSources(cases, saved, sources, {workspace});
     if (previous && !(await list()).some(item => item.version === previous && item.current)) {
       errors.push("The destination dataset changed. Select its current version and review again.");
     }
@@ -152,13 +166,13 @@ export async function createReviewedDatasets(agentDirectory) {
     const {name, reviewer, previous, rows} = draft.preview;
     draft.saving = writeCollection(previous, async () => {
       const saved = previous ? await load(previous) : undefined;
-      const fresh = await checkSources(rows, saved, sources, draft.workspace);
+      const fresh = await checkSources(rows, saved, sources, {workspace:draft.workspace});
       const failures = [...fresh.errors, ...fresh.rows.map(row => row.reason).filter(Boolean)];
       if (failures.length) throw Error(`Draft sources changed. ${failures[0]}`);
       const dataset = {name, cases:[...(saved?.dataset.cases ?? [])]};
       const review = {reviewer, revision:args.id};
       const instruction = {name, review, expectations:[...(saved?.rubric.expectations ?? [])]};
-      const supervisor = {name, review, expectations:[...(saved?.supervisorRubric ?? saved?.rubric)?.expectations ?? []]};
+      const supervisor = {name, review, expectations:inheritedSupervisorExpectations(saved)};
       const annotations = [...(saved?.collection.annotations ?? [])];
       for (const row of fresh.rows) {
         const id = randomUUID();
@@ -193,6 +207,11 @@ export async function createReviewedDatasets(agentDirectory) {
       available:checks.get(item.id) ?? await sources.resolve(item.source).then(() => true, () => false)})));
   }
 
-  return {agentDir, scope, directory, store, discovery, load, list, writeCollection, review, save, availability,
+  async function verifyManualAppend(saved, sources, manual) {
+    const {errors} = await checkSources([], saved, sources, {manual});
+    if (errors.length) throw Error(errors[0]);
+  }
+
+  return {agentDir, scope, directory, store, discovery, load, list, writeCollection, review, save, availability, verifyManualAppend,
     pending:(id, authority) => getDraft(id, authority).preview};
 }

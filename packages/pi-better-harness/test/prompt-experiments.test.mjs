@@ -185,13 +185,19 @@ test("Console browser discovers native behavior, returns from the original entry
     assert.equal(requests.length, 4);
     await clickLink("Datasets");
     await waitText("Dataset 2 cases");
-    const annotation = await discoverySession(dir, {issue:"#73"});
+    const annotation = await discoverySession(dir, {issue:"#31"});
     await browser("find", "label", "Search authorized sessions", "fill", annotation.manager.getSessionId());
     await click("Find sessions");
     await waitText("Use selected session");
     await click("Use selected session");
     await waitText("Evidence cutoff");
     await browser("find", "label", "Reviewer", "fill", "Manual operator");
+    await choose("Label", "positive");
+    await choose("Split", "holdout");
+    await click("Save annotation");
+    await waitText("Related tasks and retries must remain in one split.");
+    assert.equal(new URL(await browser("get", "url")).searchParams.get("collection"), version);
+    await choose("Split", "train");
     await click("Save annotation");
     await waitText("Dataset 3 cases");
   } catch (error) {

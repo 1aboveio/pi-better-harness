@@ -5,7 +5,7 @@ import { register } from "tsx/esm/api";
 import { ModelRuntime, VERSION } from "@earendil-works/pi-coding-agent";
 import { readCodexTemplate } from "./codex-model-prompt.mjs";
 import { consoleExperimentSources } from "./console-experiment-sources.mjs";
-import { createReviewedDatasets, maxDatasetCases } from "./reviewed-datasets.mjs";
+import { createReviewedDatasets, inheritedSupervisorExpectations, maxDatasetCases } from "./reviewed-datasets.mjs";
 import { experimentDigest } from "./experiment-store.mjs";
 import { pinSpec } from "./experiment-spec.mjs";
 import { createExperiments } from "./experiments.mjs";
@@ -26,12 +26,17 @@ const rubricScorer = {
     for (const arm of ["baseline", "candidate"]) {
       const output = pair[arm].output;
       const decision = output?.decision?.text;
-      if (typeof decision === "string" && (criteria.contains || criteria.excludes)) {
+      if (output?.mode === "shadow") {
+        const required = criteria.intervention === "required" && criteria.label === "positive";
+        const unnecessary = criteria.intervention === "unnecessary" && criteria.label === "negative";
+        if (output.coverage !== "observed" || !(required || unnecessary)) {
+          return {reason:"No independently checkable Supervisor intervention expectation for this output"};
+        }
+        const proposed = output.timeline.some(step => step.kind === "proposal");
+        verdicts[arm] = proposed === required ? "pass" : "fail";
+      } else if (typeof decision === "string" && (criteria.contains || criteria.excludes)) {
         verdicts[arm] = (!criteria.contains || decision.includes(criteria.contains)) &&
           (!criteria.excludes || !decision.includes(criteria.excludes)) ? "pass" : "fail";
-      } else if (output?.mode === "shadow" && output.coverage === "observed" && ["positive", "negative"].includes(criteria.label)) {
-        const proposed = output.timeline.some(step => step.kind === "proposal");
-        verdicts[arm] = proposed === (criteria.label === "positive") ? "pass" : "fail";
       } else return { reason:"No independently checkable expectation for this output" };
     }
     return { ...verdicts, evidence:pair.expectation.evidence };
@@ -285,32 +290,31 @@ export async function createConsoleExperiments(agentDirectory, { eventRequest, i
   }
 
   async function annotate(args, sources) {
-    const { source, workspace, event, branch } = await sources.resolve(args.source ?? {});
+    const opened = await sources.resolve(args.source ?? {});
+    const { source, workspace, event, branch } = opened;
     const name = args.name?.trim();
     const saved = args.collection ? await loadCollection(args.collection) : undefined;
     const prior = saved?.collection;
     if (!name || name.length > 160 || !["positive", "negative", "unknown"].includes(args.label) || !args.reviewer?.trim())
       throw Error("Enter a dataset name, reviewed label and reviewer.");
     const data = saved?.dataset ?? { name, cases:[] };
-    await verifyCases(data, sources);
     if (data.cases.length >= limits.cases) throw Error("Dataset case limit reached.");
     const startEntry = args.startEntry || undefined;
     if (startEntry && !branch.slice(0, branch.findIndex(item => item.id === source.entryId) + 1).some(item => item.id === startEntry))
       throw Error("Interval start is outside the selected point's ancestry.");
     const id = randomUUID();
     const taskGroup = args.taskGroup?.trim() || source.sessionId;
-    if (data.cases.some(item => item.source.sessionId === source.sessionId && item.split !== args.split))
-      throw Error("Cases from the same session must stay in the same split.");
     const criteria = { label:args.label, expected:args.expected || "", ...(args.contains && {contains:args.contains}),
       ...(args.excludes && {excludes:args.excludes}), ...(args.files && {files:args.files}) };
     const evidence = [{kind:event ? "supervisor-event" : "native-entry", id:event?.id ?? source.entryId, source}];
     return curation.writeCollection(args.collection, async () => {
+      await curation.verifyManualAppend(saved, sources, {opened, taskGroup, split:args.split});
       const expectation = {caseId:id, criteria, source:"Console operator review", evidence};
       const review = {reviewer:args.reviewer.trim(), revision:id};
       const dataset = await history.saveDataset({name, cases:[...data.cases, {id, source, taskGroup, split:args.split}]});
       const rubric = await history.saveRubric({name, review, expectations:[...(saved?.rubric.expectations ?? []), expectation]});
       const supervisorRubric = saved?.supervisorRubric && await history.saveRubric({name, review,
-        expectations:[...saved.supervisorRubric.expectations, expectation]});
+        expectations:[...inheritedSupervisorExpectations(saved), {...expectation, criteria:{label:"unknown", intervention:"unknown"}}]});
       const value = { name, dataset, rubric, ...(supervisorRubric && {supervisorRubric}), ...(prior && {previous:args.collection}),
         annotations:[...(prior?.annotations ?? []), { id, workspace, reviewer:args.reviewer.trim(),
           ...(startEntry && {startEntry}), ...(event && {eventId:event.id}) }] };

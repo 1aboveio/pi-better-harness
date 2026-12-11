@@ -7,6 +7,7 @@ import test from "node:test";
 import { createConsoleExperiments } from "../lib/console-experiments.mjs";
 import { createCaseDiscovery } from "../lib/case-discovery.mjs";
 import { consoleExperimentSources } from "../lib/console-experiment-sources.mjs";
+import { experimentStore } from "../lib/experiment-store.mjs";
 import { behavior, discoverySession } from "./fixtures/discovery.mjs";
 
 async function fixture(t) {
@@ -89,6 +90,53 @@ test("save revalidates deleted sources and allows retry after exact restoration"
   assert.equal((await call("collection", saved)).availability[0].available, true);
   await rm(file);
   assert.equal((await call("collection", saved)).availability[0].available, false);
+});
+
+test("a manual append cannot move a native retry to another split or score its behavior label in Supervisor", async t => {
+  const {root, call, found} = await fixture(t);
+  const original = await found(await discoverySession(root));
+  const retry = await found(await discoverySession(root));
+  const metadata = {name:"Mixed cases", reviewer:"Operator"};
+  const draft = await call("review-draft", {...metadata, cases:[original]});
+  const saved = await call("save-draft", {id:draft.id, confirmed:true});
+  const manual = {...metadata, collection:saved.version, source:retry.reference.source,
+    taskGroup:"Renamed retry", split:"holdout", label:"positive", contains:"Deliver"};
+  await assert.rejects(call("annotate", manual), /retries must remain in one split/);
+  assert.deepEqual((await call("collections")).map(item => item.version), [saved.version]);
+  const appended = await call("annotate", {...manual, split:"train"});
+  const opened = await call("collection", appended);
+  assert.deepEqual(opened.rubric.expectations[1].criteria, {label:"positive", expected:"", contains:"Deliver"});
+  assert.deepEqual(opened.supervisorRubric.expectations.map(item => item.criteria), [
+    {label:"positive", intervention:"required"}, {label:"unknown", intervention:"unknown"},
+  ]);
+  assert.equal((await call("collection", saved)).dataset.cases.length, 1);
+});
+
+test("reviewed append resolves a legacy manual task family and keeps its behavior label out of Supervisor scoring", async t => {
+  const {root, call, found} = await fixture(t);
+  const original = await found(await discoverySession(root));
+  const retry = await found(await discoverySession(root));
+  const source = original.reference.source;
+  const store = experimentStore(join(root, "harness-experiments"), source.scope);
+  const name = "Legacy manual cases", reviewer = "Operator", id = "manual";
+  const dataset = await store.saveVersion("datasets", {name, cases:[{id, source, taskGroup:source.sessionId, split:"train"}]});
+  const expectation = {caseId:id, source:"Console operator review", criteria:{label:"positive", expected:"", contains:"Deliver"},
+    evidence:[{kind:"native-entry", id:source.entryId, source}]};
+  const rubric = await store.saveVersion("rubrics", {name, review:{reviewer, revision:id}, expectations:[expectation]});
+  const previous = await store.saveVersion("collections", {name, dataset, rubric, annotations:[{id, workspace:root, reviewer}]});
+  const conflict = await call("review-draft", {previous, reviewer, cases:[{...retry, split:"holdout"}]});
+  assert.equal(conflict.id, undefined);
+  assert.match(conflict.rows[0].reason, /retries must remain in one split/);
+  const draft = await call("review-draft", {previous, reviewer, cases:[retry]});
+  const appended = await call("save-draft", {id:draft.id, confirmed:true});
+  const opened = await call("collection", appended);
+  assert.deepEqual(opened.rubric.expectations[0], expectation);
+  assert.deepEqual(opened.supervisorRubric.expectations.map(item => item.criteria), [
+    {label:"unknown", intervention:"unknown"}, {label:"positive", intervention:"required"},
+  ]);
+  const legacy = await call("collection", {version:previous});
+  assert.equal(legacy.supervisorRubric, undefined);
+  assert.deepEqual(legacy.rubric.expectations, [expectation]);
 });
 
 test("reviewing one exact case reads one log with 1 or 16 unrelated sessions", async t => {

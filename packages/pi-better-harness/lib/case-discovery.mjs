@@ -82,6 +82,14 @@ function taskGroupFor(workspace, { task, references }) {
   return digest(`${workspace}\0${[...references].sort()[0] ?? task.toLowerCase().replace(/\s+/g, " ").trim()}`);
 }
 
+export function nativeTaskGroup({ source, workspace, branch }) {
+  const point = branch.findIndex(entry => entry.id === source.entryId);
+  for (let index = point; index >= 0; index--) {
+    const entry = branch[index];
+    if (isConversation(entry) && entry.message.role === "user") return taskGroupFor(workspace, scopedInstruction(entry));
+  }
+}
+
 function branchRole(rows) {
   // Older Pi sessions may carry no role provenance. A title is not a role.
   return rows.findLast(row => row?.type === "custom" && row.customType === "agent-catalog-provenance")?.data?.roleId;
