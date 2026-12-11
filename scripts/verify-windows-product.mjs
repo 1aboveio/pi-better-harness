@@ -30,6 +30,10 @@ const embeddedNext = option("--embedded-next-packs");
 const embeddedEvidence = option("--embedded-evidence");
 const embeddedApproval = option("--embedded-approval");
 const embeddedApprovalSha256 = option("--embedded-approval-sha256");
+const embeddedStageSource = option("--embedded-stage-source");
+const embeddedStageSourceSha256 = option("--embedded-stage-source-sha256");
+const embeddedAttempt = option("--embedded-attempt");
+const embeddedProtectedPipe = process.argv.includes("--embedded-protected-pipe");
 if ([embeddedStage, embeddedNext, embeddedEvidence, embeddedApproval, embeddedApprovalSha256].some(value => value !== undefined)) {
   assert.ok(embeddedStage && embeddedNext && embeddedEvidence && !registry && !corporate && !baseline && !directOnly && !sandboxBaseline,
     "Use --embedded-stage, --embedded-next-packs and --embedded-evidence together with local A packs");
@@ -305,6 +309,10 @@ async function verifyEmbedded(directory, scenario) {
   if (evidence) assert.ok(!existsSync(join(evidence, `${stage}.json`)), `Evidence already exists for ${stage}`);
   execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates,
     ...(hosted ? [] : [`--stage=${stage}`, `--evidence=${evidence}`, `--next-packs=${resolve(embeddedNext)}`]),
+    ...(embeddedProtectedPipe ? ["--protected-pipe"] : []),
+    ...(embeddedStageSource !== undefined ? [`--stage-source=${resolve(embeddedStageSource)}`] : []),
+    ...(embeddedStageSourceSha256 !== undefined ? [`--stage-source-sha256=${embeddedStageSourceSha256}`] : []),
+    ...(embeddedAttempt !== undefined ? [`--attempt=${embeddedAttempt}`] : []),
     ...(embeddedApproval ? [`--approval=${resolve(embeddedApproval)}`, `--approval-sha256=${embeddedApprovalSha256}`] : [])], {
     cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: launcherMs,
   });

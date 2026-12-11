@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, join, win32 } from "node:path";
@@ -38,6 +39,45 @@ export const foregroundReadyMs = 180_000;
 export const fixtureDeadlineMs = stage => ({ "worker-readiness": 240_000, "active-update": 535_000,
   ownership: 600_000, cancellation: 660_000, "result-delivery": 660_000, full: 1_080_000 })[fixtureStage(stage)];
 
+export async function sampleActiveRpc(scenario, rpc) {
+  if (scenario !== "full") return undefined;
+  const timings = [];
+  for (let index = 0; index < 12; index++) {
+    const at = performance.now();
+    await rpc("get_state");
+    timings.push(performance.now() - at);
+  }
+  timings.sort((a, b) => a - b);
+  return { samples: timings.length, median: timings[6], max: timings.at(-1), samplingIntervalMs: 30 };
+}
+
+export function ownedProcessLedger() {
+  const known = new Map();
+  return {
+    remember(owned) {
+      for (const { ProcessId: pid, CreationDate: created } of owned) {
+        const identities = known.get(pid) ?? new Set();
+        // An identified reused PID cannot erase an earlier fixture identity.
+        identities.add(created ?? null);
+        known.set(pid, identities);
+      }
+    },
+    observe(processes) {
+      const current = new Map(processes?.map(row => [row.ProcessId, row.CreationDate]));
+      return [...known].flatMap(([pid, identities]) => [...identities].map(created => {
+        let state = "unknown";
+        if (processes && !current.has(pid)) state = "absent";
+        else if (created && current.get(pid)) state = current.get(pid) === created ? "alive" : "reused";
+        return { pid, created, state };
+      }));
+    },
+  };
+}
+
+export function assertOwnedProcessesGone(sampled, known) {
+  assert.ok(sampled && known.every(row => row.state === "absent" || row.state === "reused"), "Known process cleanup is incomplete");
+}
+
 export function stageRun(name, now = () => performance.now()) {
   const plan = plans[fixtureStage(name)];
   const start = now(), deadline = start + fixtureDeadlineMs(name);
@@ -75,24 +115,75 @@ const receiptDigests = ["archiveSha256", "sourceSha256", "bindingSha256", "evide
 const cleanupFields = ["ordinaryProfileRemoved", "ordinaryAccountRemoved", "jobsAndProcessesGone", "schedulerTasksAbsent",
   "holdsClosed", "generationLeasesClosed", "databaseAndSidecarsRemoved", "attemptSecretsRemoved", "transportQuiescent"];
 
-function pinnedJson(path, digest) {
+function pinnedBytes(path, digest, limit = 65536) {
   assert.match(digest, sha256, "Expected a reviewed SHA-256");
   assert.ok(lstatSync(path).isFile(), "Expected a regular admission file");
   const fd = openSync(path, "r");
   try {
-    assert.ok(fstatSync(fd).isFile(), "Expected a regular admission file");
-    const buffer = Buffer.alloc(65_537);
+    const stat = fstatSync(fd);
+    assert.ok(stat.isFile() && stat.size > 0 && stat.size <= limit, "Invalid admission file size");
+    const buffer = Buffer.alloc(stat.size + 1);
     let bytes = 0;
     while (bytes < buffer.length) {
       const count = readSync(fd, buffer, bytes, buffer.length - bytes, null);
       if (!count) break;
       bytes += count;
     }
-    assert.ok(bytes > 0 && bytes < buffer.length, "Invalid admission file size");
+    assert.equal(bytes, stat.size, "Admission file size changed");
     const body = buffer.subarray(0, bytes);
     assert.equal(createHash("sha256").update(body).digest("hex"), digest, "Admission file checksum mismatch");
-    return JSON.parse(body.toString("utf8"));
+    return body;
   } finally { closeSync(fd); }
+}
+
+const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+const pinnedJson = (path, digest) => JSON.parse(pinnedBytes(path, digest).toString("utf8"));
+
+export function checkStageSource(source, stage, inputs) {
+  assert.equal(source.stage, stage, "Stage source scenario mismatch");
+  assert.match(source.fixtureRevision, revision);
+  assert.match(source.candidateRevision, revision);
+  assert.deepEqual(source.inputs, inputs, "Protected stage source inputs differ from clean fixture inputs");
+  return source;
+}
+
+export function verifyCaptureSource(sourcePath, sourceSha256, attempt, stage, inputs) {
+  assert.match(attempt, attemptId);
+  assert.ok(targetedStages.includes(stage), "Expected a targeted capture stage");
+  checkStageSource(pinnedJson(sourcePath, sourceSha256), stage, inputs);
+}
+
+export function stageResultRow(stage, attempt, sourceSha256, checkpoints) {
+  assert.match(attempt, attemptId);
+  assert.match(sourceSha256, sha256);
+  assert.ok(targetedStages.includes(stage));
+  const phases = checkpoints.map(entry => entry.phase);
+  assert.deepEqual(phases, plans[stage]);
+  return ["PI_EMBEDDED_RESULT", stage, attempt, sourceSha256, phases.join(",")].join("\t");
+}
+
+function verifyStageExport(path, receipt, inputs) {
+  // Use the same bounded archive bytes for digest, member list and reads. Never extract paths.
+  const bytes = pinnedBytes(path, receipt.evidenceSha256, 64 * 1024 * 1024);
+  const tar = process.platform === "win32" ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+  const read = (...args) => execFileSync(tar, args, { input: bytes, timeout: 20000, maxBuffer: 65536, windowsHide: true });
+  const members = read("-tzf", "-").toString("utf8").split(/\r?\n/);
+  const member = name => {
+    assert.equal(members.filter(item => item === name).length, 1, `Expected one protected ${name}`);
+    return read("-xOzf", "-", name);
+  };
+  const source = member("source.json");
+  assert.equal(hash(source), receipt.sourceSha256, "Protected source checksum mismatch");
+  const info = checkStageSource(JSON.parse(source.toString("utf8")), receipt.stage, inputs);
+  assert.equal(info.fixtureRevision, receipt.fixture, "Protected source fixture revision mismatch");
+  assert.equal(info.candidateRevision, receipt.candidate, "Protected source candidate revision mismatch");
+  const rows = member("embedded-stage.tsv").toString("utf8").split(/\r?\n/).map(line => line.split("\t"));
+  assert.ok(!rows.some(row => row[2] === "PI_EMBEDDED_FAILURE"), "Protected stage capture recorded a failure");
+  const results = rows.filter(row => row[2] === "PI_EMBEDDED_RESULT");
+  assert.equal(results.length, 1, "Expected one captured successful stage result");
+  assert.equal(results[0][0], "ordinary-untrusted");
+  assert.deepEqual(results[0].slice(3), [receipt.stage, receipt.attempt, receipt.sourceSha256, plans[receipt.stage].join(",")],
+    "Protected checkpoint evidence differs from the approved stage attempt");
 }
 
 export function requireTargetedPasses(candidate, approvalPath, digest) {
@@ -130,6 +221,7 @@ export function requireTargetedPasses(candidate, approvalPath, digest) {
       receipt.ordinaryBatchVerified === true && receipt.protectedCaptureVerified === true &&
       /^S-1-5-21-(?:[0-9]+-){3}[0-9]+$/.test(receipt.ordinarySid) && !receipt.firstError && !receipt.firstFailure && !receipt.cleanupFailure &&
       cleanupFields.every(key => receipt.cleanup?.[key] === true), `Controller did not verify a clean ${stage} pass`);
+    verifyStageExport(join(dirname(approvalPath), receipt.evidenceName), receipt, candidate);
   }
   return digest;
 }

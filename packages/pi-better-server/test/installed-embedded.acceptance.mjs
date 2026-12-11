@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
-import { executableIdentity, fixtureStage, foregroundReadyMs, stageRun } from "./support/installed-embedded-stages.mjs";
+import { assertOwnedProcessesGone, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun } from "./support/installed-embedded-stages.mjs";
 
 const [pi, root, mode] = process.argv.slice(2);
 const windows = mode === "windows-embedded";
@@ -36,6 +36,7 @@ const startPi = (args, options) => windows
   ? spawn(process.execPath, [pi, ...args], { ...options, windowsHide: true })
   : spawn(pi, args, options);
 const hosts = [];
+const ownedProcesses = ownedProcessLedger();
 let initialWindows;
 const identitySubjects = new Map();
 let failureWorker, failureReadStart;
@@ -228,6 +229,7 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
 }
 
 async function close(host) {
+  if (windows && host.child.exitCode === null && host.child.signalCode === null) ownedWindowsProcesses([host.child.pid]);
   host.child.stdin.end();
   const timer = setTimeout(() => host.child.kill("SIGKILL"), 5000);
   try { assert.deepEqual(await host.exit, { code: 0, signal: null }); }
@@ -243,17 +245,16 @@ function generationRoot(doctorRow, version) {
   return retained;
 }
 
-function windowsProcesses() {
+function windowsProcesses(timeout = 15000) {
   const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const sample = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command",
     "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
       "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate)"],
-  { encoding: "utf8", windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024 });
+  { encoding: "utf8", windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024 });
   return JSON.parse(sample);
 }
 
-function windowsInventory(foregroundPids) {
-  const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^(?:pi-better-(?:server|operations|worker)-|pi-wb-)/i.test(name)).sort();
+function ownedWindowsProcesses(foregroundPids) {
   const processes = windowsProcesses();
   const pids = new Set(foregroundPids);
   // An Embedded Background runner may be detached. Include fixture command
@@ -266,11 +267,18 @@ function windowsInventory(foregroundPids) {
     previous = pids.size;
     for (const proc of processes) if (pids.has(proc.ParentProcessId)) pids.add(proc.ProcessId);
   }
+  const owned = processes.filter(proc => pids.has(proc.ProcessId));
+  ownedProcesses.remember(owned);
+  return { pids, owned, processes };
+}
+
+function windowsInventory(foregroundPids) {
+  const { pids, owned, processes } = ownedWindowsProcesses(foregroundPids);
+  const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^(?:pi-better-(?:server|operations|worker)-|pi-wb-)/i.test(name)).sort();
   const tcp = execFileSync(join(process.env.SystemRoot, "System32", "netstat.exe"), ["-ano", "-p", "tcp"], {
     encoding: "utf8", windowsHide: true, timeout: 15000,
   }).split(/\r?\n/).map(line => line.trim()).filter(line => /\bLISTENING\b/i.test(line) && pids.has(Number(line.split(/\s+/).at(-1))));
-  const owned = processes.filter(proc => pids.has(proc.ProcessId));
-  return { pipes, tcp, owned };
+  return { pipes, tcp, owned, processes };
 }
 
 function inventoryEvidence({ owned, pipes, tcp }) {
@@ -534,14 +542,8 @@ async function runAcceptance() {
   const readStart = windows ? (await import(pathToFileURL(join(dirname(workerEntry(generationA)), "shared-windows-native.mjs")).href)).windowsProcessStart : undefined;
   failureReadStart = readStart;
   if (windows) identitySubjects.get("embedded-A").generation = generationA;
-  const timings = [];
-  for (let index = 0; !windows && index < 12; index++) {
-    const at = performance.now();
-    await a.rpc("get_state");
-    timings.push(performance.now() - at);
-  }
-  if (timings.length) report.activeRpcMs = { samples: timings.length, median: timings.sort((a, b) => a - b)[6], max: timings.at(-1), samplingIntervalMs: 30 };
   if (original) await until("A command did not start", () => existsSync(marker));
+  report.activeRpcMs = await sampleActiveRpc(scenario, a.rpc);
   const session = (await a.rpc("get_state")).sessionFile;
   assert.ok(session);
   report.stage = "ordinary-subagent-admission";
@@ -570,6 +572,7 @@ async function runAcceptance() {
     return worker;
   };
   const notification = id => inspection.prepare("SELECT claimed,entry FROM shared_subagent_notifications_v1 WHERE id=?").get(id);
+  let b, generationB, SessionManager;
   try {
   try {
     await until("Ordinary worker did not reach the offline model", () => offline.gate(prompt)?.state === "waiting", windows ? 45000 : undefined);
@@ -611,7 +614,7 @@ async function runAcceptance() {
   heldOriginal();
   stages?.mark("worker-ready");
   if (stages && !stages.needs("b-ready")) return;
-  const { SessionManager } = await import(pathToFileURL(sdk.sdkEntry).href);
+  ({ SessionManager } = await import(pathToFileURL(sdk.sdkEntry).href));
   const siblingFile = join(root, "subagent-sibling.jsonl");
   const ownerSnapshot = readFileSync(session);
   writeFileSync(siblingFile, ownerSnapshot);
@@ -634,9 +637,8 @@ async function runAcceptance() {
   report.originalModelGate.updateElapsedMs = performance.now() - requestedAt;
   installed(artifacts.next);
   report.stage = "observe-and-stop-from-B";
-  const b = foreground("embedded-B", session);
+  b = foreground("embedded-B", session);
   report.b = { pid: b.child.pid };
-  let generationB;
   try {
     await b.rpc("get_state");
     report.b.startupMs = performance.now() - b.start;
@@ -1148,10 +1150,29 @@ try {
     saveReport();
   }
   console.error(`Installed Embedded failed at ${report.stage}`, report.firstFailure);
+  if (windows && process.env.PI_EMBEDDED_PROTECTED_PIPE === "1") {
+    const { code, location } = report.firstFailure;
+    const safeCode = /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : "unknown";
+    writeFileSync(1, ["PI_EMBEDDED_FAILURE", report.stage, safeCode, location ?? "unknown"].join("\t") + "\n");
+    const field = value => value ? Buffer.from(value, "utf8").toString("base64") : "-";
+    const captured = new Set();
+    for (const row of [...(report.failureIdentities ?? []), ...(report.windowsIdentities ?? []).flatMap(sample => sample.rows)]) {
+      const line = ["PI_EMBEDDED_IDENTITY", row.role, row.pid ?? 0, row.status, row.parentPid ?? "-", row.start ?? "-",
+        field(row.expected), field(row.actual)].join("\t");
+      if (captured.has(line)) continue;
+      captured.add(line);
+      writeFileSync(1, line + "\n");
+    }
+  }
   process.exitCode = 1;
 } finally {
   progress("cleanup-start", {}, true);
+  let cleanupSample = true;
   if (windows) {
+    if (hosts.length) {
+      try { ownedWindowsProcesses(hosts.filter(host => host.child.exitCode === null && host.child.signalCode === null).map(host => host.child.pid).filter(Boolean)); }
+      catch { cleanupSample = false; }
+    }
     for (const name of ["embedded-A.executions.abort", "final-background.executions.abort"]) writeFileSync(join(root, name), "");
   }
   for (const host of hosts) host.child.stdin.end();
@@ -1176,15 +1197,16 @@ try {
   }
   if (windows && initialWindows && hosts.length) {
     try {
-      const active = windowsInventory(hosts.map(host => host.child.pid).filter(Boolean));
       const deadline = performance.now() + 15000;
-      const live = pid => {
-        try { process.kill(pid, 0); return true; }
-        catch (error) { if (error.code === "ESRCH") return false; throw error; }
-      };
-      while (active.owned.some(proc => live(proc.ProcessId)) && performance.now() < deadline) await delay(100);
+      let known = ownedProcesses.observe(windowsProcesses());
+      while (known.some(row => row.state === "alive") && performance.now() + 1000 < deadline) {
+        await delay(1000);
+        known = ownedProcesses.observe(windowsProcesses(Math.max(1, Math.ceil(deadline - performance.now()))));
+      }
       const ended = windowsInventory([]);
-      report.windowsCleanup = inventoryEvidence(ended);
+      known = ownedProcesses.observe(ended.processes);
+      report.windowsCleanup = { ...inventoryEvidence(ended), known };
+      assertOwnedProcessesGone(cleanupSample, known);
       assert.deepEqual(ended.owned, []);
       assert.deepEqual(ended.tcp, []);
       assert.deepEqual(ended.pipes, initialWindows.pipes);
@@ -1195,4 +1217,7 @@ try {
   }
   report.verified = !report.firstFailure && !report.cleanupFailure && report.stage === "done";
   saveReport();
+  if (windows && report.verified && process.env.PI_EMBEDDED_PROTECTED_PIPE === "1" && process.env.PI_EMBEDDED_CAPTURE_ATTEMPT) {
+    writeFileSync(1, stageResultRow(scenario, process.env.PI_EMBEDDED_CAPTURE_ATTEMPT, process.env.PI_EMBEDDED_CAPTURE_SOURCE_SHA256, stages.checkpoints) + "\n");
+  }
 }

@@ -9,6 +9,31 @@ using System.Threading;
 // projection of a fixed vocabulary, never a serialization of input strings.
 public sealed class WindowsCorporateCapture {
     const int MaxRecords = 480, MaxLine = 12288;
+    const int EmbeddedMaxLine = 270000, EmbeddedMaxBytes = 2 * 1024 * 1024;
+    static readonly Regex EmbeddedResult = new Regex(@"\API_EMBEDDED_RESULT\t(?:worker-readiness|active-update|ownership|cancellation|result-delivery)\t[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\t[a-f0-9]{64}\t[a-z,-]{1,128}\z", RegexOptions.CultureInvariant);
+    static readonly Regex EmbeddedFailure = new Regex(@"\API_EMBEDDED_FAILURE\t[A-Za-z0-9-]{1,64}\t[A-Za-z0-9_]{1,64}\t(?:unknown|installed-embedded\.acceptance\.mjs:[0-9]{1,6}:[0-9]{1,6})\z", RegexOptions.CultureInvariant);
+    static readonly Regex Executable = new Regex(@"\A(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x1F\x7F]+\.exe\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+    public static bool EmbeddedEnabled(string path) { return Path.GetFileName(path) == "embedded-timeline-live.tsv"; }
+
+    static bool ExecutableField(string field) {
+        if (field == "-") return true;
+        if (field.Length > 131072 || field.Length % 4 != 0 || !Regex.IsMatch(field, @"\A[A-Za-z0-9+/]+={0,2}\z")) return false;
+        try {
+            string value = StrictUtf8.GetString(Convert.FromBase64String(field));
+            return value.Length <= 32767 && Executable.IsMatch(value);
+        } catch (ArgumentException) { return false; } catch (FormatException) { return false; }
+    }
+
+    static bool EmbeddedRow(string line) {
+        if (EmbeddedResult.IsMatch(line) || EmbeddedFailure.IsMatch(line)) return true;
+        if (!line.StartsWith("PI_EMBEDDED_IDENTITY\t", StringComparison.Ordinal)) return false;
+        string[] fields = line.Split('\t');
+        return fields.Length == 8 && Regex.IsMatch(fields[1], @"\A(?:A|B|writer|continuation-writer)\z") &&
+            Regex.IsMatch(fields[2], @"\A[0-9]{1,10}\z") && Regex.IsMatch(fields[3], @"\A(?:match|missing|inaccessible|mismatch)\z") &&
+            Regex.IsMatch(fields[4], @"\A(?:-|[0-9]{1,10})\z") && Regex.IsMatch(fields[5], @"\A(?:-|[0-9]{1,20})\z") &&
+            fields[6] != "-" && ExecutableField(fields[6]) && ExecutableField(fields[7]);
+    }
     static readonly Regex Operation = new Regex(@"\A(?:npm-(?:candidate|reinstall|upgrade-old|upgrade-new|standalone)|doctor|installed-package-checks|managed-(?:fresh|fallback|cache-switch|cache-populated|approved-cache-empty|approved-cache-populated|startup-(?:subagents|background)|identity-(?:subagents|background))|fresh-(?:prepare|model|fixture-copy|public-tools|receipt|windows-console|windows-refusal)|tool-(?:subagent_spawn|subagent_result|subagent_stop|bg_task_spawn|bg_task_log|write|bash)|assert-(?:spawn|result|long-spawn|worker-model|stop|background|background-log|sandbox-refusal)|reinstall-offline|upgrade-offline|direct-background|auto-(?:harness|standalone)|ordinary-cleanup)\z", RegexOptions.CultureInvariant);
     static readonly Regex Stack = new Regex(@"\b(?:windows-public-tools\.mjs|verify-windows-product\.mjs|status-cli\.mjs|client\.domain\.mjs|stage-local\.domain\.mjs|subagent-console\.ps1):\d{1,6}(?::\d{1,6})?\b", RegexOptions.CultureInvariant);
     static readonly Regex Value = new Regex(@"\A(?:true|false|undefined|null|-?\d{1,9}|completed|tool-result|matching-agent-directory|same-managed-instance|nonempty-instance-id|completed-result|launch-id|stopped-or-cancelled|console-hidden|sandbox-refusal)\z", RegexOptions.CultureInvariant);
@@ -92,8 +117,11 @@ public sealed class WindowsCorporateCapture {
 
     void Drain() {
         int records = 0;
+        bool embedded = EmbeddedEnabled(path);
+        int embeddedBytes = 0;
+        string embeddedPath = embedded ? Path.Combine(Path.GetDirectoryName(path), "embedded-stage.tsv") : null;
         var buffer = new byte[4096];
-        var line = new byte[MaxLine];
+        var line = new byte[embedded ? EmbeddedMaxLine : MaxLine];
         var tail = new Queue<string>();
         int length = 0;
         bool truncated = false, limited = false;
@@ -102,13 +130,22 @@ public sealed class WindowsCorporateCapture {
             while ((read = input.Read(buffer, 0, buffer.Length)) != 0) {
                 for (int i = 0; i < read; i++) {
                     byte value = buffer[i];
-                    if (limited) continue; // Keep draining so a verbose child cannot block on evidence.
+                    if (limited && !embedded) continue;
                     if (value != 10) {
                         if (length < MaxLine) line[length++] = value;
                         else truncated = true;
                         continue;
                     }
                     string text = truncated ? null : Encoding.UTF8.GetString(line, 0, length).TrimEnd('\r');
+                    if (embedded && text != null && text.StartsWith("PI_EMBEDDED_", StringComparison.Ordinal)) {
+                        if (embeddedBytes + length + 128 <= EmbeddedMaxBytes && EmbeddedRow(text)) {
+                            Append(embeddedPath, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
+                            embeddedBytes += length + 128;
+                        }
+                        length = 0;
+                        continue;
+                    }
+                    if (limited) { truncated = false; length = 0; continue; }
                     var row = text == null ? null : Project(text);
                     if (row != null || truncated) {
                         Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + (row ?? "line-truncated"));

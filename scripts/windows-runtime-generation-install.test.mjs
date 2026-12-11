@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
@@ -11,6 +11,45 @@ const npm = process.env.npm_execpath ?? (process.platform === "win32"
   ? join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js")
   : realpathSync(process.env.PATH.split(delimiter).map(path => join(path, "npm")).find(existsSync)));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
+
+test("worker readiness still validates the B packs before installing A", t => {
+  const root = mkdtempSync(join(tmpdir(), "pi-embedded-readiness-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sdk = join(root, "node_modules/@earendil-works/pi-coding-agent");
+  mkdirSync(sdk, { recursive: true });
+  writeFileSync(join(sdk, "package.json"), JSON.stringify({ version: "1.7.0", bin: "cli.js" }));
+  writeFileSync(join(sdk, "cli.js"), "");
+  const fixtureFiles = ["support/installed-embedded-stages.mjs", "installed-embedded.acceptance.mjs",
+    "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"];
+  for (const file of fixtureFiles) {
+    const dest = join(root, "test", file);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(new URL(`../packages/pi-better-server/test/${file}`, import.meta.url), dest);
+  }
+  const pack = (directory, name, version, dependencies = {}) => {
+    const packageDir = join(root, directory, "package");
+    mkdirSync(join(packageDir, "src"), { recursive: true });
+    writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name, version, dependencies }));
+    writeFileSync(join(packageDir, "src", "version.ts"), `export const version = ${JSON.stringify(version)};`);
+    const dest = join(root, directory, `${name}-${version}.tgz`);
+    execFileSync("tar", ["-czf", dest, "-C", dirname(packageDir), "package"]);
+    return dest;
+  };
+  const a = [pack("a", "pi-better-server", "1.0.0"), pack("a", "pi-better-harness", "1.0.0")];
+  pack("unrelated", "unrelated", "1.0.0");
+  pack("same", "pi-better-server", "1.0.0");
+  pack("inconsistent", "pi-better-server", "2.0.0");
+  pack("inconsistent", "pi-better-harness", "2.0.0", { "pi-better-server": "1.0.0" });
+  for (const [input, expected] of [["unrelated", /Expected one exact B tarball for pi-better-server/],
+    ["same", /B must identify a distinct pi-better-server release/], ["inconsistent", /'1\.0\.0' !== '2\.0\.0'/]]) {
+    const result = spawnSync(process.execPath, [fixture, "--embedded-test", join(root, `run-${input}`), "must-not-run.mjs", ...a,
+      "--stage=worker-readiness", `--evidence=${root}`, `--next-packs=${join(root, input)}`], { cwd: root, encoding: "utf8", timeout: 15_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, expected);
+    assert.doesNotMatch(result.stdout, /Generation A reification/);
+  }
+});
 
 test("generation A reifies the Pi package closure and reports bounded npm failure", t => {
   const root = mkdtempSync(join(tmpdir(), "pi-generation-install-"));

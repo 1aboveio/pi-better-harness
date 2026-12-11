@@ -295,6 +295,7 @@ public static class WindowsProductFixtureAccount {
                     capture = new WindowsCorporateCapture(pipe, timeline);
                 } catch (Exception error) {
                     if (!(error is IOException) && !(error is UnauthorizedAccessException)) throw;
+                    if (WindowsCorporateCapture.EmbeddedEnabled(timeline)) throw;
                     if (pipe != null) pipe.Dispose();
                     if (stdin != null) stdin.Dispose();
                     pipe = stdin = null;
@@ -311,6 +312,7 @@ public static class WindowsProductFixtureAccount {
                         pipe == null ? IntPtr.Zero : pipe.ClientSafePipeHandle.DangerousGetHandle());
                 } catch (Win32Exception error) {
                     if (capture == null || Array.IndexOf(new int[] { 5, 6, 50, 87, 1314 }, error.NativeErrorCode) < 0) throw;
+                    if (WindowsCorporateCapture.EmbeddedEnabled(timeline)) throw;
                     // The native create failed before starting a process. Fall
                     // back to the original launch without collecting its files.
                     WindowsCorporateCapture.Owner(timeline, "pipe-capture", "unavailable", 0, error.NativeErrorCode);

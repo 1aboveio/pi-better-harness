@@ -54,11 +54,19 @@ foreach ($character in (([guid]::NewGuid().ToString('N')) + 'z9A!').ToCharArray(
 $password.MakeReadOnly()
 $timeline = $null
 $temporaryEvidence = $null
+$embeddedEvidence = $null
 function Write-CorporatePhase([string] $Name, [string] $Phase, [long] $Elapsed = 0) {
     if ($timeline) { [WindowsCorporateCapture]::Owner($timeline, $Name, $Phase, $Elapsed, $null) }
 }
 if ($Product) {
     . "$PSScriptRoot/fixtures/windows-product-launch.ps1"
+    if ($DirectSuite -eq 'harness') {
+        $embeddedEvidence = Join-Path $env:ProgramFiles ('PiEmbeddedEvidence-' + [guid]::NewGuid())
+        $null = New-Item -ItemType Directory -Path $embeddedEvidence
+        icacls.exe $embeddedEvidence /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not protect Embedded fixture evidence.' }
+        $timeline = Join-Path $embeddedEvidence 'embedded-timeline-live.tsv'
+    }
     if ($CorporateProfile) {
         try {
             $destination = $CorporateEvidenceDirectory
@@ -185,6 +193,7 @@ try {
         Copy-Item "$PSScriptRoot/fixtures/windows-auto-subagents.mjs" $fixtures.FullName
         Copy-Item "$PSScriptRoot/fixtures/startup-runtime-profile.mjs" $fixtures.FullName
         if ($DirectSuite -eq 'harness') {
+            $productArgs += '--embedded-protected-pipe'
             Copy-Item "$PSScriptRoot/fixtures/windows-runtime-generation.mjs","$PSScriptRoot/fixtures/windows-startup-timing.mjs" $fixtures.FullName
             # Enable the opt-in sample on the existing Windows lane for this diagnostic branch.
             if ($MeasureStartup -or ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_HEAD_REF -eq 'feat/runtime-1146')) {
@@ -292,6 +301,10 @@ try {
             if ($timeline) { Get-Content -LiteralPath $timeline | Write-Host }
         } catch { Write-Host 'Corporate timeline could not be printed.' }
         finally { Remove-Item -LiteralPath $temporaryEvidence -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if ($embeddedEvidence) {
+        if ($acceptanceFailed -or $cleanupErrors.Count) { Write-Host "Protected Embedded diagnostics: $embeddedEvidence" }
+        else { Remove-Item -LiteralPath $embeddedEvidence -Recurse -Force }
     }
     if ($cleanupErrors.Count) {
         $cleanupMessage = 'Windows acceptance cleanup failed: ' + ($cleanupErrors -join ' | ')

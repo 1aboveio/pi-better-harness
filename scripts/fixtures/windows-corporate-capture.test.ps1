@@ -43,4 +43,27 @@ try {
         throw 'Missing data must be identified'
     }
     'Verified assertion, bounds, redaction, in-flight operation, cleanup failure and unavailable capture.'
+    $private = New-Item -ItemType Directory -Path (Join-Path $directory 'protected')
+    $ordinary = New-Item -ItemType Directory -Path (Join-Path $directory 'ordinary')
+    $expected = 'C:\fixture\node.exe'
+    $actual = 'D:\' + ('long-path\' * 400) + 'node.exe'
+    $encode = { param($value) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($value)) }
+    $line = "PI_EMBEDDED_IDENTITY`tB`t42`tmismatch`t10`t12345`t$(& $encode $expected)`t$(& $encode $actual)"
+    $raw = "PI_EMBEDDED_FAILURE`tobserve-and-stop-from-B`tERR_ASSERTION`tinstalled-embedded.acceptance.mjs:123:4`n$line`n" +
+        "PI_EMBEDDED_RESULT`tworker-readiness`t12345678-0000-4000-8000-000000000001`t$('a' * 64)`tworker-ready`n" +
+        "$line`tunexpected`n$line"
+    [IO.File]::WriteAllText((Join-Path $ordinary.FullName 'diagnostic.json'), $actual)
+    $live = Join-Path $private.FullName 'embedded-timeline-live.tsv'
+    $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($raw)), $live)
+    if (!$capture.Finish(3000)) { throw 'Embedded collector did not finish' }
+    Remove-Item -LiteralPath $ordinary.FullName -Recurse -Force
+    $protectedRows = [IO.File]::ReadAllLines((Join-Path $private.FullName 'embedded-stage.tsv'))
+    if ($protectedRows.Count -ne 3) { throw "Expected three protected Embedded rows, found $($protectedRows.Count)" }
+    $row = $protectedRows[1].Split("`t")
+    if ($row[0] -cne 'ordinary-untrusted' -or $row[2] -cne 'PI_EMBEDDED_IDENTITY' -or
+        $row[3] -cne 'B' -or $row[4] -cne '42' -or
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[8])) -cne $expected -or
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[9])) -cne $actual -or
+        [IO.File]::ReadAllText($live).Contains('PI_EMBEDDED_IDENTITY')) { throw 'Embedded capture lost exact protected evidence.' }
+    'Verified protected Embedded evidence readback after ordinary teardown.'
 } finally { Remove-Item -LiteralPath $directory -Force -Recurse }

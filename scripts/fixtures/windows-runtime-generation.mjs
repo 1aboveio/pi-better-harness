@@ -271,15 +271,25 @@ async function runEmbedded(root, npm, packs, options) {
   const name = "pi-better-harness", server = "pi-better-server";
   const windows = process.platform === "win32";
   const helper = join(process.cwd(), "test/support/installed-embedded-stages.mjs");
-  const { embeddedInvocation, requireTargetedPasses } = await import(pathToFileURL(helper).href);
+  const { embeddedInvocation, requireTargetedPasses, verifyCaptureSource } = await import(pathToFileURL(helper).href);
   const { stage: stageName, hosted, driverMs } = embeddedInvocation(options);
   const { nextPacks, evidence, approval, approvalSha256 } = options;
+  const { protectedPipe, stageSource, stageSourceSha256, attempt } = options;
+  delete env.PI_EMBEDDED_PROTECTED_PIPE;
+  delete env.PI_EMBEDDED_CAPTURE_ATTEMPT;
+  delete env.PI_EMBEDDED_CAPTURE_SOURCE_SHA256;
+  if (protectedPipe) env.PI_EMBEDDED_PROTECTED_PIPE = "1";
   const updateNeeded = stageName !== "worker-readiness";
   const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
   const witness = paths => Object.fromEntries([...paths].sort().map(path => [basename(path), digest(path)]));
   const candidateManifest = { a: witness(packs), b: nextPacks ? witness(nextPacks) : null, pi: piManifest.version, node: process.version,
     fixture: [fileURLToPath(import.meta.url), helper, ...["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts",
       "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"].map(name => join(process.cwd(), "test", name))].map(digest) };
+  const sourceArgs = [stageSource, stageSourceSha256, attempt];
+  if (sourceArgs.some(value => value !== undefined)) assert.ok(protectedPipe && !hosted && stageName !== "full" && sourceArgs.every(Boolean),
+    "Bound stage capture requires a protected pipe, original source and attempt");
+  if (protectedPipe && !hosted && stageName !== "full") assert.ok(sourceArgs.every(Boolean), "Protected targeted stage requires the matching controller binding");
+  if (stageSource) verifyCaptureSource(stageSource, stageSourceSha256, attempt, stageName, candidateManifest);
   if (!hosted && stageName === "full") requireTargetedPasses(candidateManifest, approval, approvalSha256);
   if (!windows) for (const directory of ["home", "tmp"]) mkdirSync(join(root, directory), { mode: 0o700 });
   const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
@@ -306,7 +316,6 @@ async function runEmbedded(root, npm, packs, options) {
     record(matches[0], original);
     candidate[packageName] = original.version;
     if (packageName === server) serverIdentities[original.version] = serverIdentity(join(stage, "src", "version.ts"));
-    if (!updateNeeded) continue;
     if (nextPacks) {
       const replacements = nextPacks.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
       assert.equal(replacements.length, 1, `Expected one exact B tarball for ${packageName}`);
@@ -319,9 +328,10 @@ async function runEmbedded(root, npm, packs, options) {
       next[packageName] = manifest.version;
       if (packageName === server) serverIdentities[manifest.version] = serverIdentity(join(replacement, "src", "version.ts"));
       else assert.equal(manifest.dependencies[server], next[server]);
-      record(replacements[0], manifest);
+      if (updateNeeded) record(replacements[0], manifest);
       continue;
     }
+    if (!updateNeeded) continue;
     next[packageName] = nextVersion;
     const manifest = { ...original, version: nextVersion, dependencies: { ...original.dependencies }, updateFixture };
     if (packageName === server) {
@@ -413,7 +423,8 @@ async function runEmbedded(root, npm, packs, options) {
     const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
-      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, driverMs);
+      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false", ...(stageSource && {
+        PI_EMBEDDED_CAPTURE_ATTEMPT: attempt, PI_EMBEDDED_CAPTURE_SOURCE_SHA256: stageSourceSha256 }) }, driverMs);
     for (const pkg of hosted ? [name, server] : []) {
       const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
       assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
@@ -623,9 +634,10 @@ if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(pro
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
 if (process.argv[2] === "--embedded-test") {
   const args = process.argv.slice(5);
-  const supported = new Set(["--stage", "--evidence", "--next-packs", "--approval", "--approval-sha256"]);
+  const supported = new Set(["--stage", "--evidence", "--next-packs", "--approval", "--approval-sha256", "--stage-source", "--stage-source-sha256", "--attempt"]);
   const flags = new Map();
   for (const arg of args.filter(arg => arg.startsWith("--"))) {
+    if (arg === "--protected-pipe") continue;
     const separator = arg.indexOf("=");
     const name = arg.slice(0, separator);
     assert.ok(separator > 0 && supported.has(name) && !flags.has(name) && arg.length > separator + 1, "Invalid Embedded fixture option");
@@ -635,6 +647,8 @@ if (process.argv[2] === "--embedded-test") {
   await runEmbedded(resolve(process.argv[3]), process.argv[4], args.filter(arg => !arg.startsWith("--")), {
     scenario: flags.get("--stage"), evidence: flags.get("--evidence"),
     approval: flags.get("--approval"), approvalSha256: flags.get("--approval-sha256"),
+    protectedPipe: args.includes("--protected-pipe"), stageSource: flags.get("--stage-source"),
+    stageSourceSha256: flags.get("--stage-source-sha256"), attempt: flags.get("--attempt"),
     nextPacks: replacement && readdirSync(replacement).filter(name => name.endsWith(".tgz")).map(name => join(replacement, name)),
   });
 }
