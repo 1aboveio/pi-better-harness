@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -20,6 +20,18 @@ const record = corporateTimeline("product", timelineEnabled);
 const baseline = process.argv.includes("--baseline");
 const directOnly = process.argv.includes("--direct-only");
 const directSuite = process.argv.find(arg => arg.startsWith("--direct-suite="))?.slice("--direct-suite=".length);
+const option = name => {
+  const matches = process.argv.slice(3).filter(arg => arg.startsWith(`${name}=`));
+  assert.ok(matches.length <= 1, `Duplicate ${name}`);
+  return matches[0]?.slice(name.length + 1);
+};
+const embeddedStage = option("--embedded-stage");
+const embeddedNext = option("--embedded-next-packs");
+const embeddedEvidence = option("--embedded-evidence");
+if ([embeddedStage, embeddedNext, embeddedEvidence].some(value => value !== undefined)) {
+  assert.ok(embeddedStage && embeddedNext && embeddedEvidence && !registry && !corporate && !baseline && !directOnly && !sandboxBaseline,
+    "Use --embedded-stage, --embedded-next-packs and --embedded-evidence together with local A packs");
+}
 if (directSuite !== undefined) {
   assert.ok(directOnly && !registry && !corporate && ["harness", "standalone"].includes(directSuite), "Invalid installed Direct suite");
 }
@@ -244,21 +256,62 @@ function verifyGeneration(directory) {
     cwd: directory, env: generationEnv, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
 }
-function verifyEmbedded(directory) {
+function privateEmbeddedEvidence(name) {
+  assert.match(name, /^[a-z0-9][a-z0-9_-]{0,63}$/i, "Evidence must be a directory name in the ordinary user's home");
+  const home = realpathSync.native(homedir);
+  const path = join(home, name);
+  const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", timeout: 10000 }).match(/S-1-\d+(?:-\d+)+/)?.[0];
+  assert.ok(sid, "Cannot determine the ordinary fixture SID");
+  if (!existsSync(path)) {
+    mkdirSync(path);
+    execFileSync(join(process.env.SystemRoot, "System32", "icacls.exe"), [path, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`],
+      { windowsHide: true, timeout: 10000 });
+  }
+  const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    $item = Get-Item -LiteralPath $env:PI_EMBEDDED_EVIDENCE -Force
+    if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Evidence directory must be a real directory' }
+    $acl = Get-Acl -LiteralPath $item.FullName
+    $sid = $env:PI_EMBEDDED_SID
+    $type = [System.Security.Principal.SecurityIdentifier]
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($type).Value -ne $sid -or
+        @($acl.GetAccessRules($true, $true, $type) | Where-Object { $_.IdentityReference.Value -ne $sid }).Count -ne 0) {
+      throw 'Evidence directory must have an ordinary-owner-only protected DACL'
+    }
+  `], { env: { ...process.env, PI_EMBEDDED_EVIDENCE: path, PI_EMBEDDED_SID: sid }, windowsHide: true, timeout: 10000 });
+  return path;
+}
+async function verifyEmbedded(directory, stage = "worker-readiness") {
+  const { fixtureStage, fixtureDeadlineMs } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
+  fixtureStage(stage);
   const tests = join(directory, "test");
   mkdirSync(tests);
   // The staged TypeScript fixtures import the ESM-only Pi SDK packages.
   writeFileSync(join(tests, "package.json"), '{"type":"module"}', { flag: "wx" });
-  for (const path of ["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"]) {
+  for (const path of ["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts",
+    "support/installed-embedded-stages.mjs", "fixtures/agent/extensions/fake.ts"]) {
     const dest = join(tests, path);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(fileURLToPath(new URL(`../packages/pi-better-server/test/${path}`, import.meta.url)), dest);
   }
-  execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 360000,
+  for (const path of ["windows-runtime-generation.mjs", "windows-startup-timing.mjs"]) {
+    copyFileSync(fileURLToPath(new URL(`./fixtures/${path}`, import.meta.url)), join(directory, path));
+  }
+  const evidence = embeddedEvidence && privateEmbeddedEvidence(embeddedEvidence);
+  if (evidence) assert.ok(!existsSync(join(evidence, `${stage}.json`)), `Evidence already exists for ${stage}`);
+  execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates,
+    `--stage=${stage}`, ...(evidence ? [`--evidence=${evidence}`, `--next-packs=${resolve(embeddedNext)}`] : [])], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: fixtureDeadlineMs(stage) + 270000,
   });
 }
-try {
+async function runProductAcceptance() {
+  if (embeddedStage !== undefined) {
+    mkdirSync(install);
+    npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
+    await verifyEmbedded(install, embeddedStage);
+    return;
+  }
   if (directSuite !== "standalone") {
     record("npm-candidate", () => {
       mkdirSync(install);
@@ -269,7 +322,7 @@ try {
       for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]]) {
         console.log(JSON.stringify({ check, status: "started" }));
         try {
-          verify(install);
+          await verify(install);
           console.log(JSON.stringify({ check, status: "passed" }));
         } catch (error) {
           failures.push(error);
@@ -348,6 +401,9 @@ try {
     }
     if (baseline) console.log("Baseline observation complete");
   }
+}
+try {
+  await runProductAcceptance();
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;

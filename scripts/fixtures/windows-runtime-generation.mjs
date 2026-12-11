@@ -256,7 +256,7 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
-async function runEmbedded(root, npm, packs) {
+async function runEmbedded(root, npm, packs, { scenario, nextPacks, evidence } = {}) {
   const { createServer } = await import("node:http");
   const { createHash } = await import("node:crypto");
   const agent = join(root, "agent");
@@ -270,6 +270,20 @@ async function runEmbedded(root, npm, packs) {
   delete env.PI_OFFLINE;
   const name = "pi-better-harness", server = "pi-better-server";
   const windows = process.platform === "win32";
+  const helper = join(process.cwd(), "test/support/installed-embedded-stages.mjs");
+  const { fixtureStage, fixtureDeadlineMs, requireTargetedPasses } = await import(pathToFileURL(helper).href);
+  const stageName = fixtureStage(scenario ?? (windows ? "worker-readiness" : "full"));
+  const updateNeeded = stageName !== "worker-readiness";
+  const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  const witness = paths => Object.fromEntries([...paths].sort().map(path => [basename(path), digest(path)]));
+  const candidateManifest = { a: witness(packs), b: nextPacks ? witness(nextPacks) : null, pi: piManifest.version, node: process.version,
+    fixture: [fileURLToPath(import.meta.url), helper, ...["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts",
+      "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"].map(name => join(process.cwd(), "test", name))].map(digest) };
+  if (windows && updateNeeded) assert.ok(nextPacks?.length && evidence, "Windows update stages require exact B packs and a local evidence directory");
+  if (windows && stageName === "full") requireTargetedPasses(candidateManifest, stage => {
+    const receipt = join(evidence, `${stage}.json`);
+    return existsSync(receipt) ? json(receipt) : undefined;
+  });
   if (!windows) for (const directory of ["home", "tmp"]) mkdirSync(join(root, directory), { mode: 0o700 });
   const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
   const nextVersion = "999.0.0-windows-embedded";
@@ -294,6 +308,23 @@ async function runEmbedded(root, npm, packs) {
     assert.equal(original.name, packageName);
     record(matches[0], original);
     candidate[packageName] = original.version;
+    if (packageName === server) serverIdentities[original.version] = serverIdentity(join(stage, "src", "version.ts"));
+    if (!updateNeeded) continue;
+    if (nextPacks) {
+      const replacements = nextPacks.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
+      assert.equal(replacements.length, 1, `Expected one exact B tarball for ${packageName}`);
+      const replacement = join(root, `next-${packageName}`);
+      mkdirSync(replacement);
+      execFileSync(tar, ["-xf", replacements[0], "--strip-components=1", "-C", replacement], { windowsHide: true, timeout: 30000 });
+      const manifest = json(join(replacement, "package.json"));
+      assert.equal(manifest.name, packageName);
+      assert.notEqual(manifest.version, original.version, `B must identify a distinct ${packageName} release`);
+      next[packageName] = manifest.version;
+      if (packageName === server) serverIdentities[manifest.version] = serverIdentity(join(replacement, "src", "version.ts"));
+      else assert.equal(manifest.dependencies[server], next[server]);
+      record(replacements[0], manifest);
+      continue;
+    }
     next[packageName] = nextVersion;
     const manifest = { ...original, version: nextVersion, dependencies: { ...original.dependencies }, updateFixture };
     if (packageName === server) {
@@ -323,7 +354,7 @@ async function runEmbedded(root, npm, packs) {
     record(join(root, `${packageName}-${nextVersion}.tgz`), manifest);
   }
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
-    candidate, next, serverIdentities, integrity }));
+    candidate, next, serverIdentities, integrity, scenario: stageName, candidateManifest }));
   const npmRoot = join(agent, "npm");
   mkdirSync(npmRoot, { recursive: true, mode: 0o700 });
   writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
@@ -356,6 +387,17 @@ async function runEmbedded(root, npm, packs) {
     let watchdogFired = false;
     const timer = setTimeout(() => {
       watchdogFired = true;
+      if (windows && stage === "Installed Embedded driver") {
+        for (const marker of ["embedded-A.executions.abort", "final-background.executions.abort"]) {
+          try { writeFileSync(join(root, marker), ""); } catch { /* The process-tree watchdog still applies. */ }
+        }
+        if (child.pid) {
+          try {
+            execFileSync(join(process.env.SystemRoot, "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"],
+              { windowsHide: true, stdio: "ignore", timeout: 10000 });
+          } catch { /* Fall back to the retained Node child handle. */ }
+        }
+      }
       const killSent = child.kill("SIGTERM");
       console.error(JSON.stringify({ check: "installed-embedded-child", event: "watchdog-fired", stage,
         pid: child.pid, timeoutMs: timeout, elapsedMs: Math.round(performance.now() - started), signal: "SIGTERM", killSent }));
@@ -364,7 +406,7 @@ async function runEmbedded(root, npm, packs) {
       const [code, signal] = await once(child, "exit");
       console.log(JSON.stringify({ check: "installed-embedded-child", event: "exit", stage, pid: child.pid,
         code, signal, watchdogFired, elapsedMs: Math.round(performance.now() - started) }));
-      assert.equal(code, 0, `${stage} exited (${code ?? signal})`);
+      assert.ok(!watchdogFired && code === 0, `${stage} ${watchdogFired ? "watchdog expired" : `exited (${code ?? signal})`}`);
     } finally { clearTimeout(timer); }
   }
   let passed = false;
@@ -374,10 +416,10 @@ async function runEmbedded(root, npm, packs) {
     const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
-      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, 240000);
-    for (const pkg of [name, server]) {
-      const tarball = `/${pkg}/-/${pkg}-${nextVersion}.tgz`;
-      assert.ok(fetched.has(tarball), `Pi did not fetch ${tarball} during update`);
+      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false" }, windows ? fixtureDeadlineMs(stageName) + 90000 : 240000);
+    for (const pkg of !windows && updateNeeded ? [name, server] : []) {
+      const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
+      assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
     }
     assert.equal(json(join(root, "embedded.json")).stage, "done");
     passed = true;
@@ -398,7 +440,13 @@ async function runEmbedded(root, npm, packs) {
         }
       }
       const report = join(root, "embedded.json");
-      if (existsSync(report)) console.log(readFileSync(report, "utf8"));
+      if (windows && evidence) {
+        const result = existsSync(report) ? json(report) : { stage: "driver", firstFailure: { stage: "driver" } };
+        writeFileSync(join(evidence, `${stageName}.json`), JSON.stringify({ ...result, scenario: stageName, candidate: candidateManifest,
+          verified: passed && result.verified, registryTarballsFetched: [...fetched].sort() }, null, 2), { flag: "wx" });
+      }
+      if (windows) console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
+      else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
     } catch (error) {
       console.error("Failed to retain installed Embedded evidence:", error.message);
     } finally {
@@ -573,4 +621,12 @@ fs.writeFile = async function (path, ...args) {
 if (process.argv[2] === "--select") await select(resolve(process.argv[3]));
 if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(process.argv[3]), process.argv[4], process.argv.slice(5), process.env);
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
-if (process.argv[2] === "--embedded-test") await runEmbedded(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
+if (process.argv[2] === "--embedded-test") {
+  const args = process.argv.slice(5);
+  const option = prefix => args.find(arg => arg.startsWith(prefix))?.slice(prefix.length);
+  const replacement = option("--next-packs=");
+  await runEmbedded(resolve(process.argv[3]), process.argv[4], args.filter(arg => !arg.startsWith("--")), {
+    scenario: option("--stage="), evidence: option("--evidence="),
+    nextPacks: replacement && readdirSync(replacement).filter(name => name.endsWith(".tgz")).map(name => join(replacement, name)),
+  });
+}
