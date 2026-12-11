@@ -256,6 +256,15 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
+export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs }) {
+  console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
+  if (!hosted || !passed || stageName !== "full" || activeRpcMs?.samples !== 12) return;
+  const { median, max } = activeRpcMs;
+  if (Number.isFinite(median) && Number.isFinite(max) && median >= 0 && max >= median && max < 1e12) {
+    console.log(`PI_EMBEDDED_RPC\t12\t${median.toFixed(3)}\t${max.toFixed(3)}\tms`);
+  }
+}
+
 async function runEmbedded(root, npm, packs, options) {
   const { createServer } = await import("node:http");
   const { createHash } = await import("node:crypto");
@@ -416,7 +425,7 @@ async function runEmbedded(root, npm, packs, options) {
       assert.ok(!watchdogFired && code === 0, `${stage} ${watchdogFired ? "watchdog expired" : `exited (${code ?? signal})`}`);
     } finally { clearTimeout(timer); }
   }
-  let passed = false;
+  let passed = false, activeRpcMs;
   try {
     const installEnv = { ...env, npm_config_registry: baseUrl };
     await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions], npmRoot, installEnv, 120000);
@@ -432,6 +441,7 @@ async function runEmbedded(root, npm, packs, options) {
     const completed = json(join(root, "embedded.json"));
     assert.ok(completed.stage === "done" && completed.verified === true && !completed.firstFailure && !completed.cleanupFailure,
       "Installed Embedded driver did not record a clean pass");
+    activeRpcMs = completed.activeRpcMs;
     passed = true;
   } finally {
     try {
@@ -455,7 +465,7 @@ async function runEmbedded(root, npm, packs, options) {
         writeFileSync(join(evidence, `${stageName}.json`), JSON.stringify({ ...result, scenario: stageName, candidate: candidateManifest,
           verified: passed && result.verified, registryTarballsFetched: [...fetched].sort() }, null, 2), { flag: "wx" });
       }
-      if (windows) console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
+      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs });
       else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
     } catch (error) {
       console.error("Failed to retain installed Embedded evidence:", error.message);

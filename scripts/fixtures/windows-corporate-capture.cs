@@ -9,12 +9,23 @@ using System.Threading;
 // projection of a fixed vocabulary, never a serialization of input strings.
 public sealed class WindowsCorporateCapture {
     const int MaxRecords = 480, MaxLine = 12288;
+    // Each 32,767-code-unit path needs at most 131,068 Base64 UTF-8 bytes.
     const int EmbeddedMaxLine = 270000, EmbeddedMaxBytes = 2 * 1024 * 1024;
+    static readonly Regex EmbeddedRpc = new Regex(@"\API_EMBEDDED_RPC\t12\t[0-9]{1,12}\.[0-9]{3}\t[0-9]{1,12}\.[0-9]{3}\tms\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedResult = new Regex(@"\API_EMBEDDED_RESULT\t(?:worker-readiness|active-update|ownership|cancellation|result-delivery)\t[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\t[a-f0-9]{64}\t[a-z,-]{1,128}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedFailure = new Regex(@"\API_EMBEDDED_FAILURE\t[A-Za-z0-9-]{1,64}\t[A-Za-z0-9_]{1,64}\t(?:unknown|installed-embedded\.acceptance\.mjs:[0-9]{1,6}:[0-9]{1,6})\z", RegexOptions.CultureInvariant);
     static readonly Regex Executable = new Regex(@"\A(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x1F\x7F]+\.exe\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     public static bool EmbeddedEnabled(string path) { return Path.GetFileName(path) == "embedded-timeline-live.tsv"; }
+
+    public static string ReadEmbeddedRpcSummary(string path) {
+        if (!EmbeddedEnabled(path)) return null;
+        foreach (string line in File.ReadLines(path)) {
+            string[] fields = line.Split(new[] { '\t' }, 3);
+            if (fields.Length == 3 && fields[0] == "ordinary-untrusted" && EmbeddedRpc.IsMatch(fields[2])) return fields[2];
+        }
+        return null;
+    }
 
     static bool ExecutableField(string field) {
         if (field == "-") return true;
@@ -124,7 +135,7 @@ public sealed class WindowsCorporateCapture {
         var line = new byte[embedded ? EmbeddedMaxLine : MaxLine];
         var tail = new Queue<string>();
         int length = 0;
-        bool truncated = false, limited = false;
+        bool truncated = false, limited = false, rpcCaptured = false;
         try {
             int read;
             while ((read = input.Read(buffer, 0, buffer.Length)) != 0) {
@@ -132,13 +143,16 @@ public sealed class WindowsCorporateCapture {
                     byte value = buffer[i];
                     if (limited && !embedded) continue;
                     if (value != 10) {
-                        if (length < MaxLine) line[length++] = value;
+                        if (length < line.Length) line[length++] = value;
                         else truncated = true;
                         continue;
                     }
                     string text = truncated ? null : Encoding.UTF8.GetString(line, 0, length).TrimEnd('\r');
                     if (embedded && text != null && text.StartsWith("PI_EMBEDDED_", StringComparison.Ordinal)) {
-                        if (embeddedBytes + length + 128 <= EmbeddedMaxBytes && EmbeddedRow(text)) {
+                        if (!rpcCaptured && EmbeddedRpc.IsMatch(text)) {
+                            Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
+                            rpcCaptured = true;
+                        } else if (embeddedBytes + length + 128 <= EmbeddedMaxBytes && EmbeddedRow(text)) {
                             Append(embeddedPath, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                             embeddedBytes += length + 128;
                         }
@@ -146,6 +160,8 @@ public sealed class WindowsCorporateCapture {
                         continue;
                     }
                     if (limited) { truncated = false; length = 0; continue; }
+                    // Keep the corporate projection at its original byte limit in either mode.
+                    if (length > MaxLine) { truncated = true; text = null; }
                     var row = text == null ? null : Project(text);
                     if (row != null || truncated) {
                         Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + (row ?? "line-truncated"));

@@ -12,6 +12,23 @@ const npm = process.env.npm_execpath ?? (process.platform === "win32"
   : realpathSync(process.env.PATH.split(delimiter).map(path => join(path, "npm")).find(existsSync)));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 
+test("the hosted Windows completion emitter publishes safe active RPC timing", () => {
+  const module = new URL("./fixtures/windows-runtime-generation.mjs", import.meta.url).href;
+  const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { publishWindowsEmbeddedSummary } from ${JSON.stringify(module)};
+    const summary = { stageName: "full", passed: true, hosted: true, candidateManifest: {},
+      activeRpcMs: { samples: 12, median: 1.25, max: 27, expected: "C:/PRIVATE/node.exe" } };
+    publishWindowsEmbeddedSummary(summary);
+    publishWindowsEmbeddedSummary({ ...summary, passed: false });
+    publishWindowsEmbeddedSummary({ ...summary, hosted: false });
+    publishWindowsEmbeddedSummary({ ...summary, activeRpcMs: { samples: 12, median: "PRIVATE", max: 27 } });
+  `], { encoding: "utf8", timeout: 5000 });
+  assert.deepEqual(stdout.split(/\r?\n/).filter(line => line.startsWith("PI_EMBEDDED_RPC\t")),
+    ["PI_EMBEDDED_RPC\t12\t1.250\t27.000\tms"]);
+  assert.equal(stdout.split(/\r?\n/).filter(line => line.startsWith("{")).length, 4);
+  assert.doesNotMatch(stdout, /PRIVATE/);
+});
+
 test("worker readiness still validates the B packs before installing A", t => {
   const root = mkdtempSync(join(tmpdir(), "pi-embedded-readiness-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

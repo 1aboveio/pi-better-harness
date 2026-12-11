@@ -46,24 +46,65 @@ try {
     $private = New-Item -ItemType Directory -Path (Join-Path $directory 'protected')
     $ordinary = New-Item -ItemType Directory -Path (Join-Path $directory 'ordinary')
     $expected = 'C:\fixture\node.exe'
-    $actual = 'D:\' + ('long-path\' * 400) + 'node.exe'
+    $actual = 'D:\' + ('long-path\' * 1000) + 'node.exe'
+    if ($actual.Length -ne 10011) { throw 'The reviewer replay path changed length.' }
     $encode = { param($value) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($value)) }
     $line = "PI_EMBEDDED_IDENTITY`tB`t42`tmismatch`t10`t12345`t$(& $encode $expected)`t$(& $encode $actual)"
+    $maxPath = {
+        param($drive, $character)
+        $prefix = '\\?\' + $drive + ':\'
+        $leaf = 'node.exe'
+        $available = 32767 - $prefix.Length - $leaf.Length
+        $segments = [int][Math]::Floor($available / 251)
+        $remainder = $available % 251
+        $component = $character.ToString() * 250 + '\'
+        $suffix = if ($remainder) { $character.ToString() * ($remainder - 1) + '\' } else { '' }
+        $prefix + $component * $segments + $suffix + $leaf
+    }
+    $maxExpected = & $maxPath 'C' ([char]0x754c)
+    $maxActual = & $maxPath 'D' ([char]0x6c34)
+    $maxLine = "PI_EMBEDDED_IDENTITY`twriter`t43`tmismatch`t10`t12346`t$(& $encode $maxExpected)`t$(& $encode $maxActual)"
+    if ($maxExpected.Length -ne 32767 -or $maxActual.Length -ne 32767 -or $maxLine.Length -lt 260000) {
+        throw 'The multibyte pair does not exercise the maximum path length.'
+    }
+    $invalidPath = $maxExpected.Insert(7, 'a')
+    $invalidLine = "PI_EMBEDDED_IDENTITY`twriter`t99`tmismatch`t10`t12347`t$(& $encode $invalidPath)`t$(& $encode $actual)"
+    $module = [Uri]::new((Join-Path $PSScriptRoot 'windows-runtime-generation.mjs')).AbsoluteUri
+    $completion = @"
+import { publishWindowsEmbeddedSummary } from '$module';
+publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, candidateManifest: {},
+    activeRpcMs: { samples: 12, median: 1.25, max: 27, unrelated: 'PRIVATE_PATH' } });
+"@
+    $emitted = & node --input-type=module -e $completion
+    if ($LASTEXITCODE -ne 0) { throw 'Hosted completion emitter failed.' }
     $raw = "PI_EMBEDDED_FAILURE`tobserve-and-stop-from-B`tERR_ASSERTION`tinstalled-embedded.acceptance.mjs:123:4`n$line`n" +
         "PI_EMBEDDED_RESULT`tworker-readiness`t12345678-0000-4000-8000-000000000001`t$('a' * 64)`tworker-ready`n" +
-        "$line`tunexpected`n$line"
-    [IO.File]::WriteAllText((Join-Path $ordinary.FullName 'diagnostic.json'), $actual)
+        "$invalidLine`n$line`tunexpected`n" + ("$maxLine`n" * 9) +
+        "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms`tPRIVATE_PATH`n" + ($emitted -join "`n") + "`n$line"
+    [IO.File]::WriteAllText((Join-Path $ordinary.FullName 'diagnostic.json'), $maxActual)
     $live = Join-Path $private.FullName 'embedded-timeline-live.tsv'
     $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($raw)), $live)
     if (!$capture.Finish(3000)) { throw 'Embedded collector did not finish' }
     Remove-Item -LiteralPath $ordinary.FullName -Recurse -Force
-    $protectedRows = [IO.File]::ReadAllLines((Join-Path $private.FullName 'embedded-stage.tsv'))
-    if ($protectedRows.Count -ne 3) { throw "Expected three protected Embedded rows, found $($protectedRows.Count)" }
+    $protectedPath = Join-Path $private.FullName 'embedded-stage.tsv'
+    $protectedRows = [IO.File]::ReadAllLines($protectedPath)
+    if ($protectedRows.Count -ne 10 -or (Get-Item -LiteralPath $protectedPath).Length -gt 2MB) {
+        throw "Expected ten protected Embedded rows within the capture budget, found $($protectedRows.Count)"
+    }
     $row = $protectedRows[1].Split("`t")
     if ($row[0] -cne 'ordinary-untrusted' -or $row[2] -cne 'PI_EMBEDDED_IDENTITY' -or
         $row[3] -cne 'B' -or $row[4] -cne '42' -or
         [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[8])) -cne $expected -or
-        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[9])) -cne $actual -or
-        [IO.File]::ReadAllText($live).Contains('PI_EMBEDDED_IDENTITY')) { throw 'Embedded capture lost exact protected evidence.' }
-    'Verified protected Embedded evidence readback after ordinary teardown.'
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[9])) -cne $actual) { throw 'Embedded capture lost the exact ASCII path pair.' }
+    foreach ($entry in $protectedRows[3..9]) {
+        $row = $entry.Split("`t")
+        if ($row[3] -cne 'writer' -or $row[4] -cne '43' -or
+            [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[8])) -cne $maxExpected -or
+            [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[9])) -cne $maxActual) { throw 'Embedded capture lost the exact multibyte path pair.' }
+    }
+    $summary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($live)
+    if ($summary -cne "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms" -or
+        [IO.File]::ReadAllText($live) -match 'PI_EMBEDDED_IDENTITY|PRIVATE_PATH' -or
+        [IO.File]::ReadAllText($protectedPath).Contains('PI_EMBEDDED_RPC')) { throw 'Hosted timing readback was missing or exposed private data.' }
+    'Verified exact long ASCII and maximum multibyte path readback after ordinary teardown, capture limits, and hosted numeric timing output.'
 } finally { Remove-Item -LiteralPath $directory -Force -Recurse }

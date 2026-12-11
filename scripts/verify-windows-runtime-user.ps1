@@ -303,6 +303,12 @@ try {
         finally { Remove-Item -LiteralPath $temporaryEvidence -Recurse -Force -ErrorAction SilentlyContinue }
     }
     if ($embeddedEvidence) {
+        if (!$acceptanceFailed -and !$cleanupErrors.Count) {
+            try {
+                $rpcSummary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($timeline)
+                if ($rpcSummary) { Write-Host $rpcSummary }
+            } catch { Write-Host 'Embedded active RPC timing could not be read.' }
+        }
         if ($acceptanceFailed -or $cleanupErrors.Count) { Write-Host "Protected Embedded diagnostics: $embeddedEvidence" }
         else { Remove-Item -LiteralPath $embeddedEvidence -Recurse -Force }
     }
