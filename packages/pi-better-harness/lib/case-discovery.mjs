@@ -78,6 +78,10 @@ function scopedInstruction(entry, filter) {
   return { task, references, included:!filter || [...issues(filter)].some(issue => references.has(issue)) };
 }
 
+function taskGroupFor(workspace, { task, references }) {
+  return digest(`${workspace}\0${[...references].sort()[0] ?? task.toLowerCase().replace(/\s+/g, " ").trim()}`);
+}
+
 function branchRole(rows) {
   // Older Pi sessions may carry no role provenance. A title is not a role.
   return rows.findLast(row => row?.type === "custom" && row.customType === "agent-catalog-provenance")?.data?.roleId;
@@ -105,8 +109,8 @@ export function createCaseDiscovery(sources, scope) {
       job.signal, count => { job.coverage.bytesScanned += count; });
   }
 
-  async function openEntry(source, workspace, signal, seedJob) {
-    const lookup = await sources.discoveryIndex(source.sessionId, signal);
+  async function openEntry(source, workspace, signal, { seedJob, batch } = {}) {
+    const lookup = await (batch?.lookup ?? sources.discoveryIndex(source.sessionId, signal));
     const path = lookup.paths.get(source.sessionId);
     if (!path || lookup.limited || lookup.unreadable) throw Error("Scoped native session is unavailable.");
     signal.throwIfAborted();
@@ -115,12 +119,23 @@ export function createCaseDiscovery(sources, scope) {
       seedJob.coverage.seedReads++;
       log = await readForJob(seedJob, path, source.sessionId, workspace);
       if (log.budgetLimited) throw seedBudgetExceeded;
-    } else log = await sources.readDiscoveryLog(path, source.sessionId, workspace, maximum.bytes, signal);
+    } else if (batch) {
+      const key = JSON.stringify([source.sessionId, workspace]);
+      log = batch.logs.get(key);
+      if (!log) {
+        if (batch.remaining <= 0) throw Error("Draft source review exceeded its byte budget.");
+        log = await sources.readDiscoveryLog(path, source.sessionId, workspace, batch.remaining, signal);
+        batch.remaining -= log.bytes;
+        batch.logs.set(key, log);
+      }
+    } else {
+      log = await sources.readDiscoveryLog(path, source.sessionId, workspace, maximum.bytes, signal);
+    }
     signal.throwIfAborted();
     return sources.resolveDiscovery({ ...source, workspace }, log.manager);
   }
 
-  async function inspect({ reference, filters:rawFilters, replayEntryId }, seedJob) {
+  async function inspect({ reference, filters:rawFilters, replayEntryId }, { seedJob, batch } = {}) {
     const filters = filtersOf(rawFilters);
     fields(reference, ["version", "source", "workspace", "window", "revision"], "discovery case reference");
     const { source, workspace, window, revision } = reference;
@@ -131,17 +146,19 @@ export function createCaseDiscovery(sources, scope) {
         filters.sessionId && filters.sessionId !== source.sessionId || filters.workspace && filters.workspace !== workspace) {
       throw Error("Case is outside the selected discovery scope or is unavailable.");
     }
-    const signal = seedJob?.signal ?? AbortSignal.timeout(maximum.wallTimeMs);
-    const opened = await openEntry(source, workspace, signal, seedJob);
+    const signal = seedJob?.signal ?? batch?.signal ?? AbortSignal.timeout(maximum.wallTimeMs);
+    const opened = await openEntry(source, workspace, signal, { seedJob, batch });
     const { branch } = opened;
     const index = entry => branch.findIndex(row => row.id === entry);
     const [instruction, start, end, later, replay] = [window.instruction, window.start, window.end, window.later, source.entryId].map(index);
     if (!(instruction >= 0 && instruction <= replay && replay < start && start <= end && end <= later) ||
         branch[instruction].message?.role !== "user" || !isConversation(branch[start]) ||
+        source.cutoff !== new Date(branch[replay].timestamp).toISOString() ||
         revision !== windowRevision(branch, instruction, later)) throw Error("Native case evidence changed. Discover the case again.");
     const at = Date.parse(branch[start].timestamp);
     const model = modelAt(branch, start);
-    if (!scopedInstruction(branch[instruction], filters.issue).included || filters.role && branchRole(branch) !== filters.role ||
+    const task = scopedInstruction(branch[instruction], filters.issue);
+    if (!task.included || filters.role && branchRole(branch) !== filters.role ||
         filters.model && model !== filters.model ||
         filters.since && !(at >= Date.parse(filters.since)) || filters.until && !(at < Date.parse(filters.until))) {
       throw Error("Case is outside the selected discovery filters.");
@@ -149,8 +166,7 @@ export function createCaseDiscovery(sources, scope) {
     const point = replayEntryId === undefined ? replay : index(replayEntryId);
     if (point < instruction || point >= start || !isConversation(branch[point])) throw Error("Replay point must precede the observed behavior on this task branch.");
     if (seedJob) {
-      const { task, references } = scopedInstruction(branch[instruction]);
-      const taskGroup = digest(`${workspace}\0${[...references].sort()[0] ?? task.toLowerCase().replace(/\s+/g, " ").trim()}`);
+      const taskGroup = taskGroupFor(workspace, task);
       const observedTools = branch.slice(start, end + 1).filter(row => row.type === "message" && row.message?.role === "toolResult");
       const tool = observedTools.length ? historyExcerpt(observedTools[0]).tool : undefined;
       seedJob.definition.requiredEvidence ||= observedTools.slice(0, 4).map(row => historyExcerpt(row).text).join(" ").slice(0, 800);
@@ -158,6 +174,12 @@ export function createCaseDiscovery(sources, scope) {
     }
     const resolved = point === replay ? opened : await sources.resolveDiscovery({ ...source, workspace,
       entryId:branch[point].id, cutoff:new Date(branch[point].timestamp).toISOString() }, opened.manager);
+    const verified = { reference:{ ...reference, source:resolved.source }, workspace, taskGroup:taskGroupFor(workspace, task),
+      original:originalLink(reference) };
+    const observed = branch.slice(start, end + 1);
+    const coverage = {observedEntries:observed.filter(isConversation).length,
+      observedToolResult:observed.some(row => row.message?.role === "toolResult"), laterOutcome:later !== end};
+    if (batch?.verifyOnly) return { ...verified, coverage, observedIds:observed.map(row => row.id) };
     const conversation = branch.slice(instruction, later + 1).filter(isConversation);
     const rows = [...new Set([...conversation.slice(0, 12), branch[point], branch[start], branch[end], branch[later], ...conversation.slice(-12)])]
       .sort((a, b) => index(a.id) - index(b.id)).filter(isConversation).map(row => {
@@ -174,10 +196,23 @@ export function createCaseDiscovery(sources, scope) {
     const requestAvailable = request.fidelity !== "incomplete";
     if (!requestAvailable) gaps.push(...request.gaps.map(gap => `Instruction Replay: ${gap}`));
     const points = branch.slice(instruction, start).filter(isConversation).slice(-100).map(({ id, timestamp, message }) => ({id, at:timestamp, role:message.role}));
-    return { reference:{ ...reference, source:resolved.source }, workspace, rows, points, gaps,
+    return { ...verified, rows, points, gaps, coverage,
       eligibility:{request:requestAvailable ? "Instruction inputs reconstructable" : "Instruction inputs incomplete",
         context:requestAvailable ? "Request inputs available; context resources and tools need verification" : "Instruction inputs incomplete",
-        session:"Task-start checkpoint and complete trajectory need verification"}, original:originalLink(reference) };
+        session:"Task-start checkpoint and complete trajectory need verification"} };
+  }
+
+  async function verifyReview(items) {
+    const ids = new Set(items.map(item => item.reference.source.sessionId));
+    const signal = AbortSignal.timeout(maximum.wallTimeMs);
+    const batch = { signal, lookup:await sources.discoveryIndex(ids.size === 1 ? ids.values().next().value : undefined, signal),
+      logs:new Map(), remaining:maximum.bytes, verifyOnly:true };
+    const reviewed = [];
+    for (const item of items) {
+      try { reviewed.push({ available:true, ...await inspect(item, { batch }) }); }
+      catch (error) { reviewed.push({ available:false, reason:error.message }); }
+    }
+    return reviewed;
   }
 
   async function original({ source, workspace }) {
@@ -199,7 +234,7 @@ export function createCaseDiscovery(sources, scope) {
     const began = performance.now();
     const candidates = [], revisions = new Map();
     try {
-      const seed = requestedSeed && await inspect(requestedSeed, job);
+      const seed = requestedSeed && await inspect(requestedSeed, { seedJob:job });
       signal.throwIfAborted();
       const match = discoveryMatcher(definition, mode, filters, seed);
       const lookup = await sources.discoveryIndex(filters.sessionId, signal);
@@ -227,10 +262,9 @@ export function createCaseDiscovery(sources, scope) {
           const prefixTimes = times.map(time => (latest = Number.isFinite(time) ? Math.max(latest, time) : Infinity));
           for (const found of match(branch, branchRole(branch))) {
             const { instruction, replay, start, end, later, proposedLabel, reason, matched, signals, requiredMatches, counterMatches, rank, at } = found;
-            const { task, references, included } = scopedInstruction(branch[instruction], filters.issue);
-            if (!included || !Number.isFinite(times[replay]) || prefixTimes[replay] > times[replay]) continue;
-            const normalize = task.toLowerCase().replace(/\s+/g, " ").trim();
-            const taskGroup = digest(`${workspace}\0${[...references].sort()[0] ?? normalize}`);
+            const task = scopedInstruction(branch[instruction], filters.issue);
+            if (!task.included || !Number.isFinite(times[replay]) || prefixTimes[replay] > times[replay]) continue;
+            const taskGroup = taskGroupFor(workspace, task);
             if (seed?.taskGroup === taskGroup) continue;
             const branchId = branch.at(-1).id;
             const window = Object.fromEntries(Object.entries({instruction, start, end, later}).map(([key, index]) => [key, branch[index].id]));
@@ -287,7 +321,7 @@ export function createCaseDiscovery(sources, scope) {
   }
 
   return {
-    inspect:args => inspect(args), original,
+    inspect:args => inspect(args), original, verifyReview,
     async start({ definition:rawDefinition, filters:rawFilters, budget:rawBudget, mode = "discover", seed }) {
       if (!['discover', 'similar', 'controls'].includes(mode)) throw Error("Unknown discovery mode.");
       const definition = definitionOf(rawDefinition), filters = filtersOf(rawFilters), budget = budgetOf(rawBudget);

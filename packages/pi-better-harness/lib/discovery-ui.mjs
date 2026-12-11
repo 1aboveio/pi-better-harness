@@ -13,7 +13,7 @@ function textArea(value = "") {
   return field;
 }
 
-export async function mountDiscovery({ content, read, action, onSelectionChange }) {
+export async function mountDiscovery({ content, read, action, onSelectionChange, openDraft }) {
   let state;
   try { state = JSON.parse(sessionStorage.getItem(storageKey)); } catch { /* An unavailable draft starts empty. */ }
   state ??= {};
@@ -67,7 +67,8 @@ export async function mountDiscovery({ content, read, action, onSelectionChange 
   results.querySelector("h2").tabIndex = -1;
   detail.dataset.discoveryEvidence = "";
   inspector.append(backToCandidates, detail);
-  selection.append(reviewed);
+  const reviewDraft = action("Review dataset draft", () => openDraft?.([...selections.values()], reviewDraft), true);
+  selection.append(reviewed, ...(openDraft ? [reviewDraft] : []));
 
   async function inspect(candidate, frozenFilters, focus = true, replayEntryId) {
     const request = ++inspectRequest;
@@ -270,6 +271,9 @@ export async function mountDiscovery({ content, read, action, onSelectionChange 
   content.append(overview, split, expansion, selection);
   showSeed();
   showSelections();
+  if (new URLSearchParams(location.search).has("draft") && selections.size) {
+    await openDraft?.([...selections.values()], reviewDraft);
+  }
   addEventListener("pageshow", event => { if (event.persisted && id) void refresh(); });
   if (id) await refresh();
   if (inspected) await inspect(inspected.candidate, inspected.filters, false, inspected.replayEntryId);

@@ -12,7 +12,7 @@ import { manageInstructions, currentInstructions } from "../lib/instructions.mjs
 import { activeRevision, begin, end } from "../lib/prompt-revisions.mjs";
 import { replayTurn } from "../lib/prompt-turn.mjs";
 import { shareSession, startPromptWeb } from "../lib/prompt-web.mjs";
-import { behavior, discoverySession } from "./fixtures/discovery.mjs";
+import { behavior, discoverySession, localDiscoveryModel } from "./fixtures/discovery.mjs";
 
 const text = content => ({ role: "assistant", content });
 const user = content => ({ role: "user", content });
@@ -21,15 +21,15 @@ const toolReply = (call, content) => ({ role: "tool", tool_call_id: call.id, con
 const edited = "Answer narrow status questions directly. Keep material qualifications.";
 
 test("Console browser discovers native behavior, returns from the original entry, and expands a seed", {
-  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1",
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:120_000,
 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "discover-browser-"));
   t.after(() => rm(dir, { force:true, recursive:true }));
   const config = join(dir, "browser.json");
   await writeFile(config, "{}");
-  const seed = await discoverySession(dir);
+  const seed = await discoverySession(dir, {retainedInputs:true});
   const similar = await discoverySession(dir, {issue:"#42", phrase:"For #42, validate the widget and wrap up on green."});
-  const control = await discoverySession(dir, {issue:"#43", kind:"control"});
+  const control = await discoverySession(dir, {issue:"#43", kind:"control", retainedInputs:true});
   const unknown = await discoverySession(dir, {issue:"#44", kind:"unknown"});
   const previous = process.env.PI_HARNESS_WEB_UI;
   process.env.PI_HARNESS_WEB_UI = "1";
@@ -37,7 +37,13 @@ test("Console browser discovers native behavior, returns from the original entry
     if (previous === undefined) delete process.env.PI_HARNESS_WEB_UI;
     else process.env.PI_HARNESS_WEB_UI = previous;
   });
-  const web = await startPromptWeb(dir);
+  const {runtime, requests} = await localDiscoveryModel(t, dir, () => "Deliver now.");
+  const web = await startPromptWeb(dir, undefined, undefined, {
+    createModelRuntime:async () => runtime,
+    eventRequest:async () => ({events:[]}),
+    readSupervisorCatalog:async () => ({row:{id:"role.supervisor", instructions:"Review the evaluation fixture in shadow.",
+      fields:{model:{value:"fixture/local"}, effort:{value:"off"}}}}),
+  });
   t.after(() => web.close());
   const url = new URL(web.url);
   const session = "discover-" + process.pid;
@@ -100,15 +106,94 @@ test("Console browser discovers native behavior, returns from the original entry
     await click("Back to candidates");
     await waitText("Supervisor intervention unknown");
     assert.equal(await browser("eval", "document.activeElement.textContent"), `"Inspect control case ${control.observation.entry}"`);
-    await click(`Inspect control case ${control.observation.entry}`);
+    await browser("press", "Enter");
     await waitText("edit: example.txt");
     await clickLink("Open original session");
     await waitText(`Selected entry ${control.observation.entry}`);
     await waitText("edit: example.txt");
     await clickLink("Back to Discover cases");
     await waitText("edit: example.txt");
-    await clickLink("Back to datasets");
+    await browser("select", "select[aria-label='Behavior label']", "control");
+    await click("Keep reviewed case");
+    await click("Review dataset draft");
+    await browser("wait", ".reviewed-draft select:enabled");
+    assert.equal(await browser("eval", "document.activeElement.textContent"), '"Review dataset draft"');
+    assert.equal(await browser("eval", "document.documentElement.scrollWidth <= innerWidth"), "true");
+    await browser("find", "label", "Dataset name", "fill", "Verification behavior");
+    await browser("find", "label", "Reviewer", "fill", "Browser operator");
+    await browser("click", ".reviewed-draft li a");
+    await waitText(`Selected entry ${seed.observation.entry}`);
+    await clickLink("Back to dataset draft");
+    await browser("wait", ".reviewed-draft select:enabled");
+    assert.equal(await browser("get", "value", ".reviewed-draft input"), "Verification behavior");
+    await click("Check draft sources");
+    await waitText("2 cases ready for confirmation");
+    assert.equal(await browser("eval", "document.activeElement.type"), '"checkbox"');
+    assert.equal(await browser("eval", "[...document.querySelectorAll('button')].find(b => b.textContent === 'Save reviewed version').disabled"), "true");
+    if (process.env.PI_DISCOVERY_SCREENSHOTS) {
+      await browser("screenshot", "--full", join(process.env.PI_DISCOVERY_SCREENSHOTS, "reviewed-draft-narrow.png"));
+      await browser("set", "viewport", "1280", "900");
+      await browser("eval", "document.querySelector('.reviewed-draft h2').scrollIntoView()");
+      await browser("screenshot", "--full", join(process.env.PI_DISCOVERY_SCREENSHOTS, "reviewed-draft-desktop.png"));
+    }
+    await browser("find", "label", "Confirm these cases and save a dataset version", "check");
+    await click("Save reviewed version");
+    await waitText("Dataset 2 cases");
+    const savedUrl = await browser("get", "url");
+    const version = new URL(savedUrl).searchParams.get("collection");
+    assert.match(version, /^[a-f0-9]{64}$/);
+    await browser("reload");
+    await waitText("Supervisor rubric");
     await waitText("Save annotation");
+    assert.deepEqual(JSON.parse(await browser("eval", "[...document.querySelectorAll('.experiment-tabs a')].map(a => a.textContent)")),
+      ["Replay", "Datasets", "Results", "History"]);
+    await clickLink("Use in Instruction Replay");
+    const choose = (name, value) => browser("eval", `(() => { const field = [...document.querySelectorAll('label')].find(l => l.firstChild?.textContent === ${JSON.stringify(name)}).querySelector('select'); field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+    await waitText("Review inputs");
+    await choose("Configuration", "system-addendum");
+    await browser("find", "label", "Candidate addendum", "fill", "Finish after the required checks pass.");
+    await click("Review inputs");
+    await waitText("Exact run configuration");
+    const pins = async () => JSON.parse(JSON.parse(await browser("eval", "[...document.querySelectorAll('details')].find(d => d.firstChild.textContent === 'Exact run configuration').querySelector('pre').textContent")));
+    const instruction = await pins();
+    assert.equal(instruction.target, "instruction");
+    const start = async () => {
+      await browser("find", "label", "Confirm these inputs and start a new experiment", "check");
+      await click("Start experiment");
+      await waitText("Open results");
+      await clickLink("Open results");
+      await waitText("Run, dataset, rubric and adapter versions");
+    };
+    await start();
+    assert.equal(requests.length, 4);
+    assert.doesNotMatch(JSON.stringify(requests), /passed again|SCORER_ONLY/);
+    assert.match(JSON.stringify(requests), /All 6 checks passed/);
+    await clickLink("Datasets");
+    await waitText("Dataset 2 cases");
+    await clickLink("Use in Supervisor Replay");
+    await waitText("Review inputs");
+    await browser("find", "label", "Model calls per arm", "fill", "0");
+    await browser("find", "label", "Time budget (seconds)", "fill", "15");
+    await click("Review inputs");
+    await waitText("Exact run configuration");
+    const supervisor = await pins();
+    assert.equal(supervisor.target, "supervisor");
+    assert.equal(supervisor.dataset, instruction.dataset);
+    assert.notEqual(supervisor.rubric, instruction.rubric);
+    await start();
+    await waitText("Proposals are counterfactual");
+    assert.equal(requests.length, 4);
+    await clickLink("Datasets");
+    await waitText("Dataset 2 cases");
+    const annotation = await discoverySession(dir, {issue:"#73"});
+    await browser("find", "label", "Search authorized sessions", "fill", annotation.manager.getSessionId());
+    await click("Find sessions");
+    await waitText("Use selected session");
+    await click("Use selected session");
+    await waitText("Evidence cutoff");
+    await browser("find", "label", "Reviewer", "fill", "Manual operator");
+    await click("Save annotation");
+    await waitText("Dataset 3 cases");
   } catch (error) {
     failure = error;
     t.diagnostic(await browser("snapshot").catch(error => error.message));

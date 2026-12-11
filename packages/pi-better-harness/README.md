@@ -479,6 +479,8 @@ A requested tool ends that arm and is reported for turn replay. Comparisons
 and revision history are saved under `<agent-dir>/harness-prompt-revisions`.
 The offline walkthrough runs with `node --test packages/pi-better-harness/test/harness-instructions.test.mjs` from the repository root.
 
+In **Experiments → Datasets**, discover behavior in scoped Pi history and save reviewed cases for Instruction or Supervisor Replay. The local Pi extension supports the same workflow from a conversation. [Discover and review cases](docs/case-discovery.md)
+
 ### Replay a turn or task
 
 After `/harness-settings prompt-capture`, let the original turn finish. Ask for

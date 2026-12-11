@@ -33,6 +33,7 @@ async function listen(dispatch, ui = false, agentDir) {
       "/experiments-ui.mjs":["experiments-ui.mjs","text/javascript"],
       "/experiments-result.mjs":["experiments-result.mjs","text/javascript"],
       "/discovery-ui.mjs":["discovery-ui.mjs","text/javascript"],
+      "/dataset-draft-ui.mjs":["dataset-draft-ui.mjs","text/javascript"],
       "/console-shell.mjs":["console-shell.mjs","text/javascript"],
       "/supervisor-ui.mjs":["supervisor-ui.mjs","text/javascript"],
       "/local-session-ui.mjs":["local-session-ui.mjs","text/javascript"],
