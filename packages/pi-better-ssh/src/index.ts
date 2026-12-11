@@ -5,6 +5,7 @@ import {
   formatSize,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { registerManagedSsh } from "./managed-session.js";
 import { createSshMuxRegistry } from "./mux-registry.js";
 import type { SshMuxEntryMap, SshMuxRegistry } from "./mux-registry.js";
 import { createProcessRemoteRunner } from "./process-runner.js";
@@ -240,6 +241,7 @@ export function registerSshExtension(pi: ExtensionAPI, dependencies: RegisterSsh
   };
   pi.on("session_start", async (_event, ctx) => restore(ctx));
   pi.on("session_tree", async (_event, ctx) => restore(ctx));
+  registerManagedSsh(pi);
 }
 
 export default function sshExtension(pi: ExtensionAPI): void {

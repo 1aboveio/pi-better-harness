@@ -802,7 +802,7 @@ function buildMainListLayout(rows, width, truncate, fg, options = {}) {
         existing.push(row);
         grouped.set(row.providerLabel, existing);
     }
-    const orderedLabels = providers().map((provider) => provider.label).filter((label) => grouped.has(label));
+    const orderedLabels = [...new Set(providers().map((provider) => provider.label).filter((label) => grouped.has(label)))];
     for (const label of grouped.keys())
         if (!orderedLabels.includes(label))
             orderedLabels.push(label);
@@ -1580,12 +1580,16 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
                     requestRender();
                 }
             }
-            else if (data === "m" || data === "M" || data === "\x13" || deps.matchKey(data, "ctrl+s")) {
+            else if (data === "o" || data === "m" || data === "M" || data === "\x13" || deps.matchKey(data, "ctrl+s")) {
                 const row = selectedRow();
                 const provider = row ? state().providers.get(row.providerId) : undefined;
-                const key = data === "m" || data === "M" ? "m" : "ctrl+s";
+                const key = data === "o" ? "o" : data === "m" || data === "M" ? "m" : "ctrl+s";
                 if (!row || !provider?.handleDetailInput?.(row.id, key))
                     return;
+                if (key === "o") {
+                    backToMain();
+                    return;
+                }
                 detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
                 applyDefaultExpandedSections(detail, expandedSections, initializedSections);
                 refreshMainListWidget();
