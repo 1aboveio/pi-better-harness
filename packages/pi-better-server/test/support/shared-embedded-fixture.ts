@@ -1,4 +1,5 @@
 import { getAgentDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -133,20 +134,28 @@ export default function (pi: ExtensionAPI) {
       const stop = terminal && process.env.SHARED_BACKGROUND_RECOVER_STOP ? await invoke(id) : undefined;
       write("result", { expected, terminal, stop, queryCount: metrics.queryCount, sqlite: metrics.sqlite, indexConnections: metrics.indexConnections, mutations: host.mutationMetrics() });
       if (callbacks) {
+        assert.ok(receipt, "both peers know the exact terminal operation ID");
+        const expectBusy = async (stage: string, call: () => Promise<unknown>) => {
+          const started = performance.now();
+          await assert.rejects(call, { message: "StoreError: Another process is writing to the operation coordinator store. Retry after it commits." });
+          write(stage, { elapsedMs: performance.now() - started });
+        };
         phase = "terminal-notification";
         await wait("notify");
         const foreign = await request("foreign-poll", "__background_poll", {}, undefined, "unrelated-0");
         phase = "terminal-notification-claim";
-        write("notification-started", true);
+        await expectBusy("notification-busy", () => request("contended-poll", "__background_poll", {}));
+        await wait("notify-unlocked");
         const delivery = await request("poll", "__background_poll", {});
+        write("notification-claim", { count: delivery.deliveries.length });
         phase = "terminal-notification-receipt";
-        let ack;
-        if (delivery.deliveries[0]) {
-          write("notification-claimed", true);
+        const token = delivery.deliveries[0]?.token;
+        if (token) {
           await wait("notify-receipt");
-          write("receipt-started", true);
-          ack = await request("receipt", "__background_receipt", { token: delivery.deliveries[0].token, delivered: true });
+          await expectBusy("receipt-busy", () => request("contended-receipt", "__background_receipt", { token, delivered: true }));
         }
+        await wait("receipt-unlocked");
+        const ack = await request("receipt", "__background_receipt", { token: token ?? receipt.operationId, delivered: true });
         phase = "terminal-notification-replay";
         const repeated = await request("repeat-poll", "__background_poll", {});
         write("notification", { foreign, delivery, ack, repeated });
