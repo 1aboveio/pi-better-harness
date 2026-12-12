@@ -120,6 +120,7 @@ td { border-bottom: 1px solid #e5eae4 } td a { display: inline-flex; gap: 8px; a
 .inventory-list,.inspector { padding: 16px; align-self: start }
 .catalog-defaults { display: grid; gap: 12px; margin: 18px 0; padding: 14px; min-width: 0; border: 1px solid var(--line); border-radius: 8px }
 @media (min-width: 761px) { .inventory-grid:has(.catalog-defaults) { grid-template-columns: minmax(0,2fr) minmax(0,3fr) } }
+.inspector .catalog-defaults,.inspector .catalog-defaults label { grid-template-columns: minmax(0,1fr) }
 .catalog-defaults legend { font-weight: 600 }
 .catalog-defaults label { display: grid; gap: 4px }
 .catalog-defaults button { justify-self: start }

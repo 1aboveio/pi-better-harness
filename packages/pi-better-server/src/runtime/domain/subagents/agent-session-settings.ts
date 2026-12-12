@@ -103,7 +103,10 @@ export function saveAgentSessionDefaults(snapshot: CatalogSnapshot, id: string, 
     if (!entry?.definition || !entry.structurallyValid || entry.duplicate) {
         return { ok: false, diagnostics: [{ severity: "error", code: "agents-save", message: `Cannot save ${id}: repair the catalog definition first. Session edits are unchanged.`, blocking: true, structural: false }] };
     }
-    const scope = entry.scope === "project" || Object.values(snapshot.preferenceSources?.[id] ?? {}).some(source => source.scope === "project") ? "project" : "user";
+    const edits = settings[id] ?? {};
+    const sources = snapshot.preferenceSources?.[id];
+    const editsProjectField = (["model", "effort"] as const).some(key => Object.hasOwn(edits, key) && sources?.[key]?.scope === "project");
+    const scope = entry.scope === "project" || editsProjectField ? "project" : "user";
     if (scope === "project" && !location.projectTrusted) {
         return { ok: false, diagnostics: [{ severity: "error", code: "agents-save", message: "Project catalog preferences require a trusted project. Nothing changed.", blocking: true, structural: false }] };
     }
