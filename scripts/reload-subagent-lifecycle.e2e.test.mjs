@@ -26,35 +26,47 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test, { after } from "node:test";
 import { promisify } from "node:util";
 import { inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
 import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "..");
-const recoveredRecipient = process.env.PI_625_RECOVERY_RECIPIENT && JSON.parse(process.env.PI_625_RECOVERY_RECIPIENT);
+/** @typedef {import("../packages/pi-better-server/src/daemon-owner.ts").DaemonOwnerIdentity} DaemonOwnerIdentity */
+/** @typedef {{ fixtures: string, project: string, id: string, sessionFile: string, owner: DaemonOwnerIdentity }} RecoveryRecipient */
+/** @type {RecoveryRecipient | undefined} */
+const recoveredRecipient = process.env.PI_625_RECOVERY_RECIPIENT === undefined
+  ? undefined : JSON.parse(process.env.PI_625_RECOVERY_RECIPIENT);
 // Stay outside the preload's exit-swept directory so failed cleanup can retain fixtures.
 const fixtures = recoveredRecipient?.fixtures ?? realpathSync(mkdtempSync("/tmp/p625-"));
 const dir = (name) => { const path = join(fixtures, name); mkdirSync(path, { recursive: true }); return path; };
 const tmp = dir("tmp");
 const agentDir = dir("agent");
 const serverDir = join(agentDir, "server");
-let runtimeOwner;
+let runtimeOwner = recoveredRecipient?.owner;
 const release = join(fixtures, "child-release");
+const runtimeTemplate = process.env.PI_TEST_RUNTIME_TEMPLATE;
 
-// Everything the extensions persist lives under TMPDIR; set it before any product
-// module computes a registry path.
+// The daemon, its workers, and the replacement recipient share only these fixture paths.
 process.env.TMPDIR = tmp;
 process.env.TMP = tmp;
 process.env.TEMP = tmp;
 process.env.PI_CODING_AGENT_DIR = agentDir;
+process.env.PI_SUBAGENT_DURABLE_DIR = join(agentDir, "subagents");
+delete process.env.PI_SERVER_DIR;
+if (runtimeTemplate !== undefined) process.env.PI_OFFLINE = "1";
 
 // The fixed worker loads only the provider captured by normal launch settings.
 process.env.PI_744_REPORT_RELEASE = release;
-writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: { subagents: {
-  providerExtensions: { "reload-subagent": join(repoRoot, "scripts/fixtures/assignment-report-model.ts") },
-} } }));
+if (!recoveredRecipient) {
+  /** @type {import("../packages/pi-better-subagents/config.ts").SubagentConfig} */
+  const subagents = {
+    executionMode: "managed",
+    providerExtensions: { "reload-subagent": join(repoRoot, "scripts/fixtures/assignment-report-model.ts") },
+  };
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: { subagents } }));
+}
 
 after(async () => {
   if (recoveredRecipient) return;
@@ -149,12 +161,15 @@ async function openSession(project, manager = SessionManager.inMemory(project)) 
     releaseParent: () => releaseParent?.(),
     sessionId: session.sessionManager.getSessionId(),
     start: async () => {
+      // The recovery recipient already has a live owner to attach to through the extension.
       runtimeOwner ??= await prepareOwnedRuntime(agentDir);
       await session.bindExtensions({ onError: (error) => errors.push(error) });
       const owner = inspectDaemonOwner(serverDir);
       assert.equal(owner.status, "live", "fixture runtime must have a verified owner");
-      runtimeOwner ??= owner.owner;
       assert.deepEqual(owner.owner, runtimeOwner, "fixture runtime must not be replaced between sessions");
+      if (runtimeTemplate !== undefined) {
+        assert.equal(existsSync(join(agentDir, "managed-runtime")), false, "startup must reuse the staged release");
+      }
     },
     // Tools are looked up per call: after a reload they belong to the new extension instances.
     async call(name, params) {
@@ -264,15 +279,22 @@ async function recoverInterruptedWork() {
     id = spawned.match(/id=(\S+)/)?.[1]; assert.ok(id);
     await waitFor("the worker's retained report", () => registry.readMeta(id)?.assignmentReport);
     const live = registry.readMeta(id);
+    assert.ok(live, "the worker with the retained report must have a run record");
     assert.equal(live.status, "running");
+    const previousOwner = runtimeOwner;
+    assert.ok(previousOwner);
+    assert.equal(live.management?.instance, previousOwner.token);
+    if (runtimeTemplate !== undefined) {
+      assert.ok(live.recipe?.runtimeRoot, "the worker recipe identifies its managed release");
+      assert.equal(dirname(live.recipe.runtimeRoot), join(runtimeTemplate, "releases"));
+    }
     assert.ok(childAlive(live.pid));
-    await stopOwnedRuntime(serverDir, runtimeOwner);
+    await stopOwnedRuntime(serverDir, previousOwner);
     runtimeOwner = undefined;
     writeFileSync(release, "");
     await waitFor("detached child exit", () => !childAlive(live.pid));
-    const { ensureRuntime } = await import("../packages/pi-better-subagents/runtime-client/src/runtime/client.mjs");
-    await ensureRuntime({ agentDir });
-    runtimeOwner = inspectDaemonOwner(serverDir).owner;
+    runtimeOwner = await prepareOwnedRuntime(agentDir);
+    assert.notEqual(runtimeOwner.token, previousOwner.token, "recovery requires a replacement daemon");
     await host.session.reload();
     const done = await waitFor("the recovered terminal record", () => {
       const meta = registry.readMeta(id); return meta?.status === "completed" ? meta : undefined;
@@ -281,8 +303,10 @@ async function recoverInterruptedWork() {
     assert.equal(done.exitCode, null, "no exit code is invented after the observer is gone");
     assert.equal(done.pid, live.pid, "recovery retains the original worker identity");
     assert.equal(host.completions(id).length, 0, "reload cannot attach to a replacement owner");
-    const recipient = { fixtures, project, id, sessionFile: host.session.sessionManager.getSessionFile() };
-    assert.ok(existsSync(recipient.sessionFile), "the original recipient transcript must exist before starting a new process");
+    const sessionFile = host.session.sessionManager.getSessionFile();
+    assert.ok(sessionFile && existsSync(sessionFile), "the original recipient transcript must exist before starting a new process");
+    /** @type {RecoveryRecipient} */
+    const recipient = { fixtures, project, id, sessionFile, owner: runtimeOwner };
     await promisify(execFile)(process.execPath, ["--import", "tsx", "--test", import.meta.filename], {
       env: { ...process.env, PI_625_RECOVERY_RECIPIENT: JSON.stringify(recipient) }, timeout: 45_000,
     }).catch(error => { throw new Error(error.stdout + error.stderr, { cause: error }); });
