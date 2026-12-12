@@ -909,6 +909,26 @@ test("fullscreen visibility follows painted clips and cached legacy row offsets 
   assert.equal(toolVisibility(ui, tool), undefined, "newly mounted rows wait for the next painted frame");
 });
 
+test("fullscreen visibility uses cached Container and Box lines for nested tool rows", () => {
+  const filler = {};
+  const tool = {};
+  const toolLines = ["Running tool"];
+  const box = { paddingX: 1, paddingY: 1, childLines: { width: 78, children: [tool], parts: [toolLines], lines: toolLines } };
+  const fillerLines = Array.from({ length: 20 }, () => "Filler");
+  const boxLines = ["", ...toolLines, ""];
+  const container = { childLines: { width: 80, children: [filler, box], parts: [fillerLines, boxLines], lines: [...fillerLines, ...boxLines] } };
+  const clip = { x: 0, y: 0, width: 80, height: 10 };
+  const frame = (y, width = 80) => ({ root: { component: container,
+    rect: { x: 0, y, width, height: 23 }, clip, children: [] } });
+  const ui = { mode: "fullscreen", currentLayout: frame(-12) };
+
+  assert.equal(toolVisibility(ui, tool), true, "the row at y=9 intersects the viewport");
+  ui.currentLayout = frame(-11);
+  assert.equal(toolVisibility(ui, tool), false, "only the box's top padding intersects the viewport");
+  ui.currentLayout = frame(-12, 79);
+  assert.equal(toolVisibility(ui, tool), undefined, "a cache for a different width cannot locate the row");
+});
+
 test("the highlight approaches the foreground more closely without changing its base or period", () => {
   const getFgAnsi = tone => tone === "accent" ? "\x1b[38;2;102;144;184m" : "\x1b[38;2;244;244;244m";
   const theme = { getFgAnsi, getColorMode: () => "truecolor", fg: (tone, text) => `${getFgAnsi(tone)}${text}\x1b[39m` };
