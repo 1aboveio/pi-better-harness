@@ -95,7 +95,8 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
 
   sendLiteral("go");
   sendKey("Enter");
-  waitForScreen((screen) => screen.includes("goal complete"), 15_000);
+  waitForScreen((screen) => screen.includes("goal complete") && screen.includes("Goal finished."), 15_000);
+  waitForFile(join(fixtures, "complete-settled"));
   const kinds = modelCalls().map((call) => call.kind);
   assert.deepEqual(kinds, ["slow-continuation", "question", "go", "after-resume", "continuation", "after-complete"]);
 
@@ -226,12 +227,15 @@ function textOf(message) {
 }
 
 function respond(context) {
-  const last = context.messages.at(-1);
+  // Pi records tool-list changes as system messages, including after goal_resume.
+  // Read the latest conversational message and resolve tools from the full transcript.
+  const last = context.messages.findLast((message) => message.role !== "system");
   const tools = (context.tools ?? ai.getCurrentTools?.(context.messages) ?? []).map((tool) => tool.name);
   const system = context.systemPrompt ?? ai.getCurrentSystemPrompt?.(context.messages) ?? "";
   let kind;
   let reply;
   if (last?.role === "toolResult" && last.toolName === "goal_resume") {
+    if (last.isError || !textOf(last).includes("Goal resumed.")) throw new Error("goal_resume did not resume the goal: " + textOf(last));
     kind = "after-resume";
     reply = fauxAssistantMessage("Resuming the goal.");
   } else if (last?.role === "toolResult" && last.toolName === "update_goal") {
@@ -282,6 +286,7 @@ export default function (pi) {
     }
   });
   pi.on("agent_settled", () => {
+    if (lastKind === "after-complete") writeFileSync(${JSON.stringify(join(fixtures, "complete-settled"))}, "settled");
     if (lastKind === "idle-continuation") writeFileSync(${JSON.stringify(join(fixtures, "idle-settled"))}, "settled");
     if (lastKind === "off-slow-continuation") writeFileSync(${JSON.stringify(join(fixtures, "off-stream-settled"))}, "settled");
     if (lastKind === "slow-continuation") writeFileSync(${JSON.stringify(join(fixtures, "pause-settled"))}, "settled");
