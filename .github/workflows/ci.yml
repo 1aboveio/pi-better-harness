@@ -607,7 +607,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [scripts-1, scripts-2, scripts-3, scripts-4, workspaces-1, workspaces-2, workspaces-3, workspaces-4, workspaces-5, workspaces-6, meta-1]
+        lane: [scripts-1, scripts-2, scripts-3, scripts-4, workspaces-1, workspaces-2, workspaces-3, workspaces-4, workspaces-5, workspaces-6, workspaces-7, browser, meta-1]
     steps:
       - uses: actions/checkout@v4
 
@@ -626,14 +626,17 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
 
       - name: Install TUI and sandbox test dependencies
-        if: matrix.lane != 'meta-1'
+        if: startsWith(matrix.lane, 'scripts-') || startsWith(matrix.lane, 'workspaces-')
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes tmux bubblewrap
+          if ! sudo apt-get install --yes tmux bubblewrap; then
+            sudo apt-get update
+            sudo apt-get install --yes tmux bubblewrap
+          fi
+          tmux -V
           if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -676,12 +679,13 @@ jobs:
       - name: Root script tests
         if: startsWith(matrix.lane, 'scripts-')
         env:
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           PI_NAVIGATOR_EVIDENCE_DIR: ${{ runner.temp }}/navigator-golden
           TEST_LANE: ${{ matrix.lane }}
-        run: node --import tsx --import ./scripts/isolate-registry.mjs --test --test-concurrency=1 --test-shard="${TEST_LANE#scripts-}/4" scripts/*.test.mjs
+        run: node --import tsx scripts/run-root-tests.mjs --ci-lane "${TEST_LANE#scripts-}"
 
       - name: Supervisor and Experiments Console browser acceptance
-        if: matrix.lane == 'workspaces-1'
+        if: matrix.lane == 'browser'
         timeout-minutes: 5
         env:
           PI_CONSOLE_BROWSER_ACCEPTANCE: '1'
@@ -692,11 +696,19 @@ jobs:
           export PATH="$RUNNER_TEMP/supervisor-browser/node_modules/.bin:$PATH"
           agent-browser install --with-deps
           mkdir -p "$PI_SUPERVISOR_SCREENSHOTS"
-          node --test packages/pi-better-harness/test/supervisor-console.test.mjs
-          node --test --test-name-pattern='Console browser discovers' packages/pi-better-harness/test/prompt-experiments.test.mjs
+          # Separate processes preserve the discovery name filter and isolate browser fixtures.
+          node --test packages/pi-better-harness/test/supervisor-console.test.mjs &
+          supervisor=$!
+          node --test --test-name-pattern='Console browser discovers' packages/pi-better-harness/test/prompt-experiments.test.mjs &
+          experiments=$!
+          supervisor_status=0
+          experiments_status=0
+          wait "$supervisor" || supervisor_status=$?
+          wait "$experiments" || experiments_status=$?
+          test "$supervisor_status" -eq 0 && test "$experiments_status" -eq 0
 
       - name: Upload Supervisor Console browser evidence
-        if: ${{ always() && matrix.lane == 'workspaces-1' }}
+        if: ${{ always() && matrix.lane == 'browser' }}
         uses: actions/upload-artifact@v4
         with:
           name: supervisor-console-browser
@@ -717,7 +729,7 @@ jobs:
           TEST_LANE: ${{ matrix.lane }}
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           PI_MANAGED_RESTART_EVIDENCE: ${{ runner.temp }}/managed-restart-evidence
-        run: node scripts/test-ci-workspaces.mjs --shard "${TEST_LANE#workspaces-}/6"
+        run: node scripts/test-ci-workspaces.mjs --shard "${TEST_LANE#workspaces-}/7"
 
       - name: Upload pinned production restart evidence
         if: ${{ always() && matrix.lane == 'workspaces-6' }}

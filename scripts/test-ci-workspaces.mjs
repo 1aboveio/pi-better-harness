@@ -70,18 +70,75 @@ const sixWayAssignments = new Map([
   ["packages/sandbox-diagnostics", 6],
 ]);
 
+// Run 49000430739 measured 83s for Background Tasks, 43s for Harness, and
+// 99s for Operation Coordinator. Keep the historical runtime cache and both
+// compatibility fixtures together in the workflow's workspaces-6 lane.
+const ciAssignments = new Map([
+  ["packages/stall-detector", 1],
+  ["packages/failure-observations", 2],
+  ["packages/pi-better-background-tasks", 2],
+  ["packages/log-utils", 3],
+  ["packages/pi-better-harness", 3],
+  ["packages/render-scheduler", 3],
+  ["packages/pi-better-goal", 5],
+  ["packages/pi-better-model-router", 5],
+  ["packages/pi-better-read-aloud", 5],
+  ["packages/pi-better-sandbox", 5],
+  ["packages/operation-coordinator", 6],
+  ["packages/callback-batcher", 7],
+  ["packages/harness-settings", 7],
+  ["packages/navigator", 7],
+  ["packages/pi-better-ssh", 7],
+  ["packages/sandbox-core", 7],
+  ["packages/sandbox-diagnostics", 7],
+  ["packages/ssh-core", 7],
+  ["packages/task-sandbox", 7],
+]);
+
+// In the same run, extension health (105s) and continuation (107s) each
+// dominated a shard. Start them first and keep them off the large workspaces.
+// The other measured long files start before the automatically distributed tail.
+const subagentCiFiles = new Map([
+  [1, ["extension_health_lifecycle", "metadata-lock", "git_clone_workspace_live"]],
+  [2, ["catalog-real-pi.acceptance", "work_observation_recovery"]],
+  [3, ["timing_lifecycle", "completion_delivery_once", "navigator_reload_extension_path"]],
+  [4, ["continuation", "widget_flicker", "worker-waits-bridge"]],
+  [5, ["task_runtime", "batch_spawn_end_to_end", "worker-waits-races", "navigator_close_extension_path"]],
+  [7, ["assignment-outcomes", "work-runtime-fixture", "archive_history_budget", "catalog-lifecycle", "continuation-runtime", "review-runtime"]],
+]);
+
+export function selectSubagentCiFiles(workspaceRoot, lane) {
+  const files = readdirSync(join(workspaceRoot, "tests")).filter(name => name.endsWith(".test.mjs")).sort();
+  const preferred = subagentCiFiles.get(lane) ?? [];
+  const pinned = new Set([...subagentCiFiles.values()].flat().map(name => `${name}.test.mjs`));
+  // Leave headroom on the long-file lanes and the Background Tasks lane.
+  const tailLanes = [1, 2, 3, 3, 4, 5, 5, 7, 7];
+  const tail = files.filter(name => !pinned.has(name)).filter((_, index) => tailLanes[index % tailLanes.length] === lane);
+  const available = new Set(files);
+  return [...preferred.map(name => `${name}.test.mjs`).filter(name => available.has(name)), ...tail].map(name => `tests/${name}`);
+}
+
 export function runWorkspaceTests(root, args = []) {
   const shard = parseShard(args);
+  const ci = shard?.total === 7;
+  const assignments = ci ? ciAssignments : shard?.total === 6 ? sixWayAssignments : undefined;
+  const flexLanes = [2, 3, 5, 7];
   for (const [position, workspace] of selectWorkspaces(root).entries()) {
     const splitSuite = shard && workspace === "packages/pi-better-subagents";
     if (shard && !splitSuite) {
-      const assigned = shard.total === 6 ? sixWayAssignments.get(workspace) : undefined;
-      const index = assigned ?? position % shard.total + 1;
+      const fallback = ci ? flexLanes[position % flexLanes.length] : position % shard.total + 1;
+      const index = assignments?.get(workspace) ?? fallback;
       if (index !== shard.index) continue;
     }
-    const args = ["run", splitSuite ? "test:shard" : "test", "--workspace", workspace];
-    if (splitSuite) args.push("--", `--test-shard=${shard.index}/${shard.total}`, "tests/*.test.mjs");
-    const result = spawnSync("npm", args, { cwd: root, stdio: "inherit" });
+    const command = ["run", splitSuite ? "test:shard" : "test", "--workspace", workspace];
+    if (splitSuite && ci) {
+      const files = selectSubagentCiFiles(join(root, workspace), shard.index);
+      if (!files.length) continue;
+      command.push("--", "--test-concurrency=3", ...files);
+    } else if (splitSuite) {
+      command.push("--", `--test-shard=${shard.index}/${shard.total}`, "tests/*.test.mjs");
+    }
+    const result = spawnSync("npm", command, { cwd: root, stdio: "inherit" });
     if (result.error) throw result.error;
     if (result.signal) throw new Error(`Workspace ${workspace} terminated by ${result.signal}`);
     if (result.status !== 0) return result.status ?? 1;
