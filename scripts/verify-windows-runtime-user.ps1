@@ -7,6 +7,7 @@ param(
     [Parameter(ParameterSetName='Provision')][switch] $CorporateBaseline,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(ParameterSetName='Provision')][ValidateSet('harness', 'standalone')][string] $DirectSuite,
+    [Parameter(ParameterSetName='Provision')][ValidateSet('all', 'direct', 'generation', 'embedded')][string] $HarnessCheck = 'all',
     [Parameter(ParameterSetName='Provision')][switch] $SeedNpmCache,
     [Parameter(ParameterSetName='Provision')][switch] $MeasureStartup,
     [Parameter(ParameterSetName='Provision')][switch] $SealedRuntimeProbe,
@@ -20,6 +21,7 @@ if ($CorporateEvidenceDirectory -and (!$Product -or !$CorporateProfile -or
 if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'CorporateBaseline requires Product and CorporateProfile.' }
 if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the packaged staging fixture.' }
 if ($DirectSuite -and (!$Product -or !$DirectOnly -or $CorporateProfile)) { throw 'DirectSuite requires Product and DirectOnly without CorporateProfile.' }
+if ($HarnessCheck -ne 'all' -and $DirectSuite -ne 'harness') { throw 'HarnessCheck requires the installed Harness suite.' }
 if ($SeedNpmCache -and !$DirectSuite) { throw 'SeedNpmCache requires DirectSuite.' }
 if ($MeasureStartup -and $DirectSuite -ne 'harness') { throw 'MeasureStartup requires the installed Harness suite.' }
 
@@ -57,6 +59,14 @@ $temporaryEvidence = $null
 $embeddedEvidence = $null
 function Write-CorporatePhase([string] $Name, [string] $Phase, [long] $Elapsed = 0) {
     if ($timeline) { [WindowsCorporateCapture]::Owner($timeline, $Name, $Phase, $Elapsed, $null) }
+}
+function Copy-HostedFixtureTree([string] $Source, [string] $Destination) {
+    # Copy data and timestamps and let the destination inherit its existing ACLs.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    & "$env:SystemRoot\System32\robocopy.exe" $Source $Destination /E /XJ /COPY:DAT /DCOPY:DA /MT:4 /R:0 /W:0 /NFL /NDL /NJH /NJS /NP
+    $code = $LASTEXITCODE
+    Write-Host "Windows fixture copy $([IO.Path]::GetFileName($Source)): $($watch.ElapsedMilliseconds) ms"
+    if ($code -ge 8) { throw "Windows fixture copy failed for '$Source' (Robocopy exit $code)." }
 }
 if ($Product) {
     . "$PSScriptRoot/fixtures/windows-product-launch.ps1"
@@ -124,16 +134,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
     $modules = New-Item -ItemType Directory -Path "$root/node_modules"
     $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
-    Copy-Item $npm "$($modules.FullName)/npm" -Recurse
     if ($SeedNpmCache) {
+        Copy-HostedFixtureTree $npm (Join-Path $modules.FullName 'npm')
         # Copy only the content cache into the ordinary user's existing writable exchange.
         $sourceCache = npm.cmd config get cache
         if ($LASTEXITCODE -ne 0) { throw 'Could not locate the runner npm cache.' }
         $content = Join-Path $sourceCache '_cacache'
         $seed = New-Item -ItemType Directory -Path "$($exchange.FullName)/npm-cache"
         if (Test-Path -LiteralPath $content) {
-            Copy-Item -LiteralPath $content -Destination $seed.FullName -Recurse
+            Copy-HostedFixtureTree $content (Join-Path $seed.FullName '_cacache')
         }
+    } else {
+        Copy-Item $npm "$($modules.FullName)/npm" -Recurse
     }
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
@@ -213,11 +225,14 @@ try {
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/package.json" "$root/packages/pi-better-server"
         if ($DirectOnly) { $productArgs += '--direct-only' }
         if ($DirectSuite) { $productArgs += "--direct-suite=$DirectSuite" }
+        if ($HarnessCheck -ne 'all') { $productArgs += "--harness-check=$HarnessCheck" }
         if ($SeedNpmCache) { $productArgs += '--seeded-npm-cache' }
         $timeoutSeconds = if ($CorporateProfile) { 2100 } else { 900 }
+        if ($DirectSuite) { Write-Host "Windows fixture profile and staging: $($corporateClock.ElapsedMilliseconds) ms" }
         $corporateClock.Restart()
         Write-CorporatePhase 'ordinary-launcher' 'start'
-        $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds $timeline
+        try { $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds $timeline }
+        finally { if ($DirectSuite) { Write-Host "Windows fixture ordinary launcher: $($corporateClock.ElapsedMilliseconds) ms" } }
         Write-CorporatePhase 'ordinary-launcher' 'end' $corporateClock.ElapsedMilliseconds
         if ($CorporateProfile) {
             $autoAfter = (Get-Acl $autoPolicy.FullName).Sddl
@@ -296,6 +311,7 @@ try {
     } catch { $cleanupErrors += $_.Exception.Message }
     if (!$Product) { $password.Dispose() }
     Write-CorporatePhase 'provisioner-cleanup' $(if ($cleanupErrors.Count) { 'failed' } else { 'end' }) $corporateClock.ElapsedMilliseconds
+    if ($DirectSuite) { Write-Host "Windows fixture cleanup: $($corporateClock.ElapsedMilliseconds) ms" }
     if ($temporaryEvidence) {
         try {
             if ($timeline) { Get-Content -LiteralPath $timeline | Write-Host }

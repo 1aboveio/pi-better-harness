@@ -247,7 +247,7 @@ jobs:
 
       - name: Install dependencies
         id: install
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       # Existing SSH fixtures use /tmp; native Windows resolves it on this drive.
       - name: Prepare SSH fixtures and report native OpenSSH
@@ -310,7 +310,7 @@ jobs:
           node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact|installed native bootstrap loads" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
 
   windows-installed:
-    name: windows-installed (${{ matrix.suite }})
+    name: windows-installed (${{ matrix.name }})
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
@@ -318,17 +318,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [harness, standalone]
+        # Keep each Harness check on its own runner and ordinary-user profile.
+        include:
+          - name: harness
+            suite: harness
+            check: direct
+          - name: harness-generation
+            suite: harness
+            check: generation
+          - name: harness-embedded
+            suite: harness
+            check: embedded
+          - name: standalone
+            suite: standalone
+            check: all
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       - run: npm ci --prefer-offline --no-audit --no-fund
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
 
       - name: Pack the candidate packages
         run: |
@@ -337,26 +347,23 @@ jobs:
           node scripts/sync-task-sandbox.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory packs | Out-Null
-          npm pack -w pi-better-server --pack-destination packs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm pack -w pi-better-subagents --pack-destination packs
+          npm pack --quiet -w pi-better-server -w pi-better-subagents --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run pack:compact-background -- packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:SUITE -eq 'harness') {
-            npm pack -w pi-better-goal --pack-destination packs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            npm pack -w pi-better-harness --pack-destination packs
+            npm pack --quiet -w pi-better-goal -w pi-better-harness --pack-destination packs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
         env:
           SUITE: ${{ matrix.suite }}
 
-      - name: Verify installed startup profiles as an ordinary Windows user
+      - name: Verify installed ${{ matrix.name }} as an ordinary Windows user
         shell: powershell
         env:
           SUITE: ${{ matrix.suite }}
-        run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -SeedNpmCache
+          HARNESS_CHECK: ${{ matrix.check }}
+        run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -HarnessCheck $env:HARNESS_CHECK -SeedNpmCache
 
   windows-verify:
     name: windows-verify

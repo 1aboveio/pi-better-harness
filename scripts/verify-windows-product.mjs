@@ -25,6 +25,9 @@ const option = name => {
   assert.ok(matches.length <= 1, `Duplicate ${name}`);
   return matches[0]?.slice(name.length + 1);
 };
+const harnessCheck = option("--harness-check") ?? "all";
+assert.ok(["all", "direct", "generation", "embedded"].includes(harnessCheck) &&
+  (harnessCheck === "all" || directSuite === "harness"), "Invalid installed Harness check");
 const embeddedStage = option("--embedded-stage");
 const embeddedNext = option("--embedded-next-packs");
 const embeddedEvidence = option("--embedded-evidence");
@@ -321,10 +324,12 @@ async function verifyEmbedded(directory, scenario) {
   });
 }
 async function runProductAcceptance() {
-  if (embeddedStage !== undefined) {
+  // Both lifecycle fixtures install the exact candidate in their own Pi npm root.
+  if (embeddedStage !== undefined || harnessCheck === "generation" || harnessCheck === "embedded") {
     mkdirSync(install);
     npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
-    await verifyEmbedded(install, embeddedStage);
+    if (harnessCheck === "generation") verifyGeneration(install);
+    else await verifyEmbedded(install, embeddedStage);
     return;
   }
   let installed;
@@ -372,7 +377,9 @@ async function runProductAcceptance() {
     });
     if (directSuite === "harness") {
       const failures = [];
-      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]]) {
+      const checks = [["runtime-doctor", verifyDoctor]];
+      if (harnessCheck === "all") checks.push(["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]);
+      for (const [check, verify] of checks) {
         console.log(JSON.stringify({ check, status: "started" }));
         try {
           await verify(install);
