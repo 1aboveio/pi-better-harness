@@ -104,7 +104,7 @@ async function makeHarness(options = {}) {
     return { pi, tools, handlers, sent, notes, ctx, shutdown, recipient };
 }
 
-async function spawnRun(h, { noWaitForLaunch, ...overrides } = {}) {
+async function spawnRun(h, { noWaitForLaunch, removeAfterRuntime, ...overrides } = {}) {
     const res = await h.tools.get("subagent_spawn").execute(
         "tc", { prompt: "timing test task", clean: true, sandbox: false, cwd: tmpdir(), ...overrides },
         undefined, undefined, h.ctx,
@@ -112,13 +112,14 @@ async function spawnRun(h, { noWaitForLaunch, ...overrides } = {}) {
     const out = res.content[0].text;
     const id = out.match(/id=(\S+)/)[1];
     const pid = Number(out.match(/\(pid (\d+)\)/)[1]);
-    registerFixtureRun({ id, pid }, ownedExits, liveRuns);
+    const run = { id, pid, out, removeAfterRuntime };
+    registerFixtureRun(run, ownedExits, liveRuns);
     // The fake child writes its launch lines through a non-append fd; appending test
     // events before it has written would let those lines overwrite them.
     if (!noWaitForLaunch) {
         await waitFor(() => { try { return readFileSync(join(runDir(id), "output.log"), "utf8").includes("--extension"); } catch { return false; } });
     }
-    return { id, pid, out };
+    return run;
 }
 
 async function waitFor(fn, { timeoutMs = 5000, intervalMs = 20 } = {}) {
@@ -143,20 +144,25 @@ async function tick(now) {
     await sleep(100);
 }
 
-async function reap({ id, pid }) {
+async function reap({ id, pid, removeAfterRuntime }, { runtimeStopped = false } = {}) {
     const owned = ownedExits.get(id);
     assert.ok(owned?.completion && owned.pid === pid, "timing cleanup requires its exact child exit acknowledgement");
     const batcher = getCallbackBatcher(owned.pi);
-    batcher.cancel();
-    if (realProcessProbe.pidExists(pid)) {
-        assert.ok(owned.start && processStartToken(pid) === owned.start && realProcessProbe.groupId(pid) === pid,
-            "timing cleanup must never signal an unverified or recycled child");
-        killProcessTree(pid, "SIGKILL");
+    if (!owned.locallySettled) {
+        batcher.cancel();
+        if (realProcessProbe.pidExists(pid)) {
+            assert.ok(owned.start && processStartToken(pid) === owned.start && realProcessProbe.groupId(pid) === pid,
+                "timing cleanup must never signal an unverified or recycled child");
+            killProcessTree(pid, "SIGKILL");
+        }
+        await settleFixtureRun(owned, batcher, () => {
+            assert.equal(realProcessProbe.groupAlive(pid), false, "timing child group must be quiescent before removal");
+        });
+        owned.locallySettled = true;
     }
-    await settleFixtureRun(owned, batcher, () => {
-        assert.equal(realProcessProbe.groupAlive(pid), false, "timing child group must be quiescent before removal");
-    });
-    try { rmSync(runDir(id), { recursive: true, force: true }); }
+    // The runtime can still fold a terminal log after the owned finalizer exits.
+    if (removeAfterRuntime && !runtimeStopped) return;
+    try { rmSync(runDir(id), { recursive: true, force: !removeAfterRuntime }); }
     catch (error) {
         try {
             // Snapshot the original failure before any later teardown can change its residue.
@@ -165,7 +171,8 @@ async function reap({ id, pid }) {
             const evidence = { id, errorCode: error.code,
                 residual, localOwner: { pid: owned.pid, startCaptured: Boolean(owned.start), completion: owned.completionState,
                     groupProof: "passed before removal", pendingCallbacks: batcher.pendingCount(), exactReceipt: ownedExits.get(id) === owned },
-                recipient: owned.recipientEvidence?.(), daemon: { exitCode: runtime.exitCode, foldSettlement: "not observed by local exit owner" } };
+                recipient: owned.recipientEvidence?.(), daemon: { exitCode: runtime.exitCode,
+                    foldSettlement: runtimeStopped ? "daemon exited" : "not observed by local exit owner" } };
             let encoded = JSON.stringify(evidence);
             if (Buffer.byteLength(encoded) > 32768) {
                 evidence.residual.entries = evidence.residual.entries.slice(0, 8);
@@ -237,10 +244,13 @@ function editEvents(callId, at = Date.now()) {
 
 after(async () => {
     stopWorkObservation();
-    await Promise.all(recipients.map(({ recipient }) => recipient.close()));
-    await stopRuntime();
+    const shutdown = await Promise.allSettled(recipients.map(({ recipient }) => recipient.close()));
+    const [runtime] = await Promise.allSettled([stopRuntime()]);
+    const failures = [...shutdown, runtime].flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, "Timing fixture writers failed to shut down");
     process.env.PATH = originalPath;
-    for (const run of [...liveRuns]) await reap(run);
+    for (const run of [...liveRuns]) await reap(run, { runtimeStopped: true });
     rmSync(binDir, { recursive: true, force: true });
 });
 
@@ -626,10 +636,12 @@ describe("harness timing: a steer queued behind a long tool call", () => {
 
 describe("harness timing: ceiling", () => {
     it("fails an active legacy run at 24 hours even without a configured ceiling", async () => {
+        let run;
         await withFakeClock(async () => {
-            const h = await makeHarness();
+            // This record survives until runtime shutdown. Keep its delivery scope private to this case.
+            const h = await makeHarness({ sessionId: "timing-legacy-ceiling" });
             try {
-                const run = await spawnRun(h, { max_minutes: 0 });
+                run = await spawnRun(h, { max_minutes: 0, removeAfterRuntime: true });
                 const path = join(runDir(run.id), "meta.json");
                 const old = JSON.parse(readFileSync(path, "utf8"));
                 old.startedAt = Date.now() - 24 * 60 * 60_000;
@@ -640,9 +652,10 @@ describe("harness timing: ceiling", () => {
                 assert.equal(expired.status, "failed");
                 assert.equal(expired.lifecycleClassification, "timed_out");
                 assert.equal(expired.timing.stopReason, "ceiling");
-                await reap(run);
             } finally { await h.shutdown(); }
         });
+        assert.equal(ownedExits.get(run.id)?.completionState, "fulfilled", "the child exit is settled in the test");
+        assert.ok(existsSync(runDir(run.id)), "the run stays available until the runtime writer has exited");
     });
     it("stops at the hard ceiling without grace and reports reason ceiling", async () => {
         await withFakeClock(async () => {
