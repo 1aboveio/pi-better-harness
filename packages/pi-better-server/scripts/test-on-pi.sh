@@ -12,6 +12,10 @@ PI_VERSION="${1:?usage: test-on-pi.sh <pi-version> [prefix]}"
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT_DIR="$(cd "$PKG_DIR/../.." && pwd)"
 PREFIX="${2:-$PKG_DIR/.pi-compat/$PI_VERSION}"
+install_options=(--no-audit --no-fund)
+if [[ ${PI_COMPAT_CI:-} == 1 ]]; then
+  install_options+=(--prefer-offline)
+fi
 
 node "$ROOT_DIR/scripts/sync-shared-ssh-core.mjs"
 node "$ROOT_DIR/scripts/sync-runtime-client.mjs"
@@ -31,7 +35,7 @@ printf '{ "name": "pi-compat", "private": true }\n' > "$PREFIX/package.json"
     "overrides.@earendil-works/pi-mcp=$PI_VERSION" \
     "overrides.@earendil-works/pi-codemode=$PI_VERSION" \
     "overrides.@earendil-works/pi-telemetry=$PI_VERSION"
-  npm install --save-exact --no-audit --no-fund \
+  npm install --save-exact "${install_options[@]}" \
     "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-ai@$PI_VERSION" \
     tsx@^4.22.3 typescript@^6.0.0 @types/node@^25.0.0 proper-lockfile@^4.1.2
   PI_SDK_VERSION="$PI_VERSION" node <<'NODE'
@@ -53,11 +57,42 @@ cp -R "$PKG_DIR/bin" "$PKG_DIR/runtime-artifacts" "$PKG_DIR/src" "$PKG_DIR/test"
 node "$PKG_DIR/scripts/copy-pi-test-providers.mjs" "$ROOT_DIR" "$PREFIX"
 # Install the consumer's declared runtime closure, not just the host's transitives.
 # Its host-provided peers must keep resolving to the requested Pi above.
-(cd "$PREFIX/packages/pi-better-server" && npm install --omit=dev --ignore-scripts --legacy-peer-deps --package-lock=false --no-audit --no-fund)
-(cd "$PREFIX/packages/pi-better-subagents" && npm install --no-save ../pi-better-server --omit=dev --ignore-scripts --legacy-peer-deps --package-lock=false --no-audit --no-fund)
-(cd "$PREFIX/packages/pi-better-background-tasks" && npm install --no-save ../pi-better-server --omit=dev --ignore-scripts --legacy-peer-deps --package-lock=false --no-audit --no-fund)
-(cd "$PREFIX/packages/pi-better-sandbox" && npm install --omit=dev --ignore-scripts --legacy-peer-deps --package-lock=false --no-audit --no-fund)
-(cd "$PREFIX/packages/pi-better-goal" && npm install --omit=dev --ignore-scripts --legacy-peer-deps --package-lock=false --no-audit --no-fund)
+install_closure() (
+  cd "$PREFIX/packages/$1"
+  shift
+  npm install --omit=dev --ignore-scripts --legacy-peer-deps --package-lock=false "${install_options[@]}" "$@"
+)
+install_closure pi-better-server
+providers=(pi-better-subagents pi-better-background-tasks pi-better-sandbox pi-better-goal)
+install_provider() {
+  case "$1" in
+    pi-better-subagents|pi-better-background-tasks) install_closure "$1" --no-save ../pi-better-server ;;
+    *) install_closure "$1" ;;
+  esac
+}
+if [[ ${PI_COMPAT_CI:-} == 1 ]]; then
+  # The providers read the completed Server install and write separate trees.
+  pids=()
+  for provider in "${providers[@]}"; do
+    install_provider "$provider" > "$PREFIX/$provider-install.log" 2>&1 &
+    pids+=("$!")
+  done
+  status=0
+  for i in "${!providers[@]}"; do
+    provider=${providers[i]}
+    if wait "${pids[i]}"; then
+      tail -n 3 "$PREFIX/$provider-install.log"
+    else
+      failed=$?
+      if [[ $status == 0 ]]; then status=$failed; fi
+      printf 'Install failed for %s (exit %s). Log: %s\n' "$provider" "$failed" "$PREFIX/$provider-install.log" >&2
+      tail -n 60 "$PREFIX/$provider-install.log" >&2
+    fi
+  done
+  if [[ $status != 0 ]]; then exit "$status"; fi
+else
+  for provider in "${providers[@]}"; do install_provider "$provider"; done
+fi
 
 cd "$PREFIX/packages/pi-better-server"
 installed="$(node -p "require('$PREFIX/node_modules/@earendil-works/pi-coding-agent/package.json').version")"

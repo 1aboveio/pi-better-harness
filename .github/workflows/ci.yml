@@ -414,7 +414,7 @@ jobs:
       fail-fast: false
       matrix:
         pi-version: ["1.2.0", "1.7.0"]
-        partition: ["1/4", "2/4", "3/4", "4/4", standalone, recovery]
+        partition: ["1/6", "2/6", "3/6", "4/6", "5/6", "6/6", standalone, recovery]
     steps:
       - uses: actions/checkout@v4
 
@@ -433,7 +433,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Install pinned Codex test dependency
         run: |
@@ -447,31 +447,13 @@ jobs:
           PI_SDK_VERSION: ${{ matrix.pi-version }}
         run: |
           set -euo pipefail
-          # Keep the real-pack and slow recovery fixtures off the general shards.
-          standalone=test/runtime-standalone.test.ts
-          recovery=(test/runtime-result-supervision.test.ts test/startup-ensure.test.ts)
-          test -f "$standalone"
-          for file in "${recovery[@]}"; do test -f "$file"; done
-          prefix="$RUNNER_TEMP/pi-compat"
-          if [[ "$TEST_PARTITION" == standalone ]]; then
-            bash scripts/test-on-pi.sh "$PI_SDK_VERSION" "$prefix" "$standalone"
-          elif [[ "$TEST_PARTITION" == recovery ]]; then
-            bash scripts/test-on-pi.sh "$PI_SDK_VERSION" "$prefix" "${recovery[@]}"
-          else
-            tests=()
-            for file in test/*.test.ts; do
-              case "$file" in
-                "$standalone"|"${recovery[0]}"|"${recovery[1]}") ;;
-                *) tests+=("$file") ;;
-              esac
-            done
-            test "${#tests[@]}" -gt 0
-            TEST_SHARD="$TEST_PARTITION" bash scripts/test-on-pi.sh "$PI_SDK_VERSION" "$prefix" "${tests[@]}"
-          fi
+          files=$(node scripts/ci-test-partition.mjs compat "$TEST_PARTITION")
+          mapfile -t tests <<< "$files"
+          PI_COMPAT_CI=1 bash scripts/test-on-pi.sh "$PI_SDK_VERSION" "$RUNNER_TEMP/pi-compat" "${tests[@]}"
 
   # Verify extensions against each supported Pi 1.x baseline.
   pi-1x-compat-extensions:
-    name: pi-1x-compat-extensions (${{ matrix.pi-version }})
+    name: pi-1x-compat-extensions (${{ matrix.pi-version }}, ${{ matrix.lane }})
     needs: changes
     if: needs.changes.outputs.extensions == 'true'
     runs-on: ubuntu-24.04
@@ -481,7 +463,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pi-version: ["1.0.0", "1.3.0", "1.7.0"]
+        pi-version: ["1.0.0", "1.7.0"]
+        lane: [harness, extensions]
+        include:
+          - pi-version: "1.3.0"
+            lane: extensions
     env:
       PI_SDK_VERSION: ${{ matrix.pi-version }}
     steps:
@@ -502,9 +488,10 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Enable the Linux sandbox backend for compatibility tests
+        if: matrix.lane == 'extensions'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -514,6 +501,16 @@ jobs:
           fi
           bwrap --ro-bind / / -- /bin/true
           node --import tsx scripts/require-sandbox-backend.mjs linux-bubblewrap
+
+      - name: Install tmux for Pi 1.7.0 TUI proofs
+        if: matrix.lane == 'harness' && matrix.pi-version == '1.7.0'
+        run: |
+          set -euo pipefail
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes tmux
+          fi
+          tmux -V
 
       - name: Align workspace development dependencies with the selected Pi host
         if: matrix.pi-version != '1.0.0'
@@ -565,7 +562,7 @@ jobs:
         run: npm run typecheck -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
 
       - name: Typecheck the workspace and exercise Harness on Pi ${{ matrix.pi-version }}
-        if: matrix.pi-version != '1.3.0'
+        if: matrix.lane == 'harness'
         run: |
           npm run typecheck
           node --import tsx --import ./scripts/isolate-registry.mjs --test \
@@ -573,26 +570,27 @@ jobs:
             packages/pi-better-harness/test/task-context/{dynamic-workflow,work-ledger,work-ledger-session}.test.ts
 
       - name: Verify Recap settings and foreground request isolation in Pi
-        if: matrix.pi-version == '1.7.0'
+        if: matrix.lane == 'harness' && matrix.pi-version == '1.7.0'
         run: PI_RECAP_TEST_CLI="$PWD/node_modules/.bin/pi" node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/session-recap.tui.e2e.test.mjs
 
       - name: Verify native remote browsing and attachment on Pi 1.7.0
-        if: matrix.pi-version == '1.7.0'
+        if: matrix.lane == 'harness' && matrix.pi-version == '1.7.0'
         run: PI12_NATIVE_CLI="$PWD/node_modules/.bin/pi" node --import tsx --test packages/pi-better-server/test/pi-1.2-bridge.native.test.ts
 
       - name: Test background lifecycle, navigator, and SSH compatibility
+        if: matrix.lane == 'extensions'
         env:
           PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-sdk-compat-agent
         run: npm test -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
 
       - name: Set up Pi's minimum Node version
-        if: matrix.pi-version == '1.0.0'
+        if: matrix.lane == 'harness' && matrix.pi-version == '1.0.0'
         uses: actions/setup-node@v4
         with:
           node-version: 22.19.0
 
       - name: Verify Pi and Harness installation on the minimum Node version
-        if: matrix.pi-version == '1.0.0'
+        if: matrix.lane == 'harness' && matrix.pi-version == '1.0.0'
         run: |
           node_modules/.bin/pi --version
           node --test packages/pi-better-harness/test/cli.test.mjs packages/pi-better-harness/test/install-settings.test.mjs
@@ -758,7 +756,7 @@ jobs:
           node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/goal-retry-runtime.test.mjs
 
   server-tests:
-    name: server-tests (${{ matrix.shard }}/6)
+    name: server-tests (${{ matrix.partition }})
     needs: changes
     if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-24.04
@@ -766,7 +764,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        partition: ["1/7", "2/7", "3/7", "4/7", "5/7", "6/7", "7/7", standalone, installed-entry, embedded, shared-subagent]
+        include:
+          - partition: installed-entry
+            installed: true
+          - partition: embedded
+            installed: true
+          - partition: shared-subagent
+            installed: true
     steps:
       - uses: actions/checkout@v4
 
@@ -785,7 +790,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Install TUI and sandbox test dependencies
         run: |
@@ -796,15 +801,26 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           bwrap --ro-bind / / -- /bin/true
+
+      - name: Install pinned Codex test dependency
+        if: '!matrix.installed'
+        run: |
           npm install --global @openai/codex@0.159.2
           test "$(codex --version)" = "codex-cli 0.159.2"
 
       - name: Synchronize Server test dependencies
+        if: '!matrix.installed'
         run: npm run pretest -w packages/pi-better-server
 
-      - name: Qualify installed Pi generation updates, rollback, Embedded lifecycle and shared Subagents
-        if: matrix.shard == 1
+      - name: Verify Server shard coverage
+        if: matrix.partition == 'standalone'
+        run: node --test packages/pi-better-server/scripts/ci-test-partition.test.mjs
+
+      - name: Qualify installed Pi generation ${{ matrix.partition }}
+        if: matrix.installed
         id: installed-generations
+        env:
+          GENERATION_MODE: ${{ matrix.partition }}
         run: |
           set -euo pipefail
           npm_cache=$(npm config get cache)
@@ -812,22 +828,25 @@ jobs:
           export PATH="$node_dir:$PATH"
           evidence="$RUNNER_TEMP/installed-generations"
           mkdir -p "$evidence"
-          if ! npm_config_cache="$npm_cache" node packages/pi-better-server/test/support/run-installed-generation-update.mjs "$evidence" all > "$evidence/run.log" 2>&1; then
+          if npm_config_cache="$npm_cache" node packages/pi-better-server/test/support/run-installed-generation-update.mjs "$evidence" "$GENERATION_MODE" > "$evidence/run.log" 2>&1; then
+            tail -n 12 "$evidence/run.log"
+          else
+            status=$?
             tail -n 60 "$evidence/run.log"
-            exit 1
+            exit "$status"
           fi
-          tail -n 12 "$evidence/run.log"
 
       - name: Upload installed generation evidence
-        if: ${{ !cancelled() && matrix.shard == 1 && steps.installed-generations.outcome != 'skipped' }}
+        if: ${{ !cancelled() && (steps.installed-generations.outcome == 'success' || steps.installed-generations.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
-          name: installed-runtime-generations
+          name: installed-runtime-generations-${{ matrix.partition }}
           path: |
             ${{ runner.temp }}/installed-generations/run.log
             ${{ runner.temp }}/installed-generations/wave0-update-*/installed-entry.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/embedded.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/embedded-lifecycle.jsonl
+            ${{ runner.temp }}/installed-generations/wave0-update-*/embedded-progress.jsonl
             ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent/pi-shared-subagent-*/*.log
             ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent/agent/embedded-shared-background-v1/subagents/runs/*/output.log
@@ -837,10 +856,15 @@ jobs:
           if-no-files-found: error
 
       - name: Server test shard
+        if: '!matrix.installed'
         working-directory: packages/pi-better-server
         env:
-          TEST_SHARD: ${{ matrix.shard }}
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 --test-shard="$TEST_SHARD/6" test/*.test.ts
+          TEST_PARTITION: ${{ matrix.partition }}
+        run: |
+          set -euo pipefail
+          files=$(node scripts/ci-test-partition.mjs server "$TEST_PARTITION")
+          mapfile -t tests <<< "$files"
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 "${tests[@]}"
 
   # Keep the existing required check name. A lane may report skipped only when the
   # selector said its area did not change; any other skip, failure or cancellation

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const [parent, mode = "installed-entry"] = process.argv.slice(2);
 assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
+const needsRollback = mode === "installed-entry" || mode === "all";
 const root = mkdtempSync(join(realpathSync(parent), "wave0-update-"));
 for (const name of ["agent", "home", "inputs", "pi", "project", "tmp"]) mkdirSync(join(root, name), { mode: 0o700 });
 console.log(root);
@@ -55,7 +56,7 @@ const piPrefix = join(root, "pi"), pi = join(piPrefix, "node_modules/.bin/pi");
 const piPackage = "@earendil-works/pi-coding-agent";
 writeFileSync(join(piPrefix, "package.json"), JSON.stringify({ private: true, dependencies: { [piPackage]: piVersion },
   overrides: Object.fromEntries(["ai", "agent-core", "tui", "schema", "mcp", "codemode", "telemetry"].map(name => [`@earendil-works/pi-${name}`, piVersion])) }));
-console.log(`Install Pi ${piVersion} and pinned baseline fixtures`);
+console.log(`Install Pi ${piVersion}${needsRollback ? " and pinned baseline fixtures" : ""}`);
 await run("npm", ["install", "--no-audit", "--no-fund"], piPrefix, provisionEnv, 120_000);
 const piLock = json(join(piPrefix, "package-lock.json")).packages;
 assert.equal(piLock[`node_modules/${piPackage}`].version, piVersion);
@@ -64,7 +65,7 @@ for (const [path, entry] of Object.entries(piLock)) {
 }
 
 const inputs = join(root, "inputs");
-for (const name of [background, server]) {
+for (const name of needsRollback ? [background, server] : []) {
   await run("npm", ["pack", "--quiet", "--pack-destination", inputs, `${name}@${baseline[name]}`], cwd, provisionEnv, 75_000);
   const directory = join(inputs, name);
   mkdirSync(directory);
@@ -90,12 +91,14 @@ async function pack(stage, manifest) {
   await run("npm", ["pack", "--quiet", "--ignore-scripts", "--pack-destination", root], stage, { ...env, npm_config_cache: join(root, "pack-cache") });
   recordPackage(manifest, join(root, `${manifest.name}-${manifest.version}.tgz`));
 }
-recordPackage(manifestOf(join(inputs, server)), join(inputs, `${server}-${baseline[server]}.tgz`));
+if (needsRollback) recordPackage(manifestOf(join(inputs, server)), join(inputs, `${server}-${baseline[server]}.tgz`));
 const goalStage = join(root, `pack-${goal}`);
 cpSync(packageDir(goal), goalStage, { recursive: true, filter: path => basename(path) !== "node_modules" });
 const goalManifest = manifestOf(goalStage);
 await pack(goalStage, goalManifest);
-for (const { [server]: version } of [candidate, next, interrupted]) {
+const updatePlans = needsRollback ? [candidate, next, interrupted] : [candidate, next];
+const fixturePlans = needsRollback ? [...updatePlans, baseline] : updatePlans;
+for (const { [server]: version } of updatePlans) {
   const stage = join(root, `pack-server-${version}`);
   cpSync(packageDir(server), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
   const manifest = manifestOf(stage);
@@ -109,7 +112,7 @@ for (const { [server]: version } of [candidate, next, interrupted]) {
   if (version === interrupted[server]) manifest.coexistenceFixture = randomUUID();
   await pack(stage, manifest);
 }
-for (const plan of [candidate, next, interrupted, baseline]) {
+for (const plan of fixturePlans) {
   for (const component of [background, subagents]) {
     const stage = plan === baseline
       ? join(root, `pack-${baseline[name]}`, "node_modules", component)
@@ -132,7 +135,7 @@ for (const plan of [candidate, next, interrupted, baseline]) {
     } else await pack(stage, manifest);
   }
 }
-for (const plan of [candidate, baseline, next, interrupted]) {
+for (const plan of fixturePlans) {
   const version = plan[name];
   const stage = join(root, `pack-${version}`);
   cpSync(packageDir(name), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
@@ -193,7 +196,7 @@ try {
     await install(agent, mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
     writeFileSync(join(root, "latest"), candidate[name]);
   }
-  if (mode === "installed-entry" || mode === "all") {
+  if (needsRollback) {
     const driver = fileURLToPath(new URL("../installed-coexistence.acceptance.mjs", import.meta.url));
     await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
     assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
