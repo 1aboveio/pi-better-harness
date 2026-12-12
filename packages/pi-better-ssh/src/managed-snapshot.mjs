@@ -7,7 +7,7 @@ const begin = `PI_SSH_BEGIN_${token}`;
 const end = `PI_SSH_END_${token}`;
 const fields = [
   /^[a-zA-Z0-9_.-]{1,253}$/,
-  /^[a-zA-Z0-9_.@\\-]{1,128}$/,
+  /^(?=.{1,128}$)[a-zA-Z0-9_.@\\-]+\$?$/,
   /^Filesystem +1024-blocks +Used +Available +Capacity +Mounted on$/,
   /^[ -~]+ +\d+ +\d+ +-?\d+ +\d+% +\/$/,
 ];

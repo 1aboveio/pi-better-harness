@@ -101,12 +101,12 @@ it.skipIf(!hasTmux)("collects one menu snapshot with OSC and resize blocked, sup
     const diskCalls = join(root, "disk-calls");
     writeFileSync(join(root, "ssh"), `#!/bin/sh
 if [ "$1" = -F ]; then
-  export FIXTURE_ACCOUNT=ops
+  export FIXTURE_ACCOUNT='buildbot$'
   for command do :; done
   exec /bin/sh -c "$command"
 fi
 for target do :; done
-if [ "$target" = gateway.example ]; then
+if [ "$target" = gateway.example ] || [ "$target" = 'buildbot$@gateway.example' ]; then
   printf 'Fixture password: '
   stty -echo
   IFS= read -r password
@@ -118,13 +118,13 @@ if [ "$target" = gateway.example ]; then
   printf 'Choose account: '
   read -r account
   [ "$account" = 2 ] || exit 1
-  export FIXTURE_ACCOUNT=auditor
+  export FIXTURE_ACCOUNT='buildbot$'
   python3 "$PI_FIXTURE_PTY" /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
   printf '\nReturned to fixture menu: '
   while IFS= read -r input; do printf '%s\n' "$input" >> "$PI_FIXTURE_ROOT/menu-input-after-loss"; done
 else
-  [ "$target" = ops@build.example ] || exit 1
-  export FIXTURE_ACCOUNT=ops
+  [ "$target" = build.example ] || [ "$target" = 'buildbot$@build.example' ] || exit 1
+  export FIXTURE_ACCOUNT='buildbot$'
   exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
 fi
 `, { mode: 0o700 });
@@ -171,14 +171,14 @@ export default function(pi) {
       "-e", fixtureExtension, "--approve", "--no-skills", "--no-context-files", "--no-session");
     await see(/Press ctrl\+o to show full startup help/);
 
-    await start("ops@build.example");
+    await start("build.example");
     line("ssh_fixture_value=kept");
     detach("F12");
     await see(/Verify selected SSH host/);
     key("Enter");
-    await see(/Use ops@selected\.example/);
+    await see(/Use buildbot\$@selected\.example/);
     key("Enter");
-    const opened = JSON.parse(await expectResult(/ops@selected\.example/));
+    const opened = JSON.parse(await expectResult(/buildbot\$@selected\.example/));
     const id = opened.details.session_id;
     for (const foreign of ["workspace", "session"]) {
       line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: id, foreign })}`);
@@ -192,9 +192,9 @@ export default function(pi) {
     await see(/Run read-only SSH diagnostic/);
     key("Down", "Enter");
     await expectResult(/SSH diagnostic declined/);
-    await diagnostic("identity", id, /selected\.example\\nops/);
+    await diagnostic("identity", id, /selected\.example\\nbuildbot\$/);
     await diagnostic("disk", id, /fixture 100 20 80/);
-    expect(readFileSync(diskCalls, "utf8")).toBe("ops\n");
+    expect(readFileSync(diskCalls, "utf8")).toBe("buildbot$\n");
     key("Left", "Enter");
     await see(/Open terminal.*Disconnect/);
     key("o");
@@ -205,8 +205,8 @@ export default function(pi) {
     const redrawn = await see(/^kept\s*$/m);
     expect(redrawn).toContain("SSH stays connected");
     detach("prefix");
-    await see(/connected.*ops@selected\.example/);
-    await expect.poll(() => stripVTControlCharacters(screen()).match(/connected.*ops@selected\.example/g)?.length, { timeout: 2500 }).toBe(1);
+    await see(/connected.*buildbot\$@selected\.example/);
+    await expect.poll(() => stripVTControlCharacters(screen()).match(/connected.*buildbot\$@selected\.example/g)?.length, { timeout: 2500 }).toBe(1);
     line('/fixture-ssh {"action":"rows"}');
     const rows = JSON.parse(await expectResult(/"status":"connected"/));
     expect(rows).toMatchObject([{ id, status: "connected" }]);
@@ -216,11 +216,11 @@ export default function(pi) {
     key("x");
     await see(/x again to disconnect/);
     key("x");
-    await see(/closed.*ops@selected\.example/);
+    await see(/closed.*buildbot\$@selected\.example/);
     await expect.poll(() => sshSockets().length).toBe(0);
 
     key("Escape", "Escape");
-    await start("build.example", "gateway.example");
+    await start("buildbot$@build.example", "buildbot$@gateway.example");
     expect(existsSync(join(root, "osc-dropped"))).toBe(true);
     terminal("resize-window", "-t", "pi", "-x", "100", "-y", "38");
     line("stty size");
@@ -231,18 +231,19 @@ export default function(pi) {
     submitCollector(menu);
     await see(/^PI_SSH_END_[a-f0-9]{32}$/m);
     detach("F12");
-    await see(/Use auditor@selected\.example/);
+    await see(/Use buildbot\$@selected\.example/);
     key("Enter");
-    const viaBastion = JSON.parse(await expectResult(/SSH snapshot collected at .*auditor@selected\.example.*fixture 100 20 80/));
+    const viaBastion = JSON.parse(await expectResult(/SSH snapshot collected at .*buildbot\$@selected\.example.*fixture 100 20 80/));
     const menuId = viaBastion.details.session_id;
     const timestamp = /collected at (\S+)/.exec(viaBastion.content[0].text)![1];
-    await see(/connected.*auditor@selected\.example.*via gateway\.example/);
+    await see(/connected.*buildbot\$@selected\.example/);
     for (const action of ["identity", "disk"] as const) {
       const result = await diagnostic(action, menuId, /SSH snapshot collected at /, true);
       expect(result).toContain(timestamp);
     }
-    expect(readFileSync(diskCalls, "utf8")).toBe("ops\nauditor\n");
+    expect(readFileSync(diskCalls, "utf8")).toBe("buildbot$\nbuildbot$\n");
     key("Left", "Enter");
+    await see(/bastion.*buildbot\$@gateway\.example/);
     await see(/Open terminal.*Disconnect/);
     key("o");
     await see(/Open SSH terminal/);
@@ -255,7 +256,7 @@ export default function(pi) {
     detach("prefix");
     await see(/Confirm selected SSH shell/);
     key("Down", "Enter");
-    await see(/closed.*auditor@selected\.example/);
+    await see(/closed.*buildbot\$@selected\.example/);
     await expect.poll(() => sshSockets().length).toBe(0);
 
     // Lose the selected shell during a fresh collector. The outer menu
@@ -274,7 +275,7 @@ export default function(pi) {
     await see(/Returned to fixture menu/);
     detach("F12");
     await expectResult(/No diagnostic was retried/);
-    await see(/closed.*auditor@selected\.example/);
+    await see(/closed.*buildbot\$@selected\.example/);
     line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: menuId })}`);
     await expectResult(/managed SSH connection is not connected/);
     expect(readFileSync(diskPid, "utf8").trim().split("\n")).toHaveLength(1);
@@ -291,13 +292,13 @@ export default function(pi) {
     await expectResult(/SSH snapshot was incomplete/);
     await expect.poll(() => sshSockets().length).toBe(0);
 
-    await start("ops@build.example");
+    await start("buildbot$@build.example");
     detach("F12");
     await see(/Verify selected SSH host/);
     key("Enter");
-    await see(/Use ops@selected\.example/);
+    await see(/Use buildbot\$@selected\.example/);
     key("Enter");
-    const { details: { session_id: lostId } } = JSON.parse(await expectResult(/SSH connected to ops@selected\.example/));
+    const { details: { session_id: lostId } } = JSON.parse(await expectResult(/SSH connected to buildbot\$@selected\.example/));
     process.kill(Number(readFileSync(serial, "utf8")), "SIGKILL");
     await expect.poll(() => sshSockets().length).toBe(0);
     line(`/fixture-ssh ${JSON.stringify({ action: "identity", session_id: lostId })}`);

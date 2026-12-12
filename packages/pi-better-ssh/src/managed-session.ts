@@ -6,7 +6,7 @@ import { startManagedTerminal, type ManagedTerminal, type SshIdentity, type SshS
 const PROVIDER_ID = "managed-ssh";
 const REGISTER_PROVIDER = "pi-better-background-tasks:register-session-provider";
 const CHECK_PERMISSION = "pi-better-ssh:check-managed-terminal";
-const TARGET = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:@[a-zA-Z0-9][a-zA-Z0-9_.:-]*)?$/;
+const TARGET = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:\$?@[a-zA-Z0-9][a-zA-Z0-9_.:-]*)?$/;
 const MAX_CONNECTIONS = 16;
 const Parameters = Type.Object({
   action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("terminal"), Type.Literal("disconnect")]),
@@ -29,7 +29,7 @@ type Connection = {
 
 function identityFrom(hostname: string | undefined, account: string | undefined): SshIdentity {
   if (!hostname || !/^[a-zA-Z0-9_.-]{1,253}$/.test(hostname) ||
-      !account || !/^[a-zA-Z0-9_.@\\-]{1,128}$/.test(account)) {
+      !account || account.length > 128 || !/^[a-zA-Z0-9_.@\\-]+\$?$/.test(account)) {
     throw new Error("The selected shell did not return a valid host and effective account.");
   }
   return { hostname, account };
