@@ -33,7 +33,8 @@ export async function prepareRuntimeTemplate(installRoot) {
   if (!BUNDLED_NODE_VERSIONS.includes(nodeVersion)) return undefined;
   const root = checkLocalRuntimeRoot(installRoot);
   assert.ok(root && readdirSync(root).length === 0, "runtime template requires an empty suite-owned directory");
-  await import("../sync-runtime-client.mjs");
+  // A nested template test runs after the suite coordinator has built the clients.
+  if (!process.env.PI_TEST_RUNTIME_TEMPLATE) await import("../sync-runtime-client.mjs");
   seedFixtureNodeArchive({ installRoot: root }, nodeVersion);
   const artifact = createServerArtifact({ platform: `${process.platform}-${process.arch}`, nodeVersion });
   await stageLocalRuntime({ artifact, installRoot: root });

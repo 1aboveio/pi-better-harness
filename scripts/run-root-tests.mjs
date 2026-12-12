@@ -7,11 +7,16 @@ import { makeOwnedRuntimeFixture, prepareRuntimeTemplate, removeOwnedFixture } f
 
 const started = performance.now();
 const files = readdirSync('scripts').filter(name => name.endsWith('.test.mjs')).map(name => resolve('scripts', name));
+files.push(resolve('scripts/test-support/runtime-template.test.mjs'));
+// A suite owns its agents and servers, even when invoked from a managed Pi session.
+for (const key of ['PI_SERVER_COMMAND', 'PI_SERVER_DIR', 'PI_SERVER_ACTIVATION_ID', 'PI_SERVER_RUNTIME_MANIFEST', 'PI_SERVER_GUARDED_CHILD', 'PI_SERVER_GUARDIAN_REBIND', 'PI_TEST_RUNTIME_TEMPLATE']) {
+  delete process.env[key];
+}
 const templateDir = makeOwnedRuntimeFixture('pi-root-');
 try {
   const template = await prepareRuntimeTemplate(templateDir);
   if (template) process.env.PI_TEST_RUNTIME_TEMPLATE = template;
-  const events = run({ files, concurrency: Math.min(3, availableParallelism()),
+  const events = run({ files, concurrency: template ? Math.min(3, availableParallelism()) : 1,
     execArgv: ['--import', 'tsx', '--import', './scripts/isolate-registry.mjs'], argv: [] });
   let longest = 0;
   let slowestFile;

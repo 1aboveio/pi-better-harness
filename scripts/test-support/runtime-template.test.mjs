@@ -28,7 +28,12 @@ test("an absent template cannot create a cache", async t => {
 test("one verified release serves isolated runtime fixtures", async t => {
   const template = makeOwnedRuntimeFixture("pi-runtime-template-");
   t.after(() => removeOwnedFixture(template));
-  assert.equal(await prepareRuntimeTemplate(template), template);
+  const staged = await prepareRuntimeTemplate(template);
+  if (staged === undefined) {
+    assert.deepEqual(readdirSync(template), [], "an unbundled Node version keeps its per-agent install path");
+    return;
+  }
+  assert.equal(staged, template);
   useTemplate(t, template);
   await assert.rejects(prepareRuntimeTemplate(template), /empty suite-owned directory/);
 
