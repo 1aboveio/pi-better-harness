@@ -450,15 +450,29 @@ function processGroupAlive(meta) {
   }
 }
 
+function legacyExitChildren(host, project, children) {
+  const origin = { cwd: project, sessionId: host.sessionId };
+  const captured = new Map(children.filter(child => child.id?.startsWith("bg_"))
+    .map(child => [child.id, child.legacyMeta]));
+  const ids = new Set([...captured.keys(), ...bgRegistry.listMetasForOrigin(origin).map(meta => meta.id)]);
+  const owned = [];
+  for (const id of ids) {
+    const inspection = bgRegistry.inspectMeta(id);
+    // The daemon truncates meta.json before rewriting log-progress metadata.
+    // Keep the verified launch identity through a concurrent incomplete read.
+    const meta = inspection.meta ?? (inspection.error?.startsWith("invalid JSON:") ? captured.get(id) : undefined);
+    if (meta && bgRegistry.belongsToOrigin(meta, origin)) owned.push(meta);
+  }
+  return owned;
+}
+
 async function cleanupExitChildren(host, project, children) {
   try {
     // A spawn can persist its task before the tool returns (or throws). Recover
     // only this session's tasks: legacy metas from the registry and durable bgs
-    // ids from the public list (or from the failed-spawn record).
-    const ids = new Set(children.map((child) => child.id).filter(Boolean));
-    for (const meta of bgRegistry.listMetasForOrigin({ cwd: project, sessionId: host.sessionId })) ids.add(meta.id);
+    // ids from the public list or the captured spawn response.
+    const legacyMetas = legacyExitChildren(host, project, children).filter(meta => meta.pid);
     const durableIds = await durableIdsFor(host, children);
-    const legacyMetas = [...ids].map((id) => bgRegistry.readMeta(id)).filter((meta) => meta?.pid);
     for (const { marker } of children) {
       try { writeFileSync(marker, ""); } catch { /* Stop still works if release fails. */ }
     }
@@ -592,6 +606,7 @@ for (const mode of ["release", "partial-spawn", "stop", "failed-reload"]) {
     const project = dir(`cleanup-${mode}`);
     const host = await openSession(project);
     const children = ["local", "direct"].map((name) => ({ marker: join(project, `${name}-release`) }));
+    const origin = { cwd: project, sessionId: host.sessionId };
     t.after(async () => {
       try { await cleanupExitChildren(host, project, children); }
       finally {
@@ -602,6 +617,7 @@ for (const mode of ["release", "partial-spawn", "stop", "failed-reload"]) {
     });
     await host.start();
     const count = mode === "partial-spawn" ? 1 : 2;
+    const launchedIds = [];
     for (let i = 0; i < count; i++) {
       const loop = mode === "release" || mode === "partial-spawn"
         ? `while [ ! -f '${children[i].marker}' ]; do sleep 0.05; done`
@@ -614,11 +630,24 @@ for (const mode of ["release", "partial-spawn", "stop", "failed-reload"]) {
       });
       const id = taskId(content);
       assert.ok(id);
+      launchedIds.push(id);
       // Exercise registry recovery when a spawn response did not supply an id.
       if (mode !== "partial-spawn") children[i].id = id;
       // Durable local tasks log through the supervisor; the public log tool reads
       // that path, while legacy tasks use the registry log.
-      await waitFor("the child to enter its wait loop", async () => (await host.call("bg_task_log", { id, lines: 20 })).includes("cleanup-ready"));
+      await waitFor(`${id} to enter its wait loop`, async () => {
+        const log = await host.call("bg_task_log", { id, lines: 20 });
+        if (!log.split(/\r?\n/).includes("cleanup-ready")) return false;
+        if (id.startsWith("bg_")) {
+          const meta = bgRegistry.readMeta(id);
+          if (!meta) return false;
+          assert.ok(bgRegistry.belongsToOrigin(meta, origin), `${id} must belong to the fixture session`);
+          assert.equal(meta.status, "running");
+          assert.ok(meta.pgid && processGroupAlive(meta), `${id} must own a live process group`);
+          if (children[i].id) children[i].legacyMeta = meta;
+        }
+        return true;
+      });
     }
     if (mode === "partial-spawn") {
       await assert.rejects(host.call("bg_task_spawn", { shell: false, argv: [] }), /argv with at least one element/);
@@ -631,9 +660,10 @@ for (const mode of ["release", "partial-spawn", "stop", "failed-reload"]) {
     } else {
       await host.session.reload();
     }
-    const legacyOwned = bgRegistry.listMetasForOrigin({ cwd: project, sessionId: host.sessionId });
+    assert.equal(host.session.sessionManager.getSessionId(), host.sessionId);
+    const legacyOwned = legacyExitChildren(host, project, children);
     const durableOwned = await durableIdsFor(host, children);
-    assert.equal(legacyOwned.length + durableOwned.length, count);
+    assert.deepEqual([...legacyOwned.map(meta => meta.id), ...durableOwned].sort(), launchedIds.sort());
     for (const meta of legacyOwned) assert.ok(processGroupAlive(meta), `${meta.id} must still be waiting`);
     for (const id of durableOwned) assert.ok(durableCommandAlive(id), `${id} must still be waiting`);
     for (const child of children) assert.equal(existsSync(child.marker), false);
