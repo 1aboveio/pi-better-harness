@@ -659,18 +659,27 @@ test("watchdog recovers a genuinely wedged worker while socket control stays res
 });
 
 test("cold bootstrap caller deadline does not imply a wedged read worker", { timeout: 10000 }, async t => {
-  const f = await fixture({ timeoutMs: 400, watchdogMs: 2000,
-    workerUrl: new URL("./support/cold-cancellable-query-worker.mjs", import.meta.url) });
+  // Keep the normal watchdog during cold startup and arm the shorter test
+  // threshold only after the real worker has verified its source inventory.
+  const f = await fixture({ timeoutMs: 400, watchdogMs: 2000, startupWatchdogMs: 4000,
+    workerUrl: new URL("./support/cold-cancellable-query-worker.mjs", import.meta.url),
+    logWatchdog: line => t.diagnostic(line) });
   try {
+    await postAndWaitForWorker(f.worker, { type: "check-bootstrap-gate" }, "bootstrap-held");
     const client = await f.client();
     const began = performance.now();
     await assert.rejects(client.subscribe({}), /runtime-timeout: caller read deadline exceeded/);
     assert.equal((await client.request("ping")).ok, true);
     assert.equal(f.executor.metrics().executor.callerTimeouts, 1);
-    await f.bootstrapped;
-    await f.waitForSourceReady();
+    assert.equal(f.executor.observation().status, "rebuilding");
+    assert.equal(f.executor.metrics().executor.restarts, 0);
+    const startup = Promise.all([f.bootstrapped, f.waitForSourceReady()]);
+    f.worker.postMessage({ type: "release-bootstrap" });
+    await startup;
+    f.armWatchdog();
     await ready(client);
     assert.equal(client.snapshot?.status, "ready");
+    assert.equal(f.executor.metrics().executor.callerTimeouts, 1);
     assert.equal(f.executor.metrics().executor.restarts, 0);
     t.diagnostic(JSON.stringify({ startupMs: performance.now() - began, metrics: f.executor.metrics() }));
   } finally { await f.close(); }
