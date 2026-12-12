@@ -1,6 +1,6 @@
-// Every model-facing output tool schema this repo registers or changed in
-// #321/#322/#323 must avoid keywords a provider has been observed to reject
-// (see PROVIDER_REJECTED_KEYWORDS; `uniqueItems` returned 400 in #327).
+// Model-facing schemas must avoid provider-rejected keywords (`uniqueItems`
+// returned 400 in #327). Background Tasks checks its schemas in its workspace;
+// the root suite checks its public tool names and output-control aliases.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
@@ -22,13 +22,10 @@ function plain(schema) {
   return JSON.parse(JSON.stringify(schema));
 }
 
-test("background-task tool schemas use only provider-accepted keywords", () => {
+test("background-task tools keep their public names and output control aliases", () => {
   const tools = new Map();
   registerTools({ on() {}, registerTool(tool) { tools.set(tool.name, tool); } });
   assert.deepEqual([...tools.keys()].sort(), ["acknowledge_operation_result", "bg_status", "bg_task", "bg_task_list", "bg_task_log", "bg_task_spawn", "bg_task_spawn_batch", "bg_task_status", "bg_task_stop", "bg_task_wait_cancel", "bg_task_wait_list", "bg_task_watch", "wait_for_operations", "watch_delivery"]);
-  for (const [name, tool] of tools) {
-    assert.deepEqual(findProviderRejectedKeywords(plain(tool.parameters)), [], name);
-  }
   assert.ok(tools.get("bg_task_log").parameters.properties.lines, "canonical lines is offered");
   assert.ok(tools.get("bg_task_log").parameters.properties.tail_lines, "deprecated tail_lines is still offered");
   assert.ok(tools.get("bg_task_status").parameters.properties.maxBytes, "deprecated maxBytes is offered");

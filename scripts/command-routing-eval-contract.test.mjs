@@ -30,14 +30,6 @@ test('the evaluator baseline is committed text, not a git revision', () => {
     assert.doesNotMatch(evaluator, /'show'/, 'the evaluator must not read policy text out of git history');
 });
 
-test('each invocation writes its own trace file', () => {
-    assert.notEqual(
-        jobTracePath('/tmp/x', 'long-suite-old-1', 'run-a'),
-        jobTracePath('/tmp/x', 'long-suite-old-1', 'run-b'),
-        'a rerun must not share the earlier trace',
-    );
-});
-
 test('a stale trace cannot be classified as the current run', () => {
     const dir = mkdtempSync(join(tmpdir(), 'routing-eval-'));
     try {
@@ -53,8 +45,7 @@ test('a stale trace cannot be classified as the current run', () => {
     }
 });
 
-// The helper tests above cannot see whether the evaluator still uses these helpers,
-// so this drives the real launch and classification path through a fake `pi`.
+// Drive the launch and classification path through a fake `pi`.
 // It fails if the evaluator stops using a run-specific trace path, or drops the
 // pre-launch reset.
 test('the evaluator launch path cannot inherit a stale trace', () => {

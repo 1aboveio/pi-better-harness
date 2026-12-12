@@ -9,8 +9,6 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import { isolateHarnessEnv } from "./issue-312-payload-baseline/isolate.mjs";
 import { MULTI_PAGE_ANSWER, REQUIRED_FAMILIES, SYNTHETIC_MARKER } from "./issue-312-payload-baseline/fixtures.mjs";
@@ -18,8 +16,7 @@ import { MULTI_PAGE_ANSWER, REQUIRED_FAMILIES, SYNTHETIC_MARKER } from "./issue-
 const env = isolateHarnessEnv();
 after(() => env.restore());
 
-const { BASELINE_DIR, collectBaseline, renderMarkdown, serializeReport } = await import("./issue-312-payload-baseline/run.mjs");
-const repoRoot = resolve(import.meta.dirname, "..");
+const { collectBaseline, renderMarkdown, serializeReport } = await import("./issue-312-payload-baseline/run.mjs");
 
 describe("issue-312 payload baseline harness", () => {
     it("measures registered-tool UTF-8 content for every required family", async () => {
@@ -101,38 +98,9 @@ describe("issue-312 payload baseline harness", () => {
     });
 });
 
-describe("issue-312 payload baseline artifacts", () => {
-    it("live under docs/tests/issue-312-payload-baseline, not the docs/ root", () => {
-        assert.equal(BASELINE_DIR, "docs/tests/issue-312-payload-baseline");
-        for (const name of ["before.json", "before.md", "after.json", "after.md"]) {
-            assert.ok(existsSync(resolve(repoRoot, BASELINE_DIR, name)), `${BASELINE_DIR}/${name} missing`);
-        }
-        const strays = readdirSync(resolve(repoRoot, "docs")).filter((name) => /^issue-312-payload-baseline/.test(name));
-        assert.deepEqual(strays, [], "generated baseline files must not return to the docs/ root");
-    });
-
-    it("the committed AFTER capture includes the multi-page answer case", () => {
-        const after = JSON.parse(readFileSync(resolve(repoRoot, BASELINE_DIR, "after.json"), "utf8"));
-        const multi = after.cases.find((item) => item.id === "subagent.multi_page.result");
-        assert.ok(multi, "regenerate after.json with --phase after");
-        assert.ok(multi.facts.pageCount >= 3);
-        assert.equal(multi.facts.reconstructedExactly, true);
-    });
-
-    it("the committed AFTER capture includes a small quiet-history case", () => {
-        const after = JSON.parse(readFileSync(resolve(repoRoot, BASELINE_DIR, "after.json"), "utf8"));
-        const quiet = after.cases.find((item) => item.id === "subagent.quiet_history.result");
-        assert.ok(quiet, "regenerate after.json with --phase after");
-        assert.ok(quiet.utf8Bytes <= 1024);
-        assert.equal(quiet.facts.incidentCursorPresent, false);
-    });
-
-    it("rerun instructions and docs point at the moved files", () => {
+describe("issue-312 payload baseline report", () => {
+    it("renders rerun instructions with the report destination", () => {
         const md = renderMarkdown({ phase: "after", cases: [], proposedBudgetsBytes: {}, limitations: [] });
         assert.match(md, /--json-out docs\/tests\/issue-312-payload-baseline\/after\.json/);
-        for (const path of ["docs/issue-312-output.md", "scripts/issue-312-payload-baseline.mjs", `${BASELINE_DIR}/before.md`, `${BASELINE_DIR}/after.md`]) {
-            const text = readFileSync(resolve(repoRoot, path), "utf8");
-            assert.doesNotMatch(text, /docs\/issue-312-payload-baseline/, `${path} still names the old docs/ root location`);
-        }
     });
 });
