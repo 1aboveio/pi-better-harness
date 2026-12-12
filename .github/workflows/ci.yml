@@ -1010,14 +1010,14 @@ jobs:
   # tests start. Resource failures stay visible in the job result. The
   # required gate reads the sandbox proof outcome separately.
   macos-runtime:
-    name: macos (runtime resources and SDK restart)
+    name: macos (runtime resources, SDK restart and worker confinement)
     needs: changes
     if: needs.changes.outputs.sandbox == 'true'
     runs-on: macos-latest
     timeout-minutes: 25
-    outputs: &macos-resource-outputs
-      sandbox: ${{ steps.launch.outcome }}
-      resources-failed: ${{ steps.resources-failed.outcome == 'success' }}
+    outputs:
+      sandbox: ${{ steps.launch.outcome == 'success' && steps.confinement.outcome == 'success' && 'success' || 'failure' }}
+      resources-failed: &macos-resources-failed ${{ steps.resources-failed.outcome == 'success' }}
     env:
       RESOURCE_GROUP: runtime
     steps:
@@ -1050,6 +1050,23 @@ jobs:
           # journal-only replay variant in the complete launch shards.
           node --import tsx --import ../../scripts/isolate-registry.mjs --test \
             --test-skip-pattern='journal-only crash recovery$' test/runtime-subagent-launch.test.ts
+      - uses: actions/setup-node@v4
+        id: host-node22
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
+        with:
+          node-version: 22
+      - name: Prove local Background and scoped Supervisor confinement
+        id: confinement
+        if: ${{ !cancelled() && steps.host-node22.outcome == 'success' }}
+        env:
+          PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
+        run: |
+          unset PI_TEST_PRIVATE_RUNTIME_NODE
+          # Sync the vendored sources as in the confined packages job.
+          npm run pretest -w packages/pi-better-sandbox
+          npm run test:sandbox -w packages/pi-better-background-tasks
+          cd packages/pi-better-server
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-supervisor-tools.test.ts
 
   macos-standalone:
     name: macos (standalone resources and launch liveness)
@@ -1057,7 +1074,9 @@ jobs:
     if: needs.changes.outputs.sandbox == 'true'
     runs-on: macos-latest
     timeout-minutes: 25
-    outputs: *macos-resource-outputs
+    outputs: &macos-resource-outputs
+      sandbox: ${{ steps.launch.outcome }}
+      resources-failed: *macos-resources-failed
     env:
       RESOURCE_GROUP: standalone
     steps:
@@ -1173,11 +1192,6 @@ jobs:
           wait "$task_runtime" || status=$?
           wait "$sandbox_extension" || status=$?
           exit "$status"
-      - name: Run local background-task confinement checks
-        run: npm run test:sandbox -w packages/pi-better-background-tasks
-      - name: Verify scoped Supervisor worker tools with Seatbelt available
-        working-directory: packages/pi-better-server
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-supervisor-tools.test.ts
       # Keep running the harness checks if a package check fails, as the
       # independent job did. Both groups require the same Seatbelt preflight.
       - name: Run the whole-session harness demonstration
