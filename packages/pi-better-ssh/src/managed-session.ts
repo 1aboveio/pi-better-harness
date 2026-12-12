@@ -12,6 +12,7 @@ const MENU_LIMIT = "Terminal only. Automatic diagnostics are unsupported because
 const Parameters = Type.Object({
   action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("terminal"), Type.Literal("disconnect")]),
   host: Type.Optional(Type.String({ description: "Requested target alias or user@host. Required for open only." })),
+  jump_host: Type.Optional(Type.String({ description: "One SSH jump alias for an authorized OpenSSH -J route to the target. Open only. Use instead of bastion, never for a shared menu." })),
   bastion: Type.Optional(Type.String({ description: "Interactive SSH menu bastion alias or user@host, for open only. Omit for ordinary SSH, including ProxyJump aliases." })),
   session_id: Type.Optional(Type.String({ description: "ID returned by ssh_session open. Required for actions on an existing connection." })),
 }, { additionalProperties: false });
@@ -21,6 +22,7 @@ type Connection = {
   started: number;
   host: string;
   bastion?: string;
+  jumpHost?: string;
   identity?: SshIdentity;
   state: "waiting for login" | "connected" | "disconnecting" | "closed";
   busy: boolean;
@@ -124,7 +126,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         if (extra.length) throw new Error("The SSH identity diagnostic returned an invalid result.");
         const identity = identityFrom(hostname, account);
         if (!await approved(context, "Confirm SSH diagnostic target",
-          `Use ${identity.account}@${identity.hostname} for ${connection.host}?`, signal)) {
+          `Use ${identity.account}@${identity.hostname} for ${connection.host}${connection.jumpHost ? ` via ${connection.jumpHost}` : ""}?`, signal)) {
           throw new Error("SSH target declined.");
         }
         connection.identity = identity;
@@ -179,11 +181,11 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
       priority: 21,
       visibleCount: () => [...connections.values()].filter(row => row.state === "connected" || row.state === "waiting for login").length,
       listRows: () => [...connections.values()].map(connection => {
-        const { id, host, state, identity, bastion } = connection;
+        const { id, host, state, identity, bastion, jumpHost } = connection;
         const statusTone = state === "connected" ? "running" : state === "closed" ? "muted" : "warning";
         return {
           id, providerId: PROVIDER_ID, name: `SSH ${host}`, status: state, kind: "ssh connection", statusTone,
-          elapsed: "", primary: [state, identity && `${identity.account}@${identity.hostname}`, bastion && `terminal only via ${bastion}`].filter(Boolean).join(" · "),
+          elapsed: "", primary: [state, identity && `${identity.account}@${identity.hostname}`, jumpHost && `via ${jumpHost}`, bastion && `terminal only via ${bastion}`].filter(Boolean).join(" · "),
           sortStartedAt: connection.started,
         };
       }),
@@ -196,6 +198,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           id, providerId: PROVIDER_ID, title: `SSH ${host}`, status: state, statusTone,
           metadata: [
             { label: "requested target", value: host },
+            ...(connection.jumpHost ? [{ label: "SSH jump host", value: connection.jumpHost }] : []),
             ...(bastion ? [{ label: "bastion", value: bastion }] : []),
             ...(identity ? [{ label: "selected host", value: identity.hostname }, { label: "effective account", value: identity.account }] : []),
             ...(bastion ? [{ label: "diagnostics", value: "Unsupported (terminal only)" }] : []),
@@ -233,23 +236,26 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     pi.events?.emit(REGISTER_PROVIDER, { ctx, provider, registered: (dispose: () => void) => { unregister = dispose; } });
 
     return {
-      async open(context: ExtensionContext, host: string, bastion?: string, signal?: AbortSignal) {
+      async open(context: ExtensionContext, host: string, bastion?: string, jumpHost?: string, signal?: AbortSignal) {
+        if (jumpHost !== undefined && (bastion !== undefined || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,252}$/.test(jumpHost) || jumpHost.toLowerCase() === "none")) {
+          throw new Error("Specify one SSH jump alias without a menu bastion. Configure its user and port in SSH config.");
+        }
         if (!TARGET.test(host) || host.length > 253 || (bastion !== undefined && (!TARGET.test(bastion) || bastion.length > 253))) {
           throw new Error("Use an SSH Host alias or user@host for the target and optional bastion.");
         }
         if ([...connections.values()].filter(row => row.state !== "closed").length >= MAX_CONNECTIONS) throw new Error("Disconnect an SSH connection before opening another.");
-        const route = bastion ? `${host} via ${bastion}` : host;
+        const route = jumpHost ? `${host} via SSH jump host ${jumpHost}` : bastion ? `${host} via ${bastion}` : host;
         if (!await approved(context, "Open managed SSH connection",
           `Connect to ${route}? ${bastion ? MENU_LIMIT + " " : ""}Complete login and return to Pi from the selected shell.`, signal) || disposed) {
           throw new Error("SSH login cancelled.");
         }
         checkPermission();
-        const connection: Connection = { id: randomUUID(), started: Date.now(), host, bastion, state: "waiting for login", busy: true };
+        const connection: Connection = { id: randomUUID(), started: Date.now(), host, bastion, jumpHost, state: "waiting for login", busy: true };
         connections.set(connection.id, connection);
         notify?.();
         try {
           return await closeOnFailure(connection, async () => {
-            connection.terminal = await startManagedTerminal(bastion ?? host, context.cwd, Boolean(bastion), () => {
+            connection.terminal = await startManagedTerminal(bastion ?? host, context.cwd, { sharedTerminal: Boolean(bastion), jumpHost }, () => {
               void disconnect(connection).catch(error => {
                 if (!disposed) context.ui.notify(error.message, "error");
               });
@@ -321,7 +327,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
   pi.registerTool({
     name: "ssh_session",
     label: "Managed SSH",
-    description: "Open a persistent SSH connection in the local terminal. The user completes login and confirms the selected host and account. Direct SSH supports separately approved live identity and root filesystem reads. Interactive menu bastions are terminal only: reattach or disconnect, no diagnostics. Requires local tmux.",
+    description: "Open a persistent SSH connection in the local terminal. The user completes login and confirms the selected host and account. Direct SSH and authorized jump_host routes support separately approved live identity and root filesystem reads. Interactive menu bastions are terminal only: reattach or disconnect, no diagnostics. Requires local tmux.",
     promptSnippet: "Open and use a managed persistent SSH connection with user-approved read-only diagnostics",
     promptGuidelines: ["Use ssh_session by default when the user asks to open or keep an SSH connection. Use remote_bash for one-shot commands. Never request credentials in chat."],
     parameters: Parameters,
@@ -337,16 +343,17 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         if (params.action === "open") {
           if (!params.host || params.session_id !== undefined) throw new Error("Opening SSH requires a host and no session ID.");
           if (!owner) { owner = createOwner(ctx); owners.set(scope, owner); }
-          const connection = await owner.open(ctx, params.host, params.bastion, signal);
+          const connection = await owner.open(ctx, params.host, params.bastion, params.jump_host, signal);
           if (connection.bastion) {
             return reply(`SSH connected to bastion ${connection.bastion}. Session ID ${connection.id}. ${MENU_LIMIT}`, connection.id);
           }
           const identity = connection.identity!;
-          const connected = `SSH connected to ${identity.account}@${identity.hostname}. Session ID ${connection.id}.`;
+          const via = connection.jumpHost ? ` via ${connection.jumpHost}` : "";
+          const connected = `SSH connected to ${identity.account}@${identity.hostname}${via}. Session ID ${connection.id}.`;
           return reply(connected, connection.id);
         }
         const id = params.session_id;
-        if (!id || params.host !== undefined || params.bastion !== undefined) throw new Error("Use only the session ID to act on an existing SSH connection.");
+        if (!id || params.host !== undefined || params.bastion !== undefined || params.jump_host !== undefined) throw new Error("Use only the session ID to act on an existing SSH connection.");
         if (!(["identity", "disk", "terminal", "disconnect"] as const).includes(params.action)) throw new Error("Unsupported managed SSH action.");
         if (!owner) throw new Error("No managed SSH connection with that ID belongs to this Pi session.");
         return reply(await owner.perform(ctx, id, params.action, signal), id);

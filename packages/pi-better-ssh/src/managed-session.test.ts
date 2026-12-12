@@ -51,13 +51,16 @@ it.skipIf(!hasTmux)("runs separately approved direct reads but keeps shared menu
     if (shortcut === "F12") key("F12");
     else { key("C-b"); key("d"); }
   }
-  async function start(host: string, bastion?: string) {
-    line(`/fixture-ssh ${JSON.stringify({ action: "open", host, ...(bastion ? { bastion } : {}) })}`);
+  async function start(host: string, bastion?: string, jump_host?: string) {
+    line(`/fixture-ssh ${JSON.stringify({ action: "open", host, bastion, jump_host })}`);
     await see(/Open managed SSH connection/);
+    if (jump_host) await see(/via SSH jump host jump\.example/);
     key("Enter");
-    if (bastion) {
+    if (bastion || jump_host) {
       await see(/Fixture password/);
       line(fixtureKey);
+    }
+    if (bastion) {
       await see(/Choose target/);
       line("1");
       await see(/Choose account/);
@@ -94,11 +97,26 @@ it.skipIf(!hasTmux)("runs separately approved direct reads but keeps shared menu
     const diskCalls = join(root, "disk-calls");
     writeFileSync(join(root, "ssh"), `#!/bin/sh
 if [ "$1" = -F ]; then
+  if [ -f "$PI_FIXTURE_ROOT/jump-control" ]; then
+    [ "$6" = "$(cat "$PI_FIXTURE_ROOT/jump-control")" ] || exit 1
+  fi
   export FIXTURE_ACCOUNT='buildbot$'
   for command do :; done
   exec /bin/sh -c "$command"
 fi
 for target do :; done
+if [ "$target" = 'buildbot$@jump-target.example' ]; then
+  [ "$2" = -J ] && [ "$3" = jump.example ] && [ "$5" = -S ] || exit 1
+  echo "$6" > "$PI_FIXTURE_ROOT/jump-control"
+  printf 'Fixture password: '
+  stty -echo
+  IFS= read -r password
+  stty echo
+  [ "$password" = '${fixtureKey}' ] || exit 1
+  echo login >> "$PI_FIXTURE_ROOT/jump-logins"
+  export FIXTURE_ACCOUNT='buildbot$'
+  exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
+fi
 if [ "$target" = gateway.example ] || [ "$target" = 'buildbot$@gateway.example' ]; then
   printf 'Fixture password: '
   stty -echo
@@ -298,6 +316,34 @@ export default function(pi) {
     await expect.poll(() => sshSockets().length).toBe(0);
     line(`/fixture-ssh ${JSON.stringify({ action: "identity", session_id: lostId })}`);
     await expectResult(/managed SSH connection is not connected/);
+
+    for (const route of [{ jump_host: "none" }, { jump_host: "a,b" }, { jump_host: "jump.example", bastion: "gateway.example" }]) {
+      line(`/fixture-ssh ${JSON.stringify({ action: "open", host: "jump-target.example", ...route })}`);
+      await expectResult(/Specify one SSH jump alias/);
+    }
+    rmSync(join(root, "hold-disk"));
+    await start("buildbot$@jump-target.example", undefined, "jump.example");
+    detach("F12");
+    await see(/Verify selected SSH host/);
+    key("Enter");
+    await see(/Use buildbot\$@selected\.example.*via jump\.example/);
+    key("Enter");
+    const jumpId = JSON.parse(await expectResult(/selected\.example via jump\.example/)).details.session_id;
+    line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: jumpId, jump_host: "other.example" })}`);
+    await expectResult(/Use only the session ID/);
+    const beforeDisk = readFileSync(diskCalls, "utf8");
+    const beforeIdentity = readFileSync(join(root, "identity-calls"), "utf8");
+    await diagnostic("identity", jumpId, /selected\.example\\nbuildbot\$/);
+    expect(readFileSync(join(root, "identity-calls"), "utf8")).toBe(beforeIdentity + "identity\n");
+    expect(readFileSync(diskCalls, "utf8")).toBe(beforeDisk);
+    await diagnostic("disk", jumpId, /fixture 100 20 80/);
+    expect(readFileSync(diskCalls, "utf8")).toBe(beforeDisk + "buildbot$\n");
+    expect(readFileSync(join(root, "jump-logins"), "utf8")).toBe("login\n");
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: jumpId })}`);
+    await see(/Disconnect SSH/);
+    key("Enter");
+    await expectResult(/SSH connection closed/);
+    await expect.poll(() => sshSockets().length).toBe(0);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });
     spawnSync("tmux", ["-L", "fixture", "kill-server"], { env, stdio: "ignore", timeout: 3000 });

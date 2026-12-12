@@ -96,7 +96,7 @@ activate Main or Background confinement by default.
 
 ### Managed SSH connections
 
-With `pi-better-ssh` installed, a managed SSH connection has one Background Tasks row. It shows when login or handoff is pending, when the connection is ready, and when it closes. For direct SSH the row includes the confirmed host and effective account. Completing an identity or disk diagnostic leaves the row connected.
+With `pi-better-ssh` installed, a managed SSH connection has one Background Tasks row. It shows when login or handoff is pending, when the connection is ready, and when it closes. For direct SSH the row includes the confirmed host and effective account. When you specify `jump_host`, the same row also shows the jump alias. Completing an identity or disk diagnostic leaves the row connected.
 
 Focus Background Tasks with **Left** from an empty editor and press **Enter** on the SSH row. Press **o** for **Open terminal** to reattach to the same connection. Press **x** twice for **Disconnect**. If SSH exits, the row changes to **closed** automatically. Login stays in the local terminal.
 

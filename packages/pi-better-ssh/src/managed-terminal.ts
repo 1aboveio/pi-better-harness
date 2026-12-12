@@ -26,7 +26,8 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-export async function startManagedTerminal(host: string, cwd: string, sharedTerminal: boolean, lost: () => void): Promise<ManagedTerminal> {
+export async function startManagedTerminal(host: string, cwd: string, route: { sharedTerminal: boolean; jumpHost?: string }, lost: () => void): Promise<ManagedTerminal> {
+  const { sharedTerminal, jumpHost } = route;
   const directory = await mkdtemp(join(process.env.TMUX_TMPDIR || "/tmp", "pi-ssh-"));
   const configPath = join(directory, "tmux.conf");
   const base = ["-S", join(directory, "socket"), "-f", configPath];
@@ -40,7 +41,8 @@ export async function startManagedTerminal(host: string, cwd: string, sharedTerm
     }
   };
   const mux = sharedTerminal ? ["-o", "ControlMaster=no", "-o", "ControlPath=none"] : ["-M", "-S", control, "-o", "ControlPersist=no"];
-  const ssh = ["ssh", "-tt", ...mux, "-o", "ClearAllForwardings=yes",
+  const jump = jumpHost ? ["-J", jumpHost] : [];
+  const ssh = ["ssh", "-tt", ...jump, ...mux, "-o", "ClearAllForwardings=yes",
     "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no",
     "-o", "EscapeChar=none", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "--", host];
   try {

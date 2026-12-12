@@ -201,9 +201,9 @@ The goal extension also provides the `/goal` and `/harness-settings better-activ
 
 ## Keep An SSH Connection Open
 
-1. In a local Pi terminal with OpenSSH and tmux, ask: “Open a managed SSH connection to `ops@build.example`.” For an interactive menu route, ask: “Open a managed SSH connection to `build.example` via `gateway.example`.”
+1. In a local Pi terminal with OpenSSH and tmux, ask: “Open a managed SSH connection to `ops@build.example`.” For an authorized jump route, add “Use SSH jump host `gateway.example` (`jump_host`).” If the gateway only offers an interactive menu, specify “Use the interactive menu (`bastion`)” instead.
 2. Approve the connection and complete login in the SSH terminal. From the selected shell, return with **F12** (or **Fn-F12** on some Macs), or press **Ctrl+B**, release both keys, then press **D**. SSH stays connected.
-3. For direct SSH, approve verification and confirm the host and account. Ask “Check my identity on this connection,” then “Check free space on `/` on this connection.” Approve each read separately. Pi runs each read on the same login without retrying an uncertain command. Interactive menus are **terminal only**. Verify the host and account yourself before returning to Pi. Pi cannot bind a command to the selected shell, so it refuses diagnostics on these connections.
+3. For direct SSH or an SSH jump host, approve verification and confirm the host and account. Ask “Check my identity on this connection,” then “Check free space on `/` on this connection.” Approve each read separately. Pi runs each read on the same login without retrying an uncertain command. Interactive menus are **terminal only**. Verify the host and account yourself before returning to Pi. Pi cannot bind a command to the selected shell, so it refuses diagnostics on these connections.
 4. From an empty Pi editor, press **Left**, select the SSH row, and press **Enter**. Press **o** to reopen the same terminal, or press **x** twice to disconnect. If the selected shell has returned to a bastion menu, choose **No** at the shell confirmation when you return to Pi.
 
 See the [SSH package guide](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-ssh#keep-an-ssh-connection-open) for terminal requirements.
