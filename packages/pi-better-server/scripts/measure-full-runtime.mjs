@@ -95,27 +95,20 @@ try {
   report.startupOwner = { pid: owner.pid, instanceId: owner.token };
   await until('socket', async () => { try { work = new WorkClient(join(transport,'pi-server.sock'), agent); await work.ready; return true; } catch { work?.close(); return false; } });
   writeFileSync(join(agent,'server-registration-v1.json'), JSON.stringify({ version:1, agentDir:agent, serverDir:transport }));
-  const { child: first, ready } = startForeground(1);
-  clients.push(first);
-  const setupHosted = async () => {
-    for (let i=0;i<2;i++) {
-      const client=await DaemonClient.connect(join(transport,'pi-server.sock'));hostedClients.push(client);
-      const result=await client.call({type:'create_session',cwd,model:{provider:'openai',modelId:'gpt-4.1'}});assert.ok(result.sessionId);
-      const remote=await RemoteClientSession.connect(client,result.sessionId);remotes.push(remote);
-      assert.equal(remote.extensionRunner.hasHandlers(),false);assert.deepEqual(remote.resourceLoader.getExtensions().extensions,[]);
-    }
-    await remotes[0].prompt('/resource_background');
-    return until('remote adapter hosted tool proof',()=>remotes[0].sessionManager.getBranch().find(entry=>entry.type==='custom_message'&&entry.customType==='remote-resource-proof'));
-  };
-  const hosted = setupHosted();
-  const [remoteProof] = await Promise.all([hosted, ready]).catch(async error => {
-    // Let hosted setup release its RPCs before disposing the sessions.
-    await Promise.allSettled([hosted, ready]);
-    throw error;
-  });
+  for (let i=0;i<2;i++) {
+    const client=await DaemonClient.connect(join(transport,'pi-server.sock'));hostedClients.push(client);
+    const result=await client.call({type:'create_session',cwd,model:{provider:'openai',modelId:'gpt-4.1'}});assert.ok(result.sessionId);
+    const remote=await RemoteClientSession.connect(client,result.sessionId);remotes.push(remote);
+    assert.equal(remote.extensionRunner.hasHandlers(),false);assert.deepEqual(remote.resourceLoader.getExtensions().extensions,[]);
+  }
+  await remotes[0].prompt('/resource_background');
+  const remoteProof=await until('remote adapter hosted tool proof',()=>remotes[0].sessionManager.getBranch().find(entry=>entry.type==='custom_message'&&entry.customType==='remote-resource-proof'));
   const remoteLaunch=remoteProof.details;
   assert.ok(remoteLaunch?.operationId,JSON.stringify(remoteProof));
   report.mixed={transport:'loopback Unix RemoteClientSession, not cross-machine SSH',recipient:remotes[0].sessionId,otherRecipient:remotes[1].sessionId,operationId:remoteLaunch.operationId,localExtensionHandlers:false};
+  const { child: first, ready } = startForeground(1);
+  clients.push(first);
+  await ready;
   const launch = await call(first,'subagent_spawn',{ prompt:'Execute fixture',role:'fixture',model:'openai/gpt-4.1',callback:false,tools:'read',skills:[] });
   assert.equal(launch.details.launched,true,JSON.stringify(launch));
   const metaPath = join(root,'pi-better-subagents/runs',launch.details.runId,'meta.json');

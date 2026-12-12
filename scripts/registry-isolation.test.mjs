@@ -34,7 +34,7 @@ test("every command that runs scripts/*.test.mjs preloads the isolation module",
     ...Object.entries(scripts).map(([name, command]) => [`package.json ${name}`, command]),
     ...readFileSync(join(repoRoot, ".github/workflows/ci.yml"), "utf8").split("\n").map((line, i) => [`ci.yml:${i + 1}`, line]),
   ];
-  const runners = commands.filter(([, command]) => /node\b.*--test\b.*scripts\/[^\s]*\.test\.mjs/.test(command));
+  const runners = commands.filter(([, command]) => /node\b.*--test\b.*\s(?:\.\/)?scripts\/[^\s]*\.test\.mjs/.test(command));
   assert.ok(runners.length >= 4, `expected the root test commands, found ${runners.map(([name]) => name).join(", ")}`);
   for (const [name, command] of runners) {
     assert.match(command, /--import \.\/scripts\/isolate-registry\.mjs/, name);
