@@ -6,9 +6,7 @@
  * then carries an opaque rendered snapshot, so a section published afterwards
  * never reaches the model.
  *
- * On older hosts (this package declares support back to pi 0.84.4) custom sections
- * do not render at all, so the same text is appended instead. Publishing alone
- * would silently deliver nothing on those versions.
+ * When the event omits the section map, append the same guidance as text.
  */
 export const GOAL_SECTION = "goal";
 

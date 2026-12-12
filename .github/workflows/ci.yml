@@ -384,7 +384,8 @@ jobs:
             exit 1
           fi
 
-  # Not a required check: runs the pi-better-server suite against Pi 1.x, which the workspace's Pi 0.82 cannot exercise.
+  # The required Server suite uses the Pi 1.0.0 workspace lock. Keep separate
+  # coverage for newer hosts and the native remote UI's Pi 1.2 baseline.
   pi-1x-compat:
     name: pi-1x-compat (${{ matrix.pi-version }}, ${{ matrix.partition }})
     needs: changes
@@ -496,21 +497,24 @@ jobs:
           bwrap --ro-bind / / -- /bin/true
           node --import tsx scripts/require-sandbox-backend.mjs linux-bubblewrap
 
-      - name: Align workspace development dependencies with the Pi 1.7.0 host
-        if: matrix.pi-version == '1.7.0'
+      - name: Align workspace development dependencies with the selected Pi host
+        if: matrix.pi-version != '1.0.0'
         run: |
           node --input-type=module <<'NODE'
           import { globSync, readFileSync, writeFileSync } from "node:fs";
           for (const path of ["package.json", ...globSync("packages/*/package.json")]) {
             const manifest = JSON.parse(readFileSync(path, "utf8"));
             const pins = Object.keys(manifest.devDependencies ?? {}).filter(name => name.startsWith("@earendil-works/pi-"));
-            if (!pins.length) continue;
             for (const name of pins) manifest.devDependencies[name] = process.env.PI_SDK_VERSION;
+            for (const name of Object.keys(manifest.overrides ?? {}).filter(name => name.startsWith("@earendil-works/pi-"))) {
+              manifest.overrides[name] = process.env.PI_SDK_VERSION;
+            }
             writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
           }
           NODE
 
       - name: Install selected Pi SDK without changing the lockfile
+        if: matrix.pi-version != '1.0.0'
         run: |
           npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ \
             "rollup@$(node -p "require('./package-lock.json').packages['node_modules/rollup'].version")" \
@@ -522,24 +526,28 @@ jobs:
         run: |
           node --experimental-import-meta-resolve --input-type=module <<'NODE'
           import assert from "node:assert/strict";
-          import { readFileSync } from "node:fs";
+          import { globSync, readFileSync } from "node:fs";
           import { resolve } from "node:path";
           import { pathToFileURL } from "node:url";
-          for (const name of ["pi-better-background-tasks", "navigator", "pi-better-ssh"]) {
-            const parent = pathToFileURL(resolve("packages", name, "package.json"));
-            const entry = import.meta.resolve("@earendil-works/pi-coding-agent", parent.href);
-            const { version } = JSON.parse(readFileSync(new URL("../package.json", entry), "utf8"));
-            assert.equal(version, process.env.PI_SDK_VERSION, `${name} resolved the wrong Pi SDK`);
-            console.log(`${name}: Pi ${version} at ${entry}`);
+          for (const path of ["package.json", ...globSync("packages/*/package.json")]) {
+            const manifest = JSON.parse(readFileSync(path, "utf8"));
+            const parent = pathToFileURL(resolve(path));
+            for (const name of Object.keys({ ...manifest.peerDependencies, ...manifest.devDependencies })) {
+              if (!name.startsWith("@earendil-works/pi-")) continue;
+              const entry = import.meta.resolve(name, parent.href);
+              const { version } = JSON.parse(readFileSync(new URL("../package.json", entry), "utf8"));
+              assert.equal(version, process.env.PI_SDK_VERSION, `${path} resolved the wrong ${name}`);
+              console.log(`${path}: ${name}@${version} at ${entry}`);
+            }
           }
           NODE
 
       - name: Typecheck affected extensions and shared modules
-        if: matrix.pi-version != '1.7.0'
+        if: matrix.pi-version == '1.3.0'
         run: npm run typecheck -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
 
-      - name: Typecheck the workspace and exercise Harness on Pi 1.7.0
-        if: matrix.pi-version == '1.7.0'
+      - name: Typecheck the workspace and exercise Harness on Pi ${{ matrix.pi-version }}
+        if: matrix.pi-version != '1.3.0'
         run: |
           npm run typecheck
           node --import tsx --import ./scripts/isolate-registry.mjs --test \
@@ -718,16 +726,12 @@ jobs:
           node scripts/verify-runtime-pack.mjs /tmp/pi-workspaces-pack.json \
             pi-better-harness pi-better-subagents pi-better-background-tasks
 
-      # Run last: replace installed peers only, preserving baseline checks and the lockfile.
-      - name: Native codemode batch compatibility (Pi 0.99.1)
+      - name: Native codemode batch compatibility (Pi 1.0.0)
         if: matrix.lane == 'scripts-3'
         timeout-minutes: 5
         env:
           PI_CODEMODE_TEST_REQUIRED: "1"
         run: |
-          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ \
-            "rollup@$(node -p "require('./package-lock.json').packages['node_modules/rollup'].version")" \
-            @earendil-works/pi-coding-agent@0.99.1 @earendil-works/pi-ai@0.99.1 @earendil-works/pi-tui@0.99.1
           node --import tsx --import ./packages/pi-better-subagents/tests/isolate-registry.mjs --test packages/pi-better-subagents/tests/codemode_batch.test.mjs
           node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/goal-retry-runtime.test.mjs
 

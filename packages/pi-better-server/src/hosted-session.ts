@@ -14,18 +14,14 @@ function ok(id: string | undefined, command: string, data?: unknown): RpcRespons
   return { ...(id !== undefined ? { id } : {}), type: "response", command, success: true, ...(data !== undefined ? { data } : {}) } as RpcResponse;
 }
 
-/** Pi 1.x reports `started` / `handled` / `queued`; Pi 0.82 reports nothing, so the response carries no data. */
+/** Preserve the RPC response shape when the session supplies no disposition. */
 function dispositionData(outcome: unknown): { disposition: string } | undefined {
   return typeof outcome === "string" ? { disposition: outcome } : undefined;
 }
 
-/**
- * Pi's RPC mode passes `{ source: "rpc" }` to steer/followUp on 1.x so extension `input` handlers see the right source.
- * Pi 0.82 declares no third parameter and ignores the extra argument.
- */
-function steerOrFollowUp(session: AgentSession, kind: "steer" | "followUp", message: string, images: RpcCommandImages | undefined): Promise<unknown> {
-  const call = session[kind] as (text: string, images?: RpcCommandImages, options?: { source: "rpc" }) => Promise<unknown>;
-  return call.call(session, message, images, { source: "rpc" });
+/** Match Pi's RPC input source for extension input handlers. */
+function steerOrFollowUp(session: AgentSession, kind: "steer" | "followUp", message: string, images: RpcCommandImages | undefined) {
+  return session[kind](message, images, { source: "rpc" });
 }
 
 function fail(id: string | undefined, command: string, error: string): RpcResponse {

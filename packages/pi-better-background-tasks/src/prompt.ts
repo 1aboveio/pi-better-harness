@@ -52,10 +52,8 @@ export interface BeforeAgentStartEvent {
 /**
  * Deliver this package's guidance on both kinds of host.
  *
- * Modern pi renders custom sections, so publishing keeps the prompt structured
- * and lets pi diff it. Older pi (the packages declare support back to 0.84.4)
- * renders no sections at all, so publishing there would silently deliver nothing;
- * returning the text is the behaviour those hosts already had.
+ * Publishing a section keeps the prompt structured and lets Pi diff it. When
+ * the event omits the section map, append the same guidance as text.
  */
 const DIRECT_GUIDANCE = BACKGROUND_TASKS_PROMPT
   .replace(". For a PR you just enqueued, `watch_delivery`.", ".")

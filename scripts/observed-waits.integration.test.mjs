@@ -59,8 +59,7 @@ const durableRoot = process.env.PI_SUBAGENT_DURABLE_DIR ?? join(scratchRoot, "du
 process.env.PI_SUBAGENT_DURABLE_DIR = durableRoot;
 
 // The production launcher resolves its child CLI with `which pi`. Point that at
-// the SDK this repository ships (0.82.1), not a globally installed newer Pi, so
-// the acceptance exercises the shipped runtime and its parking boundary.
+// the SDK in the workspace lock so acceptance exercises its parking boundary.
 const originalPath = process.env.PATH ?? "";
 const sdkEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const sdkCli = join(dirname(dirname(sdkEntry)), "dist", "cli.js");

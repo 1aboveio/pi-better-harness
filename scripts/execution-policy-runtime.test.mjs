@@ -262,9 +262,8 @@ test("workflow ownership suppresses stale generic guidance but not the shared sa
 });
 
 test("a host without section support still receives the guidance as appended text", async () => {
-  // Publishing alone is a silent no-op on pi versions that render no custom
-  // sections, and these packages declare support back to 0.84.4. The gate caught
-  // exactly this: Goal's pause instruction vanished from a real 0.84.4 session.
+  // Publishing alone lost Goal's pause instruction on a real host without
+  // section support. Keep the text fallback covered.
   for (const order of [
     [subagents, backgroundTasks, taskContext],
     [backgroundTasks, subagents, taskContext],

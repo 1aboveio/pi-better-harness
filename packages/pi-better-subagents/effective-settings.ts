@@ -181,9 +181,7 @@ export interface BeforeAgentStartEvent {
 /**
  * Deliver the policy and the settings on both kinds of host.
  *
- * pi before 0.84.4+ renders no custom sections, so publishing alone would
- * deliver nothing on a host this package still declares support for. There the
- * guidance is appended as text, which is what those hosts did before sections.
+ * When the event omits the section map, append the same guidance as text.
  */
 export function deliverSubagentPrompt(event: BeforeAgentStartEvent, settings: PromptSettings, executionPolicy = EXECUTION_POLICY_TEXT): { systemPrompt: string } | undefined {
     if (!supportsPromptSections(event.systemPromptOptions)) {

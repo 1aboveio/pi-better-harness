@@ -4,7 +4,7 @@ import type { DaemonClient } from "../client.ts";
 import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
 
-// Wire metadata and native UI objects differ between Pi 0.82 (repo types) and 1.2.
+// Keep the wire metadata independent of the native UI objects used by each Pi host.
 // These values are presentation data only; none are an executable Agent or provider.
 type Presentation = Record<string, any>;
 type SessionEvent = Presentation & { type: string };
