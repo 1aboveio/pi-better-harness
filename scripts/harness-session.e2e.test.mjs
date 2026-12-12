@@ -22,8 +22,7 @@ import test, { after, before } from "node:test";
 
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { describeSandboxSupport } from "../packages/sandbox-core/index.ts";
-import { inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
-import { prepareOwnedRuntime, removeOwnedFixture } from "./test-support/remove-owned-fixture.mjs";
+import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 process.env.PI_SANDBOX_RECOVERY_SNAPSHOT ??= "off"; // never create real APFS snapshots from tests
 
 const repoRoot = resolve(import.meta.dirname, "..");
@@ -66,23 +65,6 @@ const serverDir = join(agentDir, "server");
 process.env.PI_SERVER_DIR = serverDir;
 let runtimeOwner;
 
-async function stopOwnedRuntime() {
-  const owner = inspectDaemonOwner(serverDir);
-  if (owner.status === "missing" || owner.status === "dead") return;
-  assert.equal(owner.status, "live", "fixture runtime ownership must be known before cleanup");
-  assert.deepEqual(owner.owner, runtimeOwner, "cleanup must not stop a replacement runtime");
-  try { process.kill(owner.owner.pid, "SIGTERM"); }
-  catch (error) { if (error.code !== "ESRCH") throw error; }
-  const deadline = Date.now() + 10000;
-  for (;;) {
-    const current = inspectDaemonOwner(serverDir);
-    if (current.status === "missing" || current.status === "dead") return;
-    assert.deepEqual(current, owner, "runtime ownership changed during fixture shutdown");
-    assert.ok(Date.now() < deadline, `fixture runtime ${owner.owner.pid} did not stop`);
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-}
-
 const originalCwd = process.cwd();
 let session;
 after(async () => {
@@ -97,13 +79,17 @@ after(async () => {
     process.chdir(originalCwd);
   }
   try {
-    await stopOwnedRuntime();
+    await stopOwnedRuntime(serverDir, runtimeOwner);
     removeOwnedFixture(fixtures);
     assert.equal(existsSync(fixtures), false, "the exact owned fixture is removed");
   } catch (error) {
     errors.push(error);
   }
-  if (errors.length) throw new AggregateError(errors, "session shutdown or owned fixture cleanup failed");
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    const details = errors.map(error => error instanceof Error ? error.message : String(error));
+    throw new AggregateError(errors, `Session shutdown and fixture cleanup failed: ${details.join("; ")}`);
+  }
 });
 
 /**
