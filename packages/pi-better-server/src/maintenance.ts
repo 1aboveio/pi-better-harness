@@ -24,7 +24,9 @@ type GuardState = { managers: WeakMap<object, Admission>; installed: WeakSet<obj
 const key = Symbol.for("pi-better-server.maintenance.sdk-guards.v1");
 const globals = globalThis as typeof globalThis & { [key]?: GuardState };
 const guards = globals[key] ??= { managers: new WeakMap(), installed: new WeakSet(), supported: new WeakSet(), tools: new WeakSet() };
-const hasGuardedCacheWarmer = /^1\.2\./.test(VERSION) || VERSION === "1.6.1" || VERSION === "1.7.0";
+// Pi 1.0.0 uses the same start/schedule/refresh ABI and synchronous session
+// writers. It must pass the warmer and writer guards before claiming idle.
+const hasGuardedCacheWarmer = VERSION === "1.0.0" || /^1\.2\./.test(VERSION) || VERSION === "1.6.1" || VERSION === "1.7.0";
 const warmers = guards.warmers ??= new WeakMap<object, WarmGuard>();
 const closedError = () => new Error("Session runtime is closed; close and reopen the session. History is preserved.");
 
@@ -60,7 +62,7 @@ function wrap(proto: object, name: string, invoke: (original: Method, receiver: 
   return true;
 }
 
-/** SDK 1.2's status can be inactive while a detached refresh still awaits a provider.
+/** SDK cache status can be inactive while a detached refresh still awaits a provider.
  * Install during construction, before extensions can retain handles or requests start.
  * Track the whole refresh (decision, provider and settlement), independently of run.
  */
