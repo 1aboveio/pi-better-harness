@@ -1086,16 +1086,31 @@ jobs:
       - name: Run sandbox package confinement suites
         run: |
           set -euo pipefail
-          npm test -w packages/sandbox-core
-          npm test -w packages/task-sandbox
-          npm run sync:task-sandbox
-          # Complete generated-file writes before either consumer starts.
+          # Pretest syncs the shared sources, including task-sandbox, before consumers start.
           npm run pretest -w packages/pi-better-sandbox
+          (
+            cd packages/pi-better-sandbox
+            tests=()
+            for file in test/*.test.ts; do
+              # These files use in-memory fixtures for formatting, decoding and UI.
+              # Required linux-sandbox runs the full suite on every sandbox change.
+              case "$file" in
+                test/status.test.ts|test/permissions.test.ts|test/permissions-page.test.ts) continue ;;
+              esac
+              tests+=("$file")
+            done
+            node --import tsx --test "${tests[@]}"
+          ) &
+          sandbox_extension=$!
           node --import tsx --test packages/pi-better-subagents/tests/task_runtime.test.mjs &
           task_runtime=$!
-          npm --ignore-scripts test -w packages/pi-better-sandbox &
-          sandbox_extension=$!
+          (
+            npm test -w packages/sandbox-core
+            npm test -w packages/task-sandbox
+          ) &
+          source_packages=$!
           status=0
+          wait "$source_packages" || status=$?
           wait "$task_runtime" || status=$?
           wait "$sandbox_extension" || status=$?
           exit "$status"
