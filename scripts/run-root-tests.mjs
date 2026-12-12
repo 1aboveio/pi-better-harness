@@ -3,7 +3,6 @@ import { availableParallelism } from 'node:os';
 import { basename, resolve } from 'node:path';
 import { run } from 'node:test';
 import { spec } from 'node:test/reporters';
-import { pipeline } from 'node:stream/promises';
 import { makeOwnedRuntimeFixture, prepareRuntimeTemplate, removeOwnedFixture } from './test-support/remove-owned-fixture.mjs';
 
 const started = performance.now();
@@ -24,7 +23,7 @@ try {
       slowestFile = data.name;
     }
   });
-  await pipeline(events, spec, process.stdout, { end: false });
+  for await (const text of events.compose(spec())) process.stdout.write(text);
   if (slowestFile) console.log(`Slowest test file: ${basename(slowestFile)} (${(longest / 1000).toFixed(1)}s)`);
 } finally {
   removeOwnedFixture(templateDir);
