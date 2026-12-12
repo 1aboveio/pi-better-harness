@@ -25,7 +25,8 @@ const lifecyclePath = join(root, "embedded-lifecycle.jsonl");
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const artifacts = json(join(root, "artifacts.json"));
 const scenario = windows ? fixtureStage(artifacts.scenario ?? "full") : "full";
-const stages = windows ? stageRun(scenario) : undefined;
+const hostedCheck = windows ? artifacts.hostedCheck : undefined;
+const stages = windows ? stageRun(scenario, undefined, hostedCheck) : undefined;
 const env = { ...(windows ? process.env : { HOME: join(root, "home"), LC_ALL: "C", TMPDIR: join(root, "tmp") }),
   PATH: `${dirname(windows ? process.execPath : pi)}${delimiter}${process.env.PATH}`,
   PI_CODING_AGENT_DIR: agent, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
@@ -52,7 +53,7 @@ const offline = await startContinuationModel(root, prompt => {
 });
 writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offline.baseUrl)), { mode: 0o600 });
 const workerParams = { model: "test/model", clean: true, tools: "read", skills: [], isolation: false };
-const report = { stage: "startup", scenario, candidate: artifacts.candidateManifest, approvalSha256: artifacts.approvalSha256, checkpoints: stages?.checkpoints,
+const report = { stage: "startup", scenario, hostedCheck, candidate: artifacts.candidateManifest, approvalSha256: artifacts.approvalSha256, checkpoints: stages?.checkpoints,
   native: `${process.platform}-${process.arch}`, pi: artifacts.piVersion, node: process.version };
 const windowsTiming = windows ? (report.windowsTiming = { foregrounds: {}, processes: { count: 0, ms: 0 }, endpoints: { count: 0, ms: 0 } }) : undefined;
 const saveReport = () => writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
@@ -585,15 +586,34 @@ async function legacyResume(config, coordinatorPath) {
 async function runAcceptance() {
   const sdk = installedPiSdk(pi);
   report.sdk = sdk;
-  installed(artifacts.candidate);
+  installed(hostedCheck === "policy" ? artifacts.next : artifacts.candidate);
   const config = json(settings);
   config.packages = ["npm:pi-better-harness"];
   config.piBetterHarness = { supervisorMode: { enabled: true, scenarios: ["stall-diagnosis"], revision: "installed-embedded" } };
   writeFileSync(settings, JSON.stringify(config));
   if (windows) {
-    // Seed the cleanup ledger and capture the pipe baseline before launching A.
+    // Seed the cleanup ledger and capture the pipe baseline before starting Pi.
     ownedWindowsProcesses([], await windowsProcesses());
     initialWindowsPipes = windowsPipes();
+  }
+  const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
+  if (hostedCheck === "policy") {
+    checkpoint("policy-state-bootstrap");
+    // Let the installed Auto runtime create and validate its own ordinary-user
+    // state. The refusal checks need a healthy, closed database in B's layout.
+    const seed = foreground("embedded-policy-seed");
+    const ready = await doctor(seed, artifacts.next);
+    generationRoot(ready, artifacts.next["pi-better-harness"]);
+    await close(seed);
+    assert.ok(existsSync(coordinatorPath), "Installed B did not create its coordinator database");
+    const state = new DatabaseSync(coordinatorPath, { readOnly: true });
+    try { assert.equal(state.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value, "4"); }
+    finally { state.close(); }
+    for (const path of [agent, dirname(coordinatorPath)]) assert.equal(existsSync(join(path, "server-registration-v1.json")), false);
+    stages.mark("policy-state-ready");
+    await checkPolicy(config, coordinatorPath);
+    stages.mark("policy-checked");
+    return;
   }
   const a = foreground("embedded-A");
   const initial = await a.rpc("get_state");
@@ -632,7 +652,6 @@ async function runAcceptance() {
   assert.equal(firstLaunch.result.details.executionMode, "embedded", JSON.stringify(firstLaunch));
   const { runId: subagentId, sessionId: conversation } = firstLaunch.result.details;
   assert.ok(subagentId && conversation, JSON.stringify(firstLaunch));
-  const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
   if (windows) failureWorker = { id: subagentId, coordinatorPath, generation: generationA, parentPid: a.child.pid, workerEntry: workerEntry(generationA) };
   const inspection = new DatabaseSync(coordinatorPath, { readOnly: true });
   const attempt = id => JSON.parse(inspection.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(id).data);
@@ -1136,6 +1155,15 @@ async function runAcceptance() {
     } finally { store.close(); }
     await close(hosts.at(-1));
   }
+  if (hostedCheck === "lifecycle") {
+    stages.mark("lifecycle-checked");
+    return;
+  }
+  await checkPolicy(config, coordinatorPath, [generationA, generationB]);
+  stages?.mark("full-checks");
+}
+
+async function checkPolicy(config, coordinatorPath, releasedGenerations) {
   checkpoint("strict-direct-and-policy");
   config.piBetterHarness.runtime = { executionMode: "direct" };
   writeFileSync(settings, JSON.stringify(config));
@@ -1160,7 +1188,7 @@ async function runAcceptance() {
   assert.equal(existsSync(deniedMarker), false);
   if (!windows && ordinaryOnly) {
     report.stage = "retained-generation-reclamation";
-    for (const path of [generationA, generationB]) {
+    for (const path of releasedGenerations) {
       assert.equal(existsSync(path), false, `Released generation still exists after the next installed Auto startup: ${path}`);
       report.retention.reclaimed.push(path);
     }
@@ -1249,7 +1277,6 @@ async function runAcceptance() {
     report.stage = "navigator-controls";
     report.navigator = await navigator(coordinatorPath);
   }
-  stages?.mark("full-checks");
 }
 
 try {

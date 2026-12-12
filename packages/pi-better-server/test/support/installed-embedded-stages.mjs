@@ -65,7 +65,9 @@ export function fixtureStage(name) {
   return name;
 }
 
-export function embeddedInvocation({ scenario, nextPacks, evidence, approval, approvalSha256 } = {}) {
+export function embeddedInvocation({ scenario, hostedCheck, nextPacks, evidence, approval, approvalSha256 } = {}) {
+  assert.ok(hostedCheck === undefined || (scenario === undefined && ["lifecycle", "policy"].includes(hostedCheck)),
+    "Invalid hosted Embedded check");
   if (scenario === undefined) {
     assert.ok([nextPacks, evidence, approval, approvalSha256].every(value => value === undefined), "Embedded inputs require an explicit stage");
     return { stage: "full", hosted: true, driverMs: 240_000, launcherMs: 360_000 };
@@ -209,8 +211,16 @@ export function assertOwnedProcessesGone(sampled, known) {
   assert.ok(sampled && known.every(row => row.state === "absent" || row.state === "reused"), "Known process cleanup is incomplete");
 }
 
-export function stageRun(name, now = () => performance.now()) {
-  const plan = plans[fixtureStage(name)];
+export function stageRun(name, now = () => performance.now(), hostedCheck) {
+  let plan = plans[fixtureStage(name)];
+  if (hostedCheck !== undefined) {
+    assert.equal(name, "full");
+    if (hostedCheck === "lifecycle") plan = [...plan.slice(0, -1), "lifecycle-checked"];
+    else {
+      assert.equal(hostedCheck, "policy");
+      plan = ["policy-state-ready", "policy-checked"];
+    }
+  }
   const start = now(), deadline = start + fixtureDeadlineMs(name);
   const checkpoints = [];
   const remaining = (limit = Infinity) => {

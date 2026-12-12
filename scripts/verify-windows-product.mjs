@@ -38,6 +38,10 @@ const embeddedStageSourceSha256 = option("--embedded-stage-source-sha256");
 const embeddedAttempt = option("--embedded-attempt");
 const embeddedProtectedPipe = process.argv.includes("--embedded-protected-pipe");
 const awaitCandidatePacks = process.argv.includes("--await-candidate-packs");
+const hostedCheck = option("--hosted-embedded-check");
+if (hostedCheck !== undefined) {
+  assert.ok(awaitCandidatePacks && ["lifecycle", "policy"].includes(hostedCheck), "Invalid hosted Embedded check");
+}
 if (awaitCandidatePacks) {
   assert.ok(!registry && harnessCheck === "embedded" && embeddedProtectedPipe && process.argv[2] === "candidate-input/packs" && !embeddedStage,
     "Parallel candidate build requires the hosted Embedded pack handoff");
@@ -302,7 +306,7 @@ function privateEmbeddedEvidence(name) {
 }
 async function verifyEmbedded(directory, scenario, sdkInstallMs) {
   const { embeddedInvocation } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
-  const { stage, hosted, launcherMs } = embeddedInvocation({ scenario, nextPacks: embeddedNext, evidence: embeddedEvidence,
+  const { stage, hosted, launcherMs } = embeddedInvocation({ scenario, hostedCheck, nextPacks: embeddedNext, evidence: embeddedEvidence,
     approval: embeddedApproval, approvalSha256: embeddedApprovalSha256 });
   const tests = join(directory, "test");
   mkdirSync(tests);
@@ -321,6 +325,7 @@ async function verifyEmbedded(directory, scenario, sdkInstallMs) {
   if (evidence) assert.ok(!existsSync(join(evidence, `${stage}.json`)), `Evidence already exists for ${stage}`);
   execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates,
     ...(hosted ? [] : [`--stage=${stage}`, `--evidence=${evidence}`, `--next-packs=${resolve(embeddedNext)}`]),
+    ...(hostedCheck ? [`--hosted-check=${hostedCheck}`] : []),
     ...(embeddedProtectedPipe ? ["--protected-pipe"] : []),
     ...(embeddedStageSource !== undefined ? [`--stage-source=${resolve(embeddedStageSource)}`] : []),
     ...(embeddedStageSourceSha256 !== undefined ? [`--stage-source-sha256=${embeddedStageSourceSha256}`] : []),

@@ -54,12 +54,19 @@ test("the hosted Windows completion emitter publishes only bounded driver and ac
     publishWindowsEmbeddedSummary({ ...summary, hosted: false });
     publishWindowsEmbeddedSummary({ ...summary, activeRpcMs: { samples: 12, median: "PRIVATE", max: 27 }, windowsTiming: { ...windowsTiming, updateMs: 3600001 } });
     publishWindowsEmbeddedSummary({ ...summary, activeRpcMs: undefined, windowsTiming: { ...windowsTiming, foregrounds: {} } });
+    publishWindowsEmbeddedSummary({ ...summary, hostedCheck: "lifecycle", activeRpcMs: undefined });
+    publishWindowsEmbeddedSummary({ ...summary, hostedCheck: "policy", activeRpcMs: undefined,
+      windowsPreparation: { sdkInstallMs: 100, registryReadyMs: 200, installBMs: 300, driverMs: 400 } });
   `], { encoding: "utf8", timeout: 5000 });
   assert.deepEqual(stdout.split(/\r?\n/).filter(line => line.startsWith("PI_EMBEDDED_RPC\t")),
     ["PI_EMBEDDED_RPC\t12\t1.250\t27.000\tms"]);
   assert.deepEqual(stdout.split(/\r?\n/).filter(line => line.startsWith("PI_EMBEDDED_DRIVER_MS\t")),
-    [["PI_EMBEDDED_DRIVER_MS", ...Array.from({ length: 24 }, (_, index) => index + 1)].join("\t")]);
-  assert.equal(stdout.split(/\r?\n/).filter(line => line.startsWith("{")).length, 5);
+    [Array.from({ length: 24 }, (_, index) => index + 1),
+      Array.from({ length: 24 }, (_, index) => index < 14 ? index + 1 : 0),
+      Array.from({ length: 24 }, (_, index) => index < 4 || index >= 14 ? index + 1 : 0),
+    ].map(times => ["PI_EMBEDDED_DRIVER_MS", ...times].join("\t")));
+  assert.match(stdout, /^PI_EMBEDDED_PHASE_MS\t100\t200\t300\t400$/m);
+  assert.equal(stdout.split(/\r?\n/).filter(line => line.startsWith("{")).length, 7);
   assert.doesNotMatch(stdout, /PRIVATE/);
 });
 
@@ -114,7 +121,7 @@ test("worker readiness still validates the B packs before installing A", t => {
     import assert from 'node:assert/strict';
     import { execFileSync } from 'node:child_process';
     import { createHash } from 'node:crypto';
-    import { readFileSync, writeFileSync } from 'node:fs';
+    import { existsSync, readFileSync, writeFileSync } from 'node:fs';
     import { basename, join } from 'node:path';
     import { attestInstalledPackages } from ${JSON.stringify(new URL("../packages/pi-better-server/test/support/installed-embedded-stages.mjs", import.meta.url).href)};
     const tar = ${JSON.stringify(tar)};
@@ -123,7 +130,7 @@ test("worker readiness still validates the B packs before installing A", t => {
       console.log('Fixture npm packed ' + basename(process.cwd()));
     } else {
       const root = join(process.cwd(), '../..');
-      const { candidate, next, goalArchives, integrity, serverIdentities } = JSON.parse(readFileSync(join(root, 'artifacts.json')));
+      const { candidate, next, goalArchives, integrity, serverIdentities, hostedCheck } = JSON.parse(readFileSync(join(root, 'artifacts.json')));
       const names = ${JSON.stringify(["pi-better-harness", ...components, goal, "pi-better-server"])};
       const synthetic = next['pi-better-harness'] === '999.0.0-windows-embedded';
       const aDir = join(root, candidate['pi-better-goal'] ? '../pinned' : '../a');
@@ -170,6 +177,13 @@ test("worker readiness still validates the B packs before installing A", t => {
           assert.equal(createHash('sha256').update(version).digest('hex'), serverIdentities[generation['pi-better-server']]);
         };
         runNpm(...process.argv.slice(2));
+        if (hostedCheck === 'policy') {
+          assert.equal(existsSync(join(root, 'latest')), false);
+          assert.equal(JSON.parse(readFileSync('package.json')).dependencies['pi-better-harness'], next['pi-better-harness']);
+          attest(next);
+          console.log('Exact B installed directly for policy');
+          process.exit(7);
+        }
         attest(candidate);
         for (const name of names) {
           const files = archive => execFileSync(tar, ['-tf', archive], { encoding: 'utf8' }).trim().split(/\\r?\\n/)
@@ -193,6 +207,15 @@ test("worker readiness still validates the B packs before installing A", t => {
   assert.match(hosted.stderr, /Generation A reification exited \(7\)/);
   const packed = [...hosted.stdout.matchAll(/^Fixture npm packed pack-(.*)$/gm)].map(([, name]) => name).sort();
   assert.deepEqual(packed, process.platform === "darwin" ? [] : ["pi-better-harness", "pi-better-server", ...components, goal].sort());
+
+  const policy = spawnSync(process.execPath, [fixture, "--embedded-test", join(root, "run-policy"), inspect, ...pinned, "--hosted-check=policy"], {
+    cwd: root, encoding: "utf8", timeout: 25_000,
+  });
+  assert.ifError(policy.error);
+  assert.equal(policy.status, 1, policy.stderr);
+  assert.match(policy.stdout, /Exact B installed directly for policy/, policy.stderr);
+  assert.match(policy.stderr, /Generation B reification exited \(7\)/);
+  assert.doesNotMatch(policy.stdout, /Generation A reification|Installed Embedded driver/);
 
   const nextDir = "reviewed-b";
   const bPins = Object.fromEntries(["pi-better-server", ...components, goal].map(name => [name, "2.0.0"]));

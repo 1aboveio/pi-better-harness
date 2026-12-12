@@ -280,11 +280,12 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
-export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation, windowsTiming }) {
-  console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
+export function publishWindowsEmbeddedSummary({ stageName, hostedCheck, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation, windowsTiming }) {
+  console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, hostedCheck, passed, candidate: candidateManifest }));
   if (!hosted || stageName !== "full") return;
   if (windowsPreparation) {
-    const times = [windowsPreparation.sdkInstallMs, windowsPreparation.registryReadyMs, windowsPreparation.installAMs, windowsPreparation.driverMs];
+    const installMs = hostedCheck === "policy" ? windowsPreparation.installBMs : windowsPreparation.installAMs;
+    const times = [windowsPreparation.sdkInstallMs, windowsPreparation.registryReadyMs, installMs, windowsPreparation.driverMs];
     if (times.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 3_600_000)) {
       console.log(`PI_EMBEDDED_PHASE_MS\t${times.join("\t")}`);
     }
@@ -295,7 +296,10 @@ export function publishWindowsEmbeddedSummary({ stageName, passed, candidateMani
     const foregrounds = ["embedded-A", "embedded-B", "embedded-subagent-sibling", "embedded-reclaim", "explicit-direct",
       "embedded-restricted", "embedded-untrusted-state", "embedded-degraded", "embedded-degraded-explicit-direct"];
     const times = [windowsTiming.processes?.count, windowsTiming.processes?.ms, windowsTiming.endpoints?.count, windowsTiming.endpoints?.ms,
-      windowsTiming.sessionManagerMs, windowsTiming.updateMs, ...foregrounds.flatMap(label => {
+      ...(hostedCheck === "policy" ? [0, 0] : [windowsTiming.sessionManagerMs, windowsTiming.updateMs]),
+      ...foregrounds.flatMap((label, index) => {
+        // The protected collector has a fixed format. Pad only the other job's fields.
+        if ((hostedCheck === "policy" && index < 4) || (hostedCheck === "lifecycle" && index >= 4)) return [0, 0];
         const timing = windowsTiming.foregrounds?.[label];
         return [timing?.firstReplyMs, timing?.lifetimeMs];
       })];
@@ -348,7 +352,8 @@ async function runEmbedded(root, npm, packs, options) {
   const helper = join(process.cwd(), "test/support/installed-embedded-stages.mjs");
   const { embeddedInvocation, requireTargetedPasses, verifyCaptureSource, embeddedFailureKind, writeEmbeddedDiagnostic } = await import(pathToFileURL(helper).href);
   const { stage: stageName, hosted, driverMs } = embeddedInvocation(options);
-  const { nextPacks, evidence, approval, approvalSha256 } = options;
+  const { nextPacks, evidence, approval, approvalSha256, hostedCheck } = options;
+  const policyOnly = hostedCheck === "policy";
   const { protectedPipe, stageSource, stageSourceSha256, attempt } = options;
   const diagnose = windows && protectedPipe;
   delete env.PI_EMBEDDED_PROTECTED_PIPE;
@@ -492,7 +497,7 @@ async function runEmbedded(root, npm, packs, options) {
     record(destination, manifest, permissionSha256);
   }
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
-    candidate, next, serverIdentities, integrity, goalArchives, scenario: stageName, candidateManifest, approvalSha256 }));
+    candidate, next, serverIdentities, integrity, goalArchives, scenario: stageName, hostedCheck, candidateManifest, approvalSha256 }));
   const npmRoot = join(agent, "npm");
   mkdirSync(npmRoot, { recursive: true, mode: 0o700 });
   writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
@@ -557,11 +562,13 @@ async function runEmbedded(root, npm, packs, options) {
       if (windows) windowsPreparation[timing] = Math.round(performance.now() - started);
     }
   }
-  let passed = false, activeRpcMs, windowsTiming, childFailure, phase = "install-a";
+  let passed = false, activeRpcMs, windowsTiming, childFailure, phase = policyOnly ? "install-b" : "install-a";
   try {
     const installEnv = { ...env, npm_config_registry: baseUrl };
-    await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions],
-      npmRoot, installEnv, 120000, "installAMs");
+    const generation = policyOnly ? next : candidate;
+    await runChild(policyOnly ? "Generation B reification" : "Generation A reification",
+      [npm, "install", "--save-exact", `${name}@${generation[name]}`, ...npmOptions],
+      npmRoot, installEnv, 120000, policyOnly ? "installBMs" : "installAMs");
     phase = "driver-run";
     const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
@@ -571,10 +578,11 @@ async function runEmbedded(root, npm, packs, options) {
     phase = "verify-driver-result";
     for (const pkg of hosted ? [name, server, ...externalB] : []) {
       const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
-      assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
+      assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during ${policyOnly ? "policy install" : "update"}`);
     }
     const completed = json(join(root, "embedded.json"));
-    assert.ok(completed.stage === "done" && completed.verified === true && !completed.firstFailure && !completed.cleanupFailure,
+    assert.ok(completed.hostedCheck === hostedCheck && completed.stage === "done" && completed.verified === true &&
+      !completed.firstFailure && !completed.cleanupFailure,
       "Installed Embedded driver did not record a clean pass");
     activeRpcMs = completed.activeRpcMs;
     windowsTiming = completed.windowsTiming;
@@ -604,7 +612,7 @@ async function runEmbedded(root, npm, packs, options) {
         writeFileSync(join(evidence, `${stageName}.json`), JSON.stringify({ ...result, scenario: stageName, candidate: candidateManifest,
           verified: passed && result.verified, registryTarballsFetched: [...fetched].sort(), windowsPreparation }, null, 2), { flag: "wx" });
       }
-      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation, windowsTiming });
+      if (windows) publishWindowsEmbeddedSummary({ stageName, hostedCheck, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation, windowsTiming });
       else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
     } catch (error) {
       console.error("Failed to retain installed Embedded evidence:", error.message);
@@ -783,7 +791,7 @@ if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(pro
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
 if (process.argv[2] === "--embedded-test") {
   const args = process.argv.slice(5);
-  const supported = new Set(["--stage", "--evidence", "--next-packs", "--approval", "--approval-sha256", "--stage-source", "--stage-source-sha256", "--attempt"]);
+  const supported = new Set(["--stage", "--hosted-check", "--evidence", "--next-packs", "--approval", "--approval-sha256", "--stage-source", "--stage-source-sha256", "--attempt"]);
   const flags = new Map();
   for (const arg of args.filter(arg => arg.startsWith("--"))) {
     if (arg === "--protected-pipe") continue;
@@ -794,7 +802,7 @@ if (process.argv[2] === "--embedded-test") {
   }
   const replacement = flags.get("--next-packs");
   await runEmbedded(resolve(process.argv[3]), process.argv[4], args.filter(arg => !arg.startsWith("--")), {
-    scenario: flags.get("--stage"), evidence: flags.get("--evidence"),
+    scenario: flags.get("--stage"), hostedCheck: flags.get("--hosted-check"), evidence: flags.get("--evidence"),
     approval: flags.get("--approval"), approvalSha256: flags.get("--approval-sha256"),
     protectedPipe: args.includes("--protected-pipe"), stageSource: flags.get("--stage-source"),
     stageSourceSha256: flags.get("--stage-source-sha256"), attempt: flags.get("--attempt"),

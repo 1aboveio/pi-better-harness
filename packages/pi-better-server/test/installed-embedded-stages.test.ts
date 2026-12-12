@@ -62,6 +62,29 @@ test("the hosted install keeps full active A/B coverage and uses the same candid
   assert.throws(() => embeddedInvocation({ ...targeted, scenario: "full" }), /controller-approved manifest/);
 });
 
+test("the hosted lifecycle and policy checks require their own completion evidence", () => {
+  const active = embeddedInvocation({ hostedCheck: "lifecycle" });
+  const policy = embeddedInvocation({ hostedCheck: "policy" });
+  assert.deepEqual(active, policy);
+  const lifecycle = stageRun(active.stage, undefined, "lifecycle");
+  for (const phase of ["worker-ready", "b-ready", "live-owner", "ownership-checked", "result-delivered", "cancelled"]) lifecycle.mark(phase);
+  assert.throws(() => lifecycle.finish());
+  lifecycle.mark("lifecycle-checked");
+  lifecycle.finish();
+  assert.equal(lifecycle.needs("policy-checked"), false);
+
+  const policyRun = stageRun(policy.stage, undefined, "policy");
+  assert.equal(policyRun.needs("worker-ready"), false);
+  assert.throws(() => policyRun.mark("policy-checked"), /prerequisite/);
+  policyRun.mark("policy-state-ready");
+  assert.throws(() => policyRun.finish());
+  policyRun.mark("policy-checked");
+  policyRun.finish();
+  assert.throws(() => embeddedInvocation({ hostedCheck: "policy", scenario: "full", nextPacks: ["B"], evidence: "receipt" }),
+    /Invalid hosted Embedded check/);
+  assert.throws(() => fixtureStage("policy"), /Unknown Embedded stage/);
+});
+
 test("a fresh guest admits only the exact approved controller receipts", async () => {
   const root = await mkdtemp(join(tmpdir(), "embedded-import-"));
   const path = join(root, "full-approval.json");

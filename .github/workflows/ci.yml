@@ -357,6 +357,11 @@ jobs:
           - name: harness-embedded
             suite: harness
             check: embedded
+            embedded-check: lifecycle
+          - name: harness-embedded-policy
+            suite: harness
+            check: embedded
+            embedded-check: policy
           - name: standalone
             suite: standalone
             check: all
@@ -364,7 +369,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # Use the same Windows Node binary in both Embedded jobs.
+          node-version: ${{ matrix.check == 'embedded' && '24.23.0' || '24' }}
           cache: npm
       - name: Install locked dependencies for the candidate packs
         if: matrix.check != 'embedded'
@@ -392,13 +398,16 @@ jobs:
           HARNESS_CHECK: ${{ matrix.check }}
         run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -HarnessCheck $env:HARNESS_CHECK -SeedNpmCache
 
-      - name: Verify installed harness-embedded as an ordinary Windows user
+      - name: Verify installed ${{ matrix.name }} as an ordinary Windows user
         if: matrix.check == 'embedded'
         shell: powershell
-        run: ./scripts/verify-windows-runtime-user.ps1 -ParallelEmbeddedBuild -Product -DirectOnly -DirectSuite harness -HarnessCheck embedded -SeedNpmCache
+        env:
+          EMBEDDED_CHECK: ${{ matrix.embedded-check }}
+        run: ./scripts/verify-windows-runtime-user.ps1 -ParallelEmbeddedBuild -Product -DirectOnly -DirectSuite harness -HarnessCheck embedded -EmbeddedCheck $env:EMBEDDED_CHECK -SeedNpmCache
 
   windows-verify:
     name: windows-verify
+    # The installed matrix result includes both required Embedded shards.
     needs: [changes, windows-native, windows-installed]
     if: always() && !inputs.windows_corporate
     runs-on: ubuntu-24.04

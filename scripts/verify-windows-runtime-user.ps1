@@ -9,6 +9,7 @@ param(
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(ParameterSetName='Provision')][ValidateSet('harness', 'standalone')][string] $DirectSuite,
     [Parameter(ParameterSetName='Provision')][ValidateSet('all', 'direct', 'generation', 'embedded')][string] $HarnessCheck = 'all',
+    [Parameter(ParameterSetName='Provision')][ValidateSet('lifecycle', 'policy')][string] $EmbeddedCheck,
     [Parameter(ParameterSetName='Provision')][switch] $SeedNpmCache,
     [Parameter(ParameterSetName='Provision')][switch] $MeasureStartup,
     [Parameter(ParameterSetName='Provision')][switch] $SealedRuntimeProbe,
@@ -28,6 +29,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Provision' -and ([bool]$Packs -eq [bool]$Par
 if ($ParallelEmbeddedBuild -and ($HarnessCheck -ne 'embedded' -or !$SeedNpmCache -or !$env:RUNNER_TEMP)) {
     throw 'ParallelEmbeddedBuild requires the hosted Embedded check and seeded npm cache.'
 }
+if ($EmbeddedCheck -and !$ParallelEmbeddedBuild) { throw 'EmbeddedCheck requires ParallelEmbeddedBuild.' }
 if ($MeasureStartup -and $DirectSuite -ne 'harness') { throw 'MeasureStartup requires the installed Harness suite.' }
 
 function Test-ForeignPipe([string] $exchange) {
@@ -251,6 +253,7 @@ try {
         if ($DirectOnly) { $productArgs += '--direct-only' }
         if ($DirectSuite) { $productArgs += "--direct-suite=$DirectSuite" }
         if ($HarnessCheck -ne 'all') { $productArgs += "--harness-check=$HarnessCheck" }
+        if ($EmbeddedCheck) { $productArgs += "--hosted-embedded-check=$EmbeddedCheck" }
         if ($SeedNpmCache) { $productArgs += '--seeded-npm-cache' }
         $timeoutSeconds = if ($CorporateProfile) { 2100 } else { 900 }
         if ($DirectSuite) { Write-Host "Windows fixture profile and staging: $($corporateClock.ElapsedMilliseconds) ms" }
@@ -384,14 +387,18 @@ try {
             $phases = [WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($timeline)
             if ($phases) {
                 $ms = $phases.Split("`t")
-                Write-Host "Windows Embedded timings (ms): SDK install=$($ms[1]), registry preparation=$($ms[2]), install A=$($ms[3]), lifecycle=$($ms[4])"
+                $installLabel = if ($EmbeddedCheck -eq 'policy') { 'install B' } else { 'install A' }
+                $driverLabel = if ($EmbeddedCheck -eq 'policy') { 'policy' } else { 'lifecycle' }
+                Write-Host "Windows Embedded timings (ms): SDK install=$($ms[1]), registry preparation=$($ms[2]), $installLabel=$($ms[3]), $driverLabel=$($ms[4])"
             }
             $driver = [WindowsCorporateCapture]::ReadEmbeddedDriverSummary($timeline)
             if ($driver) {
                 $ms = $driver.Split("`t")
-                Write-Host "Windows Embedded driver (ms): process inventory=$($ms[2]) ($($ms[1]) queries), endpoint inventory=$($ms[4]) ($($ms[3]) queries), SessionManager import=$($ms[5]), update=$($ms[6])"
+                $detail = if ($EmbeddedCheck -ne 'policy') { ", SessionManager import=$($ms[5]), update=$($ms[6])" }
+                Write-Host "Windows Embedded driver (ms): process inventory=$($ms[2]) ($($ms[1]) queries), endpoint inventory=$($ms[4]) ($($ms[3]) queries)$detail"
                 $labels = @('A', 'B', 'sibling', 'reclaim', 'direct', 'restricted', 'ACL refusal', 'degraded', 'degraded Direct')
-                $times = for ($i = 0; $i -lt $labels.Count; $i++) { "$($labels[$i])=$($ms[7 + 2 * $i])/$($ms[8 + 2 * $i])" }
+                $indices = switch ($EmbeddedCheck) { lifecycle { 0..3 } policy { 4..8 } default { 0..8 } }
+                $times = foreach ($i in $indices) { "$($labels[$i])=$($ms[7 + 2 * $i])/$($ms[8 + 2 * $i])" }
                 Write-Host "Windows Embedded foregrounds (first reply/lifetime ms): $($times -join ', ')"
             }
         } catch { Write-Host 'Embedded timing unavailable.' }
