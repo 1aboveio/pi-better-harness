@@ -79,7 +79,15 @@ function snapshotForegrounds() {
   }));
 }
 async function call(child, tool, params, key = `resource-${++seq}`) { const id = ++seq, pending = message(child, m => m.id === id); child.send({ id, key, tool, params }); const reply = await pending; assert.equal(reply.error, undefined, reply.stack); return reply.result; }
-function observed() { return readdirSync(samples).filter(name => name.endsWith('.json')).flatMap(name => { try { const value = JSON.parse(readFileSync(join(samples,name),'utf8')); return processMatchesStart(value.identity.pid,value.identity.start) ? [value] : []; } catch { return []; } }); }
+function recordedSamples() {
+  return readdirSync(samples).filter(name => name.endsWith('.json')).flatMap(name => {
+    try {
+      const value = JSON.parse(readFileSync(join(samples, name), 'utf8'));
+      return value?.identity ? [value] : [];
+    } catch { return []; }
+  });
+}
+function liveSamples(values) { return values.filter(({ identity }) => processMatchesStart(identity.pid, identity.start)); }
 let guardian, work; const hostedClients=[], remotes=[];
 try {
   guardian = start(new URL('../src/cli.ts', import.meta.url), true);
@@ -87,20 +95,27 @@ try {
   report.startupOwner = { pid: owner.pid, instanceId: owner.token };
   await until('socket', async () => { try { work = new WorkClient(join(transport,'pi-server.sock'), agent); await work.ready; return true; } catch { work?.close(); return false; } });
   writeFileSync(join(agent,'server-registration-v1.json'), JSON.stringify({ version:1, agentDir:agent, serverDir:transport }));
-  for (let i=0;i<2;i++) {
-    const client=await DaemonClient.connect(join(transport,'pi-server.sock'));hostedClients.push(client);
-    const result=await client.call({type:'create_session',cwd,model:{provider:'openai',modelId:'gpt-4.1'}});assert.ok(result.sessionId);
-    const remote=await RemoteClientSession.connect(client,result.sessionId);remotes.push(remote);
-    assert.equal(remote.extensionRunner.hasHandlers(),false);assert.deepEqual(remote.resourceLoader.getExtensions().extensions,[]);
-  }
-  await remotes[0].prompt('/resource_background');
-  const remoteProof=await until('remote adapter hosted tool proof',()=>remotes[0].sessionManager.getBranch().find(entry=>entry.type==='custom_message'&&entry.customType==='remote-resource-proof'));
+  const { child: first, ready } = startForeground(1);
+  clients.push(first);
+  const setupHosted = async () => {
+    for (let i=0;i<2;i++) {
+      const client=await DaemonClient.connect(join(transport,'pi-server.sock'));hostedClients.push(client);
+      const result=await client.call({type:'create_session',cwd,model:{provider:'openai',modelId:'gpt-4.1'}});assert.ok(result.sessionId);
+      const remote=await RemoteClientSession.connect(client,result.sessionId);remotes.push(remote);
+      assert.equal(remote.extensionRunner.hasHandlers(),false);assert.deepEqual(remote.resourceLoader.getExtensions().extensions,[]);
+    }
+    await remotes[0].prompt('/resource_background');
+    return until('remote adapter hosted tool proof',()=>remotes[0].sessionManager.getBranch().find(entry=>entry.type==='custom_message'&&entry.customType==='remote-resource-proof'));
+  };
+  const hosted = setupHosted();
+  const [remoteProof] = await Promise.all([hosted, ready]).catch(async error => {
+    // Let hosted setup release its RPCs before disposing the sessions.
+    await Promise.allSettled([hosted, ready]);
+    throw error;
+  });
   const remoteLaunch=remoteProof.details;
   assert.ok(remoteLaunch?.operationId,JSON.stringify(remoteProof));
   report.mixed={transport:'loopback Unix RemoteClientSession, not cross-machine SSH',recipient:remotes[0].sessionId,otherRecipient:remotes[1].sessionId,operationId:remoteLaunch.operationId,localExtensionHandlers:false};
-  const { child: first, ready } = startForeground(1);
-  await ready;
-  clients.push(first);
   const launch = await call(first,'subagent_spawn',{ prompt:'Execute fixture',role:'fixture',model:'openai/gpt-4.1',callback:false,tools:'read',skills:[] });
   assert.equal(launch.details.launched,true,JSON.stringify(launch));
   const metaPath = join(root,'pi-better-subagents/runs',launch.details.runId,'meta.json');
@@ -121,12 +136,12 @@ try {
   await until('legacy commands',()=>[0,1].every(index=>{try{return Number(readFileSync(join(cwd,`legacy-pid-${index}`),'utf8'))>0;}catch{return false;}}));
   await work.request('runtime_cancellation_status');
   for (const count of (process.env.PI_FULL_RUNTIME_MATRIX_ONLY?[1]:[1,5,10])) {
-    // Each foreground verifies the managed archive during startup. Run one
-    // startup at a time to limit contention before measuring steady state.
+    // Archive verification competes for CPU. Limit startup to two at a time
+    // and finish the batch before the projection barrier and measurement.
     while (clients.length < count) {
-      const { child, ready } = startForeground(count);
-      clients.push(child);
-      await ready;
+      const batch = Array.from({ length: Math.min(2, count - clients.length) }, () => startForeground(count));
+      clients.push(...batch.map(({ child }) => child));
+      await Promise.all(batch.map(({ ready }) => ready));
     }
     await work.get({cwd,active:true});
     const warmup=[];
@@ -153,7 +168,15 @@ try {
     const legacyPids=[0,1].map(index=>Number(readFileSync(join(cwd,`legacy-pid-${index}`),'utf8')));
     const remoteCommandPid=Number(readFileSync(join(cwd,'remote-command-pid'),'utf8'));
     const required=[process.pid,...legacyPids,remoteClaim.pid,remoteCommandPid,owner.pid,guardian.pid,worker.pid,claim.pid,commandPid,...clients.map(c=>c.pid)];
-    const sampleAll=()=>until('all actual processes sampled in this measurement generation',()=>{const values=observed();return required.every(pid=>values.some(value=>value.identity.pid===pid&&value.generation===String(count)))?values:false;});
+    const coversRequired = values => required.every(pid => values.some(value => value.identity.pid === pid && value.generation === String(count)));
+    const sampleAll = () => until('all actual processes sampled in this measurement generation', () => {
+      const recorded = recordedSamples();
+      // On macOS each identity check spawns ps. Wait for the sample files
+      // before checking liveness and start tokens for the whole snapshot.
+      if (!coversRequired(recorded)) return false;
+      const values = liveSamples(recorded);
+      return coversRequired(values) ? values : false;
+    });
     const before=await sampleAll();
     const role = pid => pid===process.pid?'remote-adapters-and-measurement':pid===remoteClaim.pid?'remote-runner':pid===remoteCommandPid?'remote-command':pid===owner.pid ? 'server' : pid===guardian.pid ? 'guardian' : pid===worker.pid ? 'worker' : pid===claim.pid ? 'runner' : pid===commandPid ? 'command' : legacyPids.includes(pid)?'legacy-command':'pi';
     for(const pid of required) assert.ok(before.some(v=>v.identity.pid===pid),`Missing instrumented actual process ${pid}`);
@@ -193,7 +216,7 @@ finally {
   }
   const cleanupErrors = report.cleanupErrors = [];
   try {
-    const owned = observed().map(value => value.identity).filter(identity=>identity.pid!==process.pid);
+    const owned = liveSamples(recordedSamples()).map(value => value.identity).filter(identity=>identity.pid!==process.pid);
     writeFileSync(join(cwd,'release'),'done'); writeFileSync(join(cwd,'finish'),'done');
     work?.close(); for(const remote of remotes) await remote.dispose(); for(const client of hostedClients) client.close();
     for (const child of clients) if (child.connected) child.send({stop:true}, error => {
