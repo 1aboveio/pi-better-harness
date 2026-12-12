@@ -53,7 +53,7 @@ import { canonicalizePath, compileWritePolicy, describeSandboxSupport, takeRecov
 import { TASK_BUILTINS } from "./shared-task-sandbox.domain.mjs";
 import { describeTaskTools, planTaskTools, selectEffectiveTaskTools } from "./subagent-tools.domain.mjs";
 import { announceExecutionAdapter, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveCommandSettings, resolveSubagentPermissions, } from "./permission-policy.domain.mjs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, listMetas, listActiveMetasForParent, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
 import { captureProcessIdentity, extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, isAbandonedByParent, needsMonitoring, observeRunHealth, realProcessProbe, reconcileRun, resetChildEventLogCursor, } from "./health.domain.mjs";
 import { assignBatchJobNames, batchLaunchOutputSchema, batchLaunchResult, mergeJobOptions, nextBatchId, normalizeSessionSelector, planBatchLaunches, validateBatchPlan, } from "./batch.mjs";
@@ -2942,7 +2942,7 @@ function installSubagents(pi, managed, generationFd) {
                     .map((value, index, all) => sandboxEnabled && all[index - 1] === "--extension" ? canonicalizePath(value) : value);
                 const checkRecipe = managed?.shared ? { ...resume.recipe, baseExtensionArgs: (resume.recipe.baseExtensionArgs ?? resume.recipe.extensionArgs)?.map((value, index, args) => {
                         if (args[index - 1] !== "--extension" || !["child-steer.ts", "child-ownership.ts", "child-codemode.ts"].includes(basename(value))
-                            || !dirname(value).endsWith("/src/runtime/domain/subagents"))
+                            || !dirname(value).endsWith(join(sep, "src", "runtime", "domain", "subagents")))
                             return value;
                         return join(selfDir(), basename(value));
                     }) } : resume.recipe;
@@ -3208,7 +3208,8 @@ function installSubagents(pi, managed, generationFd) {
                 throw new Error("Subagent permissions changed during launch. Retry under the current profile.");
             }
             direct?.authorizeSpawn();
-            spawned = releaseChild(dispatchGuard, () => spawnDetached({ foregroundOwned: Boolean(direct), generationFd, file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
+            const windowsShared = process.platform === "win32" && managed?.shared === true;
+            spawned = releaseChild(dispatchGuard, () => spawnDetached({ foregroundOwned: Boolean(direct), windowsShared, generationFd, file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
                 env: {
                     [STEER_FILE_ENV]: steerPathFor(id),
                     [PREFLIGHT_ENV]: preflightPath,

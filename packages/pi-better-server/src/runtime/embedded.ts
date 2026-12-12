@@ -14,6 +14,7 @@ import { workScope } from "./queries.ts";
 import type { RuntimeResultSupervision } from "./result-supervision.ts";
 import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
+import { ensureWindowsDirectory } from "./windows-directory.ts";
 import { executionOwnerStatus, openSharedBackground, recoverSharedBackgroundReservations, sharedResultSupervisionPage, type ExecutionOwner, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
 import { CatalogAdmission } from "./catalog-admission.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview, type SupervisorWake } from "./supervisor-recipient.ts";
@@ -71,6 +72,13 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
   }
   const agentDir = realpathSync(getAgentDir());
   if (agentDirectory !== agentDir || lstatSync(getAgentDir()).isSymbolicLink()) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
+  if (process.platform === "win32" && process.arch === "x64") {
+    ensureWindowsDirectory(getAgentDir(), false);
+    if (options.generationLease === undefined) throw new Error("Shared Embedded requires a retained Windows runtime generation lease");
+    const leasePath = "./domain/subagents/runtime-generation-lease.mjs";
+    const { assertRuntimeGenerationLease } = await import(leasePath);
+    assertRuntimeGenerationLease(options.generationLease);
+  }
   const instance = randomUUID();
   const shared = openSharedBackground(agentDir, instance, options.onStage);
   const deadline = performance.now() + 1000;

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { provider, storagePolicy } from "./winvm/cloud.mjs";
-import { config, down, instanceRequest, tool, ttlMinutes, up } from "./winvm/session.mjs";
+import { config, down, instanceRequest, poll, tool, ttlMinutes, up } from "./winvm/session.mjs";
 import { safePath, snapshot, sourceFiles } from "./winvm/source.mjs";
 import { commandScript, run } from "./winvm/tat.mjs";
 import { transfer } from "./winvm/transfer.mjs";
@@ -78,6 +78,62 @@ test("timer mismatch and bootstrap failure clean up the owned allocation", async
   }
 });
 
+test("a CVM timer read can recover within its original deadline without replaying allocation", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const drain = () => new Promise(resolve => setImmediate(resolve));
+  const transportError = () => Object.assign(new Error("network timeout at: https://cvm.tencentcloudapi.com/"), { requestId: "" });
+  for (const scenario of ["recovered", "wrong-timer", "expired", "authorization-error"]) {
+    const f = fixture(), calls = [];
+    const started = Date.now();
+    const cvm = { request: async (action, params, { signal }) => {
+      assert.equal(action, "DescribeInstancesActionTimer");
+      assert.deepEqual(params, { InstanceIds: [f.journal.instance] });
+      assert.ok(signal instanceof AbortSignal);
+      calls.push("timer");
+      if (scenario === "authorization-error") throw Object.assign(new Error("UnauthorizedOperation"), { requestId: "request" });
+      if (calls.length === 1 || scenario === "expired") {
+        t.mock.timers.tick(calls.length === 1 ? 30_000 : 12_000);
+        throw transportError();
+      }
+      return { ActionTimers: [{ InstanceId: f.journal.instance, TimerAction: "TerminateInstances", Status: "UNDO",
+        ActionTime: scenario === "wrong-timer" ? new Date(started).toISOString() : f.journal.expires }] };
+    } };
+    f.cloud.timer = provider({ cvm }, {}, c).timer;
+    f.cloud.online = async () => { calls.push("agent"); return true; };
+    f.cloud.bootstrap = async () => { calls.push("bootstrap"); };
+    const attempt = up(f.cloud, c, null, approved, f.save, quiet, poll);
+    const outcome = attempt.then(value => ({ value }), error => ({ error }));
+    await drain();
+    if (scenario !== "authorization-error") {
+      assert.deepEqual(calls, ["timer"]);
+      t.mock.timers.tick(3000);
+      await drain();
+    }
+    if (scenario === "wrong-timer") {
+      for (let i = 0; i < 4; i++) { t.mock.timers.tick(3000); await drain(); }
+    }
+    const { value, error } = await outcome;
+    if (scenario === "recovered") {
+      assert.deepEqual(calls, ["timer", "timer", "agent", "bootstrap"]);
+      assert.deepEqual(f.counts(), [1, 0, 0]);
+      assert.equal(value.expires, new Date(started + approved.minutes * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z"));
+    } else {
+      assert.deepEqual(f.counts(), [1, 1, 1]);
+      assert.equal(f.journal, null);
+      assert.ok(calls.every(call => call === "timer"));
+      if (scenario === "authorization-error") {
+        assert.equal(error.message, "UnauthorizedOperation");
+        assert.equal(calls.length, 1);
+      } else {
+        assert.match(error.message, /Timed out waiting for cloud termination timer/);
+        assert.equal(Date.now() - started, 45_000);
+        if (scenario === "expired") assert.equal(calls.length, 2);
+        if (scenario === "wrong-timer") assert.ok(calls.length > 2);
+      }
+    }
+  }
+});
+
 test("lost create response recovers by session tag, ambiguous create retains the journal", async () => {
   const f = fixture(), create = f.cloud.create;
   f.cloud.create = async req => { await create(req); throw new Error("lost response"); };
@@ -137,7 +193,7 @@ test("provider reads the exact pending termination timer and rejects public or u
   assert.throws(() => check(rule, versions, "public-read"));
 });
 
-test("TAT polls one invocation at a time with a normal user, preserves actual exit and rejects incomplete output", async () => {
+test("TAT polls one instance and invocation with a normal user, preserves actual exit and rejects incomplete output", async () => {
   const s = { instance: "ins-a", expires: new Date(Date.now() + 600_000).toISOString() };
   const task = { InstanceId: s.instance, InvocationId: "inv-a", TaskStatus: "SUCCESS", TaskResult: { Output: Buffer.from("ok").toString("base64"), ExitCode: 0, Dropped: 0 } };
   const tat = {
@@ -153,8 +209,15 @@ test("TAT polls one invocation at a time with a normal user, preserves actual ex
       return { InvocationId: "inv-a" };
     },
     DescribeInvocationTasks: async req => {
-      assert.deepEqual(req.Filters, [{ Name: "invocation-id", Values: ["inv-a"] }]);
-      assert.equal(req.HideOutput, false); return { InvocationTaskSet: [task] };
+      assert.deepEqual(req, {
+        Filters: [{ Name: "instance-id", Values: [s.instance] }, { Name: "invocation-id", Values: ["inv-a"] }],
+        HideOutput: false,
+      });
+      return { InvocationTaskSet: [
+        { ...task, InstanceId: "ins-b", TaskStatus: "FAILED" },
+        { ...task, InvocationId: "inv-b", TaskStatus: "FAILED" },
+        task,
+      ] };
     },
   };
   const exec = () => run(tat, s, "node --version", { seconds: 60 }, wait);

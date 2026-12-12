@@ -80,6 +80,28 @@ export function windowsProcessStart(pid) {
         os.close(handle);
     }
 }
+/** Observe exit and creation time through one process handle. A denied or
+ * otherwise uncertain query supplies no evidence that the owner has exited. */
+export function windowsExecutionOwnerStatus(pid, expectedStart) {
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff || !/^[1-9]\d{0,19}$/.test(expectedStart))
+        return "unverified";
+    const os = api();
+    const handle = os.openProcess(0x101000 /* SYNCHRONIZE | QUERY_LIMITED_INFORMATION */, 0, pid);
+    if (!handle)
+        return os.lastError() === 87 /* ERROR_INVALID_PARAMETER */ ? "absent" : "unverified";
+    try {
+        const state = os.wait(handle, 0);
+        if (state === 0)
+            return "absent";
+        if (state !== 258 /* WAIT_TIMEOUT */)
+            return "unverified";
+        const start = creationTime(handle);
+        return !start ? "unverified" : start === expectedStart ? "verified" : "absent";
+    }
+    finally {
+        os.close(handle);
+    }
+}
 /** The process handle checked here is the handle used for termination. */
 export function stopWindowsProcess(pid, expectedStart) {
     if (!Number.isSafeInteger(pid) || pid <= 0 || !expectedStart)

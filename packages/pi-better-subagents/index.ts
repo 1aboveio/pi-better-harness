@@ -105,7 +105,7 @@ import { describeTaskTools, planTaskTools, selectEffectiveTaskTools } from "./su
 import {
     announceExecutionAdapter, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveCommandSettings, resolveSubagentPermissions,
 } from "./permission-policy.ts";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
     baseDir,
     taskWorkspaceDir,
@@ -3523,7 +3523,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 const checkRecipe = managed?.shared ? { ...resume.recipe, baseExtensionArgs:
                     (resume.recipe.baseExtensionArgs ?? resume.recipe.extensionArgs)?.map((value, index, args) => {
                         if (args[index - 1] !== "--extension" || !["child-steer.ts", "child-ownership.ts", "child-codemode.ts"].includes(basename(value))
-                            || !dirname(value).endsWith("/src/runtime/domain/subagents")) return value;
+                            || !dirname(value).endsWith(join(sep, "src", "runtime", "domain", "subagents"))) return value;
                         return join(selfDir(), basename(value));
                     }) } : resume.recipe;
                 assertContinuationExtensions(resume.prior.id, checkRecipe,
@@ -3819,7 +3819,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 throw new Error("Subagent permissions changed during launch. Retry under the current profile.");
             }
             direct?.authorizeSpawn();
-            spawned = releaseChild(dispatchGuard, () => spawnDetached({ foregroundOwned: Boolean(direct), generationFd, file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
+            const windowsShared = process.platform === "win32" && managed?.shared === true;
+            spawned = releaseChild(dispatchGuard, () => spawnDetached({ foregroundOwned: Boolean(direct), windowsShared, generationFd, file: cmd.file, fileArgs: cmd.fileArgs, cwd, logPath: logPathFor(id),
                 env: {
                     [STEER_FILE_ENV]: steerPathFor(id),
                     [PREFLIGHT_ENV]: preflightPath,

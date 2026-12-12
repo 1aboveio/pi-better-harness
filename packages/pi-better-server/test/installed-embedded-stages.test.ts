@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { assertOwnedProcessesGone, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource } from "./support/installed-embedded-stages.mjs";
+import { startContinuationModel } from "./support/subagent-offline-model.ts";
+
+const owner = ["worker-ready", "b-ready", "live-owner", "ownership-checked"];
+const plans: Record<string, string[]> = {
+  "worker-readiness": owner.slice(0, 1),
+  "active-update": owner.slice(0, 3),
+  ownership: owner,
+  cancellation: [...owner, "cancelled"],
+  "result-delivery": [...owner, "result-delivered"],
+};
+
+test("each targeted stage proves its own ordered live prerequisites", () => {
+  assert.throws(() => fixtureStage("worker"), /Unknown Embedded stage/);
+  for (const name of targetedStages) {
+    const run = stageRun(name);
+    assert.throws(() => run.finish());
+    for (const phase of plans[name]!) {
+      assert.ok(run.needs(phase));
+      run.mark(phase);
+    }
+    run.finish();
+    assert.throws(() => run.mark("full-checks"), /prerequisite/);
+  }
+});
+
+test("after 98 seconds B can still validate a waiting A, but a timer or missing check cannot release", () => {
+  let now = 0;
+  const run = stageRun("result-delivery", () => now);
+  const waiting = { state: "waiting" };
+  run.mark("worker-ready");
+  const bDeadline = now + run.remaining(foregroundReadyMs);
+  now += 98_000;
+  assert.ok(now < bDeadline, "the fixture must still accept B's first reply");
+  assert.throws(() => run.assertLiveOwner(waiting), /verified B readiness/);
+  assert.throws(() => run.mark("live-owner"), /prerequisite/);
+  run.mark("b-ready");
+  run.mark("live-owner");
+  assert.throws(() => run.assertLiveOwner(waiting), /verified B readiness/);
+  run.mark("ownership-checked");
+  assert.throws(() => run.assertLiveOwner({ state: "closed" }), /still be held/);
+  run.assertLiveOwner(waiting);
+  now = fixtureDeadlineMs("result-delivery");
+  assert.throws(() => run.assertLiveOwner(waiting), /watchdog expired/);
+});
+
+test("the hosted install keeps full active A/B coverage and uses the same candidate packs", () => {
+  const hosted = embeddedInvocation({});
+  assert.deepEqual(hosted, { stage: "full", hosted: true, driverMs: 240_000, launcherMs: 360_000 });
+  assert.ok(stageRun(hosted.stage).needs("live-owner"));
+  assert.ok(stageRun(hosted.stage).needs("full-checks"));
+  const targeted = { scenario: "worker-readiness", nextPacks: ["B"], evidence: "local-output" };
+  assert.equal(embeddedInvocation(targeted).hosted, false);
+  assert.throws(() => embeddedInvocation({ ...targeted, scenario: undefined }), /explicit stage/);
+  assert.throws(() => embeddedInvocation({ ...targeted, scenario: "full" }), /controller-approved manifest/);
+});
+
+test("a fresh guest admits only the exact approved controller receipts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "embedded-import-"));
+  const path = join(root, "full-approval.json");
+  const inputs = { a: { "a.tgz": "a".repeat(64) }, b: { "b.tgz": "b".repeat(64) }, fixture: ["f".repeat(64)], pi: "1.7.0", node: "v24.14.1" };
+  const fixture = "a".repeat(40), candidate = "b".repeat(40), session = "12345678-0000-4000-8000-000000000000";
+  const cleanup = Object.fromEntries(["ordinaryProfileRemoved", "ordinaryAccountRemoved", "jobsAndProcessesGone", "schedulerTasksAbsent",
+    "holdsClosed", "generationLeasesClosed", "databaseAndSidecarsRemoved", "attemptSecretsRemoved", "transportQuiescent"].map(key => [key, true]));
+  const hashFile = async (file: string, json: object) => {
+    const bytes = JSON.stringify(json);
+    await writeFile(file, bytes);
+    return createHash("sha256").update(bytes).digest("hex");
+  };
+  const receipts = targetedStages.map((stage, index) => {
+    const attempt = `${session.slice(0, -1)}${index + 1}`;
+    return { stage, attempt, fixture, candidate, session, instance: "ins-fixture", archiveSha256: "a".repeat(64),
+      sourceSha256: "b".repeat(64), bindingSha256: "c".repeat(64), evidenceSha256: "d".repeat(64),
+      evidenceName: `dev-${session}-${attempt}.tar.gz`, ordinarySid: `S-1-5-21-100-200-300-${1000 + index}`, ordinaryBatchVerified: true,
+      protectedCaptureVerified: true, status: "exited", exitCode: 0, reusable: true, startedAt: 1000, endedAt: 2000, cleanup };
+  });
+  const publish = async (overrideStage?: string, reviewedInputs = inputs) => {
+    const entries = await Promise.all(receipts.map(async (receipt, index) => {
+      const { stage, attempt, archiveSha256, sourceSha256, bindingSha256, evidenceSha256 } = receipt;
+      return { stage, attempt, archiveSha256, sourceSha256, bindingSha256, evidenceSha256,
+        terminalSha256: await hashFile(join(root, `${attempt}.terminal.json`), index === 0 && overrideStage ? { ...receipt, stage: overrideStage } : receipt) };
+    }));
+    return hashFile(path, { schema: 1, scenario: "full", fixture, candidate, inputs: reviewedInputs, entries });
+  };
+  const packExport = async (receipt: typeof receipts[number], rowAttempt = receipt.attempt, failed = false) => {
+    const directory = join(root, receipt.attempt);
+    await mkdir(directory, { recursive: true });
+    const source = join(directory, "source.json");
+    receipt.sourceSha256 = await hashFile(source, { stage: receipt.stage, fixtureRevision: fixture, candidateRevision: candidate, inputs });
+    verifyCaptureSource(source, receipt.sourceSha256, receipt.attempt, receipt.stage, inputs);
+    const result = stageResultRow(receipt.stage, rowAttempt, receipt.sourceSha256, plans[receipt.stage]!.map(phase => ({ phase })));
+    const prefix = "ordinary-untrusted\t2040-01-01T00:00:00.000Z\t";
+    const failure = failed ? `${prefix}PI_EMBEDDED_FAILURE\tlaunch-A\tERR_ASSERTION\tunknown\n` : "";
+    await writeFile(join(directory, "embedded-stage.tsv"), `${failure}${prefix}${result}\n`);
+    const archive = join(root, receipt.evidenceName);
+    execFileSync("tar", ["-czf", archive, "-C", directory, "source.json", "embedded-stage.tsv"]);
+    receipt.evidenceSha256 = createHash("sha256").update(await readFile(archive)).digest("hex");
+  };
+  try {
+    for (const receipt of receipts) await packExport(receipt);
+    const digest = await publish();
+    requireTargetedPasses(inputs, path, digest);
+    assert.throws(() => requireTargetedPasses(inputs, path, "0".repeat(64)), /checksum mismatch/);
+    assert.throws(() => requireTargetedPasses({ ...inputs, b: inputs.a }, path, digest), /bytes changed/);
+    const originalTerminals = await Promise.all(receipts.map(row => readFile(join(root, `${row.attempt}.terminal.json`))));
+    for (const changed of [{ ...inputs, b: { "b.tgz": "e".repeat(64) } }, { ...inputs, fixture: ["e".repeat(64)] }]) {
+      const reapproved = await publish(undefined, changed);
+      for (const [index, row] of receipts.entries()) assert.deepEqual(await readFile(join(root, `${row.attempt}.terminal.json`)), originalTerminals[index]);
+      assert.throws(() => requireTargetedPasses(changed, path, reapproved), /Protected stage source inputs differ/);
+    }
+    await publish();
+    const [first, second] = receipts;
+    assert.ok(first && second);
+    await writeFile(join(root, `${first.attempt}.terminal.json`), JSON.stringify({ ...first, exitCode: 1 }));
+    assert.throws(() => requireTargetedPasses(inputs, path, digest), /checksum mismatch/);
+    for (const failure of [{ exitCode: 1 }, { status: "timeout" }, { cleanup: { ...cleanup, holdsClosed: false } },
+      { protectedCaptureVerified: false }, { firstError: "fixture failed" }]) {
+      receipts[0] = { ...first, ...failure };
+      const badDigest = await publish();
+      assert.throws(() => requireTargetedPasses(inputs, path, badDigest), /did not verify a clean worker-readiness pass/);
+    }
+    receipts[0] = first;
+    const wrongStage = await publish("ownership");
+    assert.throws(() => requireTargetedPasses(inputs, path, wrongStage), /Controller stage mismatch/);
+    await packExport(first, second.attempt);
+    const wrongAttempt = await publish();
+    assert.throws(() => requireTargetedPasses(inputs, path, wrongAttempt), /Protected checkpoint evidence differs/);
+    await packExport(first, first.attempt, true);
+    const contradictory = await publish();
+    assert.throws(() => requireTargetedPasses(inputs, path, contradictory), /Protected stage capture recorded a failure/);
+    receipts.pop();
+    const incomplete = await publish();
+    assert.throws(() => requireTargetedPasses(inputs, path, incomplete), /Expected five approved stages/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("an observed orphan prevents a clean teardown and creation identity distinguishes PID reuse", () => {
+  const ledger = ownedProcessLedger();
+  ledger.remember([{ ProcessId: 20, CreationDate: "foreground" }, { ProcessId: 21, CreationDate: "descendant" }]);
+  assert.deepEqual(ledger.observe([{ ProcessId: 21, CreationDate: "descendant" }]).map(row => row.state), ["absent", "alive"]);
+  assert.throws(() => assertOwnedProcessesGone(true, ledger.observe([{ ProcessId: 21, CreationDate: "descendant" }])), /cleanup is incomplete/);
+  assert.deepEqual(ledger.observe([{ ProcessId: 21, CreationDate: "other-process" }]).map(row => row.state), ["absent", "reused"]);
+  assertOwnedProcessesGone(true, ledger.observe([{ ProcessId: 21, CreationDate: "other-process" }]));
+  assert.deepEqual(ledger.observe([{ ProcessId: 21 }]).map(row => row.state), ["absent", "unknown"]);
+  assert.throws(() => assertOwnedProcessesGone(true, ledger.observe([{ ProcessId: 21 }])), /cleanup is incomplete/);
+  assert.throws(() => assertOwnedProcessesGone(false, ledger.observe([])), /cleanup is incomplete/);
+});
+
+test("the installed driver's full plan samples twelve live RPCs and targeted plans skip them", async () => {
+  const source = await readFile(new URL("./installed-embedded.acceptance.mjs", import.meta.url), "utf8");
+  assert.match(source, /await until\("A command did not start"[^\n]+\n\s*report\.activeRpcMs = await sampleActiveRpc\(scenario, a\.rpc\)/);
+  let calls = 0;
+  const rpc = (op: string) => { assert.equal(op, "get_state"); calls++; };
+  assert.equal((await sampleActiveRpc(embeddedInvocation().stage, rpc))?.samples, 12);
+  assert.equal(calls, 12);
+  assert.equal(await sampleActiveRpc("active-update", rpc), undefined);
+  assert.equal(calls, 12);
+});
+
+test("identity evidence preserves full paths and distinguishes absent, inaccessible and different processes", () => {
+  const expected = "C:\\node\\node.exe";
+  const resolve = (path: string) => path;
+  const rows = [{ ProcessId: 1, ParentProcessId: 4, ExecutablePath: "c:\\NODE\\node.exe" },
+    { ProcessId: 2, ParentProcessId: 4, ExecutablePath: "D:\\node\\node.exe" }, { ProcessId: 3 }];
+  const output = [1, 2, 3, 4].map(pid => executableIdentity("writer", pid, expected, rows, resolve));
+  assert.deepEqual(output.map(row => row.status), ["match", "mismatch", "inaccessible", "missing"]);
+  assert.equal(output[1]?.expected, expected);
+  assert.equal(output[1]?.actual, "D:\\node\\node.exe");
+  const fullPath = `D:\\${"long-folder\\".repeat(40)}node.exe`;
+  assert.equal(executableIdentity("B", 2, expected, [{ ProcessId: 2, ExecutablePath: fullPath }], resolve).actual, fullPath);
+  assert.equal(executableIdentity("B", 2, expected, undefined, resolve).status, "inaccessible");
+  assert.equal(executableIdentity("writer", 1, expected, rows, () => { throw Object.assign(new Error(), { code: "EACCES" }); }).status, "inaccessible");
+});
+
+test("the actual loopback fixture waits for controller release and teardown aborts a held request", async () => {
+  const root = await mkdtemp(join(tmpdir(), "embedded-barrier-"));
+  const model = await startContinuationModel(root);
+  try {
+    const request = async (prompt: string) => {
+      const key = createHash("sha256").update(prompt).digest("hex");
+      await writeFile(join(root, `control-${key}.json`), JSON.stringify({ releaseFromFixture: true }));
+      const response = fetch(model.baseUrl + "/chat/completions", { method: "POST", body: JSON.stringify({ model: "model",
+        messages: [{ role: "user", content: prompt }] }) }).then(response => response.status, () => "closed");
+      for (let i = 0; i < 500 && !model.gate(prompt); i++) await new Promise(resolve => setImmediate(resolve));
+      assert.equal(model.gate(prompt)?.state, "waiting");
+      return { response };
+    };
+    assert.throws(() => model.release("before-request"), /No waiting/);
+    const first = await request("success");
+    model.release("success");
+    assert.equal(await first.response, 200);
+    assert.equal(model.gate("success")?.state, "released");
+    assert.throws(() => model.release("success"), /No waiting/);
+    const aborted = await request("teardown");
+    await model.close();
+    assert.equal(await aborted.response, "closed");
+    assert.equal(model.gate("teardown")?.state, "closed");
+    assert.throws(() => model.release("teardown"), /No waiting/);
+  } finally {
+    await model.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

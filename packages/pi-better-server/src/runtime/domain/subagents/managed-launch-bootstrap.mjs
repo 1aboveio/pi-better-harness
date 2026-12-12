@@ -1,16 +1,26 @@
 // Generated fixed launch domain from packages/pi-better-subagents/managed-launch-bootstrap.mjs. Do not edit directly.
-import { fstatSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { processStartToken, sharedProcessStartToken } from "./process-identity.mjs";
 import { launchDigest } from "./launch-digest.mjs";
 import { basename, isAbsolute } from "node:path";
+import { assertRuntimeGenerationLease } from "./runtime-generation-lease.mjs";
+import { ownWindowsWorkerTree, windowsExecutionOwnerStatus } from "./shared-windows-native.mjs";
 /** Runs before the Pi CLI or any worker extension can execute task code. */
 export function verifyManagedBootstrap(env = process.env) {
     if (!env.PI_MANAGED_SUBAGENT)
         return;
     const proof = JSON.parse(env.PI_MANAGED_SUBAGENT);
-    if (proof.shared === 1 && proof.generationLease && !fstatSync(4).isFIFO())
-        throw new Error("Missing retained runtime generation lease");
+    const windowsShared = proof.shared === 1 && process.platform === "win32";
+    if (proof.shared === 1 && (proof.generationLease || windowsShared))
+        assertRuntimeGenerationLease(4);
+    if (windowsShared) {
+        if (!process.connected)
+            throw new Error("Shared Subagent has no Windows foreground ownership channel");
+        process.once("disconnect", () => process.exit(1));
+        process.channel?.unref();
+        ownWindowsWorkerTree();
+    }
     const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
     const db = new DatabaseSync(proof.path);
     // This connection writes only the launch journal, after checking the exact epoch and lease.
@@ -36,7 +46,10 @@ export function verifyManagedBootstrap(env = process.env) {
                 throw new Error("Shared Subagent attempt is no longer admitted");
             const writer = JSON.parse(row.writer);
             const attempt = JSON.parse(row.data);
-            if (!writer.start || sharedProcessStartToken(writer.pid) !== writer.start || attempt.token !== proof.token) {
+            const writerVerified = windowsShared
+                ? windowsExecutionOwnerStatus(writer.pid, writer.start) === "verified"
+                : Boolean(writer.start && sharedProcessStartToken(writer.pid) === writer.start);
+            if (!writerVerified || attempt.token !== proof.token || (windowsShared && writer.pid !== process.ppid)) {
                 throw new Error("Shared Subagent owner or launch token changed");
             }
             if (attempt.sdkMain !== undefined && (typeof attempt.sdkMain !== "string" || !isAbsolute(attempt.sdkMain))) {

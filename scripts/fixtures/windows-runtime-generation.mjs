@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -15,7 +15,26 @@ const harnessAt = agent => join(agent, "npm", "node_modules", "pi-better-harness
 const stateAt = agent => join(agent, "runtime-generations-windows-v1");
 const version = async root => (await import(pathToFileURL(join(root, "package.json")).href, { with: { type: "json" } })).default.version;
 
-function retainedEntryLoader() {
+export async function generationOwnerMessage(owner, ownerExit, agent, action) {
+  const deadline = AbortSignal.timeout(60000);
+  try {
+    const response = once(owner, "message", { signal: deadline });
+    if (action) owner.send(action);
+    const [data] = await Promise.race([response, ownerExit.then(([code, signal]) => {
+      throw new Error(`Foreground Pi exited before ${action ?? "generation selection"} (${code ?? signal})`);
+    })]);
+    assert.ok(!data.error, data.error);
+    return data;
+  } catch (error) {
+    let lastCheckpoint = null;
+    try { lastCheckpoint = json(join(agent, "owner-checkpoint.json")); } catch { /* Owner may have stalled before entering the probe. */ }
+    writeSync(2, JSON.stringify({ check: "windows-generation-ipc", pending: action ?? "selection", pid: owner.pid,
+      deadlineExpired: deadline.aborted, exitCode: owner.exitCode, signal: owner.signalCode, lastCheckpoint }) + "\n");
+    throw error;
+  }
+}
+
+function retainedEntryLoader(transform) {
   // A native import from this .mjs probe would leave Pi's extension loader.
   // Give this probe's loader the peers from the same SDK that owns the CLI.
   const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
@@ -28,7 +47,11 @@ function retainedEntryLoader() {
     alias[specifier] = fileURLToPath(host.esmResolve(peer === "pi-ai" ? `${specifier}/compat` : specifier));
   }
   for (const peer of ["typebox", "typebox/compile", "typebox/value"]) alias[peer] = require.resolve(peer);
-  return createJiti(sdk, { moduleCache: false, alias });
+  if (!transform) return createJiti(sdk, { moduleCache: false, alias });
+  const babel = require(resolve(dirname(require.resolve("jiti")), "../dist/babel.cjs"));
+  return createJiti(sdk, { moduleCache: false, alias, fsCache: false, transform(options) {
+    return babel({ ...options, source: transform(options) });
+  } });
 }
 
 // The configured offline provider runs inside the real Direct Pi worker, after
@@ -75,15 +98,27 @@ async function workerProvider(pi) {
 export default async function probe(pi) {
   if (process.env.PI_SUBAGENT_PREFLIGHT) return workerProvider(pi);
   const agent = process.env.PI_CODING_AGENT_DIR;
+  const checkpoint = phase => writeFileSync(join(agent, "owner-checkpoint.json"), JSON.stringify({ phase, pid: process.pid, at: Date.now() }));
+  checkpoint("probe-entered");
   const tools = new Map();
   const api = new Proxy(pi, { get(target, name) {
     if (name === "registerTool") return tool => { tools.set(tool.name, tool); target.registerTool(tool); };
     return Reflect.get(target, name);
   } });
   const entry = realpathSync(join(harnessAt(agent), "extensions/runtime-generation/index.ts"));
-  const activate = await retainedEntryLoader().import(entry, { default: true });
+  const diagnostic = process.env.PI_FIXTURE_WINDOWS_STARTUP_TIMING === "1" ? await import("./windows-startup-timing.mjs") : undefined;
+  const timing = diagnostic?.startStartupTiming();
+  checkpoint("retained-entry-import");
+  timing?.begin("retained-entry-import");
+  const activate = await retainedEntryLoader(diagnostic?.startupTimingTransform).import(entry, { default: true });
+  timing?.end("retained-entry-import");
+  checkpoint("retained-entry-activate");
+  timing?.begin("retained-entry-activate");
   await activate(api);
+  timing?.end("retained-entry-activate");
+  checkpoint("retained-entry-activated");
   pi.on("session_start", async (_event, ctx) => {
+    checkpoint("session-start");
     let paths;
     pi.events.emit("pi-better-harness:runtime-generation-path-v1", { reply(value) { paths = value; } });
     assert.ok(paths, "The retained Direct entry did not activate");
@@ -94,6 +129,7 @@ export default async function probe(pi) {
         if (action === "inspect") {
           process.send({ version: await version(paths.root) });
         } else if (action === "stale") {
+          checkpoint("stale-control-entered");
           const stale = join(stateAt(agent), `live-${process.pid}-staleA`);
           mkdirSync(stale);
           const { createWindowsGenerationLease } = await load(join(paths.root, "extensions/runtime-generation/windows-lease.ts"));
@@ -103,6 +139,7 @@ export default async function probe(pi) {
           });
           await once(unrelated, "spawn");
           unrelated.unref();
+          checkpoint("stale-child-spawned");
           process.send({ stale: basename(stale), unrelated: unrelated.pid });
         } else if (action === "direct-start") {
           const result = await call("subagent_spawn", { model: "openai/gpt-4.1", thinking: "off", tools: "read", skills: [],
@@ -130,6 +167,7 @@ export default async function probe(pi) {
         process.send({ error: error.stack ?? String(error) });
       }
     });
+    checkpoint("selection-reply");
     process.send({ root: paths.root, reclaimed: paths.reclaimed, pid: process.pid, node: process.execPath });
   });
 }
@@ -163,6 +201,26 @@ async function eventually(probe, message, timeout = 20000) {
 const npmOptions = ["--legacy-peer-deps", "--prefer-offline", "--fetch-retries=0", "--fetch-timeout=15000",
   "--no-audit", "--no-fund", "--ignore-scripts", "--update-notifier=false"];
 
+function reportNpmTiming(logs, started, details) {
+  let timers;
+  // An interrupted npm may have written only its debug log. Keep paths and registry output out of CI.
+  try {
+    const runs = readdirSync(logs);
+    const timing = runs.find(name => name.endsWith("-timing.json"));
+    if (timing) {
+      timers = Object.fromEntries(Object.entries(json(join(logs, timing)).timers)
+        .filter(([key]) => /^(?:idealTree|reify)(?::[a-zA-Z]+)?$/.test(key)));
+    } else {
+      const debug = runs.find(name => name.endsWith("-debug-0.log"));
+      if (debug) timers = Object.fromEntries([...readFileSync(join(logs, debug), "utf8")
+        .matchAll(/\btiming (idealTree|reify)(:[a-zA-Z]+)? Completed in (\d+)ms/g)]
+        .map(([, phase, subphase, ms]) => [phase + (subphase ?? ""), Number(ms)]));
+    }
+  } catch { /* The npm failure remains the primary error. */ }
+  console.log(JSON.stringify({ check: "Windows generation npm", ...details,
+    elapsedMs: Math.round(performance.now() - started), timers }));
+}
+
 function reify(npm, agent, env, stage, args) {
   const cwd = join(agent, "npm"), logs = join(agent, "npm-timings", stage);
   const started = performance.now();
@@ -176,24 +234,7 @@ function reify(npm, agent, env, stage, args) {
     code = error.code ?? error.status;
     throw error;
   } finally {
-    let timers;
-    // An interrupted npm may have written only its debug log. Print only the
-    // timing fields from that log, keeping paths and registry output out of it.
-    try {
-      const runs = readdirSync(logs);
-      const timing = runs.find(name => name.endsWith("-timing.json"));
-      if (timing) {
-        timers = Object.fromEntries(Object.entries(json(join(logs, timing)).timers)
-          .filter(([key]) => /^(?:idealTree|reify)(?::[a-zA-Z]+)?$/.test(key)));
-      } else {
-        const debug = runs.find(name => name.endsWith("-debug-0.log"));
-        if (debug) timers = Object.fromEntries([...readFileSync(join(logs, debug), "utf8")
-          .matchAll(/\btiming (idealTree|reify)(:[a-zA-Z]+)? Completed in (\d+)ms/g)]
-          .map(([, phase, subphase, ms]) => [phase + (subphase ?? ""), Number(ms)]));
-      }
-    } catch { /* The npm failure remains the primary error. */ }
-    console.log(JSON.stringify({ check: "Windows generation npm", stage, status, code,
-      elapsedMs: Math.round(performance.now() - started), timers }));
+    reportNpmTiming(logs, started, { stage, status, code });
   }
 }
 
@@ -202,7 +243,9 @@ function installGenerationA(agent, npm, packs, env) {
   agent = realpathSync(agent);
   const npmRoot = join(agent, "npm"), localPacks = join(agent, "packs");
   // Pi uses the host SDK. Install the matching local tarballs for the owned runtime dependencies.
-  const local = ["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents"].map(name => {
+  const names = ["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents"];
+  if (packs.some(pack => /^pi-better-goal-.*\.tgz$/.test(basename(pack)))) names.push("pi-better-goal");
+  const local = names.map(name => {
     const candidates = packs.filter(pack => basename(pack).startsWith(name + "-") && pack.endsWith(".tgz"));
     assert.equal(candidates.length, 1, `Expected one candidate tarball for ${name}`);
     const source = candidates[0];
@@ -214,6 +257,269 @@ function installGenerationA(agent, npm, packs, env) {
   writeFileSync(join(npmRoot, "package.json"), '{"private":true}', { flag: "wx" });
   reify(npm, agent, env, "initial-reification", ["install", "--save-exact", ...local.map(pack => pack.path)]);
   return local[0].path;
+}
+
+export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs }) {
+  console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
+  if (!hosted || !passed || stageName !== "full" || activeRpcMs?.samples !== 12) return;
+  const { median, max } = activeRpcMs;
+  if (Number.isFinite(median) && Number.isFinite(max) && median >= 0 && max >= median && max < 1e12) {
+    console.log(`PI_EMBEDDED_RPC\t12\t${median.toFixed(3)}\t${max.toFixed(3)}\tms`);
+  }
+}
+
+async function runEmbedded(root, npm, packs, options) {
+  const { createServer } = await import("node:http");
+  const { createHash } = await import("node:crypto");
+  const agent = join(root, "agent");
+  const project = join(root, "project");
+  mkdirSync(project, { recursive: true });
+  const sdk = join(process.cwd(), "node_modules", "@earendil-works", "pi-coding-agent");
+  const piManifest = json(join(sdk, "package.json"));
+  const pi = realpathSync(join(sdk, typeof piManifest.bin === "string" ? piManifest.bin : piManifest.bin.pi));
+  const env = { ...process.env, PI_CODING_AGENT_DIR: agent, NODE_DISABLE_COMPILE_CACHE: "1" };
+  delete env.PI_SUBAGENT_PREFLIGHT;
+  delete env.PI_OFFLINE;
+  const name = "pi-better-harness", server = "pi-better-server";
+  const windows = process.platform === "win32";
+  const helper = join(process.cwd(), "test/support/installed-embedded-stages.mjs");
+  const { embeddedInvocation, requireTargetedPasses, verifyCaptureSource } = await import(pathToFileURL(helper).href);
+  const { stage: stageName, hosted, driverMs } = embeddedInvocation(options);
+  const { nextPacks, evidence, approval, approvalSha256 } = options;
+  const { protectedPipe, stageSource, stageSourceSha256, attempt } = options;
+  delete env.PI_EMBEDDED_PROTECTED_PIPE;
+  delete env.PI_EMBEDDED_CAPTURE_ATTEMPT;
+  delete env.PI_EMBEDDED_CAPTURE_SOURCE_SHA256;
+  if (protectedPipe) env.PI_EMBEDDED_PROTECTED_PIPE = "1";
+  const updateNeeded = stageName !== "worker-readiness";
+  const digestFile = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+  const witness = paths => Object.fromEntries([...paths].sort().map(path => [basename(path), digestFile(path)]));
+  const candidateManifest = { a: witness(packs), b: nextPacks ? witness(nextPacks) : null, pi: piManifest.version, node: process.version,
+    fixture: [fileURLToPath(import.meta.url), helper, ...["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts",
+      "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"].map(name => join(process.cwd(), "test", name))].map(digestFile) };
+  const sourceArgs = [stageSource, stageSourceSha256, attempt];
+  if (sourceArgs.some(value => value !== undefined)) assert.ok(protectedPipe && !hosted && stageName !== "full" && sourceArgs.every(Boolean),
+    "Bound stage capture requires a protected pipe, original source and attempt");
+  if (protectedPipe && !hosted && stageName !== "full") assert.ok(sourceArgs.every(Boolean), "Protected targeted stage requires the matching controller binding");
+  if (stageSource) verifyCaptureSource(stageSource, stageSourceSha256, attempt, stageName, candidateManifest);
+  if (!hosted && stageName === "full") requireTargetedPasses(candidateManifest, approval, approvalSha256);
+  if (!windows) for (const directory of ["home", "tmp"]) mkdirSync(join(root, directory), { mode: 0o700 });
+  const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+  const nextVersion = "999.0.0-windows-embedded";
+  // npm can satisfy a tarball by integrity from a previous local fixture run.
+  const updateFixture = randomUUID();
+  const artifacts = [];
+  const candidate = {}, next = {}, serverIdentities = {}, integrity = {}, goalArchives = {};
+  const components = ["pi-better-background-tasks", "pi-better-subagents"];
+  const goal = "pi-better-goal";
+  const dependencies = [...components, goal];
+  const packsFor = (files, packageName) => files.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
+  const harnessManifest = files => {
+    const matches = packsFor(files, name);
+    assert.equal(matches.length, 1, `Expected one exact tarball for ${name}`);
+    return JSON.parse(execFileSync(tar, ["-xOf", matches[0], "package/package.json"], { windowsHide: true, timeout: 30000 }));
+  };
+  const harnessA = harnessManifest(packs);
+  const harnessB = nextPacks ? harnessManifest(nextPacks) : harnessA;
+  const bundled = (harness, component) => harness.bundledDependencies?.includes(component);
+  const external = harness => dependencies.filter(component =>
+    (component !== goal || harness.dependencies?.[goal] !== undefined) && !bundled(harness, component));
+  const externalA = external(harnessA);
+  const externalB = external(harnessB);
+  if (harnessA.dependencies?.[goal] !== undefined) assert.ok(harnessB.dependencies?.[goal], "B Harness lost its Goal pin");
+  function record(file, manifest, directory) {
+    const bytes = readFileSync(file);
+    const digest = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+    integrity[`${manifest.name}@${manifest.version}`] = digest;
+    const tarball = `/${manifest.name}/-/${basename(file)}`;
+    if (manifest.name === goal) goalArchives[manifest.version] = { tarball, permissionSha256: digestFile(join(directory, "src", "permission-hold.ts")) };
+    artifacts.push({ manifest, bytes, digest, path: tarball });
+  }
+  for (const packageName of [server, ...dependencies.filter(component => externalA.includes(component) || externalB.includes(component)), name]) {
+    const needsA = !dependencies.includes(packageName) || externalA.includes(packageName);
+    const needsB = !dependencies.includes(packageName) || externalB.includes(packageName);
+    const stage = join(root, `pack-${packageName}`);
+    const manifestPath = join(stage, "package.json");
+    let original;
+    if (needsA) {
+      const matches = packsFor(packs, packageName);
+      assert.equal(matches.length, 1, `Expected one exact A tarball for ${packageName}`);
+      mkdirSync(stage);
+      execFileSync(tar, ["-xf", matches[0], "--strip-components=1", "-C", stage], { windowsHide: true, timeout: 30000 });
+      original = json(manifestPath);
+      assert.equal(original.name, packageName);
+      if (dependencies.includes(packageName)) assert.equal(original.version, harnessA.dependencies?.[packageName], `A Harness pin for ${packageName}`);
+      if (packageName === name || components.includes(packageName)) {
+        assert.equal(original.dependencies?.[server], candidate[server], `A ${packageName} pin for ${server}`);
+      }
+      record(matches[0], original, stage);
+      candidate[packageName] = original.version;
+      if (packageName === server) serverIdentities[original.version] = digestFile(join(stage, "src", "version.ts"));
+    }
+    if (!needsB) continue;
+    if (nextPacks) {
+      const replacements = packsFor(nextPacks, packageName);
+      assert.equal(replacements.length, 1, `Expected one exact B tarball for ${packageName}`);
+      const replacement = join(root, `next-${packageName}`);
+      mkdirSync(replacement);
+      execFileSync(tar, ["-xf", replacements[0], "--strip-components=1", "-C", replacement], { windowsHide: true, timeout: 30000 });
+      const manifest = json(join(replacement, "package.json"));
+      assert.equal(manifest.name, packageName);
+      if (packageName === server || packageName === name) assert.notEqual(manifest.version, original.version, `B must identify a distinct ${packageName} release`);
+      else {
+        assert.equal(manifest.version, harnessB.dependencies?.[packageName], `B Harness pin for ${packageName}`);
+        if (manifest.version === original?.version) assert.deepEqual(readFileSync(replacements[0]), artifacts.find(item => item.manifest === original).bytes,
+          `Same-version ${packageName} must have identical bytes`);
+      }
+      next[packageName] = manifest.version;
+      if (packageName === server) serverIdentities[manifest.version] = digestFile(join(replacement, "src", "version.ts"));
+      if (packageName === name || components.includes(packageName)) assert.equal(manifest.dependencies?.[server], next[server], `B ${packageName} pin for ${server}`);
+      if (packageName === goal) digestFile(join(replacement, "src", "permission-hold.ts"));
+      if (updateNeeded && manifest.version !== original?.version) record(replacements[0], manifest, replacement);
+      continue;
+    }
+    if (!updateNeeded) continue;
+    next[packageName] = nextVersion;
+    const manifest = { ...original, version: nextVersion, dependencies: { ...original.dependencies }, updateFixture };
+    if (packageName === server) {
+      const source = join(stage, "src", "version.ts");
+      serverIdentities[original.version] = digestFile(source);
+      const before = readFileSync(source, "utf8");
+      const after = before.replace(JSON.stringify(original.version), JSON.stringify(nextVersion));
+      assert.notEqual(after, before, "Server version source did not match the candidate manifest");
+      writeFileSync(source, after);
+      serverIdentities[nextVersion] = digestFile(source);
+    } else if (packageName !== goal) {
+      manifest.dependencies[server] = nextVersion;
+    }
+    if (packageName === name) {
+      if (externalB.includes(goal)) manifest.dependencies[goal] = nextVersion;
+      for (const component of components) {
+        manifest.dependencies[component] = nextVersion;
+        if (!bundled(harnessA, component)) continue;
+        const file = join(stage, "node_modules", component, "package.json");
+        const inner = json(file);
+        assert.equal(inner.dependencies[server], candidate[server]);
+        inner.version = nextVersion;
+        inner.dependencies[server] = nextVersion;
+        writeFileSync(file, JSON.stringify(inner));
+      }
+    }
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    execFileSync(process.execPath, [npm, "pack", "--quiet", "--ignore-scripts", "--pack-destination", root], {
+      cwd: stage, env: { ...env, npm_config_cache: join(root, "pack-cache") }, windowsHide: true, stdio: "inherit", timeout: 60000,
+    });
+    record(join(root, `${packageName}-${nextVersion}.tgz`), manifest, stage);
+  }
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
+    candidate, next, serverIdentities, integrity, goalArchives, scenario: stageName, candidateManifest, approvalSha256 }));
+  const npmRoot = join(agent, "npm");
+  mkdirSync(npmRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(join(npmRoot, "package.json"), '{"private":true}');
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${name}`], npmCommand: [process.execPath, npm] }), { mode: 0o600 });
+  const updateMarker = join(root, "latest");
+  const fetched = new Set();
+  const registry = createServer((req, res) => {
+    const packageName = req.url.slice(1);
+    const item = artifacts.find(artifact => artifact.path === req.url);
+    if (artifacts.some(artifact => artifact.manifest.name === packageName)) {
+      const base = `http://127.0.0.1:${registry.address().port}`;
+      const versions = Object.fromEntries(artifacts.filter(({ manifest }) => manifest.name === packageName)
+        .map(({ manifest, digest, path }) => [manifest.version, { ...manifest, dist: { integrity: digest, tarball: base + path } }]));
+      res.setHeader("content-type", "application/json");
+      res.setHeader("cache-control", "no-store");
+      const latest = existsSync(updateMarker) ? next : candidate;
+      res.end(JSON.stringify({ name: packageName,
+        "dist-tags": { latest: latest[packageName] ?? candidate[packageName] ?? next[packageName] }, versions }));
+    } else if (item) {
+      fetched.add(item.path);
+      res.end(item.bytes);
+    } else if (new URL(req.url, "http://127.0.0.1").pathname.split("/")[1] === goal) {
+      res.writeHead(404).end();
+    } else {
+      res.writeHead(307, { location: `https://registry.npmjs.org${req.url}` }).end();
+    }
+  });
+  await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${registry.address().port}`;
+  async function runChild(stage, args, directory, childEnv, timeout) {
+    const started = performance.now();
+    const child = spawn(process.execPath, args, { cwd: directory, env: childEnv, stdio: "inherit", windowsHide: true });
+    let watchdogFired = false;
+    const timer = setTimeout(() => {
+      watchdogFired = true;
+      if (windows && stage === "Installed Embedded driver") {
+        for (const marker of ["embedded-A.executions.abort", "final-background.executions.abort"]) {
+          try { writeFileSync(join(root, marker), ""); } catch { /* The process-tree watchdog still applies. */ }
+        }
+        if (child.pid) {
+          try {
+            execFileSync(join(process.env.SystemRoot, "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"],
+              { windowsHide: true, stdio: "ignore", timeout: 10000 });
+          } catch { /* Fall back to the retained Node child handle. */ }
+        }
+      }
+      const killSent = child.kill("SIGTERM");
+      console.error(JSON.stringify({ check: "installed-embedded-child", event: "watchdog-fired", stage,
+        pid: child.pid, timeoutMs: timeout, elapsedMs: Math.round(performance.now() - started), signal: "SIGTERM", killSent }));
+    }, timeout);
+    try {
+      const [code, signal] = await once(child, "exit");
+      console.log(JSON.stringify({ check: "installed-embedded-child", event: "exit", stage, pid: child.pid,
+        code, signal, watchdogFired, elapsedMs: Math.round(performance.now() - started) }));
+      assert.ok(!watchdogFired && code === 0, `${stage} ${watchdogFired ? "watchdog expired" : `exited (${code ?? signal})`}`);
+    } finally { clearTimeout(timer); }
+  }
+  let passed = false, activeRpcMs;
+  try {
+    const installEnv = { ...env, npm_config_registry: baseUrl };
+    await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions], npmRoot, installEnv, 120000);
+    const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
+    const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
+    await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
+      project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false", ...(stageSource && {
+        PI_EMBEDDED_CAPTURE_ATTEMPT: attempt, PI_EMBEDDED_CAPTURE_SOURCE_SHA256: stageSourceSha256 }) }, driverMs);
+    for (const pkg of hosted ? [name, server, ...externalB] : []) {
+      const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
+      assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
+    }
+    const completed = json(join(root, "embedded.json"));
+    assert.ok(completed.stage === "done" && completed.verified === true && !completed.firstFailure && !completed.cleanupFailure,
+      "Installed Embedded driver did not record a clean pass");
+    activeRpcMs = completed.activeRpcMs;
+    passed = true;
+  } finally {
+    try {
+      if (!passed) {
+        const progress = join(root, "embedded-progress.jsonl");
+        if (existsSync(progress)) {
+          const fd = openSync(progress, "r");
+          try {
+            const size = fstatSync(fd).size;
+            const tail = Buffer.alloc(Math.min(size, 16384));
+            const start = size - tail.length;
+            const bytes = readSync(fd, tail, 0, tail.length, start);
+            const text = tail.toString("utf8", 0, bytes);
+            console.error(text.slice(start ? text.indexOf("\n") + 1 : 0));
+          } finally { closeSync(fd); }
+        }
+      }
+      const report = join(root, "embedded.json");
+      if (windows && evidence) {
+        const result = existsSync(report) ? json(report) : { stage: "driver", firstFailure: { stage: "driver" } };
+        writeFileSync(join(evidence, `${stageName}.json`), JSON.stringify({ ...result, scenario: stageName, candidate: candidateManifest,
+          verified: passed && result.verified, registryTarballsFetched: [...fetched].sort() }, null, 2), { flag: "wx" });
+      }
+      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs });
+      else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
+    } catch (error) {
+      console.error("Failed to retain installed Embedded evidence:", error.message);
+      if (evidence) process.exitCode = 1;
+    } finally {
+      registry.closeAllConnections();
+      await new Promise(resolve => registry.close(resolve));
+    }
+  }
 }
 
 async function run(agent, npm, packs) {
@@ -244,28 +550,26 @@ async function run(agent, npm, packs) {
   const pi = join(cwd, "node_modules", "@earendil-works", "pi-coding-agent");
   const bin = json(join(pi, "package.json")).bin;
   const piEntry = realpathSync(join(pi, typeof bin === "string" ? bin : bin.pi));
+  const diagnostic = env.PI_FIXTURE_WINDOWS_STARTUP_TIMING === "1" ? await import("./windows-startup-timing.mjs") : undefined;
   delete env.PI_SUBAGENT_PREFLIGHT;
   const owner = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), piEntry,
     "--mode", "rpc", "--no-extensions", "--extension", fixture], {
     cwd: agent, env, windowsHide: true, stdio: ["pipe", "inherit", "inherit", "ipc"],
   });
   const ownerExit = once(owner, "exit");
-  async function message(action) {
-    const response = once(owner, "message", { signal: AbortSignal.timeout(60000) });
-    if (action) owner.send(action);
-    const [data] = await Promise.race([response, ownerExit.then(([code, signal]) => {
-      throw new Error(`Foreground Pi exited before ${action ?? "generation selection"} (${code ?? signal})`);
-    })]);
-    assert.ok(!data.error, data.error);
-    return data;
-  }
+  const message = action => generationOwnerMessage(owner, ownerExit, agent, action);
   const selectArgs = ["--import", "tsx", fixture, "--select", agent];
   const sweep = () => JSON.parse(invoke(selectArgs));
   const release = name => writeFileSync(join(agent, name), "release");
   let interrupted;
   let firstFailure;
   try {
-    const a = await message();
+    const selectionStarted = diagnostic && performance.now();
+    let a;
+    try { a = await message(); }
+    finally {
+      diagnostic?.recordStartupInput(join(npmRoot, "node_modules", ".package-lock.json"), Math.round(performance.now() - selectionStarted), a ? "received" : "failed");
+    }
     assert.equal(a.pid, owner.pid);
     assert.equal(a.node, process.execPath);
     const { stale, unrelated } = await message("stale");
@@ -300,7 +604,9 @@ async function run(agent, npm, packs) {
     // Stop real npm after reification replaced the package, before it can commit
     // the hidden installed lock. The preload is confined to this one fixture npm.
     const barrier = join(agent, "npm-before-hidden-lock"), preload = join(agent, "pause-npm.cjs");
+    const preloadStarted = join(agent, "npm-preload-started"), logs = join(agent, "npm-timings", "interrupted-rollback");
     writeFileSync(preload, `const fs = require('node:fs/promises');
+require('node:fs').writeFileSync(${JSON.stringify(preloadStarted)}, 'ready');
 const write = fs.writeFile;
 fs.writeFile = async function (path, ...args) {
   if (String(path).endsWith('/.package-lock.json') || String(path).endsWith('\\\\.package-lock.json')) {
@@ -309,17 +615,23 @@ fs.writeFile = async function (path, ...args) {
   }
   return write.call(this, path, ...args);
 };`);
-    interrupted = spawn(process.execPath, ["--require", preload, npm, "install", "--prefix", npmRoot, "--save-exact", ...npmOptions, old], {
+    const interruptStarted = performance.now();
+    interrupted = spawn(process.execPath, ["--require", preload, npm, "install", "--prefix", npmRoot, "--save-exact", ...npmOptions, "--timing", `--logs-dir=${logs}`, old], {
       cwd: npmRoot, env, stdio: "inherit", windowsHide: true,
     });
     const interruptedExit = once(interrupted, "exit");
     // The exit promise is also awaited after the deliberate interruption. Race
     // it here so an npm start or reification error is visible before the deadline.
-    await Promise.race([
-      eventually(() => existsSync(barrier) || interrupted.exitCode !== null || interrupted.signalCode !== null,
-        "npm did not reach the hidden-lock commit barrier", 45000),
-      interruptedExit.then(([code, signal]) => { throw new Error(`npm exited before the hidden-lock commit barrier (${code ?? signal})`); }),
-    ]);
+    try {
+      await Promise.race([
+        eventually(() => existsSync(barrier) || interrupted.exitCode !== null || interrupted.signalCode !== null,
+          "npm did not reach the hidden-lock commit barrier", 45000),
+        interruptedExit.then(([code, signal]) => { throw new Error(`npm exited before the hidden-lock commit barrier (${code ?? signal})`); }),
+      ]);
+    } finally {
+      reportNpmTiming(logs, interruptStarted, { stage: "interrupted-rollback", preloadStarted: existsSync(preloadStarted),
+        barrierReached: existsSync(barrier), code: interrupted.exitCode, signal: interrupted.signalCode });
+    }
     assert.ok(existsSync(barrier) && interrupted.exitCode === null && interrupted.signalCode === null,
       `npm exited before the hidden-lock commit barrier (${interrupted.exitCode ?? interrupted.signalCode})`);
     assert.equal(json(join(installed, "package.json")).version, aVersion, "Rollback had not reified before interruption");
@@ -375,3 +687,23 @@ fs.writeFile = async function (path, ...args) {
 if (process.argv[2] === "--select") await select(resolve(process.argv[3]));
 if (process.argv[2] === "--install-generation-a") installGenerationA(resolve(process.argv[3]), process.argv[4], process.argv.slice(5), process.env);
 if (process.argv[2] === "--generation-test") await run(resolve(process.argv[3]), process.argv[4], process.argv.slice(5));
+if (process.argv[2] === "--embedded-test") {
+  const args = process.argv.slice(5);
+  const supported = new Set(["--stage", "--evidence", "--next-packs", "--approval", "--approval-sha256", "--stage-source", "--stage-source-sha256", "--attempt"]);
+  const flags = new Map();
+  for (const arg of args.filter(arg => arg.startsWith("--"))) {
+    if (arg === "--protected-pipe") continue;
+    const separator = arg.indexOf("=");
+    const name = arg.slice(0, separator);
+    assert.ok(separator > 0 && supported.has(name) && !flags.has(name) && arg.length > separator + 1, "Invalid Embedded fixture option");
+    flags.set(name, arg.slice(separator + 1));
+  }
+  const replacement = flags.get("--next-packs");
+  await runEmbedded(resolve(process.argv[3]), process.argv[4], args.filter(arg => !arg.startsWith("--")), {
+    scenario: flags.get("--stage"), evidence: flags.get("--evidence"),
+    approval: flags.get("--approval"), approvalSha256: flags.get("--approval-sha256"),
+    protectedPipe: args.includes("--protected-pipe"), stageSource: flags.get("--stage-source"),
+    stageSourceSha256: flags.get("--stage-source-sha256"), attempt: flags.get("--attempt"),
+    nextPacks: replacement && readdirSync(replacement).filter(name => name.endsWith(".tgz")).map(name => join(replacement, name)),
+  });
+}

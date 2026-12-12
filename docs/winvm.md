@@ -20,9 +20,13 @@ Grant the following actions within the verification account. Scope resource-leve
 | STS | `GetCallerIdentity` |
 | VPC | `DescribeVpcs`, `DescribeSubnets`, `DescribeRouteTables`, `DescribeSecurityGroupPolicies`, and `DescribeAddresses` for instance-bound egress. The regional APIs can require the legacy CAM actions `cvm:DescribeSecurityGroupPolicys` and `cvm:DescribeAddresses`. |
 | CVM | `DescribeImages`, `InquiryPriceRunInstances`, `RunInstances` with tags at launch and CAM payment permission `finance:trade`, `DescribeInstances`, `DescribeInstancesActionTimer`, `TerminateInstances` |
-| TAT | Grant `DescribeAutomationAgentStatus` and `RunCommand` on the tagged CVMs. Polling also needs `DescribeInvocationTasks` on the regional TAT `command/*` resource. |
+| TAT | Grant `RunCommand` and `DescribeInvocationTasks` for the verification CVM resources. Keep `DescribeAutomationAgentStatus` with the read-only queries if CAM requires a wildcard for that action. See the resource forms below. |
 | CBS | `DescribeDisks` uses the CAM action `cvm:DescribeDisks`. |
-| COS | Read the bucket ACL, policy, versioning and lifecycle. Allow listing restricted to `winvm/` and GetObject, PutObject and DeleteObject under that prefix. |
+| COS | Read the bucket ACL, policy, versioning and lifecycle on the test bucket. Give `GetBucket` a prefix condition. Give `GetObject`, `PutObject` and `DeleteObject` access to objects under `winvm/`. |
+
+For TAT on an allocated VM, scope `tat:RunCommand` to `qcs::cvm:<region>:uin/<account>:instance/<instance-id>`. Grant `tat:DescribeInvocationTasks` on that same instance resource and `qcs::tat:<region>:uin/<account>:command/*`. The CLI runs an unsaved command and polls with both the exact `instance-id` and `invocation-id`. A polling request with only `invocation-id` can require `instance/*` in CAM. If one identity must allocate and bootstrap a VM before its ID is known, scope the instance grants to the dedicated region and verification tag where CAM supports that condition. The CLI still checks instance ownership and the provider-side termination timer. `RunInstances` also needs `qcs::cvm:<region>:uin/<account>:systemdisk/*` for the new system disk, alongside the approved VPC, subnet, security group, and image.
+
+For COS, use `qcs::cos:<region>:uid/<account>:<bucket-with-appid>` for bucket actions and `qcs::cos:<region>:uid/<account>:<bucket-with-appid>/winvm/*` for object actions. On the bucket-level `cos:GetBucket` grant, use `{"string_like":{"cos:prefix":["winvm%2F*"]}}`. The SDK sends the session prefix as `prefix=winvm%2F<session-id>%2F`. Keep the literal `winvm/` in the lifecycle rule and object resource. When granting access for one known session, the listing condition can use the exact encoded value `winvm%2F<session-id>%2F`, with object access limited to `/winvm/<session-id>/*`.
 
 Create `.winvm/config.json` at the worktree root. Replace the example identifiers with the approved account UIN and test resources.
 

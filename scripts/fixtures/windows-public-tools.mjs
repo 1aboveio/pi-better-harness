@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, watch, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { continuationModels, startContinuationModel } from "./subagent-offline-model.mts";
+import { diagnosticKinds } from "./windows-public-recovery-probe.mjs";
+import { corporateTimeline } from "./windows-corporate-timeline.mjs";
 
 const execute = promisify(execFile);
 const root = process.argv[2], install = process.cwd();
@@ -17,9 +19,13 @@ const agent = join(root, "agent"), workspace = join(root, "project"), session = 
 const recovering = process.argv.includes("--recover");
 const switchingCache = process.argv.includes("--switch-cache");
 const checkFallback = process.argv.includes("--check-fallback");
-mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
-const { defaultSandboxPermissions } = await import(pathToFileURL(installed.resolve("pi-better-sandbox/permissions.ts")));
-const permissions = defaultSandboxPermissions();
+const timelineMode = process.argv.find(flag => flag.startsWith("--corporate-timeline="))?.split("=")[1];
+const record = corporateTimeline("public-tools-" + timelineMode, Boolean(timelineMode));
+const permissions = await record("fresh-prepare", async () => {
+  mkdirSync(agent, { recursive: true }); mkdirSync(workspace, { recursive: true });
+  const { defaultSandboxPermissions } = await import(pathToFileURL(installed.resolve("pi-better-sandbox/permissions.ts")));
+  return defaultSandboxPermissions();
+});
 const sandboxBaselineRun = process.argv.includes("--sandbox-baseline");
 function savePermissions() {
   const settings = { piBetterHarness: { sandboxPermissions: { version: 1, permissions } } };
@@ -27,7 +33,7 @@ function savePermissions() {
   writeFileSync(join(agent, "settings.json"), JSON.stringify(settings));
 }
 if (!recovering) savePermissions();
-const model = await startContinuationModel(workspace);
+const model = await record("fresh-model", () => startContinuationModel(workspace));
 writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(model.baseUrl)));
 const sdk = join(install, "node_modules/@earendil-works/pi-coding-agent");
 const cli = join(sdk, JSON.parse(readFileSync(join(sdk, "package.json"))).bin.pi);
@@ -39,11 +45,68 @@ const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DAEMON_IDLE_
 delete env.PI_SERVER_RUNTIME_IDLE_MS;
 if (recovering && !switchingCache) env.PI_OFFLINE = "1";
 else delete env.PI_OFFLINE;
-async function call(name, args, gitBash = false) {
+
+function watchOfflineOwner() {
+  const server = join(agent, "server"), owner = join(server, "daemon-owner"), log = join(server, "daemon.log");
+  let before;
+  try { before = lstatSync(log, { throwIfNoEntry: false }); } catch { /* The log is optional evidence. */ }
+  const observations = [];
+  function sample(phase) {
+    observations.push({ phase, at: Date.now(), present: existsSync(owner) });
+  }
+  sample("before-foreground");
+  let watcher, watchError;
+  try {
+    watcher = watch(server, { persistent: false }, (_event, name) => {
+      if ((name === null || name === "daemon-owner") && observations.length < 16) sample("filesystem-event");
+    });
+    watcher.on("error", error => { watchError = error.code; });
+  } catch (error) { watchError = error.code; }
+  return failed => {
+    watcher?.close();
+    if (!failed) return;
+    sample("after-foreground");
+    let logTail;
+    try {
+      if (!lstatSync(log).isFile()) throw Object.assign(new Error("Expected a regular daemon log"), { code: "NOT_REGULAR" });
+      const fd = openSync(log, "r");
+      try {
+        const stat = fstatSync(fd);
+        const previousSize = before?.ino === stat.ino && before.size <= stat.size ? before.size : 0;
+        const addedBytes = stat.size - previousSize;
+        const bytes = Buffer.alloc(Math.min(addedBytes, 4096));
+        const count = readSync(fd, bytes, 0, bytes.length, stat.size - bytes.length);
+        logTail = { addedBytes, inspectedBytes: count, kinds: diagnosticKinds(bytes.subarray(0, count).toString()) };
+      } finally { closeSync(fd); }
+    } catch (error) { logTail = { error: error.code }; }
+    console.error(JSON.stringify({ check: "windows-offline-daemon-owner", observations, watchError, logTail }));
+  };
+}
+
+function daemonTail(note) {
+  if (!timelineMode) return;
+  let fd;
+  try {
+    fd = openSync(join(agent, "server", "daemon.log"), "r");
+    const size = fstatSync(fd).size;
+    const bytes = Buffer.alloc(Math.min(size, 900));
+    const count = readSync(fd, bytes, 0, bytes.length, size - bytes.length);
+    note(bytes.subarray(0, count).toString());
+  } catch (error) { note(error.code); }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+function call(name, args, gitBash = false) {
+  return record("tool-" + name, note => callTool(name, args, gitBash, note), "tool-result");
+}
+
+async function callTool(name, args, gitBash, note) {
   const message = gitBash ? "spawn one subagent and report its run id" : name + " " + randomUUID();
   writeFileSync(join(workspace, "tool-call-" + hash(message) + ".json"), JSON.stringify({ id: randomUUID(), name, arguments: args }));
+  const observeRecovery = name === "subagent_result" && recovering && !switchingCache && !checkFallback;
   const argv = ["--no-extensions", "--no-skills", "--session", session,
     ...["sandbox", "background-tasks", "subagents"].flatMap(extension => ["--extension", join(harness, "extensions", extension, "index.ts")]),
+    ...(observeRecovery ? ["--extension", join(install, "windows-public-recovery-probe.mjs")] : []),
     "--tools", "read," + name, "--model", "test/model", "--mode", "json", "-p", message];
   const bash = gitBash && process.platform === "win32";
   let binary = process.execPath;
@@ -53,6 +116,7 @@ async function call(name, args, gitBash = false) {
     assert.ok(binary && existsSync(binary), "Git Bash is required for the headless pi invocation.");
   }
   const argsForCli = bash ? ["--noprofile", "--norc", "-c", 'exec pi "$@"', "pi", ...argv] : [cli, ...argv];
+  const finishOwnerWatch = observeRecovery ? watchOfflineOwner() : undefined;
   const child = execute(binary, argsForCli, {
     env, cwd: workspace, windowsHide: true,
     timeout: gitBash || (sandboxBaselineRun && name === "bg_task_spawn") ? 420000 : 120000,
@@ -60,6 +124,8 @@ async function call(name, args, gitBash = false) {
   });
   child.child.stdin.end();
   const { stdout, stderr } = await child.catch(error => {
+    daemonTail(note);
+    finishOwnerWatch?.(true);
     const events = (error.stdout ?? "").split(/\r?\n/).filter(line => line.startsWith("{")).flatMap(line => {
       try { return [JSON.parse(line)]; } catch { return []; }
     });
@@ -71,7 +137,16 @@ async function call(name, args, gitBash = false) {
   });
   const events = stdout.split(/\r?\n/).filter(line => line.startsWith("{")).map(line => JSON.parse(line));
   const event = events.find(entry => entry.type === "tool_execution_end" && entry.toolName === name);
+  finishOwnerWatch?.(!event || event.isError);
+  if (observeRecovery && (!event || event.isError)) {
+    const decision = stderr.split(/\r?\n/).find(line => line.startsWith('{"check":"windows-offline-startup-decision",'));
+    console.error(decision ?? JSON.stringify({ check: "windows-offline-startup-decision", observed: false }));
+  }
   assert.ok(event, name + " did not return a tool result: " + stderr + stdout.slice(-4000));
+  if (event.isError) {
+    note(output(event));
+    daemonTail(note);
+  }
   console.log(name, JSON.stringify(event.result).slice(0, 1500));
   return event;
 }
@@ -94,12 +169,17 @@ async function recover(name, args, text) {
         console.error(evidence.slice(-12).join("\n"));
       } catch (error) { console.error("Unable to read daemon watchdog evidence", error.message); }
     }
-    assert.ok(!event.isError, body);
-    if (name === "subagent_result") assert.doesNotMatch(body, /Outcome r\d+: failed| · failed · /i);
+    const assertion = name === "subagent_result" ? "assert-result" : "assert-background-log";
+    record(assertion, () => {
+      assert.ok(!event.isError, body);
+      if (name === "subagent_result") assert.doesNotMatch(body, /Outcome r\d+: failed| · failed · /i);
+    }, "completed-result");
     if (body.includes(text) && (name !== "subagent_result" || /Outcome r\d+: complete| · completed · /i.test(body))) return;
     await delay(500);
   } while (Date.now() < deadline);
-  throw new Error(name + " did not return " + text);
+  record(name === "subagent_result" ? "assert-result" : "assert-background-log", () => {
+    throw new Error(name + " did not return " + text);
+  }, "completed-result");
 }
 async function sandboxBaseline() {
   assert.equal(process.platform, "win32");
@@ -172,15 +252,25 @@ try {
         assert.ok(!existsSync(owner), "expected a second cold start");
       }
       const cli = join(dirname(installed.resolve(name + "/package.json")), "runtime-client/src/runtime/status-cli.mjs");
-      const status = await execute(process.execPath, [cli, "--start"], { cwd: workspace, env, windowsHide: true, timeout: 420000 })
-        .catch(error => { console.error(name, error.stderr); throw error; });
-      const identity = JSON.parse(status.stdout);
-      assert.equal(identity.agentDir, agent);
-      assert.ok(identity.instanceId);
-      if (checkFallback) {
-        const message = "PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache " + join(env.LOCALAPPDATA, "PiBetter", "managed-runtime");
-        assert.equal(status.stderr.includes(message), !instance, status.stderr);
-      } else if (instance) assert.equal(identity.instanceId, instance);
+      const component = name === "pi-better-subagents" ? "subagents" : "background";
+      const status = await record("managed-startup-" + component, note => {
+        const child = execute(process.execPath, [cli, "--start"], { cwd: workspace, env, windowsHide: true, timeout: 420000 });
+        if (timelineMode) {
+          let observations = 0;
+          child.child.stderr.on("data", bytes => { if (observations++ < 8) note(String(bytes).slice(-900)); });
+        }
+        return child.catch(error => { daemonTail(note); console.error(name, error.stderr); throw error; });
+      });
+      const identity = record("managed-identity-" + component, () => {
+        const value = JSON.parse(status.stdout);
+        assert.equal(value.agentDir, agent, "canonical agent root differs");
+        assert.ok(value.instanceId);
+        if (checkFallback) {
+          const message = "PI_SERVER_RUNTIME_ROOT was unavailable. Using runtime cache " + join(env.LOCALAPPDATA, "PiBetter", "managed-runtime");
+          assert.equal(status.stderr.includes(message), !instance, status.stderr);
+        } else if (instance) assert.equal(value.instanceId, instance);
+        return value;
+      }, instance ? "same-managed-instance" : "matching-agent-directory");
       instance = identity.instanceId;
       console.log(name, "runtime status", status.stdout.slice(0, 500));
     }
@@ -201,20 +291,22 @@ try {
       arguments: { status: "complete", reason: result, evidence: [{ path: evidence, explanation: result }] },
     }));
     const started = await call("subagent_spawn", { prompt, model: "test/model", tools: "read", callback: false }, true);
-    assert.ok(!started.isError && started.result.details?.runId, output(started));
+    record("assert-spawn", () => assert.ok(!started.isError && started.result.details?.runId, output(started)), "launch-id");
     // call() has observed the foreground process exit. Only now may its child complete.
     writeFileSync(join(workspace, "release-" + hash(prompt)), "");
     await recover("subagent_result", { id: started.result.details.runId, all: true }, result);
     const slow = "Wait " + randomUUID();
     control(slow, { sleepMs: 90000 });
     const second = await call("subagent_spawn", { prompt: slow, model: "test/model", tools: "read", callback: false });
-    assert.ok(!second.isError && second.result.details?.runId, output(second));
+    record("assert-long-spawn", () => assert.ok(!second.isError && second.result.details?.runId, output(second)), "launch-id");
     const deadline = Date.now() + 45000;
-    while (!existsSync(join(workspace, "request-" + hash(slow) + ".json"))) {
-      assert.ok(Date.now() < deadline, "second worker never reached the model");
-      await delay(100);
-    }
-    if (process.platform === "win32") {
+    await record("assert-worker-model", async () => {
+      while (!existsSync(join(workspace, "request-" + hash(slow) + ".json"))) {
+        assert.ok(Date.now() < deadline, "second worker never reached the model");
+        await delay(100);
+      }
+    });
+    if (process.platform === "win32") await record("fresh-windows-console", async () => {
       const ownerPid = kind => {
         const lock = join(agent, "server", kind + "-owner");
         const records = readdirSync(lock);
@@ -230,24 +322,26 @@ try {
       if (desktop.inputDesktop) assert.ok(desktop.control.visible);
       else assert.ok(process.argv.includes("--batch-session") && desktop.session === 0);
       console.log("Managed guardian and daemon window observation", desktop);
-    }
+    }, "console-hidden");
     const stopped = await call("subagent_stop", { id: second.result.details.runId });
-    assert.ok(!stopped.isError && /stop|cancel/i.test(output(stopped)), output(stopped));
+    record("assert-stop", () => assert.ok(!stopped.isError && /stop|cancel/i.test(output(stopped)), output(stopped)), "stopped-or-cancelled");
     const bg = await call("bg_task_spawn", { shell: false, argv: [process.execPath, "-e", `console.log(${JSON.stringify(result)})`] });
     const task = bg.result.details?.id;
-    assert.ok(!bg.isError && task, output(bg));
+    record("assert-background", () => assert.ok(!bg.isError && task, output(bg)), "launch-id");
     await recover("bg_task_log", { id: task }, result);
-    if (process.platform === "win32") {
+    if (process.platform === "win32") await record("fresh-windows-refusal", async () => {
       const refused = await call("subagent_spawn", { prompt: "Check required confinement", tools: "read", sandbox: true, callback: false });
       assert.equal(refused.result.details?.runId, undefined);
       assert.match(output(refused), /sandbox (?:is )?(?:unavailable|unsupported)/i);
       assert.match(output(refused), /win32|windows/i);
-    }
-    writeFileSync(join(root, "receipt.json"), JSON.stringify({ runId: started.result.details.runId, result }));
+    }, "sandbox-refusal");
+    record("fresh-receipt", () => writeFileSync(join(root, "receipt.json"), JSON.stringify({ runId: started.result.details.runId, result })));
     console.log("Fresh foreground processes recovered", result, "and stopped", second.result.details.runId);
   }
 } finally {
-  await model.close();
-  const deadline = Date.now() + 60000;
-  while (existsSync(join(agent, "server/daemon-owner")) && Date.now() < deadline) await delay(500);
+  await record("ordinary-cleanup", async () => {
+    await model.close();
+    const deadline = Date.now() + 60000;
+    while (existsSync(join(agent, "server/daemon-owner")) && Date.now() < deadline) await delay(500);
+  });
 }
