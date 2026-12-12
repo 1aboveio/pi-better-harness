@@ -8,9 +8,7 @@ import test, { after, before } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeMeta as writeTaskMeta } from "../packages/pi-better-background-tasks/src/registry.ts";
 import { writeMeta as writeSubagentMeta } from "../packages/pi-better-subagents/registry.ts";
-import { inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
-import { ensureRuntime } from "../packages/pi-better-subagents/runtime-client/src/runtime/client.mjs";
-import { removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const extensionRoot = resolve(process.env.PI_HARNESS_E2E_PACKAGE_ROOT ?? repoRoot);
@@ -60,10 +58,7 @@ before(async (t) => {
   assertPrivateRegistry();
   assert.ok(hasTmux, "the navigator warmup requires tmux");
   // Prepare the immutable runtime separately from the UI journey's readiness budget.
-  await ensureRuntime({ agentDir });
-  const owner = inspectDaemonOwner(serverDir);
-  assert.equal(owner.status, "live", "fixture runtime must have a verified owner");
-  runtimeOwner = owner.owner;
+  runtimeOwner = await prepareOwnedRuntime(agentDir);
   if (!/\.[cm]?js$/.test(realpathSync(piBin))) {
     t.diagnostic("Import setup skipped for a compiled Pi host; its embedded loader owns compilation.");
     return;

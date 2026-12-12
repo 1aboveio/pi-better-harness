@@ -18,8 +18,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
-import { ensureRuntime } from "../packages/pi-better-subagents/runtime-client/src/runtime/client.mjs";
-import { makeOwnedRuntimeFixture, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const piCli = process.env.PI_NAVIGATOR_STICKY_CLI ?? process.env.PI_NAVIGATOR_CLI ?? join(root, "node_modules", ".bin", "pi");
@@ -152,10 +151,7 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
   };
 
   try {
-    await ensureRuntime({ agentDir: agent });
-    const runtime = inspectDaemonOwner(serverDir);
-    assert.equal(runtime.status, "live", "fixture runtime must have a verified owner");
-    runtimeOwner = runtime.owner;
+    runtimeOwner = await prepareOwnedRuntime(agent);
     const launch = [
       `cd ${quote(root)} && exec env`,
       `PI_CODING_AGENT_DIR=${quote(agent)}`,
