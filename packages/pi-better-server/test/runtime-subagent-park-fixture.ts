@@ -39,8 +39,10 @@ export function testContinuationRecovery(scenario: RecoveryScenario): void {
       // The SDK must launch the successor itself. Prepare only its verified files
       // so downloading Node and installing dependencies cannot consume the reconnect deadline.
       const platform = `${process.platform}-${process.arch}` as RuntimePlatform;
-      await stageLocalRuntime({ artifact: createServerArtifact({ platform }),
-        installRoot: join(root, "agent", "managed-runtime"), signal: t.signal });
+      const installRoot = join(root, "agent", "managed-runtime");
+      const { seedFixtureNodeArchive } = await import(String("../../../scripts/test-support/remove-owned-fixture.mjs"));
+      seedFixtureNodeArchive({ installRoot });
+      await stageLocalRuntime({ artifact: createServerArtifact({ platform }), installRoot, signal: t.signal });
     }, { timeout: 300_000 });
     test("starts the installed successor and releases its idle owners", { timeout: 90000 }, async t => {
       await runScenario(scenario, t, root);

@@ -12,6 +12,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Raise the minimum supported Pi version to 1.0.0. Upgrade Pi before installing this Harness version or its standalone extensions.
+- Agents Settings acceptance now uses the configured Harness CLI for the keyboard reset journey, unless an Agents-specific CLI is set.
+- Restore fullscreen tool-name animation on Pi hosts that cache child rows. The selected tool must be visible for the animation to run.
 - Pin Harness to Goal 0.18.12 so npm replaces the older bundled Goal when updating an existing installation.
 - Install the exact Background Tasks and Subagents versions as npm dependencies of Harness. Harness still loads both extensions by default and keeps running sessions on their original runtime generation across updates.
 

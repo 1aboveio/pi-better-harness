@@ -26,20 +26,18 @@
 //   - the first four tests use the shared real-module harness. Their worker and
 //     Background stack are real; the continuation launcher is injected so the
 //     Background/bridge/wait semantics can be isolated.
-//   - the production `pi -p` journeys load the real Background, Goal and
-//     Subagents extension entry files, let the offline parent model call the
-//     production `subagent_spawn`, and let the production coordinator launch the
-//     continuation CLI. One of them is skipped with the exact launch-wiring
-//     blocker documented at that test; the published-cancel journey is active.
+//   - the production CLI journeys load the real Background, Goal and Subagents
+//     extension entry files, let the offline parent model call `subagent_spawn`,
+//     and exercise the server-owned worker and continuation launches.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, afterEach, test } from "node:test";
-import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const fixtures = join(repoRoot, "scripts", "fixtures", "observed-waits");
@@ -48,29 +46,15 @@ const fixtures = join(repoRoot, "scripts", "fixtures", "observed-waits");
 // preload provides, so no acceptance artifact reaches the machine registry.
 const ownsScratch = !process.env.PI_SCRIPTS_TEST_ISOLATED_TMPDIR;
 const scratchRoot = process.env.PI_SCRIPTS_TEST_ISOLATED_TMPDIR
-    ?? mkdtempSync(join(tmpdir(), "observed-waits-acceptance-tmp-"));
+    ?? realpathSync(mkdtempSync(join(tmpdir(), "observed-waits-acceptance-tmp-")));
 if (ownsScratch) {
     process.env.TMPDIR = scratchRoot;
     process.env.TMP = scratchRoot;
     process.env.TEMP = scratchRoot;
 }
-const ownsDurableRoot = !process.env.PI_SUBAGENT_DURABLE_DIR;
-const durableRoot = process.env.PI_SUBAGENT_DURABLE_DIR ?? join(scratchRoot, "durable-subagents");
+const durableRoot = join(scratchRoot, "durable-subagents");
 process.env.PI_SUBAGENT_DURABLE_DIR = durableRoot;
-
-// The production launcher resolves its child CLI with `which pi`. Point that at
-// the SDK this repository ships (0.82.1), not a globally installed newer Pi, so
-// the acceptance exercises the shipped runtime and its parking boundary.
-const originalPath = process.env.PATH ?? "";
-const sdkEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
-const sdkCli = join(dirname(dirname(sdkEntry)), "dist", "cli.js");
-assert.equal(existsSync(sdkCli), true, `the shipped Pi CLI must exist at ${sdkCli}`);
-const piBinDir = join(scratchRoot, "bin");
-mkdirSync(piBinDir, { recursive: true });
-const piWrapper = join(piBinDir, "pi");
-writeFileSync(piWrapper, `#!/bin/sh\nexec "${process.execPath}" "${sdkCli}" "$@"\n`);
-chmodSync(piWrapper, 0o755);
-process.env.PATH = `${piBinDir}:${originalPath}`;
+process.env.PI_CODING_AGENT_DIR = join(scratchRoot, "agent");
 
 // Loaded AFTER the durable/session root is fixed: the registry reads it at call
 // time, but keeping this dynamic makes standalone runs behave like the suite.
@@ -109,29 +93,41 @@ const PARENT_EXTENSION = join(fixtures, "parent-provider.extension.mjs");
 const PARENT_SESSION = "parent-session-1";
 const BRANCH = "branch-1";
 const runningChildren = new Set();
-const runtimeOwners = new Map();
+/** @type {{ agentDir: string, owner?: import("../packages/pi-better-server/src/daemon-owner.ts").DaemonOwnerIdentity, previousEnv: NodeJS.ProcessEnv } | undefined} */
+let productionRuntime;
 
 afterEach(async () => {
-    for (const [agentDir, owner] of runtimeOwners) {
-        await stopOwnedRuntime(join(agentDir, "server"), owner);
-        removeOwnedFixture(agentDir);
+    try {
+        if (productionRuntime) {
+            const { agentDir, owner } = productionRuntime;
+            await stopOwnedRuntime(join(agentDir, "server"), owner);
+            removeOwnedFixture(agentDir);
+        }
+    } finally {
+        if (productionRuntime) restoreEnv(productionRuntime.previousEnv);
+        productionRuntime = undefined;
+        support.cleanupAll();
+        for (const child of runningChildren) {
+            try { child.kill("SIGKILL"); } catch { /* already gone */ }
+        }
+        runningChildren.clear();
+        delete process.env.PI_ACCEPTANCE_WATCH_MARKER;
     }
-    runtimeOwners.clear();
-    support.cleanupAll();
-    for (const child of runningChildren) {
-        try { child.kill("SIGKILL"); } catch { /* already gone */ }
-    }
-    runningChildren.clear();
-    delete process.env.PI_ACCEPTANCE_WATCH_MARKER;
 });
 
 after(() => {
-    process.env.PATH = originalPath;
-    if (ownsDurableRoot) rmSync(durableRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     if (ownsScratch) rmSync(scratchRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** @param {NodeJS.ProcessEnv} saved */
+function restoreEnv(saved) {
+    for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+    }
+}
 
 function readJson(path) {
     return JSON.parse(readFileSync(path, "utf8"));
@@ -801,17 +797,24 @@ async function callSessionTool(session, name, params = {}) {
  * through the ordinary `toolExtensions` config mapping.
  */
 async function openProductionParent(project) {
-    const agentDir = support.tempDirectory("acceptance-cli-agent");
-    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-    const previousParentTrace = process.env.ACCEPTANCE_PARENT_TRACE;
-    // Background's store and the Subagents config both resolve the agent
-    // directory from the environment, not from createAgentSession's option.
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    runtimeOwners.set(agentDir, await prepareOwnedRuntime(agentDir));
+    const agentDir = makeOwnedRuntimeFixture("ow-agent-");
+    const tmp = join(agentDir, "tmp");
     const parentTrace = join(agentDir, "parent-inventory.json");
-    process.env.ACCEPTANCE_PARENT_TRACE = parentTrace;
-    mkdirSync(join(agentDir, "extensions"), { recursive: true });
-    writeFileSync(join(agentDir, "extensions", "pi-better-subagents-config.json"), JSON.stringify({
+    const fixtureEnv = {
+        TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+        PI_CODING_AGENT_DIR: agentDir,
+        PI_SUBAGENT_DURABLE_DIR: join(agentDir, "subagents"),
+        PI_SERVER_DIR: undefined,
+        PI_OFFLINE: process.env.PI_TEST_RUNTIME_TEMPLATE !== undefined ? "1" : process.env.PI_OFFLINE,
+        ACCEPTANCE_PARENT_TRACE: parentTrace,
+    };
+    const previousEnv = Object.fromEntries(Object.keys(fixtureEnv).map((key) => [key, process.env[key]]));
+    productionRuntime = { agentDir, previousEnv };
+    mkdirSync(tmp);
+    restoreEnv(fixtureEnv);
+    /** @type {import("../packages/pi-better-subagents/config.ts").SubagentConfig} */
+    const subagents = {
+        executionMode: "managed",
         defaultModel: "acceptance-offline/offline",
         defaultTools: "read,bash,acceptance_offline_model",
         maxConcurrent: 1,
@@ -819,7 +822,13 @@ async function openProductionParent(project) {
         toolExtensions: { acceptance_offline_model: OFFLINE_EXTENSION },
         providerExtensions: { "acceptance-offline": OFFLINE_EXTENSION },
         inheritExtensions: false,
-    }, null, 2));
+    };
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: {
+        runtime: { executionMode: "managed" }, subagents,
+    } }, null, 2));
+    // Start the verified release before the production foreground client connects.
+    const owner = await prepareOwnedRuntime(agentDir);
+    productionRuntime.owner = owner;
 
     const settingsManager = SettingsManager.inMemory({
         retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: { enabled: false },
@@ -878,7 +887,10 @@ async function openProductionParent(project) {
     for (const name of ["subagent_spawn", "wait_for_operations", "acknowledge_operation_result", "bg_task_wait_cancel"]) {
         assert.ok(tools.some((tool) => tool.name === name), `${name} is in the real parent inventory`);
     }
-    return { session, agentDir, storePath, errors, previousAgentDir, previousParentTrace, parentTrace };
+    if (process.env.PI_TEST_RUNTIME_TEMPLATE !== undefined) {
+        assert.equal(existsSync(join(agentDir, "managed-runtime")), false, "startup must reuse the staged release");
+    }
+    return { session, storePath, errors, owner, parentTrace };
 }
 
 function assertProductionParentInventory({ parentTrace }) {
@@ -886,6 +898,19 @@ function assertProductionParentInventory({ parentTrace }) {
     assert.equal(realpathSync(inventory.markerSource), realpathSync(OFFLINE_EXTENSION), "the marker tool reports its real extension source path through pi.getAllTools()");
     assert.equal(inventory.sawWaitTool, true);
     assert.equal(inventory.sawSpawnTool, true);
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openProductionParent>>} host
+ * @param {import("../packages/pi-better-subagents/registry.ts").RunMeta} attempt
+ */
+function assertManagedAttempt(host, attempt) {
+    assert.equal(attempt.management?.instance, host.owner.token);
+    const template = process.env.PI_TEST_RUNTIME_TEMPLATE;
+    if (template !== undefined) {
+        assert.ok(attempt.recipe?.runtimeRoot, "the worker recipe identifies its managed release");
+        assert.equal(dirname(attempt.recipe.runtimeRoot), join(template, "releases"));
+    }
 }
 
 test("the parent delivery recipe registers the bundled watcher, attributes it to the session, and consumes its verdict", { timeout: 120_000 }, async () => {
@@ -1048,6 +1073,7 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
         project: process.env.ACCEPTANCE_PROJECT,
         release: process.env.ACCEPTANCE_RELEASE_FILE,
         gate: process.env.ACCEPTANCE_RESUME_GATE,
+        ackGate: process.env.ACCEPTANCE_RESUME_ACK_GATE,
         trace: process.env.ACCEPTANCE_CHILD_TRACE,
         tools: process.env.ACCEPTANCE_WORKER_TOOLS,
         model: process.env.ACCEPTANCE_CHILD_MODEL,
@@ -1062,6 +1088,7 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
     ].join(",");
     process.env.ACCEPTANCE_CHILD_MODEL = "acceptance-offline/offline";
     delete process.env.ACCEPTANCE_RESUME_GATE;
+    delete process.env.ACCEPTANCE_RESUME_ACK_GATE;
 
     let host;
     let store;
@@ -1084,6 +1111,7 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
 
         const initialMeta = await waitUntil(() => registry.readMeta(initialId), "the production run record", 30_000);
         assert.equal(initialMeta.status, "running");
+        assertManagedAttempt(host, initialMeta);
         assert.equal(initialMeta.callback, false);
         assert.equal(initialMeta.model, "acceptance-offline/offline");
         assert.match(initialMeta.recipe.tools, /acceptance_offline_model/);
@@ -1135,7 +1163,7 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
         // `listMetasForParent` prefers the test process's metadata cache; a run
         // finalized by the live extension instance in this same process can
         // therefore still look `running` there. Re-read each record from disk.
-        const successors = () => registry.listMetasForParent(process.pid)
+        const successors = () => registry.listMetasForParent(initialMeta.spawnPid)
             .filter((meta) => meta.resumedFrom === initialId)
             .map((meta) => registry.readMeta(meta.id))
             .filter((meta) => meta !== undefined);
@@ -1149,7 +1177,7 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
                 return meta;
             }, "the production continuation CLI to finish", 60_000);
         } catch (error) {
-            const metas = registry.listMetasForParent(process.pid).map((meta) => ({
+            const metas = registry.listMetasForParent(initialMeta.spawnPid).map((meta) => ({
                 id: meta.id, status: meta.status, resumedFrom: meta.resumedFrom, sessionId: meta.sessionId,
                 pid: meta.pid, callback: meta.callback, model: meta.model, logPath: meta.logPath,
             }));
@@ -1174,6 +1202,8 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
             throw error;
         }
         ownedRunIds.push(continuation.id);
+        assertManagedAttempt(host, continuation);
+        assert.equal(continuation.recipe.runtimeRoot, parked.meta.recipe.runtimeRoot);
         assert.equal(continuation.sessionId, parked.meta.sessionId, "the continuation keeps the native conversation id");
         assert.equal(continuation.recipe.sessionDir, parked.meta.recipe.sessionDir);
         assert.ok(continuation.resumedFrom === initialId);
@@ -1186,7 +1216,7 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
             console.error("[production-cli-not-consumed]", JSON.stringify({
                 wait: consumed,
                 park: registry.readParkRecord(initialId),
-                metas: registry.listMetasForParent(process.pid).map((meta) => ({ id: meta.id, status: meta.status, resumedFrom: meta.resumedFrom, sessionId: meta.sessionId, pid: meta.pid })),
+                metas: registry.listMetasForParent(initialMeta.spawnPid).map((meta) => ({ id: meta.id, status: meta.status, resumedFrom: meta.resumedFrom, sessionId: meta.sessionId, pid: meta.pid })),
                 logs,
             }, null, 2));
         }
@@ -1234,7 +1264,6 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
         assert.deepEqual(host.errors, []);
     } finally {
         try { writeFileSync(releaseFile, "cleanup\n"); } catch { /* ignore */ }
-        try { writeFileSync(ackGate, "cleanup\n"); } catch { /* ignore */ }
         if (host?.session) {
             for (const id of ownedRunIds) {
                 try { await callSessionTool(host.session, "subagent_stop", { id }); } catch { /* already gone */ }
@@ -1244,12 +1273,6 @@ test("production subagent_spawn launches a real CLI worker that parks, and the p
         try { await host?.session?.abort?.(); } catch { /* already idle */ }
         try { await host?.session?._extensionRunner?.emit({ type: "session_shutdown" }); } catch { /* already shut down */ }
         try { host?.session.dispose(); } catch { /* already disposed */ }
-        if (host) {
-            if (host.previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-            else process.env.PI_CODING_AGENT_DIR = host.previousAgentDir;
-            if (host.previousParentTrace === undefined) delete process.env.ACCEPTANCE_PARENT_TRACE;
-            else process.env.ACCEPTANCE_PARENT_TRACE = host.previousParentTrace;
-        }
         const restore = (key, value) => {
             if (value === undefined) delete process.env[key];
             else process.env[key] = value;
@@ -1316,6 +1339,7 @@ test("cancelling a parked assignment after the production continuation CLI is pu
             }
             return undefined;
         }, "the real CLI worker to park", 120_000);
+        assertManagedAttempt(host, parked.meta);
         assert.ok(parked.record.checkpoint?.entryId, "the parent registered a native checkpoint");
         assert.ok(parked.meta.park, "the parent recorded the park disposition");
         assert.equal(registryCapacity([initialId]).countRunning(), 0, "the parked CLI attempt released its capacity slot");
@@ -1331,7 +1355,7 @@ test("cancelling a parked assignment after the production continuation CLI is pu
 
         writeFileSync(releaseFile, "release\n");
 
-        const successors = () => registry.listMetasForParent(process.pid)
+        const successors = () => registry.listMetasForParent(parked.meta.spawnPid)
             .filter((meta) => meta.resumedFrom === initialId)
             .map((meta) => registry.readMeta(meta.id))
             .filter((meta) => meta !== undefined);
@@ -1344,6 +1368,8 @@ test("cancelling a parked assignment after the production continuation CLI is pu
             if (current?.phase !== "resuming" || claims.length !== 1) return undefined;
             return { meta: found[0], claim: claims[0], wait: current };
         }, "the production continuation claim and real CLI child", 120_000);
+        assertManagedAttempt(host, running.meta);
+        assert.equal(running.meta.recipe.runtimeRoot, parked.meta.recipe.runtimeRoot);
         assert.equal(running.meta.status, "running");
         assert.equal(running.claim.attemptId, running.meta.id);
         assert.equal(running.claim.launchToken, running.meta.operations?.resumeLaunchToken);
@@ -1436,12 +1462,6 @@ test("cancelling a parked assignment after the production continuation CLI is pu
         try { await host?.session?.abort?.(); } catch { /* already idle */ }
         try { await host?.session?._extensionRunner?.emit({ type: "session_shutdown" }); } catch { /* already shut down */ }
         try { host?.session.dispose(); } catch { /* already disposed */ }
-        if (host) {
-            if (host.previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-            else process.env.PI_CODING_AGENT_DIR = host.previousAgentDir;
-            if (host.previousParentTrace === undefined) delete process.env.ACCEPTANCE_PARENT_TRACE;
-            else process.env.ACCEPTANCE_PARENT_TRACE = host.previousParentTrace;
-        }
         const restore = (key, value) => {
             if (value === undefined) delete process.env[key];
             else process.env[key] = value;

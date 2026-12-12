@@ -4,28 +4,15 @@ import { readFileSync, realpathSync } from "node:fs";
 import { connectRuntimeSocket } from "./shared-windows-native.mjs";
 import { connect } from "node:net";
 import * as piSdk from "@earendil-works/pi-coding-agent";
+import { MIN_PI_SDK_VERSION, supportsPiSdkVersion } from "./pi-sdk-floor.mjs";
 import { captureParkCheckpoint } from "./park-checkpoint.domain.mjs";
 import { supportsPromptSections } from "./shared-execution-policy.domain.mjs";
 import { ACKNOWLEDGE_OPERATION_TOOL, OPERATION_BRIDGE_ENV_KEYS, OPERATION_BRIDGE_TOOL_NAMES, OPERATION_BRIDGE_VERSION, OPERATIONS_ATTEMPT_ID_ENV, OPERATIONS_CHILD_ID_ENV, OPERATIONS_CONVERSATION_ID_ENV, OPERATIONS_DEADLINE_AT_ENV, OPERATIONS_ENABLED_ENV, OPERATIONS_ENDPOINT_ENV, OPERATIONS_RUN_ID_ENV, OPERATIONS_TOKEN_ENV, OPERATIONS_WRITER_LEASE_ID_ENV, WAIT_OPERATIONS_TOOL, assertWaitToolDependencies, OperationBridgeError, OperationToolError, cloneJson, deepFreeze, descriptorFingerprint, findBridgeEnvironmentKey, isLaunchTool, normalizeWaitForOperationsResult, requiresParkCheckpoint, parseBridgeEndpoint, validateJsonSchemaSupport, validateJsonSchema, redactSecret, } from "./operation-bridge-types.domain.mjs";
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 const PI_CODING_AGENT_VERSION = piSdk.VERSION;
-export const MIN_PARKING_SDK_VERSION = "0.82.1";
+export const MIN_PARKING_SDK_VERSION = MIN_PI_SDK_VERSION;
 export function supportsParkingBoundary(version = PI_CODING_AGENT_VERSION) {
-    if (typeof version !== "string")
-        return false;
-    const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
-    if (!match)
-        return false;
-    const [major, minor, patch] = match.slice(1).map(Number);
-    const minimum = [0, 82, 1];
-    for (let index = 0; index < minimum.length; index += 1) {
-        const actual = [major, minor, patch][index];
-        if (actual > minimum[index])
-            return true;
-        if (actual < minimum[index])
-            return false;
-    }
-    return true;
+    return supportsPiSdkVersion(version);
 }
 export function readChildOperationBridgeConfig(env = process.env) {
     if (env[OPERATIONS_ENABLED_ENV] === "direct") {

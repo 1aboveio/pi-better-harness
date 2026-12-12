@@ -82,7 +82,7 @@ async function script(tool, code) {
 }
 const spawn = (args) => `const receipt = await tools.subagent_spawn_batch(${JSON.stringify(args)}); text(receipt);`;
 
-test('native Pi codemode batch receipts', { skip: !supported && 'native codemode requires Pi >=0.99' }, async (t) => {
+test('native Pi codemode batch receipts', { skip: !supported && 'native codemode requires a Pi SDK that exposes createCodemodeExtension' }, async (t) => {
     const stopRuntime = await startWorkRuntimeFixture();
     t.after(async () => {
         await stopRuntime();

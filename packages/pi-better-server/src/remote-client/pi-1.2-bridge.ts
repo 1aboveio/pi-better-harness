@@ -194,7 +194,7 @@ class Controller implements Pi12Bridge {
     const ui = this.mode.ui as Native;
     const roots = [...ui.children];
     const layoutRoot = this.mode.fullscreenLayoutRoot;
-    // Reuse Pi 1.2's native stack type without importing a newer TUI API on SDK 0.82.
+    // Use the active host's native stack type without a second TUI import.
     const browseRoot = ui.mode === "fullscreen" ? new layoutRoot.constructor([
       { component: this.mode.editorContainer, basis: 0, grow: 1, shrink: 1, minSize: 0 },
       { component: this.mode.footerContainer, basis: "auto", grow: 0, shrink: 0 },

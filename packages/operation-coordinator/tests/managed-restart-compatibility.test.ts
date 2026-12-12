@@ -3,8 +3,9 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -13,13 +14,36 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { openStore, SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "../index.ts";
 import { continuationModels, startContinuationModel } from "../../pi-better-server/test/support/subagent-offline-model.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { preparePinnedRuntime, productionBase as base } from "./fixtures/pinned-managed-runtime.ts";
 
-const base = "675852f9e740db1d3e0fa2dbd91b401baa27461a";
 const repo = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
 const driver = fileURLToPath(new URL("./fixtures/managed-restart.mjs", import.meta.url));
 const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, maxBuffer: 16 * 1024 * 1024, timeout: 10_000 });
 const ownershipRequired = /coordination-compatibility: managed launch recovery requires a runtime that verifies execution ownership/;
+const sdkPackage = "node_modules/@earendil-works/pi-coding-agent";
+
+function lockedRuntime(source: string, lock: Buffer) {
+    const dependencies = realpathSync(join(source, "node_modules"));
+    const { packages } = JSON.parse(lock.toString());
+    const installed = JSON.parse(readFileSync(join(dependencies, ".package-lock.json"), "utf8")).packages;
+    const verifyPackage = (name: string, version: unknown) => {
+        const expected = packages[name];
+        assert.ok(expected?.resolved, `${source}: missing locked artifact for ${name}`);
+        assert.equal(version, expected.version, `${source}: ${name} loaded version differs from its lock`);
+        // Some entries from the historical SDK's npm shrinkwrap have no
+        // integrity field. Compare the install and source locks as recorded.
+        for (const key of ["version", "resolved", "integrity"]) {
+            assert.equal(installed[name]?.[key], expected[key], `${source}: ${name} installed ${key} differs from its lock`);
+        }
+    };
+    const loader = createRequire(join(source, "package.json")).resolve("tsx");
+    assert.ok(realpathSync(loader).startsWith(join(dependencies, "tsx", "dist") + sep), `${source}: expected the local tsx loader`);
+    assert.ok(packages[sdkPackage]?.integrity, `${source}: Pi SDK is missing a locked integrity hash`);
+    verifyPackage("node_modules/tsx", JSON.parse(readFileSync(join(dependencies, "tsx/package.json"), "utf8")).version);
+    return { source, dependencies, loader, sdkPath: join(dependencies, "@earendil-works/pi-coding-agent"),
+        sdkVersion: packages[sdkPackage].version, verifyPackage };
+}
 
 function files(root: string, include = (_name: string) => true) {
     return readdirSync(root, { recursive: true, withFileTypes: true })
@@ -122,17 +146,26 @@ test("pinned production daemon refuses unsafe restart before changing authority 
     const scratch = realpathSync(mkdtempSync("/tmp/p1117-"));
     t.after(() => rmSync(scratch, { recursive: true, force: true }));
     const prior = join(scratch, "prior");
-    mkdirSync(prior, { mode: 0o700 });
-    execFileSync("tar", ["-xf", "-", "-C", prior], { timeout: 10_000, input: git("archive", base,
-        "package.json", "package-lock.json", "packages/pi-better-server/src", "packages/pi-better-server/scripts/private-runtime") });
+    preparePinnedRuntime(repo, prior);
     const lock = readFileSync(join(prior, "package-lock.json"));
+    assert.deepEqual(lock, git("show", `${base}:package-lock.json`));
     const currentLock = readFileSync(join(repo, "package-lock.json"));
-    const priorPackages = JSON.parse(lock.toString()).packages;
-    const currentPackages = JSON.parse(currentLock.toString()).packages;
-    // The archived daemon can borrow locked third-party modules. The probe
-    // rejects any resolution that escapes into a candidate workspace package.
-    const dependencies = realpathSync(join(repo, "node_modules"));
-    symlinkSync(dependencies, join(prior, "node_modules"), "junction");
+    const historicalRuntime = lockedRuntime(prior, lock);
+    const candidateRuntime = lockedRuntime(repo, currentLock);
+    assert.notEqual(historicalRuntime.dependencies, candidateRuntime.dependencies);
+    const args = (runtime: ReturnType<typeof lockedRuntime>, agent: string, transport: string) =>
+        ["--import", runtime.loader, driver, runtime.source, runtime.dependencies, agent, transport];
+    const verify = (runtime: ReturnType<typeof lockedRuntime>, agent: string, probe: any) => {
+        assert.equal(probe.sdkPath, runtime.sdkPath);
+        assert.equal(probe.sdkVersion, runtime.sdkVersion);
+        assert.equal(probe.sdkAgentDir, agent);
+        for (const [name, version] of Object.entries(probe.packages)) runtime.verifyPackage(name, version);
+        for (const { name, sha256 } of probe.modules) {
+            const source = runtime === historicalRuntime ? git("show", `${base}:${name}`) : readFileSync(join(runtime.source, name));
+            assert.equal(sha256, digest(source), name);
+        }
+        return probe;
+    };
     const evidence: Record<string, unknown> = { base, lockSha256: digest(lock), candidateLockSha256: digest(currentLock), candidate: git("rev-parse", "HEAD").toString().trim() };
     const evidenceDir = process.env.PI_MANAGED_RESTART_EVIDENCE;
     if (evidenceDir) t.after(() => {
@@ -146,31 +179,15 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         mkdirSync(agent, { recursive: true, mode: 0o700 });
         mkdirSync(registry, { recursive: true, mode: 0o700 });
         const path = join(agent, "operation-coordinator.sqlite");
-        const args = (source: string) => ["--import", import.meta.resolve("tsx"), driver, source, dependencies, agent, transport];
         const env = { PATH: process.env.PATH, HOME: root, TMPDIR: temp, PI_CODING_AGENT_DIR: agent,
-            TSX_DISABLE_CACHE: "1", NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE };
-        const verify = (source: string, probe: any) => {
-            assert.equal(probe.sdkPath, join(dependencies, "@earendil-works/pi-coding-agent"));
-            for (const [name, version] of Object.entries(probe.packages)) {
-                assert.equal(version, currentPackages[name]?.version, name);
-                if (source === prior) {
-                    for (const key of ["version", "resolved", "integrity"]) {
-                        assert.equal(currentPackages[name]?.[key], priorPackages[name]?.[key], `${name} ${key} differs from production lock`);
-                    }
-                }
-            }
-            if (source === prior) {
-                for (const { name, sha256 } of probe.modules) assert.equal(sha256, digest(git("show", `${base}:${name}`)), name);
-            }
-            return probe;
-        };
-        const run = (source: string) => {
-            const result = spawnSync(process.execPath, args(source), { cwd: root, timeout: 10_000, encoding: "utf8", env });
+            PI_OFFLINE: "1", TSX_DISABLE_CACHE: "1", NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE };
+        const run = (runtime: ReturnType<typeof lockedRuntime>) => {
+            const result = spawnSync(process.execPath, args(runtime, agent, transport), { cwd: root, timeout: 10_000, encoding: "utf8", env });
             assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stderr}\n${result.stdout}`);
-            return verify(source, JSON.parse(result.stdout.trim().split("\n").at(-1)!));
+            return verify(runtime, agent, JSON.parse(result.stdout.trim().split("\n").at(-1)!));
         };
         const observed: Record<string, unknown> = evidence[scenario] = {};
-        const original = observed.original = run(prior);
+        const original = observed.original = run(historicalRuntime);
         assert.match(original.refusal, /launch-authority-refused/);
         assert.equal(original.subagentManagement.runtimeEpoch, 1);
 
@@ -216,7 +233,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
             const release = openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK);
             closeSync(bootstrap);
             const gate = openSync(fifo, constants.O_RDONLY);
-            const child = spawn(process.execPath, [...args(prior), "pause-after-epoch"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe", gate] });
+            const child = spawn(process.execPath, [...args(historicalRuntime, agent, transport), "pause-after-epoch"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe", gate] });
             closeSync(gate);
             const exit = once(child, "exit");
             assert.ok(child.stdout && child.stderr);
@@ -259,7 +276,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                     // it at the admission boundary while its task state is intact.
                     child.kill("SIGKILL");
                     assert.deepEqual(await exit, [null, "SIGKILL"]);
-                    const candidate = observed.replacement = run(repo);
+                    const candidate = observed.replacement = run(candidateRuntime);
                     assert.match(candidate.refusal, /journal contains unsupported records/);
                     assert.equal(candidate.subagentManagement, null);
                     const after = observed.afterReplacement = snapshot(path, agent, temp);
@@ -272,7 +289,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                     const result = once(lines, "line", { signal: AbortSignal.timeout(10_000) });
                     assert.equal(writeSync(release, Buffer.from([1])), 1);
                     const [output] = await result;
-                    const pinned = observed.pinnedRestart = verify(prior, JSON.parse(output));
+                    const pinned = observed.pinnedRestart = verify(historicalRuntime, agent, JSON.parse(output));
                     assert.equal(pinned.pid, paused.pid);
                     assert.equal(pinned.instanceId, paused.owner.instance);
                     assert.match(pinned.refusal, /launch-authority-refused/);
@@ -310,7 +327,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
 
         openStore({ path }).close(); // Install the candidate guard before starting the old daemon again.
         const before = observed.before = snapshot(path, agent, temp);
-        const pinned = observed.pinnedRestart = run(prior);
+        const pinned = observed.pinnedRestart = run(historicalRuntime);
         const afterPinned = observed.afterPinned = snapshot(path, agent, temp);
         assert.notEqual(pinned.instanceId, original.instanceId, "restart must use a freshly acquired daemon owner");
         if (scenario === "empty") {
@@ -324,7 +341,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         assert.equal(pinned.subagentManagement, null);
         assert.deepEqual(afterPinned, before, "pinned refusal preserves all authoritative rows and task files");
 
-        const candidate = observed.candidateRestart = run(repo);
+        const candidate = observed.candidateRestart = run(candidateRuntime);
         const afterCandidate = observed.afterCandidate = snapshot(path, agent, temp);
         if (scenario === "compatible") {
             assert.match(candidate.refusal, /launch-authority-refused/);
@@ -357,7 +374,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         for (const directory of [agent, registry, workspace]) mkdirSync(directory, { recursive: true, mode: 0o700 });
         execFileSync("git", ["init", "--quiet"], { cwd: workspace, timeout: 3_000 });
         execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "Fixture"], { cwd: workspace, timeout: 3_000 });
-        const env = { PATH: process.env.PATH, HOME: root, TMPDIR: temp, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1" };
+        const env = { PATH: process.env.PATH, HOME: root, TMPDIR: temp, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", TSX_DISABLE_CACHE: "1" };
         const observed: Record<string, unknown> = evidence[order] = { status: "started" };
         const children: { child: ReturnType<typeof spawn>; exited: Promise<unknown> }[] = [];
         let workerPid: number | undefined;
@@ -396,7 +413,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         function foreground(name: string) {
             const log = openSync(join(root, `${name}.log`), "w", 0o600);
             const fixture = fileURLToPath(new URL("../../pi-better-server/test/support/shared-subagent-foreground.ts", import.meta.url));
-            const cli = join(dependencies, "@earendil-works/pi-coding-agent/dist/cli.js");
+            const cli = join(candidateRuntime.sdkPath, "dist/cli.js");
             const child = spawn(process.execPath, [cli, "--mode", "rpc", "--session", session.getSessionFile()!, "--no-extensions", "-e", fixture], {
                 cwd: workspace, env: { ...env, SHARED_SUBAGENT_FIXTURE: root, SHARED_SUBAGENT_HOST: name }, stdio: ["pipe", log, log],
             });
@@ -415,7 +432,14 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                 writeFileSync(`${file}.tmp`, JSON.stringify(request));
                 renameSync(`${file}.tmp`, file);
             };
-            return { ready: read("ready"), call(request: object) { send(request); return read(`reply-${sequence}`); }, async close() {
+            const ready = read("ready").then(hello => {
+                assert.equal(hello.piPackageDir, candidateRuntime.sdkPath);
+                assert.equal(hello.piVersion, candidateRuntime.sdkVersion);
+                candidateRuntime.verifyPackage(sdkPackage, hello.piVersion);
+                assert.equal(hello.sessionId, session.getSessionId());
+                return hello;
+            });
+            return { ready, call(request: object) { send(request); return read(`reply-${sequence}`); }, async close() {
                 send({ tool: "quit" }); child.stdin!.end();
                 assert.deepEqual(await exited, [0, null]);
             } };
@@ -423,7 +447,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         const legacySnapshot = () => snapshot(legacyDb, agent, registry, name =>
             name === "server-registration-v1.json" || /^(subagents|subagent-launch-admission)(\/|$)/.test(name));
         const startPinned = async () => {
-            const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), driver, prior, dependencies, agent, transport, "observe"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+            const child = spawn(process.execPath, [...args(historicalRuntime, agent, transport), "observe"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
             const exits = keep(child);
             const lines = createInterface({ input: child.stdout! });
             let stderr = "";
@@ -432,12 +456,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
                 const [line] = await Promise.race([once(lines, "line", { signal: AbortSignal.timeout(8_000) }), exits.then(() => { throw new Error(stderr); })]);
                 return JSON.parse(line);
             };
-            const state = await next();
-            for (const { name, sha256 } of state.modules) assert.equal(sha256, digest(git("show", `${base}:${name}`)), name);
-            for (const [name, version] of Object.entries(state.packages)) {
-                assert.equal(version, priorPackages[name]?.version, name);
-                assert.equal(currentPackages[name]?.integrity, priorPackages[name]?.integrity, name);
-            }
+            const state = verify(historicalRuntime, agent, await next());
             assert.equal(state.pid, child.pid);
             assert.equal(state.subagentManagement.runtimeEpoch, 1);
             assert.match(state.refusal, /launch-authority-refused/);
@@ -466,6 +485,7 @@ test("pinned production daemon refuses unsafe restart before changing authority 
         }
         const owner = foreground("shared-owner");
         const hello = await owner.ready;
+        observed.candidateForeground = hello;
         assert.equal(hello.root, sharedRoot);
         const params = { prompt, model: "test/model", clean: true, tools: "read", callback: false, git_clone_workspace: true, skills: [] };
         const launch = { tool: "subagent_spawn", key: "legacy-isolation", params };

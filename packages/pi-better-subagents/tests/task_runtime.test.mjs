@@ -146,6 +146,22 @@ test('malformed bootstrap policy terminates before Pi can offer tools', (t) => {
     assert.doesNotMatch(result.stdout, /task_sandbox_ready|"success":true/);
 });
 
+test('task confinement rejects an SDK below the supported floor before loading it', (t) => {
+    const f = fixture(t);
+    const policyPath = join(f.control, 'policy.json');
+    writeFileSync(policyPath, JSON.stringify(f.policy));
+    const sdkDir = join(f.control, 'sdk');
+    const sdkEntry = join(sdkDir, 'dist', 'index.js');
+    mkdirSync(join(sdkDir, 'dist'), { recursive: true });
+    writeFileSync(join(sdkDir, 'package.json'), JSON.stringify({ version: '0.99.1' }));
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../task-runtime.mjs', import.meta.url)), sdkEntry, policyPath, '--mode', 'rpc'], {
+        cwd: f.project, encoding: 'utf8', timeout: 15000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /Task confinement requires Pi SDK 1\.0\.0 or newer/);
+    assert.equal(result.stdout, '');
+});
+
 async function sessionFixture(t, f, extraFactories = [], ownedTools = false) {
     const settingsManager = SettingsManager.inMemory();
     const loader = new DefaultResourceLoader({ cwd: f.project, agentDir: f.agent, settingsManager,

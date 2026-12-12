@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const hasTmux = spawnSync("tmux", ["-V"], { stdio: "ignore" }).status === 0;
 const piCli = process.env.PI_SUBAGENTS_SETTINGS_CLI ?? join(root, "node_modules/.bin/pi");
 
-test("subagent settings edit mode, timing, and cap, validate, save, reset, survive reload, and open Agents in the real TUI", { skip: !hasTmux }, async () => {
-    // The runtime socket under this root must fit Darwin's Unix socket path limit.
-    const fixture = mkdtempSync(join(tmpdir(), "pi-sa-ui-"));
+test("subagent settings edit mode, timing, and cap, validate, save, reset, survive reload, and open Agents in the real TUI", { skip: !hasTmux }, async (t) => {
+    const fixture = makeOwnedRuntimeFixture("pi-sa-ui-");
     const agentDir = join(fixture, "agent");
     let runtimeOwner;
+    t.after(async () => {
+        await stopOwnedRuntime(join(agentDir, "server"), runtimeOwner);
+        removeOwnedFixture(fixture);
+    });
     const config = join(fixture, "settings.json");
     const skill = join(fixture, "review.md");
     writeFileSync(skill, "---\nname: review\ndescription: Review a change.\n---\nReview the change.\n");
@@ -159,7 +161,5 @@ export default function (pi) { setConfigPathForTests(${JSON.stringify(config)});
         key("Escape"); wait(/^(?![\s\S]*Subagent settings)/);
     } finally {
         spawnSync("tmux", [...args, "kill-server"], { stdio: "ignore" });
-        await stopOwnedRuntime(join(agentDir, "server"), runtimeOwner);
-        removeOwnedFixture(fixture);
     }
 });

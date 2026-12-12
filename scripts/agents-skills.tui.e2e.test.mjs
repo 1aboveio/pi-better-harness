@@ -12,12 +12,11 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 import { setConfigForTests } from "../packages/pi-better-subagents/config.ts";
 import { loadCatalog } from "../packages/pi-better-subagents/catalog-store.ts";
 import { resolveSelection } from "../packages/pi-better-subagents/catalog-resolver.ts";
@@ -29,7 +28,7 @@ const EVIDENCE = join(ROOT, "packages/pi-better-subagents/docs/evidence/664-skil
 const hasTmux = spawnSync("tmux", ["-V"], { stdio: "ignore" }).status === 0;
 
 test("the real /harness-settings agents TUI configures, persists, reloads, and restores skill exposure", { skip: !hasTmux }, async (t) => {
-    const fixture = mkdtempSync(join(tmpdir(), "pi-agents-skills-"));
+    const fixture = makeOwnedRuntimeFixture("pi-agents-skills-");
     const agentDir = join(fixture, "agent");
     let runtimeOwner;
     t.after(async () => {

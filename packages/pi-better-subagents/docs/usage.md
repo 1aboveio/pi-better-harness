@@ -215,7 +215,7 @@ waiting instead of adding permissions.
 A worker starts a long validation command, continues independent work, then calls
 `wait_for_operations` with its owned task ids. Call this tool directly as the only
 tool call in its assistant message. A nested codemode call cannot deliver the
-SDK termination boundary. The SDK must be 0.82.1 or later.
+SDK termination boundary. The minimum Pi SDK version is 1.0.0.
 
 Parking saves the wait result at the end of the native conversation. The attempt
 then exits cleanly and releases its capacity slot. Its attempt status remains
@@ -255,7 +255,7 @@ unverified result for the coordinator.
 
 ## Codemode batch launches
 
-On Pi 0.99.1 or newer, enable native codemode alongside the existing direct
+Enable native codemode alongside the existing direct
 tools with `defaultTools: ["+codemode"]` and `codemode.mode: "on"`. SDK sessions
 must also load Pi's `createCodemodeExtension()`. This support is for the
 foreground coordinator. Child codemode is enabled separately by the default
@@ -579,7 +579,7 @@ runtime configuration and inherited extension discovery. Startup or backend
 failure never falls back to an unconfined child.
 
 You still start Pi normally. The subagent package's internal launcher requires
-Pi SDK 0.82.1 or newer; it is not a replacement user-facing Pi command.
+Pi SDK 1.0.0 or newer.
 
 ### Git-mutating subagents and linked worktrees
 
@@ -683,9 +683,9 @@ Precedence, highest first: the per-call `tools` param → `config.json`
 web_fetch`; just `read, bash` in a `clean` child). `exclude_tools` subtracts on
 top.
 
-On Pi 0.99.1 or newer, default children explicitly load native `codemode` even
+Default children explicitly load native `codemode` even
 with extension discovery disabled. Custom tool lists must include `codemode`;
-`exclude_tools: "codemode"` removes it. Older SDKs keep their existing tools.
+`exclude_tools: "codemode"` removes it.
 In confined children, nested tool calls pass through the task guard. Direct
 classifier and image-model globals are disabled there because they bypass tool
 hooks. Unconfined children retain native model globals.

@@ -13,9 +13,8 @@
 export const EXECUTION_POLICY_SECTION = "harness_execution_policy";
 
 /**
- * The minimum shape this module needs. `sections` stays optional because this
- * repo typechecks against older pi typings whose event options predate sections;
- * the shipped runtime always supplies the map.
+ * The minimum shape this module needs. Callers check for the section map before
+ * choosing between a structured section and the appended-text fallback.
  */
 export interface PromptSectionTarget {
   sections?: Record<string, string>;
@@ -40,10 +39,9 @@ export const FOREGROUND_EXECUTION_POLICY_TEXT = EXECUTION_POLICY_TEXT
 /**
  * True when this pi runtime renders custom prompt sections.
  *
- * pi gained `systemPromptOptions.sections` after 0.84.4, and the packages here
- * declare support back to 0.84.4. A section-only publisher is a silent no-op on
- * an older host: the handler runs, the map is populated, and the prompt the model
- * receives is unchanged. Callers must fall back to appending text instead.
+ * A section-only publisher is a silent no-op when the host provides no section
+ * map. The handler runs, but the prompt remains unchanged unless the caller
+ * falls back to appending text.
  */
 export function supportsPromptSections(options: unknown): boolean {
   const sections = (options as { sections?: unknown } | undefined)?.sections;

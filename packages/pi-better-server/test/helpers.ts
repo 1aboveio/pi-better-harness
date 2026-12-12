@@ -47,7 +47,8 @@ export function makeEnv(): Env {
     gateDir,
     logFile,
     cwd,
-    vars: { PI_BETTER_SERVER_ENABLE_REMOTE: "1", PI_CODING_AGENT_DIR: agentDir, PI_SERVER_DIR: serverDir, PI_FAKE_GATE_DIR: gateDir, PI_FAKE_LOG: logFile },
+    // The CLI discovers registered runtimes under HOME independently of the agent directory.
+    vars: { HOME: root, PI_BETTER_SERVER_ENABLE_REMOTE: "1", PI_CODING_AGENT_DIR: agentDir, PI_SERVER_DIR: serverDir, PI_FAKE_GATE_DIR: gateDir, PI_FAKE_LOG: logFile },
   };
 }
 

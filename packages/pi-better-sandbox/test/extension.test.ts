@@ -654,9 +654,11 @@ async function permissionsPage(recorded: Recorded, cwd: string,
     const shown = context(cwd, { branch: () => recorded.branch });
     shown.ctx.ui.custom = nodeTest.mock.fn(async (factory: Parameters<ExtensionContext["ui"]["custom"]>[0]) => {
         let rendered: (() => void) | undefined;
-        const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text,
-            bold: (text: string) => text, inverse: (text: string) => text } as Theme;
-        const page = await factory({ requestRender: () => rendered?.() } as never, theme, {} as never, () => {});
+        const theme: Pick<Theme, "fg" | "bg" | "getBgAnsi" | "style" | "inverse"> = {
+            fg: (_color, text) => text, bg: (_color, text) => text, getBgAnsi: () => "\x1b[49m",
+            style: text => text, inverse: text => text,
+        };
+        const page = await factory({ requestRender: () => rendered?.() } as never, theme as Theme, {} as never, () => {});
         const press = (key: string) => new Promise<void>((resolve) => {
             rendered = resolve;
             page.handleInput?.(key);

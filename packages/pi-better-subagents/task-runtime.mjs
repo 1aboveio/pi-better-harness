@@ -2,6 +2,7 @@
 import preflight, { PREFLIGHT_ENV } from "./child-preflight.mjs";
 import { isSupervisorEvidenceProvider, SUPERVISOR_PREFLIGHT_NAME } from "./child-supervisor-evidence.mjs";
 import "./managed-launch-bootstrap.mjs";
+import { MIN_PI_SDK_VERSION, supportsPiSdkVersion } from "./pi-sdk-floor.mjs";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
@@ -20,8 +21,7 @@ try {
   process.env.PI_CODING_AGENT_DIR = policy.agentDir;
   const sdkRequire = createRequire(sdkEntry);
   const { version } = JSON.parse(readFileSync(join(dirname(sdkEntry), "..", "package.json"), "utf8"));
-  const [major, minor, patch] = version.split(".").map(Number);
-  if (!(major > 0 || minor > 82 || (minor === 82 && patch >= 1))) throw new Error("Task confinement requires Pi SDK 0.82.1 or newer.");
+  if (!supportsPiSdkVersion(version)) throw new Error(`Task confinement requires Pi SDK ${MIN_PI_SDK_VERSION} or newer.`);
   const { createJiti } = await import(pathToFileURL(sdkRequire.resolve("jiti")).href);
   const load = createJiti(import.meta.url, {
     tryNative: false, fsCache: false, moduleCache: false, interopDefault: true,
