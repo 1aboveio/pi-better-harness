@@ -464,7 +464,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
   for (const [key, label, choices] of [["workspace", "Workspace"], ["sessionId", "Session"],
     ["trigger", "Trigger", [["", "All triggers"], ["healthy-wait", "Healthy wait"], ["repeated-read", "Repeated read"],
       ["commit-change", "Commit change"], ["tool-outcome", "Tool outcome"], ["no-progress", "No progress"], ["blocker-handoff", "Blocker handoff"],
-      ["scope-review", "Scope review"], ["commitment-followup", "Commitment follow-up"]]],
+      ["scope-review", "Scope review"], ["commitment-followup", "Commitment follow-up"], ["outcome-recovery", "Outcome recovery"]]],
     ["result", "Gate result", [["", "All results"], ["skip", "Skip"], ["review", "Review"], ["suppressed", "Suppressed"], ["failure", "Failure"]]]]) {
     const field = element("label", label), input = element(choices ? "select" : "input");
     if (choices) input.append(...choices.map(([value, text]) => new Option(text, value)));
@@ -668,7 +668,7 @@ export function mountSupervisorEvents({request, content, actions, status}) {
       }
     };
     if (row.reviewId) controls.append(link("Open steering review", reviewHref(row.reviewId)));
-    else if (!row.requested && !["blocker-handoff", "scope-review", "commitment-followup"].includes(row.trigger) && !row.work) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
+    else if (!row.requested && !["blocker-handoff", "scope-review", "commitment-followup", "outcome-recovery"].includes(row.trigger) && !row.work) controls.append(button("Request review", invoke("event-review", "Scoped review requested.")));
     if (row.missedId) controls.append(link("View missed-trigger report", reviewHref(row.missedId)));
     else controls.append(button("Report missed trigger", invoke("event-missed", "Missed trigger recorded.")));
     details.append(controls);

@@ -29,7 +29,7 @@ export type SupervisorInvestigation = {
         disposition: "no-action" | "insufficient-evidence" | "escalate" | "propose-steering";
         summary: string;
         evidence: string[];
-        steering?: { text: string; expectedResult: string; verification: string; intervention?: "stall-diagnosis" | "scope-review" };
+        steering?: { text: string; expectedResult: string; verification: string; intervention?: "stall-diagnosis" | "scope-review" | "outcome-recovery" };
         followUp?: { earliestAt: number; reason: string; question: string; evidence: string[] };
     };
     evidence?: { id: string; source: string; target: string; toolCallId?: string; excerpt?: string; truncated?: boolean }[];
@@ -47,6 +47,7 @@ export type SupervisorObservation = {
     settingsRevision: string;
     evidence: string;
     timing: string;
+    followUpScenario?: "outcome-recovery";
     gate: SupervisorGate;
     verificationPath?: string;
     repeatedAdvice?: boolean;
@@ -337,7 +338,7 @@ export class SupervisorEvents {
     private source(row: SupervisorEvent) {
         const owner: SupervisorReviewOwner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
         const scenario = row.trigger === "blocker-handoff" ? "unverified-handoff" :
-            row.trigger === "scope-review" || row.trigger === "commitment-followup" ? row.trigger : "stall-diagnosis";
+            row.trigger === "scope-review" || row.trigger === "commitment-followup" || row.trigger === "outcome-recovery" ? row.trigger : "stall-diagnosis";
         return { owner, scenario, subject: row.id, outcomeRevision: row.outcome,
             evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] },
             reason: row.trigger === "repeated-read" ? "Repeated-read stall" : `${row.trigger.charAt(0).toUpperCase()}${row.trigger.slice(1).replaceAll("-", " ")}` };

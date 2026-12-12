@@ -1,7 +1,8 @@
 import { classifyDeliveryDrift } from "pi-better-server/src/runtime/delivery-drift.ts";
 import { SUPERVISOR_READ_TOOLS } from "pi-better-server/src/runtime/domain/catalog/supervisor-tool-policy.mjs";
 import { investigationPrompt } from "pi-better-server/src/runtime/supervisor-investigation.ts";
-import { eventScenario, handoffTrigger } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { eventScenario, handoffTrigger, outcomeRecoveryScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { outcomeRecoveryEvidence } from "pi-better-server/src/runtime/supervisor-outcome-recovery.ts";
 import { supervisorWait, type SupervisorDependency } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { readSupervisionDecision } from "pi-better-subagents/supervision-decision.mjs";
 import type { SupervisorGate, SupervisorInvestigation } from "../../../operation-coordinator/src/supervisor-events.ts";
@@ -35,7 +36,7 @@ export type SupervisorReplayStep = {
 
 type Candidate = {
   id: string; entryId: string; at: number; trigger: string; evidence: string; timing: string; ruleSkip: string; ruleReview?: string;
-  cooldownKey?: string; priorRemedy?: string; condition?: string;
+  cooldownKey?: string; priorRemedy?: string; condition?: string; evidenceEntries?: string[];
 };
 type FollowUp = { candidate: Candidate; revision: string; check: NonNullable<Decision["followUp"]>; key: string };
 
@@ -107,8 +108,9 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
   const inSelection = (id: string) => job.level === "session" || id === job.source.entryId;
   const reference = (kind: string, id: string, anchor: string, at: number): EvidenceRef => ({ kind, id,
     source: { ...job.source, entryId: anchor, cutoff: new Date(at).toISOString() } });
-  const stepEvidence = (step: { entryId: string; trigger: string; at: number }) => {
+  const stepEvidence = (step: { entryId: string; trigger: string; at: number; evidenceEntries?: string[] }) => {
     const references = [reference("supervisor-target", step.entryId, step.entryId, step.at)];
+    for (const id of step.evidenceEntries ?? []) references.push(reference("supervisor-target", id, id, step.at));
     const event = eventsByAnchor.get(`${step.entryId}/${step.trigger}`);
     if (event && event.at <= step.at) references.push(reference("supervisor-event", event.id, event.entryId, event.at));
     return references;
@@ -122,6 +124,7 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
     if (!subject || subject.revision !== revision) return;
     const currentAttempts = (attempts.get(subject.id) ?? []).filter(at => candidate.at - at < 3_600_000);
     const step = { id: candidate.id, entryId: candidate.entryId, at: candidate.at, trigger: candidate.trigger };
+    const scenario = eventScenario(next?.candidate.trigger ?? candidate.trigger);
     if (currentAttempts.length >= policy.budget.investigationsPerHour) {
       add({ ...step, kind: "investigate", reason: "Profile investigation budget exhausted" });
       return;
@@ -135,9 +138,10 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
     attempts.set(subject.id, currentAttempts);
     const signal = AbortSignal.any([limits.signal, AbortSignal.timeout(policy.budget.investigationMs)]);
     const row = { evidence: candidate.evidence, trigger: candidate.trigger };
-    const prompt = investigationPrompt(job.source.sessionId, subject.instruction, row, true, next?.check.question);
+    const prompt = investigationPrompt(job.source.sessionId, subject.instruction, row, true, next?.check.question, scenario);
     const exchanges: Exchange[] = [];
     const reads = new Map<string, EvidenceRef>();
+    const sessionReads = new Set<string>();
     let missingRead = false;
     let decision: Decision | undefined;
     try {
@@ -153,7 +157,8 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
         }
         if (round + 1 === policy.budget.modelRounds) break;
         if (exchanges.length >= policy.budget.toolCalls || job.controls.tools.mode !== "recorded" || !recordedTools.has(reply.name) ||
-            !job.controls.tools.names.includes(reply.name)) {
+            !job.controls.tools.names.includes(reply.name) || scenario === outcomeRecoveryScenario && reply.name === "supervisor_read_session" &&
+            !isDeepStrictEqual(reply.arguments, { sessionId: job.source.sessionId })) {
           analysisGap = true;
           add({ ...step, kind: "investigate", reason: "Requested tool is outside the recorded investigation scope" });
           return;
@@ -161,7 +166,10 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
         limits.claim("tool", reply.name);
         const read = input.reads.find(item => item.name === reply.name && input.subjects[item.evidence.source.entryId]?.revision === revision &&
           Date.parse(item.evidence.source.cutoff) <= candidate.at && isDeepStrictEqual(item.arguments, reply.arguments));
-        if (read) reads.set(read.evidence.id, read.evidence);
+        if (read) {
+          reads.set(read.evidence.id, read.evidence);
+          if (reply.name === "supervisor_read_session") sessionReads.add(read.evidence.id);
+        }
         else missingRead = true;
         exchanges.push({ request: reply, result: read ? { reference: read.evidence.id, content: read.content } : { availability: "unavailable" } });
       }
@@ -173,17 +181,20 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
     }
     const cited = [...new Set([...(decision?.evidence ?? []), ...(decision?.followUp?.evidence ?? [])])];
     if (!decision || cited.some(id => id !== "observation" && !reads.has(id)) ||
+        decision.steering && scenario === outcomeRecoveryScenario && (missingRead || decision.steering.intervention !== outcomeRecoveryScenario ||
+          !decision.evidence.some(id => sessionReads.has(id))) ||
         decision.steering && (!decision.steering.intervention || !decision.evidence.some(id => reads.has(id)))) {
       analysisGap = true;
       add({ ...step, kind: "investigate", reason: "No valid diagnostic decision with scoped evidence" });
       return;
     }
-    const evidence = [...stepEvidence(step), ...cited.flatMap(id => reads.get(id) ?? [])];
+    const evidence = [...stepEvidence({ ...step, evidenceEntries: candidate.evidenceEntries }), ...cited.flatMap(id => reads.get(id) ?? [])];
     analysisGap ||= missingRead;
     add({ ...step, kind: "investigate", decision, ...(missingRead && { reason: "A requested historical read was unavailable at the observation" }) }, evidence);
     const proposal = decision.steering;
     let proposed = false;
-    if (proposal?.intervention && policy.scenarios.includes(proposal.intervention) && !subject.assigned) {
+    if (proposal?.intervention && policy.scenarios.includes(proposal.intervention) && !subject.assigned &&
+        (scenario === outcomeRecoveryScenario ? !next : proposal.intervention !== outcomeRecoveryScenario)) {
       const earlier = remedies.get(revision) ?? new Set();
       remedies.set(revision, earlier);
       const text = proposal.text.trim();
@@ -226,10 +237,11 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
       return;
     }
     const key = JSON.stringify([subject?.revision, candidate.cooldownKey ?? trigger]);
-    const decision = observationGate(rule, gate.mode, { eligible: canClassifyObservation(trigger, rule), fresh, busy: false, at,
+    const mode = scenario === outcomeRecoveryScenario ? "Rule" : gate.mode;
+    const decision = observationGate(rule, mode, { eligible: canClassifyObservation(trigger, rule), fresh, busy: false, at,
       prior: cooldowns.get(key), cooldownSeconds: gate.cooldownSeconds }) ?? await classifier.gate(registry, gate.mode, gate.classifier,
         candidate, rule, limits.signal, async () => async () => {});
-    add({ ...step, gate: decision });
+    add({ ...step, gate: decision }, stepEvidence({ ...step, evidenceEntries: candidate.evidenceEntries }));
     if (decision.result !== "review" || !subject) return;
     cooldowns.set(key, at);
     await investigate(candidate, subject.revision);
@@ -293,6 +305,8 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
         if (event.outcomeRevision === activeRevision && Number.isFinite(deadline)) deadline = clock + policy.thresholds.noProgressMs;
         await observe({ ...event, condition: "commit-change", ruleSkip: "A commit change is recorded as workspace progress." },
           event.outcomeRevision === activeRevision);
+      } else if (event.trigger === outcomeRecoveryScenario && !policy.scenarios.includes(outcomeRecoveryScenario)) {
+        continue;
       } else if (["healthy-wait", "repeated-read", "no-progress", "tool-outcome", handoffTrigger, "commitment-followup"].includes(event.trigger)) {
         // Alternate thresholds may legitimately omit a historically recorded stall.
         if (!["repeated-read", "no-progress"].includes(event.trigger)) analysisGap = true;
@@ -309,10 +323,11 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
       recentReads.reset();
       repeatedFingerprint = undefined;
     }
-    const emit = async (candidate: Omit<Candidate, "id" | "entryId" | "at">) => {
-      const id = `${entryId}/${candidate.trigger}`;
+    const emit = async (candidate: Omit<Candidate, "id" | "entryId" | "at">, key?: string) => {
+      const anchor = `${entryId}/${candidate.trigger}`;
+      const id = key ?? anchor;
       const observation = { ...candidate, id, entryId, at: clock };
-      observations.set(id, observation);
+      observations.set(anchor, observation);
       await observe(observation);
     };
     if (entry.type === "custom" && entry.customType === "pi-better-harness:supervisor-commitment" && subject) {
@@ -345,6 +360,12 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
       if (message.stopReason === "aborted" || message.stopReason === "error" || !hasToolCalls) {
         turnActive = false;
         deadline = Infinity;
+        if (message.stopReason === "stop" && subject?.outcomeId && !subject.assigned && policy.scenarios.includes(outcomeRecoveryScenario)) {
+          const assessment = outcomeRecoveryEvidence(entry, id => byId.get(id), subject.outcomeId, subject.revision);
+          if (assessment) await emit({ ...assessment, trigger: outcomeRecoveryScenario, timing: "Recorded terminal report.",
+            evidenceEntries: [subject.outcomeId, ...assessment.identity.slice(0, 8)] },
+            JSON.stringify([outcomeRecoveryScenario, subject.revision, assessment.identity]));
+        }
         if (message.stopReason === "stop" && subject && policy.scenarios.includes(eventScenario(handoffTrigger))) {
           const assessment = handoffEvidence({ cwd: input.workspace, sessionManager: {
             getLeafEntry: () => entry, getEntry: (id: string) => byId.get(id),
@@ -401,7 +422,7 @@ export function supervisorExperimentAdapters(options: {
 }) {
   const catalog = new Map(options.profiles.map(verifiedSupervisorProfile).map(profile => [profile.revision, profile]));
   const execution: ReplayExecutor = {
-    version: "supervisor-shadow-v1",
+    version: "supervisor-shadow-v2",
     async execute(job, limits) {
       if (job.target !== "supervisor" || job.source.scope !== options.scope) throw Error("Supervisor replay is outside the experiment scope");
       if (job.controls.tools.mode === "isolated") throw Error("Supervisor replay supports only recorded tool evidence");

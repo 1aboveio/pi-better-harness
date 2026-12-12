@@ -1475,7 +1475,7 @@ test("headless owners configure Supervisor and review owner-scoped Events and Pe
   await browser("wait", "--text", "Connected");
   await browser("wait", "--text", "No classifier model configured");
   assert.equal(await browser("get", "value", `${gateForm} select`), "Auto");
-  const scenarioInputs = ["ci-observation", "stall-diagnosis", "scope-review", "shared-fault", "shared-decisions", "commitment-followup", "delivery-drift", "unverified-handoff"];
+  const scenarioInputs = ["ci-observation", "stall-diagnosis", "scope-review", "shared-fault", "shared-decisions", "commitment-followup", "delivery-drift", "unverified-handoff", "outcome-recovery"];
   for (const scenario of scenarioInputs) {
     const id = "supervisor-" + scenario;
     assert.equal(await checked("#" + id), "false");

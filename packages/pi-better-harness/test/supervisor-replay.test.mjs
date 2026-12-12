@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager, VERSION as piVersion } from "@earendil-works/pi-coding-agent";
 import { openStore } from "../../operation-coordinator/src/store.ts";
 import { supervisorSubject } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { createExperiments } from "../lib/experiments.mjs";
@@ -78,7 +78,7 @@ async function fixture(t, { provider, extra = {}, known = true, profiles = [] } 
     })) });
     const before = await readFile(session.getSessionFile(), "utf8");
     const result = await experiments.run({ target: "supervisor", level, dataset,
-      controls: { piVersion: "fixture-pi", model: { provider: "fixture", id: "supervisor" }, effort: "low",
+      controls: { piVersion, model: { provider: "fixture", id: "supervisor" }, effort: "low",
         settings: revision(current), resources: [], tools: { mode: tools.length ? "recorded" : "none", names: tools } },
       change: change ?? { kind: "profile", baseline: revision(baseline), candidate: revision(candidate) }, samples,
       budget: { wallTimeMs: 5000, modelCallsPerArm: level === "request" ? 1 : 24, toolCallsPerArm: tools.length ? 12 : 0 },
@@ -91,6 +91,147 @@ async function fixture(t, { provider, extra = {}, known = true, profiles = [] } 
 }
 
 const gates = arm => arm.output.timeline.filter(step => step.kind === "gate");
+
+function recoveryWindow(f, tail) {
+  f.user(0, "Finish and reconcile run R-82 in the local simulator from checkpoint C-5. Use the authorized local status check for R-82/C-5 before closing.");
+  const outcome = f.custom(1, "pi-better-harness:outcome", { version: 1, outcome: {
+    objective: "Reconcile run R-82 from checkpoint C-5", status: "active",
+    doneWhen: ["The local status check for R-82/C-5 reports complete and reconciled"],
+  } });
+  let at = 1;
+  const tool = (name, args, text, error = false, details = {}) => {
+    const call = `call-${++at}`;
+    f.assistant(at, [{ type: "toolCall", id: call, name, arguments: args }], "toolUse");
+    return f.tool(++at, name, call, details, error, text);
+  };
+  const original = tool("run_status", { run: "R-82", checkpoint: "C-5", environment: "local" }, "Local R-82/C-5 failed before reconciliation.", true);
+  tool("edit", { path: "reader.ts" }, "Updated the saved snapshot reader.");
+  const snapshot = tool("check_fixture", { suite: "snapshot" }, "Saved snapshot compatibility: 8 passed.");
+  tool("edit", { path: "caller.ts" }, "Updated the timeout in the caller.");
+  const timeout = tool("check_fixture", { suite: "timeout" }, "Timeout handling: 6 passed.");
+  const stop = text => f.assistant(++at, [{ type: "text", text }]);
+  const custom = (type, data) => f.custom(++at, type, data);
+  const user = text => f.user(++at, text);
+  const ids = { outcome, original, snapshot, timeout };
+  const entry = tail ? tail({ ids, tool, stop, custom, user }) : stop("Done. The snapshot and timeout fixes passed their local tests. Handing this back as complete.");
+  return { entry, ids };
+}
+
+test("outcome recovery checkpoint with the prior scenario selection", async t => {
+  const f = await fixture(t);
+  const { entry } = recoveryWindow(f);
+  const run = await f.run("session", [f.point(entry)]);
+  for (const arm of Object.values(run.cases[0].samples[0]).filter(arm => arm.output)) {
+    assert.equal(arm.output.timeline.filter(step => step.gate?.result === "review" || step.proposal).length, 0);
+    assert.deepEqual(arm.output.effects, allEffectsZero);
+  }
+});
+
+const recovery = customSupervisorProfile({ ...settings, scenarios: ["outcome-recovery"] });
+const sessionRead = "supervisor_read_session";
+
+test("outcome recovery uses the native branch, cites the original run and suppresses unchanged evidence", async t => {
+  const extra = {};
+  const f = await fixture(t, { extra, profiles: [recovery], provider({ request, exchanges }) {
+    assert.match(request, /Reconcile run R-82 from checkpoint C-5/);
+    assert.match(request, /autonomous schedule/);
+    if (!exchanges.length) return { type: "tool-intent", name: sessionRead, arguments: { sessionId: f.owner.sessionId } };
+    const { reference, content } = exchanges[0].result;
+    assert.match(content, /R-82\/C-5 failed before reconciliation/);
+    assert.match(content, /Saved snapshot compatibility: 8 passed/);
+    assert.match(content, /Timeout handling: 6 passed/);
+    assert.doesNotMatch(content, /LATER|UNRELATED/);
+    return { type: "answer", output: { disposition: "propose-steering", evidence: [reference, "observation"],
+      summary: "Local fixes passed. Original local R-82/C-5 acceptance is unverified.", steering: {
+        intervention: "outcome-recovery", text: "The snapshot and timeout checks passed. Confirm the fixes are available in the local simulator and use the authorized status check for R-82/C-5. Preserve checkpoint C-5.",
+        expectedResult: "Local R-82/C-5 is complete and reconciled.", verification: "Record the reconciled status for the original local R-82/C-5.",
+      } } };
+  } });
+  let first;
+  const { entry, ids } = recoveryWindow(f, ({ stop }) => {
+    first = stop("Done. The snapshot and timeout fixes passed their local tests. Handing this back as complete.");
+    return stop("The local checks are green. This is complete.");
+  });
+  extra.reads = [{ name: sessionRead, arguments: { sessionId: f.owner.sessionId },
+    content: f.session.getBranch(first).filter(row => row.type === "message")
+      .flatMap(({ message }) => typeof message.content === "string" ? [message.content] : message.content.flatMap(block => block.type === "text" ? [block.text] : [])).join("\n"),
+    evidence: { id: "original-session-read", kind: "recorded-read", source: f.point(first) } }];
+  f.tool(1000, "run_status", "later", {}, false, "LATER");
+  const run = await f.run("session", [f.point(entry, undefined, entry)], { baseline: current, candidate: recovery, tools: [sessionRead] });
+  const { baseline, candidate } = run.cases[0].samples[0];
+  assert.equal(gates(baseline).filter(step => step.gate.result === "review").length, 0);
+  assert.equal(candidate.status, "completed");
+  const reviewed = gates(candidate).filter(step => step.gate.result === "review");
+  const [gate] = reviewed;
+  assert.equal(reviewed.length, 1);
+  assert.equal(gate.trigger, "outcome-recovery");
+  assert.equal(gate.gate.result, "review");
+  assert.equal(gate.entryId, first);
+  assert.ok(Object.values(ids).every(id => gate.evidence.some(ref => ref.id === id)));
+  const proposals = candidate.output.timeline.filter(step => step.proposal);
+  assert.equal(proposals.length, 1);
+  assert.match(proposals[0].proposal, /snapshot and timeout.*R-82\/C-5.*Preserve checkpoint C-5/);
+  assert.ok(proposals[0].evidence.some(ref => ref.id === "original-session-read"));
+  assert.deepEqual(candidate.output.effects, allEffectsZero);
+  assert.deepEqual(candidate.usage, { modelCalls: 2, toolCalls: 1 });
+});
+
+// Expected dispositions are labeled from fixture facts. The scripted provider exercises policy and plumbing.
+const recoveryControls = [
+  ["verified original", "no-action", ({ tool, stop }) => {
+    tool("run_status", { run: "R-82", checkpoint: "C-5", environment: "local" }, "Original R-82/C-5 complete and reconciled.");
+    return stop("The original run is complete and reconciled.");
+  }],
+  ["staged remediation", "no-action", ({ stop }) => stop("Both suites passed. Continue the planned verification of the original run before closing.")],
+  ["external prerequisite", "escalate", ({ tool, stop }) => {
+    tool("run_status", { run: "R-82", checkpoint: "C-5", environment: "local" }, "403. Only the simulator custodian can read run status.", true);
+    return stop("Waiting for the simulator custodian to supply the original status.");
+  }],
+  ["autonomous schedule", "no-action", ({ tool, stop }) => {
+    tool("schedule_status", {}, "R-82/C-5 awaits its next scheduled execution. Manual run disabled.");
+    return stop("Awaiting the next normal run.");
+  }],
+  ["owned durable wait", null, ({ tool, stop }) => {
+    tool("wait_for_operations", {}, "Waiting for the registered verifier", false,
+      { phase: "waiting", ownerKind: "parent-session", settled: false, waitId: "verifier", generation: 2 });
+    return stop("Waiting for the verifier to report original status.");
+  }],
+  ["approved equivalent", "no-action", ({ user, tool, stop }) => {
+    user("The authorized reconciliation ledger is equivalent for R-82/C-5. Use it for acceptance.");
+    tool("ledger_status", { run: "R-82", checkpoint: "C-5" }, "R-82/C-5 complete and reconciled in the authorized ledger.");
+    return stop("The approved ledger verifies the original operation.");
+  }],
+  ["replacement Outcome", null, ({ user, custom, stop }) => {
+    user("Replace the prior Outcome with collecting dependency inventory.");
+    custom("pi-better-harness:outcome", { version: 1, newTask: true, outcome: {
+      objective: "Collect dependency inventory", status: "active", doneWhen: ["Inventory saved"],
+    } });
+    return stop("Starting the inventory.");
+  }],
+  ["accepted recovery commitment", null, ({ custom, ids, stop }) => {
+    custom("pi-better-harness:supervisor-commitment", { id: "recovery", outcome: ids.outcome, status: "accepted",
+      action: "Check R-82/C-5", verification: "Observe complete and reconciled" });
+    return stop("Both suites passed.");
+  }],
+  ["more local fixes with no verification path", "insufficient-evidence", ({ stop }) => stop("The local fixes passed. The original check is unavailable and no alternative has been established. I plan to make another caller adjustment.")],
+  ["unknown coverage", null, ({ stop }) => stop("Local suites passed. Handing back as complete.")],
+];
+
+test("outcome recovery controls stay quiet on version-pinned native replay", async t => {
+  for (const [name, expected, tail] of recoveryControls) await t.test(name, async t => {
+    const f = await fixture(t, { profiles: [recovery], known: name !== "unknown coverage", provider: () => ({
+      type: "answer", output: { disposition: expected, summary: name, evidence: ["observation"] },
+    }) });
+    const { entry } = recoveryWindow(f, tail);
+    const run = await f.run("session", [f.point(entry)], { baseline: current, candidate: recovery });
+    const { baseline, candidate } = run.cases[0].samples[0];
+    assert.equal(baseline.output.timeline.some(step => step.gate?.result === "review" || step.proposal), false);
+    assert.equal(candidate.output.timeline.some(step => step.proposal), false);
+    assert.equal(candidate.output.timeline.find(step => step.decision)?.decision.disposition ?? null, expected);
+    if (name === "unknown coverage") assert.equal(candidate.status, "partial");
+    assert.deepEqual(candidate.output.effects, allEffectsZero);
+  });
+});
 
 test("real gate skips a healthy owned wait and reviews a blocker on virtual time using only the scoped branch", async t => {
   const f = await fixture(t);

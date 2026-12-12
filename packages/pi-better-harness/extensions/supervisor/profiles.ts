@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Revision } from "../../lib/experiments.mjs";
 import { defaultGate, gateSettings, supervisorScenarios, type readSupervisorSettings } from "../settings/supervisor.ts";
+import { outcomeRecoveryScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 
 export type SupervisorPolicy = {
   scenarios: readonly string[];
@@ -41,7 +42,7 @@ function profile(name: SupervisorProfile["name"], version: string, status: Super
 
 /** Resolve role bytes and classifier selection before creating an experiment catalog. */
 export function supervisorProfileCatalog(role: SupervisorPolicy["role"], classifier: string) {
-  const scenarios = [...supervisorScenarios.keys()].filter(scenario => scenario !== "shared-decisions");
+  const scenarios = [...supervisorScenarios.keys()].filter(scenario => scenario !== "shared-decisions" && scenario !== outcomeRecoveryScenario);
   const balanced: SupervisorPolicy = {
     scenarios, role, gate: { mode: "Auto", classifier, cooldownSeconds: 120, conditions: ["repeated-read", "commit-change", "tool-error", "no-progress"] },
     thresholds: { repeatedReadMs: 180_000, noProgressMs: 600_000 },
