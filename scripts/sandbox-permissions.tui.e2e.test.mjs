@@ -31,13 +31,18 @@ function capturedCells(line) {
             else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) style.background = String(code);
             else if (code === 38 || code === 48) {
                 const end = i + (codes[i + 1] === 2 ? 5 : 3);
-                if (code === 48) style.background = codes.slice(i, end + 1).join(";");
-                i = end;
+                if (code === 48) style.background = codes.slice(i, end).join(";");
+                i = end - 1;
             }
         }
     }
     return cells;
 }
+
+test("tmux color parameters preserve subsequent style changes", () => {
+    assert.deepEqual(capturedCells("\x1b[7;38;5;123;27mA"), [{ char: "A", inverse: false }]);
+    assert.deepEqual(capturedCells("\x1b[48;2;1;2;3;4mB"), [{ char: "B", background: "48;2;1;2;3", underline: true }]);
+});
 
 function assertSelectedRow(capture, theme, activeColumn) {
     const focused = capture.split("\n")
