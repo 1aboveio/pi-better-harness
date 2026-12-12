@@ -1035,19 +1035,32 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24.14.1
+      - name: Prove SDK launch survives a macOS runtime restart
+        if: ${{ !cancelled() && matrix.suite == 'launch-1' && steps.launch-node.outcome == 'success' }}
+        working-directory: packages/pi-better-server
+        run: |
+          # The ordinary restart exercises FIFO cleanup and exact live writer
+          # adoption. Give it an isolated CPU budget. Linux also runs the
+          # journal-only replay variant in the complete launch shards.
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test \
+            --test-skip-pattern='journal-only crash recovery$' test/runtime-subagent-launch.test.ts
       - name: Prove subagent launch and bootstrap ownership on Node 24
         if: ${{ !cancelled() && steps.launch-node.outcome == 'success' }}
         working-directory: packages/pi-better-server
         env:
           SUITE: ${{ matrix.suite }}
         run: |
-          shard=${SUITE#launch-}
-          if [[ "$shard" == 1 ]]; then
-            node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-launch.test.ts
-            bash ../pi-better-subagents/tests/ci-sandbox-launch.sh 1 2 test/runtime-subagent-launch.test.ts
+          # Linux still runs the portable bootstrap and continuation crash
+          # permutations. Keep the installed idle exit and launch liveness
+          # checks on macOS with their own fixture roots.
+          if [[ "$SUITE" == launch-1 ]]; then
+            tests=(test/runtime-subagent-park.test.ts test/runtime-subagent-launch-refresh.test.ts)
           else
-            bash ../pi-better-subagents/tests/ci-sandbox-launch.sh 2 2
+            # The confined packages job already runs the Seatbelt Supervisor
+            # tools test. Keep the POSIX installer and process budgets here.
+            tests=(test/runtime-subagent-install-preload.test.ts test/runtime-subagent-supervision.test.ts)
           fi
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=2 "${tests[@]}"
 
   macos-confined-packages:
     name: macos-sandbox (confined packages)
