@@ -88,8 +88,12 @@ Use Pi 1.0.0 or newer and Node.js 22.19.0 or newer.
 
 ```sh
 npm install
+# Once per fresh npm cache, fetch the locked dependencies for the historical restart fixture.
+node --import tsx packages/operation-coordinator/tests/fixtures/pinned-managed-runtime.ts --prime-cache
 npm run verify
 ```
+
+The fixture checks an upgrade from an archived daemon. It installs that daemon from its own lockfile offline during the tests. See the [Coordinator test setup](../packages/operation-coordinator/README.md) for shallow checkouts.
 
 Useful narrower checks:
 
