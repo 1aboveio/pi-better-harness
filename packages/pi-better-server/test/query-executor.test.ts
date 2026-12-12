@@ -1691,6 +1691,30 @@ test("directory entry watchers publish repeated atomic commits without the inven
   assert.equal(f.executor.metrics().executor.worker, "stopped");
 });
 
+test("Darwin publishes the first atomic raw metadata commit after a quiet window to ten subscribers", {
+  skip: process.platform !== "darwin", timeout: 15000,
+}, async t => {
+  const f = await fixture(); // The 60-second repair interval cannot satisfy this test.
+  const { measureEventPublication } = await import(new URL("../scripts/event-publication/measure.mjs", import.meta.url).href);
+  try {
+    const id = "sa_quiet_publication", directory = join(f.root, "runs", id), metaPath = join(directory, "meta.json");
+    mkdirSync(directory);
+    writeFileSync(metaPath, JSON.stringify({ id, cwd: f.root, status: "running", pid: process.pid, startedAt: Date.now(),
+      callbackOrigin: { cwd: f.root, sessionId: "parent" }, name: "initial" }));
+    const client = await f.client(); await ready(f, client);
+    const scope = { cwd: f.root, sessionId: "parent", active: true };
+    assert.equal((await client.subscribe(scope)).rows[0]?.meta.name, "initial");
+    assert.equal(f.executor.metrics().activeMetadataWatchers, 1);
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    const report = await measureEventPublication({ socketPath: f.path, agentDir: f.root, scope, metaPath, taskId: id,
+      subscribers: 10, commits: 2, phase: "first-commit-after-quiet", diagnostics: () => f.executor.metrics() });
+    assert.ok(report.ms.max <= 1000, JSON.stringify(report));
+    assert.equal(report.ms.samples, 20);
+    const maxima = report.observations.map(({ recipients }: { recipients: { latencyMs: number }[] }) => Math.max(...recipients.map(r => r.latencyMs)).toFixed(3));
+    t.diagnostic(`First and second commit maxima (ms): ${maxima.join(", ")}`);
+  } finally { await f.close(); }
+});
+
 for (const source of ["runs", "attempts", "session-state"]) test(`source ${source} recreation after observed absence publishes without fallback`, { timeout: 10000 }, async t => {
   const f = await fixture();
   const durable = join(f.root, "durable"), sessionDir = join(durable, "sessions");

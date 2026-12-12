@@ -22,7 +22,7 @@ interface Query {
 }
 export type ReadStream = Pick<Duplex, "destroyed" | "writableLength" | "write" | "on" | "once" | "off">;
 interface Stream { socket: ReadStream; paused: boolean; generation: number; drain: () => void; close: () => void }
-interface WorkerMetrics { background?: Record<string, unknown>; sourceWatchers?: number; inventories?: number; coordinatorConnections?: number; indexConnections?: number; sqlite?: { opens: number; active: number; maximum: number }; [key: string]: unknown }
+interface WorkerMetrics { background?: Record<string, unknown>; sourceWatchers?: number; activeMetadataWatchers?: number; inventories?: number; coordinatorConnections?: number; indexConnections?: number; sqlite?: { opens: number; active: number; maximum: number }; [key: string]: unknown }
 export interface QueryExecutorOptions {
   queryCacheDiagnostics?: boolean;
   capacity?: number; timeoutMs?: number; maxConnections?: number; watchdogMs?: number;
@@ -177,7 +177,7 @@ export class WorkQueryExecutor {
       this.exited = true;
       void this.sourceWatches.revoke(generation).catch(() => {});
       const sqlite = this.workerMetrics.sqlite;
-      this.workerMetrics = { ...this.workerMetrics, sourceWatchers: 0, coordinatorConnections: 0, indexConnections: 0,
+      this.workerMetrics = { ...this.workerMetrics, sourceWatchers: 0, activeMetadataWatchers: 0, coordinatorConnections: 0, indexConnections: 0,
         ...(sqlite ? { sqlite: { ...sqlite, active: 0 } } : {}) };
       this.fail(new Error(`runtime-unhealthy: read worker exited (${code}); rebuilding reads after recovery`));
       this.scheduleRecovery();
