@@ -51,33 +51,60 @@ function run(command, args, cwd, env, ms = 40_000) {
   });
 }
 
+async function inParallel(tasks) {
+  const failures = [];
+  // Wait for every child before returning the first failure. The shell may
+  // collect evidence or remove the fixture as soon as this runner exits.
+  await Promise.all(tasks.map(async ([label, task]) => {
+    const start = performance.now();
+    try {
+      await task();
+      console.log(`${label} completed in ${Math.round(performance.now() - start)} ms`);
+    } catch (error) {
+      failures.push(error);
+      console.error(`${label} failed`, error);
+    }
+  }));
+  if (failures.length) throw failures[0];
+}
+
 const provisionEnv = { ...env, npm_config_fetch_retries: "2", npm_config_fetch_timeout: "15000" };
 const piPrefix = join(root, "pi"), pi = join(piPrefix, "node_modules/.bin/pi");
 const piPackage = "@earendil-works/pi-coding-agent";
-writeFileSync(join(piPrefix, "package.json"), JSON.stringify({ private: true, dependencies: { [piPackage]: piVersion },
-  overrides: Object.fromEntries(["ai", "agent-core", "tui", "schema", "mcp", "codemode", "telemetry"].map(name => [`@earendil-works/pi-${name}`, piVersion])) }));
-console.log(`Install Pi ${piVersion}${needsRollback ? " and pinned baseline fixtures" : ""}`);
-await run("npm", ["install", "--no-audit", "--no-fund"], piPrefix, provisionEnv, 120_000);
-const piLock = json(join(piPrefix, "package-lock.json")).packages;
-assert.equal(piLock[`node_modules/${piPackage}`].version, piVersion);
-for (const [path, entry] of Object.entries(piLock)) {
-  if (/(?:^|\/)node_modules\/@earendil-works\/pi-[^/]+$/.test(path)) assert.equal(entry.version, piVersion, path);
+async function installPi() {
+  writeFileSync(join(piPrefix, "package.json"), JSON.stringify({ private: true, dependencies: { [piPackage]: piVersion },
+    overrides: Object.fromEntries(["ai", "agent-core", "tui", "schema", "mcp", "codemode", "telemetry"].map(name => [`@earendil-works/pi-${name}`, piVersion])) }));
+  await run("npm", ["install", "--no-audit", "--no-fund"], piPrefix, provisionEnv, 120_000);
+  const piLock = json(join(piPrefix, "package-lock.json")).packages;
+  assert.equal(piLock[`node_modules/${piPackage}`].version, piVersion);
+  for (const [path, entry] of Object.entries(piLock)) {
+    if (/(?:^|\/)node_modules\/@earendil-works\/pi-[^/]+$/.test(path)) assert.equal(entry.version, piVersion, path);
+  }
 }
 
 const inputs = join(root, "inputs");
-for (const name of needsRollback ? [background, server] : []) {
-  await run("npm", ["pack", "--quiet", "--pack-destination", inputs, `${name}@${baseline[name]}`], cwd, provisionEnv, 75_000);
+const baselineTarball = name => join(inputs, `${name}-${baseline[name]}.tgz`);
+async function unpack(path, directory) {
+  mkdirSync(directory, { recursive: true });
+  await run("tar", ["-xzf", path, "--strip-components=1", "-C", directory], cwd, env);
+}
+async function provisionBaseline(name) {
   const directory = join(inputs, name);
-  mkdirSync(directory);
-  await run("tar", ["-xzf", join(inputs, `${name}-${baseline[name]}.tgz`), "--strip-components=1", "-C", directory], cwd, env);
+  await run("npm", ["pack", "--quiet", "--pack-destination", inputs, `${name}@${baseline[name]}`], cwd, provisionEnv, 75_000);
+  await unpack(baselineTarball(name), directory);
   assert.equal(manifestOf(directory).version, baseline[name]);
 }
 
-console.log("Build the checkout's runtime archives and clients");
-await run(process.execPath, ["scripts/sync-runtime-client.mjs"], workspace, env);
-for (const [task, packageName] of [["build:installer", server], ["build:doctor", server], ["build:web", name]]) {
-  await run("npm", ["run", task, "-w", packageName], workspace, env);
-}
+console.log(`Prepare installed generation fixtures (${mode})`);
+await inParallel([
+  [`Install Pi ${piVersion}`, installPi],
+  ...(needsRollback ? [background, server].map(name => [`Fetch ${name}@${baseline[name]}`, () => provisionBaseline(name)]) : []),
+  ["Build Harness web assets", () => run("npm", ["run", "build:web", "-w", name], workspace, env)],
+  ["Build Server archives and runtime clients", async () => {
+    await run(process.execPath, ["scripts/sync-runtime-client.mjs"], workspace, env);
+    for (const task of ["build:installer", "build:doctor"]) await run("npm", ["run", task, "-w", server], workspace, env);
+  }],
+]);
 
 const packages = [];
 const serverIdentities = {};
@@ -91,66 +118,75 @@ async function pack(stage, manifest) {
   await run("npm", ["pack", "--quiet", "--ignore-scripts", "--pack-destination", root], stage, { ...env, npm_config_cache: join(root, "pack-cache") });
   recordPackage(manifest, join(root, `${manifest.name}-${manifest.version}.tgz`));
 }
-if (needsRollback) recordPackage(manifestOf(join(inputs, server)), join(inputs, `${server}-${baseline[server]}.tgz`));
-const goalStage = join(root, `pack-${goal}`);
-cpSync(packageDir(goal), goalStage, { recursive: true, filter: path => basename(path) !== "node_modules" });
-const goalManifest = manifestOf(goalStage);
-await pack(goalStage, goalManifest);
 const updatePlans = needsRollback ? [candidate, next, interrupted] : [candidate, next];
-const fixturePlans = needsRollback ? [...updatePlans, baseline] : updatePlans;
-for (const { [server]: version } of updatePlans) {
-  const stage = join(root, `pack-server-${version}`);
-  cpSync(packageDir(server), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
-  const manifest = manifestOf(stage);
+function stagePackage(component, stage = join(root, `pack-${component}`)) {
+  cpSync(packageDir(component), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
+  return stage;
+}
+async function packServer() {
+  const stage = stagePackage(server);
+  const original = manifestOf(stage);
   const serverSource = join(stage, "src/version.ts");
-  if (version !== manifest.version) {
-    writeFileSync(serverSource, readFileSync(serverSource, "utf8").replace(JSON.stringify(manifest.version), JSON.stringify(version)));
-    manifest.version = version;
-  }
-  serverIdentities[version] = createHash("sha256").update(readFileSync(serverSource)).digest("hex");
-  // npm may otherwise use the tarball by integrity without making a request.
-  if (version === interrupted[server]) manifest.coexistenceFixture = randomUUID();
-  await pack(stage, manifest);
-}
-for (const plan of fixturePlans) {
-  for (const component of [background, subagents]) {
-    const stage = plan === baseline
-      ? join(root, `pack-${baseline[name]}`, "node_modules", component)
-      : join(root, `pack-${component}-${plan[component]}`);
-    if (plan === baseline) {
-      mkdirSync(stage, { recursive: true });
-      await run("tar", ["-xzf", join(root, `${component}-${candidate[component]}.tgz`), "--strip-components=1", "-C", stage], cwd, env);
-    } else {
-      cpSync(packageDir(component), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
+  const source = readFileSync(serverSource, "utf8");
+  for (const { [server]: version } of updatePlans) {
+    const manifest = { ...original, version };
+    if (version !== original.version) {
+      writeFileSync(serverSource, source.replace(JSON.stringify(original.version), JSON.stringify(version)));
     }
-    const manifest = manifestOf(stage);
-    assert.equal(manifest.dependencies[server], candidate[server], `${component} must use the candidate Server pin`);
-    manifest.version = plan[component];
-    manifest.dependencies[server] = plan[server];
-    if (plan === baseline) {
-      writeFileSync(join(stage, "package.json"), JSON.stringify(manifest));
-      if (component === background) {
-        cpSync(join(inputs, background, "runtime-client/artifacts"), join(stage, "runtime-client/artifacts"), { recursive: true });
-      }
-    } else await pack(stage, manifest);
+    serverIdentities[version] = createHash("sha256").update(readFileSync(serverSource)).digest("hex");
+    // npm may otherwise use the tarball by integrity without making a request.
+    if (version === interrupted[server]) manifest.coexistenceFixture = randomUUID();
+    await pack(stage, manifest);
   }
 }
-for (const plan of fixturePlans) {
-  const version = plan[name];
-  const stage = join(root, `pack-${version}`);
-  cpSync(packageDir(name), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
-  const manifest = manifestOf(stage);
-  manifest.version = version;
-  assert.equal(manifest.dependencies[goal], goalManifest.version, `Harness must use the candidate ${goal} pin`);
+function componentManifest(manifest, plan) {
+  assert.equal(manifest.dependencies[server], candidate[server], `${manifest.name} must use the candidate Server pin`);
+  return { ...manifest, version: plan[manifest.name], dependencies: { ...manifest.dependencies, [server]: plan[server] } };
+}
+
+const goalVersion = manifestOf(packageDir(goal)).version;
+function harnessManifest(manifest, plan) {
+  assert.equal(manifest.dependencies[goal], goalVersion, `Harness must use the candidate ${goal} pin`);
+  const dependencies = { ...manifest.dependencies };
   for (const dependency of related) {
-    assert.equal(manifest.dependencies[dependency], candidate[dependency], `Harness must use the candidate ${dependency} pin`);
-    manifest.dependencies[dependency] = plan[dependency];
+    assert.equal(dependencies[dependency], candidate[dependency], `Harness must use the candidate ${dependency} pin`);
+    dependencies[dependency] = plan[dependency];
   }
-  if (plan === baseline) manifest.bundledDependencies = [background, subagents];
+  return { ...manifest, version: plan[name], dependencies };
+}
+async function packVersions(component, fixtureManifest) {
+  // Only the fixture manifests vary. Pack each version to completion before
+  // reusing its staging tree. npm still produces a distinct tarball each time.
+  const stage = stagePackage(component);
+  const original = manifestOf(stage);
+  for (const plan of updatePlans) await pack(stage, fixtureManifest(original, plan));
+}
+await inParallel([
+  [`Pack ${server}`, packServer],
+  ...[background, subagents].map(component => [`Pack ${component}`, () => packVersions(component, componentManifest)]),
+  [`Pack ${name}`, () => packVersions(name, harnessManifest)],
+  [`Pack ${goal}`, async () => {
+    const stage = stagePackage(goal);
+    await pack(stage, manifestOf(stage));
+  }],
+]);
+if (needsRollback) {
+  recordPackage(manifestOf(join(inputs, server)), baselineTarball(server));
+  const stage = stagePackage(name, join(root, `pack-${baseline[name]}`));
+  for (const component of [background, subagents]) {
+    const bundled = join(stage, "node_modules", component);
+    await unpack(join(root, `${component}-${candidate[component]}.tgz`), bundled);
+    writeFileSync(join(bundled, "package.json"), JSON.stringify(componentManifest(manifestOf(bundled), baseline)));
+    if (component === background) {
+      cpSync(join(inputs, background, "runtime-client/artifacts"), join(bundled, "runtime-client/artifacts"), { recursive: true });
+    }
+  }
+  const manifest = harnessManifest(manifestOf(stage), baseline);
+  manifest.bundledDependencies = [background, subagents];
   await pack(stage, manifest);
 }
 const fetched = [];
-const localVersions = { ...candidate, [goal]: goalManifest.version };
+const localVersions = { ...candidate, [goal]: goalVersion };
 const registry = createServer((req, res) => {
   const path = req.url;
   const metadataPackage = path?.slice(1);
