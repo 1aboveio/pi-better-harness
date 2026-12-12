@@ -176,6 +176,21 @@ test("outcome recovery uses the native branch, cites the original run and suppre
   assert.deepEqual(candidate.usage, { modelCalls: 2, toolCalls: 1 });
 });
 
+test("outcome recovery applies the existing cooldown when a new local result arrives", async t => {
+  const f = await fixture(t, { profiles: [recovery] });
+  const { entry } = recoveryWindow(f, ({ tool, stop }) => {
+    stop("Local tests passed. The work is complete.");
+    tool("check_fixture", { suite: "additional-local" }, "Another local suite passed.");
+    return stop("The additional local suite passed. Done.");
+  });
+  const run = await f.run("session", [f.point(entry)], { candidate: recovery });
+  const { candidate } = run.cases[0].samples[0];
+  const reviews = gates(candidate).filter(step => step.trigger === "outcome-recovery");
+  assert.deepEqual(reviews.map(step => step.gate.result), ["review", "suppressed"]);
+  assert.match(reviews[1].gate.reason, /review cooldown/);
+  assert.equal(f.modelCalls.length, 1);
+});
+
 // Expected dispositions are labeled from fixture facts. The scripted provider exercises policy and plumbing.
 const recoveryControls = [
   ["verified original", "no-action", ({ tool, stop }) => {
