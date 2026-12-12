@@ -1,8 +1,10 @@
-import { chmodSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import assert from "node:assert/strict";
 import { inspectDaemonOwner } from "../../packages/pi-better-server/src/daemon-owner.ts";
+import { digest, nodeDistribution } from "../../packages/pi-better-server/scripts/private-runtime/format.ts";
+import { prepareLocalRuntimeRoot } from "../../packages/pi-better-server/src/startup/stage-local.ts";
 
 /** Allocate a private fixture root for a managed runtime. The caller owns cleanup. */
 export function makeOwnedRuntimeFixture(prefix) {
@@ -13,6 +15,15 @@ export function makeOwnedRuntimeFixture(prefix) {
 }
 
 export async function prepareOwnedRuntime(agentDir) {
+  if (process.env.PI_TEST_NODE_ARCHIVE) {
+    const platform = `${process.platform}-${process.arch}`;
+    const dist = nodeDistribution(platform, process.env.PI_SERVER_NODE_VERSION);
+    const archive = readFileSync(process.env.PI_TEST_NODE_ARCHIVE);
+    assert.equal(digest(archive), dist.archiveSha256, `fixture Node archive must match ${dist.url}`);
+    const cache = prepareLocalRuntimeRoot({ agentDir });
+    const extension = basename(dist.url).slice(dist.directory.length);
+    writeFileSync(join(cache, `${dist.directory}-${dist.archiveSha256}${extension}`), archive, { mode: 0o600 });
+  }
   // Fixture setup owns the canonical build prerequisite, once per test process.
   await import("../sync-runtime-client.mjs");
   // Cleanup-only entry points do not require the generated standalone client.
