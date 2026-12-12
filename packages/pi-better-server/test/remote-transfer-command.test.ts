@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { SessionManager, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { DaemonClient } from "../src/client.ts";
 import { localStateDir, readLocalRecord } from "../src/detach/local-state.ts";
@@ -270,7 +270,7 @@ function localSession(fixture: Awaited<ReturnType<typeof transferFixture>>): Non
     provider: "fake", model: "fake-1", stopReason: "stop", timestamp: 0,
     usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
   return {
-    manager, isBusy: () => false, pi: { on() {} } as unknown as ExtensionAPI,
+    manager, isBusy: () => false, pi: { events: createEventBus(), on() {} } as unknown as ExtensionAPI,
     info: { sessionId: manager.getSessionId(), cwd: fixture.local.cwd, sessionFile: manager.getSessionFile(), model: "fake/fake-1" },
   };
 }
