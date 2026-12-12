@@ -121,12 +121,13 @@ try {
   await until('legacy commands',()=>[0,1].every(index=>{try{return Number(readFileSync(join(cwd,`legacy-pid-${index}`),'utf8'))>0;}catch{return false;}}));
   await work.request('runtime_cancellation_status');
   for (const count of (process.env.PI_FULL_RUNTIME_MATRIX_ONLY?[1]:[1,5,10])) {
-    const pendingClients = Array.from({ length: count - clients.length }, () => {
+    // Each foreground verifies the managed archive during startup. Run one
+    // startup at a time to limit contention before measuring steady state.
+    while (clients.length < count) {
       const { child, ready } = startForeground(count);
       clients.push(child);
-      return ready;
-    });
-    await Promise.all(pendingClients);
+      await ready;
+    }
     await work.get({cwd,active:true});
     const warmup=[];
     (report.warmups??=[]).push({clients:count,observations:warmup});
