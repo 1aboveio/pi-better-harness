@@ -220,9 +220,7 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
         assert.equal(held?.owner_branch_id, park.ownerBranchId);
       }
       finally { completedDependencies.close(); }
-      // Terminal metadata and SQLite facts can precede the successor's in-memory
-      // reconciliation. Keep the real idle budget anchored to those facts.
-      const idleStarted = Date.now(), idleDeadline = idleStarted + 35000;
+      const terminalObservedAt = Date.now();
       trace?.mark("diagnostic-hello");
       // Use the SDK-free runtime handshake, including exact-root/capability
       // validation. A supplied socket does not register runtime-client retention.
@@ -247,7 +245,7 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
       let lastStatus: any;
       if (diagnostic) try {
         trace?.mark("runtime-clients-detached");
-        const detachedBy = idleStarted + 10000;
+        const detachedBy = terminalObservedAt + 10000;
         do {
           lastStatus = await diagnostic.request("runtime_get_status");
           assert.equal(lastStatus.instanceId, observedInstance);
@@ -258,13 +256,18 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
         // The passive inventory may carry a pre-terminal runner sample. A fresh
         // sample must converge to the exact status dispatch after control work drains.
         const assertQuietIfFresh = () => {
-          if (lastStatus.livenessObservation.observedAt >= idleStarted) {
+          if (lastStatus.livenessObservation.observedAt >= terminalObservedAt) {
             assert.ok(onlyStatusProbeRemains(lastStatus),
               `terminal unavailable work grants no fresh runtime liveness beyond its exact status dispatch: ${JSON.stringify(lastStatus.livenessReasons)}`);
           }
         };
+        // The daemon sets its idle origin when the last registered client
+        // detaches. Measure the real idle and shutdown window from that proof.
+        const idleStarted = Date.now(), idleDeadline = idleStarted + 35000;
         trace?.mark("idle-socket-close");
-        if (lastStatus.nextIdleDeadline !== null) assert.ok(lastStatus.nextIdleDeadline <= idleStarted + 30000);
+        if (lastStatus.nextIdleDeadline !== null) {
+          assert.ok(lastStatus.nextIdleDeadline <= idleStarted + 30000, `Unexpected successor idle deadline: ${JSON.stringify(lastStatus)}`);
+        }
         while (existsSync(join(transport, "pi-server.sock"))) {
           assert.ok(Date.now() < idleDeadline, `Unavailable wait kept runtime management active: ${JSON.stringify(lastStatus)}`);
           await delay(100);
@@ -288,7 +291,7 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
           runtimeIdleMs: 30000, shutdownBudgetMs: 5000, elapsedMs: Date.now() - idleStarted,
           exitedOwners: runtimeOwners } }));
       } finally { diagnostic.close(); }
-      else await awaitRuntimeExit(Math.min(idleDeadline, Date.now() + 5000));
+      else await awaitRuntimeExit(Date.now() + 5000);
       trace?.mark("continuation-remains-unlaunched");
       assert.equal(existsSync(`${entered}.continued`), false);
       return;
