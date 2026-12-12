@@ -247,6 +247,7 @@ export class SupervisorWork {
                 const id = `check:${randomUUID()}`;
                 this.events.record(saved, { id, at: now, trigger: "follow-up", branch: saved.branch, subjectId: saved.subjectId,
                     outcome: saved.outcome, outcomeRevision: saved.outcomeRevision, settingsRevision: saved.settingsRevision,
+                    ...((saved.trigger === "outcome-recovery" || saved.followUpScenario === "outcome-recovery") && { followUpScenario: "outcome-recovery" }),
                     evidence: follow.reason, evidenceRevision: saved.evidenceRevision, timing: "One-shot check",
                     gate: { source: "Policy", result: "review", reason: follow.reason } });
                 this.insert(id, chain, claim.id, claim.sessionFile, follow.question, follow.reason, due, claim.expires);

@@ -5,12 +5,97 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { openStore } from "../../operation-coordinator/index.ts";
+import type { SupervisorEvent } from "../../operation-coordinator/src/supervisor-events.ts";
 // @ts-expect-error The daemon uses this generated runtime module.
 import { findSavedConversation } from "../src/runtime/domain/subagents/continuation.domain.mjs";
 import { supervisorSubject } from "../src/runtime/supervisor-scope.ts";
+import { readSupervisorSettings, SupervisorAdmission } from "../src/runtime/supervisor-admission.ts";
+import { supervisorEventRuntime } from "../src/runtime/supervisor-events.ts";
+import { supervisorInvestigationRuntime, type InvestigationSources } from "../src/runtime/supervisor-investigation.ts";
+import type { SupervisorRecipientRuntime } from "../src/runtime/supervisor-recipient.ts";
+import { supervisorWorkRuntime } from "../src/runtime/supervisor-work.ts";
 import { makeEnv, waitFor } from "./helpers.ts";
+
+test("Outcome recovery uses selected scenario, scoped work, approval and observation-only follow-up", async t => {
+  const { agentDir, cwd: workspace } = makeEnv();
+  const session = SessionManager.create(workspace, workspace);
+  session.appendMessage({ role: "user", content: "Verify original run R-82 at C-5", timestamp: Date.now() });
+  const outcome = session.appendCustomEntry("pi-better-harness:outcome", { version: 1, outcome: {
+    objective: "Reconcile R-82 at C-5", status: "active", doneWhen: ["Original run reconciles"],
+  } });
+  session.appendMessage({ role: "assistant", content: [{ type: "text", text: "Local fixes passed. Done." }],
+    api: "openai-completions", provider: "openai", model: "fixture", stopReason: "stop", timestamp: Date.now(),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  const scope = { workspace, sessionId: session.getSessionId() };
+  const subject = supervisorSubject({ ...scope, agentDir }, session.getBranch())!;
+  const branch = session.getLeafId()!;
+  const sessionFile = session.getSessionFile()!;
+  const set = (enabled: boolean) => writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: {
+    enabled, scenarios: ["outcome-recovery"], scope: "selected", sessionIds: [scope.sessionId], revision: "recovery",
+  } } }));
+  set(true);
+  const store = openStore({ path: join(agentDir, "operation-coordinator.sqlite") });
+  const events = store.supervisorEvents(), queue = store.supervisorWork(), reviews = store.supervisorReviews();
+  const recipients = {
+    eventScope: () => scope, scopeWriter: () => "writer", verifyEvent: async (owner: typeof scope, id: string, anchor: string, scenario: string) =>
+      owner.sessionId === scope.sessionId && id === "outcome-fixture" && anchor === branch && scenario === "outcome-recovery",
+    verifyScope: async () => true, eventBinding: () => ({ scope, writerId: "writer", sessionFile }),
+    withScopeWriter: (_scope: typeof scope, write: () => unknown) => write(),
+  } as unknown as SupervisorRecipientRuntime;
+  const prompts: string[] = [];
+  const launchAttempts = new Set<string>();
+  const logs: string[] = [];
+  const sources: InvestigationSources = {
+    allowed: id => id === scope.sessionId, branch: async () => session.getBranch(), log: line => logs.push(line),
+    launch: async () => ({
+      async launchSupervision({ requestId, prompt, subject }) { subject.assertCurrent(); prompts.push(prompt); launchAttempts.add(requestId); },
+      reconcileSupervision: ({ requestId }) => launchAttempts.has(requestId) ?
+        { state: "attempt", runId: requestId, attemptId: "fixture", sessionFile } : { state: "absent" },
+      readSupervisionStatus: () => "completed", stopSupervision() {},
+      readSupervisionResult: () => ({ status: "completed", evidence: [{ id: "read", source: "session", target: scope.sessionId }], decision: {
+        disposition: "propose-steering", summary: "Local fixes passed. R-82 at C-5 is unverified.", evidence: ["read"],
+        steering: { intervention: "outcome-recovery", text: "Use the authorized status check for original R-82 at C-5.",
+          expectedResult: "Original run reconciles", verification: "Record original R-82 at C-5 reconciliation." },
+        ...(prompts.length === 1 && { followUp: { earliestAt: Date.now(), reason: "Observe the status record", question: "Has R-82 reconciled?", evidence: ["read"] } }),
+      } }),
+    }),
+  };
+  const admission = new SupervisorAdmission(() => readSupervisorSettings(agentDir));
+  const work = supervisorWorkRuntime(agentDir, queue, events, recipients, admission, { ...sources, available: () => true });
+  t.after(async () => { await work.stop(); store.close(); });
+  const investigator = supervisorInvestigationRuntime(agentDir, events, recipients, admission, sources, work);
+  const api = supervisorEventRuntime(agentDir, events, recipients, id => reviews.getById(id), sources.allowed, async () => null);
+  const observation = { id: "outcome-fixture", trigger: "outcome-recovery", at: Date.now(), branch, subjectId: subject.id,
+    outcome: subject.revision, outcomeRevision: subject.revision, evidenceRevision: "results", settingsRevision: "recovery",
+    evidence: `Outcome ${outcome}: Reconcile R-82 at C-5`, timing: "Owner settled", gate: { source: "Rule", result: "review", reason: "Verify original acceptance" } };
+  const socket = {};
+  await api.owner(socket, { action: "event-record", observation });
+  const request = { action: "event-investigate", eventId: observation.id, requestId: "f1bafba7-7f50-4f19-aedd-4c88863b1e40" };
+  assert.equal((await investigator.handle(socket, request)).status, "accepted", logs.join("\n"));
+  const row = await api.console({ op: "event-detail", ...scope, eventId: observation.id }) as SupervisorEvent;
+  assert.match(row.evidence, new RegExp(`Outcome ${outcome}`));
+  assert.equal(row.diagnosis, "Local fixes passed. R-82 at C-5 is unverified.");
+  assert.ok(row.reviewId);
+  const draft = reviews.getById(row.reviewId)!;
+  assert.equal(draft.scenario, "outcome-recovery");
+  assert.equal(draft.delivery, null);
+  assert.equal((await api.current(draft))?.evidenceRevision, observation.evidenceRevision);
+  await waitFor("outcome recovery follow-up", () => events.get(scope, observation.id)?.nextCheck?.status === "ran");
+  assert.equal((await investigator.handle(socket, request)).status, "accepted");
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0]!, /supervisor_read_session/);
+  assert.match(prompts[1]!, /Has R-82 reconciled/);
+  assert.equal(reviews.list().length, 1);
+  assert.equal(logs.length, 0, logs.join("\n"));
+  const peer = { ...scope, sessionId: "unselected" };
+  assert.deepEqual(events.history({ ...peer, subjectId: subject.id }).events, []);
+  set(false);
+  assert.equal((await investigator.handle(socket, request)).status, "disabled");
+  assert.equal((await api.current(draft))?.evidenceRevision, "event-superseded");
+});
 
 test("Daemon resumes immediate and due Supervisor work across claim and decision crashes", { timeout: 85_000 }, async t => {
   const env = makeEnv();

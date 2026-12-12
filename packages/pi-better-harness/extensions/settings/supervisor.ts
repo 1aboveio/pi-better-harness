@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { harnessSettingsPath, readHarnessSettings, updateHarnessSetting, type HarnessSettingsSeams } from "../shared-harness-settings.ts";
-import { handoffScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
+import { handoffScenario, outcomeRecoveryScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 
 const key = "supervisorMode";
 type SupervisorScope = "all" | "selected";
@@ -9,6 +9,7 @@ export const supervisorScenarios = new Map([
   ["ci-observation", "CI observation recovery"],
   ["stall-diagnosis", "Diagnose stalled Goals"],
   [handoffScenario, "Review unverified blocker handoffs"],
+  [outcomeRecoveryScenario, "Review unverified Outcome recovery"],
   ["scope-review", "Review Goal scope"],
   ["shared-fault", "Shared daemon fault diagnosis"],
   ["shared-decisions", "Consolidate authorization requests"],

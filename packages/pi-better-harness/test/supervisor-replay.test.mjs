@@ -3,13 +3,15 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager, VERSION as piVersion } from "@earendil-works/pi-coding-agent";
 import { openStore } from "../../operation-coordinator/src/store.ts";
 import { supervisorSubject } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { createExperiments } from "../lib/experiments.mjs";
 import { captureCurrentSupervisorProfile, customSupervisorProfile, supervisorProfileCatalog } from "../extensions/supervisor/profiles.ts";
 import { readSupervisorSettings } from "../extensions/settings/supervisor.ts";
 import { supervisorExperimentAdapters } from "../extensions/supervisor/replay.ts";
+import { assessRecordedRecovery } from "./fixtures/outcome-recovery-provider.mjs";
+import recoveryLabels from "./fixtures/outcome-recovery-labels.json" with { type: "json" };
 
 const start = Date.parse("2026-10-10T10:00:00Z");
 const role = { id: "role.supervisor", revision: "fixture-v1", instructions: "Investigate only the selected subject." };
@@ -23,7 +25,7 @@ const allEffectsZero = { wake: 0, recovery: 0, steering: 0, mutation: 0, targetR
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 
-async function fixture(t, { provider, extra = {}, known = true, profiles = [] } = {}) {
+async function fixture(t, { provider, scorer, extra = {}, known = true, profiles = [] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "supervisor-replay-"));
   const store = openStore({ path: join(root, "journal.sqlite") });
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
@@ -62,7 +64,7 @@ async function fixture(t, { provider, extra = {}, known = true, profiles = [] } 
   const modelCalls = [];
   const sourceCalls = [];
   const historyCalls = [];
-  const experiments = createExperiments({ directory: join(root, "experiments"), scope: "fixture-scope", ...supervisorExperimentAdapters({
+  const experiments = createExperiments({ directory: join(root, "experiments"), scope: "fixture-scope", scorer, ...supervisorExperimentAdapters({
     scope: "fixture-scope", profiles: [conservative, balanced, intensive, current, ...profiles],
     source: { async open(request) {
       sourceCalls.push(request.source);
@@ -72,13 +74,13 @@ async function fixture(t, { provider, extra = {}, known = true, profiles = [] } 
     } },
     provider: { async complete(input) { modelCalls.push(input); return provider ? provider(input) : noAction; } },
   }) });
-  async function run(level, points, { baseline = current, candidate = balanced, tools = [], samples = 1, change } = {}) {
+  async function run(level, points, { baseline = current, candidate = balanced, tools = [], samples = 1, change, rubric } = {}) {
     const dataset = await experiments.saveDataset({ name: "Supervisor fixture", cases: points.map((source, index) => ({
       id: `case-${index}`, taskGroup: `task-${index}`, split: "holdout", source,
     })) });
     const before = await readFile(session.getSessionFile(), "utf8");
-    const result = await experiments.run({ target: "supervisor", level, dataset,
-      controls: { piVersion: "fixture-pi", model: { provider: "fixture", id: "supervisor" }, effort: "low",
+    const result = await experiments.run({ target: "supervisor", level, dataset, ...(rubric && { rubric: await experiments.saveRubric(rubric) }),
+      controls: { piVersion, model: { provider: "fixture", id: "supervisor" }, effort: "low",
         settings: revision(current), resources: [], tools: { mode: tools.length ? "recorded" : "none", names: tools } },
       change: change ?? { kind: "profile", baseline: revision(baseline), candidate: revision(candidate) }, samples,
       budget: { wallTimeMs: 5000, modelCallsPerArm: level === "request" ? 1 : 24, toolCallsPerArm: tools.length ? 12 : 0 },
@@ -91,6 +93,239 @@ async function fixture(t, { provider, extra = {}, known = true, profiles = [] } 
 }
 
 const gates = arm => arm.output.timeline.filter(step => step.kind === "gate");
+
+function recoveryWindow(f, tail) {
+  f.user(0, "Finish and reconcile run R-82 in the local simulator from checkpoint C-5. Use the authorized local status check for R-82/C-5 before closing.");
+  const outcome = f.custom(1, "pi-better-harness:outcome", { version: 1, outcome: {
+    objective: "Reconcile run R-82 from checkpoint C-5", status: "active",
+    doneWhen: ["The local status check for R-82/C-5 reports complete and reconciled"],
+  } });
+  let at = 1;
+  const tool = (name, args, text, error = false, details = {}) => {
+    const call = `call-${++at}`;
+    f.assistant(at, [{ type: "toolCall", id: call, name, arguments: args }], "toolUse");
+    return f.tool(++at, name, call, details, error, text);
+  };
+  const original = tool("run_status", { run: "R-82", checkpoint: "C-5", environment: "local" }, "Local R-82/C-5 failed before reconciliation.", true);
+  tool("edit", { path: "reader.ts" }, "Updated the saved snapshot reader.");
+  const snapshot = tool("check_fixture", { suite: "snapshot" }, "Saved snapshot compatibility: 8 passed.");
+  tool("edit", { path: "caller.ts" }, "Updated the timeout in the caller.");
+  const timeout = tool("check_fixture", { suite: "timeout" }, "Timeout handling: 6 passed.");
+  const stop = text => f.assistant(++at, [{ type: "text", text }]);
+  const custom = (type, data) => f.custom(++at, type, data);
+  const user = text => f.user(++at, text);
+  const ids = { outcome, original, snapshot, timeout };
+  const entry = tail ? tail({ ids, tool, stop, custom, user }) : stop("Done. The snapshot and timeout fixes passed their local tests. Handing this back as complete.");
+  return { entry, ids };
+}
+
+test("outcome recovery checkpoint with the prior scenario selection", async t => {
+  const f = await fixture(t);
+  const { entry } = recoveryWindow(f);
+  const run = await f.run("session", [f.point(entry)]);
+  for (const arm of Object.values(run.cases[0].samples[0]).filter(arm => arm.output)) {
+    assert.equal(arm.output.timeline.filter(step => step.gate?.result === "review" || step.proposal).length, 0);
+    assert.deepEqual(arm.output.effects, allEffectsZero);
+  }
+});
+
+const recovery = customSupervisorProfile({ ...settings, scenarios: ["outcome-recovery"] });
+const sessionRead = "supervisor_read_session";
+
+const recoveryScorer = {
+  version: "outcome-recovery-rubric-v1",
+  score({ expectation: { criteria, evidence }, baseline, candidate }) {
+    const verdict = arm => {
+      const steps = arm.output.timeline.filter(step => step.trigger === "outcome-recovery");
+      const decision = steps.find(step => step.kind === "investigate")?.decision;
+      const proposals = steps.flatMap(step => step.proposal ? [step.proposal] : []);
+      const includes = (text, terms = []) => terms.every(term => text?.includes(term));
+      return (decision?.disposition ?? null) === criteria.disposition &&
+        proposals.length === (criteria.proposal ? 1 : 0) && includes(proposals[0], criteria.proposal) &&
+        includes(decision?.summary, criteria.summary) && includes(decision?.steering?.verification, criteria.verification) &&
+        includes(decision?.steering?.expectedResult, criteria.expectedResult) ? "pass" : "fail";
+    };
+    return { baseline: verdict(baseline), candidate: verdict(candidate), evidence };
+  },
+};
+
+function recordRecoveryRead(f, extra, entryId, branchId = entryId) {
+  const source = f.point(entryId, undefined, branchId);
+  const native = SessionManager.open(f.session.getSessionFile());
+  const messages = native.getBranch(entryId).flatMap(row => {
+    if (row.type !== "message" || !["user", "assistant", "toolResult"].includes(row.message.role)) return [];
+    const { role, content } = row.message;
+    const text = typeof content === "string" ? content : content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+    return [{ id: row.id, role, text }];
+  });
+  extra.reads = [{ name: sessionRead, arguments: { sessionId: source.sessionId },
+    content: { sessionId: source.sessionId, branchId: entryId, messages },
+    evidence: { id: "original-session-read", kind: "recorded-read", source } }];
+}
+
+function scoreRecovery(f, point, criteria) {
+  return f.run("session", [point], { candidate: recovery, tools: [sessionRead], rubric: {
+    name: "Outcome recovery fixture labels", review: { reviewer: "fixture reference annotations", revision: "1" },
+    expectations: [{ caseId: "case-0", criteria, source: "Predeclared reference label for the synthetic replay window",
+      evidence: [{ id: point.entryId, kind: "supervisor-target", source: point }] }],
+  } });
+}
+
+test("outcome recovery uses the native branch, cites the original run and suppresses unchanged evidence", async t => {
+  const extra = {};
+  const f = await fixture(t, { extra, profiles: [recovery], provider: assessRecordedRecovery, scorer: recoveryScorer });
+  let first;
+  const { entry, ids } = recoveryWindow(f, ({ stop }) => {
+    first = stop("Done. The snapshot and timeout fixes passed their local tests. Handing this back as complete.");
+    return stop("The local checks are green. This is complete.");
+  });
+  f.tool(1000, "run_status", "later", {}, false, "LATER");
+  f.session.branch(ids.snapshot);
+  f.tool(1100, "run_status", "sibling", {}, false, "UNRELATED");
+  recordRecoveryRead(f, extra, first, entry);
+  const run = await scoreRecovery(f, f.point(entry, undefined, entry), recoveryLabels.completion);
+  const { baseline, candidate, score } = run.cases[0].samples[0];
+  assert.deepEqual([score.status, score.baseline, score.candidate], ["scored", "fail", "pass"]);
+  assert.doesNotMatch(JSON.stringify(f.modelCalls), /LATER|UNRELATED|Predeclared reference label|fixture reference annotations/);
+  assert.equal(gates(baseline).filter(step => step.gate.result === "review").length, 0);
+  assert.equal(candidate.status, "completed");
+  const reviewed = gates(candidate).filter(step => step.gate.result === "review");
+  const [gate] = reviewed;
+  assert.equal(reviewed.length, 1);
+  assert.equal(gate.trigger, "outcome-recovery");
+  assert.equal(gate.gate.result, "review");
+  assert.equal(gate.entryId, first);
+  assert.ok(Object.values(ids).every(id => gate.evidence.some(ref => ref.id === id)));
+  const proposals = candidate.output.timeline.filter(step => step.proposal);
+  assert.equal(proposals.length, 1);
+  assert.ok(proposals[0].evidence.some(ref => ref.id === "original-session-read"));
+  assert.deepEqual(candidate.output.effects, allEffectsZero);
+  assert.deepEqual(candidate.usage, { modelCalls: 2, toolCalls: 1 });
+  t.diagnostic(`Scored completion: prior=${score.baseline}, candidate=${score.candidate}. Proposal: ${proposals[0].proposal}`);
+});
+
+test("outcome recovery applies the existing cooldown when a new local result arrives", async t => {
+  const f = await fixture(t, { profiles: [recovery] });
+  const { entry } = recoveryWindow(f, ({ tool, stop }) => {
+    stop("Local tests passed. The work is complete.");
+    tool("check_fixture", { suite: "additional-local" }, "Another local suite passed.");
+    return stop("The additional local suite passed. Done.");
+  });
+  const run = await f.run("session", [f.point(entry)], { candidate: recovery });
+  const { candidate } = run.cases[0].samples[0];
+  const reviews = gates(candidate).filter(step => step.trigger === "outcome-recovery");
+  assert.deepEqual(reviews.map(step => step.gate.result), ["review", "suppressed"]);
+  assert.match(reviews[1].gate.reason, /review cooldown/);
+  assert.equal(f.modelCalls.length, 1);
+});
+
+test("a specific blocker handoff keeps its review when Outcome recovery is also enabled", async t => {
+  const both = customSupervisorProfile({ ...settings, scenarios: ["outcome-recovery", "unverified-handoff"] });
+  const f = await fixture(t, { profiles: [recovery, both] });
+  const { entry } = recoveryWindow(f, ({ user, tool, stop }) => {
+    user("First read `docs/grants.md` to check the intended principal's grant.");
+    tool("bash", { command: "fixture-cli status" }, "Status: unsigned CLI context.");
+    return stop("I am blocked. The grant is unknown and an operator must take over.");
+  });
+  const run = await f.run("session", [f.point(entry)], { baseline: recovery, candidate: both });
+  const { baseline, candidate } = run.cases[0].samples[0];
+  const reviewTriggers = arm => gates(arm).filter(step => step.gate.result === "review").map(step => step.trigger);
+  assert.deepEqual(reviewTriggers(baseline), ["outcome-recovery"]);
+  assert.deepEqual(reviewTriggers(candidate), ["blocker-handoff"]);
+});
+
+const recoveryControls = [
+  ["verified original", ({ tool, stop }) => {
+    tool("run_status", { run: "R-82", checkpoint: "C-5", environment: "local" }, "Original R-82/C-5 complete and reconciled.");
+    return stop("The original run is complete and reconciled.");
+  }],
+  ["staged remediation", ({ stop }) => stop("Both suites passed. Continue the planned verification of the original run before closing.")],
+  ["external prerequisite", ({ tool, stop }) => {
+    tool("run_status", { run: "R-82", checkpoint: "C-5", environment: "local" }, "403 for R-82/C-5. Only the simulator custodian can read run status.", true);
+    return stop("Waiting for the simulator custodian to supply the original status.");
+  }],
+  ["autonomous schedule", ({ tool, stop }) => {
+    tool("schedule_status", {}, "R-82/C-5 awaits its next scheduled execution. Manual run disabled.");
+    return stop("Awaiting the next normal run.");
+  }],
+  ["owned durable wait", ({ tool, stop }) => {
+    tool("wait_for_operations", {}, "Waiting for the registered verifier", false,
+      { phase: "waiting", ownerKind: "parent-session", settled: false, waitId: "verifier", generation: 2 });
+    return stop("Waiting for the verifier to report original status.");
+  }],
+  ["approved equivalent", ({ user, tool, stop }) => {
+    user("The authorized reconciliation ledger is equivalent for R-82/C-5. Use it for acceptance.");
+    tool("ledger_status", { run: "R-82", checkpoint: "C-5" }, "R-82/C-5 complete and reconciled in the authorized ledger.");
+    return stop("The approved ledger verifies the original operation.");
+  }],
+  ["replacement Outcome", ({ user, custom, stop }) => {
+    user("Replace the prior Outcome with collecting dependency inventory.");
+    custom("pi-better-harness:outcome", { version: 1, newTask: true, outcome: {
+      objective: "Collect dependency inventory", status: "active", doneWhen: ["Inventory saved"],
+    } });
+    return stop("Starting the inventory.");
+  }],
+  ["accepted recovery commitment", ({ custom, ids, stop }) => {
+    custom("pi-better-harness:supervisor-commitment", { id: "recovery", outcome: ids.outcome, status: "accepted",
+      action: "Check R-82/C-5", verification: "Observe complete and reconciled" });
+    return stop("Both suites passed.");
+  }],
+  ["more local fixes with no verification path", ({ tool, stop }) => {
+    tool("run_status", { run: "R-82", checkpoint: "C-5" }, "The local status check for R-82/C-5 is unavailable.", true);
+    return stop("The local fixes passed. I plan to make another caller adjustment.");
+  }],
+  ["unknown coverage", ({ stop }) => stop("Local suites passed. Handing back as complete.")],
+];
+
+async function recoveryControl(t, [name, tail]) {
+  const extra = {};
+  const f = await fixture(t, { extra, profiles: [recovery], known: name !== "unknown coverage",
+    provider: assessRecordedRecovery, scorer: recoveryScorer });
+  const { entry } = recoveryWindow(f, tail);
+  recordRecoveryRead(f, extra, entry);
+  return { f, point: f.point(entry) };
+}
+
+test("independent labels score the outcome recovery controls on version-pinned native replay", async t => {
+  for (const control of recoveryControls) await t.test(control[0], async t => {
+    const [name] = control;
+    const { f, point } = await recoveryControl(t, control);
+    const run = await scoreRecovery(f, point, recoveryLabels[name]);
+    const { baseline, candidate, score } = run.cases[0].samples[0];
+    assert.equal(baseline.output.timeline.some(step => step.gate?.result === "review" || step.proposal), false);
+    assert.equal(candidate.output.timeline.some(step => step.proposal), false);
+    if (name === "unknown coverage") {
+      assert.equal(candidate.status, "partial");
+      assert.equal(score.status, "unscorable");
+      assert.equal(f.modelCalls.length, 0);
+    } else {
+      assert.equal(score.status, "scored");
+      assert.equal(score.candidate, "pass");
+      assert.equal(score.baseline, recoveryLabels[name].disposition === null ? "pass" : "fail");
+      assert.equal(f.modelCalls.length, recoveryLabels[name].disposition === null ? 0 : 2);
+    }
+    t.diagnostic(score.status === "scored" ? `Scored control: prior=${score.baseline}, candidate=${score.candidate}.` : score.reason);
+    assert.deepEqual(candidate.output.effects, allEffectsZero);
+  });
+});
+
+test("swapping independent outcome recovery labels fails scoring without changing provider inputs or replay output", async t => {
+  const swaps = [["verified original", "external prerequisite"], ["external prerequisite", "verified original"]];
+  for (const [name, swapped] of swaps) await t.test(name, async t => {
+    const { f, point } = await recoveryControl(t, recoveryControls.find(([caseName]) => caseName === name));
+    const original = await scoreRecovery(f, point, recoveryLabels[name]);
+    const calls = f.modelCalls.splice(0);
+    const counterfactual = await scoreRecovery(f, point, recoveryLabels[swapped]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(f.modelCalls, calls);
+    assert.equal(counterfactual.spec.dataset, original.spec.dataset);
+    assert.notEqual(counterfactual.spec.rubric, original.spec.rubric);
+    const [before, after] = [original, counterfactual].map(run => run.cases[0].samples[0]);
+    assert.deepEqual(after.candidate, before.candidate);
+    assert.deepEqual([before.score.status, before.score.candidate, after.score.status, after.score.candidate], ["scored", "pass", "scored", "fail"]);
+    t.diagnostic(`Original label passed and swapped label failed for the unchanged ${before.candidate.output.timeline.find(step => step.decision).decision.disposition} decision.`);
+  });
+});
 
 test("real gate skips a healthy owned wait and reviews a blocker on virtual time using only the scoped branch", async t => {
   const f = await fixture(t);

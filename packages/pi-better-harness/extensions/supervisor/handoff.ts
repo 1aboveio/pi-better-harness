@@ -19,6 +19,10 @@ type HandoffContext = Pick<TranscriptContext, "cwd"> & { sessionManager: Pick<Tr
 export const handoffDispositions = ["verified external blocker", "unverified blocker or premature delegation",
   "productive investigation or healthy wait", "insufficient evidence"] as const;
 
+export function handoffAccountsForReport(result: ReturnType<typeof handoffEvidence>) {
+  return !!result && result.disposition !== handoffDispositions[3];
+}
+
 export function assessHandoff(report: string, instruction: string, outcomes: string[], waiting: boolean, hasRead: boolean,
   reads?: ReadonlyMap<string, ReadOutcome>) {
   if (!terminal.test(report)) return;

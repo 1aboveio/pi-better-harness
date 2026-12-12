@@ -270,7 +270,7 @@ export class SupervisorEvents {
     source(row) {
         const owner = { kind: "parent-session", workspace: row.workspace, sessionId: row.sessionId, branchId: row.branch };
         const scenario = row.trigger === "blocker-handoff" ? "unverified-handoff" :
-            row.trigger === "scope-review" || row.trigger === "commitment-followup" ? row.trigger : "stall-diagnosis";
+            row.trigger === "scope-review" || row.trigger === "commitment-followup" || row.trigger === "outcome-recovery" ? row.trigger : "stall-diagnosis";
         return { owner, scenario, subject: row.id, outcomeRevision: row.outcome,
             evidence: { revision: row.evidenceRevision, capturedAt: row.at, summary: row.evidence, links: [] },
             reason: row.trigger === "repeated-read" ? "Repeated-read stall" : `${row.trigger.charAt(0).toUpperCase()}${row.trigger.slice(1).replaceAll("-", " ")}` };
