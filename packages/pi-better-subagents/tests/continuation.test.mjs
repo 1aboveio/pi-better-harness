@@ -249,7 +249,8 @@ describe("sandbox tool loading and use permissions (ADR 0027)", () => {
     });
 
     for (const [checked, explicit, inherit] of [[false, false, false], [true, false, false], [false, true, false], [false, false, true]]) {
-        it(`an editable SDK worker applies a real patch (checkbox ${checked}, explicit ${explicit}, inherit ${inherit})`, async () => {
+        it(`an editable SDK worker applies a real patch (checkbox ${checked}, explicit ${explicit}, inherit ${inherit})`, async (t) => {
+            const timing = { startedAt: Date.now() };
             const settingsPath = join(RUNTIME, "agent", "settings.json");
             const saved = readFileSync(settingsPath, "utf8");
             const settings = JSON.parse(saved);
@@ -266,18 +267,40 @@ describe("sandbox tool loading and use permissions (ADR 0027)", () => {
                 subagentPermissions: { ...policyMain, projectFiles: "read" },
                 subagentTools: { applyPatch: checked, trusted: [] } } });
             let id;
+            t.after(async () => {
+                try {
+                    try {
+                        await reap(id ? [id] : []);
+                        await h.shutdown();
+                    } finally {
+                        writeFileSync(settingsPath, saved);
+                    }
+                } catch (error) {
+                    t.diagnostic(`Editable SDK worker cleanup failed: ${error.stack ?? error}`);
+                    throw error;
+                }
+            });
             try {
+                await h.ready;
+                timing.sdkReadyAt = Date.now();
                 id = await spawnRun(h, { prompt, clean: false, sandbox: undefined, model: "test/model",
                     ...(explicit ? { tools: "read,apply_patch" } : {}), callback: false });
+                timing.launchReturnedAt = Date.now();
                 const meta = await waitTerminal(id);
+                timing.terminalObservedAt = Date.now();
                 assert.equal(meta.status, "completed", readFileSync(logPathFor(id), "utf8"));
                 assert.equal(meta.recipe.sandbox, false);
                 assert.ok(meta.recipe.tools.split(",").includes("apply_patch"));
                 assert.equal(readFileSync(join(WORKSPACE, filename), "utf8"), "verified\n");
-            } finally {
-                await reap(id ? [id] : []);
-                await h.shutdown();
-                writeFileSync(settingsPath, saved);
+            } catch (error) {
+                const meta = id && readMeta(id);
+                const { exitCode, stderr } = fixture.runtimeDiagnostics();
+                t.diagnostic(`Editable SDK worker failure: ${JSON.stringify({
+                    ...timing, failedAt: Date.now(), id, status: meta?.status, endedAt: meta?.endedAt,
+                    patchPresent: existsSync(join(WORKSPACE, filename)), snapshotTrace: error.snapshotTrace,
+                    daemonExitCode: exitCode, watchdog: stderr.split("\n").filter(line => line.startsWith("Read worker watchdog: ")).slice(-3),
+                })}`);
+                throw error;
             }
         });
     }

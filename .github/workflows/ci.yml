@@ -1013,7 +1013,7 @@ jobs:
           node --import tsx --import ./scripts/isolate-registry.mjs --test \
             packages/pi-better-subagents/tests/isolated-workspace.test.mjs &
           checkout=$!
-          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+          PI_TEST_SUPERVISOR_WORK_LOG=1 node --import tsx --import ./scripts/isolate-registry.mjs --test \
             --test-name-pattern='sandbox tool loading and use permissions' \
             packages/pi-better-subagents/tests/continuation.test.mjs &
           permissions=$!
