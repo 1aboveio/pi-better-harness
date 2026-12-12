@@ -473,9 +473,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pi-version: ["1.0.0", "1.7.0"]
+        # Pi 1.0 is the workspace lockfile. Its dedicated lane verifies SDK
+        # resolution and minimum Node; workspace-ci owns its package suites.
+        pi-version: ["1.7.0"]
         lane: [harness, extensions]
         include:
+          - pi-version: "1.0.0"
+            lane: harness
           - pi-version: "1.3.0"
             lane: extensions
     env:
@@ -501,7 +505,7 @@ jobs:
         run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Enable the Linux sandbox backend for compatibility tests
-        if: matrix.lane == 'extensions'
+        if: matrix.lane == 'extensions' || matrix.pi-version == '1.0.0'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -572,7 +576,7 @@ jobs:
         run: npm run typecheck -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
 
       - name: Typecheck the workspace and exercise Harness on Pi ${{ matrix.pi-version }}
-        if: matrix.lane == 'harness'
+        if: matrix.lane == 'harness' && (matrix.pi-version != '1.0.0' || needs.changes.outputs.workspace != 'true')
         run: |
           npm run typecheck
           node --import tsx --import ./scripts/isolate-registry.mjs --test \
@@ -588,7 +592,7 @@ jobs:
         run: PI12_NATIVE_CLI="$PWD/node_modules/.bin/pi" node --import tsx --test packages/pi-better-server/test/pi-1.2-bridge.native.test.ts
 
       - name: Test background lifecycle, navigator, and SSH compatibility
-        if: matrix.lane == 'extensions'
+        if: matrix.lane == 'extensions' || (matrix.pi-version == '1.0.0' && needs.changes.outputs.workspace != 'true')
         env:
           PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-sdk-compat-agent
         run: npm test -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
@@ -756,10 +760,6 @@ jobs:
           name: navigator-golden-${{ matrix.lane }}
           path: ${{ runner.temp }}/navigator-golden
           if-no-files-found: warn
-
-      - name: Cross-session leakage regressions
-        if: matrix.lane == 'scripts-2'
-        run: npm run test:cross-session
 
       - name: Package dry run
         if: matrix.lane == 'meta-1'

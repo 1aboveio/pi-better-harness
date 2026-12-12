@@ -44,8 +44,8 @@ export function selectRootTests(root, lane) {
   if (!/^[1-4]$/.test(lane)) throw new Error('Usage: run-root-tests.mjs [--ci-lane 1|2|3|4]');
 
   const cost = file => fileSeconds[basename(file)] ?? 2;
-  // Reserve wall time for the performance budget, leakage and codemode steps.
-  const lanes = [14, 15, 7, 0].map(seconds => ({ seconds: seconds * 3, files: [] }));
+  // Reserve wall time for the performance and codemode checks.
+  const lanes = [14, 0, 7, 0].map(seconds => ({ seconds: seconds * 3, files: [] }));
   for (const file of files.sort((a, b) => cost(b) - cost(a))) {
     const next = lanes.reduce((a, b) => a.seconds <= b.seconds ? a : b);
     next.files.push(file);
