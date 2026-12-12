@@ -193,11 +193,20 @@ After installation, Pi can use these model-callable tools:
 | `pi-better-sandbox` | none — it replaces the built-in `bash`, `write`, and `edit` tools rather than adding any |
 | `pi-better-subagents` | `subagent_spawn`, `subagent_spawn_batch`, `subagent_list`, `subagent_output`, `subagent_result`, `subagent_stop` |
 | `pi-better-background-tasks` | `bg_task_spawn`, `bg_task_watch`, `bg_task_list`, `bg_task_status`, `bg_task_log`, `bg_task_stop`, `bg_task`, `bg_status` |
-| `pi-better-ssh` | `remote_bash`, `ssh_profile`, `ssh_mux` |
+| `pi-better-ssh` | `ssh_session`, `remote_bash`, `ssh_profile`, `ssh_mux` |
 | `pi-better-goal` | `get_goal`, `update_goal`, `get_background_activity` |
 | Harness Goal & Todo | `update_todo`, `get_todo` — optional ledger payload/selector when Long-term work ledger is on |
 
 The goal extension also provides the `/goal` and `/harness-settings better-activity` commands.
+
+## Keep An SSH Connection Open
+
+1. In a local Pi terminal with OpenSSH and tmux, ask: “Open a managed SSH connection to `ops@build.example`.” For an interactive menu route, ask: “Open a managed SSH connection to `build.example` via `gateway.example`.”
+2. Approve the connection and complete login in the SSH terminal. From the selected shell, return with **F12** (or **Fn-F12** on some Macs), or press **Ctrl+B**, release both keys, then press **D**. SSH stays connected.
+3. For direct SSH, approve the identity check and confirm the host and SSH login account. Ask: “Check free space on `/` on this connection.” Pi runs the approved read and the row stays connected. For a menu bastion, approve the snapshot, run the displayed collector once in the selected shell, and return to Pi. It reads the identity and disk results automatically. Confirm the host and account. Later requests show the same timestamped snapshot.
+4. From an empty Pi editor, press **Left**, select the SSH row, and press **Enter**. Press **o** to reopen the same terminal, or press **x** twice to disconnect. If the selected shell has returned to a bastion menu, choose **No** at the shell confirmation when you return to Pi.
+
+See the [SSH package guide](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-ssh#keep-an-ssh-connection-open) for terminal requirements.
 
 ## Coordinated Execution
 

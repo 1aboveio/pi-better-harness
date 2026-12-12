@@ -53,7 +53,7 @@ describe("pi-better-ssh extension", () => {
     const harness = createHarness();
     sshExtension(harness.pi);
 
-    expect([...harness.tools.keys()]).toEqual(["remote_bash", "ssh_profile", "ssh_mux"]);
+    expect([...harness.tools.keys()]).toEqual(["remote_bash", "ssh_profile", "ssh_mux", "ssh_session"]);
     expect(harness.tools.has("bash")).toBe(false);
     const tool = harness.tools.get("remote_bash")!;
     expect(tool.parameters?.required?.sort()).toEqual(["command"]);
@@ -387,7 +387,7 @@ describe("pi-better-ssh extension", () => {
          extension({ registerTool(tool) { tools.push(tool.name); }, on() {} });
          console.log(JSON.stringify(tools));`,
       ], { cwd: directory, encoding: "utf8" });
-      expect(JSON.parse(output)).toEqual(["remote_bash", "ssh_profile", "ssh_mux"]);
+      expect(JSON.parse(output)).toEqual(["remote_bash", "ssh_profile", "ssh_mux", "ssh_session"]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

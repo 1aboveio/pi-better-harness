@@ -25,6 +25,12 @@ export default function backgroundTasksExtension(pi, options) {
     const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask);
     const { host: observedWaits, proxy, ui, directSelected, managedSelected, embeddedSelected } = createManagedBackgroundFrontend(pi, { direct, profile });
     const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
+    pi.events.on("pi-better-background-tasks:register-session-provider", (event) => {
+        const { ctx, provider, registered } = event;
+        const dispose = navigator.registerSessionProvider(ctx, provider);
+        if (dispose)
+            registered(dispose);
+    });
     initializeNavigatorPanels(pi);
     const intervalLabel = (minutes) => `${minutes} minute${minutes === 1 ? "" : "s"}`;
     const reviewSetting = {
