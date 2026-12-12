@@ -1120,18 +1120,19 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install dependencies
-        if: env.AFFECTED == 'true'
-        run: npm ci
-
-      - name: Install bubblewrap
+      - name: Install npm dependencies and Linux test tools
         if: env.AFFECTED == 'true'
         run: |
           set -euo pipefail
+          # npm writes the workspace; apt writes the system package database.
+          # Both must finish successfully before the first terminal test starts.
+          npm ci --prefer-offline --no-audit --no-fund &
+          npm_pid=$!
           sudo apt-get update
           sudo apt-get install --yes tmux bubblewrap dbus-x11 gnome-keyring libsecret-tools
           command -v bwrap
           bwrap --version
+          wait "$npm_pid"
 
       - name: Accept both /sandbox sections in the real Pi terminal
         if: env.AFFECTED == 'true'
