@@ -13,13 +13,9 @@ import { WorkClient } from "../src/runtime/work-client.mjs";
 const { commitMetadata } = await import(String("../scripts/event-publication/commit.mjs"));
 
 
-async function ready(client: WorkClient) {
-  await client.subscribe({});
-  if (client.snapshot?.status === "ready") return;
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => { stop(); reject(new Error("read worker did not finish its initial inventory")); }, 5000);
-    const stop = client.onChange(snapshot => { if (snapshot.status === "ready") { clearTimeout(timeout); stop(); resolve(); } });
-  });
+async function ready(f: Awaited<ReturnType<typeof fixture>>, client: WorkClient) {
+  await f.waitForSourceReady();
+  assert.equal((await client.subscribe({})).status, "ready", "the first subscription must see verified inventory");
 }
 
 test("blocked upgrade polls leave the subscription queue free of history inventories", async () => {
@@ -34,7 +30,7 @@ test("blocked upgrade polls leave the subscription queue free of history invento
     store.registerOperation({ operationId: "active", taskId: "task", launchToken: "token", owner,
       observer: { kind: "background-tasks", version: "1" } });
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     await f.executor.livenessReasons();
     const baseline = f.executor.metrics().inventories!;
     for (let i = 0; i < 3; i++) {
@@ -107,7 +103,7 @@ test("host-owned native streams survive forced read worker termination during ac
     const f = await fixture();
     let writes: ReturnType<typeof setInterval> | undefined;
     try {
-      const client = await f.client(); await ready(client);
+      const client = await f.client(); await ready(f, client);
       const directory = join(f.root, "runs", "sa_native_exit"); mkdirSync(directory);
       const put = () => writeFileSync(join(directory, "meta.json"), JSON.stringify({ id: "sa_native_exit", cwd: f.root, status: "completed", startedAt: 1, name: "writing" }));
       put(); writes = setInterval(put, 2);
@@ -130,7 +126,7 @@ test("executor close retains delayed native stops within its existing bounded sh
   });
   (f.executor as any).sourceWatches = host;
   try {
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     const began = performance.now(); await f.executor.close();
     assert.ok(performance.now() - began < 1500);
     assert.ok(host.metrics().retiring > 0);
@@ -172,7 +168,7 @@ test("a dropped same-consumer snapshot reports a gap while unrelated global comm
     while (!condition()) { assert.ok(Date.now() < deadline, "controlled scoped publication missing"); await new Promise(resolve => setTimeout(resolve, 10)); }
   };
   try {
-    const control = await f.client(); await ready(control);
+    const control = await f.client(); await ready(f, control);
     const scope = { cwd: join(f.root, "b"), limit: 10 };
     write("sa_b", scope.cwd, "before"); await f.executor.livenessReasons(); await control.subscribe(scope);
     const path = f.path + ".gap"; proxy.listen(path); await once(proxy, "listening");
@@ -201,9 +197,13 @@ test("a dropped same-consumer snapshot reports a gap while unrelated global comm
 test("identical Work identities do not share visible results across admitted roots", { timeout: 10000 }, async () => {
   const left = await fixture(), right = await fixture();
   try {
-    const clients = [await left.client(), await right.client()];
-    await Promise.all(clients.map(ready));
-    for (const [index, f] of [left, right].entries()) {
+    const roots = [left, right];
+    const clients = await Promise.all(roots.map(async f => {
+      const client = await f.client();
+      await ready(f, client);
+      return client;
+    }));
+    for (const [index, f] of roots.entries()) {
       mkdirSync(join(f.root, "runs/sa_same"));
       writeFileSync(join(f.root, "runs/sa_same/meta.json"), JSON.stringify({ id: "sa_same", cwd: "/same-workspace",
         callbackOrigin: { cwd: "/same-workspace", sessionId: "same-session" }, status: "completed", startedAt: 1, name: `root-${index}` }));
@@ -227,7 +227,7 @@ for (const { count, readOnEvent } of [
     writeFileSync(join(f.root, "runs", id, "meta.json"), JSON.stringify({ id, cwd, name, status: "completed", startedAt: 1 }));
   };
   try {
-    const first = await f.client(); await ready(first);
+    const first = await f.client(); await ready(f, first);
     write("sa_a", join(f.root, "a"), "a"); write("sa_b1", scope.cwd, "b1"); write("sa_b2", scope.cwd, "b2");
     await f.executor.livenessReasons();
     const clients = [first, ...await Promise.all(Array.from({ length: count - 1 }, () => f.client()))];
@@ -323,7 +323,7 @@ test("10 socket clients share each truthful partial-write and recovery epoch", {
   const meta = { id: "sa_partial_b", cwd: scope.cwd, name: "verified", status: "completed", startedAt: 1 };
   let held: number | undefined;
   try {
-    const first = await f.client(); await ready(first);
+    const first = await f.client(); await ready(f, first);
     mkdirSync(directory); writeFileSync(path, JSON.stringify(meta));
     await f.executor.livenessReasons();
     const clients = [first, ...await Promise.all(Array.from({ length: 9 }, () => f.client()))];
@@ -409,7 +409,7 @@ test("the SQLite stall waits for its handler even after production reads are rea
   try {
     await f.waitForSourceReady();
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     assert.equal(client.snapshot?.status, "ready");
 
     const stall = f.stall(1);
@@ -432,7 +432,7 @@ test("the SQLite stall waits for its handler even after production reads are rea
 test("stalled diagnostic completion rejects when its worker exits", { timeout: 10000 }, async () => {
   const f = await fixture();
   try {
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     const busy = await f.stall();
     const rejected = assert.rejects(busy.finished, /worker exited before completing/);
     await f.worker.terminate();
@@ -468,7 +468,7 @@ test("slow caller cancellation preserves other clients and ignores late replies"
     const a = await f.client(), b = await f.client();
     observe(a, "slow-client"); observe(b, "other-client");
     phase = "initial-ready-subscription";
-    await ready(b);
+    await ready(f, b);
     const epoch = b.snapshot!.instanceId;
     const blocked = new Promise<void>(resolve => f.worker.on("message", message => { if (message.type === "query-blocked") resolve(); }));
     const began = performance.now();
@@ -532,7 +532,7 @@ test("an 800 ms setup subscription cannot verify a source while fixture bootstra
   const f = await fixture({ timeoutMs: 800, startupWatchdogMs: 10000, capacity: 2, workerUrl });
   try {
     const client = await f.client();
-    await assert.rejects(ready(client), /runtime-timeout: caller read deadline exceeded; source was not verified/);
+    await assert.rejects(client.subscribe({}), /runtime-timeout: caller read deadline exceeded; source was not verified/);
     const cold = f.executor.metrics().executor;
     assert.equal(cold.callerTimeouts, 1, "the eager setup subscription owns this deadline");
     assert.equal(cold.queueTimeouts, 0);
@@ -542,7 +542,7 @@ test("an 800 ms setup subscription cannot verify a source while fixture bootstra
     await f.bootstrapped;
     await f.waitForSourceReady();
     f.armWatchdog();
-    await ready(client);
+    await ready(f, client);
     assert.equal(client.snapshot?.status, "ready");
     assert.equal(f.executor.metrics().executor.callerTimeouts, 1);
     assert.equal(f.executor.metrics().executor.restarts, 0, "a setup deadline does not require a worker restart");
@@ -564,7 +564,7 @@ test("shared callers have separate deadlines and queue timeouts retain bounded a
     phase = "client-hello";
     const a = await f.client(), b = await f.client(), c = await f.client();
     phase = "initial-ready-subscription";
-    await ready(a);
+    await ready(f, a);
     phase = "caller-and-queue-deadlines";
     const first = assert.rejects(a.request("runtime_get_snapshot", { scope: { id: "sa_slow" } }), /runtime-timeout/);
     const queued = assert.rejects(c.request("runtime_get_snapshot", { scope: { limit: 2 } }), /runtime-overloaded: queued/);
@@ -621,7 +621,7 @@ test("responsive fixture imports outlive the wedge watchdog without source readi
     f.worker.postMessage({ type: "release-bootstrap" });
     await f.bootstrapped;
     await f.waitForSourceReady();
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     assert.equal(client.snapshot?.status, "ready");
     assert.equal(f.executor.metrics().executor.restarts, 0);
   } finally { clearTimeout(timeout); await f.close(); }
@@ -639,7 +639,7 @@ test("watchdog recovers a genuinely wedged worker while socket control stays res
       })]);
     } finally { clearTimeout(startupTimeout); }
     await f.waitForSourceReady();
-    const a = await f.client(), b = await f.client(); await ready(a); await ready(b);
+    const a = await f.client(), b = await f.client(); await ready(f, a); await ready(f, b);
     const epoch = b.snapshot!.instanceId;
     f.armWatchdog();
     await postAndWaitForWorker(f.worker, { type: "wedge" }, "wedged");
@@ -677,7 +677,7 @@ test("cold bootstrap caller deadline does not imply a wedged read worker", { tim
     f.worker.postMessage({ type: "release-bootstrap" });
     await startup;
     f.armWatchdog();
-    await ready(client);
+    await ready(f, client);
     assert.equal(client.snapshot?.status, "ready");
     assert.equal(f.executor.metrics().executor.callerTimeouts, 1);
     assert.equal(f.executor.metrics().executor.restarts, 0);
@@ -692,7 +692,7 @@ test("system sleep gives the worker time to resume before the watchdog fires", {
     await f.bootstrapped;
     await f.waitForSourceReady();
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     const gate = new Int32Array(new SharedArrayBuffer(4));
     f.armWatchdog();
     await postAndWaitForWorker(f.worker, { type: "sleep", gate }, "sleeping");
@@ -734,7 +734,7 @@ test("delayed parent receipt does not kill a responsive read worker", { timeout:
   try {
     await f.waitForSourceReady();
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     const epoch = client.snapshot!.instanceId;
     // Simulate the watchdog running before queued worker messages are drained.
     // Keep the worker running and withhold only the executor's message delivery.
@@ -783,7 +783,7 @@ test("responsive rebuilding outlives the watchdog without claiming source readin
     t.diagnostic(JSON.stringify({ rebuildingMs: performance.now() - began, metrics: f.executor.metrics() }));
     f.worker.postMessage({ type: "release-inventory" });
     await f.waitForSourceReady();
-    await ready(b);
+    await ready(f, b);
   } finally { await f.close(); }
 });
 
@@ -815,7 +815,7 @@ test("fixture bootstrap rejects when its worker exits before installing RPC", { 
 test("the original before-root setup observes disk and worker roots without requesting repair", { timeout: 10000 }, async t => {
   const f = await fixture();
   try {
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     const firstReady = client.snapshot;
     const id = "sa_metadata_gap", path = join(f.root, "runs", id, "meta.json");
     const scope = { cwd: f.root, sessionId: "parent", limit: 10 };
@@ -890,7 +890,7 @@ test("metadata present before the held initial inventory is included in the firs
   } finally { await f.close(); }
 });
 
-test("an exact-ID query returns rebuilding without blocking all reads on the initial inventory", { timeout: 10000 }, async () => {
+test("an exact-ID query returns rebuilding without blocking all reads on the initial inventory", { timeout: 10000 }, async t => {
   const f = await fixture({ timeoutMs: 500, workerUrl: new URL("./support/blocked-inventory-worker.mjs", import.meta.url) });
   try {
     const blocked = new Promise<void>(resolve => {
@@ -906,9 +906,13 @@ test("an exact-ID query returns rebuilding without blocking all reads on the ini
     assert.equal(other.status, "rebuilding");
     assert.equal(f.executor.metrics().executor.timeouts, 0);
     assert.equal(f.executor.metrics().executor.worker, "running");
+    const subscribe = t.mock.method(client, "subscribe");
+    const setup = ready(f, client);
+    void setup.catch(() => {}); // Keep the gate assertion as the first failure.
+    assert.equal(subscribe.mock.callCount(), 0, "setup must wait for inventory before subscribing");
     f.worker.postMessage({ type: "release-inventory" });
-    await f.waitForSourceReady();
-    await ready(client);
+    await setup;
+    assert.equal(subscribe.mock.callCount(), 1);
     assert.equal((await client.get({ id: "sa_initial_inventory", limit: 1 })).status, "ready");
   } finally { await f.close(); }
 });
@@ -921,7 +925,7 @@ test("inventory block receipt waits for already-running source work", { timeout:
   });
   try {
     const client = await f.client(); await f.bootstrapped;
-    f.worker.postMessage({ type: "release-inventory" }); await ready(client);
+    f.worker.postMessage({ type: "release-inventory" }); await ready(f, client);
     const directory = join(f.root, "runs/sa_block_boundary"); mkdirSync(directory);
     writeFileSync(join(directory, "meta.json"), JSON.stringify({ id: "sa_block_boundary", cwd: f.root, status: "completed", startedAt: 1 }));
     const held = message("scan-tail-held");
@@ -943,7 +947,7 @@ test("an exact-ID client waits for indexing without occupying the shared read qu
     });
     const client = await f.client(); await blocked;
     f.worker.postMessage({ type: "release-inventory" });
-    await ready(client);
+    await ready(f, client);
     const indexing = new Promise<void>(resolve => {
       const listener = (message: any) => { if (message.type === "inventory-blocked") { f.worker.off("message", listener); resolve(); } };
       f.worker.on("message", listener);
@@ -962,7 +966,7 @@ test("an exact-ID client waits for indexing without occupying the shared read qu
     // Loaded runners may spend that window initializing the real inventory.
     if (result.status === "rebuilding") {
       assert.equal(result.rows.length, 0);
-      await ready(client);
+      await ready(f, client);
       result = await client.get({ id: "sa_client_retry", limit: 1 });
     }
     assert.equal(result.status, "ready");
@@ -1076,7 +1080,7 @@ test("a failed worker recovers existing subscriptions under a new observation ep
     const client = observedClient = await f.client();
     client.onChange(snapshot => record(frames, snapshot));
     phase = "initial ready subscription";
-    await ready(client);
+    await ready(f, client);
     phase = "exact-ID subscription";
     await client.subscribe(scope);
     phase = "publish latest source to original subscription";
@@ -1127,23 +1131,38 @@ test("a failed worker recovers existing subscriptions under a new observation ep
   } finally { await f.close(); }
 });
 
-test("repeated worker failures exhaust a bounded recovery budget", { timeout: 10000 }, async () => {
-  const f = await fixture();
+const faultWorkerUrl = new URL("./support/fault-query-worker.mjs", import.meta.url);
+
+test("repeated worker failures exhaust a bounded recovery budget", { timeout: 10000 }, async t => {
+  const f = await fixture({ workerUrl: faultWorkerUrl });
   try {
     const client = await f.client();
-    await ready(client);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const epoch = client.snapshot!.instanceId;
+    const initial = await client.subscribe({});
+    assert.equal(initial.status, "rebuilding");
+    assert.equal(initial.instanceId, f.executor.instanceId);
+    for (let restart = 1; restart <= 2; restart++) {
       const worker = (f.executor as unknown as { worker: Worker }).worker;
       await worker.terminate();
-      if (attempt < 2) {
-        const until = Date.now() + 3000;
-        while (client.snapshot?.status !== "ready" || client.snapshot.instanceId === epoch) {
-          assert.ok(Date.now() < until, "a permitted recovery did not finish");
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
-      }
+      const epoch = `${initial.instanceId}:reads:${restart}`;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          stop();
+          reject(new Error(`No fault-ready subscription from ${epoch}; ${JSON.stringify({
+            observation: f.executor.observation(), executor: f.executor.metrics().executor, client: client.snapshot,
+          })}`));
+        }, 3000);
+        const changed = () => {
+          if (client.snapshot?.instanceId !== epoch || client.snapshot.status !== "rebuilding") return;
+          clearTimeout(timer); stop(); resolve();
+        };
+        const stop = client.onChange(changed);
+        changed();
+      });
+      assert.equal(f.executor.metrics().executor.restarts, restart);
+      assert.equal(f.executor.observation().observedAt, null, "a fault-ready receipt does not verify inventory");
+      t.diagnostic(`received subscription from ${epoch} while source inventory is rebuilding`);
     }
+    await (f.executor as unknown as { worker: Worker }).worker.terminate();
     await assert.rejects(client.get({}), /recovery budget exhausted/);
     await new Promise(resolve => setTimeout(resolve, 700));
     assert.equal(f.executor.metrics().executor.restarts, 2);
@@ -1154,10 +1173,10 @@ test("repeated worker failures exhaust a bounded recovery budget", { timeout: 10
 });
 
 test("closing an executor cancels pending recovery without starting another worker", { timeout: 5000 }, async () => {
-  const f = await fixture();
+  const f = await fixture({ workerUrl: faultWorkerUrl });
   try {
     const client = await f.client();
-    await ready(client);
+    assert.equal((await client.subscribe({})).instanceId, f.executor.instanceId);
     await f.worker.terminate();
     assert.equal(f.executor.metrics().executor.recoveryPending, true);
     await f.executor.close();
@@ -1172,7 +1191,7 @@ test("slow real SQLite work leaves socket RPC responsive and overlapping reads s
   const f = await fixture({ capacity: 2 });
   try {
     const a = await f.client(), b = await f.client(), c = await f.client();
-    await ready(a);
+    await ready(f, a);
     const busy = await f.stall();
     const first = a.get({ limit: 1 });
     const shared = b.get({ limit: 1 });
@@ -1217,7 +1236,7 @@ test("the worker watchdog rejects readers and bounds close while native SQLite f
   const f = await fixture({ watchdogMs: 3000, logWatchdog: line => evidence.push(line) });
   try {
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     await f.stall(60000000);
     const began = performance.now();
     const exit = once(f.worker, "exit");
@@ -1257,7 +1276,7 @@ test("the worker watchdog rejects readers and bounds close while native SQLite f
 test("worker events coalesce behind one acknowledgment and scope changes discard pending old-scope frames", { timeout: 15000 }, async () => {
   const f = await fixture();
   try {
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     const post = f.worker.postMessage.bind(f.worker);
     const acknowledgments: unknown[] = [];
     let events = 0, revisions = 0, hold = true;
@@ -1297,7 +1316,7 @@ test("diagnostic liveness does not wait behind SQLite while fresh idle checks st
   const f = await fixture();
   try {
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     await f.executor.livenessReasons();
     const { finished } = await f.stall();
     const began = performance.now();
@@ -1321,7 +1340,7 @@ test("ordinary replies and publications do not resample inbox diagnostics", { ti
   const { DatabaseSync } = await import("node:sqlite");
   try {
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     const before = await client.request("runtime_get_metrics");
     assert.equal(before.inboxDiagnosticsFresh, true);
     const repairs = before.background.changes.repairs;
@@ -1355,7 +1374,7 @@ test("concurrent metrics readers share a stalled inbox sample and recover after 
   const f = await fixture();
   try {
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     const initial = await client.request("runtime_get_metrics");
     assert.equal(initial.inboxDiagnosticsFresh, true);
 
@@ -1388,7 +1407,7 @@ test("diagnostic observation uses pushed state without initiating another invent
   const f = await fixture();
   try {
     const client = await f.client();
-    await ready(client);
+    await ready(f, client);
     await f.executor.livenessReasons();
     const before = f.executor.metrics();
     assert.equal(typeof before.inventories, "number");
@@ -1479,7 +1498,7 @@ test("real runner timeout and canonical result supervision progress during stall
   const owner = { kind: "parent-session", sessionId: "exact-recipient", workspace: f.root };
   let host: InstanceType<typeof RuntimeResultSupervision> | undefined;
   try {
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     lease.store.registerOperation({ operationId, taskId, launchToken: token, owner,
       observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "accepted-host" }, authorityRef: "explicit-test-command" });
     lease.store.handoffResultSupervision({ operationId, expectedHostId: "accepted-host", directory,
@@ -1544,7 +1563,7 @@ for (const outcome of ["success", "failure"]) test(`old fold ${outcome} cannot a
     while (!predicate()) { assert.ok(Date.now() < until); await new Promise(resolve => setTimeout(resolve, 10)); }
   };
   try {
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     f.worker.postMessage({ type: "diagnostic-fold", id: "old" });
     await waitFor(() => folds.length === 1);
     await f.worker.terminate();
@@ -1570,7 +1589,7 @@ for (const rootRecreated of [false, true]) test(`a raw directory observed before
   const f = await fixture();
   const { measureEventPublication } = await import(new URL("../scripts/event-publication/measure.mjs", import.meta.url).href);
   try {
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     const id = "sa_metadata_gap", directory = join(f.root, "runs", id), metaPath = join(directory, "meta.json");
     const scope = { cwd: f.root, sessionId: "parent", limit: 10 };
     await client.subscribe(scope);
@@ -1629,7 +1648,7 @@ test("directory entry watchers publish repeated atomic commits without the inven
     const meta = { id, sessionId: "worker", cwd: f.root, status: "completed", startedAt: 1, endedAt: Date.now(),
       callbackOrigin: { cwd: f.root, sessionId: "parent" }, name: "original" };
     writeFileSync(metaPath, JSON.stringify(meta));
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     const scope = { cwd: f.root, sessionId: "parent", limit: 10 };
     for (const subscribers of [1, 5, 10]) {
       const report = await measureEventPublication({ socketPath: f.path, agentDir: f.root, scope, metaPath, taskId: id, subscribers, commits: 5,
@@ -1693,7 +1712,7 @@ for (const source of ["runs", "attempts", "session-state"]) test(`source ${sourc
   try {
     if (source === "session-state") archive();
     writeSource("before-root");
-    const client = await f.client(); await ready(client); await client.subscribe({ cwd: f.root, limit: 10 });
+    const client = await f.client(); await ready(f, client); await client.subscribe({ cwd: f.root, limit: 10 });
     const count = source === "session-state" ? 0 : 1;
     await wait(() => client.snapshot?.rows.length === count, "initial source membership");
     const before = f.executor.metrics(), oldInode = String(statSync(root).ino);
@@ -1730,7 +1749,7 @@ test("root recreation after an observed absence publishes without inventory fall
       endedAt: Date.now(), callbackOrigin: { cwd: f.root, sessionId: "parent" }, name: "original" };
     mkdirSync(directory);
     writeFileSync(join(directory, "meta.json"), JSON.stringify(meta));
-    const client = await f.client(); await ready(client);
+    const client = await f.client(); await ready(f, client);
     await client.subscribe({ cwd: f.root, sessionId: "parent", limit: 10 });
     const waitForEvent = async (condition: () => boolean | Promise<boolean>) => {
       const deadline = Date.now() + 3000;
