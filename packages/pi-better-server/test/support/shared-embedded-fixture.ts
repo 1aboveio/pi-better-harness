@@ -170,6 +170,9 @@ export default function (pi: ExtensionAPI) {
         }), { mode: 0o600, flag: "wx" });
         const recipient = (action: string, fields = {}) => host!.client.request("runtime_supervisor_recipient", { action, ...fields });
         await host.client.request("runtime_bind_catalog_host", { authority });
+        // Attach in order so the second writer replaces an established first writer.
+        // Both peers still race their delivery claims after the shared steer signal.
+        if (name === "second") await wait("first.recipient.json");
         const { writerId } = await recipient("attach", { authority, writerFence: true });
         write("recipient", { writerId });
         await wait("steer");
