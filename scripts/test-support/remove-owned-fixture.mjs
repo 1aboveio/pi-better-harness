@@ -14,16 +14,19 @@ export function makeOwnedRuntimeFixture(prefix) {
   return mkdtempSync(join(base, prefix));
 }
 
+export function seedFixtureNodeArchive(rootOptions, version) {
+  if (!process.env.PI_TEST_NODE_ARCHIVE) return;
+  const platform = `${process.platform}-${process.arch}`;
+  const dist = nodeDistribution(platform, version);
+  const archive = readFileSync(process.env.PI_TEST_NODE_ARCHIVE);
+  assert.equal(digest(archive), dist.archiveSha256, `fixture Node archive must match ${dist.url}`);
+  const cache = prepareLocalRuntimeRoot(rootOptions);
+  const extension = basename(dist.url).slice(dist.directory.length);
+  writeFileSync(join(cache, `${dist.directory}-${dist.archiveSha256}${extension}`), archive, { mode: 0o600 });
+}
+
 export async function prepareOwnedRuntime(agentDir) {
-  if (process.env.PI_TEST_NODE_ARCHIVE) {
-    const platform = `${process.platform}-${process.arch}`;
-    const dist = nodeDistribution(platform, process.env.PI_SERVER_NODE_VERSION);
-    const archive = readFileSync(process.env.PI_TEST_NODE_ARCHIVE);
-    assert.equal(digest(archive), dist.archiveSha256, `fixture Node archive must match ${dist.url}`);
-    const cache = prepareLocalRuntimeRoot({ agentDir });
-    const extension = basename(dist.url).slice(dist.directory.length);
-    writeFileSync(join(cache, `${dist.directory}-${dist.archiveSha256}${extension}`), archive, { mode: 0o600 });
-  }
+  seedFixtureNodeArchive({ agentDir }, process.env.PI_SERVER_NODE_VERSION);
   // Fixture setup owns the canonical build prerequisite, once per test process.
   await import("../sync-runtime-client.mjs");
   // Cleanup-only entry points do not require the generated standalone client.
