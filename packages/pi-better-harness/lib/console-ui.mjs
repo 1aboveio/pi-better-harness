@@ -563,16 +563,7 @@ function supervisorInstructions(row, editor, refresh) {
 async function inventory() {
   const version = observation;
   el("notice").textContent = "Loading…";
-  const read = async () => {
-    const inventory = await api("host_inventory", {inventory:page});
-    if (page !== "catalog" || inventory.editor || inventory.needsServer) return inventory;
-    try {
-      const {roles, editor:roleEditor} = await requestJson("/api/role-defaults", "GET");
-      return {...inventory, rows:[...roles, ...inventory.rows.filter(row => row.kind !== "role")], roleEditor};
-    } catch (error) {
-      return {...inventory, roleEditorError:error.message};
-    }
-  };
+  const read = () => api("host_inventory", {inventory:page});
   let {dir, rows, editor, needsServer, roleEditor, roleEditorError} = await read();
   if (version !== observation) return;
   el("notice").textContent = roleEditorError ? "Could not load role model choices. " + roleEditorError : "";

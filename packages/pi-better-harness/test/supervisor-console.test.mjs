@@ -916,10 +916,10 @@ roleId: ${role}
   await browser("fill", '#controls input[type="search"]', "browser-custom");
   await pick(role);
   await browser("fill", '#controls input[type="search"]', "");
-  assert.equal(await roleRequests(), 1);
+  assert.equal(await roleRequests(), 0);
 
   await setModel("role.reviewer", model, model);
-  assert.equal(await roleRequests(), 3);
+  assert.equal(await roleRequests(), 1);
   await setModel(role, model, model);
   await setModel("role.supervisor", model, model);
   await setModel(role, "inherit", "inherited");

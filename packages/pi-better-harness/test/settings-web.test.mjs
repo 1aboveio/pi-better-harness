@@ -72,6 +72,10 @@ test("Agents and Prompts open the local editors and save scoped model and effort
   t.after(async () => { child.kill(); await exited; });
   const {editor, rows} = await inventory();
   assert.deepEqual(editor.models, ["local/reviewer"]);
+  const standaloneRoute = await fetch(agents.origin + "/api/role-defaults", {
+    headers: {authorization: "Bearer " + agents.hash.slice(1)},
+  });
+  assert.equal(standaloneRoute.status, 403);
   const id = "role.reviewer";
   assert.ok(rows.some(row => row.id === id));
   const save = (preferences, revision = editor.revision) => api("save_personal_defaults", {id, revision, preferences});

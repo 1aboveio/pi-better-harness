@@ -22,7 +22,7 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks));
 }
 
-async function listen(dispatch, ui = false, agentDir) {
+async function listen(dispatch, ui = false, agentDir, standaloneCatalog = false) {
   if (!webUiEnabled()) throw Error(webUiDisabledMessage);
   const token = randomBytes(32).toString("hex");
   let origin;
@@ -77,7 +77,7 @@ async function listen(dispatch, ui = false, agentDir) {
       }
       return;
     }
-    const roleDefaults = ui && req.url === "/api/role-defaults";
+    const roleDefaults = standaloneCatalog && req.url === "/api/role-defaults";
     const readDefaults = roleDefaults && req.method === "GET";
     const saveDefaults = roleDefaults && req.method === "PUT";
     const actionRequest = req.method === "POST" && req.url === "/api";
@@ -149,7 +149,7 @@ export async function startPromptWeb(dir, catalogContext, promptConnection, expe
     if (args.action === "mcp_authenticate") return authenticate(args.server);
     if (args.action === "save_personal_defaults" || (args.action === "host_inventory" && args.inventory === "catalog")) {
       const ctx = catalogContext?.();
-      if (ctx) {
+      if (ctx || (!catalogContext && args.action === "host_inventory")) {
         const { personalCatalogEditor, savePersonalDefaults } = await import("./console-catalog.mjs");
         return args.action === "save_personal_defaults" ? savePersonalDefaults(dir, ctx, args) : personalCatalogEditor(dir, ctx);
       }
@@ -232,7 +232,7 @@ export async function startPromptWeb(dir, catalogContext, promptConnection, expe
       catch (e) { problem = e.message; session = null; }
     }
     return { ...await managerAction(dir, args, session), agentDir: dir, problem, connections: list.map(({ id, name }) => ({ id, name })) };
-  }, true, dir);
+  }, true, dir, !catalogContext);
   return { ...web, close() { experiments?.then(service => service.close(), () => {}); web.close(); } };
 }
 

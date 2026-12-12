@@ -103,8 +103,11 @@ export async function personalCatalogEditor(dir, ctx) {
   try {
     return await withPersonalCatalog(dir, async catalog => {
       const snapshot = await catalog.get();
-      return { dir, rows: catalogRows(snapshot),
-        editor: { revision: snapshot.revision, models: modelChoices(ctx), efforts: EFFORT_LEVELS } };
+      const inventory = { dir, rows: catalogRows(snapshot) };
+      if (ctx) return { ...inventory, editor: { revision: snapshot.revision, models: modelChoices(ctx), efforts: EFFORT_LEVELS } };
+      try {
+        return { ...inventory, roleEditor: { revision: snapshot.revision, models: await personalRegistryModels(dir) } };
+      } catch (error) { return { ...inventory, roleEditorError: error.message }; }
     });
   } catch (error) {
     const { consoleDaemon } = await import("./console-daemon.mjs");
