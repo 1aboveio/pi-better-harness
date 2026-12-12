@@ -8,6 +8,7 @@ const REGISTER_PROVIDER = "pi-better-background-tasks:register-session-provider"
 const CHECK_PERMISSION = "pi-better-ssh:check-managed-terminal";
 const TARGET = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:\$?@[a-zA-Z0-9][a-zA-Z0-9_.:-]*)?$/;
 const MAX_CONNECTIONS = 16;
+const MENU_LIMIT = "Terminal only. Automatic diagnostics are unsupported because this menu has no command channel bound to the selected host and account.";
 const Parameters = Type.Object({
   action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("terminal"), Type.Literal("disconnect")]),
   host: Type.Optional(Type.String({ description: "Requested target alias or user@host. Required for open only." })),
@@ -102,54 +103,33 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
       return answer;
     }
 
-    async function menuRead(connection: Connection, context: ExtensionContext, action: "verify" | "identity" | "disk", signal?: AbortSignal) {
-      const expected = connection.identity;
-      const request = connection.terminal!.prepareMenuRead(action, expected);
-      const target = expected ? `${expected.account}@${expected.hostname}` : connection.host;
-      const purpose = action === "verify" ? "Verify the selected shell" : action === "identity" ? "Read identity" : "Read root filesystem usage";
-      if (!await approved(context, `${purpose}: ${target} via ${connection.bastion}`,
-        `Copy the whole block. Choose Yes and run it once only at the original shell. Never paste at a menu or login prompt. Return with F12 after PI_SSH_END or if the shell is lost.\n\n${request.command}`, signal)) {
-        throw new Error("SSH diagnostic declined.");
+    async function confirmMenu(connection: Connection, context: ExtensionContext, signal?: AbortSignal) {
+      if (!await approved(context, "Confirm selected SSH shell",
+        `Did you verify the host and account for ${connection.host} in the terminal? Choose No if the menu returned or the target changed. ${MENU_LIMIT}`, signal)) {
+        throw new Error("The selected SSH shell is no longer confirmed.");
       }
-      if (expected) requireConnected(connection);
-      checkPermission();
-      return closeOnFailure(connection, async () => {
-        try {
-          await request.start();
-          await attach(connection, context, AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(120_000)]));
-          const result = await request.result(signal);
-          if (expected) requireConnected(connection);
-          if (expected && (result.hostname !== expected.hostname || result.account !== expected.account)) throw new Error();
-          if (action === "disk" && !result.disk) throw new Error();
-          return result;
-        } catch {
-          throw new Error("SSH outcome unknown. No diagnostic was retried. Shared-menu diagnostics require the original POSIX shell and an intact response. Automatic execution is unsupported.");
-        }
-      });
     }
 
     async function handoff(connection: Connection, context: ExtensionContext, signal?: AbortSignal) {
       const terminal = connection.terminal!;
       await attach(connection, context, signal);
-      let identity: SshIdentity;
       if (connection.bastion) {
-        const result = await menuRead(connection, context, "verify", signal);
-        identity = identityFrom(result.hostname, result.account);
+        // The outer connection is not proof of the selected shell's identity.
+        await confirmMenu(connection, context, signal);
       } else {
         if (!await approved(context, "Verify selected SSH host",
           "Allow Pi to read the hostname and effective SSH login account on this connection?", signal)) throw new Error("SSH handoff declined.");
         checkPermission();
         const [hostname, account, ...extra] = (await terminal.readIdentity(signal)).split("\n");
         if (extra.length) throw new Error("The SSH identity diagnostic returned an invalid result.");
-        identity = identityFrom(hostname, account);
-      }
-      const route = connection.bastion ? ` via ${connection.bastion}` : "";
-      if (!await approved(context, "Confirm SSH diagnostic target",
-        `Use ${identity.account}@${identity.hostname} for ${connection.host}${route}?`, signal)) {
-        throw new Error("SSH target declined.");
+        const identity = identityFrom(hostname, account);
+        if (!await approved(context, "Confirm SSH diagnostic target",
+          `Use ${identity.account}@${identity.hostname} for ${connection.host}?`, signal)) {
+          throw new Error("SSH target declined.");
+        }
+        connection.identity = identity;
       }
       if (disposed || connection.state !== "waiting for login") throw new Error("The SSH terminal closed before handoff.");
-      connection.identity = identity;
       setState(connection, "connected");
     }
 
@@ -169,15 +149,16 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     }
 
     function requireConnected(connection: Connection) {
-      if (connection.state !== "connected" || !connection.identity) throw new Error("The managed SSH connection is not connected.");
-      return connection.identity;
+      if (connection.state !== "connected") throw new Error("The managed SSH connection is not connected.");
     }
 
     async function reopen(connection: Connection, context: ExtensionContext, signal?: AbortSignal) {
       return use(connection, async () => {
-        const identity = requireConnected(connection);
+        requireConnected(connection);
+        const identity = connection.identity;
+        const route = identity ? `${identity.account}@${identity.hostname}` : `${connection.bastion} (terminal only)`;
         if (!await approved(context, "Open SSH terminal",
-          `Reopen the existing SSH terminal for ${identity.account}@${identity.hostname}?`, signal)) {
+          `Reopen the existing SSH terminal for ${route}?`, signal)) {
           throw new Error("SSH reopen declined.");
         }
         requireConnected(connection);
@@ -185,10 +166,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         await closeOnFailure(connection, async () => {
           setState(connection, "waiting for login");
           await attach(connection, context, signal);
-          if (connection.bastion && !await approved(context, "Confirm selected SSH shell",
-            `Are you still at the original ${identity.account}@${identity.hostname} shell? Choose No if the target changed or the menu returned.`, signal)) {
-            throw new Error("The selected SSH shell is no longer confirmed.");
-          }
+          if (connection.bastion) await confirmMenu(connection, context, signal);
           if (disposed || connection.state !== "waiting for login") throw new Error("The SSH terminal closed before handoff.");
           setState(connection, "connected");
         });
@@ -205,7 +183,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         const statusTone = state === "connected" ? "running" : state === "closed" ? "muted" : "warning";
         return {
           id, providerId: PROVIDER_ID, name: `SSH ${host}`, status: state, kind: "ssh connection", statusTone,
-          elapsed: "", primary: [state, identity && `${identity.account}@${identity.hostname}`, bastion && `via ${bastion}`].filter(Boolean).join(" · "),
+          elapsed: "", primary: [state, identity && `${identity.account}@${identity.hostname}`, bastion && `terminal only via ${bastion}`].filter(Boolean).join(" · "),
           sortStartedAt: connection.started,
         };
       }),
@@ -220,9 +198,9 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
             { label: "requested target", value: host },
             ...(bastion ? [{ label: "bastion", value: bastion }] : []),
             ...(identity ? [{ label: "selected host", value: identity.hostname }, { label: "effective account", value: identity.account }] : []),
-            ...(bastion ? [{ label: "diagnostics", value: "Operator runs each approved block. Automatic execution unsupported." }] : []),
+            ...(bastion ? [{ label: "diagnostics", value: "Unsupported (terminal only)" }] : []),
           ],
-          evidence: { label: "SSH terminal", text: "Login stays in the local terminal. Pi receives validated diagnostic results only." },
+          evidence: { label: "SSH terminal", text: bastion ? MENU_LIMIT : "Login stays in the local terminal. Pi receives validated diagnostic results only." },
           footerActions: state === "closed" ? ["x Dismiss"] : [
             ...(state === "connected" ? ["o Open terminal"] : []), "x Disconnect",
           ],
@@ -262,7 +240,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         if ([...connections.values()].filter(row => row.state !== "closed").length >= MAX_CONNECTIONS) throw new Error("Disconnect an SSH connection before opening another.");
         const route = bastion ? `${host} via ${bastion}` : host;
         if (!await approved(context, "Open managed SSH connection",
-          `Connect to ${route}? Complete login and return to Pi from the selected shell.`, signal) || disposed) {
+          `Connect to ${route}? ${bastion ? MENU_LIMIT + " " : ""}Complete login and return to Pi from the selected shell.`, signal) || disposed) {
           throw new Error("SSH login cancelled.");
         }
         checkPermission();
@@ -293,17 +271,16 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           return "SSH terminal handed back to Pi.";
         }
         if (action === "disconnect") {
-          const route = connection.identity ? `${connection.identity.account}@${connection.identity.hostname}` : connection.host;
+          const route = connection.identity ? `${connection.identity.account}@${connection.identity.hostname}` : connection.bastion;
           if (!await approved(context, "Disconnect SSH", `Close the SSH connection to ${route}?`, signal)) throw new Error("SSH disconnect cancelled.");
           await disconnect(connection);
           return "SSH connection closed.";
         }
         return use(connection, async () => {
-          const identity = requireConnected(connection);
-          if (connection.bastion) {
-            const result = await menuRead(connection, context, action, signal);
-            return action === "identity" ? `${result.hostname}\n${result.account}` : result.disk!;
-          }
+          requireConnected(connection);
+          if (connection.bastion) throw new Error(MENU_LIMIT);
+          const identity = connection.identity;
+          if (!identity) throw new Error("The SSH diagnostic target is not verified.");
           if (!await approved(context, "Run read-only SSH diagnostic",
             `Read ${action === "identity" ? "identity" : "root filesystem usage"} on ${identity.account}@${identity.hostname}?`, signal)) {
             throw new Error("SSH diagnostic declined.");
@@ -344,7 +321,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
   pi.registerTool({
     name: "ssh_session",
     label: "Managed SSH",
-    description: "Open a persistent SSH connection in the local terminal. The user completes login and confirms the selected host and account. Use the returned ID for separately approved live identity and root filesystem reads. On shared menus the operator must run each block in the original shell; unattended execution is unsupported. Also supports terminal reattach and disconnect. Requires local tmux and a POSIX-compatible target shell.",
+    description: "Open a persistent SSH connection in the local terminal. The user completes login and confirms the selected host and account. Direct SSH supports separately approved live identity and root filesystem reads. Interactive menu bastions are terminal only: reattach or disconnect, no diagnostics. Requires local tmux.",
     promptSnippet: "Open and use a managed persistent SSH connection with user-approved read-only diagnostics",
     promptGuidelines: ["Use ssh_session by default when the user asks to open or keep an SSH connection. Use remote_bash for one-shot commands. Never request credentials in chat."],
     parameters: Parameters,
@@ -361,9 +338,12 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           if (!params.host || params.session_id !== undefined) throw new Error("Opening SSH requires a host and no session ID.");
           if (!owner) { owner = createOwner(ctx); owners.set(scope, owner); }
           const connection = await owner.open(ctx, params.host, params.bastion, signal);
+          if (connection.bastion) {
+            return reply(`SSH connected to bastion ${connection.bastion}. Session ID ${connection.id}. ${MENU_LIMIT}`, connection.id);
+          }
           const identity = connection.identity!;
           const connected = `SSH connected to ${identity.account}@${identity.hostname}. Session ID ${connection.id}.`;
-          return reply(connection.bastion ? `${connected} Shared menu: operator must run each approved diagnostic in the original shell. Automatic execution unsupported.` : connected, connection.id);
+          return reply(connected, connection.id);
         }
         const id = params.session_id;
         if (!id || params.host !== undefined || params.bastion !== undefined) throw new Error("Use only the session ID to act on an existing SSH connection.");

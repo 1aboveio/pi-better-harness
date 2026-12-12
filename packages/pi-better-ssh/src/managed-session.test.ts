@@ -10,7 +10,7 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
 const fixtureKey = "synthetic-menu-password";
 
-it.skipIf(!hasTmux)("runs separately approved live reads on one menu login with OSC and resize blocked and stops after loss", async () => {
+it.skipIf(!hasTmux)("runs separately approved direct reads but keeps shared menus terminal-only even after shell loss", async () => {
   const root = mkdtempSync("/tmp/pi-managed-ssh-");
   const env = {
     ...process.env, TMUX: "", TMUX_TMPDIR: root, TERM: "xterm-256color",
@@ -46,22 +46,7 @@ it.skipIf(!hasTmux)("runs separately approved live reads on one menu login with 
   function sshSockets() {
     return readdirSync(root).filter(name => name.startsWith("pi-ssh-")).map(name => join(root, name, "socket"));
   }
-  async function approveCollector() {
-    const shown = stripVTControlCharacters(await see(/PI_SSH_BEGIN_/));
-    const lines = shown.split("\n").map(text => text.trim());
-    const start = lines.findIndex(text => text === "(" || text === "{");
-    const closing = lines[start] === "{" ? "}" : ")";
-    const end = lines.findIndex((text, index) => index > start && text === closing);
-    const command = start >= 0 && end > start ? lines.slice(start, end + 1) : undefined;
-    if (!command) throw new Error("No approved diagnostic was visible");
-    key("Enter");
-    await see(/target-fixture>/);
-    return command;
-  }
-  function submitCollector(command: string[]) {
-    terminal("set-buffer", "--", `${command.join("\n")}\n`);
-    terminal("paste-buffer", "-r", "-d", "-t", "pi");
-  }
+
   function detach(shortcut: "F12" | "prefix") {
     if (shortcut === "F12") key("F12");
     else { key("C-b"); key("d"); }
@@ -85,26 +70,12 @@ it.skipIf(!hasTmux)("runs separately approved live reads on one menu login with 
     expect(attached).toContain("F12");
     expect(sshSockets()).toHaveLength(1);
   }
-  function requestMenu(action: "identity" | "disk", session_id: string) {
-    line(`/fixture-ssh ${JSON.stringify({ action, session_id })}`);
-  }
-  function requestToken(command: string[]) {
-    return /_pi_token=([a-f0-9]{32})/.exec(command.join("\n"))![1];
-  }
-  async function runBlock(command: string[]) {
-    const token = requestToken(command);
-    submitCollector(command);
-    await see(new RegExp(`^PI_SSH_END_${token}$`, "m"));
-    detach("F12");
-  }
-  async function verifyMenu() {
-    await runBlock(await approveCollector());
-    await see(/Use buildbot\$@selected\.example/);
-    key("Enter");
-    const result = await expectResult(/Automatic execution unsupported/);
-    expect(result).not.toContain("Filesystem");
-    await see(/connected.*buildbot\$@selected\.example/);
-    return JSON.parse(result).details.session_id as string;
+  async function rejectMenuReads(session_id: string) {
+    for (const action of ["identity", "disk"]) {
+      line(`/fixture-ssh ${JSON.stringify({ action, session_id })}`);
+      const result = JSON.parse(await expectResult(/Automatic diagnostics are unsupported/));
+      expect(result.error).toContain("Terminal only");
+    }
   }
   async function diagnostic(action: "identity" | "disk", id: string, result: RegExp) {
     line(`/fixture-ssh ${JSON.stringify({ action, session_id: id })}`);
@@ -143,6 +114,7 @@ if [ "$target" = gateway.example ] || [ "$target" = 'buildbot$@gateway.example' 
   echo login >> "$PI_FIXTURE_ROOT/logins"
   export FIXTURE_ACCOUNT='buildbot$'
   python3 "$PI_FIXTURE_PTY" /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
+  touch "$PI_FIXTURE_ROOT/menu-returned"
   printf '\nReturned to fixture menu: '
   while IFS= read -r input; do printf '%s\n' "$input" >> "$PI_FIXTURE_ROOT/menu-input-after-loss"; done
 else
@@ -254,29 +226,16 @@ export default function(pi) {
     line("ssh_fixture_value=menu-kept");
     detach("prefix");
     const shell = readFileSync(serial, "utf8");
-    const menuId = await verifyMenu();
-    const identityCalls = () => readFileSync(join(root, "identity-calls"), "utf8");
-    const before = identityCalls();
-    requestMenu("identity", menuId);
-    await see(/Read identity:/);
-    const menu = await approveCollector();
-    expect(identityCalls()).toBe(before);
-    await runBlock(menu);
-    await expectResult(/selected\.example\\nbuildbot\$/);
-    expect(identityCalls()).toBe(before + "identity\n");
-    requestMenu("disk", menuId);
-    await see(/Read root filesystem usage:/);
-    key("Down", "Enter");
-    await expectResult(/SSH diagnostic declined/);
-    requestMenu("disk", menuId);
-    const diskBlock = await approveCollector();
+    await see(/Confirm selected SSH shell/);
+    key("Enter");
+    const openedMenu = await expectResult(/Automatic diagnostics are unsupported/);
+    expect(openedMenu).not.toContain("selected.example");
+    const menuId = JSON.parse(openedMenu).details.session_id;
+    await rejectMenuReads(menuId);
     expect(readFileSync(diskCalls, "utf8")).toBe("buildbot$\n");
-    await runBlock(diskBlock);
-    await expectResult(/fixture 100 20 80/);
     expect(readFileSync(join(root, "logins"), "utf8")).toBe("login\n");
     expect(readFileSync(serial, "utf8")).toBe(shell);
-    expect(readFileSync(diskCalls, "utf8")).toBe("buildbot$\nbuildbot$\n");
-    await see(/connected.*buildbot\$@selected\.example/);
+    await see(/connected.*terminal only/);
     key("Left", "Enter");
     await see(/bastion.*buildbot\$@gateway\.example/);
     await see(/Open terminal.*Disconnect/);
@@ -286,65 +245,46 @@ export default function(pi) {
     await see(/target-fixture>/);
     line("clear; printf '%s\\n' \"$ssh_fixture_value\"");
     await see(/^menu-kept$/m);
+    detach("prefix");
+    await see(/Confirm selected SSH shell/);
+    key("Enter");
+    await see(/connected.*terminal only/);
     process.kill(Number(readFileSync(serial, "utf8")), "SIGKILL");
+    await expect.poll(() => existsSync(join(root, "menu-returned"))).toBe(true);
+    await rejectMenuReads(menuId);
+    expect(existsSync(foreignWrites)).toBe(false);
+    expect(readFileSync(join(root, "identity-calls"), "utf8")).toBe("identity\nidentity\nidentity\n");
+    line(`/fixture-ssh ${JSON.stringify({ action: "terminal", session_id: menuId })}`);
+    await see(/Open SSH terminal/);
+    key("Enter");
     await see(/Returned to fixture menu/);
     detach("prefix");
     await see(/Confirm selected SSH shell/);
     key("Down", "Enter");
-    await see(/closed.*buildbot\$@selected\.example/);
+    await expectResult(/no longer confirmed/);
     await expect.poll(() => sshSockets().length).toBe(0);
 
-    // Lose the selected shell during a fresh collector. The outer menu
-    // remains up and records input that a retry would have sent.
-    await start("build.example", "gateway.example");
+    await start("build.example");
     detach("F12");
+    await see(/Verify selected SSH host/);
+    key("Enter");
+    await see(/Use buildbot\$@selected\.example/);
+    key("Enter");
+    const interruptedId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
     writeFileSync(join(root, "hold-disk"), "");
-    const interruptedId = await verifyMenu();
-    requestMenu("disk", interruptedId);
-    const interrupted = await approveCollector();
-    submitCollector(interrupted);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: interruptedId })}`);
+    await see(/Run read-only SSH diagnostic/);
+    key("Enter");
     await expect.poll(() => existsSync(diskPid)).toBe(true);
     const disk = Number(readFileSync(diskPid, "utf8"));
     process.kill(Number(readFileSync(serial, "utf8")), "SIGKILL");
     try { process.kill(disk, "SIGKILL"); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
-    await see(/Returned to fixture menu/);
-    detach("F12");
-    await expectResult(/No diagnostic was retried/);
-    await see(/closed.*buildbot\$@selected\.example/);
-    requestMenu("disk", interruptedId);
+    await expectResult(/SSH outcome unknown. No diagnostic was retried/);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: interruptedId })}`);
     await expectResult(/managed SSH connection is not connected/);
     expect(readFileSync(diskPid, "utf8").trim().split("\n")).toHaveLength(1);
-    expect(existsSync(foreignWrites)).toBe(false);
-    await expect.poll(() => sshSockets().length).toBe(0);
-
-    await start("build.example", "gateway.example");
-    detach("F12");
-    const changedId = await verifyMenu();
-    requestMenu("disk", changedId);
-    const changedBlock = await approveCollector();
-    rmSync(join(root, "hold-disk"));
-    const priorCalls = readFileSync(diskCalls, "utf8");
-    line("export FIXTURE_ACCOUNT=other");
-    submitCollector(changedBlock);
-    line("echo finished-invalid-read");
-    await see(/^finished-invalid-read$/m);
-    detach("F12");
-    await expectResult(/SSH outcome unknown/);
-    expect(readFileSync(diskCalls, "utf8")).toBe(priorCalls);
-    await expect.poll(() => sshSockets().length).toBe(0);
-
-    await start("build.example", "gateway.example");
-    detach("F12");
-    const staleId = await verifyMenu();
-    requestMenu("identity", staleId);
-    await approveCollector();
-    const oldToken = requestToken(menu);
-    line(`printf '\\nPI_SSH_BEGIN_%s\\nselected.example\\nbuildbot$\\nPI_SSH_END_%s\\n' ${oldToken} ${oldToken}`);
-    await see(new RegExp(`^PI_SSH_END_${oldToken}$`, "m"));
-    detach("F12");
-    await expectResult(/SSH outcome unknown/);
     await expect.poll(() => sshSockets().length).toBe(0);
 
     await start("buildbot$@build.example");
