@@ -350,13 +350,19 @@ jobs:
       - name: Install locked dependencies for the candidate packs
         env:
           SUITE: ${{ matrix.suite }}
+          HARNESS_CHECK: ${{ matrix.check }}
         run: |
           # Keep the root build tools and the workspaces that produce this shard's packs.
           $workspaces = @('--workspace=pi-better-server', '--workspace=pi-better-subagents', '--workspace=pi-better-background-tasks')
           if ($env:SUITE -eq 'harness') {
             $workspaces += '--workspace=pi-better-goal', '--workspace=pi-better-harness'
           }
-          npm ci --prefer-offline --no-audit --no-fund --include-workspace-root @workspaces
+          $installFlags = @()
+          if ($env:HARNESS_CHECK -eq 'embedded') {
+            # Candidate prepack hooks generate the artifacts after the shared sources are synced.
+            $installFlags += '--ignore-scripts'
+          }
+          npm ci --prefer-offline --no-audit --no-fund --include-workspace-root @workspaces @installFlags
 
       - name: Pack the candidate packages
         run: |

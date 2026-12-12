@@ -81,13 +81,16 @@ test("worker readiness still validates the B packs before installing A", t => {
     import assert from 'node:assert/strict';
     import { execFileSync } from 'node:child_process';
     import { createHash } from 'node:crypto';
-    import { readFileSync } from 'node:fs';
+    import { readFileSync, writeFileSync } from 'node:fs';
     import { join } from 'node:path';
+    import { attestInstalledPackages } from ${JSON.stringify(new URL("../packages/pi-better-server/test/support/installed-embedded-stages.mjs", import.meta.url).href)};
     if (process.argv[2] === 'pack') {
       execFileSync(process.execPath, [${JSON.stringify(npm)}, ...process.argv.slice(2)], {stdio:'inherit'});
     } else {
-      const { candidate, next, goalArchives, integrity } = JSON.parse(readFileSync(join(process.cwd(), '../../artifacts.json')));
-      for (const name of ${JSON.stringify(["pi-better-harness", ...components, goal, "pi-better-server"])}) {
+      const root = join(process.cwd(), '../..');
+      const { candidate, next, goalArchives, integrity, serverIdentities } = JSON.parse(readFileSync(join(root, 'artifacts.json')));
+      const names = ${JSON.stringify(["pi-better-harness", ...components, goal, "pi-better-server"])};
+      for (const name of names) {
         const { versions } = await (await fetch(process.env.npm_config_registry + '/' + name)).json();
         if (candidate[name]) assert.equal(versions[candidate[name]].version, candidate[name]);
         if (next[name]) {
@@ -109,12 +112,34 @@ test("worker readiness still validates the B packs before installing A", t => {
       assert.equal(source.toString(), expected);
       assert.equal(goal.permissionSha256, createHash('sha256').update(source).digest('hex'));
       assert.equal(integrity['pi-better-goal@' + next['pi-better-goal']], 'sha512-' + createHash('sha512').update(bytes).digest('base64'));
+      if (next['pi-better-harness'] === '999.0.0-windows-embedded') {
+        const runNpm = (...args) => execFileSync(process.execPath, [${JSON.stringify(npm)}, ...args,
+          '--ignore-scripts', '--no-audit', '--no-fund', '--fetch-retries=0', '--cache', join(root, 'test-npm-cache')]);
+        const attest = generation => {
+          const goal = goalArchives[generation['pi-better-goal']];
+          attestInstalledPackages(process.cwd(), generation, integrity, { hidden: true, goalPermissionSha256: goal.permissionSha256,
+            goalTarball: process.env.npm_config_registry + goal.tarball });
+          const version = readFileSync(join('node_modules/pi-better-server/src/version.ts'));
+          assert.equal(createHash('sha256').update(version).digest('hex'), serverIdentities[generation['pi-better-server']]);
+        };
+        runNpm(...process.argv.slice(2));
+        attest(candidate);
+        for (const name of names) {
+          const files = archive => execFileSync('tar', ['-tf', archive], { encoding: 'utf8' }).trim().split(/\\r?\\n/)
+            .filter(file => !file.endsWith('/')).sort();
+          assert.deepEqual(files(join(root, name + '-' + next[name] + '.tgz')), files(join(root, '../pinned', name + '-' + candidate[name] + '.tgz')));
+        }
+        // Pi updates an unversioned npm source by installing its latest tag.
+        writeFileSync(join(root, 'latest'), 'B');
+        runNpm('install', 'pi-better-harness@latest', '--prefer-online');
+        attest(next);
+      }
       console.log('Pinned A and exact B registry proved before driver');
       process.exitCode = 7;
     }
   `);
   const hosted = spawnSync(process.execPath, [fixture, "--embedded-test", join(root, "run-pinned"), inspect, ...pinned], {
-    cwd: root, encoding: "utf8", timeout: 20_000,
+    cwd: root, encoding: "utf8", timeout: 25_000,
   });
   assert.ifError(hosted.error);
   assert.match(hosted.stdout, /Pinned A and exact B registry proved before driver/, hosted.stderr);
