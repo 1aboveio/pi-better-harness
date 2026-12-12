@@ -210,13 +210,14 @@ test("generation A reifies the Pi package closure and reports bounded npm failur
     writeFileSync(join(stage, "package.json"), JSON.stringify({ name, version, dependencies }));
     return join(root, runNpm(stage, "pack", "--pack-destination", root, "--quiet").trim());
   };
-  const runtimeDeps = { "pi-better-server": "1.0.0", "pi-better-background-tasks": "1.0.0", "pi-better-subagents": "1.0.0" };
+  const runtimeDeps = { "pi-better-server": "1.0.0", "pi-better-background-tasks": "1.0.0", "pi-better-subagents": "1.0.0", "pi-better-goal": "1.0.0" };
   const original = pack("pi-better-harness", "1.0.0", runtimeDeps), update = pack("pi-better-harness", "2.0.0", runtimeDeps);
   const server = pack("pi-better-server", "1.0.0");
   const background = pack("pi-better-background-tasks", "1.0.0");
   const subagents = pack("pi-better-subagents", "1.0.0");
-  const setup = spawnSync(process.execPath, [fixture, "--install-generation-a", agent, npm, original, server, background, subagents], {
-    cwd: common, env, encoding: "utf8", timeout: 15000,
+  const goal = pack("pi-better-goal", "1.0.0");
+  const setup = spawnSync(process.execPath, [fixture, "--install-generation-a", agent, npm, original, server, background, subagents, goal], {
+    cwd: common, env: { ...env, npm_config_offline: "true" }, encoding: "utf8", timeout: 15000,
   });
   assert.equal(setup.status, 0, setup.stderr);
   const prefix = join(agent, "npm");

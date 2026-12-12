@@ -243,7 +243,9 @@ function installGenerationA(agent, npm, packs, env) {
   agent = realpathSync(agent);
   const npmRoot = join(agent, "npm"), localPacks = join(agent, "packs");
   // Pi uses the host SDK. Install the matching local tarballs for the owned runtime dependencies.
-  const local = ["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents"].map(name => {
+  const names = ["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents"];
+  if (packs.some(pack => /^pi-better-goal-.*\.tgz$/.test(basename(pack)))) names.push("pi-better-goal");
+  const local = names.map(name => {
     const candidates = packs.filter(pack => basename(pack).startsWith(name + "-") && pack.endsWith(".tgz"));
     assert.equal(candidates.length, 1, `Expected one candidate tarball for ${name}`);
     const source = candidates[0];
