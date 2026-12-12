@@ -347,7 +347,16 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Install locked dependencies for the candidate packs
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          # Keep the root build tools and the workspaces that produce this shard's packs.
+          $workspaces = @('--workspace=pi-better-server', '--workspace=pi-better-subagents', '--workspace=pi-better-background-tasks')
+          if ($env:SUITE -eq 'harness') {
+            $workspaces += '--workspace=pi-better-goal', '--workspace=pi-better-harness'
+          }
+          npm ci --prefer-offline --no-audit --no-fund --include-workspace-root @workspaces
 
       - name: Pack the candidate packages
         run: |

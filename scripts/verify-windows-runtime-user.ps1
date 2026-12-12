@@ -60,10 +60,10 @@ $embeddedEvidence = $null
 function Write-CorporatePhase([string] $Name, [string] $Phase, [long] $Elapsed = 0) {
     if ($timeline) { [WindowsCorporateCapture]::Owner($timeline, $Name, $Phase, $Elapsed, $null) }
 }
-function Copy-HostedFixtureTree([string] $Source, [string] $Destination) {
+function Copy-HostedFixtureTree([string] $Source, [string] $Destination, [int] $Threads = 4) {
     # Copy data and timestamps and let the destination inherit its existing ACLs.
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    & "$env:SystemRoot\System32\robocopy.exe" $Source $Destination /E /XJ /COPY:DAT /DCOPY:DA /MT:4 /R:0 /W:0 /NFL /NDL /NJH /NJS /NP
+    & "$env:SystemRoot\System32\robocopy.exe" $Source $Destination /E /XJ /COPY:DAT /DCOPY:DA "/MT:$Threads" /R:0 /W:0 /NFL /NDL /NJH /NJS /NP
     $code = $LASTEXITCODE
     Write-Host "Windows fixture copy $([IO.Path]::GetFileName($Source)): $($watch.ElapsedMilliseconds) ms"
     if ($code -ge 8) { throw "Windows fixture copy failed for '$Source' (Robocopy exit $code)." }
@@ -135,7 +135,7 @@ try {
     $modules = New-Item -ItemType Directory -Path "$root/node_modules"
     $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
     if ($SeedNpmCache) {
-        Copy-HostedFixtureTree $npm (Join-Path $modules.FullName 'npm')
+        Copy-HostedFixtureTree $npm (Join-Path $modules.FullName 'npm') -Threads 16
         # Copy only the content cache into the ordinary user's existing writable exchange.
         $sourceCache = npm.cmd config get cache
         if ($LASTEXITCODE -ne 0) { throw 'Could not locate the runner npm cache.' }
@@ -320,6 +320,14 @@ try {
     }
     if ($embeddedEvidence) {
         if (!$acceptanceFailed -and !$cleanupErrors.Count) {
+            try {
+                # Emit only fixed phase names and durations written by the profile owner.
+                $phasePattern = '\Aprivileged\t[^\t]+\t(batch-logon|profile-load|ordinary-process|job-drain-and-profile-release)\tend\t([0-9]{1,10})\t(?:0)?\z'
+                Select-String -LiteralPath $timeline -Pattern $phasePattern -CaseSensitive | Select-Object -First 4 | ForEach-Object {
+                    $fields = $_.Matches[0].Groups
+                    Write-Host "Windows fixture $($fields[1].Value): $($fields[2].Value) ms"
+                }
+            } catch { Write-Host 'Windows fixture profile owner timings could not be read.' }
             try {
                 $rpcSummary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($timeline)
                 if ($rpcSummary) { Write-Host $rpcSummary }
