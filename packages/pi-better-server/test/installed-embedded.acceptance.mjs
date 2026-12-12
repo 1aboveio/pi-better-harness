@@ -51,6 +51,7 @@ writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(offl
 const workerParams = { model: "test/model", clean: true, tools: "read", skills: [], isolation: false };
 const report = { stage: "startup", scenario, candidate: artifacts.candidateManifest, approvalSha256: artifacts.approvalSha256, checkpoints: stages?.checkpoints,
   native: `${process.platform}-${process.arch}`, pi: artifacts.piVersion, node: process.version };
+const windowsTiming = windows ? (report.windowsTiming = { foregrounds: {}, processes: { count: 0, ms: 0 }, endpoints: { count: 0, ms: 0 } }) : undefined;
 const saveReport = () => writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
 const progressPath = join(root, "embedded-progress.jsonl");
 let traceProgress = false;
@@ -124,6 +125,8 @@ function foreground(label, session, extraEnv = {}) {
   }
   const exit = opened(child), log = join(root, `${label}.log`), events = [];
   const start = performance.now();
+  const timings = windows ? (windowsTiming.foregrounds[label] = {}) : undefined;
+  const eventWaiters = windows ? new Set() : undefined;
   const early = windows && label === "embedded-A";
   const startup = (event, details = {}) => writeSync(1, JSON.stringify({ check: "installed-embedded-startup", event,
     host: label, pid: child.pid, elapsedMs: Math.round(performance.now() - start), ...details }) + "\n");
@@ -146,6 +149,7 @@ function foreground(label, session, extraEnv = {}) {
       pending.delete(event.id);
       progress("rpc-ack", { ...request, success: event.success });
     }
+    if (eventWaiters) for (const waiter of eventWaiters) waiter.event(event, events.length - 1);
   });
   child.stderr.on("data", bytes => {
     appendFileSync(log, bytes);
@@ -155,12 +159,42 @@ function foreground(label, session, extraEnv = {}) {
     }
   });
   child.stdin.on("error", () => { /* Exit is checked by the caller. */ });
-  const find = (predicate, after = 0, duration) => until(`${label}: missing Pi event, see ${log}`, () => {
+  const earlyExit = () => new Error(`${label} exited early, see ${log}`);
+  let exited = false;
+  if (eventWaiters) void exit.then(() => {
+    exited = true;
+    timings.lifetimeMs = Math.round(performance.now() - start);
+    for (const waiter of eventWaiters) waiter.reject(earlyExit());
+  });
+  const findPolling = (predicate, after = 0, duration) => until(`${label}: missing Pi event, see ${log}`, () => {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`${label} exited early, see ${log}`);
     return events.slice(after).find(predicate);
   }, duration);
+  const find = windows ? (predicate, after = 0, duration = 12000) => {
+    if (exited || child.exitCode !== null || child.signalCode !== null) throw earlyExit();
+    for (let index = after; index < events.length; index++) {
+      if (predicate(events[index])) return events[index];
+    }
+    return new Promise((resolve, reject) => {
+      const finish = (callback, value) => {
+        clearTimeout(timer);
+        eventWaiters.delete(waiter);
+        callback(value);
+      };
+      const waiter = {
+        reject: error => finish(reject, error),
+        event(event, index) {
+          try { if (index >= after && predicate(event)) finish(resolve, event); }
+          catch (error) { finish(reject, error); }
+        },
+      };
+      const timer = setTimeout(() => waiter.reject(new Error(`${label}: missing Pi event, see ${log}`)), stages.remaining(duration));
+      eventWaiters.add(waiter);
+    });
+  } : findPolling;
   const rpc = async (type, fields = {}, toolName) => {
     const id = `${label}-${++sequence}`;
+    const after = windows ? events.length : 0;
     if (traceProgress) {
       const request = { host: label, id, type, toolName };
       pending.set(id, request);
@@ -170,7 +204,9 @@ function foreground(label, session, extraEnv = {}) {
     if (early && sequence === 1) startup("rpc-send", { id, type });
     let reply;
     try {
-      reply = await find(event => event.id === id && event.type === "response", 0, sequence === 1 ? (windows ? foregroundReadyMs : 35000) : undefined);
+      // The active RPC benchmark measures get_state at the existing polling cadence.
+      const wait = windows && type === "get_state" ? findPolling : find;
+      reply = await wait(event => event.id === id && event.type === "response", after, sequence === 1 ? (windows ? foregroundReadyMs : 35000) : undefined);
     } catch (error) {
       if (early && sequence === 1) {
         let checkpoint = "extension-not-observed";
@@ -190,6 +226,7 @@ function foreground(label, session, extraEnv = {}) {
       }
       throw error;
     }
+    if (timings && sequence === 1) timings.firstReplyMs = Math.round(performance.now() - start);
     if (early && sequence === 1) startup("rpc-ack", { id, type, success: reply.success });
     assert.equal(reply.success, true, JSON.stringify(reply));
     return reply.data;
@@ -199,7 +236,10 @@ function foreground(label, session, extraEnv = {}) {
     const after = events.length;
     await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}` }, name);
     const done = await find(event => event.type === "tool_execution_end" && event.toolName === name, after);
-    await until(`${label}: turn did not finish`, async () => !(await rpc("get_state")).isStreaming);
+    if (windows) {
+      // Pi emits this after the installed extension hooks finish the turn.
+      await find(event => event.type === "agent_settled", events.lastIndexOf(done) + 1);
+    } else await until(`${label}: turn did not finish`, async () => !(await rpc("get_state")).isStreaming);
     return done;
   };
   const host = { child, exit, events, find, rpc, tool, log, start };
@@ -238,12 +278,17 @@ function retainedGeneration(doctorRow, pid, expectedPackage) {
   return path;
 }
 
-async function close(host) {
-  if (windows && host.child.exitCode === null && host.child.signalCode === null) ownedWindowsProcesses([host.child.pid]);
-  host.child.stdin.end();
-  const timer = setTimeout(() => host.child.kill("SIGKILL"), 5000);
-  try { assert.deepEqual(await host.exit, { code: 0, signal: null }); }
-  finally { clearTimeout(timer); }
+async function close(...ending) {
+  if (windows) {
+    const pids = ending.filter(host => host.child.exitCode === null && host.child.signalCode === null).map(host => host.child.pid);
+    if (pids.length) ownedWindowsProcesses(pids);
+  }
+  for (const host of ending) {
+    host.child.stdin.end();
+    const timer = setTimeout(() => host.child.kill("SIGKILL"), 5000);
+    try { assert.deepEqual(await host.exit, { code: 0, signal: null }); }
+    finally { clearTimeout(timer); }
+  }
 }
 
 const generationStore = join(agent, "runtime-generations-windows-v1");
@@ -256,22 +301,28 @@ function generationRoot(doctorRow, version) {
 }
 
 function windowsProcesses(timeout = 15000) {
+  const started = performance.now();
   const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const sample = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command",
-    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
-      "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate)"],
-  { encoding: "utf8", windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024 });
-  return JSON.parse(sample);
+  try {
+    const sample = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
+        "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate)"],
+    { encoding: "utf8", windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024 });
+    return JSON.parse(sample);
+  } finally {
+    windowsTiming.processes.count++;
+    windowsTiming.processes.ms += Math.round(performance.now() - started);
+  }
 }
 
-function ownedWindowsProcesses(foregroundPids) {
-  const processes = windowsProcesses();
+function ownedWindowsProcesses(foregroundPids, processes = windowsProcesses()) {
   const pids = new Set(foregroundPids);
+  const fixtureRoot = root.toLowerCase();
   // An Embedded Background runner may be detached. Include fixture command
   // paths as well as descendants of the foregrounds.
   for (const proc of processes) {
     if (proc.ProcessId !== process.pid && proc.ProcessId !== process.ppid &&
-        proc.CommandLine?.toLowerCase().includes(root.toLowerCase())) pids.add(proc.ProcessId);
+        proc.CommandLine?.toLowerCase().includes(fixtureRoot)) pids.add(proc.ProcessId);
   }
   for (let previous = 0; previous !== pids.size;) {
     previous = pids.size;
@@ -282,13 +333,19 @@ function ownedWindowsProcesses(foregroundPids) {
   return { pids, owned, processes };
 }
 
-function windowsInventory(foregroundPids) {
-  const { pids, owned, processes } = ownedWindowsProcesses(foregroundPids);
-  const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^(?:pi-better-(?:server|operations|worker)-|pi-wb-)/i.test(name)).sort();
-  const tcp = execFileSync(join(process.env.SystemRoot, "System32", "netstat.exe"), ["-ano", "-p", "tcp"], {
-    encoding: "utf8", windowsHide: true, timeout: 15000,
-  }).split(/\r?\n/).map(line => line.trim()).filter(line => /\bLISTENING\b/i.test(line) && pids.has(Number(line.split(/\s+/).at(-1))));
-  return { pipes, tcp, owned, processes };
+function windowsInventory(foregroundPids, processes) {
+  const { pids, owned } = ownedWindowsProcesses(foregroundPids, processes);
+  const started = performance.now();
+  try {
+    const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^(?:pi-better-(?:server|operations|worker)-|pi-wb-)/i.test(name)).sort();
+    const tcp = execFileSync(join(process.env.SystemRoot, "System32", "netstat.exe"), ["-ano", "-p", "tcp"], {
+      encoding: "utf8", windowsHide: true, timeout: 15000,
+    }).split(/\r?\n/).map(line => line.trim()).filter(line => /\bLISTENING\b/i.test(line) && pids.has(Number(line.split(/\s+/).at(-1))));
+    return { pipes, tcp, owned };
+  } finally {
+    windowsTiming.endpoints.count++;
+    windowsTiming.endpoints.ms += Math.round(performance.now() - started);
+  }
 }
 
 function inventoryEvidence({ owned, pipes, tcp }) {
@@ -621,7 +678,11 @@ async function runAcceptance() {
   heldOriginal();
   stages?.mark("worker-ready");
   if (stages && !stages.needs("b-ready")) return;
-  ({ SessionManager } = await import(pathToFileURL(sdk.sdkEntry).href));
+  const sdkLoadStart = performance.now();
+  // Pi 1.x ships the SessionManager implementation alongside the public SDK.
+  const sessionManager = windows && join(dirname(sdk.sdkEntry), "core", "session-manager.js");
+  ({ SessionManager } = await import(pathToFileURL(sessionManager && existsSync(sessionManager) ? sessionManager : sdk.sdkEntry).href));
+  if (windows) windowsTiming.sessionManagerMs = Math.round(performance.now() - sdkLoadStart);
   const siblingFile = join(root, "subagent-sibling.jsonl");
   const ownerSnapshot = readFileSync(session);
   writeFileSync(siblingFile, ownerSnapshot);
@@ -644,12 +705,16 @@ async function runAcceptance() {
   }
   const updateBudget = stages?.remaining(60000) ?? 25000;
   writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+  const updateStarted = performance.now();
   const update = startPi(["update", "--extensions", "--no-approve"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
   const updateExit = opened(update);
   for (const stream of [update.stdout, update.stderr]) stream.on("data", bytes => appendFileSync(join(root, "embedded-update.log"), bytes));
   const timer = setTimeout(() => update.kill("SIGKILL"), updateBudget);
   try { assert.deepEqual(await updateExit, { code: 0, signal: null }); }
-  finally { clearTimeout(timer); }
+  finally {
+    clearTimeout(timer);
+    if (windows) windowsTiming.updateMs = Math.round(performance.now() - updateStarted);
+  }
   report.originalModelGate.updateElapsedMs = performance.now() - requestedAt;
   installed(artifacts.next);
   report.stage = "observe-and-stop-from-B";
@@ -730,7 +795,7 @@ async function runAcceptance() {
       const worker = verifiedWorker(id);
       const pid = worker.writerPid;
       requireIdentities([{ role: "writer", pid, generation: generationA, parentPid: a.child.pid, workerEntry: workerEntry(generationA) }],
-        windowsInventory([pid]), readStart, offline.gate(stopPrompt), worker);
+        ownedWindowsProcesses([pid]), readStart, offline.gate(stopPrompt), worker);
       stages.assertLiveOwner(offline.gate(stopPrompt));
       const stopped = await b.tool("subagent_stop", { id });
       assert.equal(stopped.result.details?.status, "requested");
@@ -803,7 +868,7 @@ async function runAcceptance() {
       const worker = verifiedWorker(continuedId);
       const { writerPid: pid } = worker;
       requireIdentities([{ role: "continuation-writer", pid, generation: generationB, parentPid: b.child.pid, workerEntry: workerEntry(generationB) }],
-        windowsInventory([pid]), readStart, offline.gate(followup), worker);
+        ownedWindowsProcesses([pid]), readStart, offline.gate(followup), worker);
       report.windowsContinuation = { runId: continuedId, pid, generation: generationB, sdkMain: worker.sdkMain };
       stages.assertLiveOwner(offline.gate(followup));
       offline.release(followup);
@@ -883,8 +948,8 @@ async function runAcceptance() {
     try { pid = JSON.parse(db.prepare("SELECT data FROM shared_subagent_attempts_v1 WHERE id=?").get(finalWorker.result.details.runId).data).writerPid; }
     finally { db.close(); }
     checkpoint("close-last-foregrounds");
-    await close(a);
-    await close(b);
+    // Both workloads are held. Capture both descendant trees before ending A.
+    await close(a, b);
     await until("Shared Windows worker survived its last foreground", () => {
       try { process.kill(pid, 0); return false; } catch (error) { if (error.code === "ESRCH") return true; throw error; }
     });
@@ -1201,8 +1266,9 @@ try {
   progress("cleanup-start", {}, true);
   let cleanupSample = true;
   if (windows) {
-    if (hosts.length) {
-      try { ownedWindowsProcesses(hosts.filter(host => host.child.exitCode === null && host.child.signalCode === null).map(host => host.child.pid).filter(Boolean)); }
+    const liveHosts = hosts.filter(host => host.child.exitCode === null && host.child.signalCode === null).map(host => host.child.pid).filter(Boolean);
+    if (liveHosts.length) {
+      try { ownedWindowsProcesses(liveHosts); }
       catch { cleanupSample = false; }
     }
     for (const name of ["embedded-A.executions.abort", "final-background.executions.abort"]) writeFileSync(join(root, name), "");
@@ -1235,15 +1301,16 @@ try {
   if (windows && initialWindows && hosts.length) {
     try {
       const deadline = performance.now() + 15000;
-      let known = ownedProcesses.observe(windowsProcesses());
+      let processes = windowsProcesses();
+      let known = ownedProcesses.observe(processes);
       while (known.some(row => row.state === "alive") && performance.now() + 1000 < deadline) {
         await delay(1000);
-        known = ownedProcesses.observe(windowsProcesses(Math.max(1, Math.ceil(deadline - performance.now()))));
+        processes = windowsProcesses(Math.max(1, Math.ceil(deadline - performance.now())));
+        known = ownedProcesses.observe(processes);
       }
-      const ended = windowsInventory([]);
-      known = ownedProcesses.observe(ended.processes);
-      report.windowsCleanup = { ...inventoryEvidence(ended), known };
-      assertOwnedProcessesGone(cleanupSample, known);
+      const ended = windowsInventory([], processes);
+      report.windowsCleanup = { ...inventoryEvidence(ended), known: ownedProcesses.observe(processes) };
+      assertOwnedProcessesGone(cleanupSample, report.windowsCleanup.known);
       assert.deepEqual(ended.owned, []);
       assert.deepEqual(ended.tcp, []);
       assert.deepEqual(ended.pipes, initialWindows.pipes);

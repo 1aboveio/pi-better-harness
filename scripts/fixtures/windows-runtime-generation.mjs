@@ -269,6 +269,7 @@ export function publishWindowsEmbeddedSummary({ stageName, passed, candidateMani
 }
 
 async function runEmbedded(root, npm, packs, options) {
+  const preparationStarted = performance.now();
   const { createServer } = await import("node:http");
   const { createHash } = await import("node:crypto");
   const agent = join(root, "agent");
@@ -442,7 +443,8 @@ async function runEmbedded(root, npm, packs, options) {
   });
   await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${registry.address().port}`;
-  async function runChild(stage, args, directory, childEnv, timeout) {
+  const windowsPreparation = windows ? { registryReadyMs: Math.round(performance.now() - preparationStarted) } : undefined;
+  async function runChild(stage, args, directory, childEnv, timeout, timing) {
     const started = performance.now();
     const child = spawn(process.execPath, args, { cwd: directory, env: childEnv, stdio: "inherit", windowsHide: true });
     let watchdogFired = false;
@@ -468,17 +470,21 @@ async function runEmbedded(root, npm, packs, options) {
       console.log(JSON.stringify({ check: "installed-embedded-child", event: "exit", stage, pid: child.pid,
         code, signal, watchdogFired, elapsedMs: Math.round(performance.now() - started) }));
       assert.ok(!watchdogFired && code === 0, `${stage} ${watchdogFired ? "watchdog expired" : `exited (${code ?? signal})`}`);
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      if (windows) windowsPreparation[timing] = Math.round(performance.now() - started);
+    }
   }
   let passed = false, activeRpcMs;
   try {
     const installEnv = { ...env, npm_config_registry: baseUrl };
-    await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions], npmRoot, installEnv, 120000);
+    await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions],
+      npmRoot, installEnv, 120000, "installAMs");
     const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
       project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false", ...(stageSource && {
-        PI_EMBEDDED_CAPTURE_ATTEMPT: attempt, PI_EMBEDDED_CAPTURE_SOURCE_SHA256: stageSourceSha256 }) }, driverMs);
+        PI_EMBEDDED_CAPTURE_ATTEMPT: attempt, PI_EMBEDDED_CAPTURE_SOURCE_SHA256: stageSourceSha256 }) }, driverMs, "driverMs");
     for (const pkg of hosted ? [name, server, ...externalB] : []) {
       const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
       assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
@@ -508,7 +514,7 @@ async function runEmbedded(root, npm, packs, options) {
       if (windows && evidence) {
         const result = existsSync(report) ? json(report) : { stage: "driver", firstFailure: { stage: "driver" } };
         writeFileSync(join(evidence, `${stageName}.json`), JSON.stringify({ ...result, scenario: stageName, candidate: candidateManifest,
-          verified: passed && result.verified, registryTarballsFetched: [...fetched].sort() }, null, 2), { flag: "wx" });
+          verified: passed && result.verified, registryTarballsFetched: [...fetched].sort(), windowsPreparation }, null, 2), { flag: "wx" });
       }
       if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs });
       else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
