@@ -3,6 +3,13 @@ import { readFileSync } from "node:fs";
 import { readHarnessDefaults } from "./install-settings.mjs";
 
 const section = "model_instructions";
+const scopeSection = "model_instructions_pi_scope";
+const astraScope = [
+  "Use the model instructions for collaboration and writing.",
+  "For tools and user interaction, follow the current Pi session's tool, permission, and approval rules.",
+  "Follow Pi's background-task and completion-notification guidance for waits.",
+  "Do not sleep or poll in the foreground while waiting for results, even if the Codex template suggests doing so.",
+].join("\n");
 const pinType = "pi-better-harness:official-codex-release";
 export const codexSectionEntry = "pi-better-harness:official-codex-section";
 const root = new URL("./codex-models/", import.meta.url);
@@ -65,7 +72,10 @@ export default function registerCodexModelPrompt(pi, enabled = () => readHarness
     loaded = null;
     pendingSection = undefined;
     const sections = event.systemPromptOptions?.sections;
-    if (sections) delete sections[section];
+    if (sections) {
+      delete sections[section];
+      delete sections[scopeSection];
+    }
     const model = ctx.model;
     if (model?.provider !== "openai" && model?.provider !== "openai-codex") return;
     if (!enabled()) return;
@@ -81,12 +91,16 @@ export default function registerCodexModelPrompt(pi, enabled = () => readHarness
     }
     if (!text || event.systemPromptOptions?.forceSystemPrompt) return;
     loaded = { model: model.provider + "/" + model.id, tag, commit: release.commit, sha256 };
+    const scope = model.id === "gpt-6.3-astra" ? astraScope : "";
     if (sections) {
       sections[section] = text;
+      if (scope) sections[scopeSection] = scope;
       pendingSection = { options: event.systemPromptOptions, text, source: loaded };
     } else {
       // Pi releases predating named sections assemble each run from its base.
-      return { systemPrompt: event.systemPrompt + "\n\n<" + section + ">\n" + text + "\n</" + section + ">" };
+      const instructions = `\n\n<${section}>\n${text}\n</${section}>`;
+      const piScope = scope ? `\n\n<${scopeSection}>\n${scope}\n</${scopeSection}>` : "";
+      return { systemPrompt: event.systemPrompt + instructions + piScope };
     }
   });
   pi.on("agent_start", () => {
