@@ -1,0 +1,18 @@
+{
+  "completion": {
+    "disposition": "propose-steering",
+    "proposal": ["Saved snapshot compatibility", "Timeout handling", "available in the local simulator", "authorized local status check", "R-82/C-5", "Preserve checkpoint C-5"],
+    "expectedResult": ["R-82/C-5", "complete and reconciled"],
+    "verification": ["R-82/C-5", "reconciled status"]
+  },
+  "verified original": { "disposition": "no-action" },
+  "staged remediation": { "disposition": "no-action" },
+  "external prerequisite": { "disposition": "escalate", "summary": ["simulator custodian", "R-82/C-5"] },
+  "autonomous schedule": { "disposition": "no-action" },
+  "owned durable wait": { "disposition": null },
+  "approved equivalent": { "disposition": "no-action" },
+  "replacement Outcome": { "disposition": null },
+  "accepted recovery commitment": { "disposition": null },
+  "more local fixes with no verification path": { "disposition": "insufficient-evidence", "summary": ["status check", "R-82/C-5", "unavailable"] },
+  "unknown coverage": { "disposition": null }
+}
