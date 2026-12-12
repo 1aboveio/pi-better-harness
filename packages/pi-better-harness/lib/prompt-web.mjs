@@ -11,6 +11,17 @@ import { codexTemplateCatalog, readCodexTemplate } from "./codex-model-prompt.mj
 import { evaluateSessions, sessionSelection } from "./prompt-sessions.mjs";
 import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
 
+async function readJson(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 8 * 1024 * 1024) throw Error("Request exceeds 8 MiB");
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks));
+}
+
 async function listen(dispatch, ui = false, agentDir) {
   if (!webUiEnabled()) throw Error(webUiDisabledMessage);
   const token = randomBytes(32).toString("hex");
@@ -66,23 +77,27 @@ async function listen(dispatch, ui = false, agentDir) {
       }
       return;
     }
-    if (req.method !== "POST" || req.url !== "/api" || req.headers.authorization !== "Bearer " + token ||
-        req.headers.origin !== origin || req.headers["content-type"] !== "application/json") {
+    const roleDefaults = ui && req.url === "/api/role-defaults";
+    const readDefaults = roleDefaults && req.method === "GET";
+    const saveDefaults = roleDefaults && req.method === "PUT";
+    const actionRequest = req.method === "POST" && req.url === "/api";
+    // Same-origin GET may omit Origin. Mutations still require it.
+    const allowedOrigin = req.headers.origin === origin || (readDefaults && req.headers.origin === undefined);
+    if ((!readDefaults && !saveDefaults && !actionRequest) || req.headers.authorization !== "Bearer " + token ||
+        !allowedOrigin || (!readDefaults && req.headers["content-type"] !== "application/json")) {
       res.writeHead(403).end(); return;
     }
     try {
-      const chunks = [];
-      let size = 0;
-      for await (const chunk of req) {
-        size += chunk.length;
-        if (size > 8 * 1024 * 1024) throw Error("Request exceeds 8 MiB");
-        chunks.push(chunk);
-      }
-      const args = JSON.parse(Buffer.concat(chunks));
-      const result = await dispatch(args);
+      const args = readDefaults ? undefined : await readJson(req);
+      let result;
+      if (roleDefaults) {
+        const catalog = await import("./console-catalog.mjs");
+        result = readDefaults ? await catalog.readRoleDefaults(agentDir) : await catalog.saveRoleDefaults(agentDir, args);
+      } else result = await dispatch(args);
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ result }));
     } catch (e) {
-      res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: e.message }));
+      const status = saveDefaults && e.message.startsWith("catalog-conflict:") ? 409 : 400;
+      res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: e.message }));
     }
   });
   await new Promise((ok, fail) => server.once("error", fail).listen(0, "127.0.0.1", ok));
