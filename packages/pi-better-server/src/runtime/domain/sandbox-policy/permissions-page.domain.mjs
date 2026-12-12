@@ -241,17 +241,23 @@ export function createPermissionsPage(theme, handlers, requestRender, close, ter
             const available = Math.max(0, w - prefix - labelWidth - gap);
             const widths = columns.map((_profile, index) => Math.floor(available / columns.length) +
                 (index < available % columns.length ? 1 : 0));
-            const highlight = (text, selected) => selected
-                ? theme.bg("selectedBg", theme.bold(cell(text, w))) : text;
+            const defaultSelectionBg = theme.getBgAnsi("selectedBg") === "\x1b[49m";
             const line = (label, values, selected, dim = []) => {
                 const marker = prefix ? (selected ? "> " : "  ") : "";
-                const labelPart = cell(label, labelWidth);
+                const inverseRow = selected && defaultSelectionBg;
+                const labelPart = marker + cell(label, labelWidth) + " ".repeat(gap);
+                const styledLabel = inverseRow
+                    ? theme.style(labelPart, { bold: true, inverse: true })
+                    : theme.style(labelPart, { fg: selected ? "accent" : "text", bold: selected });
                 const cells = values.map((value, index) => {
-                    const part = theme.fg(dim[index] ? "dim" : "text", cell(value, widths[index]));
-                    return selected && column === index ? theme.inverse(part) : part;
+                    const active = selected && column === index;
+                    const part = cell(value, widths[index]);
+                    return inverseRow
+                        ? theme.style(part, { dim: dim[index] ?? false, bold: true, inverse: true, underline: active })
+                        : theme.style(part, { fg: dim[index] ? "dim" : "text", bold: selected, inverse: active });
                 });
-                return highlight(theme.fg(selected ? "accent" : "text", marker + labelPart) + " ".repeat(gap) +
-                    cells.join(""), selected);
+                const text = styledLabel + cells.join("");
+                return selected && !inverseRow ? theme.bg("selectedBg", text) : text;
             };
             const header = [heading, "", line("Sandbox permissions", ["Main", "Subagents", "Background tasks"], false), ""];
             const body = [];
