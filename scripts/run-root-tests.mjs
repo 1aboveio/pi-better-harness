@@ -11,7 +11,7 @@ const templateDir = makeOwnedRuntimeFixture('pi-root-');
 try {
   const template = await prepareRuntimeTemplate(templateDir);
   if (template) process.env.PI_TEST_RUNTIME_TEMPLATE = template;
-  const events = run({ files, concurrency: Math.min(6, availableParallelism()),
+  const events = run({ files, concurrency: Math.min(3, availableParallelism()),
     execArgv: ['--import', 'tsx', '--import', './scripts/isolate-registry.mjs'], argv: [] });
   let longest = 0;
   let slowestFile;

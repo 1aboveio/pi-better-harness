@@ -80,8 +80,16 @@ export async function stopOwnedRuntime(serverDir, expectedOwner) {
 /** Only for a fixture created by this test, after its processes have stopped. */
 export function removeOwnedFixture(root) {
   function unsealDirectories(directory) {
-    chmodSync(directory, 0o700);
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    let entries;
+    try {
+      chmodSync(directory, 0o700);
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      // A retiring guardian can remove its own directory during teardown.
+      if (error.code === "ENOENT") return;
+      throw error;
+    }
+    for (const entry of entries) {
       if (entry.isDirectory()) unsealDirectories(join(directory, entry.name));
     }
   }
