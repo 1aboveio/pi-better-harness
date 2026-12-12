@@ -993,6 +993,24 @@ async function runAcceptance() {
     assert.equal(callbacks().length, 1);
     report.backgroundCompletion = callbacks()[0].id;
   } else {
+    async function waitForBackgroundCompletion(label, operationId) {
+      assert.ok(operationId, `${label}: missing Background operation ID`);
+      const eventId = `background-terminal:${operationId}`;
+      const recipient = await until(`${label}: Background completion turn did not settle for ${operationId}`, () => [a, b].find(host => {
+        const turn = host.events.findLastIndex(event => event.type === "agent_end" && event.messages.some(message =>
+          message.customType === "background-completion-batch" && message.details?.completionEventIds?.includes(eventId)));
+        return turn !== -1 && host.events.slice(turn + 1).some(event => event.type === "agent_settled");
+      }));
+      // The frontend sends its coordinator receipt asynchronously. A settled Pi
+      // turn alone can still leave a write pending for this operation.
+      const db = new DatabaseSync(coordinatorPath, { readOnly: true });
+      try {
+        const receipt = db.prepare("SELECT json_extract(value, '$.state') AS state FROM coordinator_state WHERE key=?");
+        await until(`${label}: Background callback receipt did not commit for ${operationId}`, () =>
+          receipt.get(`shared-background-callback-v1:${operationId}`)?.state === "delivered");
+      } finally { db.close(); }
+      return { operationId, recipientPid: recipient.child.pid };
+    }
     report.stage = "contention";
     const lock = new DatabaseSync(coordinatorPath);
     const blockedMarker = join(root, "blocked-task.executions");
@@ -1016,6 +1034,7 @@ async function runAcceptance() {
     assert.equal(entries(session).filter(entry => entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`)).length, 1);
     report.backgroundCompletion = callbacks()[0].id;
     report.stage = "session-lifecycle";
+    await waitForBackgroundCompletion("cancelled original", original.result.details.operationId);
     const currentLifecycle = () => entries(lifecyclePath).filter(entry => entry.pid === b.child.pid);
     const beforeReload = currentLifecycle().at(-1);
     const afterEvent = b.events.length;
@@ -1039,10 +1058,12 @@ async function runAcceptance() {
     assert.equal(callbacks().length, 1);
     report.lifecycle = ["reload", "fork", "new", "resume"];
     report.stage = "independent-work";
+    report.independentWork = {};
     for (const [host, label] of [[a, "retained-A"], [b, "new-B"]]) {
       const next = await launch(host, join(root, `${label}.executions`), false);
       assert.equal(next.isError, false, JSON.stringify(next));
       assert.equal(next.result.details.executionMode, "embedded");
+      report.independentWork[label] = await waitForBackgroundCompletion(label, next.result.details.operationId);
     }
     assert.equal(existsSync(join(agent, "server-registration-v1.json")), false);
     report.stage = "last-foreground-exit";
