@@ -261,13 +261,14 @@ function installGenerationA(agent, npm, packs, env) {
 
 export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation }) {
   console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
-  if (!hosted || !passed || stageName !== "full" || activeRpcMs?.samples !== 12) return;
+  if (!hosted || stageName !== "full") return;
   if (windowsPreparation) {
     const times = [windowsPreparation.sdkInstallMs, windowsPreparation.registryReadyMs, windowsPreparation.installAMs, windowsPreparation.driverMs];
     if (times.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 3_600_000)) {
       console.log(`PI_EMBEDDED_PHASE_MS\t${times.join("\t")}`);
     }
   }
+  if (!passed || activeRpcMs?.samples !== 12) return;
   const { median, max } = activeRpcMs;
   if (Number.isFinite(median) && Number.isFinite(max) && median >= 0 && max >= median && max < 1e12) {
     console.log(`PI_EMBEDDED_RPC\t12\t${median.toFixed(3)}\t${max.toFixed(3)}\tms`);

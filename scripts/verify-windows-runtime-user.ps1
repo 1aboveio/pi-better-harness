@@ -331,13 +331,26 @@ try {
             try {
                 $rpcSummary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($timeline)
                 if ($rpcSummary) { Write-Host $rpcSummary }
-                $phases = [WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($timeline)
-                if ($phases) {
-                    $ms = $phases.Split("`t")
-                    Write-Host "Windows Embedded timings (ms): SDK install=$($ms[1]), registry preparation=$($ms[2]), install A=$($ms[3]), lifecycle=$($ms[4])"
-                }
             } catch { Write-Host 'Embedded active RPC timing could not be read.' }
         }
+        try {
+            $phases = [WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($timeline)
+            if ($phases) {
+                $ms = $phases.Split("`t")
+                Write-Host "Windows Embedded timings (ms): SDK install=$($ms[1]), registry preparation=$($ms[2]), install A=$($ms[3]), lifecycle=$($ms[4])"
+            }
+            if ($acceptanceFailed) {
+                $failureFile = Join-Path $embeddedEvidence 'embedded-stage.tsv'
+                if (Test-Path -LiteralPath $failureFile) {
+                    # Project only the fixture's line and column, never the protected row or identity.
+                    $locationPattern = '\Aordinary-untrusted\t[^\t]+\tPI_EMBEDDED_FAILURE\t[A-Za-z0-9-]{1,64}\t[A-Za-z0-9_]{1,64}\tinstalled-embedded\.acceptance\.mjs:([0-9]{1,6}):([0-9]{1,6})\z'
+                    Select-String -LiteralPath $failureFile -Pattern $locationPattern -CaseSensitive | Select-Object -First 1 | ForEach-Object {
+                        $location = $_.Matches[0].Groups
+                        Write-Host "Installed Embedded failure at installed-embedded.acceptance.mjs:$($location[1].Value):$($location[2].Value)"
+                    }
+                }
+            }
+        } catch { Write-Host 'Embedded timing or failure location unavailable.' }
         if ($acceptanceFailed -or $cleanupErrors.Count) { Write-Host "Protected Embedded diagnostics: $embeddedEvidence" }
         else { Remove-Item -LiteralPath $embeddedEvidence -Recurse -Force }
     }
