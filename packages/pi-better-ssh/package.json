@@ -37,7 +37,7 @@
   },
   "files": [
     "src/**/*.ts",
-    "src/managed-snapshot.mjs",
+    "src/managed-result.mjs",
     "!src/**/*.test.ts",
     "!src/shared-ssh-core/test-support/**",
     "README.md",

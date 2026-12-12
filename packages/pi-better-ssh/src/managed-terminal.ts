@@ -20,12 +20,15 @@ export interface ManagedTerminal {
   attach(signal?: AbortSignal): Promise<void>;
   readIdentity(signal?: AbortSignal): Promise<string>;
   readDisk(identity: SshIdentity, signal?: AbortSignal): Promise<string>;
-  prepareSnapshot(): { command: string; start(): Promise<void>; result(signal?: AbortSignal): Promise<SshSnapshot>; };
+  prepareMenuRead(action: "verify" | "identity" | "disk", expected?: SshIdentity): {
+    command: string;
+    start(): Promise<void>;
+    result(signal?: AbortSignal): Promise<SshIdentity & { disk?: string }>;
+  };
   close(): Promise<void>;
 }
 
 export type SshIdentity = { hostname: string; account: string };
-export type SshSnapshot = SshIdentity & { disk: string; collectedAt: string };
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
@@ -36,6 +39,7 @@ export async function startManagedTerminal(host: string, cwd: string, sharedTerm
   const configPath = join(directory, "tmux.conf");
   const base = ["-S", join(directory, "socket"), "-f", configPath];
   const control = join(directory, "control");
+  const binding = `pi_ssh_${randomUUID().replaceAll("-", "")}`;
   const env = { ...process.env, TMUX: "" };
   const tmux = async (...args: string[]) => {
     try {
@@ -121,16 +125,31 @@ export async function startManagedTerminal(host: string, cwd: string, sharedTerm
     readDisk(identity, signal) {
       return readDirect(`test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)} && LC_ALL=C df -Pk /`, signal);
     },
-    prepareSnapshot() {
-      if (closing || !sharedTerminal) throw new Error("This SSH connection cannot collect a terminal snapshot.");
+    prepareMenuRead(action, expected) {
+      if (closing || !sharedTerminal) throw new Error("This SSH connection cannot run a menu diagnostic.");
+      if (action !== "verify" && !expected) throw new Error("Verify the selected SSH target first.");
       const token = randomUUID().replaceAll("-", "");
-      const destination = join(directory, "snapshot.json");
-      const parser = fileURLToPath(new URL("./managed-snapshot.mjs", import.meta.url));
-      const filter = [process.execPath, parser, token, destination].map(shellQuote).join(" ");
+      const destination = join(directory, `${token}.json`);
+      const parser = fileURLToPath(new URL("./managed-result.mjs", import.meta.url));
+      const filter = [process.execPath, parser, token, destination, action].map(shellQuote).join(" ");
+      // The operator runs the whole block. Only the login shell keeps the
+      // binding. Never send keys to a pane that could now be a menu.
+      const verify = action === "verify";
       const command = [
-        "(", `t=${token}`, "h=$(hostname) &&", "u=$(id -un) &&", "d=$(LC_ALL=C df -Pk /) &&",
-        `printf '\\nPI_SSH_BEGIN_%s\\n' "$t" &&`, `printf '%s\\n' "$h" "$u" "$d" &&`,
-        `printf 'PI_SSH_END_%s\\n' "$t"`, ")",
+        ...(verify ? ["{", `${binding}=$$ &&`, "("] : ["(", `test "\${${binding}-}" = "$$" &&`]),
+        "_pi_host=$(hostname) &&", "_pi_user=$(id -un) &&",
+        ...(expected ? [
+          `test "$_pi_host" = ${shellQuote(expected.hostname)} &&`,
+          `test "$_pi_user" = ${shellQuote(expected.account)} &&`,
+        ] : []),
+        ...(action === "disk" ? ["_pi_disk=$(LC_ALL=C df -Pk /) &&"] : []),
+        `_pi_token=${token} &&`,
+        `printf '\\nPI_SSH_BEGIN_%s\\n' "$_pi_token" &&`,
+        `printf '%s\\n' "$_pi_host" "$_pi_user" &&`,
+        ...(action === "disk" ? [`printf '%s\\n' "$_pi_disk" &&`] : []),
+        `printf 'PI_SSH_END_%s\\n' "$_pi_token"`,
+        ")",
+        ...(verify ? ["}"] : []),
       ].join("\n");
       return {
         command,
@@ -141,15 +160,15 @@ export async function startManagedTerminal(host: string, cwd: string, sharedTerm
             // last bytes already sent by the foreground command.
             for (let attempt = 0; attempt < 10 && !closing; attempt++) {
               signal?.throwIfAborted();
-              try { return JSON.parse(await readFile(destination, "utf8")) as SshSnapshot; }
+              try { return JSON.parse(await readFile(destination, "utf8")); }
               catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== "ENOENT") break;
                 await delay(50, undefined, { signal });
               }
             }
-            throw new Error("SSH snapshot was incomplete. No diagnostic was retried.");
+            throw new Error("No complete SSH response.");
           } finally {
-            if (!closing) await tmux("pipe-pane", "-t", "%0").catch(() => undefined);
+            if (!closing) await tmux("pipe-pane", "-t", "%0");
             await rm(destination, { force: true });
           }
         },
