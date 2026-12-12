@@ -201,10 +201,10 @@ The goal extension also provides the `/goal` and `/harness-settings better-activ
 
 ## Keep An SSH Connection Open
 
-1. In a local Pi terminal with OpenSSH and tmux, ask: “Open a managed SSH connection to `ops@build.example`.” For an interactive menu route, ask: “Open a managed SSH connection to `build.example` via `gateway.example`.”
-2. Approve the connection and complete login in the SSH terminal. From the selected shell, return with **F12** (or **Fn-F12** on some Macs), or press **Ctrl+B**, release both keys, then press **D**. SSH stays connected.
-3. For direct SSH, approve the identity check and confirm the host and SSH login account. Ask: “Check free space on `/` on this connection.” Pi runs the approved read and the row stays connected. For a menu bastion, approve the snapshot, run the displayed collector once in the selected shell, and return to Pi. It reads the identity and disk results automatically. Confirm the host and account. Later requests show the same timestamped snapshot.
-4. From an empty Pi editor, press **Left**, select the SSH row, and press **Enter**. Press **o** to reopen the same terminal, or press **x** twice to disconnect. If the selected shell has returned to a bastion menu, choose **No** at the shell confirmation when you return to Pi.
+1. In a local Pi terminal with OpenSSH and tmux, ask: “Open a managed SSH connection to `ops@build.example`.” Use the target alias even when SSH config routes it through `ProxyJump`. Interactive menus are unsupported.
+2. Approve the connection and complete any authentication in the private terminal. Pi returns automatically when the OpenSSH master is ready.
+3. Approve verification and confirm the host and account. Ask “Check my identity on this connection,” then “Check free space on `/` on this connection.” Approve each read separately. Pi runs each read on the same login without retrying an uncertain command.
+4. From an empty Pi editor, press **Left**, select the SSH row, and press **Enter**. Press **o** to reopen the same terminal. Return with **F12** (or **Fn-F12** on some Macs), or press **Ctrl+B**, release both keys, then press **D**. Press **x** twice on the row to disconnect.
 
 See the [SSH package guide](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-ssh#keep-an-ssh-connection-open) for terminal requirements.
 

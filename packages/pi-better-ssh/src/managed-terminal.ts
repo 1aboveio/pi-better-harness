@@ -1,9 +1,8 @@
-import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { existsSync, watch, type FSWatcher } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -17,21 +16,20 @@ bind-key -n F12 detach-client
 `;
 
 export interface ManagedTerminal {
+  login(signal?: AbortSignal): Promise<void>;
   attach(signal?: AbortSignal): Promise<void>;
   readIdentity(signal?: AbortSignal): Promise<string>;
   readDisk(identity: SshIdentity, signal?: AbortSignal): Promise<string>;
-  prepareSnapshot(): { command: string; start(): Promise<void>; result(signal?: AbortSignal): Promise<SshSnapshot>; };
   close(): Promise<void>;
 }
 
 export type SshIdentity = { hostname: string; account: string };
-export type SshSnapshot = SshIdentity & { disk: string; collectedAt: string };
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-export async function startManagedTerminal(host: string, cwd: string, sharedTerminal: boolean, lost: () => void): Promise<ManagedTerminal> {
+export async function startManagedTerminal(host: string, cwd: string, lost: () => void): Promise<ManagedTerminal> {
   const directory = await mkdtemp(join(process.env.TMUX_TMPDIR || "/tmp", "pi-ssh-"));
   const configPath = join(directory, "tmux.conf");
   const base = ["-S", join(directory, "socket"), "-f", configPath];
@@ -39,13 +37,13 @@ export async function startManagedTerminal(host: string, cwd: string, sharedTerm
   const env = { ...process.env, TMUX: "" };
   const tmux = async (...args: string[]) => {
     try {
-      await exec("tmux", [...base, ...args], { cwd, env, timeout: 3_000, maxBuffer: 4096 });
+      const { stdout } = await exec("tmux", [...base, ...args], { cwd, env, timeout: 3_000, maxBuffer: 4096 });
+      return stdout;
     } catch {
       throw new Error("Could not control the local SSH terminal. Check that tmux and OpenSSH are installed.");
     }
   };
-  const mux = sharedTerminal ? ["-o", "ControlMaster=no", "-o", "ControlPath=none"] : ["-M", "-S", control, "-o", "ControlPersist=no"];
-  const ssh = ["ssh", "-tt", ...mux, "-o", "ClearAllForwardings=yes",
+  const ssh = ["ssh", "-tt", "-M", "-S", control, "-o", "ControlPersist=no", "-o", "ClearAllForwardings=yes",
     "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no",
     "-o", "EscapeChar=none", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "--", host];
   try {
@@ -57,8 +55,7 @@ export async function startManagedTerminal(host: string, cwd: string, sharedTerm
     throw error;
   }
 
-  // Watch the lifetime of the outer connection. A menu can keep that
-  // connection open after the selected shell exits. Only the operator can see it.
+  // Observe connection lifetime without receiving any terminal output.
   const observer = spawn("tmux", [...base, "-C", "attach-session", "-f", "no-output,ignore-size", "-t", "=ssh"], {
     cwd, env, stdio: ["pipe", "ignore", "ignore"],
   });
@@ -92,7 +89,7 @@ export async function startManagedTerminal(host: string, cwd: string, sharedTerm
 
   async function readDirect(command: string, signal?: AbortSignal): Promise<string> {
     signal?.throwIfAborted();
-    if (closing || sharedTerminal) throw new Error("This SSH connection cannot run a direct diagnostic.");
+    if (closing) throw new Error("The SSH terminal is unavailable.");
     // Use a command channel on the existing master. ProxyCommand=false blocks
     // fallback to a fresh connection if the master goes away.
     try {
@@ -101,59 +98,81 @@ export async function startManagedTerminal(host: string, cwd: string, sharedTerm
       if (closing) throw new Error();
       return result.stdout.trim();
     } catch {
-      throw new Error("No verified SSH result. No diagnostic was retried.");
+      throw new Error("SSH outcome unknown. No diagnostic was retried.");
+    }
+  }
+
+  async function returnAfterLogin(client: ChildProcess, signal: AbortSignal) {
+    // The socket can appear before the listener is ready. Only this local
+    // check is retried, never the detach or a remote diagnostic.
+    for (let remaining = 5; remaining > 0; remaining--) {
+      if (closing || signal.aborted) return;
+      try {
+        await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", "check", "--", host],
+          { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
+        break;
+      } catch {
+        if (remaining === 1) return;
+        await delay(50, undefined, { signal });
+      }
+    }
+    // A key login can finish before the foreground client registers. Wait
+    // outside that client so its manual detach shortcuts stay responsive.
+    await exec("tmux", [...base, "wait-for", "login-attached"], { cwd, env, signal });
+    if (closing || signal.aborted) return;
+    const clients = await tmux("list-clients", "-F", "#{client_pid} #{client_name}");
+    const row = clients.split("\n").find(line => line.startsWith(`${client.pid} `));
+    if (row && !closing && !signal.aborted && client.exitCode === null && !client.signalCode) {
+      await tmux("detach-client", "-t", row.slice(row.indexOf(" ") + 1));
+    }
+  }
+
+  async function attach(signal?: AbortSignal, login = false) {
+    signal?.throwIfAborted();
+    if (closing) throw new Error("The SSH terminal is unavailable.");
+    const args = [...base, "attach-session", "-t", "=ssh"];
+    if (login) args.push(";", "wait-for", "-S", "login-attached");
+    const client = spawn("tmux", args, { cwd, env, signal, stdio: "inherit" });
+    const lifetime = new AbortController();
+    const checkSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+    let watcher: FSWatcher | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        // Abort can emit error before tmux has released the real terminal.
+        let failed = false;
+        client.on("error", () => { failed = true; });
+        client.once("close", code => {
+          if (failed || code !== 0) reject(new Error("Could not attach to the local SSH terminal."));
+          else resolve();
+        });
+        if (!login) return;
+        let started = false;
+        const checkReady = () => {
+          if (started || closing || checkSignal.aborted || !existsSync(control)) return;
+          started = true;
+          watcher?.close();
+          void returnAfterLogin(client, checkSignal).catch(() => undefined);
+        };
+        try {
+          watcher = watch(directory, checkReady);
+          watcher.on("error", () => watcher?.close());
+        } catch {
+          // Watch limits must not break manual return or release terminal ownership.
+        }
+        checkReady();
+      });
+    } finally {
+      lifetime.abort();
+      watcher?.close();
     }
   }
 
   return {
-    async attach(signal) {
-      signal?.throwIfAborted();
-      if (closing) throw new Error("The SSH terminal is unavailable.");
-      // Only the attached terminal reads keystrokes or displays pane output.
-      await new Promise<void>((resolve, reject) => {
-        const client = spawn("tmux", [...base, "attach-session", "-t", "=ssh"], { cwd, env, signal, stdio: "inherit" });
-        const failed = () => reject(new Error("Could not attach to the local SSH terminal."));
-        client.on("error", failed);
-        client.on("exit", code => code === 0 ? resolve() : failed());
-      });
-    },
+    login(signal) { return attach(signal, true); },
+    attach,
     readIdentity(signal) { return readDirect("hostname && id -un", signal); },
     readDisk(identity, signal) {
       return readDirect(`test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)} && LC_ALL=C df -Pk /`, signal);
-    },
-    prepareSnapshot() {
-      if (closing || !sharedTerminal) throw new Error("This SSH connection cannot collect a terminal snapshot.");
-      const token = randomUUID().replaceAll("-", "");
-      const destination = join(directory, "snapshot.json");
-      const parser = fileURLToPath(new URL("./managed-snapshot.mjs", import.meta.url));
-      const filter = [process.execPath, parser, token, destination].map(shellQuote).join(" ");
-      const command = [
-        "(", `t=${token}`, "h=$(hostname) &&", "u=$(id -un) &&", "d=$(LC_ALL=C df -Pk /) &&",
-        `printf '\\nPI_SSH_BEGIN_%s\\n' "$t" &&`, `printf '%s\\n' "$h" "$u" "$d" &&`,
-        `printf 'PI_SSH_END_%s\\n' "$t"`, ")",
-      ].join("\n");
-      return {
-        command,
-        async start() { await tmux("pipe-pane", "-O", "-t", "%0", filter); },
-        async result(signal) {
-          try {
-            // The detached client can exit before the pipe child handles the
-            // last bytes already sent by the foreground command.
-            for (let attempt = 0; attempt < 10 && !closing; attempt++) {
-              signal?.throwIfAborted();
-              try { return JSON.parse(await readFile(destination, "utf8")) as SshSnapshot; }
-              catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== "ENOENT") break;
-                await delay(50, undefined, { signal });
-              }
-            }
-            throw new Error("SSH snapshot was incomplete. No diagnostic was retried.");
-          } finally {
-            if (!closing) await tmux("pipe-pane", "-t", "%0").catch(() => undefined);
-            await rm(destination, { force: true });
-          }
-        },
-      };
     },
     close,
   };
