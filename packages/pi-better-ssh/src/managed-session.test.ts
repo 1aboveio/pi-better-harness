@@ -10,13 +10,13 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
 const fixtureKey = "synthetic-menu-password";
 
-it.skipIf(!hasTmux)("runs separately approved direct reads but keeps shared menus terminal-only even after shell loss", async () => {
+it.skipIf(!hasTmux)("hands off a private SSH login automatically and runs separately approved reads on the same master", async () => {
   const root = mkdtempSync("/tmp/pi-managed-ssh-");
   const env = {
     ...process.env, TMUX: "", TMUX_TMPDIR: root, TERM: "xterm-256color",
     PATH: `${root}:${process.env.PATH}`, PI_CODING_AGENT_DIR: join(root, "agent"),
     PI_OFFLINE: "1", PI_FIXTURE_ROOT: root,
-    PI_FIXTURE_PTY: join(repo, "packages/pi-better-ssh/test/fixtures/audited-pty.py"),
+
   };
   for (const name of ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) {
     delete (env as NodeJS.ProcessEnv)[name];
@@ -51,20 +51,14 @@ it.skipIf(!hasTmux)("runs separately approved direct reads but keeps shared menu
     if (shortcut === "F12") key("F12");
     else { key("C-b"); key("d"); }
   }
-  async function start(host: string, bastion?: string, jump_host?: string) {
-    line(`/fixture-ssh ${JSON.stringify({ action: "open", host, bastion, jump_host })}`);
+  async function start(host: string) {
+    line(`/fixture-ssh ${JSON.stringify({ action: "open", host })}`);
     await see(/Open managed SSH connection/);
-    if (jump_host) await see(/via SSH jump host jump\.example/);
     key("Enter");
-    if (bastion || jump_host) {
+    if (host === "buildbot$@jump-target.example") {
       await see(/Fixture password/);
       line(fixtureKey);
-    }
-    if (bastion) {
-      await see(/Choose target/);
-      line("1");
-      await see(/Choose account/);
-      line("2");
+      return;
     }
     const attached = await see(/target-fixture>/);
     expect(attached).toMatch(/\x1b\[[\d;]*42m/);
@@ -73,13 +67,7 @@ it.skipIf(!hasTmux)("runs separately approved direct reads but keeps shared menu
     expect(attached).toContain("F12");
     expect(sshSockets()).toHaveLength(1);
   }
-  async function rejectMenuReads(session_id: string) {
-    for (const action of ["identity", "disk"]) {
-      line(`/fixture-ssh ${JSON.stringify({ action, session_id })}`);
-      const result = JSON.parse(await expectResult(/Automatic diagnostics are unsupported/));
-      expect(result.error).toContain("Terminal only");
-    }
-  }
+
   async function diagnostic(action: "identity" | "disk", id: string, result: RegExp) {
     line(`/fixture-ssh ${JSON.stringify({ action, session_id: id })}`);
     await see(/Run read-only SSH diagnostic/);
@@ -92,11 +80,15 @@ it.skipIf(!hasTmux)("runs separately approved direct reads but keeps shared menu
   try {
     mkdirSync(env.PI_CODING_AGENT_DIR);
     const serial = join(root, "shell-pid");
-    const foreignWrites = join(root, "menu-input-after-loss");
+
     const diskPid = join(root, "disk-pid");
     const diskCalls = join(root, "disk-calls");
     writeFileSync(join(root, "ssh"), `#!/bin/sh
 if [ "$1" = -F ]; then
+  if [ "$5" = -O ] && [ "$6" = check ]; then
+    [ -f "$4" ] || exit 1
+    exit 0
+  fi
   if [ -f "$PI_FIXTURE_ROOT/jump-control" ]; then
     [ "$6" = "$(cat "$PI_FIXTURE_ROOT/jump-control")" ] || exit 1
   fi
@@ -106,40 +98,21 @@ if [ "$1" = -F ]; then
 fi
 for target do :; done
 if [ "$target" = 'buildbot$@jump-target.example' ]; then
-  [ "$2" = -J ] && [ "$3" = jump.example ] && [ "$5" = -S ] || exit 1
-  echo "$6" > "$PI_FIXTURE_ROOT/jump-control"
+  [ "$2" = -M ] && [ "$3" = -S ] || exit 1
+  echo "$4" > "$PI_FIXTURE_ROOT/jump-control"
   printf 'Fixture password: '
   stty -echo
   IFS= read -r password
   stty echo
   [ "$password" = '${fixtureKey}' ] || exit 1
   echo login >> "$PI_FIXTURE_ROOT/jump-logins"
+  touch "$4"
   export FIXTURE_ACCOUNT='buildbot$'
   exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
 fi
-if [ "$target" = gateway.example ] || [ "$target" = 'buildbot$@gateway.example' ]; then
-  printf 'Fixture password: '
-  stty -echo
-  IFS= read -r password
-  stty echo
-  [ "$password" = '${fixtureKey}' ] || exit 1
-  printf '\nChoose target: '
-  read -r target
-  [ "$target" = 1 ] || exit 1
-  printf 'Choose account: '
-  read -r account
-  [ "$account" = 2 ] || exit 1
-  echo login >> "$PI_FIXTURE_ROOT/logins"
-  export FIXTURE_ACCOUNT='buildbot$'
-  python3 "$PI_FIXTURE_PTY" /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
-  touch "$PI_FIXTURE_ROOT/menu-returned"
-  printf '\nReturned to fixture menu: '
-  while IFS= read -r input; do printf '%s\n' "$input" >> "$PI_FIXTURE_ROOT/menu-input-after-loss"; done
-else
-  [ "$target" = build.example ] || [ "$target" = 'buildbot$@build.example' ] || exit 1
-  export FIXTURE_ACCOUNT='buildbot$'
-  exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
-fi
+[ "$target" = build.example ] || [ "$target" = 'buildbot$@build.example' ] || exit 1
+export FIXTURE_ACCOUNT='buildbot$'
+exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
 `, { mode: 0o700 });
     writeFileSync(join(root, "bashrc"), String.raw`printf '%s\n' "$$" > "$PI_FIXTURE_ROOT/shell-pid"
 printf '\033[2J\033[H'
@@ -236,51 +209,7 @@ export default function(pi) {
     await expect.poll(() => sshSockets().length).toBe(0);
 
     key("Escape", "Escape");
-    await start("buildbot$@build.example", "buildbot$@gateway.example");
-    expect(existsSync(join(root, "osc-dropped"))).toBe(true);
-    terminal("resize-window", "-t", "pi", "-x", "100", "-y", "38");
-    line("stty size");
-    await see(/^30 170$/m);
-    line("ssh_fixture_value=menu-kept");
-    detach("prefix");
-    const shell = readFileSync(serial, "utf8");
-    await see(/Confirm selected SSH shell/);
-    key("Enter");
-    const openedMenu = await expectResult(/Automatic diagnostics are unsupported/);
-    expect(openedMenu).not.toContain("selected.example");
-    const menuId = JSON.parse(openedMenu).details.session_id;
-    await rejectMenuReads(menuId);
-    expect(readFileSync(diskCalls, "utf8")).toBe("buildbot$\n");
-    expect(readFileSync(join(root, "logins"), "utf8")).toBe("login\n");
-    expect(readFileSync(serial, "utf8")).toBe(shell);
-    await see(/connected.*terminal only/);
-    key("Left", "Enter");
-    await see(/bastion.*buildbot\$@gateway\.example/);
-    await see(/Open terminal.*Disconnect/);
-    key("o");
-    await see(/Open SSH terminal/);
-    key("Enter");
-    await see(/target-fixture>/);
-    line("clear; printf '%s\\n' \"$ssh_fixture_value\"");
-    await see(/^menu-kept$/m);
-    detach("prefix");
-    await see(/Confirm selected SSH shell/);
-    key("Enter");
-    await see(/connected.*terminal only/);
-    process.kill(Number(readFileSync(serial, "utf8")), "SIGKILL");
-    await expect.poll(() => existsSync(join(root, "menu-returned"))).toBe(true);
-    await rejectMenuReads(menuId);
-    expect(existsSync(foreignWrites)).toBe(false);
-    expect(readFileSync(join(root, "identity-calls"), "utf8")).toBe("identity\nidentity\nidentity\n");
-    line(`/fixture-ssh ${JSON.stringify({ action: "terminal", session_id: menuId })}`);
-    await see(/Open SSH terminal/);
-    key("Enter");
-    await see(/Returned to fixture menu/);
-    detach("prefix");
-    await see(/Confirm selected SSH shell/);
-    key("Down", "Enter");
-    await expectResult(/no longer confirmed/);
-    await expect.poll(() => sshSockets().length).toBe(0);
+
 
     await start("build.example");
     detach("F12");
@@ -317,20 +246,17 @@ export default function(pi) {
     line(`/fixture-ssh ${JSON.stringify({ action: "identity", session_id: lostId })}`);
     await expectResult(/managed SSH connection is not connected/);
 
-    for (const route of [{ jump_host: "none" }, { jump_host: "a,b" }, { jump_host: "jump.example", bastion: "gateway.example" }]) {
+    for (const route of [{ jump_host: "jump.example" }, { bastion: "gateway.example" }]) {
       line(`/fixture-ssh ${JSON.stringify({ action: "open", host: "jump-target.example", ...route })}`);
-      await expectResult(/Specify one SSH jump alias/);
+      await expectResult(/Shared menus are unsupported/);
     }
     rmSync(join(root, "hold-disk"));
-    await start("buildbot$@jump-target.example", undefined, "jump.example");
-    detach("F12");
+    await start("buildbot$@jump-target.example");
     await see(/Verify selected SSH host/);
     key("Enter");
-    await see(/Use buildbot\$@selected\.example.*via jump\.example/);
+    await see(/Use buildbot\$@selected\.example/);
     key("Enter");
-    const jumpId = JSON.parse(await expectResult(/selected\.example via jump\.example/)).details.session_id;
-    line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: jumpId, jump_host: "other.example" })}`);
-    await expectResult(/Use only the session ID/);
+    const jumpId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
     const beforeDisk = readFileSync(diskCalls, "utf8");
     const beforeIdentity = readFileSync(join(root, "identity-calls"), "utf8");
     await diagnostic("identity", jumpId, /selected\.example\\nbuildbot\$/);

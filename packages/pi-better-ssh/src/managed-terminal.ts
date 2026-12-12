@@ -1,6 +1,8 @@
 import { execFile, spawn } from "node:child_process";
+import { existsSync, watch } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -14,6 +16,7 @@ bind-key -n F12 detach-client
 `;
 
 export interface ManagedTerminal {
+  login(signal?: AbortSignal): Promise<void>;
   attach(signal?: AbortSignal): Promise<void>;
   readIdentity(signal?: AbortSignal): Promise<string>;
   readDisk(identity: SshIdentity, signal?: AbortSignal): Promise<string>;
@@ -26,8 +29,7 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-export async function startManagedTerminal(host: string, cwd: string, route: { sharedTerminal: boolean; jumpHost?: string }, lost: () => void): Promise<ManagedTerminal> {
-  const { sharedTerminal, jumpHost } = route;
+export async function startManagedTerminal(host: string, cwd: string, lost: () => void): Promise<ManagedTerminal> {
   const directory = await mkdtemp(join(process.env.TMUX_TMPDIR || "/tmp", "pi-ssh-"));
   const configPath = join(directory, "tmux.conf");
   const base = ["-S", join(directory, "socket"), "-f", configPath];
@@ -35,14 +37,13 @@ export async function startManagedTerminal(host: string, cwd: string, route: { s
   const env = { ...process.env, TMUX: "" };
   const tmux = async (...args: string[]) => {
     try {
-      await exec("tmux", [...base, ...args], { cwd, env, timeout: 3_000, maxBuffer: 4096 });
+      const { stdout } = await exec("tmux", [...base, ...args], { cwd, env, timeout: 3_000, maxBuffer: 4096 });
+      return stdout;
     } catch {
       throw new Error("Could not control the local SSH terminal. Check that tmux and OpenSSH are installed.");
     }
   };
-  const mux = sharedTerminal ? ["-o", "ControlMaster=no", "-o", "ControlPath=none"] : ["-M", "-S", control, "-o", "ControlPersist=no"];
-  const jump = jumpHost ? ["-J", jumpHost] : [];
-  const ssh = ["ssh", "-tt", ...jump, ...mux, "-o", "ClearAllForwardings=yes",
+  const ssh = ["ssh", "-tt", "-M", "-S", control, "-o", "ControlPersist=no", "-o", "ClearAllForwardings=yes",
     "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no",
     "-o", "EscapeChar=none", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "--", host];
   try {
@@ -54,8 +55,7 @@ export async function startManagedTerminal(host: string, cwd: string, route: { s
     throw error;
   }
 
-  // Watch the lifetime of the outer connection. A menu can keep that
-  // connection open after the selected shell exits. Only the operator can see it.
+  // Observe connection lifetime without receiving any terminal output.
   const observer = spawn("tmux", [...base, "-C", "attach-session", "-f", "no-output,ignore-size", "-t", "=ssh"], {
     cwd, env, stdio: ["pipe", "ignore", "ignore"],
   });
@@ -89,7 +89,7 @@ export async function startManagedTerminal(host: string, cwd: string, route: { s
 
   async function readDirect(command: string, signal?: AbortSignal): Promise<string> {
     signal?.throwIfAborted();
-    if (closing || sharedTerminal) throw new Error("This SSH connection cannot run a direct diagnostic.");
+    if (closing) throw new Error("The SSH terminal is unavailable.");
     // Use a command channel on the existing master. ProxyCommand=false blocks
     // fallback to a fresh connection if the master goes away.
     try {
@@ -102,18 +102,49 @@ export async function startManagedTerminal(host: string, cwd: string, route: { s
     }
   }
 
-  return {
-    async attach(signal) {
-      signal?.throwIfAborted();
-      if (closing) throw new Error("The SSH terminal is unavailable.");
-      // Only the attached terminal reads keystrokes or displays pane output.
+  async function attach(signal?: AbortSignal, login = false) {
+    signal?.throwIfAborted();
+    if (closing) throw new Error("The SSH terminal is unavailable.");
+    const client = spawn("tmux", [...base, "attach-session", "-t", "=ssh"], { cwd, env, signal, stdio: "inherit" });
+    let checking = false;
+    async function check() {
+      if (checking || closing || !existsSync(control)) return;
+      checking = true;
+      try {
+        // -O check is local to the control socket. It cannot initiate a login.
+        await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", "check", "--", host],
+          { cwd, env, signal, timeout: 3000, maxBuffer: 4096 });
+        // A key login may finish before tmux registers the attaching client.
+        for (let attempt = 0; attempt < 5 && !closing && client.exitCode === null; attempt++) {
+          const clients = await tmux("list-clients", "-F", "#{client_pid} #{client_name}");
+          const row = clients.split("\n").find(line => line.startsWith(`${client.pid} `));
+          if (row && client.exitCode === null && !client.signalCode) {
+            await tmux("detach-client", "-t", row.slice(row.indexOf(" ") + 1));
+            return;
+          }
+          await delay(50, undefined, { signal });
+        }
+      } catch {
+        // The manual shortcuts remain available if the local check fails.
+      }
+    }
+    const watcher = login ? watch(directory, () => void check()) : undefined;
+    watcher?.on("error", () => watcher.close());
+    if (login) void check();
+    try {
       await new Promise<void>((resolve, reject) => {
-        const client = spawn("tmux", [...base, "attach-session", "-t", "=ssh"], { cwd, env, signal, stdio: "inherit" });
         const failed = () => reject(new Error("Could not attach to the local SSH terminal."));
         client.on("error", failed);
         client.on("exit", code => code === 0 ? resolve() : failed());
       });
-    },
+    } finally {
+      watcher?.close();
+    }
+  }
+
+  return {
+    login(signal) { return attach(signal, true); },
+    attach,
     readIdentity(signal) { return readDirect("hostname && id -un", signal); },
     readDisk(identity, signal) {
       return readDirect(`test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)} && LC_ALL=C df -Pk /`, signal);

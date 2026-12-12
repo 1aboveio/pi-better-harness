@@ -43,23 +43,20 @@ Use `remote_bash` when the foreground turn should wait for a short remote comman
 
 ## Keep An SSH Connection Open
 
-Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. The selected host needs a POSIX-compatible shell and `hostname`, `id`, and `df`. The flow uses ordinary SSH terminal input and output, including on menu bastions that strip terminal title sequences or ignore window resizes. Install `pi-better-background-tasks` to manage the connection from the navigator, or use the `terminal` and `disconnect` actions of `ssh_session`.
+Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. The target needs a POSIX-compatible shell and `hostname`, `id`, and `df`. Install `pi-better-background-tasks` to manage the connection from the navigator, or use the `terminal` and `disconnect` actions of `ssh_session`.
 
-1. For an ordinary key-authenticated host, ask Pi to open a managed connection to `ops@build.example`. For an authorized OpenSSH jump route, specify the target as `host` and the jump alias as `jump_host`. Use `bastion` only for an interactive menu. The two options are mutually exclusive. If the target alias already specifies `ProxyJump`, use just `host`.
-2. Approve the connection. Complete any password or MFA prompts in the SSH terminal. For a menu bastion, select the target and account. From the shell, press **F12**, or **Fn-F12** on Macs that require it. The fallback is **Ctrl+B**, release both keys, then press **D**. The green footer stays visible through remote redraws. SSH stays connected.
-3. **Direct SSH:** Approve the identity check and confirm the hostname and SSH login account. Ask Pi for `identity` or `disk` with the connection ID. Each approved read runs on the same SSH connection in a separate command channel under the SSH login account. The disk command checks that account and hostname before running `df -Pk /`.
-4. **Menu bastion (terminal only):** Verify the selected host and account yourself in the private terminal and confirm on return. The connection status refers to the bastion. Pi does not verify the inner shell or authorize commands based on your confirmation. Both `identity` and `disk` return an unsupported error without sending input or returning stored results.
-5. In Background Tasks, select the connection and press **o** to reopen the same terminal. When returning from a bastion, confirm you are still at the original shell. Press **x** twice to disconnect.
+1. Ask Pi to open a managed connection to a target alias or `user@host`. OpenSSH reads the route, including any authorized `ProxyJump`, from your SSH config.
+2. Approve the connection. Verify host keys and complete any password or MFA prompts in the private SSH terminal. Pi returns automatically when it detects the authenticated OpenSSH master.
+3. Approve the identity check and confirm the hostname and effective login account. Ask Pi for `identity` or `disk` with the session ID. Each approval runs a fresh read on a separate command channel of that connection. The disk check verifies the host and account before running `df -Pk /`.
+4. In Background Tasks, press **o** to reopen the same terminal. Return with **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then **D**. These shortcuts also work if automatic return is unavailable after login. Press **x** twice on the row to disconnect.
 
-The selected shell can exit silently while the bastion still accepts input. Pi never types into the shared terminal or captures its output. For automatic execution after approval, use an SSH alias that connects to the target itself, including `ProxyJump` where supported. If a direct read loses its command channel, Pi reports an unknown outcome and closes the connection without retrying.
-
-For example, when your administrator permits remote commands through a jump host, configure its user and port in your SSH config. Open the target through that alias with `ssh_session`:
+For example, open the target alias configured below with `ssh_session`:
 
 ```json
-{"action":"open","host":"ops@build.example","jump_host":"gateway.example"}
+{"action":"open","host":"airflow-prod"}
 ```
 
-OpenSSH uses `-J gateway.example` for the initial connection. Verify the target host key and complete authentication in the private terminal. After handoff and target confirmation, approve `identity` and `disk` separately using only the session ID. Each command runs in a new channel on the existing target connection. Pi does not reuse an interactive menu login, send commands to its prompt, or fall back to another route if the jump fails.
+Shared menus are unsupported: a menu can silently replace the selected shell. Use the target alias, not the menu address. Pi never injects keystrokes, reads login screens or returns stored diagnostics. If a command channel is lost, Pi reports an unknown outcome and closes the connection without retrying.
 
 Managed SSH follows the Main sandbox admission rules for SSH. With Main confinement enabled, Pi refuses to open, reattach to, or run a diagnostic on a managed terminal. Login stays private. Quitting, reloading Pi, replacing the Pi session, or exiting SSH closes the managed connection.
 
