@@ -35,6 +35,9 @@ declare function loadWindowsApi(): {
 export declare function windowsApi(): ReturnType<typeof loadWindowsApi>;
 /** FILETIME is a 64-bit count of 100 ns ticks. Keep every bit of the creation time. */
 export declare function windowsProcessStart(pid: number): string | undefined;
+/** Observe exit and creation time through one process handle. A denied or
+ * otherwise uncertain query supplies no evidence that the owner has exited. */
+export declare function windowsExecutionOwnerStatus(pid: number, expectedStart: string): "verified" | "absent" | "unverified";
 /** The process handle checked here is the handle used for termination. */
 export declare function stopWindowsProcess(pid: number, expectedStart: string | undefined): void;
 /** Before starting any descendants, place this worker into its own unnamed job.

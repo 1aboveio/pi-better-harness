@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { corporateTimeline } from "./fixtures/windows-corporate-timeline.mjs";
 
 assert.equal(process.platform + "-" + process.arch, "win32-x64");
 const { homedir, username } = userInfo();
@@ -14,9 +15,29 @@ assert.doesNotMatch(execFileSync("whoami.exe", ["/groups", "/fo", "csv"], { enco
 const registry = process.argv[2] === "--registry";
 const sandboxBaseline = process.argv.includes("--sandbox-baseline");
 const corporate = process.argv.includes("--corporate-profile");
+const timelineEnabled = corporate && process.argv.includes("--corporate-timeline");
+const record = corporateTimeline("product", timelineEnabled);
 const baseline = process.argv.includes("--baseline");
 const directOnly = process.argv.includes("--direct-only");
 const directSuite = process.argv.find(arg => arg.startsWith("--direct-suite="))?.slice("--direct-suite=".length);
+const option = name => {
+  const matches = process.argv.slice(3).filter(arg => arg.startsWith(`${name}=`));
+  assert.ok(matches.length <= 1, `Duplicate ${name}`);
+  return matches[0]?.slice(name.length + 1);
+};
+const embeddedStage = option("--embedded-stage");
+const embeddedNext = option("--embedded-next-packs");
+const embeddedEvidence = option("--embedded-evidence");
+const embeddedApproval = option("--embedded-approval");
+const embeddedApprovalSha256 = option("--embedded-approval-sha256");
+const embeddedStageSource = option("--embedded-stage-source");
+const embeddedStageSourceSha256 = option("--embedded-stage-source-sha256");
+const embeddedAttempt = option("--embedded-attempt");
+const embeddedProtectedPipe = process.argv.includes("--embedded-protected-pipe");
+if ([embeddedStage, embeddedNext, embeddedEvidence, embeddedApproval, embeddedApprovalSha256].some(value => value !== undefined)) {
+  assert.ok(embeddedStage && embeddedNext && embeddedEvidence && !registry && !corporate && !baseline && !directOnly && !sandboxBaseline,
+    "Use --embedded-stage, --embedded-next-packs and --embedded-evidence together with local A packs");
+}
 if (directSuite !== undefined) {
   assert.ok(directOnly && !registry && !corporate && ["harness", "standalone"].includes(directSuite), "Invalid installed Direct suite");
 }
@@ -27,7 +48,10 @@ if (registry) {
 } else {
   const packs = resolve(process.argv[2]);
   candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  assert.equal(candidates.length, directSuite === "standalone" ? 3 : 4);
+  const embedded = embeddedStage !== undefined || directSuite === "harness";
+  const goalPacks = candidates.filter(path => /[\\/]pi-better-goal-[^/\\]+\.tgz$/.test(path));
+  assert.ok(goalPacks.length <= 1, "Expected at most one exact candidate Goal archive");
+  assert.equal(candidates.length, directSuite === "standalone" ? 3 : 4 + (embedded ? goalPacks.length : 0));
   if (sandboxBaseline || corporate) {
     for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
@@ -94,13 +118,18 @@ function verifyBootstrap(directory) {
 function verify(directory, mode = "fresh") {
   const fixtures = [
     ["./fixtures/windows-public-tools.mjs", "windows-public-tools.mjs"],
+    ["./fixtures/windows-public-recovery-probe.mjs", "windows-public-recovery-probe.mjs"],
     ["./fixtures/subagent-console.ps1", "subagent-console.ps1"],
     ["../packages/pi-better-server/test/support/subagent-offline-model.ts", "subagent-offline-model.mts"],
   ];
-  for (const [source, name] of fixtures) {
-    copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
-  }
+  record("fresh-fixture-copy", () => {
+    for (const [source, name] of fixtures) {
+      copyFileSync(fileURLToPath(new URL(source, import.meta.url)), join(directory, name));
+    }
+    copyFileSync(fileURLToPath(new URL("./fixtures/windows-corporate-timeline.mjs", import.meta.url)), join(directory, "windows-corporate-timeline.mjs"));
+  });
   const flags = process.argv.includes("--batch-session") ? ["--batch-session"] : [];
+  if (timelineEnabled) flags.push("--corporate-timeline=" + (mode === "offline" ? (directory.endsWith("clean reinstall") ? "reinstall" : "upgrade") : mode));
   if (sandboxBaseline) flags.push("--sandbox-baseline");
   if (mode !== "fresh") flags.push("--recover");
   if (mode === "switch-cache") flags.push("--switch-cache");
@@ -108,9 +137,9 @@ function verify(directory, mode = "fresh") {
   let launchEnv = env;
   if (mode === "fallback") launchEnv = { ...env, PI_SERVER_RUNTIME_ROOT: join(ancestor, "rejected-cache") };
   else if (mode !== "fresh" && approvedCache) launchEnv = { ...env, LOCALAPPDATA: ancestor, PI_SERVER_RUNTIME_ROOT: approvedCache };
-  execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
+  record("fresh-public-tools", () => execFileSync(process.execPath, ["--import", "tsx", "windows-public-tools.mjs", root, ...flags], {
     cwd: directory, env: launchEnv, stdio: "inherit", windowsHide: true, timeout: 840000,
-  });
+  }));
 }
 function verifyDirect(directory, entry, backgroundEntry) {
   for (const path of ["scripts/smoke-direct-subagents.mjs", "packages/pi-better-server/package.json", "packages/pi-better-server/test/support/subagent-offline-model.ts"]) {
@@ -228,32 +257,125 @@ function verifyStartupProfile(directory, entries, modes) {
 }
 function verifyGeneration(directory) {
   const fixture = "windows-runtime-generation.mjs";
-  copyFileSync(fileURLToPath(new URL(`./fixtures/${fixture}`, import.meta.url)), join(directory, fixture));
+  for (const path of [fixture, "windows-startup-timing.mjs"]) {
+    copyFileSync(fileURLToPath(new URL(`./fixtures/${path}`, import.meta.url)), join(directory, path));
+  }
+  const generationEnv = { ...env, PI_FIXTURE_WINDOWS_STARTUP_TIMING: process.argv.includes("--measure-startup") ? "1" : "0" };
   execFileSync(process.execPath, [fixture, "--generation-test", join(root, "generation"), npm, ...candidates], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 420000,
+    cwd: directory, env: generationEnv, stdio: "inherit", windowsHide: true, timeout: 420000,
   });
 }
-try {
+function privateEmbeddedEvidence(name) {
+  assert.match(name, /^[a-z0-9][a-z0-9_-]{0,63}$/i, "Evidence must be a directory name in the ordinary user's home");
+  const home = realpathSync.native(homedir);
+  const path = join(home, name);
+  const sid = execFileSync("whoami.exe", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", timeout: 10000 }).match(/S-1-\d+(?:-\d+)+/)?.[0];
+  assert.ok(sid, "Cannot determine the ordinary fixture SID");
+  if (!existsSync(path)) {
+    mkdirSync(path);
+    execFileSync(join(process.env.SystemRoot, "System32", "icacls.exe"), [path, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`],
+      { windowsHide: true, timeout: 10000 });
+  }
+  const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    $item = Get-Item -LiteralPath $env:PI_EMBEDDED_EVIDENCE -Force
+    if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Evidence directory must be a real directory' }
+    $acl = Get-Acl -LiteralPath $item.FullName
+    $sid = $env:PI_EMBEDDED_SID
+    $type = [System.Security.Principal.SecurityIdentifier]
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($type).Value -ne $sid -or
+        @($acl.GetAccessRules($true, $true, $type) | Where-Object { $_.IdentityReference.Value -ne $sid }).Count -ne 0) {
+      throw 'Evidence directory must have an ordinary-owner-only protected DACL'
+    }
+  `], { env: { ...process.env, PI_EMBEDDED_EVIDENCE: path, PI_EMBEDDED_SID: sid }, windowsHide: true, timeout: 10000 });
+  return path;
+}
+async function verifyEmbedded(directory, scenario) {
+  const { embeddedInvocation } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
+  const { stage, hosted, launcherMs } = embeddedInvocation({ scenario, nextPacks: embeddedNext, evidence: embeddedEvidence,
+    approval: embeddedApproval, approvalSha256: embeddedApprovalSha256 });
+  const tests = join(directory, "test");
+  mkdirSync(tests);
+  // The staged TypeScript fixtures import the ESM-only Pi SDK packages.
+  writeFileSync(join(tests, "package.json"), '{"type":"module"}', { flag: "wx" });
+  for (const path of ["installed-embedded.acceptance.mjs", "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts",
+    "support/installed-embedded-stages.mjs", "fixtures/agent/extensions/fake.ts"]) {
+    const dest = join(tests, path);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(fileURLToPath(new URL(`../packages/pi-better-server/test/${path}`, import.meta.url)), dest);
+  }
+  for (const path of ["windows-runtime-generation.mjs", "windows-startup-timing.mjs"]) {
+    copyFileSync(fileURLToPath(new URL(`./fixtures/${path}`, import.meta.url)), join(directory, path));
+  }
+  const evidence = embeddedEvidence && privateEmbeddedEvidence(embeddedEvidence);
+  if (evidence) assert.ok(!existsSync(join(evidence, `${stage}.json`)), `Evidence already exists for ${stage}`);
+  execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates,
+    ...(hosted ? [] : [`--stage=${stage}`, `--evidence=${evidence}`, `--next-packs=${resolve(embeddedNext)}`]),
+    ...(embeddedProtectedPipe ? ["--protected-pipe"] : []),
+    ...(embeddedStageSource !== undefined ? [`--stage-source=${resolve(embeddedStageSource)}`] : []),
+    ...(embeddedStageSourceSha256 !== undefined ? [`--stage-source-sha256=${embeddedStageSourceSha256}`] : []),
+    ...(embeddedAttempt !== undefined ? [`--attempt=${embeddedAttempt}`] : []),
+    ...(embeddedApproval ? [`--approval=${resolve(embeddedApproval)}`, `--approval-sha256=${embeddedApprovalSha256}`] : [])], {
+    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: launcherMs,
+  });
+}
+async function runProductAcceptance() {
+  if (embeddedStage !== undefined) {
+    mkdirSync(install);
+    npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
+    await verifyEmbedded(install, embeddedStage);
+    return;
+  }
   let installed;
   if (directSuite !== "standalone") {
-    mkdirSync(install);
-    npmRun(install, ["install", ...candidates, ...sdk]);
-    const manifest = join(install, "node_modules/pi-better-harness/package.json");
-    const harness = JSON.parse(readFileSync(manifest));
-    installed = createRequire(manifest);
-    if (registry) assert.equal(harness.version, process.argv[3]);
-    console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
-    for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
-      const dependency = JSON.parse(readFileSync(installed.resolve(name + "/package.json")));
-      assert.equal(dependency.version, harness.dependencies[name], name);
-      console.log(name, dependency.version);
+    const tar = join(process.env.SystemRoot, "System32", "tar.exe");
+    const member = (pack, name) => execFileSync(tar, ["-xOf", pack, `package/${name}`], { windowsHide: true, timeout: 30000 });
+    const goal = "pi-better-goal";
+    let goalWitness;
+    if (directSuite === "harness") {
+      const harnessPack = candidates.find(path => /[\\/]pi-better-harness-[^/\\]+\.tgz$/.test(path));
+      assert.ok(harnessPack, "Missing candidate Harness archive");
+      const harness = JSON.parse(member(harnessPack, "package.json"));
+      if (harness.dependencies?.[goal] !== undefined && !harness.bundledDependencies?.includes(goal)) {
+        const goalPack = candidates.find(path => /[\\/]pi-better-goal-[^/\\]+\.tgz$/.test(path));
+        assert.ok(goalPack, "Missing exact candidate Goal archive");
+        const { name, version } = JSON.parse(member(goalPack, "package.json"));
+        assert.equal(name, goal);
+        assert.equal(version, harness.dependencies[goal]);
+        goalWitness = { version, integrity: `sha512-${createHash("sha512").update(readFileSync(goalPack)).digest("base64")}`,
+          permissionSha256: createHash("sha256").update(member(goalPack, "src/permission-hold.ts")).digest("hex") };
+      }
     }
+    record("npm-candidate", () => {
+      mkdirSync(install);
+      npmRun(install, ["install", ...candidates, ...sdk]);
+    });
+    if (goalWitness) {
+      const { attestInstalledPackages } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
+      attestInstalledPackages(install, { [goal]: goalWitness.version }, { [`${goal}@${goalWitness.version}`]: goalWitness.integrity },
+        { hidden: true, goalPermissionSha256: goalWitness.permissionSha256 });
+    }
+    const manifest = join(install, "node_modules/pi-better-harness/package.json");
+    installed = record("installed-package-checks", () => {
+      if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
+      const harness = JSON.parse(readFileSync(manifest));
+      const resolveInstalled = createRequire(manifest);
+      if (registry) assert.equal(harness.version, process.argv[3]);
+      console.log("Installed Harness", harness.version, "as", username, homedir, "on", release(), "from", candidates);
+      for (const name of ["pi-better-subagents", "pi-better-background-tasks", "pi-better-server"]) {
+        const dependency = JSON.parse(readFileSync(resolveInstalled.resolve(name + "/package.json")));
+        assert.equal(dependency.version, harness.dependencies[name], name);
+        console.log(name, dependency.version);
+      }
+      return resolveInstalled;
+    });
     if (directSuite === "harness") {
       const failures = [];
-      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration]]) {
+      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]]) {
         console.log(JSON.stringify({ check, status: "started" }));
         try {
-          verify(install);
+          await verify(install);
           console.log(JSON.stringify({ check, status: "passed" }));
         } catch (error) {
           failures.push(error);
@@ -261,7 +383,7 @@ try {
         }
       }
       if (failures.length) throw failures[0];
-    } else if (!registry && !baseline) verifyDoctor(install);
+    } else if (!registry && !baseline) record("doctor", () => verifyDoctor(install));
   }
   if (directOnly) {
     if (directSuite !== "standalone") {
@@ -276,52 +398,58 @@ try {
       verifyStartupProfile(standalone, ["node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-background-tasks/src/index.ts"], ["auto"]);
     }
   } else {
-    if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
     if (!baseline && sandboxBaseline) {
       const pi = JSON.parse(readFileSync(join(install, "node_modules/@earendil-works/pi-coding-agent/package.json")));
       console.log("Host Node", process.version, process.arch, "Pi", pi.version);
       verify(install);
     } else if (!baseline) {
       if (!process.argv.includes("--batch-session")) verifyBootstrap(install);
-      verify(install);
+      record("managed-fresh", () => verify(install));
       if (defaultCache) {
-        assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache");
-        verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"]);
-        verify(install, "fallback");
-        assert.equal(existsSync(join(approvedCache, "releases")), false);
-        verify(install, "switch-cache");
-        assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache");
+        record("managed-cache-populated", () => assert.ok(readdirSync(join(defaultCache, "releases")).length, "first launch did not populate the default cache"));
+        record("direct-background", () => verifyDirectBackground(install, ["node_modules/pi-better-harness/extensions/background-tasks/index.ts"]));
+        record("managed-fallback", () => verify(install, "fallback"));
+        record("managed-approved-cache-empty", () => assert.equal(existsSync(join(approvedCache, "releases")), false));
+        record("managed-cache-switch", () => verify(install, "switch-cache"));
+        record("managed-approved-cache-populated", () => assert.ok(readdirSync(join(approvedCache, "releases")).length, "cold start did not populate the override cache"));
       }
       const reinstall = join(packages, "clean reinstall");
-      mkdirSync(reinstall);
-      npmRun(reinstall, ["install", ...candidates, ...sdk]);
-      verify(reinstall, "offline");
+      record("npm-reinstall", () => {
+        mkdirSync(reinstall);
+        npmRun(reinstall, ["install", ...candidates, ...sdk]);
+      });
+      record("reinstall-offline", () => verify(reinstall, "offline"));
 
       const upgrade = join(packages, "registry upgrade");
-      mkdirSync(upgrade);
-      npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
-      npmRun(upgrade, ["install", ...candidates]);
-      verify(upgrade, "offline");
+      record("npm-upgrade-old", () => {
+        mkdirSync(upgrade);
+        npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
+      });
+      record("npm-upgrade-new", () => npmRun(upgrade, ["install", ...candidates]));
+      record("upgrade-offline", () => verify(upgrade, "offline"));
     }
     // Finish Managed acceptance before the ACL fixture uses the same runner and test volume.
     if (corporate) {
-      verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
-        dirname(installed.resolve("pi-better-subagents/package.json")), "harness");
-      const standalone = installStandalone(packages);
-      verifyCorporateAuto(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone");
+      record("auto-harness", () => verifyCorporateAuto(install, "node_modules/pi-better-harness/extensions/subagents/index.ts",
+        dirname(installed.resolve("pi-better-subagents/package.json")), "harness"));
+      const standalone = record("npm-standalone", () => installStandalone(packages));
+      record("auto-standalone", () => verifyCorporateAuto(standalone, "node_modules/pi-better-subagents/index.ts", "node_modules/pi-better-subagents", "standalone"));
       if (!baseline && !sandboxBaseline && defaultCache) {
-        verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]);
+        record("direct-background", () => verifyDirectBackground(standalone, ["node_modules/pi-better-background-tasks/src/index.ts"]));
       }
     }
     if (baseline) console.log("Baseline observation complete");
   }
+}
+try {
+  await runProductAcceptance();
 } catch (error) {
   console.error("Installed-package acceptance failed", error);
   throw error;
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
   for (const path of new Set([root, packages])) {
-    try { rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 }); }
+    try { record("ordinary-cleanup", () => rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 })); }
     catch (error) { console.error("Installed-package cleanup failed", path, error); process.exitCode = 1; }
   }
 }

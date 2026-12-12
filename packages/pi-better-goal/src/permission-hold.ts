@@ -15,10 +15,16 @@ import { EXTENSION_NAME } from "./types.js";
 export const MAX_PERMISSION_BLOCKERS = 32;
 export const MAX_PERMISSION_RECORDS = 128;
 
-// Digests of the shipped generation-aware extensions/subagents/index.ts wrappers.
-// The installed producer test checks the current wrapper against the npm pack output.
-const BUNDLED_SUBAGENT_WRAPPER = "23ce692833e895663ed6a959d4e1487c69860b40ae80494dbdfed30b1a9301fe";
-const PINNED_SUBAGENT_WRAPPER = "ff4da3c016eb1ef31f81465ad442468d370aa336ecbe5ca264637480f815b256";
+// Digest of the shipped generation-aware extensions/subagents/index.ts in Harness.
+// The installed producer test checks it against the npm pack output.
+const RETAINED_SUBAGENT_WRAPPERS = new Set([
+  "23ce692833e895663ed6a959d4e1487c69860b40ae80494dbdfed30b1a9301fe",
+  "ea856c55f9b1142bea01e9ad143d305aa4233e2102c56d1b300d6cdff4e1fcc8",
+]);
+const PINNED_SUBAGENT_WRAPPERS = new Set([
+  "ff4da3c016eb1ef31f81465ad442468d370aa336ecbe5ca264637480f815b256",
+  "21e617801fa3068070229b4e57e0eb638fdf016edb73bb2039e5b4e4ed0b4abb",
+]);
 
 export type PermissionRecord =
   | { version: 1; kind: "permission-hold"; goalId: string; blocker: PermissionBlocker; at: number }
@@ -115,7 +121,7 @@ export function isParentBlockerProducer(pi: ExtensionAPI, toolName: string): boo
     const wrapper = readFileSync(path, "utf8").trim();
     const digest = createHash("sha256").update(wrapper.replaceAll("\r\n", "\n")).digest("hex");
     const nested = join(root, "node_modules", "pi-better-subagents", "index.ts");
-    if (digest === PINNED_SUBAGENT_WRAPPER) {
+    if (PINNED_SUBAGENT_WRAPPERS.has(digest)) {
       const entry = realpathSync(createRequire(join(root, "package.json")).resolve("pi-better-subagents/index.ts"));
       const npm = dirname(root);
       const isHoisted = basename(npm) === "node_modules" && entry === join(npm, "pi-better-subagents", "index.ts");
@@ -124,7 +130,8 @@ export function isParentBlockerProducer(pi: ExtensionAPI, toolName: string): boo
       return component.version === pinnedVersion;
     }
     if (!Array.isArray(manifest.bundledDependencies) || !manifest.bundledDependencies.includes("pi-better-subagents")) return false;
-    if (wrapper !== 'export { default } from "../../node_modules/pi-better-subagents/index.ts";' && digest !== BUNDLED_SUBAGENT_WRAPPER) return false;
+    if (wrapper !== 'export { default } from "../../node_modules/pi-better-subagents/index.ts";' &&
+        !RETAINED_SUBAGENT_WRAPPERS.has(digest)) return false;
     return isSubagentEntry(realpathSync(nested));
   } catch {
     return false;

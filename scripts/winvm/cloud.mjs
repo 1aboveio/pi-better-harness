@@ -1,4 +1,4 @@
-import { sessionTag, tool } from "./session.mjs";
+import { CvmReadTimeout, sessionTag, tool } from "./session.mjs";
 import { bootstrapScript, run } from "./tat.mjs";
 
 const filter = (Name, value) => ({ Name, Values: [value] });
@@ -38,6 +38,21 @@ export function storagePolicy(acl, versions, rules) {
 export function provider({ cvm, vpc, cbs, tat }, cos, c) {
   const bucket = { Bucket: c.bucket, Region: c.region };
   function object(s, name) { return { ...bucket, Key: `winvm/${s.id}/${name}` }; }
+  async function read(client, action, params, remaining) {
+    if (!remaining) return client[action](params);
+    // The generated action methods take a callback. The SDK's request method
+    // accepts an AbortSignal while retaining the configured 30s HTTP timeout.
+    const timeLeft = remaining();
+    if (!timeLeft) throw new Error(`Polling deadline elapsed before ${action}.`);
+    const signal = AbortSignal.timeout(timeLeft);
+    try {
+      return await client.request(action, params, { signal });
+    } catch (error) {
+      if (client !== cvm || error.requestId || (!signal.aborted &&
+          error.message !== "network timeout at: https://cvm.tencentcloudapi.com/")) throw error;
+      throw new CvmReadTimeout(error.message, { cause: error });
+    }
+  }
   return {
     async preflight() {
       const [network, vpcs, sg, images, acl, versions, rules, policy] = await Promise.all([
@@ -94,14 +109,14 @@ export function provider({ cvm, vpc, cbs, tat }, cos, c) {
       if (InstanceIdSet?.length !== 1 || !InstanceIdSet[0]) throw new Error("Unexpected CVM allocation response.");
       return InstanceIdSet[0];
     },
-    async find(s) {
+    async find(s, remaining) {
       const Filters = [s.instance ? filter("instance-id", s.instance) : filter("tag:" + sessionTag, s.id)];
-      const { InstanceSet } = await cvm.DescribeInstances({ Filters });
+      const { InstanceSet } = await read(cvm, "DescribeInstances", { Filters }, remaining);
       if (!Array.isArray(InstanceSet) || InstanceSet.length > 1) throw new Error("CVM lookup returned an ambiguous result.");
       return InstanceSet[0];
     },
-    async timer(s) {
-      const { ActionTimers } = await cvm.DescribeInstancesActionTimer({ InstanceIds: [s.instance] });
+    async timer(s, remaining) {
+      const { ActionTimers } = await read(cvm, "DescribeInstancesActionTimer", { InstanceIds: [s.instance] }, remaining);
       return ActionTimers?.find(t => t.InstanceId === s.instance && t.TimerAction === "TerminateInstances" &&
         t.Status === "UNDO" && Date.parse(t.ActionTime) === Date.parse(s.expires));
     },
@@ -118,11 +133,11 @@ export function provider({ cvm, vpc, cbs, tat }, cos, c) {
     },
     run: (s, script, options) => run(tat, s, script, options),
     terminate: id => cvm.TerminateInstances({ InstanceIds: [id] }),
-    async ordinaryAddress(vm) {
+    async ordinaryAddress(vm, remaining) {
       if (vm.PublicIpAddresses?.length !== 1) return false;
-      const { AddressSet } = await vpc.DescribeAddresses({ Filters: [
+      const { AddressSet } = await read(vpc, "DescribeAddresses", { Filters: [
         filter("address-type", "WanIP"), filter("address-ip", vm.PublicIpAddresses[0]),
-      ] });
+      ] }, remaining);
       return AddressSet?.find(a => a.AddressType?.toLowerCase() === "wanip" && a.InstanceId === vm.InstanceId)?.AddressId;
     },
     async addressGone(id) {

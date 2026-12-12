@@ -49,7 +49,11 @@ export async function run(tat, session, script, options = {}, wait = poll) {
   if (!InvocationId) throw new Error("TAT did not return an invocation ID.");
   const task = await wait(`TAT invocation ${InvocationId}`, (timeout + 45) * 1000, async () => {
     const { InvocationTaskSet } = await tat.DescribeInvocationTasks({
-      Filters: [{ Name: "invocation-id", Values: [InvocationId] }], HideOutput: false,
+      Filters: [
+        { Name: "instance-id", Values: [session.instance] },
+        { Name: "invocation-id", Values: [InvocationId] },
+      ],
+      HideOutput: false,
     });
     const task = InvocationTaskSet?.find(t => t.InstanceId === session.instance && t.InvocationId === InvocationId);
     return task && !["PENDING", "DELIVERING", "DELIVER_DELAYED", "RUNNING", "CANCELLING"].includes(task.TaskStatus) && task;

@@ -1,16 +1,201 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { attestInstalledPackages } from "../packages/pi-better-server/test/support/installed-embedded-stages.mjs";
 
 const fixture = fileURLToPath(new URL("./fixtures/windows-runtime-generation.mjs", import.meta.url));
 const npm = process.env.npm_execpath ?? (process.platform === "win32"
   ? join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js")
   : realpathSync(process.env.PATH.split(delimiter).map(path => join(path, "npm")).find(existsSync)));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
+
+test("the hosted Windows completion emitter publishes safe active RPC timing", () => {
+  const module = new URL("./fixtures/windows-runtime-generation.mjs", import.meta.url).href;
+  const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { publishWindowsEmbeddedSummary } from ${JSON.stringify(module)};
+    const summary = { stageName: "full", passed: true, hosted: true, candidateManifest: {},
+      activeRpcMs: { samples: 12, median: 1.25, max: 27, expected: "C:/PRIVATE/node.exe" } };
+    publishWindowsEmbeddedSummary(summary);
+    publishWindowsEmbeddedSummary({ ...summary, passed: false });
+    publishWindowsEmbeddedSummary({ ...summary, hosted: false });
+    publishWindowsEmbeddedSummary({ ...summary, activeRpcMs: { samples: 12, median: "PRIVATE", max: 27 } });
+  `], { encoding: "utf8", timeout: 5000 });
+  assert.deepEqual(stdout.split(/\r?\n/).filter(line => line.startsWith("PI_EMBEDDED_RPC\t")),
+    ["PI_EMBEDDED_RPC\t12\t1.250\t27.000\tms"]);
+  assert.equal(stdout.split(/\r?\n/).filter(line => line.startsWith("{")).length, 4);
+  assert.doesNotMatch(stdout, /PRIVATE/);
+});
+
+test("worker readiness still validates the B packs before installing A", t => {
+  const root = mkdtempSync(join(tmpdir(), "pi-embedded-readiness-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sdk = join(root, "node_modules/@earendil-works/pi-coding-agent");
+  mkdirSync(sdk, { recursive: true });
+  writeFileSync(join(sdk, "package.json"), JSON.stringify({ version: "1.7.0", bin: "cli.js" }));
+  writeFileSync(join(sdk, "cli.js"), "");
+  const fixtureFiles = ["support/installed-embedded-stages.mjs", "installed-embedded.acceptance.mjs",
+    "support/subagent-offline-model.ts", "support/installed-embedded-reload.ts", "fixtures/agent/extensions/fake.ts"];
+  for (const file of fixtureFiles) {
+    const dest = join(root, "test", file);
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(new URL(`../packages/pi-better-server/test/${file}`, import.meta.url), dest);
+  }
+  const components = ["pi-better-background-tasks", "pi-better-subagents"];
+  const goal = "pi-better-goal";
+  const pack = (directory, name, version, dependencies = {}, bundledDependencies = []) => {
+    const packageDir = join(root, directory, "package");
+    mkdirSync(join(packageDir, "src"), { recursive: true });
+    writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name, version, dependencies, bundledDependencies }));
+    writeFileSync(join(packageDir, "src", "version.ts"), `export const version = ${JSON.stringify(version)};`);
+    if (name === goal) writeFileSync(join(packageDir, "src", "permission-hold.ts"), `// ${directory} Goal permission producer\n`);
+    const dest = join(root, directory, `${name}-${version}.tgz`);
+    execFileSync("tar", ["-czf", dest, "-C", dirname(packageDir), "package"]);
+    return dest;
+  };
+  const a = [pack("a", "pi-better-server", "1.0.0"), pack("a", "pi-better-harness", "1.0.0", { "pi-better-server": "1.0.0" }, components)];
+  pack("unrelated", "unrelated", "1.0.0");
+  pack("same", "pi-better-server", "1.0.0");
+  pack("same", "pi-better-harness", "2.0.0", {}, components);
+  pack("inconsistent", "pi-better-server", "2.0.0");
+  pack("inconsistent", "pi-better-harness", "2.0.0", { "pi-better-server": "1.0.0" }, components);
+  for (const [input, expected] of [["unrelated", /Expected one exact tarball for pi-better-harness/],
+    ["same", /B must identify a distinct pi-better-server release/], ["inconsistent", /B pi-better-harness pin for pi-better-server/]]) {
+    const result = spawnSync(process.execPath, [fixture, "--embedded-test", join(root, `run-${input}`), "must-not-run.mjs", ...a,
+      "--stage=worker-readiness", `--evidence=${root}`, `--next-packs=${join(root, input)}`], { cwd: root, encoding: "utf8", timeout: 15_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, expected);
+    assert.doesNotMatch(result.stdout, /Generation A reification/);
+  }
+
+  const pinned = [pack("pinned", "pi-better-server", "1.0.0"), pack("pinned", goal, "1.0.0"),
+    ...components.map(component => pack("pinned", component, "1.0.0", { "pi-better-server": "1.0.0" })),
+    pack("pinned", "pi-better-harness", "1.0.0", Object.fromEntries(["pi-better-server", ...components, goal].map(name => [name, "1.0.0"])))];
+  const inspect = join(root, "inspect-registry.mjs");
+  writeFileSync(inspect, `
+    import assert from 'node:assert/strict';
+    import { execFileSync } from 'node:child_process';
+    import { createHash } from 'node:crypto';
+    import { readFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    if (process.argv[2] === 'pack') {
+      execFileSync(process.execPath, [${JSON.stringify(npm)}, ...process.argv.slice(2)], {stdio:'inherit'});
+    } else {
+      const { candidate, next, goalArchives, integrity } = JSON.parse(readFileSync(join(process.cwd(), '../../artifacts.json')));
+      for (const name of ${JSON.stringify(["pi-better-harness", ...components, goal, "pi-better-server"])}) {
+        const { versions } = await (await fetch(process.env.npm_config_registry + '/' + name)).json();
+        if (candidate[name]) assert.equal(versions[candidate[name]].version, candidate[name]);
+        if (next[name]) {
+          assert.equal(versions[next[name]].version, next[name]);
+          if (name !== 'pi-better-server' && name !== 'pi-better-goal') assert.equal(versions[next[name]].dependencies['pi-better-server'], next['pi-better-server']);
+          if (name === 'pi-better-harness') for (const component of ${JSON.stringify([...components, goal])}) {
+            if (next[component]) assert.equal(versions[next[name]].dependencies[component], next[component]);
+          }
+        }
+      }
+      const absent = await fetch(process.env.npm_config_registry + '/pi-better-goal/-/unreviewed.tgz', { redirect: 'manual' });
+      assert.equal(absent.status, 404);
+      const goal = goalArchives[next['pi-better-goal']];
+      const response = await fetch(process.env.npm_config_registry + goal.tarball);
+      assert.equal(response.status, 200);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const source = execFileSync('tar', ['-xOzf', '-', 'package/src/permission-hold.ts'], { input: bytes });
+      const expected = candidate['pi-better-goal'] ? '// pinned Goal permission producer\\n' : '// reviewed-b Goal permission producer\\n';
+      assert.equal(source.toString(), expected);
+      assert.equal(goal.permissionSha256, createHash('sha256').update(source).digest('hex'));
+      assert.equal(integrity['pi-better-goal@' + next['pi-better-goal']], 'sha512-' + createHash('sha512').update(bytes).digest('base64'));
+      console.log('Pinned A and exact B registry proved before driver');
+      process.exitCode = 7;
+    }
+  `);
+  const hosted = spawnSync(process.execPath, [fixture, "--embedded-test", join(root, "run-pinned"), inspect, ...pinned], {
+    cwd: root, encoding: "utf8", timeout: 20_000,
+  });
+  assert.ifError(hosted.error);
+  assert.match(hosted.stdout, /Pinned A and exact B registry proved before driver/, hosted.stderr);
+  assert.match(hosted.stderr, /Generation A reification exited \(7\)/);
+
+  const nextDir = "reviewed-b";
+  const bPins = Object.fromEntries(["pi-better-server", ...components, goal].map(name => [name, "2.0.0"]));
+  pack(nextDir, "pi-better-server", "2.0.0");
+  for (const component of components) pack(nextDir, component, "2.0.0", { "pi-better-server": "2.0.0" });
+  pack(nextDir, "pi-better-harness", "2.0.0", bPins);
+  const explicit = (label, packs, selectedB = nextDir, stage = "worker-readiness", npmPath = "must-not-run.mjs") => spawnSync(process.execPath,
+    [fixture, "--embedded-test", join(root, `run-${label}`), npmPath, ...packs,
+      `--stage=${stage}`, `--evidence=${root}`, `--next-packs=${join(root, selectedB)}`], { cwd: root, encoding: "utf8", timeout: 15_000 });
+  assert.match(explicit("unbound-goal", pinned).stderr, /Expected one exact B tarball for pi-better-goal/);
+  pack(nextDir, goal, "2.0.0");
+  const damaged = pack("bad-a", components[0], "1.0.0", { "pi-better-server": "9.0.0" });
+  assert.match(explicit("wrong-a-dependency", pinned.map(path => path.includes(components[0]) ? damaged : path)).stderr,
+    /A pi-better-background-tasks pin for pi-better-server/);
+  const sameGoal = "same-goal-version";
+  pack(sameGoal, "pi-better-server", "2.0.0");
+  for (const component of components) pack(sameGoal, component, "2.0.0", { "pi-better-server": "2.0.0" });
+  pack(sameGoal, "pi-better-harness", "2.0.0", { ...bPins, [goal]: "1.0.0" });
+  pack(sameGoal, goal, "1.0.0");
+  assert.match(explicit("wrong-same-version-goal", pinned, sameGoal).stderr, /Same-version pi-better-goal must have identical bytes/);
+  const historical = explicit("historical-a", a, nextDir, "active-update", inspect);
+  assert.match(historical.stdout, /Pinned A and exact B registry proved before driver/, historical.stderr);
+  assert.match(historical.stderr, /Generation A reification exited \(7\)/);
+});
+
+test("attests the exact archives at Harness's hoisted and nested resolution paths", t => {
+  const root = mkdtempSync(join(tmpdir(), "pi-embedded-lock-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const packageDir = join(root, "package"), prefix = join(root, "npm"), version = "1.0.0";
+  const names = ["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents", "pi-better-goal"];
+  const generation = Object.fromEntries(names.map(name => [name, version]));
+  const permission = "// Reviewed Goal permission producer\n";
+  const hash = (algorithm, bytes, encoding) => createHash(algorithm).update(bytes).digest(encoding);
+  mkdirSync(join(packageDir, "src"), { recursive: true });
+  mkdirSync(prefix);
+  writeFileSync(join(prefix, "package.json"), '{"private":true}');
+  writeFileSync(join(packageDir, "src/permission-hold.ts"), permission);
+  const packs = names.map(name => {
+    writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name, version,
+      dependencies: name === names[0] ? Object.fromEntries(names.slice(1).map(name => [name, version])) : {} }));
+    const archive = join(root, `${name}.tgz`);
+    execFileSync("tar", ["-czf", archive, "-C", root, "package"]);
+    return archive;
+  });
+  execFileSync(process.execPath, [npm, "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", ...packs],
+    { cwd: prefix, env: { ...process.env, npm_config_cache: join(root, "cache") }, timeout: 15_000 });
+  const integrity = Object.fromEntries(names.map((name, index) => [`${name}@${version}`, `sha512-${hash("sha512", readFileSync(packs[index]), "base64")}`]));
+  const locks = ["package-lock.json", "node_modules/.package-lock.json"];
+  const goal = names.at(-1), key = `node_modules/${goal}`;
+  const options = { hidden: true, goalPermissionSha256: hash("sha256", permission, "hex"), goalTarball: json(join(prefix, locks[0])).packages[key].resolved };
+  const attest = () => attestInstalledPackages(prefix, generation, integrity, options);
+  attest();
+
+  const component = "node_modules/pi-better-background-tasks";
+  const nested = `node_modules/pi-better-harness/${component}`;
+  cpSync(join(prefix, component), join(prefix, nested), { recursive: true });
+  for (const lock of locks) {
+    const path = join(prefix, lock), saved = json(path);
+    saved.packages[nested] = { ...saved.packages[component], integrity: integrity[`${goal}@${version}`] };
+    writeFileSync(path, JSON.stringify(saved));
+  }
+  for (const lock of locks) {
+    assert.throws(attest, new RegExp(`${lock} .*pi-better-background-tasks archive integrity`));
+    const path = join(prefix, lock), saved = json(path);
+    saved.packages[nested].integrity = saved.packages[component].integrity;
+    writeFileSync(path, JSON.stringify(saved));
+  }
+  attest();
+  const path = join(prefix, locks[1]), hidden = json(path);
+  const publicGoal = structuredClone(hidden);
+  publicGoal.packages[key].resolved = "https://registry.npmjs.org/pi-better-goal/-/pi-better-goal-1.0.0.tgz";
+  writeFileSync(path, JSON.stringify(publicGoal));
+  assert.throws(attest, /Goal archive source/);
+  writeFileSync(path, JSON.stringify(hidden));
+  writeFileSync(join(prefix, key, "src/permission-hold.ts"), "// Different code under the same version\n");
+  assert.throws(attest, /Installed Goal permission-hold bytes/);
+});
 
 test("generation A reifies the Pi package closure and reports bounded npm failure", t => {
   const root = mkdtempSync(join(tmpdir(), "pi-generation-install-"));
@@ -25,13 +210,14 @@ test("generation A reifies the Pi package closure and reports bounded npm failur
     writeFileSync(join(stage, "package.json"), JSON.stringify({ name, version, dependencies }));
     return join(root, runNpm(stage, "pack", "--pack-destination", root, "--quiet").trim());
   };
-  const runtimeDeps = { "pi-better-server": "1.0.0", "pi-better-background-tasks": "1.0.0", "pi-better-subagents": "1.0.0" };
+  const runtimeDeps = { "pi-better-server": "1.0.0", "pi-better-background-tasks": "1.0.0", "pi-better-subagents": "1.0.0", "pi-better-goal": "1.0.0" };
   const original = pack("pi-better-harness", "1.0.0", runtimeDeps), update = pack("pi-better-harness", "2.0.0", runtimeDeps);
   const server = pack("pi-better-server", "1.0.0");
   const background = pack("pi-better-background-tasks", "1.0.0");
   const subagents = pack("pi-better-subagents", "1.0.0");
-  const setup = spawnSync(process.execPath, [fixture, "--install-generation-a", agent, npm, original, server, background, subagents], {
-    cwd: common, env, encoding: "utf8", timeout: 15000,
+  const goal = pack("pi-better-goal", "1.0.0");
+  const setup = spawnSync(process.execPath, [fixture, "--install-generation-a", agent, npm, original, server, background, subagents, goal], {
+    cwd: common, env: { ...env, npm_config_offline: "true" }, encoding: "utf8", timeout: 15000,
   });
   assert.equal(setup.status, 0, setup.stderr);
   const prefix = join(agent, "npm");

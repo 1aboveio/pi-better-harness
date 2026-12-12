@@ -127,7 +127,10 @@ for (const name of ["shared-operation-coordinator/src/task-lifetime.ts", "condit
 }
 mkdirSync(join(target, "coordinator/src"), { recursive: true });
 for (const name of ["index.ts", ...readdirSync(join(root, "packages/operation-coordinator/src")).filter(name => name.endsWith(".ts")).map(name => `src/${name}`)]) {
-  const source = readFileSync(join(root, "packages/operation-coordinator", name), "utf8");
+  const source = name === "src/windows-shared-state.ts"
+    ? readFileSync(join(root, "packages/pi-better-server/src/runtime/windows-directory.ts"), "utf8")
+        .replace('"./windows-native.ts"', '"../../background/shared-windows-native.mjs"')
+    : readFileSync(join(root, "packages/operation-coordinator", name), "utf8");
   writeFileSync(join(target, "coordinator", name.replace(/\.ts$/, ".mjs")), "// Generated canonical coordinator. Do not edit directly.\n" + ts.transpileModule(source.replaceAll(/(from\s+["'][^"']+)\.ts(["'])/g, "$1.mjs$2"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
   }).outputText);

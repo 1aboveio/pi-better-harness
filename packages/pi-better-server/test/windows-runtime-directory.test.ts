@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, read, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { runtimeRoot, verifyWindowsRuntimeState } from "../src/runtime/root.ts";
 import { prepareLocalRuntimeRoot } from "../src/startup/stage-local.ts";
-import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
+import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory, openWindowsPrivateFile } from "../src/runtime/windows-directory.ts";
 import { collectDoctorReport } from "../src/runtime/doctor.ts";
 
 test("private managed state under corporate ancestor ACEs", { skip: process.platform !== "win32" }, async () => {
@@ -49,6 +50,7 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
     writeFileSync(db, "");
     acl(db, "Read");
     assert.throws(() => verifyWindowsRuntimeState(root), /sqlite-wal.*untrusted Allow/);
+    assert.throws(() => openWindowsPrivateFile(db), /sqlite-wal.*untrusted Allow/);
     const selectedCache = process.env.PI_SERVER_RUNTIME_ROOT;
     process.env.PI_SERVER_RUNTIME_ROOT = cache;
     try {
@@ -66,6 +68,16 @@ test("private managed state under corporate ancestor ACEs", { skip: process.plat
       else process.env.PI_SERVER_RUNTIME_ROOT = selectedCache;
     }
     acl(db, "remove");
+    const data = Buffer.from([0, 0x1a, 0xff, 0x0d, 0x0a]);
+    writeFileSync(db, data);
+    const fd = openWindowsPrivateFile(db);
+    try {
+      const handle = fstatSync(fd, { bigint: true }), path = lstatSync(db, { bigint: true });
+      for (const key of ["dev", "ino", "ctimeNs", "mode", "nlink", "size"] as const) assert.equal(handle[key], path[key], key);
+      const result = await promisify(read)(fd, Buffer.alloc(data.length), 0, data.length, null);
+      assert.equal(result.bytesRead, data.length);
+      assert.deepEqual(result.buffer, data);
+    } finally { closeSync(fd); }
     const journal = join(root.serverDir, "activation.json");
     writeFileSync(journal, "invalid journal");
     acl(journal, "Read");

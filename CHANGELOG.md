@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Pin Harness to Goal 0.18.12 so npm replaces the older bundled Goal when updating an existing installation.
 - Install the exact Background Tasks and Subagents versions as npm dependencies of Harness. Harness still loads both extensions by default and keeps running sessions on their original runtime generation across updates.
 
 ## [pi-better-harness@0.73.1] - 2026-12-10

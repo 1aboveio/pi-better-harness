@@ -6,6 +6,7 @@ export default function (pi: ExtensionAPI) {
   const target = process.env.PI_TEST_EMBEDDED_LIFECYCLE;
   if (!target) throw new Error("Missing installed lifecycle evidence path");
   const instance = randomUUID();
+  appendFileSync(target, JSON.stringify({ pid: process.pid, instance, phase: "extension-loaded" }) + "\n");
   const record = (phase: string, reason: string, ctx: ExtensionContext) => {
     appendFileSync(target, JSON.stringify({ pid: process.pid, instance, phase, reason,
       sessionId: ctx.sessionManager.getSessionId() }) + "\n");

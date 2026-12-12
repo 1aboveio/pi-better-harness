@@ -59,16 +59,29 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
       await delay(20);
     }
   })();
+  async function writeNotification<T>(write: () => T): Promise<T> {
+    const deadline = performance.now() + 1000;
+    for (;;) {
+      verify();
+      try { return write(); }
+      catch (error) {
+        // Only a failed BEGIN IMMEDIATE leaves the claim safe to retry.
+        if ((error as NodeJS.ErrnoException).code !== "store-busy" || stopping() || performance.now() >= deadline) throw error;
+        await delay(25);
+        if (stopping() || performance.now() >= deadline) throw error;
+      }
+    }
+  }
   return (async () => {
     if (record.tool === "__background_receipt") {
-      return { receipted: record.params?.delivered === true && typeof record.params.token === "string"
-        && store.receiptSharedParentCallback(record.owner, record.params.token, shared.owner.instance) };
+      const token = record.params?.token;
+      return { receipted: record.params?.delivered === true && typeof token === "string"
+        && await writeNotification(() => store.receiptSharedParentCallback(record.owner, token, shared.owner.instance)) };
     }
     const snapshot = await observe(scope);
-    verify();
     const tasks = snapshot.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
       (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }) => meta);
-    const operations = store.claimSharedParentCallbacks(record.owner, record.branchIds, shared.owner.instance);
+    const operations = await writeNotification(() => store.claimSharedParentCallbacks(record.owner, record.branchIds, shared.owner.instance));
     return { status: snapshot.status, tasks, deliveries: operations.map(operation => ({
       token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
       notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,

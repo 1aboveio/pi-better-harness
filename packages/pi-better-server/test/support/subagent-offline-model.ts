@@ -19,13 +19,17 @@ export function continuationModels(baseUrl: string) {
 export async function startContinuationModel(artifacts: string, onRequest?: (prompt: string) => void) {
   const sockets = new Set<import("node:net").Socket>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
+  type Barrier = { state: "waiting" | "released" | "closed"; openedAtMs: number; finish(state: "released" | "closed"): void };
+  const held = new Map<string, Barrier>();
   const server = createServer(async (request, response) => {
+    let phase = "decode";
     try {
       let bytes = "";
     for await (const chunk of request) { bytes += chunk; if (bytes.length > 1024 * 1024) { response.writeHead(413).end(); return; } }
     const body = JSON.parse(bytes);
     const content = body.messages?.filter((message: any) => message.role === "user").at(-1)?.content ?? "";
     const prompt = typeof content === "string" ? content : content.map((part: any) => part.text ?? "").join("");
+    phase = "fixture control";
     onRequest?.(prompt);
     const key = createHash("sha256").update(prompt).digest("hex");
     writeFileSync(join(artifacts, `request-${key}.json`), JSON.stringify({ model: body.model, prompt }));
@@ -39,7 +43,25 @@ export async function startContinuationModel(artifacts: string, onRequest?: (pro
         toolResponses,
       }));
     }
-    if (control.holdForForegroundExit) {
+    if (control.releaseFromFixture) {
+      phase = "caller release";
+      if (held.has(prompt)) throw new Error("Duplicate held model request");
+      const state = await new Promise<Barrier["state"]>(resolve => {
+        const closed = () => finish("closed");
+        function finish(state: "released" | "closed") {
+          if (barrier.state !== "waiting") return;
+          barrier.state = state;
+          response.off("close", closed);
+          resolve(state);
+        }
+        const barrier: Barrier = { state: "waiting", openedAtMs: performance.now(), finish };
+        held.set(prompt, barrier);
+        response.once("close", closed);
+        if (response.destroyed) closed();
+      });
+      if (state !== "released" || response.destroyed) return;
+    } else if (control.holdForForegroundExit) {
+      phase = "foreground release file";
       const released = join(artifacts, `release-${key}`);
       await new Promise<void>((resolve, reject) => {
         const watcher = watch(artifacts, () => { if (existsSync(released)) done(); });
@@ -52,6 +74,7 @@ export async function startContinuationModel(artifacts: string, onRequest?: (pro
         if (existsSync(released)) done();
       });
     }
+    phase = "response";
     const pause = control.sleepMs;
     if (pause) await new Promise<void>(resolve => { const timer = setTimeout(() => { timers.delete(timer); resolve(); }, pause); timers.add(timer); });
     const followup = body.messages?.some((message: any) => message.role === "assistant");
@@ -70,15 +93,26 @@ export async function startContinuationModel(artifacts: string, onRequest?: (pro
       send({}, "stop");
     }
     response.end("data: [DONE]\n\n");
-    } catch {
-      if (!response.destroyed) response.writeHead(400).end("Invalid offline model request");
+    } catch (error) {
+      if (!response.destroyed && !response.headersSent) {
+        if (phase === "decode") response.writeHead(400).end("Invalid offline model request");
+        else response.writeHead(500).end(`Offline model fixture failed during ${phase}: ${String(error)}`);
+      } else if (!response.destroyed) response.destroy();
     }
   });
   server.on("connection", socket => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as import("node:net").AddressInfo;
-  return { baseUrl: `http://127.0.0.1:${address.port}/v1`, async close() {
+  return { baseUrl: `http://127.0.0.1:${address.port}/v1`, gate(prompt: string) {
+    const barrier = held.get(prompt);
+    return barrier && { state: barrier.state, openedAtMs: barrier.openedAtMs };
+  }, release(prompt: string) {
+    const barrier = held.get(prompt);
+    if (barrier?.state !== "waiting") throw new Error("No waiting offline model barrier");
+    barrier.finish("released");
+  }, async close() {
     for (const timer of timers) clearTimeout(timer);
+    for (const barrier of held.values()) if (barrier.state === "waiting") barrier.finish("closed");
     for (const socket of sockets) socket.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
   } };
