@@ -36,6 +36,15 @@ Open **Prompts → Model instruction templates** in the Web console to toggle th
 read its loaded version. The viewer includes the upstream commit and SHA-256.
 Sessions pin the release on first use and retain it across resume and fork.
 Use `/reload` after upgrading Harness to adopt a newer packaged release.
+Choosing a Codex template is independent of model selection and Pi's custom
+system prompt configuration.
+
+The GPT-6.3 Astra template first shipped in `rust-v0.177.3`. Harness includes it
+verbatim and adds a Pi section directing the model to use the current session's
+tools, permission rules, and background notifications. Codex's optional
+`persistent_instructions`, `confirmation_policies`, and `persistent_turn_budget`
+are specific to Codex modes and are excluded. Pi's forced system prompt override
+still supplies the entire prompt when set.
 
 The daily synchronization workflow resolves the latest stable release of
 `openai/codex` to its commit and proposes a snapshot update. A repository can

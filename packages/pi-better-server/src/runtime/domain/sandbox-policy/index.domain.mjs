@@ -57,6 +57,19 @@ function piBetterSandbox(pi) {
             join(dirname(ownEntry), "../../extensions/sandbox/index.ts"),
             join(dirname(ownEntry), "../pi-better-harness/extensions/sandbox/index.ts")],
     });
+    const managedSshDenial = () => {
+        const { state, permissions } = controller.status();
+        if (state === "inactive" || state === "disabled")
+            return;
+        if (permissions?.commands === false)
+            return { reason: "Sandbox: Run commands & applications is Off.", resource: "command-execution" };
+        if (permissions?.network === false)
+            return { reason: "Sandbox: Network access is Off.", resource: "network-access" };
+        return { reason: "Sandbox: managed SSH requires Main confinement Off.", resource: "tool-admission" };
+    };
+    const stopManagedSshPermission = pi.events.on("pi-better-ssh:check-managed-terminal", (event) => {
+        event.reply(managedSshDenial()?.reason);
+    });
     pi.on("tool_call", (event, ctx) => {
         const block = (reason, resource) => {
             diagnostics.observe({ tool: event.toolName, operation: { input: event.input, cwd: ctx?.cwd ?? controller.status().projectRoot }, resource, basis: "policy-refusal", outcome: "denied" });
@@ -64,6 +77,11 @@ function piBetterSandbox(pi) {
         };
         const status = controller.status();
         const name = event.toolName;
+        if (name === "ssh_session" && event.input.action !== "disconnect") {
+            const denial = managedSshDenial();
+            if (denial)
+                return block(denial.reason, denial.resource);
+        }
         const backgroundLaunch = isBackgroundLaunch(name, event.input);
         const admission = backgroundAdmission(name, event.input);
         const child = status.subagentPermissions;
@@ -202,6 +220,7 @@ function piBetterSandbox(pi) {
     registerSettings();
     pi.on("session_shutdown", () => {
         diagnosticsWarning = undefined;
+        stopManagedSshPermission?.();
         if (typeof unsubscribeSettingsRequest === "function")
             unsubscribeSettingsRequest();
         controller.dispose();

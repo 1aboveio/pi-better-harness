@@ -1556,8 +1556,13 @@ test("saved permissions reach file tools, command gates, and consumer snapshots"
         block: true, reason: "Sandbox: Run commands & applications is Off. Change it in /harness-settings sandbox to launch work.",
     });
     assert.deepEqual(call({ toolName: "web_fetch", input: {} }, started.ctx), { block: true, reason: "Sandbox: Network access is Off." });
+    assert.deepEqual(call({ toolName: "ssh_session", input: { action: "open", host: "fixture.example" } }, started.ctx), {
+        block: true, reason: "Sandbox: Run commands & applications is Off.",
+    });
+    assert.equal(call({ toolName: "ssh_session", input: { action: "disconnect", session_id: "fixture" } }, started.ctx), undefined);
     await recorded.commands.get("harness-settings")!.handler("sandbox off", context(root, { confirm: true }).ctx);
     assert.equal(call({ toolName: "bash", input: { command: "true" } }, started.ctx), undefined);
+    assert.equal(call({ toolName: "ssh_session", input: { action: "open", host: "fixture.example" } }, started.ctx), undefined);
     forgetSandboxPreference();
 });
 
