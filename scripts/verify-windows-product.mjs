@@ -329,21 +329,37 @@ async function verifyEmbedded(directory, scenario, sdkInstallMs) {
     cwd: directory, env: { ...env, PI_TEST_EMBEDDED_SDK_INSTALL_MS: String(sdkInstallMs) }, stdio: "inherit", windowsHide: true, timeout: launcherMs,
   });
 }
+async function embeddedDiagnostic(layer, phase, error) {
+  try {
+    const { embeddedFailureKind, writeEmbeddedDiagnostic } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
+    writeEmbeddedDiagnostic(layer, phase, embeddedFailureKind(error), error);
+  } catch { /* Keep the original fixture failure if its diagnostic helper cannot load. */ }
+}
 async function runProductAcceptance() {
   // Both lifecycle fixtures install the exact candidate in their own Pi npm root.
   if (embeddedStage !== undefined || harnessCheck === "generation" || harnessCheck === "embedded") {
-    mkdirSync(install);
-    const start = performance.now();
-    npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
-    const sdkInstallMs = Math.round(performance.now() - start);
-    if (awaitCandidatePacks) {
-      const { waitForCandidatePacks } = await import("./fixtures/windows-runtime-generation.mjs");
-      const directory = resolve(process.argv[2]);
-      await waitForCandidatePacks(directory);
-      candidates = findCandidatePacks(directory);
+    let phase = "sdk-install";
+    try {
+      mkdirSync(install);
+      const start = performance.now();
+      npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
+      const sdkInstallMs = Math.round(performance.now() - start);
+      if (awaitCandidatePacks) {
+        phase = "candidate-handoff";
+        const { waitForCandidatePacks } = await import("./fixtures/windows-runtime-generation.mjs");
+        const directory = resolve(process.argv[2]);
+        await waitForCandidatePacks(directory);
+        candidates = findCandidatePacks(directory);
+      }
+      if (harnessCheck === "generation") verifyGeneration(install);
+      else {
+        phase = "embedded-launcher";
+        await verifyEmbedded(install, embeddedStage, sdkInstallMs);
+      }
+    } catch (error) {
+      if (embeddedProtectedPipe && harnessCheck !== "generation") await embeddedDiagnostic("fixture", phase, error);
+      throw error;
     }
-    if (harnessCheck === "generation") verifyGeneration(install);
-    else await verifyEmbedded(install, embeddedStage, sdkInstallMs);
     return;
   }
   let installed;
@@ -471,6 +487,13 @@ try {
   // The service releases its logs and SQLite handles after the idle timeout.
   for (const path of new Set([root, packages])) {
     try { record("ordinary-cleanup", () => rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 })); }
-    catch (error) { console.error("Installed-package cleanup failed", path, error); process.exitCode = 1; }
+    catch (error) {
+      if (embeddedProtectedPipe && (harnessCheck === "embedded" || embeddedStage !== undefined)) {
+        // The staged fixture module is outside both ordinary install directories.
+        await embeddedDiagnostic("cleanup", "ordinary-cleanup", error);
+      }
+      console.error("Installed-package cleanup failed", path, error);
+      process.exitCode = 1;
+    }
   }
 }

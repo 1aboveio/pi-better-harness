@@ -346,10 +346,11 @@ async function runEmbedded(root, npm, packs, options) {
   const name = "pi-better-harness", server = "pi-better-server";
   const windows = process.platform === "win32";
   const helper = join(process.cwd(), "test/support/installed-embedded-stages.mjs");
-  const { embeddedInvocation, requireTargetedPasses, verifyCaptureSource } = await import(pathToFileURL(helper).href);
+  const { embeddedInvocation, requireTargetedPasses, verifyCaptureSource, embeddedFailureKind, writeEmbeddedDiagnostic } = await import(pathToFileURL(helper).href);
   const { stage: stageName, hosted, driverMs } = embeddedInvocation(options);
   const { nextPacks, evidence, approval, approvalSha256 } = options;
   const { protectedPipe, stageSource, stageSourceSha256, attempt } = options;
+  const diagnose = windows && protectedPipe;
   delete env.PI_EMBEDDED_PROTECTED_PIPE;
   delete env.PI_EMBEDDED_CAPTURE_ATTEMPT;
   delete env.PI_EMBEDDED_CAPTURE_SOURCE_SHA256;
@@ -547,22 +548,27 @@ async function runEmbedded(root, npm, packs, options) {
       const [code, signal] = await once(child, "exit");
       console.log(JSON.stringify({ check: "installed-embedded-child", event: "exit", stage, pid: child.pid,
         code, signal, watchdogFired, elapsedMs: Math.round(performance.now() - started) }));
+      if (watchdogFired || code !== 0) {
+        childFailure = { kind: watchdogFired ? "watchdog" : code === null ? "child-signal" : "child-exit", status: code };
+      }
       assert.ok(!watchdogFired && code === 0, `${stage} ${watchdogFired ? "watchdog expired" : `exited (${code ?? signal})`}`);
     } finally {
       clearTimeout(timer);
       if (windows) windowsPreparation[timing] = Math.round(performance.now() - started);
     }
   }
-  let passed = false, activeRpcMs, windowsTiming;
+  let passed = false, activeRpcMs, windowsTiming, childFailure, phase = "install-a";
   try {
     const installEnv = { ...env, npm_config_registry: baseUrl };
     await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions],
       npmRoot, installEnv, 120000, "installAMs");
+    phase = "driver-run";
     const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
       project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false", ...(stageSource && {
         PI_EMBEDDED_CAPTURE_ATTEMPT: attempt, PI_EMBEDDED_CAPTURE_SOURCE_SHA256: stageSourceSha256 }) }, driverMs, "driverMs");
+    phase = "verify-driver-result";
     for (const pkg of hosted ? [name, server, ...externalB] : []) {
       const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
       assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
@@ -573,6 +579,9 @@ async function runEmbedded(root, npm, packs, options) {
     activeRpcMs = completed.activeRpcMs;
     windowsTiming = completed.windowsTiming;
     passed = true;
+  } catch (error) {
+    if (diagnose) writeEmbeddedDiagnostic("launcher", phase, childFailure?.kind ?? embeddedFailureKind(error), childFailure ?? error);
+    throw error;
   } finally {
     try {
       if (!passed) {

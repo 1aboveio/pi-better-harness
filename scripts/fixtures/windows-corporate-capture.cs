@@ -14,6 +14,11 @@ public sealed class WindowsCorporateCapture {
     static readonly Regex EmbeddedRpc = new Regex(@"\API_EMBEDDED_RPC\t12\t[0-9]{1,12}\.[0-9]{3}\t[0-9]{1,12}\.[0-9]{3}\tms\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedPhases = new Regex(@"\API_EMBEDDED_PHASE_MS(?:\t[0-9]{1,7}){4}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedDriver = new Regex(@"\API_EMBEDDED_DRIVER_MS(?:\t(?:[0-9]{1,6}|[12][0-9]{6}|3[0-5][0-9]{5}|3600000)){24}\z", RegexOptions.CultureInvariant);
+    const string DriverStage = @"(?:startup|launch-A|ordinary-subagent-admission|update-with-active-A|observe-and-stop-from-B|ordinary-subagent-cross-generation|resume-original-owner|observe-original-background|stop-original-background|verify-background-cancellation|launch-final-owned-work|close-last-foregrounds|release-detached-background|reclaim-released-generations|strict-direct-and-policy|windows-state-acl-refusal|coordination-refusal|done)";
+    static readonly Regex EmbeddedProgress = new Regex(@"\API_EMBEDDED_DIAGNOSTIC\tdriver\t" + DriverStage + @"\tprogress\t0\t0\t0\z", RegexOptions.CultureInvariant);
+    static readonly Regex EmbeddedDiagnostic = new Regex(@"\API_EMBEDDED_DIAGNOSTIC\t(?:driver\t" + DriverStage +
+        @"|cleanup\t(?:foreground-shutdown|namespace-cleanup|driver-cleanup|ordinary-cleanup)|launcher\t(?:install-a|driver-run|verify-driver-result)|fixture\t(?:sdk-install|candidate-handoff|embedded-launcher))" +
+        @"\t(?:assertion|worker-timeout|timeout|error|watchdog|child-exit|child-signal)\t[0-9]{1,6}\t[0-9]{1,6}\t-?[0-9]{1,10}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedResult = new Regex(@"\API_EMBEDDED_RESULT\t(?:worker-readiness|active-update|ownership|cancellation|result-delivery)\t[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\t[a-f0-9]{64}\t[a-z,-]{1,128}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedFailure = new Regex(@"\API_EMBEDDED_FAILURE\t[A-Za-z0-9-]{1,64}\t[A-Za-z0-9_]{1,64}\t(?:unknown|installed-embedded\.acceptance\.mjs:[0-9]{1,6}:[0-9]{1,6})\z", RegexOptions.CultureInvariant);
     static readonly Regex Executable = new Regex(@"\A(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x1F\x7F]+\.exe\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -30,6 +35,18 @@ public sealed class WindowsCorporateCapture {
 
     public static string ReadEmbeddedDriverSummary(string path) {
         return ReadEmbeddedTiming(path, EmbeddedDriver);
+    }
+
+    public static string[] ReadEmbeddedDiagnostics(string path) {
+        var rows = new List<string>();
+        if (!EmbeddedEnabled(path) || !File.Exists(path)) return rows.ToArray();
+        foreach (string line in File.ReadLines(path)) {
+            string[] fields = line.Split(new[] { '\t' }, 3);
+            if (fields.Length == 3 && fields[0] == "ordinary-untrusted" &&
+                (EmbeddedProgress.IsMatch(fields[2]) || EmbeddedDiagnostic.IsMatch(fields[2]))) rows.Add(fields[2]);
+            if (rows.Count == 5) break;
+        }
+        return rows.ToArray();
     }
 
     static string ReadEmbeddedTiming(string path, Regex allowed) {
@@ -150,6 +167,8 @@ public sealed class WindowsCorporateCapture {
         var tail = new Queue<string>();
         int length = 0;
         bool truncated = false, limited = false, rpcCaptured = false, phasesCaptured = false, driverCaptured = false;
+        var diagnosticLayers = new HashSet<string>();
+        string lastEmbeddedProgress = null;
         try {
             int read;
             while ((read = input.Read(buffer, 0, buffer.Length)) != 0) {
@@ -172,6 +191,10 @@ public sealed class WindowsCorporateCapture {
                         } else if (!driverCaptured && EmbeddedDriver.IsMatch(text)) {
                             Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                             driverCaptured = true;
+                        } else if (EmbeddedProgress.IsMatch(text)) {
+                            lastEmbeddedProgress = text;
+                        } else if (EmbeddedDiagnostic.IsMatch(text)) {
+                            if (diagnosticLayers.Add(text.Split('\t')[1])) Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                         } else if (embeddedBytes + length + 128 <= EmbeddedMaxBytes && EmbeddedRow(text)) {
                             Append(embeddedPath, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                             embeddedBytes += length + 128;
@@ -200,6 +223,7 @@ public sealed class WindowsCorporateCapture {
                     length = 0;
                 }
             }
+            if (lastEmbeddedProgress != null) Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + lastEmbeddedProgress);
             foreach (string phrases in tail)
                 Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\tprocess-output-tail\t" + phrases);
             Append(path, "collector\t" + DateTime.UtcNow.ToString("o") + "\t" + (length == 0 ? "pipe-closed" : "partial-line-dropped"));

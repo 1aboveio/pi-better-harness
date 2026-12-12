@@ -394,18 +394,18 @@ try {
                 $times = for ($i = 0; $i -lt $labels.Count; $i++) { "$($labels[$i])=$($ms[7 + 2 * $i])/$($ms[8 + 2 * $i])" }
                 Write-Host "Windows Embedded foregrounds (first reply/lifetime ms): $($times -join ', ')"
             }
-            if ($acceptanceFailed) {
-                $failureFile = Join-Path $embeddedEvidence 'embedded-stage.tsv'
-                if (Test-Path -LiteralPath $failureFile) {
-                    # Project only the fixture's line and column, never the protected row or identity.
-                    $locationPattern = '\Aordinary-untrusted\t[^\t]+\tPI_EMBEDDED_FAILURE\t[A-Za-z0-9-]{1,64}\t[A-Za-z0-9_]{1,64}\tinstalled-embedded\.acceptance\.mjs:([0-9]{1,6}):([0-9]{1,6})\z'
-                    Select-String -LiteralPath $failureFile -Pattern $locationPattern -CaseSensitive | Select-Object -First 1 | ForEach-Object {
-                        $location = $_.Matches[0].Groups
-                        Write-Host "Installed Embedded failure at installed-embedded.acceptance.mjs:$($location[1].Value):$($location[2].Value)"
-                    }
+        } catch { Write-Host 'Embedded timing unavailable.' }
+        if ($acceptanceFailed -or $cleanupErrors.Count) {
+            try {
+                $diagnostics = @([WindowsCorporateCapture]::ReadEmbeddedDiagnostics($timeline))
+                if (!$diagnostics.Count) { Write-Host 'Windows Embedded diagnostic unavailable.' }
+                foreach ($row in $diagnostics) {
+                    $fields = $row.Split("`t")
+                    if ($fields[3] -ceq 'progress') { Write-Host "Windows Embedded last driver stage: $($fields[2])" }
+                    else { Write-Host "Windows Embedded $($fields[1]) failure: stage=$($fields[2]) kind=$($fields[3]) line=$($fields[4]) column=$($fields[5]) status=$($fields[6])" }
                 }
-            }
-        } catch { Write-Host 'Embedded timing or failure location unavailable.' }
+            } catch { Write-Host 'Windows Embedded diagnostic unavailable.' }
+        }
         if ($acceptanceFailed -or $cleanupErrors.Count) { Write-Host "Protected Embedded diagnostics: $embeddedEvidence" }
         else { Remove-Item -LiteralPath $embeddedEvidence -Recurse -Force }
     }

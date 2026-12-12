@@ -3,6 +3,8 @@ import type { Readable, Writable } from "node:stream";
 
 export const targetedStages: readonly string[];
 export const foregroundReadyMs: number;
+export function embeddedFailureKind(error: unknown): string;
+export function writeEmbeddedDiagnostic(layer: string, stage: string, kind: string, error?: unknown): void;
 export function attestInstalledPackages(npm: string, generation: Record<string, string>, integrity: Record<string, string>, options?: {
   hidden?: boolean; goalPermissionSha256?: string; goalTarball?: string;
 }): void;

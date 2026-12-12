@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, writeSync } from "node:fs";
 import { dirname, join, relative, sep, win32 } from "node:path";
 
 export function attestInstalledPackages(npm, generation, integrity, { hidden = false, goalPermissionSha256, goalTarball } = {}) {
@@ -80,6 +80,23 @@ export function embeddedInvocation({ scenario, nextPacks, evidence, approval, ap
 
 // These are fixture watchdogs. Startup latencies are separate evidence.
 export const foregroundReadyMs = 180_000;
+
+export function embeddedFailureKind(error) {
+  switch (error?.code) {
+    case "ERR_ASSERTION": return "assertion";
+    case "EMBEDDED_WORKER_TIMEOUT": return "worker-timeout";
+    case "ETIMEDOUT": return "timeout";
+    default: return "error";
+  }
+}
+
+export function writeEmbeddedDiagnostic(layer, stage, kind, error) {
+  const location = String(error?.stack ?? "").match(/installed-embedded\.acceptance\.mjs:([0-9]{1,6}):([0-9]{1,6})\b/);
+  const status = Number.isInteger(error?.status) && Math.abs(error.status) <= 0xffffffff ? error.status : 0;
+  try { writeSync(1, ["PI_EMBEDDED_DIAGNOSTIC", layer, stage, kind, location?.[1] ?? 0, location?.[2] ?? 0, status].join("\t") + "\n"); }
+  catch { /* A closed diagnostic pipe must not interfere with teardown. */ }
+}
+
 export const fixtureDeadlineMs = stage => ({ "worker-readiness": 240_000, "active-update": 535_000,
   ownership: 600_000, cancellation: 660_000, "result-delivery": 660_000, full: 1_080_000 })[fixtureStage(stage)];
 
