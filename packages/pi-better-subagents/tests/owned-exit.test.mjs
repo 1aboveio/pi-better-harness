@@ -8,24 +8,30 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import ts from "typescript";
 
-for (const mode of ["success", "removal-error", "capture-error", "bounded-output"]) test(`original timing reap preserves removal and receipt authority: ${mode}`, async () => {
+for (const mode of ["success", "removal-error", "capture-error", "bounded-output", "deferred-runtime", "deferred-removal-error"]) test(`original timing reap preserves removal and receipt authority: ${mode}`, async () => {
     const source = readFileSync(new URL("./timing_lifecycle.test.mjs", import.meta.url), "utf8");
     const tree = ts.createSourceFile("timing_lifecycle.test.mjs", source, ts.ScriptTarget.Latest, true);
     const declaration = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "reap");
     assert.ok(declaration);
     const root = mkdtempSync(join(tmpdir(), "timing-reap-boundary-"));
     mkdirSync(join(root, "timing-receipts")); writeFileSync(join(root, "timing-receipts", "receipt.json"), "private payload");
-    const run = { id: "owned-fixture", pid: 123 }, original = Object.assign(new Error("original removal"), { code: "ENOTEMPTY" });
+    const removeAfterRuntime = mode.startsWith("deferred-");
+    const run = { id: "owned-fixture", pid: 123, removeAfterRuntime }, original = Object.assign(new Error("original removal"), { code: "ENOTEMPTY" });
     const batcher = createCallbackBatcher({ sendMessage() {} });
     const receipt = { pid: run.pid, start: "captured", completion: Promise.resolve(), completionState: "fulfilled", pi: {},
         recipientEvidence: () => ({ recipient: { connected: true, exitCode: null }, receiptSettlement: "unknown", recentDeliveries: [] }) };
     const owned = new Map([[run.id, receipt]]), live = [run], output = [];
-    let attempts = 0, captures = 0;
+    let attempts = 0, captures = 0, groupChecks = 0;
+    const succeeds = mode === "success" || mode === "deferred-runtime";
     const reap = new Function("assert", "ownedExits", "getCallbackBatcher", "realProcessProbe", "processStartToken", "killProcessTree",
         "settleFixtureRun", "runDir", "rmSync", "retireFixtureRun", "liveRuns", "captureRunRemovalEvidence", "stopRuntime", "console",
         `return (${declaration.getText(tree)});`)(assert, owned, () => batcher,
-        { pidExists: () => false, groupAlive: () => false }, () => assert.fail("no new identity probe"), () => assert.fail("no signal"),
-        settleFixtureRun, () => root, () => { attempts++; if (mode !== "success") throw original; }, retireFixtureRun, live,
+        { pidExists: () => false, groupAlive: () => { groupChecks++; return false; } }, () => assert.fail("no new identity probe"), () => assert.fail("no signal"),
+        settleFixtureRun, () => root, (_path, options) => {
+            attempts++;
+            assert.equal(options.force, !removeAfterRuntime);
+            if (!succeeds) throw original;
+        }, retireFixtureRun, live,
         directory => {
             captures++; if (mode === "capture-error") throw new Error("capture refused");
             const evidence = captureRunRemovalEvidence(directory);
@@ -34,12 +40,20 @@ for (const mode of ["success", "removal-error", "capture-error", "bounded-output
         },
         { diagnostics: () => ({ exitCode: null, stderr: "not captured" }) }, { error: (...args) => output.push(args) });
     try {
-        if (mode === "success") {
+        if (removeAfterRuntime) {
             await reap(run);
+            assert.equal(groupChecks, 1, "the child group settles during its test");
+            assert.equal(attempts, 0, "the live runtime can still write into the run directory");
+            assert.equal(owned.get(run.id), receipt, "deferred deletion keeps the exact run owner");
+            assert.deepEqual(live, [run]);
+        }
+        const remove = () => reap(run, { runtimeStopped: removeAfterRuntime });
+        if (succeeds) {
+            await remove();
             assert.equal(captures, 0); assert.equal(output.length, 0);
             assert.equal(owned.size, 0); assert.equal(live.length, 0);
         } else {
-            await assert.rejects(reap(run), error => error === original);
+            await assert.rejects(remove(), error => error === original);
             assert.equal(owned.get(run.id), receipt, "failed deletion cannot retire its exact owner");
             assert.equal(live.length, 1); assert.equal(captures, 1);
             if (mode === "capture-error") assert.equal(output[0][0], "[timing-reap-writer-unavailable]");
@@ -50,7 +64,7 @@ for (const mode of ["success", "removal-error", "capture-error", "bounded-output
                 assert.equal(evidence.localOwner.completion, "fulfilled");
                 assert.equal(evidence.localOwner.exactReceipt, true);
                 assert.equal(evidence.recipient.recipient.connected, true);
-                assert.equal(evidence.daemon.foldSettlement, "not observed by local exit owner");
+                assert.equal(evidence.daemon.foldSettlement, removeAfterRuntime ? "daemon exited" : "not observed by local exit owner");
                 assert.doesNotMatch(output[0][1], /private payload|not captured/);
                 assert.ok(Buffer.byteLength(output[0][1]) < 32768);
                 if (mode === "bounded-output") {
@@ -60,6 +74,7 @@ for (const mode of ["success", "removal-error", "capture-error", "bounded-output
             }
         }
         assert.equal(attempts, 1, "no deletion retry on any path");
+        assert.equal(groupChecks, 1, "the original group proof is used for deferred deletion");
     } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

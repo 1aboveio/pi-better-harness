@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { assertOwnedProcessesGone, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource } from "./support/installed-embedded-stages.mjs";
+import { assertOwnedProcessesGone, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource, windowsProcessSampler } from "./support/installed-embedded-stages.mjs";
 import { startContinuationModel } from "./support/subagent-offline-model.ts";
 
 const owner = ["worker-ready", "b-ready", "live-owner", "ownership-checked"];
@@ -139,6 +139,37 @@ test("a fresh guest admits only the exact approved controller receipts", async (
     const incomplete = await publish();
     assert.throws(() => requireTargetedPasses(inputs, path, incomplete), /Expected five approved stages/);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("Windows process sampling reuses one host for fresh queries and discards a timed out host", async () => {
+  let launches = 0;
+  const sampler = windowsProcessSampler(args => {
+    launches++;
+    assert.match(args.at(-1)!, /while.*Get-CimInstance Win32_Process/);
+    const program = `const { createInterface } = require('node:readline');
+      let query = 0;
+      createInterface({ input: process.stdin }).on('line', line => {
+        if (line !== 'sample') process.exit(1);
+        if (++query === 3) return;
+        const row = JSON.stringify([{ ProcessId: process.pid, CreationDate: '\\u65f6' + query }]);
+        process.stdout.write(row.slice(0, 5));
+        setImmediate(() => process.stdout.write(row.slice(5) + '\\r\\n'));
+      });`;
+    return spawn(process.execPath, ["-e", program], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+  });
+  try {
+    const first = await sampler.sample();
+    const second = await sampler.sample();
+    assert.equal(launches, 1);
+    assert.equal(first[0]?.ProcessId, second[0]?.ProcessId);
+    assert.equal(first[0]?.CreationDate, "\u65f61");
+    assert.equal(second[0]?.CreationDate, "\u65f62");
+    await assert.rejects(sampler.sample(100), { code: "ETIMEDOUT" });
+    assert.equal((await sampler.sample())[0]?.CreationDate, "\u65f61");
+    assert.equal(launches, 2);
+  } finally {
+    await sampler.close();
+  }
 });
 
 test("an observed orphan prevents a clean teardown and creation identity distinguishes PID reuse", () => {

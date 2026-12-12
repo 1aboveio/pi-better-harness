@@ -27,6 +27,14 @@ const execute = (command: string, args: string[], cwd: string, env = process.env
 test("packed standalone packages use one pinned socket runtime, including cached offline restart", { timeout: 900000 }, async t => {
   const evidence = mkdtempSync(join(workspace, ".work/standalone-"));
   t.diagnostic(`Retained package/socket evidence: ${evidence}`);
+  const phaseMs: Record<string, number> = {};
+  let phaseStart = performance.now();
+  const finishPhase = (phase: string) => {
+    const now = performance.now();
+    const elapsed = phaseMs[phase] = now - phaseStart;
+    phaseStart = now;
+    t.diagnostic(`${phase}: ${Math.round(elapsed)} ms`);
+  };
   const agentDir = join(evidence, "agent"), serverDir = realpathSync(mkdtempSync("/tmp/p752-"));
   const socketFixtures = [serverDir];
   const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_SERVER_DIR: serverDir, npm_config_cache: join(workspace, ".work/npm-cache") };
@@ -64,44 +72,50 @@ test("packed standalone packages use one pinned socket runtime, including cached
     if (existsSync(log)) writeFileSync(join(evidence, "daemon.log"), readFileSync(log));
     for (const fixture of socketFixtures) rmSync(fixture, { recursive: true, force: true });
   });
-  const clients: string[] = [], archives: string[] = [], sizes: Record<string, number> = {};
   // npm prepack regenerates modules. Build in a private source copy so parallel
   // daemon tests cannot import a truncated or temporarily removed output file.
   const packWorkspace = join(evidence, "pack-workspace");
   mkdirSync(packWorkspace);
-  const include = (path: string) => !["node_modules", ".work", "runtime-client"].includes(basename(path));
+  const include = (path: string) => !["node_modules", ".work", "runtime-client", "runtime-artifacts"].includes(basename(path));
   for (const name of ["packages", "scripts"]) cpSync(join(workspace, name), join(packWorkspace, name), { recursive: true, filter: include });
   for (const name of ["package.json", "package-lock.json"]) cpSync(join(workspace, name), join(packWorkspace, name));
   symlinkSync(join(workspace, "node_modules"), join(packWorkspace, "node_modules"), "dir");
+  finishPhase("source copy");
   const packedServer = await execute("npm", ["pack", "--json", "--pack-destination", evidence], join(packWorkspace, "packages/pi-better-server"), env);
   assert.equal(packedServer.code, 0, packedServer.stderr);
   const serverArchive = join(evidence, JSON.parse(packedServer.stdout.slice(packedServer.stdout.indexOf("[")))[0].filename);
-  const packedConsumers: { name: string; archive: string }[] = [];
-  for (const name of ["pi-better-subagents", "pi-better-background-tasks"]) {
+  finishPhase("server pack");
+  const packConsumer = async (name: string) => {
     const packed = await execute("npm", ["pack", "--json", "--pack-destination", evidence], join(packWorkspace, "packages", name), {
       ...env, PI_RUNTIME_SERVER_PACKAGE_DIR: join(packWorkspace, "packages/pi-better-server"),
     });
     writeFileSync(join(evidence, `${name}-pack.log`), packed.stderr);
     assert.equal(packed.code, 0, packed.stderr);
-    const record = JSON.parse(packed.stdout.slice(packed.stdout.indexOf("[")))[0]; sizes[name] = record.size;
-    const archive = join(evidence, record.filename);
-    archives.push(archive);
-    packedConsumers.push({ name, archive });
-  }
-  const installations = await Promise.allSettled(packedConsumers.map(async ({ name, archive }) => {
+    const record = JSON.parse(packed.stdout.slice(packed.stdout.indexOf("[")))[0];
+    return { name, archive: join(evidence, record.filename), size: record.size as number };
+  };
+  // Consumer prepack hooks share generated sources. Their isolated installs
+  // only read the finished tarballs and can overlap the next pack.
+  const subagents = packConsumer("pi-better-subagents");
+  const background = subagents.then(() => packConsumer("pi-better-background-tasks"));
+  const installations = await Promise.allSettled([subagents, background].map(async pending => {
+    const { name, archive, size } = await pending;
     const install = join(evidence, name); mkdirSync(install);
     writeFileSync(join(install, "package.json"), JSON.stringify({ private: true, type: "module" }));
     const result = await execute("npm", ["install", "--prefix", install, "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", serverArchive, archive], install, env);
     writeFileSync(join(evidence, `${name}-install.log`), result.stdout + result.stderr);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(existsSync(join(install, "node_modules/@earendil-works/pi-coding-agent")), false, "query installation needs no SDK");
-    return join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs");
+    return { name, archive, size, cli: join(install, "node_modules", name, "runtime-client/src/runtime/status-cli.mjs") };
   }));
-  for (const installation of installations) {
+  const installed = installations.map(installation => {
     if (installation.status === "rejected") throw installation.reason;
-    clients.push(installation.value);
-  }
+    return installation.value;
+  });
+  const clients = installed.map(({ cli }) => cli);
+  const sizes = Object.fromEntries(installed.map(({ name, size }) => [name, size]));
   writeFileSync(join(evidence, "package-sizes.json"), JSON.stringify(sizes, null, 2));
+  finishPhase("consumer packs and installs");
   const started = performance.now();
   // The startup worker uses an empty execArgv. Replay a prefetched download
   // in the fixture process, using the packaged installer and its digest checks.
@@ -169,6 +183,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   const status = JSON.parse(first.stdout);
   assert.equal(status.hostedSessions, 0); assert.equal(status.agentDir, agentDir); assert.equal(status.nodeVersion.split(".")[0], "24");
   const coldStartMs = performance.now() - started;
+  finishPhase("cold startup");
   const snapshotRun = join(env.TMPDIR, "pi-better-subagents/runs/sa_packed_snapshot"); mkdirSync(snapshotRun, { recursive: true });
   const snapshotMeta = { id: "sa_packed_snapshot", cwd: evidence, sessionId: "packed-worker", status: "completed", startedAt: Date.now(), name: "packed snapshot" };
   const snapshotPath = join(snapshotRun, "meta.json"); writeFileSync(snapshotPath, JSON.stringify(snapshotMeta));
@@ -199,13 +214,15 @@ test("packed standalone packages use one pinned socket runtime, including cached
   assert.equal(observations.updated.rows[0].meta.name, "external packed writer");
   assert.notEqual(observations.updated.scopeRevision, observations.initial.scopeRevision);
   const alias = join(evidence, "alias"); symlinkSync(agentDir, alias);
-  const second = await execute(process.execPath, [clients[1]!, "--start"], workspace, { ...env, PI_CODING_AGENT_DIR: alias, PI_SERVER_DIR: join(evidence, "other-transport") });
+  const duplicate = join(evidence, "duplicate"); mkdirSync(duplicate);
+  writeFileSync(join(duplicate, "package.json"), JSON.stringify({ private: true, type: "module" }));
+  const [second, copy] = await Promise.all([
+    execute(process.execPath, [clients[1]!, "--start"], workspace, { ...env, PI_CODING_AGENT_DIR: alias, PI_SERVER_DIR: join(evidence, "other-transport") }, t.signal),
+    execute("npm", ["install", "--prefix", duplicate, "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", serverArchive, installed[0]!.archive], duplicate, env, t.signal),
+  ]);
   assert.equal(second.code, 0, second.stderr);
   assert.equal(JSON.parse(second.stdout).instanceId, status.instanceId);
   assert.equal(JSON.parse(second.stdout).serverDir, status.serverDir);
-  const duplicate = join(evidence, "duplicate"); mkdirSync(duplicate);
-  writeFileSync(join(duplicate, "package.json"), JSON.stringify({ private: true, type: "module" }));
-  const copy = await execute("npm", ["install", "--prefix", duplicate, "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", serverArchive, archives[0]!], duplicate, env);
   assert.equal(copy.code, 0, copy.stderr);
   const copyStatus = await execute(process.execPath, [join(duplicate, "node_modules/pi-better-subagents/runtime-client/src/runtime/status-cli.mjs"), "--start"], workspace, env);
   assert.equal(copyStatus.code, 0, copyStatus.stderr);
@@ -247,6 +264,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
     rmSync(archivePath, { force: true });
   }
   await stop();
+  finishPhase("live owner and package compatibility checks");
   // Durable registration survives clean exit and a crashed cached connection.
   // A fresh foreground can recover either case; the old foreground stays fenced.
   const recoveryScript = entryScript + `
@@ -374,6 +392,7 @@ test("packed standalone packages use one pinned socket runtime, including cached
   try { await recoveryPhase("busy", recovered.owner); }
   finally { process.kill(recoveryOwner.owner.pid, "SIGCONT"); }
   await stop();
+  finishPhase("foreground recovery");
   const releaseOwner = claimDaemonOwner(serverDir);
   try {
     const ownerBefore = inspectDaemonOwner(serverDir);
@@ -446,7 +465,8 @@ test("packed standalone packages use one pinned socket runtime, including cached
   const uncachedTransport = realpathSync(mkdtempSync("/tmp/p752-")); socketFixtures.push(uncachedTransport);
   const missing = await execute(process.execPath, [clients[1]!, "--start"], workspace, { ...env, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: join(evidence, "uncached-agent"), PI_SERVER_DIR: uncachedTransport });
   assert.notEqual(missing.code, 0); assert.match(missing.stderr, /Offline cache miss.*connect once/);
-  writeFileSync(join(evidence, "measurements.json"), JSON.stringify({ sizes, coldStartMs, nodeDownload: env.PI_TEST_NODE_ARCHIVE ? "pre-fetched official archive" : "network", status }, null, 2));
+  finishPhase("offline, domain and integrity checks");
+  writeFileSync(join(evidence, "measurements.json"), JSON.stringify({ sizes, coldStartMs, phaseMs, nodeDownload: env.PI_TEST_NODE_ARCHIVE ? "pre-fetched official archive" : "network", status }, null, 2));
 });
 
 test("root aliases converge and a live unresponsive owner cannot be bypassed through another transport", { timeout: 10000 }, async t => {

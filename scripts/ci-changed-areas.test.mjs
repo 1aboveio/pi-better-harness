@@ -109,6 +109,7 @@ test("Windows checks follow their packages, shared sources and generation script
     "scripts/fixtures/windows-corporate-export.ps1",
     "scripts/fixtures/windows-corporate-timeline.mjs",
     "scripts/fixtures/windows-runtime-generation.mjs",
+    "scripts/fixtures/build-windows-installed-packs.ps1",
     "scripts/windows-runtime-generation-install.test.mjs",
     "packages/pi-better-server/test/installed-embedded-stages.test.ts",
     "packages/pi-better-server/test/support/installed-embedded-stages.mjs",

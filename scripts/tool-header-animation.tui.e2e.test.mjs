@@ -21,7 +21,7 @@ for (const theme of ["system", "dark", "light"]) test(`${theme}: fullscreen tool
   skip: !fullscreen ? "This Pi SDK has no fullscreen viewport" : spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0 ? "tmux is unavailable" : false,
 }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-tool-animation-"));
-  const socket = `tool-animation-${process.pid}`;
+  const socket = `tool-animation-${process.pid}-${theme}`;
   const agent = join(dir, "agent");
   const ready = join(dir, "ready");
   const fixture = join(dir, "fixture.mjs");

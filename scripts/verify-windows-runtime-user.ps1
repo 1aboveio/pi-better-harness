@@ -1,12 +1,14 @@
 [CmdletBinding(DefaultParameterSetName='Provision')]
 param(
-    [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
+    [Parameter(ParameterSetName='Provision')][string] $Packs,
+    [Parameter(ParameterSetName='Provision')][switch] $ParallelEmbeddedBuild,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
     [Parameter(ParameterSetName='Provision')][string] $CorporateEvidenceDirectory,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateBaseline,
     [Parameter(ParameterSetName='Provision')][switch] $DirectOnly,
     [Parameter(ParameterSetName='Provision')][ValidateSet('harness', 'standalone')][string] $DirectSuite,
+    [Parameter(ParameterSetName='Provision')][ValidateSet('all', 'direct', 'generation', 'embedded')][string] $HarnessCheck = 'all',
     [Parameter(ParameterSetName='Provision')][switch] $SeedNpmCache,
     [Parameter(ParameterSetName='Provision')][switch] $MeasureStartup,
     [Parameter(ParameterSetName='Provision')][switch] $SealedRuntimeProbe,
@@ -20,7 +22,12 @@ if ($CorporateEvidenceDirectory -and (!$Product -or !$CorporateProfile -or
 if ($CorporateBaseline -and (!$Product -or !$CorporateProfile)) { throw 'CorporateBaseline requires Product and CorporateProfile.' }
 if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the packaged staging fixture.' }
 if ($DirectSuite -and (!$Product -or !$DirectOnly -or $CorporateProfile)) { throw 'DirectSuite requires Product and DirectOnly without CorporateProfile.' }
+if ($HarnessCheck -ne 'all' -and $DirectSuite -ne 'harness') { throw 'HarnessCheck requires the installed Harness suite.' }
 if ($SeedNpmCache -and !$DirectSuite) { throw 'SeedNpmCache requires DirectSuite.' }
+if ($PSCmdlet.ParameterSetName -eq 'Provision' -and ([bool]$Packs -eq [bool]$ParallelEmbeddedBuild)) { throw 'Specify Packs or ParallelEmbeddedBuild.' }
+if ($ParallelEmbeddedBuild -and ($HarnessCheck -ne 'embedded' -or !$SeedNpmCache -or !$env:RUNNER_TEMP)) {
+    throw 'ParallelEmbeddedBuild requires the hosted Embedded check and seeded npm cache.'
+}
 if ($MeasureStartup -and $DirectSuite -ne 'harness') { throw 'MeasureStartup requires the installed Harness suite.' }
 
 function Test-ForeignPipe([string] $exchange) {
@@ -57,6 +64,24 @@ $temporaryEvidence = $null
 $embeddedEvidence = $null
 function Write-CorporatePhase([string] $Name, [string] $Phase, [long] $Elapsed = 0) {
     if ($timeline) { [WindowsCorporateCapture]::Owner($timeline, $Name, $Phase, $Elapsed, $null) }
+}
+function Copy-HostedFixtureTree([string] $Source, [string] $Destination, [int] $Threads = 4) {
+    # Copy data and timestamps and let the destination inherit its existing ACLs.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    & "$env:SystemRoot\System32\robocopy.exe" $Source $Destination /E /XJ /COPY:DAT /DCOPY:DA "/MT:$Threads" /R:0 /W:0 /NFL /NDL /NJH /NJS /NP
+    $code = $LASTEXITCODE
+    Write-Host "Windows fixture copy $([IO.Path]::GetFileName($Source)): $($watch.ElapsedMilliseconds) ms"
+    if ($code -ge 8) { throw "Windows fixture copy failed for '$Source' (Robocopy exit $code)." }
+}
+function Copy-HostedNpmCache([string] $Exchange) {
+    # Copy only the content cache into the ordinary user's writable exchange.
+    $sourceCache = npm.cmd config get cache
+    if ($LASTEXITCODE -ne 0) { throw 'Could not locate the runner npm cache.' }
+    $content = Join-Path $sourceCache '_cacache'
+    $seed = New-Item -ItemType Directory -Path "$Exchange/npm-cache"
+    if (Test-Path -LiteralPath $content) {
+        Copy-HostedFixtureTree $content (Join-Path $seed.FullName '_cacache')
+    }
 }
 if ($Product) {
     . "$PSScriptRoot/fixtures/windows-product-launch.ps1"
@@ -95,9 +120,28 @@ if ($Product) {
 $profilePath = $null
 $startedAt = [DateTime]::UtcNow
 $acceptanceFailed = $false
+$packBuilder = $null
 $corporateClock = [Diagnostics.Stopwatch]::StartNew()
 try {
     Write-CorporatePhase 'profile-and-fixture-staging' 'start'
+    # CI checks out and packs on its work volume. Keep the disposable install there too.
+    $fixtureVolume = if ($DirectSuite -and $env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:PUBLIC }
+    $root = Join-Path $fixtureVolume ("pi-runtime-fixtures-" + [guid]::NewGuid())
+    if ($ParallelEmbeddedBuild) {
+        $inputDirectory = New-Item -ItemType Directory -Path "$root/candidate-input" -Force
+        icacls.exe $inputDirectory.FullName /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' ("*{0}:(OI)(CI)RX" -f $user.SID.Value) | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not protect the candidate archive handoff.' }
+        $null = New-Item -ItemType Directory -Path "$root/exchange"
+        # Snapshot the restored npm cache before the build writes to it.
+        Copy-HostedNpmCache "$root/exchange"
+        $buildScript = Join-Path $PSScriptRoot 'fixtures/build-windows-installed-packs.ps1'
+        $buildArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Suite harness -Destination "{1}\packs" -ParallelEmbedded' -f $buildScript,$inputDirectory.FullName
+        $packBuilder = Start-Process -FilePath "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -ArgumentList $buildArgs `
+            -WorkingDirectory (Join-Path $PSScriptRoot '..') -PassThru -NoNewWindow `
+            -RedirectStandardOutput "$root/candidate-build.stdout.log" -RedirectStandardError "$root/candidate-build.stderr.log"
+        # Windows PowerShell needs a retained process handle to read ExitCode after exit.
+        $null = $packBuilder.Handle
+    }
     if ($Product) {
         $users = Get-LocalGroup -SID 'S-1-5-32-545'
         if (!(Get-LocalGroupMember $users | Where-Object SID -eq $user.SID)) { Add-LocalGroupMember -Group $users -Member $user }
@@ -107,15 +151,12 @@ try {
         if (((Get-Item -LiteralPath $profilePath).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
             ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($profilePath))).DriveFormat -ne 'NTFS') { throw 'Expected a dedicated local NTFS profile.' }
     }
-    # CI checks out and packs on its work volume. Keep the disposable install there too.
-    $fixtureVolume = if ($DirectSuite -and $env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:PUBLIC }
-    $root = Join-Path $fixtureVolume ("pi-runtime-fixtures-" + [guid]::NewGuid())
     $scripts = New-Item -ItemType Directory -Path "$root/scripts" -Force
     Copy-Item "$PSScriptRoot/verify-windows-managed-artifact.mjs" $scripts.FullName
-    Copy-Item $Packs "$root/packs" -Recurse
+    if (!$ParallelEmbeddedBuild) { Copy-Item $Packs "$root/packs" -Recurse }
     Copy-Item (Get-Command node.exe).Source "$root/node.exe"
     Copy-Item "$PSScriptRoot/verify-windows-runtime-service.mjs" $scripts.FullName
-    $exchange = New-Item -ItemType Directory -Path "$root/exchange"
+    $exchange = New-Item -ItemType Directory -Path "$root/exchange" -Force
     if ($Product) {
         icacls.exe $root /grant ("*{0}:(OI)(CI)RX" -f $user.SID.Value) | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not grant read access to the disposable fixture.' }
@@ -124,19 +165,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the test rendezvous.' }
     $modules = New-Item -ItemType Directory -Path "$root/node_modules"
     $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
-    Copy-Item $npm "$($modules.FullName)/npm" -Recurse
     if ($SeedNpmCache) {
-        # Copy only the content cache into the ordinary user's existing writable exchange.
-        $sourceCache = npm.cmd config get cache
-        if ($LASTEXITCODE -ne 0) { throw 'Could not locate the runner npm cache.' }
-        $content = Join-Path $sourceCache '_cacache'
-        $seed = New-Item -ItemType Directory -Path "$($exchange.FullName)/npm-cache"
-        if (Test-Path -LiteralPath $content) {
-            Copy-Item -LiteralPath $content -Destination $seed.FullName -Recurse
-        }
+        Copy-HostedFixtureTree $npm (Join-Path $modules.FullName 'npm') -Threads 16
+        if (!$ParallelEmbeddedBuild) { Copy-HostedNpmCache $exchange.FullName }
+    } else {
+        Copy-Item $npm "$($modules.FullName)/npm" -Recurse
     }
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
+        if ($ParallelEmbeddedBuild) { $productArgs = @('scripts/verify-windows-product.mjs','candidate-input/packs','--await-candidate-packs') }
         if ($CorporateProfile) {
             Write-CorporatePhase 'profile-and-fixture-staging' 'end' $corporateClock.ElapsedMilliseconds
             $corporateClock.Restart()
@@ -213,11 +250,21 @@ try {
         Copy-Item "$PSScriptRoot/../packages/pi-better-server/package.json" "$root/packages/pi-better-server"
         if ($DirectOnly) { $productArgs += '--direct-only' }
         if ($DirectSuite) { $productArgs += "--direct-suite=$DirectSuite" }
+        if ($HarnessCheck -ne 'all') { $productArgs += "--harness-check=$HarnessCheck" }
         if ($SeedNpmCache) { $productArgs += '--seeded-npm-cache' }
         $timeoutSeconds = if ($CorporateProfile) { 2100 } else { 900 }
+        if ($DirectSuite) { Write-Host "Windows fixture profile and staging: $($corporateClock.ElapsedMilliseconds) ms" }
         $corporateClock.Restart()
         Write-CorporatePhase 'ordinary-launcher' 'start'
-        $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds $timeline
+        try { $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds $timeline }
+        finally { if ($DirectSuite) { Write-Host "Windows fixture ordinary launcher: $($corporateClock.ElapsedMilliseconds) ms" } }
+        if ($packBuilder -and $packBuilder.HasExited) {
+            $packBuilder.WaitForExit()
+            $builderExit = $packBuilder.ExitCode
+            if ($null -eq $builderExit) { throw 'Windows Embedded candidate build exit status unavailable.' }
+            if ($builderExit -ne 0) { throw "Windows Embedded candidate build exited $builderExit. See the build output below." }
+        }
+        if ($packBuilder -and $exitCode -eq 0 -and !$packBuilder.HasExited) { throw 'Windows Embedded candidate build did not exit after publication.' }
         Write-CorporatePhase 'ordinary-launcher' 'end' $corporateClock.ElapsedMilliseconds
         if ($CorporateProfile) {
             $autoAfter = (Get-Acl $autoPolicy.FullName).Sddl
@@ -264,6 +311,21 @@ try {
     $corporateClock.Restart()
     Write-CorporatePhase 'provisioner-cleanup' 'start'
     $cleanupErrors = @()
+    if ($packBuilder) {
+        try {
+            if (!$packBuilder.HasExited) {
+                $stop = & "$env:SystemRoot/System32/taskkill.exe" /PID $packBuilder.Id /T /F 2>&1
+                if ($LASTEXITCODE -ne 0 -and !$packBuilder.HasExited) { throw "Candidate pack process tree could not be stopped: $stop" }
+            }
+            $packBuilder.WaitForExit()
+        } catch { $cleanupErrors += $_.Exception.Message }
+        try {
+            foreach ($file in @("$root/candidate-build.stdout.log", "$root/candidate-build.stderr.log")) {
+                if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Tail 100 | Write-Host }
+            }
+        } catch { $cleanupErrors += $_.Exception.Message }
+        finally { $packBuilder.Dispose() }
+    }
     try {
         if ($Product -and (Get-LocalUser -SID $user.SID).Enabled) { Disable-LocalUser -SID $user.SID }
     } catch { $cleanupErrors += $_.Exception.Message }
@@ -296,6 +358,7 @@ try {
     } catch { $cleanupErrors += $_.Exception.Message }
     if (!$Product) { $password.Dispose() }
     Write-CorporatePhase 'provisioner-cleanup' $(if ($cleanupErrors.Count) { 'failed' } else { 'end' }) $corporateClock.ElapsedMilliseconds
+    if ($DirectSuite) { Write-Host "Windows fixture cleanup: $($corporateClock.ElapsedMilliseconds) ms" }
     if ($temporaryEvidence) {
         try {
             if ($timeline) { Get-Content -LiteralPath $timeline | Write-Host }
@@ -305,10 +368,44 @@ try {
     if ($embeddedEvidence) {
         if (!$acceptanceFailed -and !$cleanupErrors.Count) {
             try {
+                # Emit only fixed phase names and durations written by the profile owner.
+                $phasePattern = '\Aprivileged\t[^\t]+\t(batch-logon|profile-load|ordinary-process|job-drain-and-profile-release)\tend\t([0-9]{1,10})\t(?:0)?\z'
+                Select-String -LiteralPath $timeline -Pattern $phasePattern -CaseSensitive | Select-Object -First 4 | ForEach-Object {
+                    $fields = $_.Matches[0].Groups
+                    Write-Host "Windows fixture $($fields[1].Value): $($fields[2].Value) ms"
+                }
+            } catch { Write-Host 'Windows fixture profile owner timings could not be read.' }
+            try {
                 $rpcSummary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($timeline)
                 if ($rpcSummary) { Write-Host $rpcSummary }
             } catch { Write-Host 'Embedded active RPC timing could not be read.' }
         }
+        try {
+            $phases = [WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($timeline)
+            if ($phases) {
+                $ms = $phases.Split("`t")
+                Write-Host "Windows Embedded timings (ms): SDK install=$($ms[1]), registry preparation=$($ms[2]), install A=$($ms[3]), lifecycle=$($ms[4])"
+            }
+            $driver = [WindowsCorporateCapture]::ReadEmbeddedDriverSummary($timeline)
+            if ($driver) {
+                $ms = $driver.Split("`t")
+                Write-Host "Windows Embedded driver (ms): process inventory=$($ms[2]) ($($ms[1]) queries), endpoint inventory=$($ms[4]) ($($ms[3]) queries), SessionManager import=$($ms[5]), update=$($ms[6])"
+                $labels = @('A', 'B', 'sibling', 'reclaim', 'direct', 'restricted', 'ACL refusal', 'degraded', 'degraded Direct')
+                $times = for ($i = 0; $i -lt $labels.Count; $i++) { "$($labels[$i])=$($ms[7 + 2 * $i])/$($ms[8 + 2 * $i])" }
+                Write-Host "Windows Embedded foregrounds (first reply/lifetime ms): $($times -join ', ')"
+            }
+            if ($acceptanceFailed) {
+                $failureFile = Join-Path $embeddedEvidence 'embedded-stage.tsv'
+                if (Test-Path -LiteralPath $failureFile) {
+                    # Project only the fixture's line and column, never the protected row or identity.
+                    $locationPattern = '\Aordinary-untrusted\t[^\t]+\tPI_EMBEDDED_FAILURE\t[A-Za-z0-9-]{1,64}\t[A-Za-z0-9_]{1,64}\tinstalled-embedded\.acceptance\.mjs:([0-9]{1,6}):([0-9]{1,6})\z'
+                    Select-String -LiteralPath $failureFile -Pattern $locationPattern -CaseSensitive | Select-Object -First 1 | ForEach-Object {
+                        $location = $_.Matches[0].Groups
+                        Write-Host "Installed Embedded failure at installed-embedded.acceptance.mjs:$($location[1].Value):$($location[2].Value)"
+                    }
+                }
+            }
+        } catch { Write-Host 'Embedded timing or failure location unavailable.' }
         if ($acceptanceFailed -or $cleanupErrors.Count) { Write-Host "Protected Embedded diagnostics: $embeddedEvidence" }
         else { Remove-Item -LiteralPath $embeddedEvidence -Recurse -Force }
     }

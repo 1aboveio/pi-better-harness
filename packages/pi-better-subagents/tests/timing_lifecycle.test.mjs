@@ -3,8 +3,8 @@
  * with a wrap-up steer and grace, hard ceiling, and the stuck (no-progress) wake.
  *
  * Real child processes come from a PATH-injected fake `pi` binary (no model
- * calls); only setInterval is mocked, so the 15 s health tick is driven by
- * hand while Date stays real. Deadlines use fractional minutes (0.001 min =
+ * calls); setInterval is mocked so the 15 s health tick is driven by hand.
+ * Date stays real except during explicitly timed health ticks. Deadlines use fractional minutes (0.001 min =
  * 60 ms). The pi host packages are stubbed at the module boundary; no
  * first-party module is mocked.
  *
@@ -104,7 +104,7 @@ async function makeHarness(options = {}) {
     return { pi, tools, handlers, sent, notes, ctx, shutdown, recipient };
 }
 
-async function spawnRun(h, { noWaitForLaunch, ...overrides } = {}) {
+async function spawnRun(h, { noWaitForLaunch, removeAfterRuntime, ...overrides } = {}) {
     const res = await h.tools.get("subagent_spawn").execute(
         "tc", { prompt: "timing test task", clean: true, sandbox: false, cwd: tmpdir(), ...overrides },
         undefined, undefined, h.ctx,
@@ -112,13 +112,14 @@ async function spawnRun(h, { noWaitForLaunch, ...overrides } = {}) {
     const out = res.content[0].text;
     const id = out.match(/id=(\S+)/)[1];
     const pid = Number(out.match(/\(pid (\d+)\)/)[1]);
-    registerFixtureRun({ id, pid }, ownedExits, liveRuns);
+    const run = { id, pid, out, removeAfterRuntime };
+    registerFixtureRun(run, ownedExits, liveRuns);
     // The fake child writes its launch lines through a non-append fd; appending test
     // events before it has written would let those lines overwrite them.
     if (!noWaitForLaunch) {
         await waitFor(() => { try { return readFileSync(join(runDir(id), "output.log"), "utf8").includes("--extension"); } catch { return false; } });
     }
-    return { id, pid, out };
+    return run;
 }
 
 async function waitFor(fn, { timeoutMs = 5000, intervalMs = 20 } = {}) {
@@ -134,27 +135,34 @@ async function waitFor(fn, { timeoutMs = 5000, intervalMs = 20 } = {}) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const settle = () => new Promise((r) => setImmediate(r));
 
-async function tick() {
+async function tick(now) {
     for (const { recipient, failSend } of recipients) if (failSend) await recipient.failure(Boolean(failSend()));
-    mock.timers.tick(HEALTH_TICK_MS);
+    const date = now === undefined ? undefined : mock.method(Date, "now", () => now);
+    try { mock.timers.tick(HEALTH_TICK_MS); }
+    finally { date?.mock.restore(); }
     await settle();
     await sleep(100);
 }
 
-async function reap({ id, pid }) {
+async function reap({ id, pid, removeAfterRuntime }, { runtimeStopped = false } = {}) {
     const owned = ownedExits.get(id);
     assert.ok(owned?.completion && owned.pid === pid, "timing cleanup requires its exact child exit acknowledgement");
     const batcher = getCallbackBatcher(owned.pi);
-    batcher.cancel();
-    if (realProcessProbe.pidExists(pid)) {
-        assert.ok(owned.start && processStartToken(pid) === owned.start && realProcessProbe.groupId(pid) === pid,
-            "timing cleanup must never signal an unverified or recycled child");
-        killProcessTree(pid, "SIGKILL");
+    if (!owned.locallySettled) {
+        batcher.cancel();
+        if (realProcessProbe.pidExists(pid)) {
+            assert.ok(owned.start && processStartToken(pid) === owned.start && realProcessProbe.groupId(pid) === pid,
+                "timing cleanup must never signal an unverified or recycled child");
+            killProcessTree(pid, "SIGKILL");
+        }
+        await settleFixtureRun(owned, batcher, () => {
+            assert.equal(realProcessProbe.groupAlive(pid), false, "timing child group must be quiescent before removal");
+        });
+        owned.locallySettled = true;
     }
-    await settleFixtureRun(owned, batcher, () => {
-        assert.equal(realProcessProbe.groupAlive(pid), false, "timing child group must be quiescent before removal");
-    });
-    try { rmSync(runDir(id), { recursive: true, force: true }); }
+    // The runtime can still fold a terminal log after the owned finalizer exits.
+    if (removeAfterRuntime && !runtimeStopped) return;
+    try { rmSync(runDir(id), { recursive: true, force: !removeAfterRuntime }); }
     catch (error) {
         try {
             // Snapshot the original failure before any later teardown can change its residue.
@@ -163,7 +171,8 @@ async function reap({ id, pid }) {
             const evidence = { id, errorCode: error.code,
                 residual, localOwner: { pid: owned.pid, startCaptured: Boolean(owned.start), completion: owned.completionState,
                     groupProof: "passed before removal", pendingCallbacks: batcher.pendingCount(), exactReceipt: ownedExits.get(id) === owned },
-                recipient: owned.recipientEvidence?.(), daemon: { exitCode: runtime.exitCode, foldSettlement: "not observed by local exit owner" } };
+                recipient: owned.recipientEvidence?.(), daemon: { exitCode: runtime.exitCode,
+                    foldSettlement: runtimeStopped ? "daemon exited" : "not observed by local exit owner" } };
             let encoded = JSON.stringify(evidence);
             if (Buffer.byteLength(encoded) > 32768) {
                 evidence.residual.entries = evidence.residual.entries.slice(0, 8);
@@ -235,10 +244,13 @@ function editEvents(callId, at = Date.now()) {
 
 after(async () => {
     stopWorkObservation();
-    await Promise.all(recipients.map(({ recipient }) => recipient.close()));
-    await stopRuntime();
+    const shutdown = await Promise.allSettled(recipients.map(({ recipient }) => recipient.close()));
+    const [runtime] = await Promise.allSettled([stopRuntime()]);
+    const failures = [...shutdown, runtime].flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, "Timing fixture writers failed to shut down");
     process.env.PATH = originalPath;
-    for (const run of [...liveRuns]) await reap(run);
+    for (const run of [...liveRuns]) await reap(run, { runtimeStopped: true });
     rmSync(binDir, { recursive: true, force: true });
 });
 
@@ -624,10 +636,12 @@ describe("harness timing: a steer queued behind a long tool call", () => {
 
 describe("harness timing: ceiling", () => {
     it("fails an active legacy run at 24 hours even without a configured ceiling", async () => {
+        let run;
         await withFakeClock(async () => {
-            const h = await makeHarness();
+            // This record survives until runtime shutdown. Keep its delivery scope private to this case.
+            const h = await makeHarness({ sessionId: "timing-legacy-ceiling" });
             try {
-                const run = await spawnRun(h, { max_minutes: 0 });
+                run = await spawnRun(h, { max_minutes: 0, removeAfterRuntime: true });
                 const path = join(runDir(run.id), "meta.json");
                 const old = JSON.parse(readFileSync(path, "utf8"));
                 old.startedAt = Date.now() - 24 * 60 * 60_000;
@@ -638,9 +652,10 @@ describe("harness timing: ceiling", () => {
                 assert.equal(expired.status, "failed");
                 assert.equal(expired.lifecycleClassification, "timed_out");
                 assert.equal(expired.timing.stopReason, "ceiling");
-                await reap(run);
             } finally { await h.shutdown(); }
         });
+        assert.equal(ownedExits.get(run.id)?.completionState, "fulfilled", "the child exit is settled in the test");
+        assert.ok(existsSync(runDir(run.id)), "the run stays available until the runtime writer has exited");
     });
     it("stops at the hard ceiling without grace and reports reason ceiling", async () => {
         await withFakeClock(async () => {
@@ -747,25 +762,30 @@ describe("harness timing: stuck wake", () => {
                 const research = await spawnRun(h, { name: "research", deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.005 });
                 const looping = await spawnRun(h, { name: "looping", deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.005 });
                 // As a real child logs it: the assistant turn that asks for the call, the call, its result.
-                const call = (id, callId, args) => [
-                    { type: "message_end", message: { role: "assistant", timestamp: Date.now(), content: [] } },
+                const call = (callId, args, at) => [
+                    { type: "message_end", message: { role: "assistant", timestamp: at, content: [] } },
                     { type: "tool_execution_start", toolCallId: callId, toolName: "read", args },
-                    { type: "message_end", message: { role: "toolResult", toolCallId: callId, toolName: "read", isError: false, timestamp: Date.now(), content: [] } },
+                    { type: "message_end", message: { role: "toolResult", toolCallId: callId, toolName: "read", isError: false, timestamp: at, content: [] } },
                 ];
-                // 300 ms window, a call every ~70 ms, for ~700 ms: margin for a slow event loop either way.
+                // Keep each distinct result 70 ms old at the health check even if the host stalls.
+                const start = Date.now();
+                const callIntervalMs = 70;
                 for (let i = 0; i < 10; i++) {
-                    appendEvents(research.id, call(research.id, `r${i}`, { path: `src/file-${i}.ts` }));
+                    const at = start + i * callIntervalMs;
+                    appendEvents(research.id, call(`r${i}`, { path: `src/file-${i}.ts` }, at));
                     // Same read every time; null optional fields are the same call (#336).
-                    appendEvents(looping.id, call(looping.id, `l${i}`, i % 2 ? { path: "README.md", offset: null } : { path: "README.md" }));
-                    await sleep(70);
-                    await tick();
+                    appendEvents(looping.id, call(`l${i}`, i % 2 ? { path: "README.md", offset: null } : { path: "README.md" }, at));
+                    await tick(at + callIntervalMs);
                 }
                 await waitFor(() => wakes(h, "stuck").length >= 1);
                 const stuck = wakes(h, "stuck");
-                assert.equal(stuck.length, 1);
+                assert.equal(stuck.length, 1, `expected one stuck wake, got ${JSON.stringify(stuck.map(({ message }) => message.details?.urgentEventId))}`);
                 assert.match(stuck[0].message.content, new RegExp(looping.id));
                 assert.match(stuck[0].message.content, /only repeated earlier calls/);
                 assert.equal(stuck.filter((w) => w.message.content.includes(research.id)).length, 0, "distinct reads are progress");
+                const researchTiming = readMeta(research.id).timing;
+                assert.equal(researchTiming.pendingWakes?.length ?? 0, 0, "no research wake awaiting delivery");
+                assert.equal(researchTiming.stuckWakeSentAt, undefined, "no research wake acknowledged");
                 await reap(research);
                 await reap(looping);
             } finally { await h.shutdown(); }

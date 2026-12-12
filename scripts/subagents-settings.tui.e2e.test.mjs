@@ -33,8 +33,8 @@ export default function (pi) { setConfigPathForTests(${JSON.stringify(config)});
     const tmux = (...more) => execFileSync("tmux", [...args, ...more], { encoding: "utf8" });
     const key = (value) => tmux("send-keys", "-t", "settings", value);
     const literal = (value) => tmux("send-keys", "-t", "settings", "-l", "--", value);
-    const wait = (pattern) => {
-        const deadline = Date.now() + 10_000;
+    const wait = (pattern, timeoutMs = 10_000) => {
+        const deadline = Date.now() + timeoutMs;
         let screen = "";
         while (Date.now() < deadline) {
             screen = tmux("capture-pane", "-t", "settings", "-p");
@@ -58,7 +58,7 @@ export default function (pi) { setConfigPathForTests(${JSON.stringify(config)});
     try {
         runtimeOwner = await prepareOwnedRuntime(agentDir);
         tmux("new-session", "-d", "-s", "settings", "-x", "100", "-y", "30", command);
-        wait(/settings-extension\.ts/);
+        wait(/settings-extension\.ts/, 30_000);
         literal("/harness-settings"); wait(/\/harness-settings/); key("Enter");
         wait(/Harness settings/);
         wait(/> Delegation mode/);

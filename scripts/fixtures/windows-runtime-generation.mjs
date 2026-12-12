@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, watch, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,27 @@ const load = path => import(pathToFileURL(path).href);
 const harnessAt = agent => join(agent, "npm", "node_modules", "pi-better-harness");
 const stateAt = agent => join(agent, "runtime-generations-windows-v1");
 const version = async root => (await import(pathToFileURL(join(root, "package.json")).href, { with: { type: "json" } })).default.version;
+
+export function waitForCandidatePacks(directory) {
+  return new Promise((resolve, reject) => {
+    const watcher = watch(dirname(directory), check);
+    watcher.on("error", error => {
+      watcher.close();
+      reject(error);
+    });
+    // Subscribe first so publishing just before or during this check is safe.
+    check();
+    function check() {
+      if (existsSync(`${directory}.failed`)) {
+        watcher.close();
+        reject(new Error("Windows Embedded candidate pack build failed"));
+      } else if (existsSync(directory)) {
+        watcher.close();
+        resolve();
+      }
+    }
+  });
+}
 
 export async function generationOwnerMessage(owner, ownerExit, agent, action) {
   const deadline = AbortSignal.timeout(60000);
@@ -259,16 +280,58 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
-export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs }) {
+export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation, windowsTiming }) {
   console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
-  if (!hosted || !passed || stageName !== "full" || activeRpcMs?.samples !== 12) return;
+  if (!hosted || stageName !== "full") return;
+  if (windowsPreparation) {
+    const times = [windowsPreparation.sdkInstallMs, windowsPreparation.registryReadyMs, windowsPreparation.installAMs, windowsPreparation.driverMs];
+    if (times.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 3_600_000)) {
+      console.log(`PI_EMBEDDED_PHASE_MS\t${times.join("\t")}`);
+    }
+  }
+  if (!passed) return;
+  if (windowsTiming) {
+    // Fixed columns shared with the protected collector and Windows launcher.
+    const foregrounds = ["embedded-A", "embedded-B", "embedded-subagent-sibling", "embedded-reclaim", "explicit-direct",
+      "embedded-restricted", "embedded-untrusted-state", "embedded-degraded", "embedded-degraded-explicit-direct"];
+    const times = [windowsTiming.processes?.count, windowsTiming.processes?.ms, windowsTiming.endpoints?.count, windowsTiming.endpoints?.ms,
+      windowsTiming.sessionManagerMs, windowsTiming.updateMs, ...foregrounds.flatMap(label => {
+        const timing = windowsTiming.foregrounds?.[label];
+        return [timing?.firstReplyMs, timing?.lifetimeMs];
+      })];
+    if (times.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 3_600_000)) {
+      console.log(`PI_EMBEDDED_DRIVER_MS\t${times.join("\t")}`);
+    }
+  }
+  if (activeRpcMs?.samples !== 12) return;
   const { median, max } = activeRpcMs;
   if (Number.isFinite(median) && Number.isFinite(max) && median >= 0 && max >= median && max < 1e12) {
     console.log(`PI_EMBEDDED_RPC\t12\t${median.toFixed(3)}\t${max.toFixed(3)}\tms`);
   }
 }
 
+function readArchiveMember(tar, archive, path) {
+  return execFileSync(tar, ["-xOf", archive, `package/${path}`], { windowsHide: true, timeout: 30000 });
+}
+
+function overlayArchive(tar, source, destination, stage, updates) {
+  for (const [path, bytes] of updates) {
+    const target = join(stage, "overlay", path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, bytes);
+  }
+  // bsdtar applies exclusions before path substitution. Import A directly
+  // and insert each replacement at its original npm package path.
+  const paths = [...updates.keys()];
+  execFileSync(tar, ["-czf", destination, "--options", "gzip:compression-level=1",
+    ...paths.flatMap(path => ["--exclude", `package/${path}`]),
+    "-s", ",^overlay/,package/,", `@${source}`, "-C", stage, ...paths.map(path => `overlay/${path}`)], {
+    windowsHide: true, timeout: 60000, stdio: "inherit",
+  });
+}
+
 async function runEmbedded(root, npm, packs, options) {
+  const preparationStarted = performance.now();
   const { createServer } = await import("node:http");
   const { createHash } = await import("node:crypto");
   const agent = join(root, "agent");
@@ -304,7 +367,9 @@ async function runEmbedded(root, npm, packs, options) {
   if (stageSource) verifyCaptureSource(stageSource, stageSourceSha256, attempt, stageName, candidateManifest);
   if (!hosted && stageName === "full") requireTargetedPasses(candidateManifest, approval, approvalSha256);
   if (!windows) for (const directory of ["home", "tmp"]) mkdirSync(join(root, directory), { mode: 0o700 });
-  const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+  // Use npm's packer for synthetic Windows updates. The overlay relies on bsdtar's build-specific options.
+  const useArchiveOverlay = !nextPacks && process.platform === "darwin";
+  const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : useArchiveOverlay ? "/usr/bin/tar" : "tar";
   const nextVersion = "999.0.0-windows-embedded";
   // npm can satisfy a tarball by integrity from a previous local fixture run.
   const updateFixture = randomUUID();
@@ -317,7 +382,7 @@ async function runEmbedded(root, npm, packs, options) {
   const harnessManifest = files => {
     const matches = packsFor(files, name);
     assert.equal(matches.length, 1, `Expected one exact tarball for ${name}`);
-    return JSON.parse(execFileSync(tar, ["-xOf", matches[0], "package/package.json"], { windowsHide: true, timeout: 30000 }));
+    return JSON.parse(readArchiveMember(tar, matches[0], "package.json"));
   };
   const harnessA = harnessManifest(packs);
   const harnessB = nextPacks ? harnessManifest(nextPacks) : harnessA;
@@ -327,34 +392,40 @@ async function runEmbedded(root, npm, packs, options) {
   const externalA = external(harnessA);
   const externalB = external(harnessB);
   if (harnessA.dependencies?.[goal] !== undefined) assert.ok(harnessB.dependencies?.[goal], "B Harness lost its Goal pin");
-  function record(file, manifest, directory) {
+  function record(file, manifest, permissionSha256) {
     const bytes = readFileSync(file);
     const digest = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
     integrity[`${manifest.name}@${manifest.version}`] = digest;
     const tarball = `/${manifest.name}/-/${basename(file)}`;
-    if (manifest.name === goal) goalArchives[manifest.version] = { tarball, permissionSha256: digestFile(join(directory, "src", "permission-hold.ts")) };
+    if (manifest.name === goal) goalArchives[manifest.version] = { tarball, permissionSha256 };
     artifacts.push({ manifest, bytes, digest, path: tarball });
   }
   for (const packageName of [server, ...dependencies.filter(component => externalA.includes(component) || externalB.includes(component)), name]) {
     const needsA = !dependencies.includes(packageName) || externalA.includes(packageName);
     const needsB = !dependencies.includes(packageName) || externalB.includes(packageName);
     const stage = join(root, `pack-${packageName}`);
-    const manifestPath = join(stage, "package.json");
-    let original;
+    let original, source, permissionSha256;
+    const readA = path => useArchiveOverlay ? readArchiveMember(tar, source, path) : readFileSync(join(stage, path));
     if (needsA) {
       const matches = packsFor(packs, packageName);
       assert.equal(matches.length, 1, `Expected one exact A tarball for ${packageName}`);
-      mkdirSync(stage);
-      execFileSync(tar, ["-xf", matches[0], "--strip-components=1", "-C", stage], { windowsHide: true, timeout: 30000 });
-      original = json(manifestPath);
+      [source] = matches;
+      if (!useArchiveOverlay) {
+        mkdirSync(stage);
+        execFileSync(tar, ["-xf", source, "--strip-components=1", "-C", stage], { windowsHide: true, timeout: 30000 });
+      }
+      original = useArchiveOverlay && packageName === name ? harnessA : JSON.parse(readA("package.json"));
       assert.equal(original.name, packageName);
       if (dependencies.includes(packageName)) assert.equal(original.version, harnessA.dependencies?.[packageName], `A Harness pin for ${packageName}`);
       if (packageName === name || components.includes(packageName)) {
         assert.equal(original.dependencies?.[server], candidate[server], `A ${packageName} pin for ${server}`);
       }
-      record(matches[0], original, stage);
+      if (packageName === goal) permissionSha256 = createHash("sha256").update(readA("src/permission-hold.ts")).digest("hex");
+      record(source, original, permissionSha256);
       candidate[packageName] = original.version;
-      if (packageName === server) serverIdentities[original.version] = digestFile(join(stage, "src", "version.ts"));
+      if (packageName === server && (nextPacks || !updateNeeded)) {
+        serverIdentities[original.version] = createHash("sha256").update(readA("src/version.ts")).digest("hex");
+      }
     }
     if (!needsB) continue;
     if (nextPacks) {
@@ -374,21 +445,23 @@ async function runEmbedded(root, npm, packs, options) {
       next[packageName] = manifest.version;
       if (packageName === server) serverIdentities[manifest.version] = digestFile(join(replacement, "src", "version.ts"));
       if (packageName === name || components.includes(packageName)) assert.equal(manifest.dependencies?.[server], next[server], `B ${packageName} pin for ${server}`);
-      if (packageName === goal) digestFile(join(replacement, "src", "permission-hold.ts"));
-      if (updateNeeded && manifest.version !== original?.version) record(replacements[0], manifest, replacement);
+      if (packageName === goal) permissionSha256 = digestFile(join(replacement, "src", "permission-hold.ts"));
+      if (updateNeeded && manifest.version !== original?.version) record(replacements[0], manifest, permissionSha256);
       continue;
     }
     if (!updateNeeded) continue;
     next[packageName] = nextVersion;
     const manifest = { ...original, version: nextVersion, dependencies: { ...original.dependencies }, updateFixture };
+    const updates = new Map();
     if (packageName === server) {
-      const source = join(stage, "src", "version.ts");
-      serverIdentities[original.version] = digestFile(source);
-      const before = readFileSync(source, "utf8");
+      const path = "src/version.ts";
+      const bytes = readA(path);
+      serverIdentities[original.version] = createHash("sha256").update(bytes).digest("hex");
+      const before = bytes.toString("utf8");
       const after = before.replace(JSON.stringify(original.version), JSON.stringify(nextVersion));
       assert.notEqual(after, before, "Server version source did not match the candidate manifest");
-      writeFileSync(source, after);
-      serverIdentities[nextVersion] = digestFile(source);
+      updates.set(path, after);
+      serverIdentities[nextVersion] = createHash("sha256").update(after).digest("hex");
     } else if (packageName !== goal) {
       manifest.dependencies[server] = nextVersion;
     }
@@ -397,19 +470,25 @@ async function runEmbedded(root, npm, packs, options) {
       for (const component of components) {
         manifest.dependencies[component] = nextVersion;
         if (!bundled(harnessA, component)) continue;
-        const file = join(stage, "node_modules", component, "package.json");
-        const inner = json(file);
+        const path = `node_modules/${component}/package.json`;
+        const inner = JSON.parse(readA(path));
         assert.equal(inner.dependencies[server], candidate[server]);
         inner.version = nextVersion;
         inner.dependencies[server] = nextVersion;
-        writeFileSync(file, JSON.stringify(inner));
+        updates.set(path, JSON.stringify(inner));
       }
     }
-    writeFileSync(manifestPath, JSON.stringify(manifest));
-    execFileSync(process.execPath, [npm, "pack", "--quiet", "--ignore-scripts", "--pack-destination", root], {
-      cwd: stage, env: { ...env, npm_config_cache: join(root, "pack-cache") }, windowsHide: true, stdio: "inherit", timeout: 60000,
-    });
-    record(join(root, `${packageName}-${nextVersion}.tgz`), manifest, stage);
+    updates.set("package.json", JSON.stringify(manifest));
+    const destination = join(root, `${packageName}-${nextVersion}.tgz`);
+    if (useArchiveOverlay) {
+      overlayArchive(tar, source, destination, stage, updates);
+    } else {
+      for (const [path, bytes] of updates) writeFileSync(join(stage, path), bytes);
+      execFileSync(process.execPath, [npm, "pack", "--quiet", "--ignore-scripts", "--pack-destination", root], {
+        cwd: stage, env: { ...env, npm_config_cache: join(root, "pack-cache") }, windowsHide: true, stdio: "inherit", timeout: 60000,
+      });
+    }
+    record(destination, manifest, permissionSha256);
   }
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion: piManifest.version,
     candidate, next, serverIdentities, integrity, goalArchives, scenario: stageName, candidateManifest, approvalSha256 }));
@@ -442,7 +521,8 @@ async function runEmbedded(root, npm, packs, options) {
   });
   await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${registry.address().port}`;
-  async function runChild(stage, args, directory, childEnv, timeout) {
+  const windowsPreparation = windows ? { sdkInstallMs: Number(process.env.PI_TEST_EMBEDDED_SDK_INSTALL_MS), registryReadyMs: Math.round(performance.now() - preparationStarted) } : undefined;
+  async function runChild(stage, args, directory, childEnv, timeout, timing) {
     const started = performance.now();
     const child = spawn(process.execPath, args, { cwd: directory, env: childEnv, stdio: "inherit", windowsHide: true });
     let watchdogFired = false;
@@ -468,17 +548,21 @@ async function runEmbedded(root, npm, packs, options) {
       console.log(JSON.stringify({ check: "installed-embedded-child", event: "exit", stage, pid: child.pid,
         code, signal, watchdogFired, elapsedMs: Math.round(performance.now() - started) }));
       assert.ok(!watchdogFired && code === 0, `${stage} ${watchdogFired ? "watchdog expired" : `exited (${code ?? signal})`}`);
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      if (windows) windowsPreparation[timing] = Math.round(performance.now() - started);
+    }
   }
-  let passed = false, activeRpcMs;
+  let passed = false, activeRpcMs, windowsTiming;
   try {
     const installEnv = { ...env, npm_config_registry: baseUrl };
-    await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions], npmRoot, installEnv, 120000);
+    await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions],
+      npmRoot, installEnv, 120000, "installAMs");
     const driver = join(process.cwd(), "test", "installed-embedded.acceptance.mjs");
     const launch = windows ? pi : join(process.cwd(), "node_modules", ".bin", "pi");
     await runChild("Installed Embedded driver", ["--import", import.meta.resolve("tsx"), driver, launch, root, windows ? "windows-embedded" : "ordinary-subagent"],
       project, { ...env, COEXIST_REGISTRY: baseUrl, npm_config_prefer_offline: "false", ...(stageSource && {
-        PI_EMBEDDED_CAPTURE_ATTEMPT: attempt, PI_EMBEDDED_CAPTURE_SOURCE_SHA256: stageSourceSha256 }) }, driverMs);
+        PI_EMBEDDED_CAPTURE_ATTEMPT: attempt, PI_EMBEDDED_CAPTURE_SOURCE_SHA256: stageSourceSha256 }) }, driverMs, "driverMs");
     for (const pkg of hosted ? [name, server, ...externalB] : []) {
       const tarball = artifacts.find(item => item.manifest.name === pkg && item.manifest.version === next[pkg])?.path;
       assert.ok(tarball && fetched.has(tarball), `Pi did not fetch exact B ${pkg} during update`);
@@ -487,6 +571,7 @@ async function runEmbedded(root, npm, packs, options) {
     assert.ok(completed.stage === "done" && completed.verified === true && !completed.firstFailure && !completed.cleanupFailure,
       "Installed Embedded driver did not record a clean pass");
     activeRpcMs = completed.activeRpcMs;
+    windowsTiming = completed.windowsTiming;
     passed = true;
   } finally {
     try {
@@ -508,9 +593,9 @@ async function runEmbedded(root, npm, packs, options) {
       if (windows && evidence) {
         const result = existsSync(report) ? json(report) : { stage: "driver", firstFailure: { stage: "driver" } };
         writeFileSync(join(evidence, `${stageName}.json`), JSON.stringify({ ...result, scenario: stageName, candidate: candidateManifest,
-          verified: passed && result.verified, registryTarballsFetched: [...fetched].sort() }, null, 2), { flag: "wx" });
+          verified: passed && result.verified, registryTarballsFetched: [...fetched].sort(), windowsPreparation }, null, 2), { flag: "wx" });
       }
-      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs });
+      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation, windowsTiming });
       else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
     } catch (error) {
       console.error("Failed to retain installed Embedded evidence:", error.message);

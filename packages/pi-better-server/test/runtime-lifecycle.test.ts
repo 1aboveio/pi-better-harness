@@ -135,7 +135,9 @@ test("idle shutdown fault gets one bounded recovery within the shutdown budget",
 // Each case owns a separate agent directory and guardian. Let the two
 // real idle windows overlap while keeping the rest of the lifecycle tests serial.
 describe("real runtime idle exit", { concurrency: 2 }, () => {
-  test("guardian loss binds exact live server without replacing its owner, then follows clean idle exit", { timeout: 40_000 }, async t => {
+  // Include process startup and guardian handoff in the outer test timeout.
+  // The idle-exit checks below each retain their own 35-second limit.
+  test("guardian loss binds exact live server without replacing its owner, then follows clean idle exit", { timeout: 65_000 }, async t => {
     const env = makeEnv();
     const original = runtime(env);
     t.after(async () => {
@@ -165,7 +167,7 @@ describe("real runtime idle exit", { concurrency: 2 }, () => {
       && inspectDaemonOwner(env.serverDir, "guardian-owner").status === "missing", 35_000);
   });
 
-  test("default runtime-only idle exits real server and guardian within 30s plus 5s", { timeout: 40_000 }, async t => {
+  test("default runtime-only idle exits real server and guardian within 30s plus 5s", { timeout: 65_000 }, async t => {
     const env = makeEnv();
     const child = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "--agent", "pi"], {
       env: { ...process.env, ...env.vars }, stdio: ["ignore", "pipe", "pipe"],

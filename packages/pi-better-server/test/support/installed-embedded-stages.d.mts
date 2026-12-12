@@ -1,3 +1,6 @@
+import type { ChildProcessByStdio } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+
 export const targetedStages: readonly string[];
 export const foregroundReadyMs: number;
 export function attestInstalledPackages(npm: string, generation: Record<string, string>, integrity: Record<string, string>, options?: {
@@ -24,6 +27,10 @@ export function sampleActiveRpc(scenario: string, rpc: (operation: string) => un
 } | undefined>;
 
 type NativeProcess = { ProcessId: number; ParentProcessId?: number; ExecutablePath?: string; CreationDate?: string };
+export function windowsProcessSampler(launch?: (args: string[]) => ChildProcessByStdio<Writable, Readable, null>): {
+  sample(timeout?: number): Promise<NativeProcess[]>;
+  close(): Promise<void>;
+};
 type ObservedOwner = { pid: number; created: string | null; state: "unknown" | "absent" | "alive" | "reused" };
 export function ownedProcessLedger(): {
   remember(owned: NativeProcess[]): void;

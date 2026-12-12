@@ -19,7 +19,10 @@ test("sandbox diagnostics opt-in collects a real user-bash refusal, exports reda
   const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8" });
   const screen = () => tmux("capture-pane", "-t", "test", "-p");
   const key = name => tmux("send-keys", "-t", "test", name);
-  const send = text => { tmux("send-keys", "-t", "test", "-l", text); key("Escape"); key("Enter"); };
+  const send = text => {
+    tmux("send-keys", "-t", "test", "-l", `\x1b[200~${text}\x1b[201~`);
+    key("Enter");
+  };
   const wait = predicate => {
     const deadline = Date.now() + 15000;
     let pane = "";
