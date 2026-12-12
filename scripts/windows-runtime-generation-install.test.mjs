@@ -14,20 +14,29 @@ const npm = process.env.npm_execpath ?? (process.platform === "win32"
   : realpathSync(process.env.PATH.split(delimiter).map(path => join(path, "npm")).find(existsSync)));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 
-test("the hosted Windows completion emitter publishes safe active RPC timing", () => {
+test("the hosted Windows completion emitter publishes only bounded driver and active RPC timing", () => {
   const module = new URL("./fixtures/windows-runtime-generation.mjs", import.meta.url).href;
   const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", `
     import { publishWindowsEmbeddedSummary } from ${JSON.stringify(module)};
-    const summary = { stageName: "full", passed: true, hosted: true, candidateManifest: {},
+    const labels = ["embedded-A", "embedded-B", "embedded-subagent-sibling", "embedded-reclaim", "explicit-direct",
+      "embedded-restricted", "embedded-untrusted-state", "embedded-degraded", "embedded-degraded-explicit-direct"];
+    const foregrounds = Object.fromEntries(labels.map((label, i) => [label, { firstReplyMs: 7 + 2 * i, lifetimeMs: 8 + 2 * i, log: "PRIVATE" }]));
+    foregrounds.PRIVATE = { firstReplyMs: 25, lifetimeMs: 26 };
+    const windowsTiming = { processes: { count: 1, ms: 2, commandLine: "PRIVATE" }, endpoints: { count: 3, ms: 4 },
+      sessionManagerMs: 5, updateMs: 6, foregrounds, updateLog: "PRIVATE" };
+    const summary = { stageName: "full", passed: true, hosted: true, candidateManifest: {}, windowsTiming,
       activeRpcMs: { samples: 12, median: 1.25, max: 27, expected: "C:/PRIVATE/node.exe" } };
     publishWindowsEmbeddedSummary(summary);
     publishWindowsEmbeddedSummary({ ...summary, passed: false });
     publishWindowsEmbeddedSummary({ ...summary, hosted: false });
-    publishWindowsEmbeddedSummary({ ...summary, activeRpcMs: { samples: 12, median: "PRIVATE", max: 27 } });
+    publishWindowsEmbeddedSummary({ ...summary, activeRpcMs: { samples: 12, median: "PRIVATE", max: 27 }, windowsTiming: { ...windowsTiming, updateMs: 3600001 } });
+    publishWindowsEmbeddedSummary({ ...summary, activeRpcMs: undefined, windowsTiming: { ...windowsTiming, foregrounds: {} } });
   `], { encoding: "utf8", timeout: 5000 });
   assert.deepEqual(stdout.split(/\r?\n/).filter(line => line.startsWith("PI_EMBEDDED_RPC\t")),
     ["PI_EMBEDDED_RPC\t12\t1.250\t27.000\tms"]);
-  assert.equal(stdout.split(/\r?\n/).filter(line => line.startsWith("{")).length, 4);
+  assert.deepEqual(stdout.split(/\r?\n/).filter(line => line.startsWith("PI_EMBEDDED_DRIVER_MS\t")),
+    [["PI_EMBEDDED_DRIVER_MS", ...Array.from({ length: 24 }, (_, index) => index + 1)].join("\t")]);
+  assert.equal(stdout.split(/\r?\n/).filter(line => line.startsWith("{")).length, 5);
   assert.doesNotMatch(stdout, /PRIVATE/);
 });
 

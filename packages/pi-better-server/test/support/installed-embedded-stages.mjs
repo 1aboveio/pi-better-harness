@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { dirname, join, relative, sep, win32 } from "node:path";
@@ -93,6 +93,76 @@ export async function sampleActiveRpc(scenario, rpc) {
   }
   timings.sort((a, b) => a - b);
   return { samples: timings.length, median: timings[6], max: timings.at(-1), samplingIntervalMs: 30 };
+}
+
+export function windowsProcessSampler(launch = args => {
+  const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return spawn(powershell, args, { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+}) {
+  let host;
+  const close = async () => {
+    if (!host) return;
+    const { child, closed } = host;
+    host = undefined;
+    child.kill("SIGKILL");
+    await closed;
+  };
+  const start = () => {
+    // Reuse the shell and loaded CIM cmdlet. Each request still enumerates the
+    // current processes, and EOF ends the sampler if the driver exits.
+    const child = launch(["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
+      "while ([Console]::ReadLine() -eq 'sample') { " +
+      "$rows = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate); " +
+      "[Console]::WriteLine((ConvertTo-Json -Compress -InputObject $rows)) }"]);
+    let rejectSample, terminalError;
+    const fail = error => {
+      terminalError ??= error;
+      rejectSample?.(terminalError);
+    };
+    const closed = new Promise(resolve => child.once("close", (code, signal) => {
+      fail(new Error(`Windows process inventory sampler exited (${code ?? signal})`));
+      resolve();
+    }));
+    child.on("error", fail);
+    child.stdin.on("error", fail);
+    child.stdout.on("error", fail);
+    const sample = timeout => new Promise((resolve, reject) => {
+      if (terminalError) return reject(terminalError);
+      const chunks = [];
+      let bytes = 0;
+      const finish = (callback, value) => {
+        clearTimeout(timer);
+        child.stdout.off("data", receive);
+        rejectSample = undefined;
+        callback(value);
+      };
+      const receive = chunk => {
+        bytes += chunk.length;
+        if (bytes > 4 * 1024 * 1024) return fail(new Error("Windows process inventory exceeded 4 MiB"));
+        chunks.push(chunk);
+        if (!chunk.includes(10)) return;
+        try {
+          const rows = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+          assert.ok(Array.isArray(rows), "Windows process inventory must be an array");
+          finish(resolve, rows);
+        } catch (error) { fail(error); }
+      };
+      const timer = setTimeout(() => fail(Object.assign(new Error("Windows process inventory timed out"), { code: "ETIMEDOUT" })), timeout);
+      rejectSample = error => finish(reject, error);
+      child.stdout.on("data", receive);
+      child.stdin.write("sample\n");
+    });
+    return { child, closed, sample };
+  };
+  return {
+    async sample(timeout = 15000) {
+      host ??= start();
+      try { return await host.sample(timeout); }
+      catch (error) { await close(); throw error; }
+    },
+    close,
+  };
 }
 
 export function ownedProcessLedger() {

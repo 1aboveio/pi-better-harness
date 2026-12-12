@@ -259,7 +259,7 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
-export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation }) {
+export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation, windowsTiming }) {
   console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
   if (!hosted || stageName !== "full") return;
   if (windowsPreparation) {
@@ -268,7 +268,21 @@ export function publishWindowsEmbeddedSummary({ stageName, passed, candidateMani
       console.log(`PI_EMBEDDED_PHASE_MS\t${times.join("\t")}`);
     }
   }
-  if (!passed || activeRpcMs?.samples !== 12) return;
+  if (!passed) return;
+  if (windowsTiming) {
+    // Fixed columns shared with the protected collector and Windows launcher.
+    const foregrounds = ["embedded-A", "embedded-B", "embedded-subagent-sibling", "embedded-reclaim", "explicit-direct",
+      "embedded-restricted", "embedded-untrusted-state", "embedded-degraded", "embedded-degraded-explicit-direct"];
+    const times = [windowsTiming.processes?.count, windowsTiming.processes?.ms, windowsTiming.endpoints?.count, windowsTiming.endpoints?.ms,
+      windowsTiming.sessionManagerMs, windowsTiming.updateMs, ...foregrounds.flatMap(label => {
+        const timing = windowsTiming.foregrounds?.[label];
+        return [timing?.firstReplyMs, timing?.lifetimeMs];
+      })];
+    if (times.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 3_600_000)) {
+      console.log(`PI_EMBEDDED_DRIVER_MS\t${times.join("\t")}`);
+    }
+  }
+  if (activeRpcMs?.samples !== 12) return;
   const { median, max } = activeRpcMs;
   if (Number.isFinite(median) && Number.isFinite(max) && median >= 0 && max >= median && max < 1e12) {
     console.log(`PI_EMBEDDED_RPC\t12\t${median.toFixed(3)}\t${max.toFixed(3)}\tms`);
@@ -518,7 +532,7 @@ async function runEmbedded(root, npm, packs, options) {
       if (windows) windowsPreparation[timing] = Math.round(performance.now() - started);
     }
   }
-  let passed = false, activeRpcMs;
+  let passed = false, activeRpcMs, windowsTiming;
   try {
     const installEnv = { ...env, npm_config_registry: baseUrl };
     await runChild("Generation A reification", [npm, "install", "--save-exact", `${name}@${candidate[name]}`, ...npmOptions],
@@ -536,6 +550,7 @@ async function runEmbedded(root, npm, packs, options) {
     assert.ok(completed.stage === "done" && completed.verified === true && !completed.firstFailure && !completed.cleanupFailure,
       "Installed Embedded driver did not record a clean pass");
     activeRpcMs = completed.activeRpcMs;
+    windowsTiming = completed.windowsTiming;
     passed = true;
   } finally {
     try {
@@ -559,7 +574,7 @@ async function runEmbedded(root, npm, packs, options) {
         writeFileSync(join(evidence, `${stageName}.json`), JSON.stringify({ ...result, scenario: stageName, candidate: candidateManifest,
           verified: passed && result.verified, registryTarballsFetched: [...fetched].sort(), windowsPreparation }, null, 2), { flag: "wx" });
       }
-      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation });
+      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation, windowsTiming });
       else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
     } catch (error) {
       console.error("Failed to retain installed Embedded evidence:", error.message);

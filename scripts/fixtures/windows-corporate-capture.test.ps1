@@ -72,16 +72,22 @@ try {
     $module = [Uri]::new((Join-Path $PSScriptRoot 'windows-runtime-generation.mjs')).AbsoluteUri
     $completion = @"
 import { publishWindowsEmbeddedSummary } from '$module';
+const foregrounds = Object.fromEntries(['embedded-A', 'embedded-B', 'embedded-subagent-sibling', 'embedded-reclaim', 'explicit-direct',
+    'embedded-restricted', 'embedded-untrusted-state', 'embedded-degraded', 'embedded-degraded-explicit-direct']
+    .map((name, i) => [name, { firstReplyMs: 7 + 2 * i, lifetimeMs: 8 + 2 * i, private: 'PRIVATE_PATH' }]));
 publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, candidateManifest: {},
     windowsPreparation: { sdkInstallMs: 100, registryReadyMs: 200, installAMs: 300, driverMs: 400, ignored: 'PRIVATE_PATH' },
+    windowsTiming: { processes: { count: 1, ms: 2 }, endpoints: { count: 3, ms: 4 }, sessionManagerMs: 5, updateMs: 6, foregrounds },
     activeRpcMs: { samples: 12, median: 1.25, max: 27, unrelated: 'PRIVATE_PATH' } });
 "@
     $emitted = & node --input-type=module -e $completion
     if ($LASTEXITCODE -ne 0) { throw 'Hosted completion emitter failed.' }
+    $driver = "PI_EMBEDDED_DRIVER_MS`t" + ((1..24) -join "`t")
     $raw = "PI_EMBEDDED_FAILURE`tobserve-and-stop-from-B`tERR_ASSERTION`tinstalled-embedded.acceptance.mjs:123:4`n$line`n" +
         "PI_EMBEDDED_RESULT`tworker-readiness`t12345678-0000-4000-8000-000000000001`t$('a' * 64)`tworker-ready`n" +
         "$invalidLine`n$line`tunexpected`n" + ("$maxLine`n" * 9) +
         "PI_EMBEDDED_PHASE_MS`t1`t2`t3`t4`tPRIVATE_PATH`n" +
+        "$driver`tPRIVATE_PATH`n" + ($driver -replace "`t24$", "`t3600001") + "`n" +
         "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms`tPRIVATE_PATH`n" + ($emitted -join "`n") + "`n$line"
     [IO.File]::WriteAllText((Join-Path $ordinary.FullName 'diagnostic.json'), $maxActual)
     $live = Join-Path $private.FullName 'embedded-timeline-live.tsv'
@@ -106,6 +112,8 @@ publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, c
     }
     $summary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($live)
     if ([WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($live) -cne "PI_EMBEDDED_PHASE_MS`t100`t200`t300`t400") { throw 'Hosted phase durations did not match.' }
+    if ([WindowsCorporateCapture]::ReadEmbeddedDriverSummary($live) -cne $driver -or
+        @(Select-String -LiteralPath $live -SimpleMatch 'PI_EMBEDDED_DRIVER_MS').Count -ne 1) { throw 'Hosted driver durations did not match.' }
     if ($summary -cne "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms" -or
         [IO.File]::ReadAllText($live) -match 'PI_EMBEDDED_IDENTITY|PRIVATE_PATH' -or
         [IO.File]::ReadAllText($protectedPath).Contains('PI_EMBEDDED_RPC')) { throw 'Hosted timing readback was missing or exposed private data.' }

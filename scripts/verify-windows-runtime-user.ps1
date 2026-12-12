@@ -339,6 +339,14 @@ try {
                 $ms = $phases.Split("`t")
                 Write-Host "Windows Embedded timings (ms): SDK install=$($ms[1]), registry preparation=$($ms[2]), install A=$($ms[3]), lifecycle=$($ms[4])"
             }
+            $driver = [WindowsCorporateCapture]::ReadEmbeddedDriverSummary($timeline)
+            if ($driver) {
+                $ms = $driver.Split("`t")
+                Write-Host "Windows Embedded driver (ms): process inventory=$($ms[2]) ($($ms[1]) queries), endpoint inventory=$($ms[4]) ($($ms[3]) queries), SessionManager import=$($ms[5]), update=$($ms[6])"
+                $labels = @('A', 'B', 'sibling', 'reclaim', 'direct', 'restricted', 'ACL refusal', 'degraded', 'degraded Direct')
+                $times = for ($i = 0; $i -lt $labels.Count; $i++) { "$($labels[$i])=$($ms[7 + 2 * $i])/$($ms[8 + 2 * $i])" }
+                Write-Host "Windows Embedded foregrounds (first reply/lifetime ms): $($times -join ', ')"
+            }
             if ($acceptanceFailed) {
                 $failureFile = Join-Path $embeddedEvidence 'embedded-stage.tsv'
                 if (Test-Path -LiteralPath $failureFile) {
