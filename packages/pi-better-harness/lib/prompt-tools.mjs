@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { Type } from "@sinclair/typebox";
+import { Type } from "@earendil-works/pi-ai";
 import { loadedBlock } from "./prompt-manager.mjs";
 import { webUiEnabled } from "./web-ui-flag.mjs";
 import { readFile, writeFile } from "node:fs/promises";
