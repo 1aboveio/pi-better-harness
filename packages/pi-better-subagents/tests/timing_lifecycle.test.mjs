@@ -3,8 +3,8 @@
  * with a wrap-up steer and grace, hard ceiling, and the stuck (no-progress) wake.
  *
  * Real child processes come from a PATH-injected fake `pi` binary (no model
- * calls); only setInterval is mocked, so the 15 s health tick is driven by
- * hand while Date stays real. Deadlines use fractional minutes (0.001 min =
+ * calls); setInterval is mocked so the 15 s health tick is driven by hand.
+ * Date stays real except during explicitly timed health ticks. Deadlines use fractional minutes (0.001 min =
  * 60 ms). The pi host packages are stubbed at the module boundary; no
  * first-party module is mocked.
  *
@@ -134,9 +134,11 @@ async function waitFor(fn, { timeoutMs = 5000, intervalMs = 20 } = {}) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const settle = () => new Promise((r) => setImmediate(r));
 
-async function tick() {
+async function tick(now) {
     for (const { recipient, failSend } of recipients) if (failSend) await recipient.failure(Boolean(failSend()));
-    mock.timers.tick(HEALTH_TICK_MS);
+    const date = now === undefined ? undefined : mock.method(Date, "now", () => now);
+    try { mock.timers.tick(HEALTH_TICK_MS); }
+    finally { date?.mock.restore(); }
     await settle();
     await sleep(100);
 }
@@ -747,25 +749,30 @@ describe("harness timing: stuck wake", () => {
                 const research = await spawnRun(h, { name: "research", deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.005 });
                 const looping = await spawnRun(h, { name: "looping", deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.005 });
                 // As a real child logs it: the assistant turn that asks for the call, the call, its result.
-                const call = (id, callId, args) => [
-                    { type: "message_end", message: { role: "assistant", timestamp: Date.now(), content: [] } },
+                const call = (callId, args, at) => [
+                    { type: "message_end", message: { role: "assistant", timestamp: at, content: [] } },
                     { type: "tool_execution_start", toolCallId: callId, toolName: "read", args },
-                    { type: "message_end", message: { role: "toolResult", toolCallId: callId, toolName: "read", isError: false, timestamp: Date.now(), content: [] } },
+                    { type: "message_end", message: { role: "toolResult", toolCallId: callId, toolName: "read", isError: false, timestamp: at, content: [] } },
                 ];
-                // 300 ms window, a call every ~70 ms, for ~700 ms: margin for a slow event loop either way.
+                // Keep each distinct result 70 ms old at the health check even if the host stalls.
+                const start = Date.now();
+                const callIntervalMs = 70;
                 for (let i = 0; i < 10; i++) {
-                    appendEvents(research.id, call(research.id, `r${i}`, { path: `src/file-${i}.ts` }));
+                    const at = start + i * callIntervalMs;
+                    appendEvents(research.id, call(`r${i}`, { path: `src/file-${i}.ts` }, at));
                     // Same read every time; null optional fields are the same call (#336).
-                    appendEvents(looping.id, call(looping.id, `l${i}`, i % 2 ? { path: "README.md", offset: null } : { path: "README.md" }));
-                    await sleep(70);
-                    await tick();
+                    appendEvents(looping.id, call(`l${i}`, i % 2 ? { path: "README.md", offset: null } : { path: "README.md" }, at));
+                    await tick(at + callIntervalMs);
                 }
                 await waitFor(() => wakes(h, "stuck").length >= 1);
                 const stuck = wakes(h, "stuck");
-                assert.equal(stuck.length, 1);
+                assert.equal(stuck.length, 1, `expected one stuck wake, got ${JSON.stringify(stuck.map(({ message }) => message.details?.urgentEventId))}`);
                 assert.match(stuck[0].message.content, new RegExp(looping.id));
                 assert.match(stuck[0].message.content, /only repeated earlier calls/);
                 assert.equal(stuck.filter((w) => w.message.content.includes(research.id)).length, 0, "distinct reads are progress");
+                const researchTiming = readMeta(research.id).timing;
+                assert.equal(researchTiming.pendingWakes?.length ?? 0, 0, "no research wake awaiting delivery");
+                assert.equal(researchTiming.stuckWakeSentAt, undefined, "no research wake acknowledged");
                 await reap(research);
                 await reap(looping);
             } finally { await h.shutdown(); }
