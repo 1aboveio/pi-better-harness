@@ -939,8 +939,7 @@ jobs:
           check server-tests "$SERVER_RESULT" "$SERVER_AREA"
           exit "$fail"
 
-  # Keep the sandbox proofs within three macOS jobs so the longest suites can
-  # start in the same wave on the standard macOS runner allocation.
+  # Run functional proofs on isolated runners alongside resource measurements.
   macos-lifecycle:
     name: macos-sandbox (lifecycle)
     needs: changes
@@ -955,9 +954,36 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
-      - name: Save continuation Node
-        run: echo "CI_SUBAGENT_HOST_NODE_DIR=$(dirname "$(command -v node)")" >> "$GITHUB_ENV"
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
+        timeout-minutes: 3
+      - name: Require the macOS Seatbelt backend
+        run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
+      - name: Prove lifecycle, cancellation and crash recovery
+        working-directory: packages/pi-better-server
+        run: |
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=3 \
+            test/runtime-lifecycle.test.ts test/daemon-owner.test.ts \
+            test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
+
+  macos-subagent:
+    name: macos-sandbox (subagent ${{ matrix.suite }})
+    needs: changes
+    if: needs.changes.outputs.sandbox == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [continuation, launch-2, launch-1]
+    env:
+      # Turns "no backend, so skip" into a hard failure on a lane whose whole
+      # point is that backend.
+      PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -967,86 +993,61 @@ jobs:
         timeout-minutes: 3
       - name: Require the macOS Seatbelt backend
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
-      - name: Prove lifecycle, cancellation, crash recovery and SDK continuation
-        env:
-          CI_CONTINUATION_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
-        run: |
-          # The idle cases already use separate runtime roots. Their real idle
-          # deadlines can run while the remaining lifecycle cases make progress.
-          (
-            cd packages/pi-better-server
-            idle='^real runtime idle exit( |$)'
-            node --import tsx --import ../../scripts/isolate-registry.mjs --test \
-              --test-name-pattern="$idle" test/runtime-lifecycle.test.ts &
-            idle_tests=$!
-            node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=2 \
-              --test-skip-pattern="$idle" \
-              test/runtime-lifecycle.test.ts test/daemon-owner.test.ts \
-              test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts &
-            active_tests=$!
-            status=0
-            wait "$idle_tests" || status=$?
-            wait "$active_tests" || status=$?
-            exit "$status"
-          ) &
-          lifecycle_tests=$!
-          (
-            export PATH="$CI_SUBAGENT_HOST_NODE_DIR:$PATH"
-            # The lifecycle owner test runs a child with a zero file-size limit.
-            export NODE_COMPILE_CACHE="$CI_CONTINUATION_COMPILE_CACHE"
-            test_file=packages/pi-better-subagents/tests/continuation.test.mjs
-            saved_recipes='^continuation across sessions and saved recipes( |$)'
-            node --import tsx --import ./scripts/isolate-registry.mjs --test \
-              --test-skip-pattern="sandbox tool loading and use permissions|$saved_recipes" \
-              "$test_file" &
-            completed=$!
-            node --import tsx --import ./scripts/isolate-registry.mjs --test \
-              --test-name-pattern="$saved_recipes" "$test_file" &
-            recipes=$!
-            status=0
-            wait "$completed" || status=$?
-            wait "$recipes" || status=$?
-            exit "$status"
-          ) &
-          continuation_tests=$!
-          status=0
-          wait "$lifecycle_tests" || status=$?
-          wait "$continuation_tests" || status=$?
-          exit "$status"
-
-  macos-subagent:
-    name: macos-sandbox (subagent launch and recovery)
-    needs: changes
-    if: needs.changes.outputs.sandbox == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 10
-    env:
-      # Turns "no backend, so skip" into a hard failure on a lane whose whole
-      # point is that backend.
-      PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
+        id: host-node24
+        with:
+          node-version: 24
+      - name: Accept checkout recovery and SDK tool permissions under macOS Seatbelt
+        if: matrix.suite == 'launch-2'
+        run: |
+          # Both suites own their fixture directories and run in separate processes.
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            packages/pi-better-subagents/tests/isolated-workspace.test.mjs &
+          checkout=$!
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-name-pattern='sandbox tool loading and use permissions' \
+            packages/pi-better-subagents/tests/continuation.test.mjs &
+          permissions=$!
+          status=0
+          wait "$checkout" || status=$?
+          wait "$permissions" || status=$?
+          exit "$status"
+      - name: Prove completed-subagent continuation in a real SDK worker
+        if: matrix.suite == 'continuation'
+        run: |
+          # Each process creates its own runtime, registry, and workspace.
+          test_file=packages/pi-better-subagents/tests/continuation.test.mjs
+          saved_recipes='^continuation across sessions and saved recipes( |$)'
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-skip-pattern="sandbox tool loading and use permissions|$saved_recipes" \
+            "$test_file" &
+          first=$!
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-name-pattern="$saved_recipes" "$test_file" &
+          second=$!
+          status=0
+          wait "$first" || status=$?
+          wait "$second" || status=$?
+          exit "$status"
+      - name: Select pinned Node for managed launch tests
+        id: launch-node
+        if: ${{ !cancelled() && startsWith(matrix.suite, 'launch-') && steps.host-node24.outcome == 'success' && (success() || matrix.suite == 'launch-2') }}
+        uses: actions/setup-node@v4
         with:
           node-version: 24.14.1
-          cache: npm
-      - name: Install dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
-        timeout-minutes: 3
-      - name: Require the macOS Seatbelt backend
-        run: |
-          node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
-          echo "NODE_COMPILE_CACHE=$RUNNER_TEMP/node-compile-cache" >> "$GITHUB_ENV"
-      - name: Prove registered SDK launch survives restart and crash recovery
-        id: restart
-        working-directory: packages/pi-better-server
-        run: |
-          # Keep SDK catalog and worker startup off the other recovery fixtures' CPU budget.
-          node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-launch.test.ts
       - name: Prove subagent launch and bootstrap ownership on Node 24
-        if: ${{ !cancelled() && (steps.restart.outcome == 'success' || steps.restart.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.launch-node.outcome == 'success' }}
         working-directory: packages/pi-better-server
-        run: bash ../pi-better-subagents/tests/ci-sandbox-launch.sh 1 3 test/runtime-subagent-launch.test.ts
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          shard=${SUITE#launch-}
+          if [[ "$shard" == 1 ]]; then
+            node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-launch.test.ts
+            bash ../pi-better-subagents/tests/ci-sandbox-launch.sh 1 2 test/runtime-subagent-launch.test.ts
+          else
+            bash ../pi-better-subagents/tests/ci-sandbox-launch.sh 2 2
+          fi
 
   macos-confined-packages:
     name: macos-sandbox (confined packages)
@@ -1060,16 +1061,6 @@ jobs:
       PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Save host Node for checkout recovery and tool permissions
-        run: echo "CI_SUBAGENT_HOST_NODE_DIR=$(dirname "$(command -v node)")" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24.14.1
-      - name: Save managed launch Node
-        run: echo "CI_SUBAGENT_LAUNCH_NODE_DIR=$(dirname "$(command -v node)")" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -1092,48 +1083,21 @@ jobs:
           name: sandbox-golden-macos
           path: ${{ runner.temp }}/sandbox-golden-macos
           if-no-files-found: error
-      - name: Run sandbox package confinement, managed launch and checkout recovery suites
-        env:
-          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
+      - name: Run sandbox package confinement suites
         run: |
           set -euo pipefail
-          # Finish syncing generated sandbox sources before any consumers start.
+          npm test -w packages/sandbox-core
+          npm test -w packages/task-sandbox
+          npm run sync:task-sandbox
+          # Complete generated-file writes before either consumer starts.
           npm run pretest -w packages/pi-better-sandbox
-          launch_path="$CI_SUBAGENT_LAUNCH_NODE_DIR:$PATH"
-          host_path="$CI_SUBAGENT_HOST_NODE_DIR:$PATH"
-          (
-            cd packages/pi-better-server
-            PATH="$launch_path" bash ../pi-better-subagents/tests/ci-sandbox-launch.sh 2 2
-          ) &
-          launch=$!
-          (
-            export PATH="$host_path"
-            status=0
-            node --import tsx --import ./scripts/isolate-registry.mjs --test \
-              --test-name-pattern='sandbox tool loading and use permissions' \
-              packages/pi-better-subagents/tests/continuation.test.mjs || status=$?
-            node --import tsx --import ./scripts/isolate-registry.mjs --test \
-              packages/pi-better-subagents/tests/isolated-workspace.test.mjs || status=$?
-            exit "$status"
-          ) &
-          host_tests=$!
-          (
-            npm test -w packages/sandbox-core
-            npm test -w packages/task-sandbox
-            node --import tsx --test packages/pi-better-subagents/tests/task_runtime.test.mjs &
-            task_runtime=$!
-            npm --ignore-scripts test -w packages/pi-better-sandbox &
-            sandbox_extension=$!
-            status=0
-            wait "$task_runtime" || status=$?
-            wait "$sandbox_extension" || status=$?
-            exit "$status"
-          ) &
-          package_tests=$!
+          node --import tsx --test packages/pi-better-subagents/tests/task_runtime.test.mjs &
+          task_runtime=$!
+          npm --ignore-scripts test -w packages/pi-better-sandbox &
+          sandbox_extension=$!
           status=0
-          wait "$launch" || status=$?
-          wait "$host_tests" || status=$?
-          wait "$package_tests" || status=$?
+          wait "$task_runtime" || status=$?
+          wait "$sandbox_extension" || status=$?
           exit "$status"
       - name: Run local background-task confinement checks
         run: npm run test:sandbox -w packages/pi-better-background-tasks
