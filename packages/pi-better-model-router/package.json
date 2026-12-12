@@ -46,6 +46,9 @@
   "dependencies": {
     "pi-ollama-cloud": "0.13.1"
   },
+  "devDependencies": {
+    "@sinclair/typebox": "0.34.52"
+  },
   "bundleDependencies": [
     "pi-ollama-cloud"
   ]
