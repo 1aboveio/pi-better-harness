@@ -16,7 +16,6 @@ it.skipIf(!hasTmux)("hands off a private SSH login automatically and runs separa
     ...process.env, TMUX: "", TMUX_TMPDIR: root, TERM: "xterm-256color",
     PATH: `${root}:${process.env.PATH}`, PI_CODING_AGENT_DIR: join(root, "agent"),
     PI_OFFLINE: "1", PI_FIXTURE_ROOT: root,
-
   };
   for (const name of ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) {
     delete (env as NodeJS.ProcessEnv)[name];
@@ -122,6 +121,10 @@ PS1='target-fixture> '
     writeFileSync(join(root, "hostname"), "#!/bin/sh\nprintf 'selected.example\\n'\n", { mode: 0o700 });
     writeFileSync(join(root, "id"), String.raw`#!/bin/sh
 echo identity >> "$PI_FIXTURE_ROOT/identity-calls"
+if [ -f "$PI_FIXTURE_ROOT/change-account" ]; then
+  printf 'other-account\n'
+  exit 0
+fi
 printf '%s\n' "$FIXTURE_ACCOUNT"
 `, { mode: 0o700 });
     writeFileSync(join(root, "df"), String.raw`#!/bin/sh
@@ -146,11 +149,17 @@ export default function(pi) {
     try {
       const params = JSON.parse(args);
       const rows = () => globalThis[Symbol.for('pi-better-harness.navigator.state')].mainListRows;
-      const { foreign, ...input } = params;
+      const { foreign, attemptReattach, ...input } = params;
       const scope = foreign === 'workspace' ? { ...ctx, cwd: ctx.cwd + '/foreign' } : foreign === 'session' ? {
         ...ctx, sessionManager: { getSessionId: () => 'foreign-session' },
       } : ctx;
-      const result = input.action === 'rows' ? rows() : await tool.execute('fixture', input, undefined, undefined, scope);
+      const pending = input.action === 'rows' ? rows() : tool.execute('fixture', input, undefined, undefined, scope);
+      if (attemptReattach) {
+        const reattach = await tool.execute('reattach', {action: 'terminal', session_id: input.session_id}, undefined, undefined, scope)
+          .then(() => 'unexpected reattach', error => error.message);
+        writeFileSync(${JSON.stringify(join(root, "reattach-result"))}, reattach);
+      }
+      const result = await pending;
       writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify(result));
     } catch (error) { writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({error: error.message})); }
   }});
@@ -177,10 +186,13 @@ export default function(pi) {
     await expectResult(/Use only the session ID/);
     line(`/fixture-ssh ${JSON.stringify({ action: "command", session_id: id })}`);
     await expectResult(/Unsupported managed SSH action/);
-    line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: id })}`);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: id, attemptReattach: true })}`);
     await see(/Run read-only SSH diagnostic/);
+    const reattachResult = join(root, "reattach-result");
+    await expect.poll(() => existsSync(reattachResult) && readFileSync(reattachResult, "utf8")).toMatch(/interaction is in progress|busy/);
     key("Down", "Enter");
     await expectResult(/SSH diagnostic declined/);
+    expect(existsSync(diskCalls)).toBe(false);
     await diagnostic("identity", id, /selected\.example\\nbuildbot\$/);
     await diagnostic("disk", id, /fixture 100 20 80/);
     expect(readFileSync(diskCalls, "utf8")).toBe("buildbot$\n");
@@ -210,6 +222,23 @@ export default function(pi) {
 
     key("Escape", "Escape");
 
+    await start("build.example");
+    detach("F12");
+    await see(/Verify selected SSH host/);
+    key("Enter");
+    await see(/Use buildbot\$@selected\.example/);
+    key("Enter");
+    const changedId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
+    const changedAccount = join(root, "change-account");
+    writeFileSync(changedAccount, "");
+    const diskBeforeChange = readFileSync(diskCalls, "utf8");
+    line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: changedId })}`);
+    await see(/Run read-only SSH diagnostic/);
+    key("Enter");
+    await expectResult(/SSH outcome unknown. No diagnostic was retried/);
+    await expect.poll(() => sshSockets().length).toBe(0);
+    expect(readFileSync(diskCalls, "utf8")).toBe(diskBeforeChange);
+    rmSync(changedAccount);
 
     await start("build.example");
     detach("F12");
