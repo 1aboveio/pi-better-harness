@@ -111,8 +111,16 @@ test("the ci gate does not read the resource measurement", () => {
 const macGreen = {
   AFFECTED: "true",
   LIFECYCLE_RESULT: "success",
-  SUBAGENT_RESULT: "success",
   PACKAGES_RESULT: "success",
+  RUNTIME_RESULT: "success",
+  RUNTIME_SANDBOX: "success",
+  RUNTIME_RESOURCES_FAILED: "false",
+  STANDALONE_RESULT: "success",
+  STANDALONE_SANDBOX: "success",
+  STANDALONE_RESOURCES_FAILED: "false",
+  READS_RESULT: "success",
+  READS_SANDBOX: "success",
+  READS_RESOURCES_FAILED: "false",
 };
 
 test("macos-sandbox passes when every sandbox job succeeded", () => {
@@ -122,21 +130,66 @@ test("macos-sandbox passes when every sandbox job succeeded", () => {
 test("macos-sandbox passes when no sandbox path changed", () => {
   assert.equal(
     exitCode(macGate, {
+      ...macGreen,
       AFFECTED: "false",
       LIFECYCLE_RESULT: "skipped",
-      SUBAGENT_RESULT: "skipped",
       PACKAGES_RESULT: "skipped",
+      RUNTIME_RESULT: "skipped",
+      RUNTIME_SANDBOX: "",
+      STANDALONE_RESULT: "skipped",
+      STANDALONE_SANDBOX: "",
+      READS_RESULT: "skipped",
+      READS_SANDBOX: "",
     }),
     0,
   );
 });
 
 test("macos-sandbox fails when any sandbox job failed", () => {
-  for (const name of ["LIFECYCLE_RESULT", "SUBAGENT_RESULT", "PACKAGES_RESULT"]) {
+  for (const name of ["LIFECYCLE_RESULT", "PACKAGES_RESULT"]) {
     assert.equal(exitCode(macGate, { ...macGreen, [name]: "failure" }), 1, name);
   }
 });
 
+test("macos-sandbox accepts completed sandbox proofs despite advisory resource failures", () => {
+  assert.equal(exitCode(macGate, {
+    ...macGreen,
+    RUNTIME_RESULT: "failure",
+    RUNTIME_RESOURCES_FAILED: "true",
+    STANDALONE_RESULT: "failure",
+    STANDALONE_RESOURCES_FAILED: "true",
+    READS_RESULT: "failure",
+    READS_RESOURCES_FAILED: "true",
+  }), 0);
+});
+
+test("macos-sandbox rejects failed, skipped or missing proofs in a combined job", () => {
+  for (const group of ["RUNTIME", "STANDALONE", "READS"]) {
+    for (const outcome of ["failure", "skipped", ""]) {
+      assert.equal(exitCode(macGate, {
+        ...macGreen,
+        [`${group}_RESULT`]: "failure",
+        [`${group}_SANDBOX`]: outcome,
+        [`${group}_RESOURCES_FAILED`]: "true",
+      }), 1, `${group}: ${outcome}`);
+    }
+  }
+});
+
+test("macos-sandbox rejects a cancelled combined job even after its proof passed", () => {
+  assert.equal(exitCode(macGate, {
+    ...macGreen,
+    RUNTIME_RESULT: "cancelled",
+    RUNTIME_RESOURCES_FAILED: "true",
+  }), 1);
+});
+
+test("macos-sandbox rejects a combined job failure without a resource phase failure", () => {
+  assert.equal(exitCode(macGate, { ...macGreen, RUNTIME_RESULT: "failure" }), 1);
+});
+
 test("macos-sandbox fails when a sandbox job skipped although its paths changed", () => {
-  assert.equal(exitCode(macGate, { ...macGreen, PACKAGES_RESULT: "skipped" }), 1);
+  for (const name of ["PACKAGES_RESULT", "RUNTIME_RESULT", "STANDALONE_RESULT", "READS_RESULT"]) {
+    assert.equal(exitCode(macGate, { ...macGreen, [name]: "skipped" }), 1, name);
+  }
 });

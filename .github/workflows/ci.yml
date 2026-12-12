@@ -96,7 +96,8 @@ jobs:
       - name: Select the lanes this change needs
         id: areas
         run: node scripts/ci-changed-areas.mjs
-  # Keep timing measurements on separate VMs from other tests.
+  # On macOS, the combined lanes below own these measurements when sandbox
+  # checks are also selected. Resource-only changes keep their own jobs.
   shared-read-resources:
     name: shared-read-resources (${{ matrix.os }}, ${{ matrix.group }})
     needs: changes
@@ -106,49 +107,62 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: ${{ fromJSON(needs.changes.outputs.sandbox == 'true' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
         group: [runtime, standalone, reads]
+    env:
+      RESOURCE_GROUP: ${{ matrix.group }}
+      RESOURCE_OS: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - &resource-node
+        uses: actions/setup-node@v4
         with:
           node-version: 24.14.1
       # A full npm cache restore can stall these jobs. Install the same locked
       # dependencies directly from the registry before starting measurements.
-      - name: Install locked dependencies
+      - &resource-install
+        name: Install locked dependencies
         run: npm ci --no-audit --no-fund --update-notifier=false
         timeout-minutes: 3
         id: install
-      - name: Export pinned private runtime Node
+      - &resource-private-node
+        name: Export pinned private runtime Node
+        if: needs.changes.outputs.resources == 'true'
         run: node -e 'require("node:fs").appendFileSync(process.env.GITHUB_ENV, "PI_TEST_PRIVATE_RUNTIME_NODE=" + process.execPath + "\n")'
-      - name: Measure the complete managed runtime
-        if: ${{ matrix.group == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
+      - &resource-runtime
+        name: Measure the complete managed runtime
+        if: ${{ needs.changes.outputs.resources == 'true' && env.RESOURCE_GROUP == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
         env:
           PI_FULL_RUNTIME_REPORT: ${{ runner.temp }}/full-runtime-resources.json
         run: node --import tsx packages/pi-better-server/scripts/measure-full-runtime.mjs
-      - name: Qualify packed standalone domains and cached offline restart
-        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
+      - &resource-standalone
+        name: Qualify packed standalone domains and cached offline restart
+        if: ${{ needs.changes.outputs.resources == 'true' && env.RESOURCE_GROUP == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-standalone.test.ts
-      - name: Runtime Doctor on POSIX
-        if: ${{ matrix.group == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
+      - &resource-doctor
+        name: Runtime Doctor on POSIX
+        if: ${{ needs.changes.outputs.resources == 'true' && env.RESOURCE_GROUP == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
         run: |
           npm run build:doctor -w pi-better-server
           node --import tsx --test packages/pi-better-server/test/runtime-doctor.test.ts packages/pi-better-harness/test/runtime-doctor-cli.test.ts
-      - name: Prove real socket recipient backpressure recovery
-        if: ${{ matrix.group == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
+      - &resource-backpressure
+        name: Prove real socket recipient backpressure recovery
+        if: ${{ needs.changes.outputs.resources == 'true' && env.RESOURCE_GROUP == 'runtime' && !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-server
         run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-assignment-slow-socket.test.ts
-      - name: Measure real Pi and Server shared reads
-        if: ${{ matrix.group == 'reads' && !cancelled() && steps.install.outcome == 'success' }}
+      - &resource-reads
+        name: Measure real Pi and Server shared reads
+        if: ${{ needs.changes.outputs.resources == 'true' && env.RESOURCE_GROUP == 'reads' && !cancelled() && steps.install.outcome == 'success' }}
         env:
           PI_SHARED_READ_REPORT: ${{ runner.temp }}/shared-read-resources.json
         run: node packages/pi-better-server/scripts/measure-shared-reads.mjs
-      - name: Upload resource measurements
-        if: always()
+      - &resource-upload
+        name: Upload resource measurements
+        if: always() && needs.changes.outputs.resources == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: shared-read-resources-${{ matrix.os }}-${{ matrix.group }}
+          name: shared-read-resources-${{ env.RESOURCE_OS || 'macos-latest' }}-${{ env.RESOURCE_GROUP }}
           path: |
             ${{ runner.temp }}/shared-read-resources.json
             ${{ runner.temp }}/full-runtime-resources.json
@@ -939,9 +953,10 @@ jobs:
           check server-tests "$SERVER_RESULT" "$SERVER_AREA"
           exit "$fail"
 
-  # Run functional proofs on isolated runners alongside resource measurements.
+  # Use five macOS runners when both areas are selected. Keep suites on each
+  # runner sequential, including when an earlier suite failed.
   macos-lifecycle:
-    name: macos-sandbox (lifecycle)
+    name: macos-sandbox (lifecycle and SDK permissions)
     needs: changes
     if: needs.changes.outputs.sandbox == 'true'
     runs-on: macos-latest
@@ -960,6 +975,7 @@ jobs:
         run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
         timeout-minutes: 3
       - name: Require the macOS Seatbelt backend
+        id: seatbelt
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - name: Prove lifecycle, cancellation and crash recovery
         working-directory: packages/pi-better-server
@@ -968,37 +984,14 @@ jobs:
             test/runtime-lifecycle.test.ts test/daemon-owner.test.ts \
             test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
 
-  macos-subagent:
-    name: macos-sandbox (subagent ${{ matrix.suite }})
-    needs: changes
-    if: needs.changes.outputs.sandbox == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [continuation, launch-2, launch-1]
-    env:
-      # Turns "no backend, so skip" into a hard failure on a lane whose whole
-      # point is that backend.
-      PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
-        timeout-minutes: 3
-      - name: Require the macOS Seatbelt backend
-        run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
-      - uses: actions/setup-node@v4
+      - &macos-host-node24
+        uses: actions/setup-node@v4
         id: host-node24
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
         with:
           node-version: 24
       - name: Accept checkout recovery and SDK tool permissions under macOS Seatbelt
-        if: matrix.suite == 'launch-2'
+        if: ${{ !cancelled() && steps.host-node24.outcome == 'success' }}
         run: |
           # Both suites own their fixture directories and run in separate processes.
           node --import tsx --import ./scripts/isolate-registry.mjs --test \
@@ -1012,31 +1005,44 @@ jobs:
           wait "$checkout" || status=$?
           wait "$permissions" || status=$?
           exit "$status"
-      - name: Prove completed-subagent continuation in a real SDK worker
-        if: matrix.suite == 'continuation'
-        run: |
-          # Each process creates its own runtime, registry, and workspace.
-          test_file=packages/pi-better-subagents/tests/continuation.test.mjs
-          saved_recipes='^continuation across sessions and saved recipes( |$)'
-          node --import tsx --import ./scripts/isolate-registry.mjs --test \
-            --test-skip-pattern="sandbox tool loading and use permissions|$saved_recipes" \
-            "$test_file" &
-          first=$!
-          node --import tsx --import ./scripts/isolate-registry.mjs --test \
-            --test-name-pattern="$saved_recipes" "$test_file" &
-          second=$!
-          status=0
-          wait "$first" || status=$?
-          wait "$second" || status=$?
-          exit "$status"
-      - name: Select pinned Node for managed launch tests
-        id: launch-node
-        if: ${{ !cancelled() && startsWith(matrix.suite, 'launch-') && steps.host-node24.outcome == 'success' && (success() || matrix.suite == 'launch-2') }}
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24.14.1
+
+  # Each measurement gets a fresh runner and completes before any Seatbelt
+  # tests start. Resource failures stay visible in the job result. The
+  # required gate reads the sandbox proof outcome separately.
+  macos-runtime:
+    name: macos (runtime resources and SDK restart)
+    needs: changes
+    if: needs.changes.outputs.sandbox == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    outputs: &macos-resource-outputs
+      sandbox: ${{ steps.launch.outcome }}
+      resources-failed: ${{ steps.resources-failed.outcome == 'success' }}
+    env:
+      RESOURCE_GROUP: runtime
+    steps:
+      - uses: actions/checkout@v4
+      - *resource-node
+      - *resource-install
+      - *resource-private-node
+      - *resource-runtime
+      - *resource-backpressure
+      - *resource-upload
+      - &macos-resource-failure
+        name: Record a resource phase failure
+        id: resources-failed
+        if: ${{ failure() && needs.changes.outputs.resources == 'true' && steps.install.outcome == 'success' }}
+        run: echo 'A resource step failed after the shared install.'
+      - &macos-resource-seatbelt
+        name: Require the macOS Seatbelt backend
+        id: seatbelt
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
       - name: Prove SDK launch survives a macOS runtime restart
-        if: ${{ !cancelled() && matrix.suite == 'launch-1' && steps.launch-node.outcome == 'success' }}
+        id: launch
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
+        env:
+          PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
         working-directory: packages/pi-better-server
         run: |
           # The ordinary restart exercises FIFO cleanup and exact live writer
@@ -1044,26 +1050,66 @@ jobs:
           # journal-only replay variant in the complete launch shards.
           node --import tsx --import ../../scripts/isolate-registry.mjs --test \
             --test-skip-pattern='journal-only crash recovery$' test/runtime-subagent-launch.test.ts
-      - name: Prove subagent launch and bootstrap ownership on Node 24
-        if: ${{ !cancelled() && steps.launch-node.outcome == 'success' }}
-        working-directory: packages/pi-better-server
+
+  macos-standalone:
+    name: macos (standalone resources and launch liveness)
+    needs: changes
+    if: needs.changes.outputs.sandbox == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    outputs: *macos-resource-outputs
+    env:
+      RESOURCE_GROUP: standalone
+    steps:
+      - uses: actions/checkout@v4
+      - *resource-node
+      - *resource-install
+      - *resource-private-node
+      - *resource-standalone
+      - *resource-doctor
+      - *resource-upload
+      - *macos-resource-failure
+      - *macos-resource-seatbelt
+      - name: Prove installed idle exit and subagent launch liveness
+        id: launch
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
         env:
-          SUITE: ${{ matrix.suite }}
+          PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
+        working-directory: packages/pi-better-server
         run: |
-          # Linux still runs the portable bootstrap and continuation crash
-          # permutations. Keep the installed idle exit and launch liveness
-          # checks on macOS with their own fixture roots.
-          if [[ "$SUITE" == launch-1 ]]; then
-            tests=(test/runtime-subagent-park.test.ts test/runtime-subagent-launch-refresh.test.ts)
-          else
-            # The confined packages job already runs the Seatbelt Supervisor
-            # tools test. Keep the POSIX installer and process budgets here.
-            tests=(test/runtime-subagent-install-preload.test.ts test/runtime-subagent-supervision.test.ts)
-          fi
-          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=2 "${tests[@]}"
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=2 \
+            test/runtime-subagent-park.test.ts test/runtime-subagent-launch-refresh.test.ts
+
+  macos-reads:
+    name: macos (shared reads and subagent process ownership)
+    needs: changes
+    if: needs.changes.outputs.sandbox == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    outputs: *macos-resource-outputs
+    env:
+      RESOURCE_GROUP: reads
+    steps:
+      - uses: actions/checkout@v4
+      - *resource-node
+      - *resource-install
+      - *resource-private-node
+      - *resource-reads
+      - *resource-upload
+      - *macos-resource-failure
+      - *macos-resource-seatbelt
+      - name: Prove subagent installer and process budgets
+        id: launch
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
+        env:
+          PI_SANDBOX_REQUIRE_BACKEND: macos-seatbelt
+        working-directory: packages/pi-better-server
+        run: |
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=2 \
+            test/runtime-subagent-install-preload.test.ts test/runtime-subagent-supervision.test.ts
 
   macos-confined-packages:
-    name: macos-sandbox (confined packages)
+    name: macos-sandbox (confined packages and continuation)
     needs: changes
     if: needs.changes.outputs.sandbox == 'true'
     runs-on: macos-latest
@@ -1141,11 +1187,29 @@ jobs:
       - name: Run macOS sandbox-exec confinement checks
         if: ${{ !cancelled() && steps.confined-harness.outcome == 'success' }}
         run: npm run test:macos-sandbox -w packages/pi-better-subagents
+      - *macos-host-node24
+      - name: Prove completed-subagent continuation in a real SDK worker
+        if: ${{ !cancelled() && steps.host-node24.outcome == 'success' }}
+        run: |
+          # Each process creates its own runtime, registry, and workspace.
+          test_file=packages/pi-better-subagents/tests/continuation.test.mjs
+          saved_recipes='^continuation across sessions and saved recipes( |$)'
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-skip-pattern="sandbox tool loading and use permissions|$saved_recipes" \
+            "$test_file" &
+          first=$!
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-name-pattern="$saved_recipes" "$test_file" &
+          second=$!
+          status=0
+          wait "$first" || status=$?
+          wait "$second" || status=$?
+          exit "$status"
 
   # Keep the required name while the sandbox jobs run in parallel.
   macos-sandbox:
     name: macos-sandbox
-    needs: [changes, macos-lifecycle, macos-subagent, macos-confined-packages]
+    needs: [changes, macos-lifecycle, macos-runtime, macos-standalone, macos-reads, macos-confined-packages]
     if: always() && !inputs.windows_corporate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1154,7 +1218,15 @@ jobs:
         env:
           AFFECTED: ${{ needs.changes.outputs.sandbox || 'true' }}
           LIFECYCLE_RESULT: ${{ needs.macos-lifecycle.result }}
-          SUBAGENT_RESULT: ${{ needs.macos-subagent.result }}
+          RUNTIME_RESULT: ${{ needs.macos-runtime.result }}
+          RUNTIME_SANDBOX: ${{ needs.macos-runtime.outputs.sandbox }}
+          RUNTIME_RESOURCES_FAILED: ${{ needs.macos-runtime.outputs.resources-failed }}
+          STANDALONE_RESULT: ${{ needs.macos-standalone.result }}
+          STANDALONE_SANDBOX: ${{ needs.macos-standalone.outputs.sandbox }}
+          STANDALONE_RESOURCES_FAILED: ${{ needs.macos-standalone.outputs.resources-failed }}
+          READS_RESULT: ${{ needs.macos-reads.result }}
+          READS_SANDBOX: ${{ needs.macos-reads.outputs.sandbox }}
+          READS_RESOURCES_FAILED: ${{ needs.macos-reads.outputs.resources-failed }}
           PACKAGES_RESULT: ${{ needs.macos-confined-packages.result }}
         run: |
           set -uo pipefail
@@ -1173,8 +1245,19 @@ jobs:
               *) echo "::error::$1: $2"; fail=1 ;;
             esac
           }
+          # A combined job may fail in the resource phase. Require its sandbox
+          # proof either way and still reject cancelled or unexplained failures.
+          check_combined() {
+            if [ "$2" = success ] || { [ "$2" = failure ] && [ "$4" = true ]; }; then
+              check "$1" "${3:-missing sandbox outcome}"
+            else
+              check "$1" "$2"
+            fi
+          }
           check macos-lifecycle "$LIFECYCLE_RESULT"
-          check macos-subagent "$SUBAGENT_RESULT"
+          check_combined macos-runtime "$RUNTIME_RESULT" "$RUNTIME_SANDBOX" "$RUNTIME_RESOURCES_FAILED"
+          check_combined macos-standalone "$STANDALONE_RESULT" "$STANDALONE_SANDBOX" "$STANDALONE_RESOURCES_FAILED"
+          check_combined macos-reads "$READS_RESULT" "$READS_SANDBOX" "$READS_RESOURCES_FAILED"
           check macos-confined-packages "$PACKAGES_RESULT"
           exit "$fail"
 
