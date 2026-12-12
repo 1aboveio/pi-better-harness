@@ -1,5 +1,5 @@
-import { execFile, spawn } from "node:child_process";
-import { existsSync, watch } from "node:fs";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { existsSync, watch, type FSWatcher } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -102,42 +102,67 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     }
   }
 
+  async function returnAfterLogin(client: ChildProcess, signal: AbortSignal) {
+    // The socket can appear before the listener is ready. Only this local
+    // check is retried, never the detach or a remote diagnostic.
+    for (let remaining = 5; remaining > 0; remaining--) {
+      if (closing || signal.aborted) return;
+      try {
+        await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", "check", "--", host],
+          { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
+        break;
+      } catch {
+        if (remaining === 1) return;
+        await delay(50, undefined, { signal });
+      }
+    }
+    // A key login can finish before the foreground client registers. Wait
+    // outside that client so its manual detach shortcuts stay responsive.
+    await exec("tmux", [...base, "wait-for", "login-attached"], { cwd, env, signal });
+    if (closing || signal.aborted) return;
+    const clients = await tmux("list-clients", "-F", "#{client_pid} #{client_name}");
+    const row = clients.split("\n").find(line => line.startsWith(`${client.pid} `));
+    if (row && !closing && !signal.aborted && client.exitCode === null && !client.signalCode) {
+      await tmux("detach-client", "-t", row.slice(row.indexOf(" ") + 1));
+    }
+  }
+
   async function attach(signal?: AbortSignal, login = false) {
     signal?.throwIfAborted();
     if (closing) throw new Error("The SSH terminal is unavailable.");
-    const client = spawn("tmux", [...base, "attach-session", "-t", "=ssh"], { cwd, env, signal, stdio: "inherit" });
-    let checking = false;
-    async function check() {
-      if (checking || closing || !existsSync(control)) return;
-      checking = true;
-      try {
-        // -O check is local to the control socket. It cannot initiate a login.
-        await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", "check", "--", host],
-          { cwd, env, signal, timeout: 3000, maxBuffer: 4096 });
-        // A key login may finish before tmux registers the attaching client.
-        for (let attempt = 0; attempt < 5 && !closing && client.exitCode === null; attempt++) {
-          const clients = await tmux("list-clients", "-F", "#{client_pid} #{client_name}");
-          const row = clients.split("\n").find(line => line.startsWith(`${client.pid} `));
-          if (row && client.exitCode === null && !client.signalCode) {
-            await tmux("detach-client", "-t", row.slice(row.indexOf(" ") + 1));
-            return;
-          }
-          await delay(50, undefined, { signal });
-        }
-      } catch {
-        // The manual shortcuts remain available if the local check fails.
-      }
-    }
-    const watcher = login ? watch(directory, () => void check()) : undefined;
-    watcher?.on("error", () => watcher.close());
-    if (login) void check();
+    const args = [...base, "attach-session", "-t", "=ssh"];
+    if (login) args.push(";", "wait-for", "-S", "login-attached");
+    const client = spawn("tmux", args, { cwd, env, signal, stdio: "inherit" });
+    const lifetime = new AbortController();
+    const checkSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+    let watcher: FSWatcher | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
-        const failed = () => reject(new Error("Could not attach to the local SSH terminal."));
-        client.on("error", failed);
-        client.on("exit", code => code === 0 ? resolve() : failed());
+        // Abort can emit error before tmux has released the real terminal.
+        let failed = false;
+        client.on("error", () => { failed = true; });
+        client.once("close", code => {
+          if (failed || code !== 0) reject(new Error("Could not attach to the local SSH terminal."));
+          else resolve();
+        });
+        if (!login) return;
+        let started = false;
+        const checkReady = () => {
+          if (started || closing || checkSignal.aborted || !existsSync(control)) return;
+          started = true;
+          watcher?.close();
+          void returnAfterLogin(client, checkSignal).catch(() => undefined);
+        };
+        try {
+          watcher = watch(directory, checkReady);
+          watcher.on("error", () => watcher?.close());
+        } catch {
+          // Watch limits must not break manual return or release terminal ownership.
+        }
+        checkReady();
       });
     } finally {
+      lifetime.abort();
       watcher?.close();
     }
   }

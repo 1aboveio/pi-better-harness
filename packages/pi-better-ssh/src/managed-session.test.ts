@@ -82,10 +82,22 @@ it.skipIf(!hasTmux)("hands off a private SSH login automatically and runs separa
 
     const diskPid = join(root, "disk-pid");
     const diskCalls = join(root, "disk-calls");
+    const realTmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
+    // Delay only the foreground attach for the fast key-login case, beyond
+    // the former five client lookups. Keep the PID when entering real tmux.
+    writeFileSync(join(root, "tmux"), `#!/bin/sh
+if [ "$5" = attach-session ] && [ -f "$PI_FIXTURE_ROOT/slow-attach" ]; then
+  sleep 1
+fi
+exec "${realTmux}" "$@"
+`, { mode: 0o700 });
     writeFileSync(join(root, "ssh"), `#!/bin/sh
 if [ "$1" = -F ]; then
   if [ "$5" = -O ] && [ "$6" = check ]; then
     [ -f "$4" ] || exit 1
+    # The control path can appear before the master accepts a local check.
+    echo check >> "$PI_FIXTURE_ROOT/control-checks"
+    [ "$(wc -l < "$PI_FIXTURE_ROOT/control-checks")" -gt 1 ] || exit 1
     exit 0
   fi
   if [ -f "$PI_FIXTURE_ROOT/jump-control" ]; then
@@ -96,6 +108,11 @@ if [ "$1" = -F ]; then
   exec /bin/sh -c "$command"
 fi
 for target do :; done
+if [ "$target" = 'fast-key.example' ]; then
+  echo login >> "$PI_FIXTURE_ROOT/key-logins"
+  touch "$4"
+  exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
+fi
 if [ "$target" = 'buildbot$@jump-target.example' ]; then
   [ "$2" = -M ] && [ "$3" = -S ] || exit 1
   echo "$4" > "$PI_FIXTURE_ROOT/jump-control"
@@ -294,14 +311,25 @@ export default function(pi) {
     await diagnostic("disk", jumpId, /fixture 100 20 80/);
     expect(readFileSync(diskCalls, "utf8")).toBe(beforeDisk + "buildbot$\n");
     expect(readFileSync(join(root, "jump-logins"), "utf8")).toBe("login\n");
+    expect(readFileSync(join(root, "control-checks"), "utf8")).toBe("check\ncheck\n");
     line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: jumpId })}`);
     await see(/Disconnect SSH/);
     key("Enter");
     await expectResult(/SSH connection closed/);
     await expect.poll(() => sshSockets().length).toBe(0);
+
+    writeFileSync(join(root, "slow-attach"), "");
+    line('/fixture-ssh {"action":"open","host":"fast-key.example"}');
+    await see(/Open managed SSH connection/);
+    key("Enter");
+    await see(/Verify selected SSH host/);
+    expect(readFileSync(join(root, "key-logins"), "utf8")).toBe("login\n");
+    key("Down", "Enter");
+    await expectResult(/SSH handoff declined/);
+    await expect.poll(() => sshSockets().length).toBe(0);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });
     spawnSync("tmux", ["-L", "fixture", "kill-server"], { env, stdio: "ignore", timeout: 3000 });
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 }, 65_000);
