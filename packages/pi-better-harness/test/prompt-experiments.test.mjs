@@ -152,6 +152,7 @@ test("Console browser discovers native behavior, returns from the original entry
     const choose = (name, value) => browser("eval", `(() => { const field = [...document.querySelectorAll('label')].find(l => l.firstChild?.textContent === ${JSON.stringify(name)}).querySelector('select'); field.value = ${JSON.stringify(value)}; field.dispatchEvent(new Event('change', {bubbles:true})); })()`);
     await waitText("Review inputs");
     await choose("Configuration", "system-addendum");
+    await browser("wait", "--fn", "document.querySelector('#experiment-candidate:enabled')?.value === 'draft'");
     await browser("find", "label", "Candidate addendum", "fill", "Finish after the required checks pass.");
     await click("Review inputs");
     await waitText("Exact run configuration");

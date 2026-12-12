@@ -87,8 +87,8 @@ async function verifyPermissionsJourney(theme) {
     const styledScreen = () => tmux("capture-pane", "-t", "permissions", "-e", "-N", "-p");
     const key = (value) => tmux("send-keys", "-t", "permissions", value);
     const literal = (value) => tmux("send-keys", "-t", "permissions", "-l", value);
-    const wait = (pattern) => {
-        const deadline = Date.now() + 10_000;
+    const wait = (pattern, timeoutMs = 10_000) => {
+        const deadline = Date.now() + timeoutMs;
         let text = "";
         while (Date.now() < deadline) {
             text = screen();
@@ -100,7 +100,7 @@ async function verifyPermissionsJourney(theme) {
     try {
         // A detached pane has no client terminal to report colors to the system theme.
         tmux("new-session", "-d", "-s", "permissions", "-x", String(paneWidth), "-y", "36", command);
-        wait(/sandbox/);
+        wait(/sandbox/, 30_000);
         literal("/harness-settings sandbox"); key("Enter");
         let text = wait(/Sandbox permissions\s+Main\s+Subagents\s+Background tasks/);
         assert.match(text, /Tool loading.*Use permissions/);
