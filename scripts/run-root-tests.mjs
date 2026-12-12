@@ -6,23 +6,23 @@ import { spec } from 'node:test/reporters';
 import { pathToFileURL } from 'node:url';
 import { makeOwnedRuntimeFixture, prepareRuntimeTemplate, removeOwnedFixture } from './test-support/remove-owned-fixture.mjs';
 
-// Rounded file costs from run 49000430739, including between-test setup.
+// Rounded file costs from runs 49000430739 and 49010833261, including setup.
 // The shared template file took 40s in local Node 22 validation.
 // Short and new files also participate, with a default cost of 2 seconds.
 const fileSeconds = {
-  'agents-settings.tui.e2e.test.mjs': 35,
+  'agents-settings.tui.e2e.test.mjs': 28,
   'agents-skills.tui.e2e.test.mjs': 28,
   'callback-availability-runtime.test.mjs': 30,
   'goal-pause.tui.e2e.test.mjs': 11,
   'harness-default-capability.test.mjs': 12,
   'harness-commands.test.mjs': 11,
   'harness-session.e2e.test.mjs': 23,
-  'harness-settings.tui.e2e.test.mjs': 24,
+  'harness-settings.tui.e2e.test.mjs': 17,
   'navigator-detail.tui.e2e.test.mjs': 79,
   'navigator-sticky.tui.e2e.test.mjs': 47,
   'observed-waits.integration.test.mjs': 85,
   'outcome-todo.tui.e2e.test.mjs': 37,
-  'plan-navigation.tui.e2e.test.mjs': 7,
+  'plan-navigation.tui.e2e.test.mjs': 13,
   'reload-ssh-durability.e2e.test.mjs': 58,
   'reload-subagent-lifecycle.e2e.test.mjs': 45,
   'runtime-template.test.mjs': 40,
@@ -33,8 +33,17 @@ const fileSeconds = {
   'sync-shared-sandbox-core.test.mjs': 25,
   'test-ci-workspaces.test.mjs': 6,
   'tool-header-animation.tui.e2e.test.mjs': 7,
-  'windows-runtime-generation-install.test.mjs': 7,
+  'windows-runtime-generation-install.test.mjs': 12,
 };
+
+// These files cold-load the Subagents extension. The three in scripts-1
+// started together in run 49010833261 and Navigator Sticky missed its startup deadline.
+const competingTuiStarts = new Set([
+  'agents-settings.tui.e2e.test.mjs',
+  'agents-skills.tui.e2e.test.mjs',
+  'navigator-detail.tui.e2e.test.mjs',
+  'navigator-sticky.tui.e2e.test.mjs',
+]);
 
 export function selectRootTests(root, lane) {
   const files = readdirSync(join(root, 'scripts')).filter(name => name.endsWith('.test.mjs')).sort()
@@ -45,11 +54,14 @@ export function selectRootTests(root, lane) {
 
   const cost = file => fileSeconds[basename(file)] ?? 2;
   // Reserve wall time for the performance and codemode checks.
-  const lanes = [14, 0, 7, 0].map(seconds => ({ seconds: seconds * 3, files: [] }));
+  const lanes = [14, 0, 7, 0].map(seconds => ({ seconds: seconds * 3, files: [], hasCompetingStart: false }));
   for (const file of files.sort((a, b) => cost(b) - cost(a))) {
-    const next = lanes.reduce((a, b) => a.seconds <= b.seconds ? a : b);
+    const competingStart = competingTuiStarts.has(basename(file));
+    const eligible = competingStart ? lanes.filter(lane => !lane.hasCompetingStart) : lanes;
+    const next = eligible.reduce((a, b) => a.seconds <= b.seconds ? a : b);
     next.files.push(file);
     next.seconds += cost(file);
+    if (competingStart) next.hasCompetingStart = true;
   }
   return lanes[Number(lane) - 1].files;
 }
@@ -64,6 +76,7 @@ async function main(args) {
   for (const key of ['PI_SERVER_COMMAND', 'PI_SERVER_DIR', 'PI_SERVER_ACTIVATION_ID', 'PI_SERVER_RUNTIME_MANIFEST', 'PI_SERVER_GUARDED_CHILD', 'PI_SERVER_GUARDIAN_REBIND', 'PI_TEST_RUNTIME_TEMPLATE']) {
     delete process.env[key];
   }
+  if (args.length && process.platform === 'linux') process.env.PI_PLAN_TUI_MOUSE ??= '1';
   const templateDir = makeOwnedRuntimeFixture('pi-root-');
   try {
     const template = await prepareRuntimeTemplate(templateDir);

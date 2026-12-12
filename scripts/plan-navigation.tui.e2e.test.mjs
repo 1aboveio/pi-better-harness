@@ -3,44 +3,21 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test, { after } from "node:test";
+import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const piBin = process.env.PI_TODO_TUI_CLI ?? process.env.PI_PLAN_TUI_CLI ?? join(repoRoot, "node_modules", ".bin", "pi");
 const extensionPath = join(repoRoot, "packages", "pi-better-harness", "extensions", "task-context", "index.ts");
-const fixtures = mkdtempSync(join(tmpdir(), "pi-todo-navigation-"));
-const probePath = join(fixtures, "seed-todo.mjs");
-const readyPath = join(fixtures, "ready");
-const seededPath = join(fixtures, "seeded");
-const session = `pi-todo-navigation-${process.pid}`;
-
-// The real runtime is opt-in, so this private fixture enables it explicitly.
-const agentDir = join(fixtures, "agent");
-mkdirSync(agentDir, { recursive: true });
-writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
-  tuiMode: "fullscreen",
-  packages: [],
-  quietStartup: true,
-  piBetterHarness: { outcomeTodo: { version: 1, enabled: true } },
-}));
-
-after(() => {
-  spawnSync("tmux", ["kill-session", "-t", session], { stdio: "ignore" });
-  rmSync(fixtures, { recursive: true, force: true });
-});
+const testMouse = process.env.PI_TODO_TUI_MOUSE === "1" || process.env.PI_PLAN_TUI_MOUSE === "1";
+const startupTimeoutMs = 30_000;
 
 // @covers todo.passive-widget
 // @level e2e
-test("golden path: the todo stays passive and right arrow remains editor input", () => {
-  assert.equal(spawnSync("tmux", ["-V"], { stdio: "ignore" }).status, 0, "real TUI todo rendering requires tmux");
-  writeFileSync(probePath, seedTodoExtension(readyPath));
-  startPiSession();
-  waitForFile(readyPath);
-
-  sendLiteral("/seed-todo");
-  sendKey("Enter");
-  const initial = waitForScreen((screen) => /^todo  1\/3 complete/im.test(screen));
+test("golden path: the todo stays passive and right arrow remains editor input", (t) => {
+  const { command, reload, sendKey, sendLiteral, captureScreen, waitForScreen } = startPiSession(t);
+  reload("/seed-todo");
+  const initial = waitForScreen("the short Todo", (screen) => /^todo  1\/3 complete/im.test(screen));
   assertBlankRowBefore(initial, /^todo  1\/3 complete/im, "generic todo section");
   assert.match(initial, /●\s+2\s+Implement todo navigation\s+active/);
   const initialHeader = initial.split("\n").find((line) => /^todo(?:\s|$)/.test(line));
@@ -49,44 +26,33 @@ test("golden path: the todo stays passive and right arrow remains editor input",
   assert.doesNotMatch(initial, /→ (plan|todo)/, "the footer does not advertise todo navigation");
 
   sendKey("Right");
-  const unchanged = assertScreenNeverMatches(/^› /m, 500);
+  const unchanged = assertScreenNeverMatches(captureScreen, /^› /m, 500);
   assert.doesNotMatch(unchanged, /→ (plan|todo)/);
   sendLiteral("draft");
-  waitForScreen((screen) => screen.includes("draft"));
+  waitForScreen("the typed draft", (screen) => editorText(screen) === "draft");
   assert.doesNotMatch(captureScreen(), /^› /m, "typing does not focus the todo");
   sendKey("C-u");
-  sendLiteral("\x1b[200~/harness-settings todo hide\x1b[201~");
-  sendKey("Enter");
-  waitForScreen((screen) => !/^todo(?:\s|$)/m.test(screen));
-  sendLiteral("/harness-settings todo");
-  sendKey("Enter");
-  const revealed = waitForScreen((screen) => /^todo  1\/3 complete/im.test(screen) &&
+  command("/harness-settings todo hide");
+  waitForScreen("the hidden short Todo", (screen) => !/^todo(?:\s|$)/m.test(screen));
+  command("/harness-settings todo");
+  const revealed = waitForScreen("the revealed short Todo", (screen) => /^todo  1\/3 complete/im.test(screen) &&
     screen.includes("Implement todo navigation") && !/^› /m.test(screen));
   assert.doesNotMatch(revealed, /after: step_1|↑↓ navigate/, "/harness-settings todo must reveal the compact overview, not the removed detail view");
 });
 
 // @covers todo.workflow-projection
 // @level e2e
-test("golden path: Rush-owned units appear in the real todo widget", () => {
-  assert.equal(spawnSync("tmux", ["-V"], { stdio: "ignore" }).status, 0);
-  const runDir = join(fixtures, ".resolve-issues", "rush", "e2e-run");
-  mkdirSync(runDir, { recursive: true });
-  writeFileSync(join(runDir, "task-plan.json"), JSON.stringify({
+test("golden path: Rush-owned units appear in the real todo widget", (t) => {
+  const { command, reload, resize, sendLiteral, waitForScreen } = startPiSession(t, {
     runId: "e2e-run", planRevision: 7, warehouseCanaryRequired: false,
     fleet: { explore: { status: "succeeded" }, implement: { status: "pending" } },
     issues: [
       { id: "214", title: "Extract shared core", stage: "done", status: "in-flight", headSha: "abc", reviewedHead: "abc", delivery: "ci", dependsOn: [] },
       { id: "215", title: "Add mux support", stage: "done", status: "blocked", headSha: "def", reviewedHead: "def", delivery: "ci", dependsOn: [] },
     ],
-  }));
-  rmSync(readyPath, { force: true });
-  writeFileSync(probePath, seedTodoExtension(readyPath));
-  spawnSync("tmux", ["kill-session", "-t", session], { stdio: "ignore" });
-  startPiSession();
-  waitForFile(readyPath);
-  sendLiteral("/seed-rush");
-  sendKey("Enter");
-  const widget = waitForScreen((screen) => screen.includes("Reloaded keybindings") && screen.includes("rush-issues · rev 7") && screen.includes("Extract shared core"));
+  });
+  reload("/seed-rush");
+  const widget = waitForScreen("the Rush Todo", (screen) => screen.includes("rush-issues · rev 7") && screen.includes("Extract shared core"));
   assertBlankRowBefore(widget, /^todo  0\/2 complete/i, "Rush todo section");
   const rushHeader = widget.split("\n").find((line) => /^todo(?:\s|$)/.test(line));
   assert.equal(rushHeader, "todo  0/2 complete · ●", "the icon reflects the reviewed issue in CI");
@@ -98,30 +64,23 @@ test("golden path: Rush-owned units appear in the real todo widget", () => {
   assert.equal(tasks[0].indexOf("│"), 49);
   assert.doesNotMatch(widget, /Old generic step/);
   const dividerAt = (screen, column) => screen.split("\n").some(line => line.includes("#214") && line.indexOf("│") === column);
-  sendLiteral("\x1b[200~/harness-settings todo split 3:2\x1b[201~");
-  sendKey("Enter");
-  let adjusted = waitForScreen(screen => dividerAt(screen, 59));
-  if (process.env.PI_TODO_TUI_MOUSE === "1" || process.env.PI_PLAN_TUI_MOUSE === "1") {
+  command("/harness-settings todo split 3:2");
+  let adjusted = waitForScreen("the 3:2 Rush split", screen => dividerAt(screen, 59));
+  if (testMouse) {
     const y = adjusted.split("\n").findIndex(line => line.includes("#214") && line.includes(" │ ")) + 1;
     sendLiteral(`\x1b[<0;60;${y}M\x1b[<32;40;${y}M`);
-    waitForScreen(screen => dividerAt(screen, 39)); // while the button is still held
+    waitForScreen("the dragged Rush divider", screen => dividerAt(screen, 39)); // while the button is still held
     sendLiteral("\x1b[<0;40;1m"); // release above the widget after the pointer leaves it
-    rmSync(readyPath, { force: true });
-    sendLiteral("/reload");
-    sendKey("Enter");
-    waitForFile(readyPath);
-    adjusted = waitForScreen(screen => dividerAt(screen, 39));
+    reload();
+    adjusted = waitForScreen("the saved Rush divider after reload", screen => dividerAt(screen, 39));
     assert.match(adjusted, /#215 Add mux support/);
   }
-  sendLiteral("\x1b[200~/harness-settings todo split 1:1\x1b[201~");
-  sendKey("Enter");
-  waitForScreen(screen => dividerAt(screen, 49));
-  sendLiteral("\x1b[200~/harness-settings todo hide\x1b[201~");
-  sendKey("Enter");
-  waitForScreen((screen) => !/^todo(?:\s|$)/m.test(screen));
-  sendLiteral("/harness-settings todo");
-  sendKey("Enter");
-  const revealed = waitForScreen((screen) => screen.includes("rush-issues · rev 7") &&
+  command("/harness-settings todo split 1:1");
+  waitForScreen("the 1:1 Rush split", screen => dividerAt(screen, 49));
+  command("/harness-settings todo hide");
+  waitForScreen("the hidden Rush Todo", (screen) => !/^todo(?:\s|$)/m.test(screen));
+  command("/harness-settings todo");
+  const revealed = waitForScreen("the revealed Rush Todo", (screen) => screen.includes("rush-issues · rev 7") &&
     /^todo  0\/2 complete/im.test(screen) && !/^› /m.test(screen));
   assert.match(revealed, /#214 Extract shared core +│ Implement 2\/2/);
   assert.match(revealed, /Review ✓2\/2 ─┬ ─→ Ship/);
@@ -130,54 +89,44 @@ test("golden path: Rush-owned units appear in the real todo widget", () => {
   assert.match(revealed, /Add mux support/);
   assert.doesNotMatch(revealed, /done · in-flight|after: #214|↑↓ navigate/,
     "the workflow overview does not open the removed detail view");
-  execFileSync("tmux", ["resize-window", "-t", session, "-x", "40", "-y", "32"]);
-  const narrow = waitForScreen(screen => /#214[^│\n]*│ Implement 2\/2/.test(screen) && screen.includes("↺ Review") &&
+  resize(40, 32);
+  const narrow = waitForScreen("the narrow Rush layout", screen => /#214[^│\n]*│ Implement 2\/2/.test(screen) && screen.includes("↺ Review") &&
     !screen.includes("Extract shared core"));
   assert.match(narrow, /↳ Fix —/);
-  execFileSync("tmux", ["resize-window", "-t", session, "-x", "35", "-y", "32"]);
-  const stacked = waitForScreen(screen => /^Implement 2\/2$/m.test(screen) && screen.includes("↺ Review"));
+  resize(35, 32);
+  const stacked = waitForScreen("the stacked Rush layout", screen => /^Implement 2\/2$/m.test(screen) && screen.includes("↺ Review"));
   assert.match(stacked, /#215[^]*\nImplement 2\/2/);
 });
 
 // @covers todo.compact-folding
 // @level e2e
-test("long todos fold through commands, survive reload, and accept fullscreen mouse clicks", () => {
-  assert.equal(spawnSync("tmux", ["-V"], { stdio: "ignore" }).status, 0);
-  rmSync(readyPath, { force: true });
-  writeFileSync(probePath, seedTodoExtension(readyPath));
-  spawnSync("tmux", ["kill-session", "-t", session], { stdio: "ignore" });
-  startPiSession();
-  waitForFile(readyPath);
-  sendLiteral("/seed-long-todo");
-  sendKey("Enter");
-  waitForFile(seededPath);
-  let screen = waitForScreen((value) => value.includes("... 4 more steps"));
+test("long todos fold through commands, survive reload, and accept fullscreen mouse clicks", (t) => {
+  const { command, reload, resize, sendKey, sendLiteral, waitForScreen } = startPiSession(t);
+  reload("/seed-long-todo");
+  let screen = waitForScreen("the default folded Todo", (value) => value.includes("... 4 more steps"));
   assert.doesNotMatch(screen, /Long task 9/);
   assert.equal(todoHeader(screen), "todo ▸  0/9 complete", "the fold caret follows the Todo title at the compact width");
-  sendLiteral("\x1b[200~/harness-settings todo expand\x1b[201~");
-  sendKey("Enter");
-  screen = waitForScreen((value) => /○\s+9\s+Long task 9/.test(value));
+  command("/harness-settings todo expand");
+  screen = waitForScreen("the expanded Todo", (value) => /○\s+9\s+Long task 9/.test(value));
   assert.equal(todoHeader(screen), "todo ▾  0/9 complete");
-  sendLiteral("/reload");
-  sendKey("Enter");
-  screen = waitForScreen((value) => value.includes("Reloaded") && /○\s+9\s+Long task 9/.test(value));
+  reload();
+  screen = waitForScreen("the expanded Todo after reload", (value) => /○\s+9\s+Long task 9/.test(value));
   assert.equal(todoHeader(screen), "todo ▾  0/9 complete", "reload keeps the expanded Todo and its caret state");
-  sendLiteral("\x1b[200~/harness-settings todo collapse\x1b[201~");
-  sendKey("Enter");
-  screen = waitForScreen((value) => value.includes("... 4 more steps") && !/○\s+9\s+Long task 9/.test(value));
+  command("/harness-settings todo collapse");
+  screen = waitForScreen("the Todo to collapse by command", (value) => value.includes("... 4 more steps") && !/○\s+9\s+Long task 9/.test(value));
   assert.equal(todoHeader(screen), "todo ▸  0/9 complete");
-  execFileSync("tmux", ["resize-window", "-t", session, "-x", "40", "-y", "32"]);
-  screen = waitForScreen((value) => todoHeader(value) === "todo ▸  0/9 complete" && value.includes("... 4 more steps"));
+  resize(40, 32);
+  screen = waitForScreen("the folded Todo at 40 columns", (value) => todoHeader(value) === "todo ▸  0/9 complete" && value.includes("... 4 more steps"));
   assert.ok(Math.max(...screen.split("\n").map((line) => line.trimEnd().length)) <= 40, "the terminal is actually 40 columns");
   assert.ok(todoHeader(screen).length <= 40, "the compact header fits a 40-column terminal");
   assert.equal(screen.split("\n").filter((line) => /^todo(?:\s|$)/.test(line)).length, 1, "the header never wraps into two rows");
   sendLiteral("narrow-editor-draft");
-  screen = waitForScreen((value) => value.includes("narrow-editor-draft"));
+  screen = waitForScreen("a draft in the narrow editor", (value) => editorText(value) === "narrow-editor-draft");
   assert.ok(!screen.split("\n").some((line) => line.includes("narrow-editor-draft") && /todo/.test(line)), "the Todo widget stays out of the editor row at 40 columns");
   sendKey("C-u");
-  execFileSync("tmux", ["resize-window", "-t", session, "-x", "100", "-y", "32"]);
-  screen = waitForScreen((value) => Math.max(...value.split("\n").map((line) => line.trimEnd().length)) > 40 && !value.includes("narrow-editor-draft"));
-  if (process.env.PI_TODO_TUI_MOUSE === "1" || process.env.PI_PLAN_TUI_MOUSE === "1") {
+  resize(100, 32);
+  screen = waitForScreen("the clear wide editor", (value) => editorText(value) === "");
+  if (testMouse) {
     const clickHeading = (value) => {
       const rows = value.split("\n");
       const y = rows.findIndex((line) => /^todo\s+[▸▾]\s{2}0\/9/i.test(line));
@@ -186,45 +135,61 @@ test("long todos fold through commands, survive reload, and accept fullscreen mo
       sendLiteral(`\x1b[<0;${x + 1};${y + 1}M\x1b[<0;${x + 1};${y + 1}m`);
     };
     clickHeading(screen);
-    screen = waitForScreen((value) => /○\s+9\s+Long task 9/.test(value));
+    screen = waitForScreen("the Todo to expand by mouse", (value) => /○\s+9\s+Long task 9/.test(value));
     clickHeading(screen);
-    waitForScreen((value) => value.includes("... 4 more steps") && !/○\s+9\s+Long task 9/.test(value));
+    waitForScreen("the Todo to collapse by mouse", (value) => value.includes("... 4 more steps") && !/○\s+9\s+Long task 9/.test(value));
     sendLiteral("still editing");
-    waitForScreen((value) => value.includes("still editing"));
+    waitForScreen("typing after the mouse clicks", (value) => editorText(value) === "still editing");
   }
 });
 
-test("dynamic Todo keeps tasks beside the review loop and reflows in a narrow terminal", () => {
-  rmSync(seededPath, { force: true });
-  rmSync(readyPath, { force: true });
-  writeFileSync(probePath, seedTodoExtension(readyPath));
-  spawnSync("tmux", ["kill-session", "-t", session], { stdio: "ignore" });
-  startPiSession();
-  waitForFile(readyPath);
-  sendLiteral("/seed-dynamic");
-  sendKey("Enter");
-  waitForFile(seededPath);
-  execFileSync("tmux", ["resize-window", "-t", session, "-x", "160", "-y", "35"]);
-  const graph = waitForScreen(screen => /✓ Draft report +│ ✓ Draft report ─→ · Review draft/.test(screen));
+test("dynamic Todo keeps tasks beside the review loop and reflows in a narrow terminal", (t) => {
+  const { command, reload, resize, waitForScreen } = startPiSession(t);
+  reload("/seed-dynamic");
+  resize(160, 35);
+  const graph = waitForScreen("the wide dynamic Todo", screen => /✓ Draft report +│ ✓ Draft report ─→ · Review draft/.test(screen));
   assert.match(graph, /○ Revise draft +│ +└─ ○ Revise draft ←─+┘/);
   assert.match(graph, /┬ ─→ · Deliver report/);
   assert.doesNotMatch(graph, /Review draft waiting|Revise draft ready/);
-  execFileSync("tmux", ["resize-window", "-t", session, "-x", "40", "-y", "35"]);
-  const narrow = waitForScreen(screen => screen.includes("↺ Review draft") && screen.includes("↓ · Deliver report"));
+  resize(40, 35);
+  const narrow = waitForScreen("the narrow dynamic Todo", screen => screen.includes("↺ Review draft") && screen.includes("↓ · Deliver report"));
   assert.match(narrow, /^✓ Draft[^│\n]*│ ✓ Draft report/m);
-  execFileSync("tmux", ["resize-window", "-t", session, "-x", "30", "-y", "35"]);
-  waitForScreen(screen => screen.includes("↺ Review draft") && /^✓ Draft report *$/m.test(screen) && !screen.includes("│ ✓ Draft report"));
-  sendLiteral("\x1b[200~/harness-settings todo split 2:1\x1b[201~");
-  sendKey("Enter");
-  execFileSync("tmux", ["resize-window", "-t", session, "-x", "120", "-y", "35"]);
-  waitForScreen(screen => screen.split("\n").some(line => line.startsWith("✓ Draft report") && line.indexOf("│") === 79));
+  resize(30, 35);
+  waitForScreen("the stacked dynamic Todo", screen => screen.includes("↺ Review draft") && /^✓ Draft report *$/m.test(screen) && !screen.includes("│ ✓ Draft report"));
+  resize(120, 35);
+  command("/harness-settings todo split 2:1");
+  waitForScreen("the 2:1 dynamic Todo split", screen => screen.split("\n").some(line => line.startsWith("✓ Draft report") && line.indexOf("│") === 79));
 });
 
-function startPiSession() {
-  const command = [
+function startPiSession(t, rushPlan) {
+  assert.equal(spawnSync("tmux", ["-V"], { stdio: "ignore" }).status, 0, "real TUI todo rendering requires tmux");
+  const fixtures = mkdtempSync(join(tmpdir(), "pi-todo-navigation-"));
+  const socket = `todo-navigation-${process.pid}-${fixtures.slice(-6)}`;
+  const agentDir = join(fixtures, "agent");
+  const readyPath = join(fixtures, "ready");
+  const probePath = join(fixtures, "seed-todo.mjs");
+  const runDir = join(fixtures, ".resolve-issues", "rush", "e2e-run");
+  const rushPath = join(runDir, "task-plan.json");
+  t.after(() => {
+    spawnSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore", timeout: 5_000 });
+    rmSync(fixtures, { recursive: true, force: true });
+  });
+  if (rushPlan) {
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(rushPath, JSON.stringify(rushPlan));
+  }
+  mkdirSync(agentDir);
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
+    tuiMode: "fullscreen",
+    packages: [],
+    quietStartup: true,
+    piBetterHarness: { outcomeTodo: { version: 1, enabled: true } },
+  }));
+  writeFileSync(probePath, seedTodoExtension(readyPath, rushPath));
+  const launch = [
     `cd ${shellQuote(fixtures)}`,
     "&& exec env",
-    `PI_CODING_AGENT_DIR=${shellQuote(join(fixtures, "agent"))}`,
+    `PI_CODING_AGENT_DIR=${shellQuote(agentDir)}`,
     "PI_OFFLINE=1",
     "OPENAI_API_KEY=sk-todo-e2e-placeholder",
     shellQuote(piBin),
@@ -237,18 +202,68 @@ function startPiSession() {
     "--name todo-navigation-e2e",
     "--model openai/gpt-4o-mini",
   ].join(" ");
-  execFileSync("tmux", ["new-session", "-d", "-s", session, "-x", "100", "-y", "32", command]);
+  const tmux = (...args) => execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8", timeout: 5_000 });
+  tmux("start-server", ";", "set-option", "-gw", "remain-on-exit", "on", ";",
+    "new-session", "-d", "-s", "test", "-x", "100", "-y", "32", launch);
+
+  const captureScreen = () => {
+    const [status, ...rows] = tmux("display-message", "-p", "-t", "test", "#{?pane_dead,Pi exited (status #{pane_dead_status}),}",
+      ";", "capture-pane", "-t", "test", "-p").split("\n");
+    const screen = rows.join("\n").replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+    if (status) throw new Error(`${status}. Current screen:\n${screen}`);
+    return screen;
+  };
+  const waitForScreen = (what, matches, timeoutMs = 10_000) => {
+    const deadline = performance.now() + timeoutMs;
+    let screen;
+    do {
+      screen = captureScreen();
+      if (matches(screen)) return screen;
+      Atomics.wait(sleeper, 0, 0, 50);
+    } while (performance.now() < deadline);
+    throw new Error(`Timed out waiting for ${what}. Current screen:\n${screen}`);
+  };
+  const sendKey = (key) => tmux("send-keys", "-t", "test", key);
+  const sendLiteral = (text) => tmux("send-keys", "-t", "test", "-l", text);
+  const command = (text) => {
+    sendLiteral(`\x1b[200~${text}\x1b[201~`);
+    waitForScreen(`the editor to contain ${text}`, (screen) => editorText(screen) === text);
+    sendKey("Enter");
+    waitForScreen(`the editor to submit ${text}`, (screen) => editorText(screen) !== text);
+  };
+  const reload = (text = "/reload") => {
+    rmSync(readyPath, { force: true });
+    command(text);
+    // session_start runs before the reload box gives the editor focus again.
+    waitForScreen(`${text} to restore the editor`, (screen) => existsSync(readyPath) &&
+      screen.includes("Reloaded keybindings") && editorText(screen) === "");
+  };
+  const resize = (width, height) => {
+    tmux("resize-window", "-t", "test", "-x", String(width), "-y", String(height));
+    waitForScreen(`the editor to resize to ${width} columns`, (screen) => screen.split("\n").includes("─".repeat(width)));
+  };
+  waitForScreen("Pi to start the session and render the editor", (screen) =>
+    existsSync(readyPath) && editorText(screen) === "", startupTimeoutMs);
+  return { command, reload, resize, sendKey, sendLiteral, captureScreen, waitForScreen };
+}
+
+const sleeper = new Int32Array(new SharedArrayBuffer(4));
+
+function editorText(screen) {
+  const rows = screen.split("\n");
+  const borders = rows.flatMap((row, index) => (/^─{20,}$/u.test(row) ? [index] : []));
+  return borders.length < 2 ? null : rows.slice(borders[0] + 1, borders[1]).join("\n").trim();
 }
 
 function todoHeader(screen) {
   return screen.split(/\r?\n/).map((line) => line.trimEnd()).find((line) => /^todo(?:\s|$)/.test(line));
 }
 
-function seedTodoExtension(path) {
-  return `export default function(pi) {
-  pi.on("session_start", async () => {
-    const fs = await import("node:fs");
-    fs.writeFileSync(${JSON.stringify(path)}, "ready");
+function seedTodoExtension(readyPath, rushPath) {
+  return `import { writeFileSync } from "node:fs";
+export default function(pi) {
+  pi.on("session_start", () => {
+    writeFileSync(${JSON.stringify(readyPath)}, "ready");
   });
   pi.registerCommand("seed-todo", {
     description: "Seed todo navigation fixture",
@@ -288,7 +303,6 @@ function seedTodoExtension(path) {
         catalogChoices: [], workers: {}
       } });
       await ctx.reload();
-      (await import("node:fs")).writeFileSync(${JSON.stringify(seededPath)}, "ready");
     }
   });
   pi.registerCommand("seed-rush", {
@@ -303,67 +317,32 @@ function seedTodoExtension(path) {
         name: "rush-issues", path: "fixture", role: "coordinator", planOwner: "workflow"
       } });
       pi.appendEntry("pi-better-workflow-plan", { version: 1, kind: "set", owner: "rush-issues",
-        path: ${JSON.stringify(join(fixtures, ".resolve-issues", "rush", "e2e-run", "task-plan.json"))}, runId: "e2e-run" });
+        path: ${JSON.stringify(rushPath)}, runId: "e2e-run" });
       await ctx.reload();
     }
   });
   pi.registerCommand("seed-long-todo", {
     description: "Seed a compact todo fixture",
     handler: async (_args, ctx) => {
-      const fs = await import("node:fs");
       pi.appendEntry("pi-better-plan", { version: 1, kind: "set", at: Date.now(), plan: {
         version: 1, planId: "long-plan", revision: 1,
         steps: Array.from({ length: 9 }, (_, index) => ({ id: "long_" + index, step: "Long task " + (index + 1), status: "pending" })),
         createdAt: Date.now(), updatedAt: Date.now()
       } });
       await ctx.reload();
-      fs.writeFileSync(${JSON.stringify(seededPath)}, "ready");
     }
   });
 }
 `;
 }
 
-function waitForFile(path, timeoutMs = 10_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  }
-  throw new Error(`Timed out waiting for Pi session readiness. Current screen:\n${captureScreen()}`);
-}
-
-function sendKey(key) {
-  execFileSync("tmux", ["send-keys", "-t", session, key]);
-}
-
-function sendLiteral(value) {
-  execFileSync("tmux", ["send-keys", "-t", session, "-l", value]);
-}
-
-function captureScreen() {
-  return execFileSync("tmux", ["capture-pane", "-t", session, "-p"], { encoding: "utf8" })
-    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
-}
-
-function waitForScreen(matches, timeoutMs = 10_000) {
-  const deadline = Date.now() + timeoutMs;
+function assertScreenNeverMatches(captureScreen, pattern, durationMs) {
+  const deadline = performance.now() + durationMs;
   let screen = "";
-  while (Date.now() < deadline) {
-    screen = captureScreen();
-    if (matches(screen)) return screen;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  }
-  throw new Error(`Timed out waiting for todo navigation. Current screen:\n${screen}`);
-}
-
-function assertScreenNeverMatches(pattern, durationMs) {
-  const deadline = Date.now() + durationMs;
-  let screen = "";
-  while (Date.now() < deadline) {
+  while (performance.now() < deadline) {
     screen = captureScreen();
     assert.doesNotMatch(screen, pattern);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    Atomics.wait(sleeper, 0, 0, 25);
   }
   return screen;
 }

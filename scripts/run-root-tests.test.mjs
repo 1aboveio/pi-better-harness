@@ -17,6 +17,18 @@ test('root CI lanes cover the full root suite once, including shared runtime tem
     lanes.findIndex(files => files.some(file => file.endsWith('navigator-detail.tui.e2e.test.mjs'))));
 });
 
+test('root CI lanes separate the competing TUI starts', () => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const starts = [
+    'agents-settings.tui.e2e.test.mjs', 'agents-skills.tui.e2e.test.mjs',
+    'navigator-detail.tui.e2e.test.mjs', 'navigator-sticky.tui.e2e.test.mjs',
+  ];
+  for (const lane of ['1', '2', '3', '4']) {
+    const files = selectRootTests(root, lane);
+    assert.equal(starts.filter(name => files.includes(join(root, 'scripts', name))).length, 1, `lane ${lane}`);
+  }
+});
+
 test('a root CI lane reports a native test failure', t => {
   const root = mkdtempSync(join(tmpdir(), 'ci-root-lane-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
