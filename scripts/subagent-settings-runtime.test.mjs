@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import test, { after } from "node:test";
+import test, { after, before } from "node:test";
 import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 import { Type } from "typebox";
 
@@ -23,16 +23,26 @@ const agentDir = join(root, "agent");
 const previousEnv = Object.fromEntries(["PI_CODING_AGENT_DIR", "TMPDIR", "TMP", "TEMP"]
   .map((key) => [key, process.env[key]]));
 let runtimeOwner;
+let runtimeStartup;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 for (const key of ["TMPDIR", "TMP", "TEMP"]) process.env[key] = root;
 after(async () => {
-  await stopOwnedRuntime(join(agentDir, "server"), runtimeOwner);
-  removeOwnedFixture(root);
-  for (const [key, value] of Object.entries(previousEnv)) {
-    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  try {
+    // Session shutdown can finish while runtime startup is still checking the
+    // fixture daemon. Let it finish before stopping the daemon and removing its files.
+    await Promise.resolve(runtimeStartup).finally(async () => {
+      await stopOwnedRuntime(join(agentDir, "server"), runtimeOwner);
+      removeOwnedFixture(root);
+    });
+  } finally {
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
   }
 });
-runtimeOwner = await prepareOwnedRuntime(agentDir);
+before(async () => {
+  runtimeOwner = await prepareOwnedRuntime(agentDir);
+});
 
 function textContent(message) {
   return typeof message.content === "string" ? message.content
@@ -105,6 +115,7 @@ test("real Pi refreshes live parent occupancy and source revisions during one fo
   const { default: subagentsExtension } = await import("../packages/pi-better-subagents/index.ts");
   const { setConfigPathForTests } = await import("../packages/pi-better-subagents/config.ts");
   const { delegationPrompt } = await import("../packages/pi-better-subagents/delegation.ts");
+  const { observedProfile } = await import("../packages/pi-better-subagents/shared-runtime-profile.ts");
   const registry = await import("../packages/pi-better-subagents/registry.ts");
   setConfigPathForTests(configPath);
   resetConfig = () => setConfigPathForTests(undefined);
@@ -150,6 +161,8 @@ test("real Pi refreshes live parent occupancy and source revisions during one fo
       });
       pi.registerProvider("subagent-settings-test", provider);
       subagentsExtension(pi);
+      // The extension's session_start handler already started this profile.
+      pi.on("session_start", () => { runtimeStartup = observedProfile(agentDir)?.start(); });
       // A public command supplies the SDK's real command context to the hub opener.
       pi.registerCommand("runtime-subagent-settings", {
         description: "Open the captured settings contribution",
@@ -190,6 +203,7 @@ test("real Pi refreshes live parent occupancy and source revisions during one fo
       pages.push({ before, after });
     },
   } });
+  assert.ok(runtimeStartup, "capture the extension's managed startup for fixture teardown");
   assert.equal(typeof contribution?.open, "function", "capture registration before loading the real extension");
   const stateEntries = () => session.sessionManager.getEntries().filter((entry) => entry.type === "custom");
   function assertEphemeral() {

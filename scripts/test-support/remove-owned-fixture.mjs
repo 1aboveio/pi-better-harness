@@ -53,5 +53,6 @@ export function removeOwnedFixture(root) {
   }
   // File modes and symlink targets are never changed, including sealed artifacts.
   unsealDirectories(root);
-  rmSync(root, { recursive: true, force: true });
+  // Retry transient ENOTEMPTY on the private tree after process teardown.
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
