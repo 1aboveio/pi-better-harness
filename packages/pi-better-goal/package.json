@@ -1,6 +1,6 @@
 {
   "name": "pi-better-goal",
-  "version": "0.18.11",
+  "version": "0.18.12",
   "description": "Pi extension for goal tracking with background-aware continuation.",
   "license": "MIT",
   "type": "module",
