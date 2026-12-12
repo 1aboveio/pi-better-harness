@@ -10,7 +10,7 @@ import type { EvidenceRef, Json, ReplayExecutor, ReplayJob, ReplayLimits, Replay
 import { SupervisorClassifier, type DecisionRegistry } from "./classifier.ts";
 import { readFingerprint, RepeatedRead } from "./evidence.ts";
 import { canClassifyObservation, observationGate, observationRule } from "./gate.ts";
-import { handoffEvidence } from "./handoff.ts";
+import { handoffAccountsForReport, handoffEvidence } from "./handoff.ts";
 import { customSupervisorProfile, verifiedSupervisorProfile, type SupervisorProfile } from "./profiles.ts";
 import { supervisorReplayReconstruction, type SupervisorReplayInput, type SupervisorReplaySource } from "./replay-source.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -360,19 +360,19 @@ async function runTimeline(job: ReplayJob, limits: ReplayLimits, input: Supervis
       if (message.stopReason === "aborted" || message.stopReason === "error" || !hasToolCalls) {
         turnActive = false;
         deadline = Infinity;
-        if (message.stopReason === "stop" && subject?.outcomeId && !subject.assigned && policy.scenarios.includes(outcomeRecoveryScenario)) {
-          const assessment = outcomeRecoveryEvidence(entry, id => byId.get(id), subject.outcomeId, subject.revision);
+        const handoff = message.stopReason === "stop" && subject && policy.scenarios.includes(eventScenario(handoffTrigger))
+          ? handoffEvidence({ cwd: input.workspace, sessionManager: {
+            getLeafEntry: () => entry, getEntry: (id: string) => byId.get(id),
+          } }, input.readAvailable) : undefined;
+        if (message.stopReason === "stop" && subject?.outcomeId && !subject.assigned && policy.scenarios.includes(outcomeRecoveryScenario) &&
+            !handoffAccountsForReport(handoff)) {
+          const assessment = outcomeRecoveryEvidence(entry, id => byId.get(id), () => subject);
           if (assessment) await emit({ ...assessment, trigger: outcomeRecoveryScenario, timing: "Recorded terminal report.",
             evidenceEntries: [subject.outcomeId, ...assessment.identity.slice(0, 8)] },
             JSON.stringify([outcomeRecoveryScenario, subject.revision, assessment.identity]));
         }
-        if (message.stopReason === "stop" && subject && policy.scenarios.includes(eventScenario(handoffTrigger))) {
-          const assessment = handoffEvidence({ cwd: input.workspace, sessionManager: {
-            getLeafEntry: () => entry, getEntry: (id: string) => byId.get(id),
-          } }, input.readAvailable);
-          if (assessment) await emit({ ...assessment, timing: "Recorded terminal report.", ruleSkip: assessment.disposition,
-            ...(assessment.verificationPath && { ruleReview: "A user-authorized check remains available after an unverified handoff." }) });
-        }
+        if (handoff) await emit({ ...handoff, timing: "Recorded terminal report.", ruleSkip: handoff.disposition,
+          ...(handoff.verificationPath && { ruleReview: "A user-authorized check remains available after an unverified handoff." }) });
       }
     }
     if (message.role !== "toolResult" || message.toolName.startsWith("supervisor_")) continue;

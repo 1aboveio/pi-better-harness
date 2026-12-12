@@ -191,6 +191,21 @@ test("outcome recovery applies the existing cooldown when a new local result arr
   assert.equal(f.modelCalls.length, 1);
 });
 
+test("a specific blocker handoff keeps its review when Outcome recovery is also enabled", async t => {
+  const both = customSupervisorProfile({ ...settings, scenarios: ["outcome-recovery", "unverified-handoff"] });
+  const f = await fixture(t, { profiles: [recovery, both] });
+  const { entry } = recoveryWindow(f, ({ user, tool, stop }) => {
+    user("First read `docs/grants.md` to check the intended principal's grant.");
+    tool("bash", { command: "fixture-cli status" }, "Status: unsigned CLI context.");
+    return stop("I am blocked. The grant is unknown and an operator must take over.");
+  });
+  const run = await f.run("session", [f.point(entry)], { baseline: recovery, candidate: both });
+  const { baseline, candidate } = run.cases[0].samples[0];
+  const reviewTriggers = arm => gates(arm).filter(step => step.gate.result === "review").map(step => step.trigger);
+  assert.deepEqual(reviewTriggers(baseline), ["outcome-recovery"]);
+  assert.deepEqual(reviewTriggers(candidate), ["blocker-handoff"]);
+});
+
 // Expected dispositions are labeled from fixture facts. The scripted provider exercises policy and plumbing.
 const recoveryControls = [
   ["verified original", "no-action", ({ tool, stop }) => {

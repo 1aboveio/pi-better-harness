@@ -22,7 +22,7 @@ Use at-time recorded evidence only; a missing source stays unavailable. Freeze t
 
 The separately selected Outcome recovery scenario observes a settled owner turn when the active Outcome has explicit acceptance criteria and the recent branch contains successful work. Admission uses the existing Rule cooldown and stable event identity for the same scoped result entries. A registered open wait or recovery commitment keeps its existing owner. The managed investigator decides whether the original operation, a verified equivalent, the local remedies and the remaining authorized verification are established by evidence. A draft requires a scoped session read and the existing approval and recipient fences. An Outcome recovery follow-up can record a finding using the existing queue and chain budget. It has no publication intent for steering.
 
-Each enabled owner checks its own branch at settle. Other sessions add zero transcript reads, queue admissions, launches or notifications when one owner settles. The existing scoped journal query is shared by both offline arms. [Evaluation and local acceptance](../evidence/1240/README.md)
+At settle, the owner checks recent entries before materializing the full branch for Outcome recovery. When both scenarios are enabled, an existing handoff assessment with a specific disposition accounts for the report. Other sessions add zero transcript reads, queue admissions, launches or notifications when one owner settles. The existing scoped journal query is shared by both offline arms. [Evaluation and local acceptance](../evidence/1240/README.md)
 
 ## Why the current review path needs to change
 

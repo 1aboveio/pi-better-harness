@@ -22,7 +22,7 @@ import { canClassifyObservation, observationGate, observationRule } from "./gate
 import { eventScenario, handoffScenario, handoffTrigger, isOwnerReviewScenario, outcomeRecoveryScenario } from "pi-better-server/src/runtime/supervisor-scenarios.ts";
 import { outcomeRecoveryEvidence } from "pi-better-server/src/runtime/supervisor-outcome-recovery.ts";
 import { supervisorWait } from "pi-better-server/src/runtime/supervisor-scope.ts";
-import { handoffDispositions, handoffEvidence, observedHandoffRead } from "./handoff.ts";
+import { handoffAccountsForReport, handoffDispositions, handoffEvidence, observedHandoffRead } from "./handoff.ts";
 
 const prompts = {
   "commitment-followup": "The owner tried an accepted recovery and recorded an observed failure. Recommend a materially different remedy only when the new evidence supports it. Suppress rewordings of the accepted action or any previous remedy, untested guesses and status-only updates.",
@@ -205,22 +205,26 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     }
   }
 
-  function recoveryCandidate(ctx: ExtensionContext, scope: ReturnType<typeof scopeEvidence>) {
-    if (!scope?.outcomeId || scope.assignmentId || turnActive) return;
+  function recoveryCandidate(ctx: ExtensionContext, anchor?: string) {
+    if (turnActive) return;
     const manager = ctx.sessionManager;
-    const evidence = outcomeRecoveryEvidence(manager.getLeafEntry(), id => manager.getEntry(id), scope.outcomeId, scope.revision);
+    const evidence = outcomeRecoveryEvidence(manager.getLeafEntry(), id => manager.getEntry(id), () => {
+      const branch = manager.getBranch();
+      if (anchor && !branch.some(entry => entry.id === anchor)) return;
+      const scope = scopeEvidence(ctx, branch);
+      if (!scope?.assignmentId) return scope;
+    });
     return evidence && { ...evidence, trigger: outcomeRecoveryScenario,
       timing: "Observed at the end of the owning agent's turn." };
   }
 
   function recoveryFresh(ctx: ExtensionContext, id: string, anchor?: string) {
-    const revision = scenarioRevision(outcomeRecoveryScenario, ctx.sessionManager.getSessionId());
+    const sessionId = ctx.sessionManager.getSessionId();
+    const revision = scenarioRevision(outcomeRecoveryScenario, sessionId);
     if (!revision || turnActive) return false;
-    const branch = ctx.sessionManager.getBranch();
-    if (anchor && !branch.some(entry => entry.id === anchor)) return false;
-    const scope = scopeEvidence(ctx, branch);
-    const candidate = recoveryCandidate(ctx, scope);
-    return !!candidate && observationId(ctx, candidate.trigger, revision, scope?.revision, candidate.identity) === id;
+    if (scenarioRevision(handoffScenario, sessionId) && handoffAccountsForReport(handoffEvidence(ctx, pi.getActiveTools().includes("read")))) return false;
+    const candidate = recoveryCandidate(ctx, anchor);
+    return !!candidate && observationId(ctx, candidate.trigger, revision, candidate.scope.revision, candidate.identity) === id;
   }
 
   async function runStall(ctx: ExtensionContext, row: SupervisorEvent) {
@@ -474,10 +478,11 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     identity: unknown; ruleReview?: string; ruleSkip: string; cooldownKey?: string; fingerprint?: string; tool?: string;
     branch?: string; verificationPath?: string;
   };
-  async function observe(ctx: ExtensionContext, candidate: Candidate, setting: NonNullable<ReturnType<typeof observationSettings>>) {
+  async function observe(ctx: ExtensionContext, candidate: Candidate, setting: NonNullable<ReturnType<typeof observationSettings>>,
+    existingScope?: ReturnType<typeof scopeEvidence>) {
     const branch = candidate.branch ?? ctx.sessionManager.getLeafId();
     if (!branch || observations.size >= 8) return;
-    const scope = scopeEvidence(ctx);
+    const scope = existingScope ?? scopeEvidence(ctx);
     const sessionId = ctx.sessionManager.getSessionId();
     const isHandoff = candidate.trigger === handoffTrigger;
     const isRecovery = candidate.trigger === outcomeRecoveryScenario;
@@ -614,14 +619,15 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     stopTurn();
     await observeHead(ctx);
     if ("aborted" in _event && _event.aborted === true) return;
-    const recoverySettings = observationSettings(ctx.sessionManager.getSessionId(), outcomeRecoveryScenario);
-    if (recoverySettings) {
-      const recovery = recoveryCandidate(ctx, scopeEvidence(ctx));
-      if (recovery) void observe(ctx, recovery, recoverySettings);
+    const sessionId = ctx.sessionManager.getSessionId();
+    const settings = observationSettings(sessionId, handoffScenario);
+    const candidate = settings && handoffEvidence(ctx, pi.getActiveTools().includes("read"));
+    const recoverySettings = observationSettings(sessionId, outcomeRecoveryScenario);
+    if (recoverySettings && !handoffAccountsForReport(candidate)) {
+      const recovery = recoveryCandidate(ctx);
+      if (recovery) void observe(ctx, recovery, recoverySettings, recovery.scope);
     }
-    const settings = observationSettings(ctx.sessionManager.getSessionId(), handoffScenario);
     if (!settings) return;
-    const candidate = handoffEvidence(ctx, pi.getActiveTools().includes("read"));
     if (candidate) void observe(ctx, { ...candidate, cooldownKey: candidate.identity,
       ruleReview: candidate.verificationPath ? "An observed unsigned context was treated as an external blocker despite an available user-authorized check." : undefined,
       ruleSkip: candidate.disposition, timing: "Observed at the end of the owning agent's turn." }, settings);
