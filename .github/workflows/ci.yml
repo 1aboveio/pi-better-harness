@@ -983,6 +983,22 @@ jobs:
           node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=3 \
             test/runtime-lifecycle.test.ts test/daemon-owner.test.ts \
             test/runtime-cancellation.test.ts test/runtime-result-supervision.test.ts
+      - name: Run macOS compatibility golden paths
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          PI_SANDBOX_EVIDENCE_DIR: ${{ runner.temp }}/sandbox-golden-macos
+        run: npm run test:golden:sandbox
+      - name: Upload macOS compatibility evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-golden-macos
+          path: ${{ runner.temp }}/sandbox-golden-macos
+          if-no-files-found: error
+      - name: Run macOS sandbox-exec confinement checks
+        if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
+        run: npm run test:macos-sandbox -w packages/pi-better-subagents
 
       - &macos-host-node24
         uses: actions/setup-node@v4
@@ -1149,18 +1165,6 @@ jobs:
       - name: Require the macOS Seatbelt backend
         id: seatbelt
         run: node --import tsx scripts/require-sandbox-backend.mjs macos-seatbelt
-      - name: Run macOS compatibility golden paths
-        timeout-minutes: 5
-        env:
-          PI_SANDBOX_EVIDENCE_DIR: ${{ runner.temp }}/sandbox-golden-macos
-        run: npm run test:golden:sandbox
-      - name: Upload macOS compatibility evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sandbox-golden-macos
-          path: ${{ runner.temp }}/sandbox-golden-macos
-          if-no-files-found: error
       - name: Run sandbox package confinement suites
         run: |
           set -euo pipefail
@@ -1198,9 +1202,6 @@ jobs:
         id: confined-harness
         if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
         run: node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/harness-session.e2e.test.mjs
-      - name: Run macOS sandbox-exec confinement checks
-        if: ${{ !cancelled() && steps.confined-harness.outcome == 'success' }}
-        run: npm run test:macos-sandbox -w packages/pi-better-subagents
       - *macos-host-node24
       - name: Prove completed-subagent continuation in a real SDK worker
         if: ${{ !cancelled() && steps.host-node24.outcome == 'success' }}
