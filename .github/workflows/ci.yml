@@ -91,10 +91,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Diffing against the base branch needs history, not one commit.
-          fetch-depth: 0
+          # The PR merge commit and its parents contain the exact changed trees.
+          fetch-depth: 2
+          sparse-checkout: /scripts/ci-changed-areas.mjs
+          sparse-checkout-cone-mode: false
       - name: Select the lanes this change needs
         id: areas
+        env:
+          CI_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node scripts/ci-changed-areas.mjs
   # On macOS, the combined lanes below own these measurements when sandbox
   # checks are also selected. Resource-only changes keep their own jobs.
