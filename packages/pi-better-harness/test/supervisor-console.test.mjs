@@ -840,6 +840,104 @@ test("Supervisor route and module are served by the local console", async t => {
   assert.equal((await fetch(origin + "/api", {method:"POST", body:JSON.stringify({action:"supervisor_reviews", op:"list"})})).status, 403);
 });
 
+test("Agent Catalog edits bundled, custom and Supervisor default models in the browser", {
+  skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:60000,
+}, async t => {
+  register();
+  const {makeEnv, spawnDaemon} = await import("../../pi-better-server/test/helpers.ts");
+  const env = makeEnv();
+  const role = "role.browser-custom", agent = "agent.browser-custom";
+  const model = "browser-fixture/choice";
+  const previousModel = "unavailable/previous-model-with-a-long-provider-specific-snapshot-identifier";
+  const roles = join(env.agentDir, "agents", "roles"), agents = join(env.agentDir, "agents", "agents");
+  mkdirSync(roles, {recursive:true});
+  mkdirSync(agents, {recursive:true});
+  writeFileSync(join(roles, role + ".md"), `---
+schema: pi-agent/v1
+kind: role
+id: ${role}
+name: Browser Custom
+defaults:
+  model: ${previousModel}
+  effort: low
+---
+Custom role instructions.
+`);
+  writeFileSync(join(agents, agent + ".md"), `---
+schema: pi-agent/v1
+kind: agent
+id: ${agent}
+name: Browser Named Agent
+roleId: ${role}
+---
+`);
+  writeFileSync(join(env.agentDir, "models.json"), JSON.stringify({providers:{"browser-fixture":{
+    baseUrl:"http://127.0.0.1:1", api:"openai-completions", apiKey:"fixture-token", models:[{id:"choice"}],
+  }}}));
+  const {child} = await spawnDaemon(env);
+  const exited = once(child, "exit");
+  t.after(async () => { child.kill(); await exited; });
+  const web = await consoleServer(t, env.agentDir);
+  const browser = consoleBrowser(t, "role-model");
+  const pick = async id => {
+    const selector = `button[data-name="${id}"]`;
+    await browser("wait", selector);
+    await browser("click", selector);
+  };
+  const picker = '.inspector select[name="model"]';
+  const save = ".inspector .catalog-defaults button.primary";
+  const clickSave = async () => {
+    await browser("scrollintoview", save);
+    await browser("click", save);
+  };
+  const waitForCurrent = value => browser("wait", "--fn",
+    `document.querySelector(${JSON.stringify(picker)})?.options[0].text === ${JSON.stringify("Keep current · " + value)}`);
+  const setModel = async (id, value, effective) => {
+    await pick(id);
+    await browser("select", picker, value);
+    await clickSave();
+    await browser("wait", "--text", "Saved default model for " + id + ".");
+    await waitForCurrent(effective);
+  };
+  const roleRequests = async () => Number(await browser("eval", `performance.getEntriesByType('resource')
+    .filter(entry => new URL(entry.name).pathname === '/api/role-defaults').length`));
+  await browser("set", "viewport", "1280", "900");
+  await browser("open", new URL("/catalog#" + web.token, web.url).href);
+  await pick(agent);
+  assert.equal(await browser("get", "count", picker), "0");
+  await pick(role);
+  await waitForCurrent(previousModel);
+  await browser("set", "viewport", "390", "844");
+  assert.equal(await browser("eval", `document.querySelector(${JSON.stringify(picker)}).getBoundingClientRect().right <= innerWidth`), "true");
+  await browser("set", "viewport", "1280", "900");
+  assert.equal(await browser("get", "count", '.inspector select[name="effort"]'), "0");
+  assert.equal(await browser("get", "count", save + ":disabled"), "1");
+  await pick("role.supervisor");
+  await browser("fill", '#controls input[type="search"]', "browser-custom");
+  await pick(role);
+  await browser("fill", '#controls input[type="search"]', "");
+  assert.equal(await roleRequests(), 1);
+
+  await setModel("role.reviewer", model, model);
+  assert.equal(await roleRequests(), 3);
+  await setModel(role, model, model);
+  await setModel("role.supervisor", model, model);
+  await setModel(role, "inherit", "inherited");
+
+  const endpoint = new URL("/api/role-defaults", web.url);
+  const authorization = "Bearer " + web.token;
+  const {result:{editor}} = await (await fetch(endpoint, {headers:{authorization}})).json();
+  const changed = await fetch(endpoint, {method:"PUT", headers:{authorization, origin:endpoint.origin, "content-type":"application/json"},
+    body:JSON.stringify({id:"role.reviewer", revision:editor.revision, preferences:{model:null}})});
+  assert.equal(changed.status, 200, await changed.text());
+  await browser("select", picker, model);
+  await clickSave();
+  await browser("wait", "--text", "Refresh to load the latest catalog.");
+  assert.equal(await browser("get", "value", picker), model);
+  await browser("click", "#actions button");
+  await setModel(role, model, model);
+});
+
 test("Supervisor session scope uses the authenticated agent directory inventory and settings", {timeout:60000}, async t => {
   register();
   const {makeEnv, spawnDaemon} = await import("../../pi-better-server/test/helpers.ts");

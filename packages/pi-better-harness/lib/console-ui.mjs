@@ -34,13 +34,17 @@ function node(tag,text) {
   if (text !== undefined) n.textContent = text;
   return n;
 }
-async function api(action,args = {}) {
-  const res = await fetch("/api",{method:"POST",headers:{authorization:"Bearer " + token,"content-type":"application/json"},body:JSON.stringify({action,...args})});
+async function requestJson(path, method, body) {
+  const headers = {authorization:"Bearer " + token};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(path, {method, headers, body:JSON.stringify(body)});
   if (res.status === 403) throw Error("Open the private URL printed by the launcher.");
   const data = await res.json();
+  if (res.status === 409) throw Error(data.error + " Refresh to load the latest catalog.");
   if (!res.ok) throw Error(data.error);
   return data.result;
 }
+function api(action,args = {}) { return requestJson("/api", "POST", {action,...args}); }
 function report(error) { el("notice").textContent = error.message; }
 function button(text,fn) { const b = node("button",text); b.onclick = () => Promise.resolve().then(fn).catch(report); return b; }
 function link(label,url) { const a = node("a",label); a.href = url; return a; }
@@ -246,11 +250,13 @@ function detail() {
   addEventListener("pageshow",e=>{ if(e.persisted) read(); });
   read();
 }
-function catalogDefaults(row, editor, refresh, supervisor = false) {
+function catalogDefaults(row, editor, refresh, { modelOnly = false, supervisor = false, savePreferences } = {}) {
   const form = box("fieldset", "catalog-defaults");
-  form.append(node("legend", "Personal defaults"));
+  form.append(node("legend", modelOnly ? "Catalog default model" : "Personal defaults"));
   const fields = new Map();
-  for (const [key, label, choices] of [["model", "Model", editor.models], ["effort", "Reasoning effort", editor.efforts]]) {
+  const defaults = [["model", "Model", editor.models]];
+  if (!modelOnly) defaults.push(["effort", "Reasoning effort", editor.efforts]);
+  for (const [key, label, choices] of defaults) {
     const current = row.fields?.[key]?.value ?? "inherited";
     const input = select([["", "Keep current · " + current], ["inherit", "Inherit"], ...choices.map(value => [value, value])]);
     input.name = key;
@@ -262,12 +268,13 @@ function catalogDefaults(row, editor, refresh, supervisor = false) {
   const submit = async (op, preferences) => {
     form.disabled = true;
     try {
-      await api(supervisor ? "supervisor_catalog" : "save_personal_defaults", {id:row.id, op, revision:editor.revision, preferences});
+      if (savePreferences) await savePreferences(preferences);
+      else await api(supervisor ? "supervisor_catalog" : "save_personal_defaults", {id:row.id, op, revision:editor.revision, preferences});
       await refresh();
     } catch (error) { status.textContent = error.message; }
     finally { form.disabled = false; }
   };
-  const save = button("Save personal defaults", async () => {
+  const save = button(modelOnly ? "Save default model" : "Save personal defaults", async () => {
     const preferences = {};
     for (const [key, input] of fields) if (input.value) preferences[key] = input.value === "inherit" ? null : input.value;
     await submit("preferences", preferences);
@@ -522,7 +529,7 @@ async function supervisorSettings() {
       await overview();
       el("notice").textContent = "Supervisor diagnostic preferences saved.";
     };
-    diagnostic.append(values, catalogDefaults(row, editor, refresh, true), supervisorInstructions(row, editor, refresh));
+    diagnostic.append(values, catalogDefaults(row, editor, refresh, {supervisor:true}), supervisorInstructions(row, editor, refresh));
   } else diagnostic.append(node("p", data.catalogError ?? row?.validation?.[0]?.message ?? "Supervisor role unavailable."));
   content.append(settings, capability, diagnostic);
 }
@@ -556,10 +563,19 @@ function supervisorInstructions(row, editor, refresh) {
 async function inventory() {
   const version = observation;
   el("notice").textContent = "Loading…";
-  const read = () => api("host_inventory",{inventory:page});
-  let {dir, rows, editor, needsServer} = await read();
+  const read = async () => {
+    const inventory = await api("host_inventory", {inventory:page});
+    if (page !== "catalog" || inventory.editor || inventory.needsServer) return inventory;
+    try {
+      const {roles, editor:roleEditor} = await requestJson("/api/role-defaults", "GET");
+      return {...inventory, rows:[...roles, ...inventory.rows.filter(row => row.kind !== "role")], roleEditor};
+    } catch (error) {
+      return {...inventory, roleEditorError:error.message};
+    }
+  };
+  let {dir, rows, editor, needsServer, roleEditor, roleEditorError} = await read();
   if (version !== observation) return;
-  el("notice").textContent = "";
+  el("notice").textContent = roleEditorError ? "Could not load role model choices. " + roleEditorError : "";
   agentDirectory(dir);
   if (needsServer) {
     el("notice").textContent = "Start the local server to edit personal agent defaults.";
@@ -595,6 +611,16 @@ async function inventory() {
   if (page === "tools") controls.append(field("View",format));
   const expandedTools = new Set();
   let selected;
+  const refreshDefaults = async (row, message) => {
+    if (version !== observation) return;
+    const updated = await read();
+    if (version !== observation) return;
+    ({rows, editor, roleEditor} = updated);
+    selected = rows.find(item => item.id === selected?.id);
+    draw();
+    el("notice").textContent = message + row.name + "." +
+      (updated.roleEditorError ? " Could not reload role model choices. " + updated.roleEditorError : "");
+  };
   const draw = () => {
     content.replaceChildren();
     const search = query.value.trim().toLowerCase();
@@ -618,15 +644,15 @@ async function inventory() {
           candidate:isSupervisor ? "custom" : row.id || row.name,
         })));
       }
-      if (editor && row.fields) inspector.append(catalogDefaults(row, editor, async () => {
-        const updated = await read();
-        if (version !== observation) return;
-        rows = updated.rows;
-        editor = updated.editor;
-        selected = rows.find(item => item.id === selected?.id);
-        draw();
-        el("notice").textContent = "Saved personal defaults for " + row.name + ".";
-      }));
+      if (editor && row.fields) {
+        inspector.append(catalogDefaults(row, editor, () => refreshDefaults(row, "Saved personal defaults for ")));
+      } else if (roleEditor && row.kind === "role" && row.fields) {
+        const {revision} = roleEditor;
+        inspector.append(catalogDefaults(row, roleEditor, () => refreshDefaults(row, "Saved default model for "), {
+          modelOnly:true,
+          savePreferences:preferences => requestJson("/api/role-defaults", "PUT", {id:row.id, revision, preferences})
+        }));
+      }
       inspector.append(raw);
       for (const item of results.querySelectorAll("button")) item.setAttribute("aria-pressed",String(item.dataset.name === row.name));
     };

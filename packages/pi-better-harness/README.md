@@ -409,8 +409,10 @@ To open either editor from Pi, start `PI_HARNESS_WEB_UI=1 pi`, run
 first row of **Agents** or **Prompts**. **Edit agent defaults** saves the
 model and reasoning effort for a personal role or named agent. It uses
 the models available to the current Pi session. **Manage prompts**
-opens the prompt revision editor. The standalone web console opens the
-catalog in view-only mode. All use the current Pi agent directory
+opens the prompt revision editor. In the standalone Web Console, open **Agent Catalog**
+to set the default model for any personal catalog role, including Supervisor.
+In the TUI, select the role and model, then press **Ctrl+S** to save the same personal default.
+All use the current Pi agent directory
 (`PI_CODING_AGENT_DIR`). The CLI prints a
 private loopback URL and opens the browser. Set `BROWSER=none` to print
 the URL only. Stop the CLI to close the server.
