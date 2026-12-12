@@ -32,8 +32,9 @@ test("the hosted Windows completion emitter publishes safe active RPC timing", (
 });
 
 test("worker readiness still validates the B packs before installing A", t => {
-  const root = mkdtempSync(join(tmpdir(), "pi-embedded-readiness-"));
+  const root = mkdtempSync(join(tmpdir(), "pi embedded readiness "));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const tar = process.platform === "win32" ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
   const sdk = join(root, "node_modules/@earendil-works/pi-coding-agent");
   mkdirSync(sdk, { recursive: true });
   writeFileSync(join(sdk, "package.json"), JSON.stringify({ version: "1.7.0", bin: "cli.js" }));
@@ -54,7 +55,7 @@ test("worker readiness still validates the B packs before installing A", t => {
     writeFileSync(join(packageDir, "src", "version.ts"), `export const version = ${JSON.stringify(version)};`);
     if (name === goal) writeFileSync(join(packageDir, "src", "permission-hold.ts"), `// ${directory} Goal permission producer\n`);
     const dest = join(root, directory, `${name}-${version}.tgz`);
-    execFileSync("tar", ["-czf", dest, "-C", dirname(packageDir), "package"]);
+    execFileSync(tar, ["-czf", dest, "-C", dirname(packageDir), "package"]);
     return dest;
   };
   const a = [pack("a", "pi-better-server", "1.0.0"), pack("a", "pi-better-harness", "1.0.0", { "pi-better-server": "1.0.0" }, components)];
@@ -82,19 +83,33 @@ test("worker readiness still validates the B packs before installing A", t => {
     import { execFileSync } from 'node:child_process';
     import { createHash } from 'node:crypto';
     import { readFileSync, writeFileSync } from 'node:fs';
-    import { join } from 'node:path';
+    import { basename, join } from 'node:path';
     import { attestInstalledPackages } from ${JSON.stringify(new URL("../packages/pi-better-server/test/support/installed-embedded-stages.mjs", import.meta.url).href)};
+    const tar = ${JSON.stringify(tar)};
     if (process.argv[2] === 'pack') {
       execFileSync(process.execPath, [${JSON.stringify(npm)}, ...process.argv.slice(2)], {stdio:'inherit'});
+      console.log('Fixture npm packed ' + basename(process.cwd()));
     } else {
       const root = join(process.cwd(), '../..');
       const { candidate, next, goalArchives, integrity, serverIdentities } = JSON.parse(readFileSync(join(root, 'artifacts.json')));
       const names = ${JSON.stringify(["pi-better-harness", ...components, goal, "pi-better-server"])};
+      const synthetic = next['pi-better-harness'] === '999.0.0-windows-embedded';
+      const aDir = join(root, candidate['pi-better-goal'] ? '../pinned' : '../a');
+      const bDir = synthetic ? root : join(root, '../reviewed-b');
+      const verifyArchive = async (manifest, name, version, directory) => {
+        assert.equal(manifest.version, version);
+        const response = await fetch(manifest.dist.tarball);
+        assert.equal(response.status, 200);
+        const bytes = Buffer.from(await response.arrayBuffer());
+        assert.deepEqual(bytes, readFileSync(join(directory, name + '-' + version + '.tgz')));
+        assert.equal(manifest.dist.integrity, 'sha512-' + createHash('sha512').update(bytes).digest('base64'));
+        assert.equal(manifest.dist.integrity, integrity[name + '@' + version]);
+      };
       for (const name of names) {
         const { versions } = await (await fetch(process.env.npm_config_registry + '/' + name)).json();
-        if (candidate[name]) assert.equal(versions[candidate[name]].version, candidate[name]);
+        if (candidate[name]) await verifyArchive(versions[candidate[name]], name, candidate[name], aDir);
         if (next[name]) {
-          assert.equal(versions[next[name]].version, next[name]);
+          await verifyArchive(versions[next[name]], name, next[name], bDir);
           if (name !== 'pi-better-server' && name !== 'pi-better-goal') assert.equal(versions[next[name]].dependencies['pi-better-server'], next['pi-better-server']);
           if (name === 'pi-better-harness') for (const component of ${JSON.stringify([...components, goal])}) {
             if (next[component]) assert.equal(versions[next[name]].dependencies[component], next[component]);
@@ -107,12 +122,12 @@ test("worker readiness still validates the B packs before installing A", t => {
       const response = await fetch(process.env.npm_config_registry + goal.tarball);
       assert.equal(response.status, 200);
       const bytes = Buffer.from(await response.arrayBuffer());
-      const source = execFileSync('tar', ['-xOzf', '-', 'package/src/permission-hold.ts'], { input: bytes });
+      const source = execFileSync(tar, ['-xOzf', '-', 'package/src/permission-hold.ts'], { input: bytes });
       const expected = candidate['pi-better-goal'] ? '// pinned Goal permission producer\\n' : '// reviewed-b Goal permission producer\\n';
       assert.equal(source.toString(), expected);
       assert.equal(goal.permissionSha256, createHash('sha256').update(source).digest('hex'));
       assert.equal(integrity['pi-better-goal@' + next['pi-better-goal']], 'sha512-' + createHash('sha512').update(bytes).digest('base64'));
-      if (next['pi-better-harness'] === '999.0.0-windows-embedded') {
+      if (synthetic) {
         const runNpm = (...args) => execFileSync(process.execPath, [${JSON.stringify(npm)}, ...args,
           '--ignore-scripts', '--no-audit', '--no-fund', '--fetch-retries=0', '--cache', join(root, 'test-npm-cache')]);
         const attest = generation => {
@@ -125,9 +140,9 @@ test("worker readiness still validates the B packs before installing A", t => {
         runNpm(...process.argv.slice(2));
         attest(candidate);
         for (const name of names) {
-          const files = archive => execFileSync('tar', ['-tf', archive], { encoding: 'utf8' }).trim().split(/\\r?\\n/)
+          const files = archive => execFileSync(tar, ['-tf', archive], { encoding: 'utf8' }).trim().split(/\\r?\\n/)
             .filter(file => !file.endsWith('/')).sort();
-          assert.deepEqual(files(join(root, name + '-' + next[name] + '.tgz')), files(join(root, '../pinned', name + '-' + candidate[name] + '.tgz')));
+          assert.deepEqual(files(join(bDir, name + '-' + next[name] + '.tgz')), files(join(aDir, name + '-' + candidate[name] + '.tgz')));
         }
         // Pi updates an unversioned npm source by installing its latest tag.
         writeFileSync(join(root, 'latest'), 'B');
@@ -144,6 +159,8 @@ test("worker readiness still validates the B packs before installing A", t => {
   assert.ifError(hosted.error);
   assert.match(hosted.stdout, /Pinned A and exact B registry proved before driver/, hosted.stderr);
   assert.match(hosted.stderr, /Generation A reification exited \(7\)/);
+  const packed = [...hosted.stdout.matchAll(/^Fixture npm packed pack-(.*)$/gm)].map(([, name]) => name).sort();
+  assert.deepEqual(packed, process.platform === "darwin" ? [] : ["pi-better-harness", "pi-better-server", ...components, goal].sort());
 
   const nextDir = "reviewed-b";
   const bPins = Object.fromEntries(["pi-better-server", ...components, goal].map(name => [name, "2.0.0"]));
@@ -166,6 +183,7 @@ test("worker readiness still validates the B packs before installing A", t => {
   assert.match(explicit("wrong-same-version-goal", pinned, sameGoal).stderr, /Same-version pi-better-goal must have identical bytes/);
   const historical = explicit("historical-a", a, nextDir, "active-update", inspect);
   assert.match(historical.stdout, /Pinned A and exact B registry proved before driver/, historical.stderr);
+  assert.doesNotMatch(historical.stdout, /Fixture npm packed/);
   assert.match(historical.stderr, /Generation A reification exited \(7\)/);
 });
 

@@ -325,7 +325,8 @@ async function runEmbedded(root, npm, packs, options) {
   if (stageSource) verifyCaptureSource(stageSource, stageSourceSha256, attempt, stageName, candidateManifest);
   if (!hosted && stageName === "full") requireTargetedPasses(candidateManifest, approval, approvalSha256);
   if (!windows) for (const directory of ["home", "tmp"]) mkdirSync(join(root, directory), { mode: 0o700 });
-  const useArchiveOverlay = !nextPacks && (windows || process.platform === "darwin");
+  // Use npm's packer for synthetic Windows updates. The overlay relies on bsdtar's build-specific options.
+  const useArchiveOverlay = !nextPacks && process.platform === "darwin";
   const tar = windows ? join(process.env.SystemRoot, "System32", "tar.exe") : useArchiveOverlay ? "/usr/bin/tar" : "tar";
   const nextVersion = "999.0.0-windows-embedded";
   // npm can satisfy a tarball by integrity from a previous local fixture run.
