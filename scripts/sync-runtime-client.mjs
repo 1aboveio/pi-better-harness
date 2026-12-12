@@ -1,15 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import ts from "typescript";
+import { gunzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { tsImport } from "tsx/esm/api";
 
-const { createServerArchiveParts, decodeServerArchive, readPackagedServerArchive, serverArchiveVariant } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
+const { createServerArchiveParts, decodeServerArchive, readIndexedServerArtifact, readPackagedServerArchive, serverArchiveVariant } = await tsImport("../packages/pi-better-server/src/startup/artifact.ts", import.meta.url);
 const { NODE_DISTRIBUTIONS, PINNED_NODE_VERSION, BUNDLED_NODE_VERSIONS, digest } = await tsImport("../packages/pi-better-server/scripts/private-runtime/format.ts", import.meta.url);
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const localServer = join(root, "packages/pi-better-server");
+const indexedPack = process.env.PI_SERVER_INDEXED_PACK === "1";
 const clients = ["pi-better-subagents", "pi-better-background-tasks"];
 const selected = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url ? process.argv[2] : undefined;
 if (selected && ![...clients, "pi-better-server"].includes(selected)) throw Error("Unknown runtime package: " + selected);
@@ -18,8 +20,14 @@ async function buildWorkspaceArchives() {
   await import("./sync-runtime-domain.mjs");
   const archiveDir = join(localServer, "runtime-artifacts");
   mkdirSync(archiveDir, {recursive:true});
-  const { source, headers } = createServerArchiveParts(platforms, localServer, BUNDLED_NODE_VERSIONS);
-  writeFileSync(join(archiveDir, "source.gz"), source);
+  const { source, headers, sourcePaths } = createServerArchiveParts(platforms, localServer, BUNDLED_NODE_VERSIONS);
+  if (indexedPack) {
+    writeFileSync(join(archiveDir, "source-files.json"), JSON.stringify(sourcePaths));
+    rmSync(join(archiveDir, "source.gz"), { force: true });
+  } else {
+    writeFileSync(join(archiveDir, "source.gz"), source);
+    rmSync(join(archiveDir, "source-files.json"), { force: true });
+  }
   for (const { build, bytes } of headers) {
     writeFileSync(join(archiveDir, `${serverArchiveVariant(build.platform, build.nodeVersion)}.build.gz`), bytes);
   }
@@ -34,12 +42,21 @@ for (const name of clients) {
   if (manifest.name !== "pi-better-server" || manifest.version !== pinned) throw Error(name + " requires pi-better-server@" + pinned);
   // A fresh workspace has no generated archives. A supplied published package must be complete.
   if (selected && !process.env.PI_RUNTIME_SERVER_PACKAGE_DIR && source === localServer &&
-      ["source.gz", ...platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.map(version => `${serverArchiveVariant(platform, version)}.build.gz`))]
+      [indexedPack ? "source-files.json" : "source.gz", ...platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.map(version => `${serverArchiveVariant(platform, version)}.build.gz`))]
         .some(file => !existsSync(join(source, "runtime-artifacts", file)))) {
     await buildWorkspaceArchives();
   }
+  const sourceIndexed = existsSync(join(source, "runtime-artifacts", "source-files.json"));
   const artifacts = platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.flatMap(version => {
     if (version !== PINNED_NODE_VERSION && !existsSync(join(source, "runtime-artifacts", `${serverArchiveVariant(platform, version)}.build.gz`))) return [];
+    if (sourceIndexed) {
+      // The first gzip member is a partial JSON object shared with the legacy format.
+      const header = readFileSync(join(source, "runtime-artifacts", `${serverArchiveVariant(platform, version)}.build.gz`));
+      const { build } = JSON.parse(gunzipSync(header).toString("utf8") + "}");
+      readIndexedServerArtifact(source, build);
+      if (build.platform !== platform || build.serverVersion !== pinned || build.nodeVersion !== version) throw Error("Unexpected pinned Server archive for " + platform);
+      return [{ build, source: "package-files" }];
+    }
     const bytes = readPackagedServerArchive(source, platform, readFileSync, version);
     const {build} = decodeServerArchive(bytes);
     if (build.platform !== platform || build.serverVersion !== pinned || build.nodeVersion !== version) throw Error("Unexpected pinned Server archive for " + platform);
@@ -62,7 +79,7 @@ for (const name of clients) {
   writeFileSync(join(target, "src/runtime/startup-worker.mjs"), readFileSync(join(source, "src/runtime/startup-worker.mjs")));
   mkdirSync(join(target, "artifacts"), { recursive: true });
   writeFileSync(join(target, "src/runtime/work-client.mjs"), readFileSync(join(source, "src/runtime/work-client.mjs"), "utf8").replace("./windows-native.ts", "./windows-native.mjs"));
-  for (const { build, sha256 } of artifacts) {
-    writeFileSync(join(target, "artifacts", `${serverArchiveVariant(build.platform, build.nodeVersion)}.json`), JSON.stringify({ build, sha256 }));
+  for (const pin of artifacts) {
+    writeFileSync(join(target, "artifacts", `${serverArchiveVariant(pin.build.platform, pin.build.nodeVersion)}.json`), JSON.stringify(pin));
   }
 }

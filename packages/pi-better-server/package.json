@@ -13,6 +13,7 @@
   "files": [
     "bin",
     "runtime-artifacts/source.gz",
+    "runtime-artifacts/source-files.json",
     "runtime-artifacts/*.build.gz",
     "src",
     "dist/install.mjs",

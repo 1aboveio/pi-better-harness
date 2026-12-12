@@ -164,7 +164,9 @@ function verifyDoctor(directory) {
     assert.ok(active.checks.some(c => c.id === "probe.managed-node" && c.status === "not-tested"), JSON.stringify(active));
   }
   console.log("Installed Runtime Doctor passive report (synthetic fixture):\n" + text);
-  const archive = join(directory, "node_modules", "pi-better-server", "runtime-artifacts", "source.gz");
+  const artifacts = join(directory, "node_modules", "pi-better-server", "runtime-artifacts");
+  const sourceIndex = join(artifacts, "source-files.json");
+  const archive = existsSync(sourceIndex) ? sourceIndex : join(artifacts, "source.gz");
   const held = `${archive}.fixture-held`;
   renameSync(archive, held);
   try {

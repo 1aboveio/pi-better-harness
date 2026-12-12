@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync, gunzipSync } from "node:zlib";
 import type { ServerArtifact, ServerBuild, RuntimePlatform, StagedRuntime } from "./managed-types.ts";
-import { PINNED_NODE_VERSION, digest, nodeDistribution, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
+import { PINNED_NODE_VERSION, digest, nodeDistribution, safeSourcePath, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
 
 export const ownPackageDir = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -53,7 +53,7 @@ export function createServerArchiveParts(platforms: readonly RuntimePlatform[], 
   }));
   // Concatenated gzip members decode to the existing format-1 payload.
   const source = gzipMember(`,"files":${stable(files)},"format":1}`);
-  return { source, headers };
+  return { source, headers, sourcePaths: files.map(file => file.path) };
 }
 
 function gzipMember(text: string): Buffer {
@@ -88,6 +88,51 @@ export function readPackagedServerArchive(packageDir: string, platform: RuntimeP
     return read(join(directory, `${platform}.gz`));
   }
   return Buffer.concat([header, read(join(directory, "source.gz"))]);
+}
+
+export function readIndexedServerArtifact(
+  packageDir: string,
+  build: ServerBuild,
+  read: (path: string) => Buffer = readFileSync,
+): ServerArtifact {
+  validateBuild(build);
+  const index = read(join(packageDir, "runtime-artifacts", "source-files.json"));
+  if (index.length > 6 * 1024 * 1024) throw new Error("Artifact: source index size limit");
+  const paths: unknown = JSON.parse(index.toString("utf8"));
+  if (!Array.isArray(paths) || paths.length > 10000) throw new Error("Artifact: invalid source index");
+  const keys = new Set<string>();
+  let size = 0;
+  const files = paths.map(path => {
+    if (!safeSourcePath(path) || keys.has(path.toLowerCase())) throw new Error("Artifact: unsafe or duplicate path");
+    keys.add(path.toLowerCase());
+    let bytes = read(join(packageDir, path));
+    if (path === "package.json") {
+      const { name, version } = JSON.parse(bytes.toString("utf8"));
+      bytes = Buffer.from(stable({ name, version, type: "module" }));
+    }
+    size += bytes.length;
+    if (bytes.length > 12 * 1024 * 1024 || size > 48 * 1024 * 1024) throw new Error("Artifact: source size limit");
+    return { path, data: bytes.toString("base64") };
+  });
+  // The client pins the exact build and its canonical source/dependency digests.
+  // The reconstructed gzip bytes can vary between supported host Nodes.
+  validatePayload({ format: 1, build, files });
+  const bytes = Buffer.concat([gzipMember(`{"build":${stable(build)}`), gzipMember(`,"files":${stable(files)},"format":1}`)]);
+  return { build, bytes, sha256: digest(bytes) };
+}
+
+export function readPinnedServerArtifact(
+  packageDir: string,
+  platform: RuntimePlatform,
+  pin: { build: ServerBuild; sha256?: string; source?: "package-files" },
+  read: (path: string) => Buffer = readFileSync,
+  version: string = PINNED_NODE_VERSION,
+): ServerArtifact {
+  if (pin.source === "package-files") return readIndexedServerArtifact(packageDir, pin.build, read);
+  if (typeof pin.sha256 !== "string") throw new Error("Artifact: missing archive checksum");
+  const artifact = { build: pin.build, sha256: pin.sha256, bytes: readPackagedServerArchive(packageDir, platform, read, version) };
+  decodeServerArtifact(artifact);
+  return artifact;
 }
 
 export function decodeServerArchive(bytes: Buffer): ArtifactPayload {

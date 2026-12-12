@@ -1,0 +1,3 @@
+# npm normalizes CRLF on an executable's shebang after packing. Keep its
+# bytes unchanged between an indexed Server tarball and the npm install.
+/packages/pi-better-server/src/cli.ts text eol=lf

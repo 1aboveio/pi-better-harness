@@ -339,6 +339,12 @@ jobs:
           New-Item -ItemType Directory packs | Out-Null
           npm pack -w pi-better-server --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $server = @(Get-ChildItem packs -Filter 'pi-better-server-*.tgz')
+          if ($server.Count -ne 1) { throw 'Expected exactly one Server tarball' }
+          $serverPackage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'indexed-server-package')
+          tar -xzf $server[0].FullName --strip-components=1 -C $serverPackage.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PI_RUNTIME_SERVER_PACKAGE_DIR = $serverPackage.FullName
           npm pack -w pi-better-subagents --pack-destination packs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run pack:compact-background -- packs
@@ -349,6 +355,7 @@ jobs:
           }
         env:
           SUITE: ${{ matrix.suite }}
+          PI_SERVER_INDEXED_PACK: "1"
 
       - name: Verify installed startup profiles as an ordinary Windows user
         env:
