@@ -243,9 +243,7 @@ and the background-work navigator are independent UI surfaces and remain visible
 Changing tool output saves the choice in
 global `settings.json` under `piBetterHarness.toolStyle`, as well as the current
 session. New sessions inherit it; resumed branches retain their own saved choice.
-This is a version-sensitive internal TUI adapter,
-tested with Pi 0.82.1, 0.99.1, and the bundled Pi 1.0.4 CLI; incompatible APIs
-produce a warning and leave ordinary output enabled. Print/RPC output and
+The adapter uses internal TUI APIs. If those APIs are incompatible, Harness warns and keeps ordinary output enabled. Print/RPC output and
 exported transcripts are unchanged.
 
 The installer includes this Harness-owned extension. To run it directly from a checkout:
@@ -593,7 +591,7 @@ Use the installer when you want every core extension with standalone package ide
 
 | Requirement | Support |
 |-------------|---------|
-| Pi | Required |
+| Pi | 1.0.0 or later |
 | Recommended install | `npx pi-better-harness install` |
 | Managed Subagents and Background Tasks | macOS and Linux on x64 or arm64. Windows x64 support starts with Harness 0.64.0 for tasks that can run without kernel sandboxing. [Windows Server 2022 acceptance (#917)](https://github.com/1aboveio/pi-better-harness/issues/917) |
 | Write sandbox on macOS | Seatbelt (`sandbox-exec`), ships with the OS |

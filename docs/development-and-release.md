@@ -84,7 +84,7 @@ Server ships one compressed runtime source payload and a small build header for 
 
 ## Development
 
-Use Node.js 22.19.0 or newer, matching Pi's minimum version.
+Use Pi 1.0.0 or newer and Node.js 22.19.0 or newer.
 
 ```sh
 npm install

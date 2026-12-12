@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Raise the minimum supported Pi version to 1.0.0. Upgrade Pi before installing this Harness version or its standalone extensions.
 - Install the exact Background Tasks and Subagents versions as npm dependencies of Harness. Harness still loads both extensions by default and keeps running sessions on their original runtime generation across updates.
 
 ## [pi-better-harness@0.73.1] - 2026-12-10

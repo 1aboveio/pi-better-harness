@@ -381,7 +381,7 @@ wait. The watcher observes delivery; the model interprets its result. The tool
 does not enqueue or merge a pull request.
 
 With Subagents loaded, workers can use the guarded operation bridge and park
-while waiting. Parking requires SDK 0.82.1 or later. The worker saves its wait
+while waiting. Parking requires Pi SDK 1.0.0 or later. The worker saves its wait
 result, exits cleanly and releases its capacity slot. The same conversation can
 resume after settlement when its original parent session and branch are active
 and current capacity, Goal, workflow and permission gates allow it. Restarting Pi

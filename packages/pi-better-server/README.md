@@ -505,7 +505,7 @@ UI: `!hostname` returned `r5`, and a model-driven remote tool call returned
 `CLIENT_REMOTE_OK r5`. Disconnect, reconnect and lost-transport recovery restored
 the expected local and remote histories.
 
-The complete server suite passes on both supported SDK test layouts: **702 passed,
+Earlier server-suite runs recorded **702 passed,
 18 expected skips on SDK 0.82.1**, and **713 passed, 7 expected skips on SDK 1.2.0**.
 Each layout covers 720 tests with no failures or cancellations. Both TypeScript
 checks pass. Skips cover SDK-specific behavior and opt-in installation checks.
@@ -762,9 +762,9 @@ client above also cannot transport arbitrary custom screens. Project workspaces
 belong outside the runtime installation, for example under `~/workspaces/`.
 
 The bootstrap script defaults to Pi 1.7.0. Set `PI_VERSION` to select another version.
-The daemon works on Pi 0.82 and 1.x, and `hello` reports the installed one. On Pi 1.x the
+The daemon requires Pi 1.0.0 or later. `hello` reports the installed version. On Pi 1.x the
 `prompt`, `steer` and `follow_up` responses carry Pi's `data.disposition`
-(`started`, `handled` or `queued`); on 0.82 they carry no data.
+(`started`, `handled` or `queued`).
 `scripts/test-on-pi.sh <pi-version>` runs the package tests against any Pi version in an
 isolated install, leaving the repo's lockfile alone.
 

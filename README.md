@@ -16,7 +16,7 @@
 
 ## Installation
 
-Harness uses the same Node.js minimum as Pi (22.19.0). The official Pi installer can install Node.js when needed.
+Harness requires Pi 1.0.0 or later and Node.js 22.19.0 or later. The official Pi installer can install Node.js when needed.
 
 With [Pi](https://pi.dev) installed, choose either method and run it from your project. The Pi Package Catalog command installs Harness as one bundle.
 
