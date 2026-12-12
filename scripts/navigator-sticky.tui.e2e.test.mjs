@@ -12,14 +12,14 @@
 // renders it as a TUI-only custom entry that scrolls with the conversation.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
 import { ensureRuntime } from "../packages/pi-better-subagents/runtime-client/src/runtime/client.mjs";
-import { removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const piCli = process.env.PI_NAVIGATOR_STICKY_CLI ?? process.env.PI_NAVIGATOR_CLI ?? join(root, "node_modules", ".bin", "pi");
@@ -57,8 +57,8 @@ const afterReloadRow = chatRow(3);
 const lastScrollRow = chatRow(27); // rows 4..27 scroll the navigator away
 const reloadStatusLine = "Reloaded keybindings";
 
-test("real TUI: Pin work panels pins the shared host, moves it into chat when Off, and restores the saved choice", { skip }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-navigator-sticky-"));
+test("real TUI: Pin work panels pins the shared host, moves it into chat when Off, and restores the saved choice", { skip }, async (t) => {
+  const dir = makeOwnedRuntimeFixture("pi-navigator-sticky-");
   const socket = `navigator-sticky-${process.pid}`;
   const log = join(dir, "calls.jsonl");
   const ready = join(dir, "ready");
@@ -66,6 +66,10 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
   const agent = join(dir, "agent");
   const serverDir = join(agent, "server");
   let runtimeOwner;
+  t.after(async () => {
+    await stopOwnedRuntime(serverDir, runtimeOwner);
+    removeOwnedFixture(dir);
+  });
   const preferences = join(agent, "settings.json");
   mkdirSync(agent);
   // Fullscreen keeps the transcript and the pinned widget in one stable viewport.
@@ -229,8 +233,6 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
     assert.deepEqual(calls(), [], "the whole journey must not invoke the model");
   } finally {
     spawnSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
-    await stopOwnedRuntime(serverDir, runtimeOwner);
-    removeOwnedFixture(dir);
   }
 });
 

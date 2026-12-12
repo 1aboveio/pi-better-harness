@@ -3,12 +3,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test, { after } from "node:test";
-import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 import { Type } from "typebox";
 
 const sdkUrl = process.env.PI_CODEMODE_TEST_SDK_DIR
@@ -19,7 +18,7 @@ const ai = await import(process.env.PI_CODEMODE_TEST_SDK_DIR
   ? new URL("../../pi-ai/dist/index.js", sdkUrl).href
   : import.meta.resolve("@earendil-works/pi-ai"));
 const settingsType = "pi-better-subagents-settings";
-const root = mkdtempSync(join(tmpdir(), "pi-subagent-settings-runtime-"));
+const root = makeOwnedRuntimeFixture("pi-subagent-settings-runtime-");
 const agentDir = join(root, "agent");
 const previousEnv = Object.fromEntries(["PI_CODING_AGENT_DIR", "TMPDIR", "TMP", "TEMP"]
   .map((key) => [key, process.env[key]]));
@@ -204,7 +203,8 @@ test("real Pi refreshes live parent occupancy and source revisions during one fo
     // The policy sits at the end of the system prompt: outside the compaction
     // window and inside the cached prefix, so it is not re-sent as a conversation
     // message on every request.
-    const prompt = requests[index].context.systemPrompt ?? "";
+    const context = requests[index].context;
+    const prompt = context.systemPrompt ?? ai.getCurrentSystemPrompt?.(context.messages) ?? "";
     assert.match(prompt, new RegExp(`Concurrency limit: ${cap} \\(`), "the system prompt carries the cap");
     assert.ok(prompt.includes(delegationPrompt(mode)), "the system prompt carries the complete delegation prompt");
     if (snapshot) {

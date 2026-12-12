@@ -1,7 +1,16 @@
-import { chmodSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { inspectDaemonOwner } from "../../packages/pi-better-server/src/daemon-owner.ts";
+
+/** Allocate a private fixture root for a managed runtime. The caller owns cleanup. */
+export function makeOwnedRuntimeFixture(prefix) {
+  // The runtime registers its canonical socket path. On macOS, TMPDIR plus
+  // registry isolation can already consume most of the 103-byte path budget.
+  const base = process.platform === "darwin" ? realpathSync("/tmp") : tmpdir();
+  return mkdtempSync(join(base, prefix));
+}
 
 export async function prepareOwnedRuntime(agentDir) {
   // Fixture setup owns the canonical build prerequisite, once per test process.

@@ -39,7 +39,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, afterEach, test } from "node:test";
-import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const fixtures = join(repoRoot, "scripts", "fixtures", "observed-waits");
@@ -800,7 +800,8 @@ async function callSessionTool(session, name, params = {}) {
  * through the ordinary `toolExtensions` config mapping.
  */
 async function openProductionParent(project) {
-    const agentDir = support.tempDirectory("acceptance-cli-agent");
+    const agentDir = makeOwnedRuntimeFixture("acceptance-cli-agent-");
+    runtimeOwners.set(agentDir, undefined);
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     const previousParentTrace = process.env.ACCEPTANCE_PARENT_TRACE;
     // Background's store and the Subagents config both resolve the agent
