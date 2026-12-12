@@ -362,6 +362,7 @@ jobs:
           node-version: 24
           cache: npm
       - name: Install locked dependencies for the candidate packs
+        if: matrix.check != 'embedded'
         env:
           SUITE: ${{ matrix.suite }}
         run: |
@@ -373,29 +374,23 @@ jobs:
           npm ci --prefer-offline --no-audit --no-fund --include-workspace-root @workspaces
 
       - name: Pack the candidate packages
-        run: |
-          node scripts/sync-operation-coordinator.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node scripts/sync-task-sandbox.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory packs | Out-Null
-          npm pack --quiet -w pi-better-server -w pi-better-subagents --pack-destination packs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run pack:compact-background -- packs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:SUITE -eq 'harness') {
-            npm pack --quiet -w pi-better-goal -w pi-better-harness --pack-destination packs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+        if: matrix.check != 'embedded'
+        run: ./scripts/fixtures/build-windows-installed-packs.ps1 -Suite $env:SUITE -Destination packs
         env:
           SUITE: ${{ matrix.suite }}
 
       - name: Verify installed ${{ matrix.name }} as an ordinary Windows user
+        if: matrix.check != 'embedded'
         shell: powershell
         env:
           SUITE: ${{ matrix.suite }}
           HARNESS_CHECK: ${{ matrix.check }}
         run: ./scripts/verify-windows-runtime-user.ps1 -Packs packs -Product -DirectOnly -DirectSuite $env:SUITE -HarnessCheck $env:HARNESS_CHECK -SeedNpmCache
+
+      - name: Verify installed harness-embedded as an ordinary Windows user
+        if: matrix.check == 'embedded'
+        shell: powershell
+        run: ./scripts/verify-windows-runtime-user.ps1 -ParallelEmbeddedBuild -Product -DirectOnly -DirectSuite harness -HarnessCheck embedded -SeedNpmCache
 
   windows-verify:
     name: windows-verify

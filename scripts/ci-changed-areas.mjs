@@ -88,6 +88,7 @@ const AREA_PATTERNS = {
     "scripts/fixtures/direct-background-tools.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
     "scripts/fixtures/windows-runtime-generation.mjs",
+    "scripts/fixtures/build-windows-installed-packs.ps1",
     "scripts/windows-runtime-generation-install.test.mjs",
     "scripts/fixtures/startup-runtime-profile.mjs",
     "scripts/smoke-direct-subagents.mjs",

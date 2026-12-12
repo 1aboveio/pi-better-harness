@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, watch, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,27 @@ const load = path => import(pathToFileURL(path).href);
 const harnessAt = agent => join(agent, "npm", "node_modules", "pi-better-harness");
 const stateAt = agent => join(agent, "runtime-generations-windows-v1");
 const version = async root => (await import(pathToFileURL(join(root, "package.json")).href, { with: { type: "json" } })).default.version;
+
+export function waitForCandidatePacks(directory) {
+  return new Promise((resolve, reject) => {
+    const watcher = watch(dirname(directory), check);
+    watcher.on("error", error => {
+      watcher.close();
+      reject(error);
+    });
+    // Subscribe first so publishing just before or during this check is safe.
+    check();
+    function check() {
+      if (existsSync(`${directory}.failed`)) {
+        watcher.close();
+        reject(new Error("Windows Embedded candidate pack build failed"));
+      } else if (existsSync(directory)) {
+        watcher.close();
+        resolve();
+      }
+    }
+  });
+}
 
 export async function generationOwnerMessage(owner, ownerExit, agent, action) {
   const deadline = AbortSignal.timeout(60000);

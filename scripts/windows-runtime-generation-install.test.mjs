@@ -1,18 +1,41 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { attestInstalledPackages } from "../packages/pi-better-server/test/support/installed-embedded-stages.mjs";
+import { waitForCandidatePacks } from "./fixtures/windows-runtime-generation.mjs";
 
 const fixture = fileURLToPath(new URL("./fixtures/windows-runtime-generation.mjs", import.meta.url));
 const npm = process.env.npm_execpath ?? (process.platform === "win32"
   ? join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js")
   : realpathSync(process.env.PATH.split(delimiter).map(path => join(path, "npm")).find(existsSync)));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
+
+test("the ordinary Embedded install waits for complete candidate packs and observes build failure", { timeout: 5_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "pi embedded handoff "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const packs = join(root, "packs"), staging = `${packs}-staging`;
+  mkdirSync(staging);
+  writeFileSync(join(staging, "harness.tgz"), "fixture bytes");
+  let published = false;
+  const waiting = waitForCandidatePacks(packs).then(() => { published = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(published, false);
+  renameSync(staging, packs);
+  await waiting;
+  assert.equal(readFileSync(join(packs, "harness.tgz"), "utf8"), "fixture bytes");
+  await waitForCandidatePacks(packs);
+
+  const failed = join(root, "failed-build");
+  const rejection = assert.rejects(waitForCandidatePacks(failed), /candidate pack build failed/);
+  writeFileSync(`${failed}.failed`, "");
+  await rejection;
+  await assert.rejects(waitForCandidatePacks(failed), /candidate pack build failed/);
+});
 
 test("the hosted Windows completion emitter publishes only bounded driver and active RPC timing", () => {
   const module = new URL("./fixtures/windows-runtime-generation.mjs", import.meta.url).href;

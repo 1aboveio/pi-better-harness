@@ -1,6 +1,7 @@
 [CmdletBinding(DefaultParameterSetName='Provision')]
 param(
-    [Parameter(Mandatory,ParameterSetName='Provision')][string] $Packs,
+    [Parameter(ParameterSetName='Provision')][string] $Packs,
+    [Parameter(ParameterSetName='Provision')][switch] $ParallelEmbeddedBuild,
     [Parameter(ParameterSetName='Provision')][switch] $Product,
     [Parameter(ParameterSetName='Provision')][switch] $CorporateProfile,
     [Parameter(ParameterSetName='Provision')][string] $CorporateEvidenceDirectory,
@@ -23,6 +24,10 @@ if ($SealedRuntimeProbe -and $Product) { throw 'SealedRuntimeProbe requires the 
 if ($DirectSuite -and (!$Product -or !$DirectOnly -or $CorporateProfile)) { throw 'DirectSuite requires Product and DirectOnly without CorporateProfile.' }
 if ($HarnessCheck -ne 'all' -and $DirectSuite -ne 'harness') { throw 'HarnessCheck requires the installed Harness suite.' }
 if ($SeedNpmCache -and !$DirectSuite) { throw 'SeedNpmCache requires DirectSuite.' }
+if ($PSCmdlet.ParameterSetName -eq 'Provision' -and ([bool]$Packs -eq [bool]$ParallelEmbeddedBuild)) { throw 'Specify Packs or ParallelEmbeddedBuild.' }
+if ($ParallelEmbeddedBuild -and ($HarnessCheck -ne 'embedded' -or !$SeedNpmCache -or !$env:RUNNER_TEMP)) {
+    throw 'ParallelEmbeddedBuild requires the hosted Embedded check and seeded npm cache.'
+}
 if ($MeasureStartup -and $DirectSuite -ne 'harness') { throw 'MeasureStartup requires the installed Harness suite.' }
 
 function Test-ForeignPipe([string] $exchange) {
@@ -68,6 +73,16 @@ function Copy-HostedFixtureTree([string] $Source, [string] $Destination, [int] $
     Write-Host "Windows fixture copy $([IO.Path]::GetFileName($Source)): $($watch.ElapsedMilliseconds) ms"
     if ($code -ge 8) { throw "Windows fixture copy failed for '$Source' (Robocopy exit $code)." }
 }
+function Copy-HostedNpmCache([string] $Exchange) {
+    # Copy only the content cache into the ordinary user's writable exchange.
+    $sourceCache = npm.cmd config get cache
+    if ($LASTEXITCODE -ne 0) { throw 'Could not locate the runner npm cache.' }
+    $content = Join-Path $sourceCache '_cacache'
+    $seed = New-Item -ItemType Directory -Path "$Exchange/npm-cache"
+    if (Test-Path -LiteralPath $content) {
+        Copy-HostedFixtureTree $content (Join-Path $seed.FullName '_cacache')
+    }
+}
 if ($Product) {
     . "$PSScriptRoot/fixtures/windows-product-launch.ps1"
     if ($DirectSuite -eq 'harness') {
@@ -105,9 +120,26 @@ if ($Product) {
 $profilePath = $null
 $startedAt = [DateTime]::UtcNow
 $acceptanceFailed = $false
+$packBuilder = $null
 $corporateClock = [Diagnostics.Stopwatch]::StartNew()
 try {
     Write-CorporatePhase 'profile-and-fixture-staging' 'start'
+    # CI checks out and packs on its work volume. Keep the disposable install there too.
+    $fixtureVolume = if ($DirectSuite -and $env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:PUBLIC }
+    $root = Join-Path $fixtureVolume ("pi-runtime-fixtures-" + [guid]::NewGuid())
+    if ($ParallelEmbeddedBuild) {
+        $inputDirectory = New-Item -ItemType Directory -Path "$root/candidate-input" -Force
+        icacls.exe $inputDirectory.FullName /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' ("*{0}:(OI)(CI)RX" -f $user.SID.Value) | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not protect the candidate archive handoff.' }
+        $null = New-Item -ItemType Directory -Path "$root/exchange"
+        # Snapshot the restored npm cache before the build writes to it.
+        Copy-HostedNpmCache "$root/exchange"
+        $buildScript = Join-Path $PSScriptRoot 'fixtures/build-windows-installed-packs.ps1'
+        $buildArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Suite harness -Destination "{1}\packs" -ParallelEmbedded' -f $buildScript,$inputDirectory.FullName
+        $packBuilder = Start-Process -FilePath "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -ArgumentList $buildArgs `
+            -WorkingDirectory (Join-Path $PSScriptRoot '..') -PassThru -NoNewWindow `
+            -RedirectStandardOutput "$root/candidate-build.stdout.log" -RedirectStandardError "$root/candidate-build.stderr.log"
+    }
     if ($Product) {
         $users = Get-LocalGroup -SID 'S-1-5-32-545'
         if (!(Get-LocalGroupMember $users | Where-Object SID -eq $user.SID)) { Add-LocalGroupMember -Group $users -Member $user }
@@ -117,15 +149,12 @@ try {
         if (((Get-Item -LiteralPath $profilePath).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
             ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($profilePath))).DriveFormat -ne 'NTFS') { throw 'Expected a dedicated local NTFS profile.' }
     }
-    # CI checks out and packs on its work volume. Keep the disposable install there too.
-    $fixtureVolume = if ($DirectSuite -and $env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:PUBLIC }
-    $root = Join-Path $fixtureVolume ("pi-runtime-fixtures-" + [guid]::NewGuid())
     $scripts = New-Item -ItemType Directory -Path "$root/scripts" -Force
     Copy-Item "$PSScriptRoot/verify-windows-managed-artifact.mjs" $scripts.FullName
-    Copy-Item $Packs "$root/packs" -Recurse
+    if (!$ParallelEmbeddedBuild) { Copy-Item $Packs "$root/packs" -Recurse }
     Copy-Item (Get-Command node.exe).Source "$root/node.exe"
     Copy-Item "$PSScriptRoot/verify-windows-runtime-service.mjs" $scripts.FullName
-    $exchange = New-Item -ItemType Directory -Path "$root/exchange"
+    $exchange = New-Item -ItemType Directory -Path "$root/exchange" -Force
     if ($Product) {
         icacls.exe $root /grant ("*{0}:(OI)(CI)RX" -f $user.SID.Value) | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not grant read access to the disposable fixture.' }
@@ -136,19 +165,13 @@ try {
     $npm = Join-Path (Split-Path (Get-Command npm.cmd).Source) 'node_modules/npm'
     if ($SeedNpmCache) {
         Copy-HostedFixtureTree $npm (Join-Path $modules.FullName 'npm') -Threads 16
-        # Copy only the content cache into the ordinary user's existing writable exchange.
-        $sourceCache = npm.cmd config get cache
-        if ($LASTEXITCODE -ne 0) { throw 'Could not locate the runner npm cache.' }
-        $content = Join-Path $sourceCache '_cacache'
-        $seed = New-Item -ItemType Directory -Path "$($exchange.FullName)/npm-cache"
-        if (Test-Path -LiteralPath $content) {
-            Copy-HostedFixtureTree $content (Join-Path $seed.FullName '_cacache')
-        }
+        if (!$ParallelEmbeddedBuild) { Copy-HostedNpmCache $exchange.FullName }
     } else {
         Copy-Item $npm "$($modules.FullName)/npm" -Recurse
     }
     if ($Product) {
         $productArgs = @('scripts/verify-windows-product.mjs','packs')
+        if ($ParallelEmbeddedBuild) { $productArgs = @('scripts/verify-windows-product.mjs','candidate-input/packs','--await-candidate-packs') }
         if ($CorporateProfile) {
             Write-CorporatePhase 'profile-and-fixture-staging' 'end' $corporateClock.ElapsedMilliseconds
             $corporateClock.Restart()
@@ -233,6 +256,10 @@ try {
         Write-CorporatePhase 'ordinary-launcher' 'start'
         try { $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds $timeline }
         finally { if ($DirectSuite) { Write-Host "Windows fixture ordinary launcher: $($corporateClock.ElapsedMilliseconds) ms" } }
+        if ($packBuilder -and $packBuilder.HasExited -and $packBuilder.ExitCode -ne 0) {
+            throw "Windows Embedded candidate build exited $($packBuilder.ExitCode). See the build output below."
+        }
+        if ($packBuilder -and $exitCode -eq 0 -and !$packBuilder.HasExited) { throw 'Windows Embedded candidate build did not exit after publication.' }
         Write-CorporatePhase 'ordinary-launcher' 'end' $corporateClock.ElapsedMilliseconds
         if ($CorporateProfile) {
             $autoAfter = (Get-Acl $autoPolicy.FullName).Sddl
@@ -279,6 +306,21 @@ try {
     $corporateClock.Restart()
     Write-CorporatePhase 'provisioner-cleanup' 'start'
     $cleanupErrors = @()
+    if ($packBuilder) {
+        try {
+            if (!$packBuilder.HasExited) {
+                $stop = & "$env:SystemRoot/System32/taskkill.exe" /PID $packBuilder.Id /T /F 2>&1
+                if ($LASTEXITCODE -ne 0 -and !$packBuilder.HasExited) { throw "Candidate pack process tree could not be stopped: $stop" }
+            }
+            $packBuilder.WaitForExit()
+        } catch { $cleanupErrors += $_.Exception.Message }
+        try {
+            foreach ($file in @("$root/candidate-build.stdout.log", "$root/candidate-build.stderr.log")) {
+                if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Tail 100 | Write-Host }
+            }
+        } catch { $cleanupErrors += $_.Exception.Message }
+        finally { $packBuilder.Dispose() }
+    }
     try {
         if ($Product -and (Get-LocalUser -SID $user.SID).Enabled) { Disable-LocalUser -SID $user.SID }
     } catch { $cleanupErrors += $_.Exception.Message }

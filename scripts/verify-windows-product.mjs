@@ -37,6 +37,11 @@ const embeddedStageSource = option("--embedded-stage-source");
 const embeddedStageSourceSha256 = option("--embedded-stage-source-sha256");
 const embeddedAttempt = option("--embedded-attempt");
 const embeddedProtectedPipe = process.argv.includes("--embedded-protected-pipe");
+const awaitCandidatePacks = process.argv.includes("--await-candidate-packs");
+if (awaitCandidatePacks) {
+  assert.ok(!registry && harnessCheck === "embedded" && embeddedProtectedPipe && process.argv[2] === "candidate-input/packs" && !embeddedStage,
+    "Parallel candidate build requires the hosted Embedded pack handoff");
+}
 if ([embeddedStage, embeddedNext, embeddedEvidence, embeddedApproval, embeddedApprovalSha256].some(value => value !== undefined)) {
   assert.ok(embeddedStage && embeddedNext && embeddedEvidence && !registry && !corporate && !baseline && !directOnly && !sandboxBaseline,
     "Use --embedded-stage, --embedded-next-packs and --embedded-evidence together with local A packs");
@@ -44,21 +49,22 @@ if ([embeddedStage, embeddedNext, embeddedEvidence, embeddedApproval, embeddedAp
 if (directSuite !== undefined) {
   assert.ok(directOnly && !registry && !corporate && ["harness", "standalone"].includes(directSuite), "Invalid installed Direct suite");
 }
+function findCandidatePacks(packs) {
+  const files = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
+  const embedded = embeddedStage !== undefined || directSuite === "harness";
+  const goalPacks = files.filter(path => /[\\/]pi-better-goal-[^/\\]+\.tgz$/.test(path));
+  assert.ok(goalPacks.length <= 1, "Expected at most one exact candidate Goal archive");
+  assert.equal(files.length, directSuite === "standalone" ? 3 : 4 + (embedded ? goalPacks.length : 0));
+  if (sandboxBaseline || corporate) {
+    for (const file of files) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
+  }
+  return files;
+}
 let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
   candidates = ["pi-better-harness@" + process.argv[3]];
-} else {
-  const packs = resolve(process.argv[2]);
-  candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  const embedded = embeddedStage !== undefined || directSuite === "harness";
-  const goalPacks = candidates.filter(path => /[\\/]pi-better-goal-[^/\\]+\.tgz$/.test(path));
-  assert.ok(goalPacks.length <= 1, "Expected at most one exact candidate Goal archive");
-  assert.equal(candidates.length, directSuite === "standalone" ? 3 : 4 + (embedded ? goalPacks.length : 0));
-  if (sandboxBaseline || corporate) {
-    for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
-  }
-}
+} else if (!awaitCandidatePacks) candidates = findCandidatePacks(resolve(process.argv[2]));
 const ancestor = corporate ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
 const approvedCache = corporate ? readFileSync("corporate-cache.txt", "utf8") : undefined;
@@ -329,8 +335,15 @@ async function runProductAcceptance() {
     mkdirSync(install);
     const start = performance.now();
     npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
+    const sdkInstallMs = Math.round(performance.now() - start);
+    if (awaitCandidatePacks) {
+      const { waitForCandidatePacks } = await import("./fixtures/windows-runtime-generation.mjs");
+      const directory = resolve(process.argv[2]);
+      await waitForCandidatePacks(directory);
+      candidates = findCandidatePacks(directory);
+    }
     if (harnessCheck === "generation") verifyGeneration(install);
-    else await verifyEmbedded(install, embeddedStage, Math.round(performance.now() - start));
+    else await verifyEmbedded(install, embeddedStage, sdkInstallMs);
     return;
   }
   let installed;
