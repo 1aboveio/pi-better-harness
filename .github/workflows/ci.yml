@@ -691,6 +691,10 @@ jobs:
         if: matrix.lane == 'workspaces-6'
         run: git fetch --no-tags --depth=1 origin 675852f9e740db1d3e0fa2dbd91b401baa27461a
 
+      - name: Prime the pinned production runtime npm cache
+        if: matrix.lane == 'workspaces-6'
+        run: node --import tsx packages/operation-coordinator/tests/fixtures/pinned-managed-runtime.ts --prime-cache
+
       - name: Workspace tests (Server runs in isolated shards)
         if: startsWith(matrix.lane, 'workspaces-')
         env:
