@@ -204,6 +204,7 @@ test("Experiments revalidates owned sources and reopens a cancelled paired run",
 }, async t => {
   const { ModelRuntime, SessionManager } = await import("@earendil-works/pi-coding-agent");
   const { createAssistantMessageEventStream, InMemoryCredentialStore, InMemoryModelsStore } = await import("@earendil-works/pi-ai");
+  const { getCurrentSystemPrompt } = await import("@earendil-works/pi-ai/utils/transcript");
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "w4-fixture-")));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const agentDir = join(dir, "agent"), workspace = join(dir, "workspace");
@@ -236,7 +237,7 @@ test("Experiments revalidates owned sources and reopens a cancelled paired run",
       models:[{id:"decision", name:"Fixture", input:["text"], reasoning:false, contextWindow:8192, maxTokens:1024, cost}],
       streamSimple(model, context, options) {
         const stream = createAssistantMessageEventStream();
-        const text = context.systemPrompt.includes("Revised candidate") ? "Candidate answer" : "Baseline answer";
+        const text = getCurrentSystemPrompt(context.messages).includes("Revised candidate") ? "Candidate answer" : "Baseline answer";
         requests.push(text);
         const message = {role:"assistant", api:model.api, provider:model.provider, model:model.id, stopReason:"stop", timestamp:Date.now(),
           content:[{type:"text", text}], usage};
