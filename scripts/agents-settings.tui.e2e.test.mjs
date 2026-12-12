@@ -32,7 +32,7 @@ export default function(pi) {
 }`);
     const args = ["-L", `pi-agents-settings-${process.pid}`];
     const q = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`;
-    const piBin = process.env.PI_AGENTS_SETTINGS_CLI ?? join(root, "node_modules/.bin/pi");
+    const piBin = process.env.PI_AGENTS_SETTINGS_CLI ?? process.env.PI_HARNESS_SETTINGS_CLI ?? join(root, "node_modules/.bin/pi");
     const mouse = process.env.PI_AGENTS_SETTINGS_MOUSE === "1";
     const command = `cd ${q(fixture)} && exec env PI_CODING_AGENT_DIR=${q(agent)} PI_OFFLINE=1 OPENAI_API_KEY=placeholder ${q(piBin)} -e ${q(join(root, "packages/pi-better-subagents/index.ts"))} -e ${q(join(root, "packages/pi-better-harness/extensions/settings/index.ts"))} -e ${q(probePath)} --no-skills --no-context-files --approve --model openai/gpt-4o-mini --models openai/gpt-4o`;
     const tmux = (...more) => execFileSync("tmux", [...args, ...more], { encoding: "utf8" });
@@ -100,7 +100,7 @@ export default function(pi) {
         if (Array.isArray(scope)) {
             assert.ok(scope.length > 0, "the host must resolve the configured model scope");
             assert.doesNotMatch(modelPicker, /openai\/gpt-4o-mini/, "a saved out-of-scope model stays in the details, not the picker");
-        } else t.diagnostic("This host does not expose scopedModels; scope filtering requires PI_AGENTS_SETTINGS_CLI pointing to a newer Pi.");
+        } else t.diagnostic("This host does not expose scopedModels; use PI_AGENTS_SETTINGS_CLI or PI_HARNESS_SETTINGS_CLI to exercise scope filtering on a newer Pi.");
         literal("openai/gpt-4o"); wait(/openai\/gpt-4o/); key("Enter");
         wait(/Model\s+openai\/gpt-4o\s+session/);
         key("Down"); key("Enter"); wait(/Agents \/ effort/);
@@ -135,7 +135,6 @@ export default function(pi) {
             key("Down"); key("Down"); key("Down"); // Model -> Effort -> Skills -> Reset
             wait(/> Reset to bundled/);
             key("Enter");
-            t.diagnostic("Keyboard reset verified; native one-click routing requires a fullscreen mouse-capable Pi host.");
         }
         wait(/Bundled model\/effort restored/);
         assert.equal(readFileSync(developerPath, "utf8"), developerOriginal, "runtime reset keeps the role prompt");
@@ -143,20 +142,22 @@ export default function(pi) {
         wait(/Model\s+openai\/gpt-6.1-sol\s+bundled/);
         wait(/Effort\s+high\s+bundled/);
         key("Tab");
-        const instructionTab = wait(/\[Instructions\]/);
+        const instructionTab = wait(screen => /\[Instructions\]/.test(screen) && /^\s*> Reset to bundled$/m.test(screen));
+        assert.match(instructionTab, /Source:\s+user definition/);
         assert.match(instructionTab, /Legacy developer instructions/);
         if (mouse) {
             const row = instructionTab.split("\n").findIndex(line => line.includes("Reset to bundled"));
             literal(`\x1b[<0;5;${row + 1}M`);
             literal(`\x1b[<0;5;${row + 1}m`);
         } else key("Enter");
-        const reset = wait(/Source:\s+bundled/);
+        const reset = wait(screen => /\[Instructions\]/.test(screen) && /Source:\s+bundled/.test(screen) && /Bundled instructions restored/.test(screen));
         assert.doesNotMatch(reset, /Legacy developer instructions/);
         assert.equal(existsSync(developerPath), false);
         const backup = readdirSync(dirname(developerPath)).find(name => name.startsWith(".role.developer.md.") && name.endsWith(".backup"));
         assert.equal(readFileSync(join(dirname(developerPath), backup), "utf8"), developerOriginal);
         assert.deepEqual(JSON.parse(readFileSync(preferencesPath, "utf8")).defaults["role.developer"], { bundled: true }, "prompt reset keeps bundled runtime inheritance");
         wait(/Delivery and publishing belong to the coordinator/);
+        if (!mouse) t.diagnostic("Verified both Settings and Instructions keyboard resets.");
     } finally {
         spawnSync("tmux", [...args, "kill-server"], { stdio: "ignore" });
         await stopOwnedRuntime(join(agent, "server"), runtimeOwner);
