@@ -6,6 +6,7 @@ shopt -s nullglob
 
 shard=$1
 concurrency=$2
+separate_file=${3:-}
 files=()
 index=0
 for file in test/runtime-subagent-*.test.ts; do
@@ -18,7 +19,7 @@ for file in test/runtime-subagent-*.test.ts; do
       index=$((index + 1))
       ;;
   esac
-  if [[ "$shard" == "$lane" ]]; then
+  if [[ "$shard" == "$lane" && "$file" != "$separate_file" ]]; then
     files+=("$file")
   fi
 done
