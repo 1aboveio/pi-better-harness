@@ -139,6 +139,8 @@ try {
         $packBuilder = Start-Process -FilePath "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -ArgumentList $buildArgs `
             -WorkingDirectory (Join-Path $PSScriptRoot '..') -PassThru -NoNewWindow `
             -RedirectStandardOutput "$root/candidate-build.stdout.log" -RedirectStandardError "$root/candidate-build.stderr.log"
+        # Windows PowerShell needs a retained process handle to read ExitCode after exit.
+        $null = $packBuilder.Handle
     }
     if ($Product) {
         $users = Get-LocalGroup -SID 'S-1-5-32-545'
@@ -256,8 +258,11 @@ try {
         Write-CorporatePhase 'ordinary-launcher' 'start'
         try { $exitCode = Invoke-WindowsProductFixture $root $user.SID.Value $profilePath $productArgs $timeoutSeconds $timeline }
         finally { if ($DirectSuite) { Write-Host "Windows fixture ordinary launcher: $($corporateClock.ElapsedMilliseconds) ms" } }
-        if ($packBuilder -and $packBuilder.HasExited -and $packBuilder.ExitCode -ne 0) {
-            throw "Windows Embedded candidate build exited $($packBuilder.ExitCode). See the build output below."
+        if ($packBuilder -and $packBuilder.HasExited) {
+            $packBuilder.WaitForExit()
+            $builderExit = $packBuilder.ExitCode
+            if ($null -eq $builderExit) { throw 'Windows Embedded candidate build exit status unavailable.' }
+            if ($builderExit -ne 0) { throw "Windows Embedded candidate build exited $builderExit. See the build output below." }
         }
         if ($packBuilder -and $exitCode -eq 0 -and !$packBuilder.HasExited) { throw 'Windows Embedded candidate build did not exit after publication.' }
         Write-CorporatePhase 'ordinary-launcher' 'end' $corporateClock.ElapsedMilliseconds
