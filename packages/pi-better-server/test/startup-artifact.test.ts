@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { createServerArtifact, createServerArchiveParts, decodeServerArtifact, ownPackageDir, readPackagedServerArchive, readStagedRuntime, serverArchiveVariant } from "../src/startup/artifact.ts";
-import { digest, isSupportedManagedNode, stable } from "../scripts/private-runtime/format.ts";
+import { BUNDLED_NODE_VERSIONS, NODE_DISTRIBUTIONS, digest, isSupportedManagedNode, stable } from "../scripts/private-runtime/format.ts";
+import type { RuntimePlatform } from "../src/startup/managed-types.ts";
 
 test("Pi supplies the extension's TypeBox while the private runtime installs its own", () => {
   const extension = JSON.parse(readFileSync(join(ownPackageDir, "package.json"), "utf8"));
@@ -63,16 +64,25 @@ test("artifact identity tracks unpublished source and target, ignores formatting
 });
 test("packaged Node variants share source and bind the selected version into the build", t => {
   const packageDir = fixture(t);
+  const platforms = Object.keys(NODE_DISTRIBUTIONS) as RuntimePlatform[];
+  const { source, headers } = createServerArchiveParts(platforms, packageDir, BUNDLED_NODE_VERSIONS);
+  const files = new Map([["source.gz", source], ...headers.map(({ build, bytes }) => [`${serverArchiveVariant(build.platform, build.nodeVersion)}.build.gz`, bytes] as const)]);
+  const read = (path: string) => files.get(path.split(/[/\\]/).at(-1)!)!;
+  assert.deepEqual(headers.map(({ build }) => [build.platform, build.nodeVersion]),
+    platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.map(version => [platform, version])));
+  assert.equal(new Set(headers.map(({ build }) => build.contentId)).size, headers.length);
+  assert.equal(new Set(headers.map(({ build }) => build.sourceDigest)).size, 1);
+  for (const { build } of headers) {
+    const { platform, nodeVersion } = build;
+    const artifact = createServerArtifact({ packageDir, platform, nodeVersion });
+    assert.deepEqual(readPackagedServerArchive(packageDir, platform, read, nodeVersion), artifact.bytes);
+    assert.deepEqual(decodeServerArtifact(artifact).build, build);
+  }
+});
+
+test("individual artifacts bind and validate managed Node integrity", t => {
+  const packageDir = fixture(t);
   const platform = "linux-x64";
-  const { source, headers } = createServerArchiveParts([platform], packageDir, ["24.14.1", "22.22.2"]);
-  const files = new Map([["source.gz", source], ...headers.map(({ build, bytes }) => [`${serverArchiveVariant(platform, build.nodeVersion)}.build.gz`, bytes] as const)]);
-  const read = (path: string) => files.get(path.split("/").at(-1)!)!;
-  const node24 = createServerArtifact({ packageDir, platform });
-  const node22 = createServerArtifact({ packageDir, platform, nodeVersion: "22.22.2" });
-  assert.notEqual(node22.build.contentId, node24.build.contentId);
-  assert.equal(node22.build.sourceDigest, node24.build.sourceDigest);
-  assert.deepEqual(readPackagedServerArchive(packageDir, platform, read), node24.bytes);
-  assert.deepEqual(readPackagedServerArchive(packageDir, platform, read, "22.22.2"), node22.bytes);
   for (const nodeVersion of ["22.19.0", "22.22.11", "24.21.0", "26.1.0"]) {
     assert.equal(isSupportedManagedNode(nodeVersion), true);
     const nodeIntegrity = { archiveSha256: "a".repeat(64), executableSha256: "b".repeat(64) };
@@ -85,6 +95,27 @@ test("packaged Node variants share source and bind the selected version into the
     assert.throws(() => createServerArtifact({ packageDir, platform, nodeVersion }), /unsupported platform/);
   }
   assert.throws(() => createServerArtifact({ packageDir, platform, nodeVersion: "22.19.0" }), /Missing or invalid managed Node integrity/);
+});
+
+test("archive batches preserve empty inputs and validate later headers", t => {
+  const packageDir = fixture(t);
+  const platform = "linux-x64";
+  assert.throws(() => createServerArchiveParts([platform], packageDir, [BUNDLED_NODE_VERSIONS[0], "23.0.0"]), /invalid build metadata/);
+  rmSync(join(packageDir, "src/server.ts"));
+  const empty = createServerArchiveParts([], packageDir, ["23.0.0"]);
+  assert.deepEqual(empty.headers, []);
+  assert.deepEqual(createServerArchiveParts([platform], packageDir, []), empty);
+  assert.throws(() => createServerArchiveParts([platform], packageDir, ["23.0.0"]), /invalid build metadata/);
+  assert.throws(() => createServerArchiveParts([platform], packageDir, [BUNDLED_NODE_VERSIONS[0], "23.0.0"]), /missing src\/server\.ts/);
+});
+
+test("archive batches reject dependency locks without official integrity", t => {
+  const packageDir = fixture(t);
+  const path = join(packageDir, "scripts/private-runtime/package-lock.json");
+  const lock = JSON.parse(readFileSync(path, "utf8"));
+  lock.packages["node_modules/typebox"].integrity = "invalid";
+  writeFileSync(path, JSON.stringify(lock));
+  assert.throws(() => createServerArchiveParts(["linux-x64", "win32-x64"], packageDir, BUNDLED_NODE_VERSIONS), /dependency lacks official locked integrity: node_modules\/typebox/);
 });
 
 test("artifact rejects symlink source and corrupt compressed data", (t) => {
