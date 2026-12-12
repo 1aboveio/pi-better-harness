@@ -259,9 +259,15 @@ function installGenerationA(agent, npm, packs, env) {
   return local[0].path;
 }
 
-export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs }) {
+export function publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation }) {
   console.log(JSON.stringify({ check: "installed-embedded", scenario: stageName, passed, candidate: candidateManifest }));
   if (!hosted || !passed || stageName !== "full" || activeRpcMs?.samples !== 12) return;
+  if (windowsPreparation) {
+    const times = [windowsPreparation.sdkInstallMs, windowsPreparation.registryReadyMs, windowsPreparation.installAMs, windowsPreparation.driverMs];
+    if (times.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 3_600_000)) {
+      console.log(`PI_EMBEDDED_PHASE_MS\t${times.join("\t")}`);
+    }
+  }
   const { median, max } = activeRpcMs;
   if (Number.isFinite(median) && Number.isFinite(max) && median >= 0 && max >= median && max < 1e12) {
     console.log(`PI_EMBEDDED_RPC\t12\t${median.toFixed(3)}\t${max.toFixed(3)}\tms`);
@@ -479,7 +485,7 @@ async function runEmbedded(root, npm, packs, options) {
   });
   await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${registry.address().port}`;
-  const windowsPreparation = windows ? { registryReadyMs: Math.round(performance.now() - preparationStarted) } : undefined;
+  const windowsPreparation = windows ? { sdkInstallMs: Number(process.env.PI_TEST_EMBEDDED_SDK_INSTALL_MS), registryReadyMs: Math.round(performance.now() - preparationStarted) } : undefined;
   async function runChild(stage, args, directory, childEnv, timeout, timing) {
     const started = performance.now();
     const child = spawn(process.execPath, args, { cwd: directory, env: childEnv, stdio: "inherit", windowsHide: true });
@@ -552,7 +558,7 @@ async function runEmbedded(root, npm, packs, options) {
         writeFileSync(join(evidence, `${stageName}.json`), JSON.stringify({ ...result, scenario: stageName, candidate: candidateManifest,
           verified: passed && result.verified, registryTarballsFetched: [...fetched].sort(), windowsPreparation }, null, 2), { flag: "wx" });
       }
-      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs });
+      if (windows) publishWindowsEmbeddedSummary({ stageName, passed, candidateManifest, hosted, activeRpcMs, windowsPreparation });
       else if (existsSync(report)) console.log(readFileSync(report, "utf8"));
     } catch (error) {
       console.error("Failed to retain installed Embedded evidence:", error.message);

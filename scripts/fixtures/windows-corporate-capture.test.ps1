@@ -73,6 +73,7 @@ try {
     $completion = @"
 import { publishWindowsEmbeddedSummary } from '$module';
 publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, candidateManifest: {},
+    windowsPreparation: { sdkInstallMs: 100, registryReadyMs: 200, installAMs: 300, driverMs: 400, ignored: 'PRIVATE_PATH' },
     activeRpcMs: { samples: 12, median: 1.25, max: 27, unrelated: 'PRIVATE_PATH' } });
 "@
     $emitted = & node --input-type=module -e $completion
@@ -80,6 +81,7 @@ publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, c
     $raw = "PI_EMBEDDED_FAILURE`tobserve-and-stop-from-B`tERR_ASSERTION`tinstalled-embedded.acceptance.mjs:123:4`n$line`n" +
         "PI_EMBEDDED_RESULT`tworker-readiness`t12345678-0000-4000-8000-000000000001`t$('a' * 64)`tworker-ready`n" +
         "$invalidLine`n$line`tunexpected`n" + ("$maxLine`n" * 9) +
+        "PI_EMBEDDED_PHASE_MS`t1`t2`t3`t4`tPRIVATE_PATH`n" +
         "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms`tPRIVATE_PATH`n" + ($emitted -join "`n") + "`n$line"
     [IO.File]::WriteAllText((Join-Path $ordinary.FullName 'diagnostic.json'), $maxActual)
     $live = Join-Path $private.FullName 'embedded-timeline-live.tsv'
@@ -103,6 +105,7 @@ publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, c
             [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[9])) -cne $maxActual) { throw 'Embedded capture lost the exact multibyte path pair.' }
     }
     $summary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($live)
+    if ([WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($live) -cne "PI_EMBEDDED_PHASE_MS`t100`t200`t300`t400") { throw 'Hosted phase durations did not match.' }
     if ($summary -cne "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms" -or
         [IO.File]::ReadAllText($live) -match 'PI_EMBEDDED_IDENTITY|PRIVATE_PATH' -or
         [IO.File]::ReadAllText($protectedPath).Contains('PI_EMBEDDED_RPC')) { throw 'Hosted timing readback was missing or exposed private data.' }

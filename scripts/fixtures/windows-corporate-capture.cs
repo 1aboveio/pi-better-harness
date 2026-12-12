@@ -12,6 +12,7 @@ public sealed class WindowsCorporateCapture {
     // Each 32,767-code-unit path needs at most 131,068 Base64 UTF-8 bytes.
     const int EmbeddedMaxLine = 270000, EmbeddedMaxBytes = 2 * 1024 * 1024;
     static readonly Regex EmbeddedRpc = new Regex(@"\API_EMBEDDED_RPC\t12\t[0-9]{1,12}\.[0-9]{3}\t[0-9]{1,12}\.[0-9]{3}\tms\z", RegexOptions.CultureInvariant);
+    static readonly Regex EmbeddedPhases = new Regex(@"\API_EMBEDDED_PHASE_MS(?:\t[0-9]{1,7}){4}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedResult = new Regex(@"\API_EMBEDDED_RESULT\t(?:worker-readiness|active-update|ownership|cancellation|result-delivery)\t[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\t[a-f0-9]{64}\t[a-z,-]{1,128}\z", RegexOptions.CultureInvariant);
     static readonly Regex EmbeddedFailure = new Regex(@"\API_EMBEDDED_FAILURE\t[A-Za-z0-9-]{1,64}\t[A-Za-z0-9_]{1,64}\t(?:unknown|installed-embedded\.acceptance\.mjs:[0-9]{1,6}:[0-9]{1,6})\z", RegexOptions.CultureInvariant);
     static readonly Regex Executable = new Regex(@"\A(?:[A-Za-z]:[\\/]|\\\\)[^\x00-\x1F\x7F]+\.exe\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -19,10 +20,18 @@ public sealed class WindowsCorporateCapture {
     public static bool EmbeddedEnabled(string path) { return Path.GetFileName(path) == "embedded-timeline-live.tsv"; }
 
     public static string ReadEmbeddedRpcSummary(string path) {
+        return ReadEmbeddedTiming(path, EmbeddedRpc);
+    }
+
+    public static string ReadEmbeddedPhaseSummary(string path) {
+        return ReadEmbeddedTiming(path, EmbeddedPhases);
+    }
+
+    static string ReadEmbeddedTiming(string path, Regex allowed) {
         if (!EmbeddedEnabled(path)) return null;
         foreach (string line in File.ReadLines(path)) {
             string[] fields = line.Split(new[] { '\t' }, 3);
-            if (fields.Length == 3 && fields[0] == "ordinary-untrusted" && EmbeddedRpc.IsMatch(fields[2])) return fields[2];
+            if (fields.Length == 3 && fields[0] == "ordinary-untrusted" && allowed.IsMatch(fields[2])) return fields[2];
         }
         return null;
     }
@@ -135,7 +144,7 @@ public sealed class WindowsCorporateCapture {
         var line = new byte[embedded ? EmbeddedMaxLine : MaxLine];
         var tail = new Queue<string>();
         int length = 0;
-        bool truncated = false, limited = false, rpcCaptured = false;
+        bool truncated = false, limited = false, rpcCaptured = false, phasesCaptured = false;
         try {
             int read;
             while ((read = input.Read(buffer, 0, buffer.Length)) != 0) {
@@ -152,6 +161,9 @@ public sealed class WindowsCorporateCapture {
                         if (!rpcCaptured && EmbeddedRpc.IsMatch(text)) {
                             Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                             rpcCaptured = true;
+                        } else if (!phasesCaptured && EmbeddedPhases.IsMatch(text)) {
+                            Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
+                            phasesCaptured = true;
                         } else if (embeddedBytes + length + 128 <= EmbeddedMaxBytes && EmbeddedRow(text)) {
                             Append(embeddedPath, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                             embeddedBytes += length + 128;

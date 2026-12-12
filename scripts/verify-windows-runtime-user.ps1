@@ -331,6 +331,11 @@ try {
             try {
                 $rpcSummary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($timeline)
                 if ($rpcSummary) { Write-Host $rpcSummary }
+                $phases = [WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($timeline)
+                if ($phases) {
+                    $ms = $phases.Split("`t")
+                    Write-Host "Windows Embedded timings (ms): SDK install=$($ms[1]), registry preparation=$($ms[2]), install A=$($ms[3]), lifecycle=$($ms[4])"
+                }
             } catch { Write-Host 'Embedded active RPC timing could not be read.' }
         }
         if ($acceptanceFailed -or $cleanupErrors.Count) { Write-Host "Protected Embedded diagnostics: $embeddedEvidence" }

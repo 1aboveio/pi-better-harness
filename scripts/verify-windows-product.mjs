@@ -294,7 +294,7 @@ function privateEmbeddedEvidence(name) {
   `], { env: { ...process.env, PI_EMBEDDED_EVIDENCE: path, PI_EMBEDDED_SID: sid }, windowsHide: true, timeout: 10000 });
   return path;
 }
-async function verifyEmbedded(directory, scenario) {
+async function verifyEmbedded(directory, scenario, sdkInstallMs) {
   const { embeddedInvocation } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
   const { stage, hosted, launcherMs } = embeddedInvocation({ scenario, nextPacks: embeddedNext, evidence: embeddedEvidence,
     approval: embeddedApproval, approvalSha256: embeddedApprovalSha256 });
@@ -320,16 +320,17 @@ async function verifyEmbedded(directory, scenario) {
     ...(embeddedStageSourceSha256 !== undefined ? [`--stage-source-sha256=${embeddedStageSourceSha256}`] : []),
     ...(embeddedAttempt !== undefined ? [`--attempt=${embeddedAttempt}`] : []),
     ...(embeddedApproval ? [`--approval=${resolve(embeddedApproval)}`, `--approval-sha256=${embeddedApprovalSha256}`] : [])], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: launcherMs,
+    cwd: directory, env: { ...env, PI_TEST_EMBEDDED_SDK_INSTALL_MS: String(sdkInstallMs) }, stdio: "inherit", windowsHide: true, timeout: launcherMs,
   });
 }
 async function runProductAcceptance() {
   // Both lifecycle fixtures install the exact candidate in their own Pi npm root.
   if (embeddedStage !== undefined || harnessCheck === "generation" || harnessCheck === "embedded") {
     mkdirSync(install);
+    const start = performance.now();
     npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
     if (harnessCheck === "generation") verifyGeneration(install);
-    else await verifyEmbedded(install, embeddedStage);
+    else await verifyEmbedded(install, embeddedStage, Math.round(performance.now() - start));
     return;
   }
   let installed;
