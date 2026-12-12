@@ -395,6 +395,12 @@ test("the real daemon queues Console confirmations and delivers after restart to
   assert.equal((await api("open", { id: edited.id })).receipt.entryId, messages(attachedOwner.manager)[1].id);
   assert.equal(attachedOwner.calls + attachedSibling.calls, 0);
 
+  // The idle deliveries give Pi's native summary transcript content. Abort the
+  // summary here, before live steering can block tree navigation.
+  const beforeSummary = attachedOwner.manager.getLeafId();
+  assert.deepEqual(await attachedOwner.interruptBranchSummary(owner.delivery.outcomeId), { cancelled: true, aborted: true });
+  assert.equal(attachedOwner.manager.getLeafId(), beforeSummary);
+
   const queued = db.supervisorEvents().record(recipient, {
     id:"wake-during-handoff", trigger:"healthy-wait", at:Date.now(), branch:recipient.branchId,
     outcome:owner.delivery.outcomeId, outcomeRevision:"prior-outcome", settingsRevision:"initial",
@@ -446,9 +452,6 @@ test("the real daemon queues Console confirmations and delivers after restart to
   const canceledReceipt = await waitFor("the canceled-tree delivery receipt", () => journal.get(afterCancellation).delivery.receipt);
   assert.equal(canceledReceipt.entryId, canceledEntries[0].id);
 
-  const beforeSummary = attachedOwner.manager.getLeafId();
-  assert.deepEqual(await attachedOwner.interruptBranchSummary(owner.delivery.outcomeId), { cancelled: true, aborted: true });
-  assert.equal(attachedOwner.manager.getLeafId(), beforeSummary);
   const live = record(6);
   liveDeliveryId = `supervisor:${live.id}`;
   const finish = await attachedOwner.startTool();
@@ -468,7 +471,11 @@ test("the real daemon queues Console confirmations and delivers after restart to
     assert.equal(queued.modelInclusion, "unknown");
     assert.equal(journal.get(live).delivery.status, "pending");
     assert.ok(!messages(SessionManager.open(ownerFile)).some(entry => entry.details.deliveryId === liveDeliveryId));
-    assert.equal((await attachedOwner.session.navigateTree(owner.delivery.outcomeId)).cancelled, true);
+    const heldLeaf = attachedOwner.manager.getLeafId();
+    await assert.rejects(attachedOwner.session.navigateTree(owner.delivery.outcomeId), {
+      message: "Wait for the current response to finish before navigating the session tree.",
+    });
+    assert.equal(attachedOwner.manager.getLeafId(), heldLeaf);
     settings(false);
     holdPersistence.release.resolve();
     await finished;
@@ -661,7 +668,9 @@ async function fixture(t, { seed = true, reopen, workspace, register, mode = "pr
       summaryStarted = Promise.withResolvers();
       const navigation = session.navigateTree(target, { summarize: true });
       try {
-        await Promise.race([summaryStarted.promise, navigation.then(() => assert.fail("Pi did not start the summary"))]);
+        await Promise.race([summaryStarted.promise, navigation.then(result => {
+          assert.fail(`Pi finished navigation before starting the summary: ${JSON.stringify(result)}`);
+        })]);
         session.abortBranchSummary();
         return await navigation;
       } finally { summaryStarted = undefined; }

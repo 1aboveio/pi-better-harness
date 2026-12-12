@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test, { after } from "node:test";
-import { prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 import { Type } from "typebox";
 import backgroundTasksExtension from "../packages/pi-better-background-tasks/src/index.ts";
 import subagentsExtension from "../packages/pi-better-subagents/index.ts";
@@ -22,7 +22,7 @@ const ai = await import(process.env.PI_CODEMODE_TEST_SDK_DIR
   ? new URL("../../pi-ai/dist/index.js", sdkUrl).href
   : import.meta.resolve("@earendil-works/pi-ai"));
 
-const runtimeAgentDir = mkdtempSync(join(tmpdir(), "pi-callback-runtime-"));
+const runtimeAgentDir = makeOwnedRuntimeFixture("pi-callback-runtime-");
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 let runtimeOwner;
 process.env.PI_CODING_AGENT_DIR = runtimeAgentDir;

@@ -1,12 +1,40 @@
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
+import { makeOwnedRuntimeFixture, removeOwnedFixture, stopOwnedRuntime } from "./test-support/remove-owned-fixture.mjs";
 import { claimDaemonOwner, inspectDaemonOwner } from "../packages/pi-better-server/src/daemon-owner.ts";
+import { socketPathFor } from "../packages/pi-better-server/src/runtime/socket.ts";
+
+test("Darwin runtime fixtures keep their canonical sockets short with a long TMPDIR", { skip: process.platform !== "darwin" }, (t) => {
+  const previousTmp = process.env.TMPDIR;
+  const longTmp = mkdtempSync(join(tmpdir(), "long-runtime-fixture-tmp-".repeat(4)));
+  const fixtures = [];
+  t.after(() => {
+    if (previousTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmp;
+    for (const fixture of fixtures) removeOwnedFixture(fixture);
+    removeOwnedFixture(longTmp);
+  });
+  process.env.TMPDIR = longTmp;
+  assert.throws(() => socketPathFor(join(realpathSync(longTmp), "agent", "server")), /too long/);
+
+  for (let i = 0; i < 2; i++) {
+    const fixture = makeOwnedRuntimeFixture("pi-subagent-settings-runtime-");
+    fixtures.push(fixture);
+    assert.equal(realpathSync(fixture), fixture);
+    const stat = statSync(fixture);
+    assert.equal(stat.mode & 0o777, 0o700);
+    assert.equal(stat.uid, process.getuid());
+    socketPathFor(join(fixture, "agent", "server"));
+  }
+  assert.notEqual(fixtures[0], fixtures[1]);
+  assert.equal(tmpdir(), longTmp, "registry temp selection remains unchanged");
+});
 
 for (const mode of ["released", "replacement", "ambiguous"]) test(`owned runtime cleanup after token unlink: ${mode}`, async t => {
   const parent = new URL("../.work/753-ci/", import.meta.url);

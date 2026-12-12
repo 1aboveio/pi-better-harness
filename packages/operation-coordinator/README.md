@@ -124,6 +124,20 @@ checked-in candidate and production source archived from pinned commit
 server suite's `runtime-coordination-compatibility.test.ts` covers Pi foreground
 use alongside refusal of shared coordination.
 
+`tests/managed-restart-compatibility.test.ts` starts the daemon from the same
+archived commit under its original Pi 0.82.1 lock, then exercises the candidate
+restart and both shared Subagent startup orders. After the root `npm ci`, prime
+the historical npm cache from the repository root before the first run:
+
+```sh
+node --import tsx packages/operation-coordinator/tests/fixtures/pinned-managed-runtime.ts --prime-cache
+node --import tsx --test packages/operation-coordinator/tests/managed-restart-compatibility.test.ts
+```
+
+Workspace CI primes the same cache. The test builds its own temporary
+historical install using `npm ci --offline --ignore-scripts` and checks loaded
+packages against their respective locks. Repeat runs use the populated cache.
+
 ## Records
 
 | Table | Holds | Invariant |

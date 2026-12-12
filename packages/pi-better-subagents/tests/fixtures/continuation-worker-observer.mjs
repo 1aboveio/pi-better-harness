@@ -10,9 +10,9 @@ if (process.argv[1]?.endsWith("managed-worker.mjs") && process.env.PI_CONTINUATI
     const sessionPath = option("--session"), sessionDir = option("--session-dir"), sessionId = option("--session-id");
     const messages = path => {
         const native = readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.type === "message");
-        const { framing } = splitNativeFraming(native.map(entry => ({ role: entry.message.role,
+        const { conversation } = splitNativeFraming(native.map(entry => ({ role: entry.message.role,
             text: typeof entry.message.content === "string" ? entry.message.content : (entry.message.content ?? []).map(block => block.text ?? "").join("") })));
-        return native.slice(framing.length);
+        return conversation;
     };
     const before = sessionPath && existsSync(sessionPath) ? messages(sessionPath).length : 0;
     let recorded = false;
@@ -26,7 +26,7 @@ if (process.argv[1]?.endsWith("managed-worker.mjs") && process.env.PI_CONTINUATI
         writeFileSync(join(process.env.PI_CONTINUATION_ARTIFACTS, `${process.pid}.json`), JSON.stringify({
             pid: process.pid, argv, sessionPath: sessionPath ?? null, sessionDir, sessionId: sessionId ?? null,
             prompt: argv.at(-1), sessionFile: path, sessionIdAfter: header.id, before, after: entries.length,
-            answer: entries.filter(entry => entry.message.role === "assistant").at(-1)?.message.content?.map(block => block.text ?? "").join(""),
+            answer: entries.findLast(entry => entry.role === "assistant")?.text,
         }));
         recorded = true;
     };

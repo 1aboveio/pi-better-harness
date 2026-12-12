@@ -215,24 +215,27 @@ test("a symlinked working directory keeps the same worktree boundary", async (t)
         [MAIN_RULE, ABOVE_MAIN_RULE]);
 });
 
-test("a worktree context file that links to the main checkout stays local", async (t) => {
+test("a worktree context link keeps Pi's selection and does not inherit the main checkout's file", async (t) => {
     const fixture = createFixture(t, "nested");
     const worktreeFile = join(fixture.worktree, "AGENTS.md");
     const mainFile = join(fixture.main, "AGENTS.md");
-    // The loader selected this file at the worktree root. Where the filename
-    // points is the worktree's choice, so it survives with the worktree path.
+    const globalFile = join(fixture.agentDir, "AGENTS.md");
+    const scopedFile = join(fixture.cwd, "AGENTS.md");
     rmSync(worktreeFile);
     symlinkSync(mainFile, worktreeFile, "file");
     const options = contextOptions(fixture.cwd, fixture.agentDir);
+    // Pi 1.0.0 compares realpaths when shadowing the main checkout's file,
+    // which can omit the worktree link too. The filter preserves Pi's choice.
+    const selectedLink = options.contextFiles.some((file) => file.path === worktreeFile);
+    const expectedPaths = [globalFile, ...(selectedLink ? [worktreeFile] : []), scopedFile];
+    const expectedRules = [GLOBAL_RULE, ...(selectedLink ? [MAIN_RULE] : []), SCOPED_RULE];
+    const absentRules = selectedLink ? [ABOVE_MAIN_RULE] : [ABOVE_MAIN_RULE, MAIN_RULE];
 
     await runHook(beforeAgentStartHandlers(projectContextExtension), options);
 
-    assert.deepEqual(options.contextFiles.map((file) => file.path), [
-        join(fixture.agentDir, "AGENTS.md"),
-        worktreeFile,
-        join(fixture.worktree, "packages", "app", "AGENTS.md"),
-    ]);
-    assertPromptHas(buildSystemPrompt(options), [worktreeFile], [MAIN_RULE], [mainFile], [ABOVE_MAIN_RULE]);
+    assert.deepEqual(options.contextFiles.map((file) => file.path), expectedPaths);
+    assertPromptHas(buildSystemPrompt(options), expectedPaths, expectedRules,
+        [mainFile, join(fixture.root, "AGENTS.md")], absentRules);
 });
 
 test("an inherited main context file that links into the worktree stays out", async (t) => {

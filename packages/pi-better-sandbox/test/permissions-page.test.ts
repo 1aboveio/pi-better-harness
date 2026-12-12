@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { Key, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import type { ExtensionContext, Theme, ThemeStyle } from "@earendil-works/pi-coding-agent";
+import { Key, styleTextWithAnsi, visibleWidth, type Component } from "@earendil-works/pi-tui";
 
 import {
     DEFAULT_PERMISSION_SETTINGS,
@@ -12,14 +12,22 @@ import {
     type PermissionPageHandlers,
 } from "../permissions-page.ts";
 
-const theme = {
-    fg(color: string, text: string) {
-        return `\x1b[${color === "dim" ? 2 : color === "error" ? 31 : color === "accent" ? 36 : 0}m${text}\x1b[0m`;
-    },
-    bg(_color: string, text: string) { return `\x1b[44m${text}\x1b[49m`; },
-    bold(text: string) { return `\x1b[1m${text}\x1b[22m`; },
-    inverse(text: string) { return `\x1b[7m${text}\x1b[27m`; },
-} as Theme;
+function testTheme(selectedBg = "\x1b[44m"): Theme {
+    return {
+        fg(color: string, text: string) {
+            return `\x1b[${color === "dim" ? 2 : color === "error" ? 31 : color === "accent" ? 36 : 0}m${text}\x1b[0m`;
+        },
+        bg(_color: string, text: string) { return `${selectedBg}${text}\x1b[49m`; },
+        getBgAnsi() { return selectedBg; },
+        style(text: string, options: ThemeStyle) {
+            const fg = options.fg === "accent" ? "\x1b[36m" : undefined;
+            return styleTextWithAnsi(text, fg, undefined, { ...options, dim: options.dim || options.fg === "dim" });
+        },
+        inverse(text: string) { return `\x1b[7m${text}\x1b[27m`; },
+    } as unknown as Theme;
+}
+
+const theme = testTheme();
 
 function plain(text: string): string {
     return text.replace(/\x1b\[[0-9;]*m/g, "");
@@ -33,7 +41,7 @@ function table(page: Component, width = 80): string[] {
     return lines.slice(1, footer);
 }
 
-function harness(overrides: Partial<PermissionPageHandlers> = {}) {
+function harness(overrides: Partial<PermissionPageHandlers> = {}, pageTheme = theme) {
     const initial: PermissionSettings = structuredClone(DEFAULT_PERMISSION_SETTINGS);
     let current = structuredClone(initial);
     const changes: PermissionSettings[] = [];
@@ -46,7 +54,7 @@ function harness(overrides: Partial<PermissionPageHandlers> = {}) {
         save: (next) => { saved.push(structuredClone(next)); },
         ...overrides,
     };
-    const page = createPermissionsPage(theme, handlers, () => { renders++; }, () => { closes++; });
+    const page = createPermissionsPage(pageTheme, handlers, () => { renders++; }, () => { closes++; });
     const input: Record<string, string> = {
         [Key.up]: "\x1b[A", [Key.down]: "\x1b[B", [Key.left]: "\x1b[D", [Key.right]: "\x1b[C",
         [Key.tab]: "\t", [Key.space]: " ", [Key.enter]: "\r", [Key.escape]: "\x1b",
@@ -274,6 +282,26 @@ test("selected rows have a full-width background and bold text, with an inverse 
     assert.match(selected[0]!, /\x1b\[1m/);
     h.press(...toBottom);
     assert.match(plain(selectedLines()[0]!), /Process access/);
+});
+
+test("terminal-default selection inverts the whole row and underlines only the active cell", () => {
+    const h = harness({}, testTheme("\x1b[49m"));
+    const assertSelection = (label: string, parts: string[], active: number) => {
+        const lines = table(h.page, 100);
+        const selected = lines.find((line) => plain(line).startsWith(`> ${label}`));
+        assert.ok(selected);
+        const inverted = Array.from(selected.matchAll(/(\x1b\[4m)?\x1b\[7m([^\x1b]*)\x1b\[27m/g));
+        assert.deepEqual(inverted.map(([, , text]) => text!.trim()), parts);
+        assert.equal(inverted.map(([, , text]) => text).join("").length, 100, "inverse video extends through the rightmost padding");
+        assert.deepEqual(
+            inverted.map(([, underline]) => Boolean(underline)),
+            parts.map((_, index) => index === active),
+        );
+        for (const line of lines.filter((line) => line !== selected)) assert.doesNotMatch(line, /\x1b\[[47]m/);
+    };
+    assertSelection("Sandbox", ["> Sandbox", "Off", "Off", "Off"], 1);
+    h.press(Key.right, Key.down);
+    assertSelection("Project files", ["> Project files", "-", "-", "-"], 2);
 });
 
 test("disabled details are dimmed and inactive but survive off/on toggles", async () => {

@@ -109,17 +109,27 @@ export function intentBashDefinition(cwd: string, operations: BashOperations) {
                 return result;
             } };
             const run = createBashToolDefinition(cwd, { operations: observed });
+            const expectedCode = () => typeof exitCode === "number" && intent.expectedExitCodes?.includes(exitCode) && !signal?.aborted
+                ? exitCode : undefined;
+            const expectedResult = (message: string, code: number) => ({
+                content: [{ type: "text" as const, text: `${message}\n(Exit code ${code} was declared expected.)` }],
+                details: { exitCode: code, expectedExit: true, ...(intent.operationId ? { operationId: intent.operationId } : {}),
+                    ...(intent.attemptId ? { attemptId: intent.attemptId } : {}) },
+            });
+            let result: Awaited<ReturnType<typeof run.execute>>;
             try {
-                return await run.execute(toolCallId, command, signal, onUpdate, ctx);
+                result = await run.execute(toolCallId, command, signal, onUpdate, ctx);
             } catch (failure) {
-                if (typeof exitCode === "number" && intent.expectedExitCodes?.includes(exitCode) && !signal?.aborted) {
-                    const message = failure instanceof Error ? failure.message : String(failure);
-                    return { content: [{ type: "text" as const, text: `${message}\n(Exit code ${exitCode} was declared expected.)` }],
-                        details: { exitCode, expectedExit: true, ...(intent.operationId ? { operationId: intent.operationId } : {}),
-                            ...(intent.attemptId ? { attemptId: intent.attemptId } : {}) } as any };
-                }
-                throw failure;
+                const code = expectedCode();
+                if (code === undefined) throw failure;
+                return expectedResult(failure instanceof Error ? failure.message : String(failure), code);
             }
+            if (!result.isError) return result;
+            // Pi 1.x returns a structured Bash error for a nonzero shell exit.
+            const message = result.content.find(block => block.type === "text")?.text ?? "Command failed";
+            const code = expectedCode();
+            if (code === undefined) throw new Error(message);
+            return { ...result, ...expectedResult(message, code), isError: false };
         },
     };
 }

@@ -138,7 +138,7 @@ test("the committed consumer copies match packages/sandbox-core/index.ts byte fo
 test("packing pi-better-subagents includes the generated sandbox-core copy", () => {
   const stdout = execFileSync(
     "npm",
-    ["pack", "--dry-run", "--json", "-w", "packages/pi-better-subagents"],
+    ["pack", "--dry-run", "--ignore-scripts", "--json", "-w", "packages/pi-better-subagents"],
     { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
   );
   const pack = selectPackedResult(stdout);
@@ -155,7 +155,7 @@ test("packing pi-better-subagents includes the generated sandbox-core copy", () 
 test("packing pi-better-background-tasks includes the generated sandbox-core copy", () => {
   const stdout = execFileSync(
     "npm",
-    ["pack", "--dry-run", "--json", "-w", "packages/pi-better-background-tasks"],
+    ["pack", "--dry-run", "--ignore-scripts", "--json", "-w", "packages/pi-better-background-tasks"],
     { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
   );
   const pack = selectPackedResult(stdout);
@@ -178,7 +178,7 @@ test("packing pi-better-background-tasks includes the generated sandbox-core cop
 test("packing pi-better-sandbox includes the generated sandbox-core copy and no launcher", () => {
   const stdout = execFileSync(
     "npm",
-    ["pack", "--dry-run", "--json", "-w", "packages/pi-better-sandbox"],
+    ["pack", "--dry-run", "--ignore-scripts", "--json", "-w", "packages/pi-better-sandbox"],
     { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
   );
   const pack = selectPackedResult(stdout);

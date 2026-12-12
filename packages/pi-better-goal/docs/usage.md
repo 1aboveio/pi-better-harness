@@ -69,8 +69,7 @@ Idle and between-turn Escape is observed without consuming or rewriting the
 key. Completion menus, built-in selectors, and extension dialogs/custom screens
 retain Escape for cancellation and do not pause the goal. The observer is
 attached at TUI session start and removed at shutdown/reload. It requires Pi's
-public focused-component API (available in the supported Pi 0.84.4 runtime);
-older hosts retain the existing running-turn abort fallback. Turning **Pause on Esc**
+public focused-component API. Turning **Pause on Esc**
 off leaves an observed editor Escape's active goal unpaused, both idle and
 streaming. Pi still receives the original key and interrupts streaming normally.
 Automatic continuation remains governed independently by `auto-continue`, so an

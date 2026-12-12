@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
 import { DaemonClient } from "../src/client.ts";
 import { digestWorktree } from "../src/core/bundle.ts";
 import { detachSession, returnSession } from "../src/detach/detach.ts";
@@ -244,7 +244,11 @@ describe("/detach and return between a local session and a daemon", { concurrenc
     for (const line of lines) assert.match(line, /--host r9 --remote-dir '\/srv\/pi dir'/);
     const commands: string[] = [];
     let onInput: ((event: unknown, ctx: any) => any) | undefined;
-    registerDetach({ registerCommand: (name: string) => commands.push(name), on: (event: string, handler: any) => void (event === "input" && (onInput = handler)) } as never);
+    registerDetach({
+      events: createEventBus(),
+      registerCommand: (name: string) => commands.push(name),
+      on: (event: string, handler: any) => void (event === "input" && (onInput = handler)),
+    } as never);
     assert.deepEqual(commands, ["detach"]);
 
     const local = makeLocal();
@@ -313,7 +317,11 @@ describe("/detach and return between a local session and a daemon", { concurrenc
   function loadExtension(deps?: Parameters<typeof registerDetach>[1]) {
     let handler: ((args: string, ctx: any) => Promise<void>) | undefined;
     const hooks: Record<string, (event: unknown, ctx: any) => any> = {};
-    registerDetach({ registerCommand: (_n: string, c: any) => void (handler = c.handler), on: (e: string, h: any) => void (hooks[e] = h) } as never, deps);
+    registerDetach({
+      events: createEventBus(),
+      registerCommand: (_n: string, c: any) => void (handler = c.handler),
+      on: (e: string, h: any) => void (hooks[e] = h),
+    } as never, deps);
     return { handler: handler!, hooks };
   }
 

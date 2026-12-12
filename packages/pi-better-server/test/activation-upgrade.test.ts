@@ -137,20 +137,23 @@ test("managed connect restarts its proven exited ready owner without losing sess
   t.after(() => client.close());
   const created = await client.call({ type: "create_session", cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
   await client.call({ type: "set_session_name", sessionId: created.sessionId, name: "retained after idle stop" });
+  await client.call({ type: "prompt", sessionId: created.sessionId, message: "persist before ordinary recovery" });
   const owner = inspectDaemonOwner(env.serverDir);
   assert.equal(owner.status, "live");
   if (owner.status !== "live") throw new Error("missing isolated daemon owner");
   process.kill(owner.owner.pid, "SIGTERM");
   await waitFor("isolated owner cleanly releases its claim", () => inspectDaemonOwner(env.serverDir).status === "missing");
-  const resumed = await activate(env, runtime, "resume-ready");
-  assert.equal(resumed.status, "ready", JSON.stringify(resumed));
-  assert.notEqual(resumed.readiness.hello.instanceId, initial.readiness.hello.instanceId);
-  const next = await DaemonClient.connect(resumed.readiness.socketPath);
+  const resumed = await run(env, runtime, ["ensure"]).result;
+  assert.notEqual(resumed.hello.instanceId, initial.readiness.hello.instanceId);
+  assert.equal(resumed.hello.build.contentId, runtime.build.contentId);
+  const next = await DaemonClient.connect(resumed.socketPath);
   t.after(() => next.close());
   const listed = (await next.call({ type: "list_sessions" })).data.sessions;
   assert.equal(listed.length, 1);
   assert.equal(listed[0].sessionId, created.sessionId);
   assert.equal(listed[0].name, "retained after idle stop");
+  const snapshot = await next.call({ type: "client_snapshot", sessionId: created.sessionId });
+  assert.match(JSON.stringify(snapshot.data.messages), /echo:persist before ordinary recovery/);
 });
 
 test("explicit restart of an activated server keeps its build and completes under ordinary startup admission", { timeout: 30_000 }, async t => {

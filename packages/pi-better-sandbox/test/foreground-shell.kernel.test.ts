@@ -159,7 +159,9 @@ async function runBash(
             ctx,
         );
         const first = result.content[0];
-        return { ok: true, text: first && first.type === "text" ? first.text : "" };
+        const text = first && first.type === "text" ? first.text : "";
+        if (result.isError === true) return { ok: false, message: text };
+        return { ok: true, text };
     } catch (error) {
         return { ok: false, message: error instanceof Error ? error.message : String(error) };
     }

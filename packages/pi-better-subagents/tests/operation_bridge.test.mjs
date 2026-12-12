@@ -1093,8 +1093,10 @@ async function realSdkParkingSession(t, { batch = false, bashEnvCheck = false, s
         const original = process.env[tokenKey];
         process.env[tokenKey] = "bridge-secret-should-not-leak";
         try {
-            assert.equal(supportsParkingBoundary("0.82.0"), false);
-            assert.equal(supportsParkingBoundary("0.82.1"), true);
+            assert.equal(supportsParkingBoundary("0.99.1"), false);
+            assert.equal(supportsParkingBoundary("1.0.0-rc.1"), false);
+            assert.equal(supportsParkingBoundary("1.0.0"), true);
+            assert.equal(supportsParkingBoundary("1.0.0+build.1"), true);
             assert.equal(supportsParkingBoundary("1.4.0"), true);
             assert.equal(supportsParkingBoundary(""), false);
 
@@ -1134,7 +1136,7 @@ async function realSdkParkingSession(t, { batch = false, bashEnvCheck = false, s
             };
             const installed = installChildOperationBridge(pi, {
                 config,
-                sdkVersion: "0.82.1",
+                sdkVersion: "1.0.0",
                 clientFactory: () => fakeClient,
                 handshakeAttempts: 1,
                 onDiagnostic: (event) => diagnostics.push(event),
@@ -1160,7 +1162,7 @@ async function realSdkParkingSession(t, { batch = false, bashEnvCheck = false, s
             };
             const oldInstalled = installChildOperationBridge(oldPi, {
                 config,
-                sdkVersion: "0.82.0",
+                sdkVersion: "0.99.1",
                 clientFactory: () => fakeClient,
                 handshakeAttempts: 1,
                 onDiagnostic: (event) => diagnostics.push(event),
@@ -1221,7 +1223,7 @@ async function realSdkParkingSession(t, { batch = false, bashEnvCheck = false, s
         };
         const installed = installChildOperationBridge(pi, {
             config,
-            sdkVersion: "0.82.1",
+            sdkVersion: "1.0.0",
             clientFactory: () => fakeClient,
             handshakeAttempts: 1,
         });

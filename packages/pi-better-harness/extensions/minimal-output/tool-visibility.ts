@@ -1,11 +1,17 @@
 interface Rect { x: number; y: number; width: number; height: number }
-interface LegacyComponent {
-  mouseLayout?: { children: { component: LegacyComponent; height: number }[] };
+interface PaintedComponent {
+  mouseLayout?: { children: { component: PaintedComponent; height: number }[] };
+  childLines?: {
+    width: number;
+    children: readonly PaintedComponent[];
+    parts: readonly (readonly string[])[];
+    lines: readonly string[];
+  };
   paddingX?: number;
   paddingY?: number;
 }
 interface LayoutBox {
-  component: LegacyComponent;
+  component: PaintedComponent;
   rect: Rect;
   clip: Rect;
   children: LayoutBox[];
@@ -30,20 +36,31 @@ export function toolVisibility(ui: ViewportUI, component: object): boolean | und
   if (frame?.root !== root) {
     frame = { root, known: new Set(), visible: new Set() };
     const current = frame;
-    const legacy = (child: LegacyComponent, rect: Rect, clip: Rect) => {
+    const visitRendered = (child: PaintedComponent, rect: Rect, clip: Rect) => {
       if (!child || typeof child !== "object") return;
       current.known.add(child);
       if (!intersects(rect, clip)) return;
       current.visible.add(child);
-      const children = child.mouseLayout?.children;
-      if (!children) return;
-      const paddingY = child.paddingY ?? 0;
-      const paddingX = child.paddingX ?? 0;
-      if (children.reduce((height, entry) => height + entry.height, 0) + paddingY * 2 !== rect.height) return;
+      const { childLines, mouseLayout, paddingX = 0, paddingY = 0 } = child;
+      if (!childLines && !mouseLayout) return;
+      const x = rect.x + paddingX;
       let y = rect.y + paddingY;
-      for (const entry of children) {
-        legacy(entry.component, { x: rect.x + paddingX, y, width: Math.max(0, rect.width - paddingX * 2), height: entry.height }, clip);
-        y += entry.height;
+      const width = Math.max(0, rect.width - paddingX * 2);
+      const contentHeight = rect.height - paddingY * 2;
+      const visitChild = (component: PaintedComponent, height: number) => {
+        visitRendered(component, { x, y, width, height }, clip);
+        y += height;
+      };
+      // Pi's Container and Box replaced mouseLayout with cached child output.
+      // Each part still gives the height of the corresponding child from that render.
+      if (childLines?.width === Math.max(1, width) && Array.isArray(childLines.children)
+        && Array.isArray(childLines.parts) && childLines.children.length === childLines.parts.length
+        && childLines.lines?.length === contentHeight) {
+        for (let index = 0; index < childLines.children.length; index++) {
+          visitChild(childLines.children[index], childLines.parts[index].length);
+        }
+      } else if (mouseLayout?.children?.reduce((height, entry) => height + entry.height, 0) === contentHeight) {
+        for (const entry of mouseLayout.children) visitChild(entry.component, entry.height);
       }
     };
     const visit = (box: LayoutBox) => {
@@ -52,7 +69,7 @@ export function toolVisibility(ui: ViewportUI, component: object): boolean | und
       if (!intersects(box.rect, box.clip)) return;
       current.visible.add(box.component);
       if (box.children.length) for (const child of box.children) visit(child);
-      else legacy(box.component, { ...box.rect, y: box.rect.y - (box.lineOffset ?? 0) }, box.clip);
+      else visitRendered(box.component, { ...box.rect, y: box.rect.y - (box.lineOffset ?? 0) }, box.clip);
     };
     visit(root);
     frames.set(ui, frame);

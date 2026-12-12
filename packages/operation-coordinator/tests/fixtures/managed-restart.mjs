@@ -60,6 +60,10 @@ registerHooks({ resolve(specifier, context, next) {
 const runtime = "packages/pi-better-server/src/";
 const { startDaemon } = await import(pathToFileURL(join(source, runtime, "server.ts")).href);
 const { WorkClient } = await import(pathToFileURL(join(source, runtime, "runtime/work-client.mjs")).href);
+const sdk = join(dependencies, "@earendil-works/pi-coding-agent");
+const sdkEntry = join(sdk, "dist/index.js");
+if (!loaded.has(sdkEntry)) throw new Error("Expected the locked Pi SDK to be loaded by the daemon");
+const { getAgentDir, VERSION: sdkVersion } = await import(pathToFileURL(sdkEntry).href);
 const logs = [];
 const daemon = await startDaemon({ serverDir: transport, daemonIdleMs: 0, sessionIdleMs: 0, log: line => logs.push(line) });
 const client = new WorkClient(daemon.socketPath, agent);
@@ -77,8 +81,6 @@ try {
             if (!loaded.has(path)) throw new Error(`Expected startup module was not loaded: ${name}`);
             return { name, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
         });
-    const sdk = join(dependencies, "@earendil-works/pi-coding-agent");
-    if (!loaded.has(join(sdk, "dist/index.js"))) throw new Error("Expected the locked Pi SDK to be loaded");
     const packageRoots = new Set();
     for (const file of loaded) {
         if (!inside(dependencies, file)) continue;
@@ -97,7 +99,7 @@ try {
         JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version,
     ]));
     console.log(JSON.stringify({ instanceId, pid: process.pid, refusal, subagentManagement, logs, modules, sdkPath: sdk, packages,
-        node: process.version, metadataWrites }));
+        sdkVersion, sdkAgentDir: getAgentDir(), node: process.version, metadataWrites }));
     if (process.argv[6] === "observe") {
         for await (const line of createInterface({ input: process.stdin })) {
             const scope = JSON.parse(line);

@@ -143,7 +143,8 @@ test("source startup timeout and worker failure remain distinct from caller read
 });
 
 test("held real inventory settles separately before the first uncached subscription", { timeout: 10000 }, async t => {
-  const f = await fixture({ timeoutMs: 400, watchdogMs: 2000,
+  // Use the startup watchdog through the first verified source observation.
+  const f = await fixture({ timeoutMs: 400, watchdogMs: 2000, startupWatchdogMs: 5000,
     workerUrl: new URL("./support/blocked-inventory-worker.mjs", import.meta.url), logWatchdog: line => t.diagnostic(line) });
   try {
     const id = "sa_source_ready";
@@ -170,6 +171,7 @@ test("held real inventory settles separately before the first uncached subscript
     assert.equal(f.executor.metrics().executor.clients, 0);
     f.worker.postMessage({ type: "release-inventory" });
     await inventory;
+    f.armWatchdog();
     const before = f.executor.metrics() as ReturnType<typeof f.executor.metrics> & { queryCount: number; cacheEntries: number };
     assert.equal(f.executor.observation().status, "ready");
     assert.ok(f.executor.observation().observedAt !== null);

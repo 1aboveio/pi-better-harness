@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import register from "../lib/prompt-tools.mjs";
 import { manageInstructions, currentInstructions } from "../lib/instructions.mjs";
 import { activeRevision, begin, end } from "../lib/prompt-revisions.mjs";
@@ -256,6 +257,10 @@ async function fixture(t, respond, sharedDir) {
   };
   open();
   const call = async (name, args, signal) => (await tools.get("prompt_" + name).execute("id", args, signal, undefined, ctx)).details;
+  const validate = (name, args) => {
+    const tool = tools.get("prompt_" + name);
+    return validateToolArguments(tool, { type: "toolCall", id: "id", name: tool.name, arguments: args });
+  };
   const command = (name, arg = "") => commands.get("prompt-" + name).handler(arg, ctx);
   const event = (name, data) => events.get(name)(data, ctx);
   const request = messages => event("before_provider_request", { payload: { stream: true, model: "local", messages: [system, ...messages] } });
@@ -272,8 +277,15 @@ async function fixture(t, respond, sharedDir) {
       body:JSON.stringify({action:"set_prompt_connection", enabled:true})});
     assert.deepEqual(await response.json(), {result:{connected:true}});
   }
-  return { dir, cwd, calls, commands, connect, ctx, active, candidate, open, event, call, command, request, reference };
+  return { dir, cwd, calls, commands, connect, ctx, active, candidate, open, event, call, validate, command, request, reference };
 }
+
+test("Pi validates prompt edit arguments and preserves an explicit reset", async t => {
+  const { active, validate } = await fixture(t, () => "unused");
+  const reset = { base: active, module: "bundled:communication", text: null };
+  assert.deepEqual(validate("edit", reset), reset);
+  assert.throws(() => validate("edit", { base: active, module: reset.module }), /Validation failed for tool "prompt_edit"/);
+});
 
 test("paired tool and task replay retain traces, restore dirty input and run independent checks", async t => {
   const read = action("read", { path: "notes.txt" });

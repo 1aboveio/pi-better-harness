@@ -19,6 +19,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { connectRuntimeSocket } from "./shared-windows-native.mjs";
 import { connect, type Socket } from "node:net";
 import * as piSdk from "@earendil-works/pi-coding-agent";
+import { MIN_PI_SDK_VERSION, supportsPiSdkVersion } from "./pi-sdk-floor.mjs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { captureParkCheckpoint, type ParkCheckpoint } from "./park-checkpoint.ts";
 import { supportsPromptSections } from "./shared-execution-policy.ts";
@@ -86,21 +87,11 @@ const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 /** Namespace access keeps an older SDK without a VERSION export from failing at import time. */
 const PI_CODING_AGENT_VERSION = (piSdk as { VERSION?: string }).VERSION;
 
-/** First SDK line with the public `terminate` tool-result boundary used for parking. */
-export const MIN_PARKING_SDK_VERSION = "0.82.1";
+/** Minimum supported SDK for the public `terminate` tool-result boundary used for parking. */
+export const MIN_PARKING_SDK_VERSION = MIN_PI_SDK_VERSION;
 
 export function supportsParkingBoundary(version: string | undefined = PI_CODING_AGENT_VERSION): boolean {
-    if (typeof version !== "string") return false;
-    const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
-    if (!match) return false;
-    const [major, minor, patch] = match.slice(1).map(Number);
-    const minimum = [0, 82, 1];
-    for (let index = 0; index < minimum.length; index += 1) {
-        const actual = [major, minor, patch][index]!;
-        if (actual > minimum[index]!) return true;
-        if (actual < minimum[index]!) return false;
-    }
-    return true;
+    return supportsPiSdkVersion(version);
 }
 
 /** Reads the parent-provided child environment without touching any other session source. */

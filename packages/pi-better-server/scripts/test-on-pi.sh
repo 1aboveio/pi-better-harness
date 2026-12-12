@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run this package's test suite against a given Pi version without touching the repo's lockfile.
 #
-#   scripts/test-on-pi.sh 1.2.0 [PREFIX]    (default PREFIX: <package>/.pi-compat/<version>)
+#   scripts/test-on-pi.sh 1.0.0 [PREFIX] [TESTS...]    (default PREFIX: <package>/.pi-compat/<version>)
 #
 # Installs @earendil-works/pi-coding-agent@VERSION and pi-ai@VERSION into PREFIX,
 # copies the package next to them, and runs `node --test` there so every import
@@ -34,9 +34,9 @@ printf '{ "name": "pi-compat", "private": true }\n' > "$PREFIX/package.json"
   npm install --save-exact --no-audit --no-fund \
     "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-ai@$PI_VERSION" \
     tsx@^4.22.3 typescript@^6.0.0 @types/node@^25.0.0 proper-lockfile@^4.1.2
-  node <<'NODE'
+  PI_SDK_VERSION="$PI_VERSION" node <<'NODE'
 const { packages } = require("./package-lock.json");
-const expected = packages["node_modules/@earendil-works/pi-coding-agent"].version;
+const expected = process.env.PI_SDK_VERSION;
 for (const [path, pkg] of Object.entries(packages)) {
   if (/(?:^|\/)node_modules\/@earendil-works\/pi-[^/]+$/.test(path) && pkg.version !== expected) {
     throw new Error(`Compatibility fixture resolved ${path} at ${pkg.version}, expected ${expected}`);

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// The workspace SDK may be 0.82. Opt in with an installed supported native CLI:
+// This feature requires a newer Pi than the workspace floor. Opt in with an installed supported native CLI:
 // PI12_NATIVE_CLI=/path/to/pi node --import tsx --test test/pi-1.2-bridge.native.test.ts
 const cli = process.env.PI12_NATIVE_CLI;
 const nativeVersion = cli ? execFileSync(cli, ["--version"], { encoding: "utf8" }).trim() : "unavailable";

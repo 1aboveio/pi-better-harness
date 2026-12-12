@@ -108,6 +108,7 @@ const compactCallSnapshots = new WeakMap<ToolComponent, CompactCallSnapshot>();
 const compactCallLines = new WeakMap<ToolComponent, {
   snapshot: CompactCallSnapshot;
   theme: Theme | undefined;
+  colors: Theme["colors"] | undefined;
   width: number;
   indent: number;
   line: string;
@@ -229,9 +230,11 @@ function compactCall(component: ToolComponent, width: number, theme?: Theme, ind
   const failed = snapshot.failed;
   const running = !snapshot.hasResult || snapshot.isPartial;
   const detail = snapshot.detail;
+  // Pi's theme proxy keeps its identity when the underlying theme changes.
+  const colors = animationTime === undefined ? theme?.colors : undefined;
   const cachedLine = compactCallLines.get(component);
   if (animationTime === undefined && cachedLine && cachedLine.snapshot === snapshot
-    && cachedLine.theme === theme && cachedLine.width === width && cachedLine.indent === indent) {
+    && cachedLine.theme === theme && cachedLine.colors === colors && cachedLine.width === width && cachedLine.indent === indent) {
     return [cachedLine.line];
   }
   const label = component.toolName === "bash" ? "Shell"
@@ -245,7 +248,7 @@ function compactCall(component: ToolComponent, width: number, theme?: Theme, ind
     ? ` ${toolIdentity(icon, label, failed ? "error" : running ? "accent" : "muted", theme, animationTime, visibleDetail)}${theme.fg(failed ? "error" : "dim", suffix)}`
     : `${title}${detail ? `  ${detail}` : ""}${suffix}`;
   const line = truncateToWidth(`${" ".repeat(Math.min(indent, Math.max(0, width - 1)))}${styled}`, width);
-  if (animationTime === undefined) compactCallLines.set(component, { snapshot, theme, width, indent, line });
+  if (animationTime === undefined) compactCallLines.set(component, { snapshot, theme, colors, width, indent, line });
   return [line];
 }
 
