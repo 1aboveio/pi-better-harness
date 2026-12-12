@@ -218,23 +218,24 @@ export function createCatalogComponent(
     function report(text: string, failed = false) { message = text; error = failed; requestRender(); }
     function refresh() { if (editor) catalog = editor.get(); }
     editor?.onChange?.(() => { refresh(); requestRender(); });
-    const webManaged = (entry: OperationView | undefined) => entry?.id === "role.supervisor";
     function save() {
-        const entry = selected();
-        if (!editor || !entry || webManaged(entry)) return;
+        if (!editor || !selected()) return;
         try {
-            settleEdit(editor.save(entry.id), result => {
+            settleEdit(editor.save(selected()!.id), result => {
                 refresh(); report(result.message, !result.ok);
             }, cause => report(String(cause), true));
         } catch (cause) { report(String(cause instanceof Error ? cause.message : cause), true); }
     }
     function canReset(entry: OperationView | undefined): boolean {
-        return !!editor?.resetToBundled && !!entry && !webManaged(entry) && !Object.values(entry.preferenceSources ?? {}).some(source => source.scope === "project")
+        return !!editor?.resetToBundled && !!entry && !Object.values(entry.preferenceSources ?? {}).some(source => source.scope === "project")
             && (entry.identity.scope === "bundled" || entry.identity.scope === "user" && entry.shadowed.some(source => source.scope === "bundled"));
     }
     function canResetDefinition(entry: OperationView | undefined): boolean {
-        return !!editor?.resetDefinition && !!entry && !webManaged(entry) && (entry.identity.scope === "bundled"
+        return !!editor?.resetDefinition && !!entry && entry.id !== "role.supervisor" && (entry.identity.scope === "bundled"
             || entry.identity.scope === "user" && entry.shadowed.some(source => source.scope === "bundled"));
+    }
+    function canEditSkills(entry: OperationView | undefined): boolean {
+        return !!editor?.changeSkills && !!entry?.skills && entry.id !== "role.supervisor";
     }
     function reset(entry = selected(), definition = false) {
         if (!entry || !(definition ? canResetDefinition(entry) : canReset(entry))) return;
@@ -251,11 +252,10 @@ export function createCatalogComponent(
     }
     /** Selectable setting rows in display order; Reset is a row, not a save action. */
     function settingKeys(entry: OperationView | undefined): ("model" | "effort" | "skills" | "reset")[] {
-        if (webManaged(entry)) return [];
         return [
             "model",
             "effort",
-            ...(editor?.changeSkills && entry?.skills ? ["skills" as const] : []),
+            ...(canEditSkills(entry) ? ["skills" as const] : []),
             ...(canReset(entry) ? ["reset" as const] : []),
         ];
     }
@@ -337,7 +337,7 @@ export function createCatalogComponent(
     }
     function edit() {
         const current = selected();
-        if (!current || !editor || webManaged(current)) return;
+        if (!current || !editor) return;
         editor.beginEdit?.(current.id);
         const keys = settingKeys(current);
         const key = keys[settingRow];
@@ -398,11 +398,11 @@ export function createCatalogComponent(
             ...(entry.shadowed.length ? ["", theme.fg("muted", "Shadowed definitions"), ...entry.shadowed.map(source => `${source.scope}: ${source.path}`)] : []),
         ];
         else lines = [
-            ...(editor && !webManaged(entry) ? controls : [
+            ...(editor ? controls : [
                 ...(["model", "effort"] as const).flatMap(key => settingLines(key === "model" ? "Model" : "Effort", entry.fields?.[key].value ?? "(unset)", entry.fields?.[key].inherited || entry.fields?.[key].source === "role-default" ? "inherited" : "catalog", Math.max(1, width - 4), "  ", theme)),
                 ...skillsSettingLines(entry, Math.max(1, width - 4), "  ", theme),
             ]),
-            "", theme.fg("dim", webManaged(entry) ? "Edit this role in Supervisor Settings in the Web Console." : "Model and effort are session edits. Skills save to the definition."), "",
+            "", theme.fg("dim", "Model and effort are session edits. Skills save to the definition."), "",
             `ID       ${entry.id}`, `Scope    ${entry.identity.scope ?? "unknown"}`,
             ...(entry.role?.id && entry.identity.kind === "agent" ? [`Role     ${entry.role.id}`] : []),
             `Tier     ${entry.fields?.tier.value ?? "(unset)"}`,
@@ -456,7 +456,7 @@ export function createCatalogComponent(
                 ...picker.render(safeWidth),
                 ...(messageLines.length ? ["", ...messageLines] : []),
             ]);
-            const controls = editor && mode === "detail" && current && !webManaged(current) ? [
+            const controls = editor && mode === "detail" && current ? [
                 ...["Model", "Effort"].flatMap((label, index) => {
                     const key = index === 0 ? "model" : "effort";
                     const field = current.fields?.[key];
@@ -470,13 +470,13 @@ export function createCatalogComponent(
                             : current.identity.scope === "bundled" && !inherited ? "bundled" : field?.inherited ? "inherited" : "catalog";
                     return settingLines(label, field?.value ?? "(unset)", origin, Math.max(1, safeWidth - 4), settingRow === index ? "> " : "  ", theme);
                 }),
-                ...(editor.changeSkills && current.skills ? skillsSettingLines(current, Math.max(1, safeWidth - 4), settingRow === settingKeys(current).indexOf("skills") ? "> " : "  ", theme) : []),
+                ...(editor.changeSkills && current.skills ? skillsSettingLines(current, Math.max(1, safeWidth - 4), canEditSkills(current) && settingRow === settingKeys(current).indexOf("skills") ? "> " : "  ", theme) : []),
                 ...(canReset(current) ? [theme.fg(settingRow === settingKeys(current).indexOf("reset") ? "accent" : "muted", `${settingRow === settingKeys(current).indexOf("reset") ? "> " : "  "}Reset to bundled`), theme.fg("dim", "  Restores model/effort; keeps the role prompt.")] : []),
             ] : [];
             const detailLines = current ? detailRows(current, safeWidth, controls) : [];
             const keys = current ? settingKeys(current) : [];
-            if (editor && mode === "detail" && !webManaged(current)) {
-                settingPositions = ["Model", "Effort", ...(editor.changeSkills && current?.skills ? ["Skills"] : []), ...(canReset(current) ? ["Reset to bundled"] : [])].map((label) => detailLines.findIndex((text) =>
+            if (editor && mode === "detail") {
+                settingPositions = ["Model", "Effort", ...(canEditSkills(current) ? ["Skills"] : []), ...(canReset(current) ? ["Reset to bundled"] : [])].map((label) => detailLines.findIndex((text) =>
                     new RegExp(`^  [> ] ${label}(?:\\s|$)`).test(text.replace(/\x1b\[[0-9;]*m/g, ""))));
                 if (revealSetting && settingPositions[settingRow] >= 0) {
                     const position = settingPositions[settingRow];
@@ -484,7 +484,7 @@ export function createCatalogComponent(
                     else if (position >= scroll + detailSize) scroll = position - detailSize + 1;
                 }
                 revealSetting = false;
-            } else settingPositions = [];
+            }
             scroll = Math.max(0, Math.min(scroll, detailLines.length - detailSize));
             if (mode === "detail" && current && canReset(current)) {
                 const position = settingPositions[keys.indexOf("reset")];
@@ -500,7 +500,7 @@ export function createCatalogComponent(
             const lines = mode !== "list" && current ? [
                 theme.fg("accent", `Agents / ${current.identity.name || current.id}`),
                 ([['detail', 'Settings'], ['prompt', 'Instructions'], ['files', 'Files']] as const).map(([tab, label]) => theme.fg(mode === tab ? "accent" : "dim", mode === tab ? `[${label}]` : label)).join("   "),
-                theme.fg("dim", safeWidth < 60 ? "Tab switch · ↑↓ move · Enter · Esc" : `Tab / Shift+Tab switch  ·  ↑↓ ${mode === "detail" && editor && !webManaged(current) ? "select / scroll  ·  Enter change" : mode === "prompt" && canResetDefinition(current) ? "scroll  ·  Enter reset at top" : "scroll"}  ·  Esc list`),
+                theme.fg("dim", safeWidth < 60 ? "Tab switch · ↑↓ move · Enter · Esc" : `Tab / Shift+Tab switch  ·  ↑↓ ${mode === "detail" && editor ? "select / scroll  ·  Enter change" : mode === "prompt" && canResetDefinition(current) ? "scroll  ·  Enter reset at top" : "scroll"}  ·  Esc list`),
                 "",
 
                 ...detailLines.slice(scroll, scroll + detailSize).map((text, i) =>
@@ -525,7 +525,7 @@ export function createCatalogComponent(
                 ...catalog.diagnostics.slice(0, 2).map((diagnostic) => theme.fg("warning", `! ${diagnostic.message}`)),
                 ...(catalog.diagnostics.length > 2 ? [theme.fg("warning", `! ${catalog.diagnostics.length - 2} more catalog diagnostics`)] : []),
             ];
-            if (editor && !webManaged(current)) lines.push("", theme.fg("dim", "Ctrl+S Save defaults"));
+            if (editor) lines.push("", theme.fg("dim", "Ctrl+S Save defaults"));
             if (messageLines.length) lines.push("", ...messageLines);
             return fit(lines);
         },
@@ -576,7 +576,7 @@ export function createCatalogComponent(
             } else if ((data === "p" || data === "P") && mode === "detail" && selected()) {
                 mode = "prompt";
                 scroll = 0;
-            } else if (editor && (data === "e" || data === "E") && mode === "detail" && selected() && !webManaged(selected())) {
+            } else if (editor && (data === "e" || data === "E") && mode === "detail" && selected()) {
                 settingRow = 0;
                 scroll = 0;
                 revealSetting = true;
