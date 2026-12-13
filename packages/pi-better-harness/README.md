@@ -350,7 +350,9 @@ survive sessions and upgrades.
 
 ### OpenAI native compaction
 
-**Responses compaction** under **OpenAI Optimization** defaults to On. Manual `/compact` and automatic compaction use the provider’s native compressor. Switching it off applies to future compactions. It supports GPT models on OpenAI Responses and Codex Responses routes. If the standalone endpoint is unavailable, Harness tries the Responses compaction trigger. Routes without either capability use Pi’s summary.
+**Responses compaction** under **OpenAI Optimization** defaults to On. Manual `/compact` and automatic compaction use the provider’s native compressor. Switching it off applies to future compactions.
+
+For GPT models on OpenAI Responses, Harness sends `compaction_trigger` directly to `/responses`. If the provider rejects or ignores the trigger, Harness tries `/responses/compact`. Codex Responses tries the dedicated endpoint first. Routes without either capability use Pi’s summary.
 
 Pi saves the complete compacted window in the session journal alongside the boundary of the recent messages it kept. Restarting before that write leaves the previous history available for retry. After the write, Pi can reopen the session and reuse the saved window. Switching to another route restores the original Pi history for that route.
 

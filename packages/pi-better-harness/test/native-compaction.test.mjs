@@ -54,7 +54,8 @@ async function provider(t) {
     state.requests.push({ path: req.url, body, headers: req.headers });
     if (req.url.endsWith("/compact")) {
       if (state.mode === "hang") { state.entered(); return; }
-      if (["unsupported", "trigger", "truncated"].includes(state.mode)) { res.writeHead(404).end(); return; }
+      if (["trigger", "no-native", "both-failed"].includes(state.mode)) { res.writeHead(502).end(); return; }
+      if (["unsupported", "truncated"].includes(state.mode)) { res.writeHead(404).end(); return; }
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ output: [
         { type: "message", role: "user", content: [{ type: "input_text", text: "retained original" }] },
@@ -63,6 +64,8 @@ async function provider(t) {
       return;
     }
     if (body.input.at(-1)?.type === "compaction_trigger") {
+      if (state.mode === "unauthorized") { res.writeHead(401).end(); return; }
+      if (["bad-gateway", "both-failed"].includes(state.mode)) { res.writeHead(502).end(); return; }
       if (state.mode === "trigger" || state.mode === "truncated") {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         const item = { type: "compaction", encrypted_content: "trigger-ciphertext" };
@@ -71,8 +74,10 @@ async function provider(t) {
         res.end();
         return;
       }
-      res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({error:{message:"Unsupported compaction_trigger"}}));
-      return;
+      if (state.mode !== "ignored") {
+        res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({error:{message:"Unsupported compaction_trigger"}}));
+        return;
+      }
     }
     const item = { id: `msg_${++serial}`, type: "message", role: "assistant", status: "completed",
       content: [{ type: "output_text", text: "Fixture answer.", annotations: [] }] };
@@ -103,12 +108,37 @@ test("Codex compaction uses the active account and its configured endpoint", asy
   const output = await compactWindow(ctx, model, [{ role: "user", content: "First turn" }], undefined, new AbortController().signal);
   assert.equal(output.at(-1).type, "compaction");
   const [request] = server.requests;
+  assert.equal(server.requests.length, 1);
   assert.equal(request.path, "/v1/codex/responses/compact");
   assert.equal(request.headers["chatgpt-account-id"], "test-account");
   assert.equal(request.headers.authorization, `Bearer ${token}`);
   assert.equal(request.headers["session-id"], "test-session");
   assert.equal(request.headers["x-optional"], undefined);
   assert.equal(request.headers["x-stainless-lang"], undefined);
+});
+
+test("an ignored trigger or 502 tries the dedicated endpoint once, but auth errors stop immediately", async t => {
+  const server = await provider(t);
+  const model = { api: "openai-responses", provider: "openai", id: "gpt-test", baseUrl: server.baseUrl };
+  const ctx = { getSystemPrompt: () => "Test", sessionManager: { getSessionId: () => "test-session" },
+    modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "fixture" }) } };
+  const input = [{ role: "user", content: "Original" }];
+  const compact = () => compactWindow(ctx, model, input, undefined, new AbortController().signal);
+  for (const mode of ["ignored", "bad-gateway"]) {
+    server.mode = mode;
+    server.requests.length = 0;
+    assert.equal((await compact()).at(-1).type, "compaction");
+    assert.deepEqual(server.requests.map(r => r.path), ["/v1/responses", "/v1/responses/compact"]);
+    assert.deepEqual(server.requests[1].body.input, input);
+  }
+  server.mode = "no-native";
+  assert.equal(await compact(), undefined);
+  server.mode = "both-failed";
+  await assert.rejects(compact(), { status: 502 });
+  server.mode = "unauthorized";
+  server.requests.length = 0;
+  await assert.rejects(compact(), { status: 401 });
+  assert.deepEqual(server.requests.map(r => r.path), ["/v1/responses"]);
 });
 
 test("interrupted compaction leaves the journal intact and committed output survives a fresh Pi process", { timeout: 90_000 }, async t => {
@@ -150,6 +180,36 @@ test("interrupted compaction leaves the journal intact and committed output surv
   assert.match(JSON.stringify(server.requests.at(-1).body.input), /SAPPHIRE/);
 });
 
+test("manual and automatic compaction send the Responses trigger directly, including after restart", { timeout: 60_000 }, async t => {
+  const server = await provider(t);
+  server.mode = "trigger";
+  const open = await fixture(t, server.baseUrl, "gpt-test", "fixture", 12_000);
+  let pi = await open();
+  await pi.send({ prompt: first });
+  await pi.send({ prompt: recent });
+  server.requests.length = 0;
+  assert.equal((await pi.send({ compact: true, focus: "Keep the code." })).native, true);
+  assert.deepEqual(server.requests.map(r => r.path), ["/v1/responses"]);
+  const { body } = server.requests[0];
+  assert.deepEqual(body.input.at(-1), { type: "compaction_trigger" });
+  assert.match(body.instructions, /Keep the code\./);
+  assert.equal(body.store, false);
+  assert.equal(body.stream, true);
+
+  await pi.stop();
+  pi = await open(pi.file, true);
+  server.requests.length = 0;
+  server.inputs = 11_500;
+  await pi.send({ prompt: "Start another turn. ".repeat(100) });
+  assert.deepEqual(server.requests.map(r => r.path), ["/v1/responses", "/v1/responses"]);
+  const [followUp, automatic] = server.requests;
+  assert.ok(followUp.body.input.some(item => item.encrypted_content === "trigger-ciphertext"));
+  assert.equal(automatic.body.input[0].encrypted_content, "trigger-ciphertext");
+  assert.deepEqual(automatic.body.input.at(-1), { type: "compaction_trigger" });
+  const entries = (await readFile(pi.file, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(entries.filter(e => e.details?.format === "openai-responses-v1").length, 2);
+});
+
 test("Pi's automatic threshold uses native compaction and unsupported routes fall back to a Pi summary", { timeout: 60_000 }, async t => {
   const server = await provider(t);
   const open = await fixture(t, server.baseUrl, "gpt-test", "fixture", 12_000);
@@ -157,7 +217,9 @@ test("Pi's automatic threshold uses native compaction and unsupported routes fal
   await pi.send({ prompt: first });
   server.inputs = 11_500;
   await pi.send({ prompt: recent });
-  assert.ok(server.requests.some(r => r.path.endsWith("/compact")));
+  assert.equal(server.requests.at(-2).body.input.at(-1).type, "compaction_trigger");
+  assert.equal(server.requests.at(-1).path, "/v1/responses/compact");
+  assert.deepEqual(server.requests.at(-1).body.input, server.requests.at(-2).body.input.slice(0, -1));
   server.inputs = 100;
   server.mode = "unsupported";
   await pi.send({ prompt: "Start another turn. ".repeat(100) });

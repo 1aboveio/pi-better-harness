@@ -58,18 +58,14 @@ export async function compactWindow(ctx: ExtensionContext, model: Model<Api>, in
   const client = new OpenAI({ baseURL, apiKey: auth.apiKey ?? "unused", defaultHeaders: headers, maxRetries: 0 });
   const instructions = [ctx.getSystemPrompt(), focus].filter(Boolean).join("\n\n");
   const body = { model: model.id, input, instructions };
-  try {
+  async function standalone() {
     const response = await client.post<{ output: Item[] }>("/responses/compact", { body, signal });
     const output = compactedWindow(response.output);
     if (!output) throw new Error("Compact endpoint returned no encrypted compaction item");
     return output;
-  } catch (error) {
-    signal.throwIfAborted();
-    if (!unavailable(error) && !(error instanceof OpenAI.APIError && error.status === 502)) throw error;
   }
 
-  // Some Responses gateways only expose the explicit trigger on their streaming endpoint.
-  try {
+  async function trigger() {
     const stream = await client.post<AsyncIterable<StreamEvent>>("/responses", {
       body: { ...body, input: [...input, { type: "compaction_trigger" }], store: false, stream: true, prompt_cache_key: sessionId },
       stream: true, signal,
@@ -83,8 +79,27 @@ export async function compactWindow(ctx: ExtensionContext, model: Model<Api>, in
       }
     }
     throw new Error("Compaction stream ended before response.completed");
-  } catch (error) {
-    signal.throwIfAborted();
-    if (!unavailable(error)) throw error;
   }
+
+  // Avoid uploading the whole history twice on trigger-only Responses gateways.
+  // Codex has its own dedicated compact endpoint and keeps its existing order.
+  const attempts = codex ? [standalone, trigger] : [trigger, standalone];
+  let triggerFailure: Error | undefined;
+  for (const request of attempts) {
+    signal.throwIfAborted();
+    try {
+      const output = await request();
+      if (output) return output;
+    } catch (error) {
+      signal.throwIfAborted();
+      // Gateways can return 502 for a missing standalone endpoint. A 502
+      // from the streaming endpoint still matters if neither request works.
+      if (error instanceof OpenAI.APIError && error.status === 502) {
+        if (request === trigger) triggerFailure = error;
+        continue;
+      }
+      if (!unavailable(error)) throw error;
+    }
+  }
+  if (triggerFailure) throw triggerFailure;
 }
