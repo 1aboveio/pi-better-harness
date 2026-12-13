@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
+import { quitWatchCleanup, type DeferWatchCleanup } from "../quit-cleanup.ts";
 import { AgentSession, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DaemonClient } from "pi-better-server/src/client.ts";
 import { socketPathFor } from "pi-better-server/src/runtime/socket.ts";
@@ -59,8 +60,8 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   let connection: Attachment | undefined;
   let opening: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
-  let stopSettingsWatch: (() => void) | undefined;
-  let stopRuntimeWatch: (() => void) | undefined;
+  let stopSettingsWatch: ((defer?: DeferWatchCleanup) => void) | undefined;
+  let stopRuntimeWatch: ((defer?: DeferWatchCleanup) => void) | undefined;
   let reconnects = 0;
   let scheduled = false;
   let draining = false;
@@ -501,7 +502,7 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
       runtimeChanged();
     });
     const stopRegistration = embedded ? undefined : observeNames(getAgentDir(), ["server-registration-v1.json"], runtimeChanged);
-    stopSettingsWatch = () => { stopSettings?.(); stopRegistration?.(); };
+    stopSettingsWatch = defer => { stopSettings?.(defer); stopRegistration?.(defer); };
     boundary();
   };
   pi.on("session_start", (_event, active) => start(active));
@@ -538,7 +539,8 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
   });
   pi.on("session_tree", () => { untrackedTree = false; boundary(); });
   pi.on("session_compact", boundary);
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (event, active) => {
+    const defer = quitWatchCleanup(event.reason, active.hasUI);
     ctx = undefined;
     run.reset();
     live = undefined;
@@ -549,9 +551,9 @@ export function registerSupervisorRecipient(pi: ExtensionAPI, expected?: Runtime
     opening?.abort();
     connection?.client.close();
     detach(connection?.client);
-    stopSettingsWatch?.();
+    stopSettingsWatch?.(defer);
     stopSettingsWatch = undefined;
-    stopRuntimeWatch?.();
+    stopRuntimeWatch?.(defer);
     stopRuntimeWatch = undefined;
     full = deferred = false;
     wakes.clear();
@@ -587,14 +589,15 @@ function observeNames(directory: string, names: readonly string[], changed: () =
     listeners.add(changed);
     observed.byName.set(name, listeners);
   }
-  return () => {
+  return (defer?: DeferWatchCleanup) => {
     for (const name of names) {
       const listeners = observed.byName.get(name);
       listeners?.delete(changed);
       if (!listeners?.size) observed.byName.delete(name);
     }
     if (observed.byName.size) return;
-    observed.handle.close();
+    if (defer) defer(() => observed.handle.close());
+    else observed.handle.close();
     if (directoryWatches.get(directory) === observed) directoryWatches.delete(directory);
   };
 }

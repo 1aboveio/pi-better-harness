@@ -45,6 +45,32 @@ test("unsubscribe revokes callbacks immediately but retiring streams retain thei
   assert.equal(host.metrics().allocated, 0);
 });
 
+test("process exit immediately revokes callbacks and defers native stops as one batch", async () => {
+  const callbacks: Array<() => void> = [];
+  const stops: number[] = [];
+  const host = new HostSourceWatches((_path, changed) => {
+    const id = callbacks.push(changed);
+    return async () => { stops.push(id); };
+  });
+  const messages: unknown[] = [];
+  for (const id of [1, 2]) {
+    host.handle(0, { type: "source-watch-subscribe", id, path: "/source" }, message => messages.push(message));
+  }
+  const pending: Array<() => void> = [];
+  host.deferStopsForExit(stop => pending.push(stop));
+  const before = messages.length;
+  for (const change of callbacks) change();
+  assert.equal(messages.length, before);
+  await host.revoke(0);
+  await host.close();
+  assert.deepEqual(stops, []);
+  assert.equal(pending.length, 1);
+  pending[0]!();
+  await host.close();
+  assert.deepEqual(stops, [1, 2]);
+  assert.equal(host.metrics().allocated, 0);
+});
+
 test("failed native stop remains counted and stale generations cannot allocate or deliver", async () => {
   let callback!: (name?: string) => void;
   const host = new HostSourceWatches((_path, changed) => { callback = changed; return async () => { throw new Error("stop refused"); }; }, 1);
