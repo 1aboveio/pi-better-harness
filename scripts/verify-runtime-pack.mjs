@@ -23,6 +23,7 @@ const required = {
     "extensions/worktree-context.ts",
     "extensions/runtime-generation/index.ts",
     "extensions/runtime-generation/activate.ts",
+    "extensions/runtime-generation/installed-build.ts",
     "extensions/runtime-generation/generation.ts"
   ],
   "pi-better-subagents": [

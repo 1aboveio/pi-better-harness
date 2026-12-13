@@ -25,12 +25,10 @@ function openLease(path: string, access: number, share: number, disposition: num
   throw new Error(`Cannot adopt Windows generation lease ${path}`);
 }
 
-/** CREATE_NEW is the only way to acquire the first reference. Only explicit
- * Node stdio mappings duplicate it. None of the consumers reopen it by path. */
-export function createWindowsGenerationLease(directory: string): number {
+export function createWindowsGenerationLease(directory: string, destination = directory): number {
   const fd = openLease(join(directory, leaseName), genericRead + genericWrite, shareReadWrite, 1 /* CREATE_NEW */)!;
   try {
-    const record = Buffer.from(marker(directory));
+    const record = Buffer.from(marker(destination));
     if (writeSync(fd, record, 0, record.length, 0) !== record.length) throw new Error("Incomplete Windows generation lease record");
     return fd;
   } catch (error) {
@@ -39,35 +37,48 @@ export function createWindowsGenerationLease(directory: string): number {
   }
 }
 
-function noReferences(directory: string) {
+function existingLease(directory: string, share: number) {
   const lease = join(directory, leaseName);
   const file = lstatSync(lease, { bigint: true, throwIfNoEntry: false });
   const record = marker(directory);
-  if (!file?.isFile() || file.nlink !== 1n || file.size !== BigInt(Buffer.byteLength(record))) return false;
+  if (!file?.isFile() || file.nlink !== 1n || file.size !== BigInt(Buffer.byteLength(record))) throw new Error(`Invalid Windows generation lease ${lease}`);
   windowsDirectory.checkWindowsPrivateChild(lease, false);
-  // The kernel denies this exclusive open while any duplicate of the original
-  // read/write handle exists. Nothing can inherit that handle after the last
-  // duplicate closes, even between this check and the rename to discard.
-  const fd = openLease(lease, genericRead, 0, 3 /* OPEN_EXISTING */);
-  if (fd === undefined) return false;
+  const fd = openLease(lease, genericRead, share, 3 /* OPEN_EXISTING */);
+  if (fd === undefined) return;
   try {
     const opened = fstatSync(fd, { bigint: true });
-    return opened.isFile() && opened.dev === file.dev && opened.ino === file.ino && opened.nlink === 1n &&
-      opened.size === file.size && readFileSync(fd, "utf8") === record;
-  } finally { closeSync(fd); }
+    if (!opened.isFile() || opened.dev !== file.dev || opened.ino !== file.ino || opened.nlink !== 1n ||
+        opened.size !== file.size || readFileSync(fd, "utf8") !== record) throw new Error(`Invalid Windows generation lease ${lease}`);
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+export function openWindowsGenerationLease(directory: string): number {
+  const fd = existingLease(directory, shareReadWrite);
+  if (fd === undefined) throw new Error("Windows generation lease is busy");
+  return fd;
 }
 
 export function reclaimWindowsGenerations(state: string, current: string) {
   const reclaimed: string[] = [];
   for (const name of readdirSync(state)) {
-    if (!/^(?:discard-)?live-[1-9]\d*-[A-Za-z0-9]{6}$/.test(name)) continue;
+    if (!/^(?:discard-)?(?:live-(?:[a-f0-9]{64}|[1-9]\d*-[A-Za-z0-9]{6})|stage-[1-9]\d*-[A-Za-z0-9]{6})$/.test(name)) continue;
     const path = join(state, name);
     if (path === current) continue;
     try {
       windowsDirectory.checkWindowsPrivateChild(path, true);
       const discard = name.startsWith("discard-") ? path : join(state, `discard-${name}`);
       if (discard !== path) {
-        if (!noReferences(path)) continue;
+        // Publication owns the store lock. A surviving worker or foreground
+        // prevents this exclusive open, even after the original owner dies.
+        if (name.startsWith("live-")) {
+          const fd = existingLease(path, 0);
+          if (fd === undefined) continue;
+          closeSync(fd);
+        }
         renameSync(path, discard);
       }
       windowsDirectory.checkWindowsContents(discard);

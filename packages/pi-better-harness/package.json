@@ -84,7 +84,7 @@
     "extensions/harness-instructions/**/*.md"
   ],
   "scripts": {
-    "prepack": "npm run build:web && node ../../scripts/generate-harness-changelog.mjs && node ../../scripts/sync-shared-log-utils.mjs",
+    "prepack": "node ../../scripts/sync-runtime-client.mjs pi-better-harness && npm run build:web && node ../../scripts/generate-harness-changelog.mjs && node ../../scripts/sync-shared-log-utils.mjs",
     "build:web": "node lib/build-session-chat.mjs",
     "pretest": "npm run build:doctor -w pi-better-server",
     "typecheck": "tsc --noEmit --allowImportingTsExtensions --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck --types node extensions/minimal-output/index.ts extensions/minimal-output/hook.ts extensions/settings/index.ts extensions/execution-policy.ts extensions/worktree-context.ts extensions/project-context/index.ts extensions/tool-call-guard/index.ts extensions/tool-call-guard/waits.ts extensions/recap/index.ts extensions/supervisor/index.ts extensions/supervisor/replay.ts extensions/task-context/index.ts extensions/runtime-generation/index.ts extensions/runtime-generation/activate.ts",

@@ -7,8 +7,8 @@ const observer = `globalThis[Symbol.for(${JSON.stringify(key)})]`;
 // Pin the raw LF pack members and the CRLF members packed from the Windows checkout.
 const sources = {
   "runtime-generation/generation.ts": {
-    lf: "b4bac3ef8354bab154ed02fbd4c4b2e6a4c3c6e0d638593ddb437473ad9e2fff",
-    crlf: "679992ff8c8291c33757509bc117af9f3ac25d00ba345e709f908e95361fcee6",
+    lf: "a92a7ace72a031f84b4bfaf1ba408230aa36d0ff6b90f078b4ca16219972af07",
+    crlf: "f5d4c3493492c65322423cf1645ce285e525c4d0684c54d78c45862bcc2038e1",
   },
   "runtime-generation/index.ts": {
     lf: "d000e5835088eb169d1ce242738a2e5a4ddc175030c8c526594a14bb90d4bbc8",
@@ -51,10 +51,10 @@ export function startupTimingTransform({ filename = "", source }) {
     source = source.replaceAll(expression, `${observer}.time(${JSON.stringify(name)}, () => ${expression})`);
   };
   if (name === "runtime-generation/generation.ts") {
-    phase('const { ensureWindowsCodeDirectory, checkWindowsPrivateChild, openWindowsPrivateFile } = await import("pi-better-server/src/runtime/windows-directory.ts");\n    const { createWindowsGenerationLease, reclaimWindowsGenerations } = await import("./windows-lease.ts");', "retention-imports");
-    phase('const before = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile);', "tree-before", ", { bytes: before.bytes }");
-    phase('cpSync(installed, join(published, "node_modules"), { recursive: true, force: false, errorOnExist: true });', "copy");
-    phase('const snapshot = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, published);', "tree-snapshot", ", { bytes: snapshot.bytes }");
+    phase('const { ensureWindowsCodeDirectory, checkWindowsPrivateChild, openWindowsPrivateFile } = await import("pi-better-server/src/runtime/windows-directory.ts");\n  const { createWindowsGenerationLease, openWindowsGenerationLease, reclaimWindowsGenerations } = await import("./windows-lease.ts");', "retention-imports");
+    phase('const before = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, undefined, readChunk, build);', "tree-before", ", { bytes: before.bytes }");
+    phase('checkWindowsPrivateChild(stage, true);\n      copyBuild(npm, stage, build);', "copy");
+    phase('const snapshot = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, stage, readChunk, build);', "tree-snapshot", ", { bytes: snapshot.bytes }");
     phase('const after = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile);', "tree-after", ", { bytes: after.bytes }");
     time('openFile(path)', "verified-file-open");
     time('fstatSync(fd, { bigint: true })', "descriptor-stat");

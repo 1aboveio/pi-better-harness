@@ -692,6 +692,7 @@ async function run(agent, npm, packs) {
     }
     assert.equal(a.pid, owner.pid);
     assert.equal(a.node, process.execPath);
+    assert.equal(sweep().root, a.root, "The second process should share A");
     const { stale, unrelated } = await message("stale");
     const uncertain = join(stateAt(agent), `live-${process.pid}-absent`);
     mkdirSync(uncertain);
@@ -761,12 +762,13 @@ fs.writeFile = async function (path, ...args) {
       /Cannot select a committed Runtime generation/);
     assert.equal((await message("inspect")).version, aVersion);
     reify(npm, agent, env, "rollback-repair", ["install", "--save-exact", old]);
-    assert.equal(sweep().version, aVersion);
+    assert.equal(sweep().root, a.root, "Rollback should select the original live build");
+    reify(npm, agent, env, "retire-a", ["install", "--save-exact", next]);
 
     owner.kill("SIGKILL");
     await ownerExit;
     process.kill(runner, 0);
-    assert.equal(sweep().version, aVersion);
+    assert.equal(sweep().root, b.root);
     assert.ok(existsSync(a.root), "A surviving Background runner did not retain generation A");
     release("release-runner");
     const terminal = join(taskDir, "result.json");
@@ -781,6 +783,8 @@ fs.writeFile = async function (path, ...args) {
     process.kill(unrelated, 0);
     assert.ok(existsSync(uncertain));
 
+    // A is now a cold build. Check the ACL before any source file can enter it.
+    reify(npm, agent, env, "acl-probe", ["install", "--save-exact", old]);
     const untrusted = join(installed, "extensions/runtime-generation/task-record.ts");
     execFileSync(join(process.env.SystemRoot, "System32", "icacls.exe"), [untrusted, "/grant", "*S-1-1-0:R"], { windowsHide: true });
     assert.throws(() => execFileSync(process.execPath, selectArgs, { cwd, env, windowsHide: true, timeout: 60000 }),

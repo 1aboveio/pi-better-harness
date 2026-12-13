@@ -10,7 +10,7 @@ export function assertRuntimeGenerationLease(fd) {
     // Both the bundled and fixed-domain bootstrap may be inside a retained copy.
     let directory = dirname(fileURLToPath(import.meta.url));
     while (dirname(directory) !== directory) {
-      if (basename(dirname(directory)) === "runtime-generations-windows-v1" && /^live-[1-9]\d*-[A-Za-z0-9]{6}$/.test(basename(directory))) {
+      if (basename(dirname(directory)) === "runtime-generations-windows-v1" && /^live-(?:[a-f0-9]{64}|[1-9]\d*-[A-Za-z0-9]{6})$/.test(basename(directory))) {
         const expected = lstatSync(join(directory, "lease-v1"), { bigint: true });
         if (expected.isFile() && expected.nlink === 1n && lease.dev === expected.dev && lease.ino === expected.ino) return;
         break;

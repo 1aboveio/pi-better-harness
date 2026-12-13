@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
@@ -17,7 +16,7 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
     const retained = generation;
     profile.offerEmbedded({ generation: retained?.root, async start() {
       if (!retained) throw retentionFailure;
-      const module = await import(pathToFileURL(join(retained.root, "../pi-better-server/src/runtime/embedded.ts")).href);
+      const module = await import(pathToFileURL(resolveRetainedDependency(retained.root, "pi-better-server/src/runtime/embedded.ts")).href);
       if (typeof module.startSharedEmbeddedBackground !== "function") {
         throw Object.assign(new Error("The installed Server does not support shared Embedded Background"),
           process.platform === "win32" ? {} : { code: "EMBEDDED_UNSUPPORTED" });
