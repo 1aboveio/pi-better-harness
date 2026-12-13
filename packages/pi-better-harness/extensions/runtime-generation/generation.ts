@@ -141,6 +141,7 @@ function* inspectInstalledTree(npm: string, checkWindowsPath?: CheckWindowsPath,
     } else if (stat.isDirectory()) {
       if (checkWindowsPath) yield { path, stamp: JSON.stringify([key, "directory"]), stat };
       for (const name of readdirSync(path).sort()) {
+        if (path === root && name === ".pi") continue;
         let child: typeof layout = "files";
         if (layout === "modules") {
           if (name.startsWith(".") && name !== ".bin" && name !== ".package-lock.json") throw new Error(`Unexpected npm entry ${join(path, name)}`);
@@ -307,6 +308,7 @@ export function retainInstalledGeneration(agentPath: string, packagePath: string
     const before = installedTree(npm);
     stage = mkdtempSync(join(state, `stage-${process.pid}-`));
     cpSync(installed, join(stage, "node_modules"), {
+      filter: path => path !== join(installed, ".pi"),
       recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true, mode: constants.COPYFILE_FICLONE,
     });
     if (before.fingerprint !== installedTree(npm).fingerprint) throw new Error("Installed runtime changed during retention");
@@ -351,7 +353,9 @@ export async function retainWindowsInstalledGeneration(agentPath: string, packag
           checkWindowsPrivateChild(published, true);
           // Create the lease before copying. Only this owner can select the copy.
           leaseFd = createWindowsGenerationLease(published);
-          cpSync(installed, join(published, "node_modules"), { recursive: true, force: false, errorOnExist: true });
+          cpSync(installed, join(published, "node_modules"), {
+            recursive: true, force: false, errorOnExist: true, filter: path => path !== join(installed, ".pi"),
+          });
           const snapshot = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, published);
           const after = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile);
           if (before.fingerprint !== after.fingerprint || before.contents !== after.contents || before.contents !== snapshot.contents) {
