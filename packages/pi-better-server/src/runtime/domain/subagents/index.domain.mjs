@@ -24,7 +24,7 @@ import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.domain.mjs";
-import { workObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.domain.mjs";
+import { workObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, configureDirectObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.domain.mjs";
 import { withAssignmentObservations } from "./assignment-projection.mjs";
 import { formatNavigatorHealthFacts } from "./health-surface.mjs";
 import { matchesKey, Key, truncateToWidth } from "@earendil-works/pi-tui";
@@ -1332,7 +1332,7 @@ function navigatorRunningRuns() {
 const pendingNavigatorDismissals = new Set();
 function navigatorRunningCount() {
     const snapshot = workObservation();
-    return (directNavigatorOwner?.runningCount ?? 0) + (snapshot?.rows.filter((row) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt && ["running", "waiting"].includes(row.assignment.state)).length ?? 0) +
+    return (snapshot?.rows.filter((row) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt && ["running", "waiting"].includes(row.assignment.state)).length ?? 0) +
         (workObservationStarted() && snapshot?.status !== "ready" ? 1 : 0);
 }
 function sessionVisibleNavigatorRuns(now = Date.now(), project = createAssignmentProjector()) {
@@ -1411,11 +1411,7 @@ function statusTone(status) {
 }
 function subagentWorkRows(now) {
     const snapshot = workObservation();
-    const owner = directNavigatorOwner;
-    const local = owner?.runs.size ? owner.run(() => sessionVisibleNavigatorRuns(now).map(meta => ({
-        meta, assignment: createAssignmentProjector()(meta, effectiveStatus(meta))
-    }))) : [];
-    const sourceRows = [...(snapshot?.rows ?? []), ...local];
+    const sourceRows = snapshot?.rows ?? [];
     if (snapshot?.status === "ready" && pendingNavigatorDismissals.size) {
         const undismissed = new Set(sourceRows.filter((row) => !row.meta.dismissedAt).map((row) => row.meta.id));
         for (const id of pendingNavigatorDismissals)
@@ -2423,6 +2419,13 @@ function installSubagents(pi, managed, generationFd) {
         if (data && typeof data === "object")
             data.mode = activeDelegationMode();
     });
+    const directRows = new Map();
+    const captureDirect = (meta) => {
+        if (!meta || !directStorage.getStore() || !foreground.runs.has(meta.id))
+            return;
+        directRows.set(meta.id, { meta, assignment: projectAssignment(meta, meta.status) });
+    };
+    let offDirect = profile ? onMetaChanged(captureDirect) : undefined;
     healthPi = pi;
     recoverWorkerWaitsAfterExit = reconcileWorkerWaits;
     let requestedNavigatorObservation = false;
@@ -2500,13 +2503,15 @@ function installSubagents(pi, managed, generationFd) {
                             throw error;
                         }
                     }
-                    return launchDirect(fallback);
+                    return observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", () => launchDirect(fallback));
                 }
                 if (backend === "embedded") {
                     if (request.workflow)
                         throw new Error("Durable workflow assignments require Managed execution.");
-                    const result = await embeddedRequest(key, definition.name, params, ctx, signal);
-                    return result.isError ? result : withLaunchDetails(result, "embedded");
+                    return observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", async () => {
+                        const result = await embeddedRequest(key, definition.name, params, ctx, signal);
+                        return result.isError ? result : withLaunchDetails(result, "embedded");
+                    });
                 }
                 const expected = startup?.managed.status === "available" ? startup.managed.owner : undefined;
                 const { submitManagedLaunch } = await import("./managed-launch-client.domain.mjs");
@@ -4277,6 +4282,9 @@ function installSubagents(pi, managed, generationFd) {
         const startupPending = profile?.start();
         pendingNavigatorDismissals.clear();
         await foreground.close();
+        directRows.clear();
+        if (profile)
+            offDirect ??= onMetaChanged(captureDirect);
         foreground = new DirectOwner();
         directAvailability = { status: "untested" };
         directNavigatorOwner = managed ? undefined : foreground;
@@ -4331,6 +4339,28 @@ function installSubagents(pi, managed, generationFd) {
             restoreObservationForSession();
         void startupPending?.then(() => {
             restoreObservationForSession();
+            if (!sessionTornDown && foreground === sessionOwner && profile?.snapshot().backends.subagents === "direct") {
+                const origin = activeCallbackOrigin;
+                configureDirectObservation(() => {
+                    const now = Date.now();
+                    let branch;
+                    const rows = [...directRows.values()].filter(({ meta, assignment }) => {
+                        if (!origin || !belongsToOrigin(meta, origin) || !sessionOwner.runs.has(meta.id))
+                            return false;
+                        if (meta.endedAt && isTerminalNavigatorStatus(assignment.state)
+                            && now - meta.endedAt >= TERMINAL_NAVIGATOR_RETENTION_MS) {
+                            directRows.delete(meta.id);
+                            return false;
+                        }
+                        const id = meta.callbackOrigin?.branchId;
+                        if (!id)
+                            return true;
+                        branch ??= new Set(ctx.sessionManager.getBranch().map(entry => entry.id));
+                        return branch.has(id);
+                    });
+                    return { status: "ready", rows };
+                });
+            }
             if (!sessionTornDown && foreground === sessionOwner && profile?.snapshot().backends.subagents === "embedded") {
                 let branch = [];
                 let leaf;
@@ -4450,6 +4480,9 @@ function installSubagents(pi, managed, generationFd) {
     });
     pi.on("session_shutdown", async (event, ctx) => {
         directNavigatorOwner = undefined;
+        offDirect?.();
+        offDirect = undefined;
+        directRows.clear();
         await foreground.close();
         closeCatalogHost();
         cancelDeferredObservation();

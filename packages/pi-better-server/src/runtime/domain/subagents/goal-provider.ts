@@ -41,12 +41,18 @@ function parkActivity(meta: Parameters<typeof effectiveStatus>[0]): Record<strin
 
 function observedActivity(observed: any, ctx?: ExtensionContext) {
     if (observed?.status !== "ready") throw new Error(observed?.reason ?? "Subagent activity is unverified");
+    const origin = ctx && { cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() };
+    let branch: Set<string> | undefined;
     return {
         providerId: "subagents", label: "Subagents", nextDeadline: observed.nextDeadline ?? null,
-        items: observed.rows.filter((row: any) => !ctx || (
-            belongsToOrigin(row.meta, { cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() }) &&
-            (!row.meta.callbackOrigin?.branchId || ctx.sessionManager.getBranch().some(entry => entry.id === row.meta.callbackOrigin.branchId))
-        )).map((row: any) => {
+        items: observed.rows.filter((row: any) => {
+            if (!ctx || !origin) return true;
+            if (!belongsToOrigin(row.meta, origin)) return false;
+            const id = row.meta.callbackOrigin?.branchId;
+            if (!id) return true;
+            branch ??= new Set(ctx.sessionManager.getBranch().map(entry => entry.id));
+            return branch.has(id);
+        }).map((row: any) => {
             const status = row.assignment.state;
             const active = status === "running" || status === "waiting";
             return { id: row.meta.id, label: row.meta.name, status, active, terminal: !active,

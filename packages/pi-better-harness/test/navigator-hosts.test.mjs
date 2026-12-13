@@ -3,11 +3,20 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import "../../pi-better-subagents/tests/isolate-registry.mjs";
 
-test("Embedded waits for both work providers while showing Todo and Goal", async t => {
-    const cwd = process.env.PI_CODING_AGENT_DIR;
+for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for both work providers while showing Todo and Goal`, async t => {
+    const cwd = join(process.env.PI_SUBAGENTS_TEST_ISOLATED_TMPDIR, mode);
+    process.env.PI_CODING_AGENT_DIR = cwd;
     mkdirSync(cwd, { recursive: true });
+    const direct = mode === "direct";
+    const daemon = mode === "managed";
+    let stopDaemon;
+    if (daemon) {
+        const { startWorkRuntimeFixture } = await import("../../pi-better-subagents/tests/work-runtime-fixture.mjs");
+        stopDaemon = await startWorkRuntimeFixture();
+    }
     const { default: subagents } = await import("../../pi-better-subagents/index.ts");
     const { default: background } = await import("../../pi-better-background-tasks/src/index.ts");
     const { default: goal } = await import("../../pi-better-goal/src/index.ts");
@@ -17,13 +26,14 @@ test("Embedded waits for both work providers while showing Todo and Goal", async
     const { replacePlan, planSetEntry } = await import("../extensions/task-context/plan-state.ts");
     const { initTheme } = await import("@earendil-works/pi-coding-agent");
     initTheme("dark", false);
-    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+    if (!daemon) t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
     const sessionId = "parent", branchId = "launch", id = "sa_test_1";
     const callbackOrigin = { cwd, sessionId, branchId };
     const dir = join(cwd, "subagents/runs", id);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "meta.json"), JSON.stringify({ id, sessionId: id, name: "Worker", status: "running",
-        pid: process.pid, startedAt: Date.now(), callbackOrigin, cwd }));
+    const worker = { id, sessionId: id, name: "Worker", status: "running", spawnPid: process.pid,
+        pid: process.pid, startedAt: Date.now(), callbackOrigin, cwd };
+    if (mode === "embedded") writeFileSync(join(dir, "meta.json"), JSON.stringify(worker));
     let recipient, stop;
     const listeners = new Set();
     const snapshot = { status: "ready", rows: [], nextDeadline: null, seq: 1 };
@@ -51,10 +61,13 @@ test("Embedded waits for both work providers while showing Todo and Goal", async
         }),
     };
     const profile = foregroundProfile(cwd);
-    const decision = { backends: { subagents: "embedded", backgroundTasks: "embedded" }, managed: { status: "unrequested" } };
-    profile.start = async () => decision;
-    profile.snapshot = () => decision;
-    profile.embedded = () => host;
+    if (!daemon) {
+        const decision = { backends: { subagents: mode, backgroundTasks: mode }, managed: { status: "unrequested" } };
+        profile.start = async () => decision;
+        profile.snapshot = () => decision;
+        profile.status = () => ({});
+        profile.embedded = () => direct ? undefined : host;
+    }
     const saved = createGoalSnapshot("Deliver the change", null);
     const entries = [
         { type: "custom", id: branchId, customType: "pi-better-goal", data: goalSetEntry(saved, "command") },
@@ -86,45 +99,91 @@ test("Embedded waits for both work providers while showing Todo and Goal", async
     const activity = async () => (await tools.get("get_background_activity").execute("check", {}, undefined, undefined, ctx)).details;
     const render = () => widgets.get("background-work-list")({ requestRender() {} }, theme).render(160).join("\n");
     for (const install of [subagents, background, goal, todo]) install(pi);
-    t.after(() => emit("session_shutdown"));
+    t.after(async () => {
+        try { await emit("session_shutdown"); }
+        finally { await stopDaemon?.(); }
+    });
     await emit("session_start");
+    const { writeMeta } = await import("../../pi-better-subagents/registry.ts");
+    let owner;
+    const execute = (name, params) => tools.get(name).execute(name, params, new AbortController().signal, undefined, ctx);
+    if (direct) {
+        const { DirectOwner } = await import("../../pi-better-subagents/direct-owner.ts");
+        const run = DirectOwner.prototype.run;
+        const capture = t.mock.method(DirectOwner.prototype, "run", function(fn) {
+            owner = this;
+            return run.call(this, fn);
+        });
+        await execute("subagent_list", { source: "direct" });
+        capture.mock.restore();
+        owner.runs.add(id);
+        owner.run(() => writeMeta(worker));
+    } else if (daemon) {
+        await profile.start();
+        assert.equal(profile.snapshot().backends.subagents, "managed");
+        writeMeta(worker);
+    }
+    const waitForCount = async (count, wait = daemon) => {
+        const until = performance.now() + 10000;
+        while (wait && performance.now() < until && (await activity()).activeBackgroundCount !== count)
+            await delay(50);
+        assert.equal((await activity()).activeBackgroundCount, count);
+    };
     await emit("agent_start");
     await emit("agent_settled");
-    assert.equal((await activity()).activeBackgroundCount, 1);
+    await waitForCount(1);
     const before = messages.length;
-    t.mock.timers.tick(60_000);
+    if (!daemon) t.mock.timers.tick(60_000);
     await flush();
-    assert.equal(messages.length, before, "a running Embedded worker prevents the idle reminder");
-    snapshot.rows.push({ meta: { id: "bgs_12345678901234567890", name: "Build", cwd, callbackOrigin,
-        status: "running", startedAt: Date.now(), spawnPid: process.pid, pid: process.pid, kind: "command", command: "build" } });
-    snapshot.seq++;
-    for (const notify of listeners) notify(snapshot);
+    assert.equal(messages.length, before, "a running worker prevents the idle reminder");
     const { getObservedWaitHost } = await import("../../pi-better-background-tasks/src/observed-wait-client.ts");
-    await getObservedWaitHost(pi).reconcileNow();
+    const done = join(cwd, "build-done");
+    if (mode === "embedded") {
+        snapshot.rows.push({ meta: { id: "bgs_12345678901234567890", name: "Build", cwd, callbackOrigin,
+            status: "running", startedAt: Date.now(), spawnPid: process.pid, pid: process.pid, kind: "command", command: "build" } });
+        snapshot.seq++;
+        for (const notify of listeners) notify(snapshot);
+        await getObservedWaitHost(pi).reconcileNow();
+    } else {
+        const launched = await execute("bg_task_spawn", { name: "Build", shell: false, callback: false,
+            argv: [process.execPath, "-e", "const fs = require('node:fs'); const check = setInterval(() => { if (fs.existsSync(process.argv[1])) clearInterval(check); }, 50); setTimeout(() => process.exit(1), 30000).unref()", done] });
+        assert.ok(launched.details?.id, launched.content[0].text);
+    }
     await flush();
-    assert.equal((await activity()).activeBackgroundCount, 2);
+    await waitForCount(2);
     const screen = render();
     for (const label of [/todo.*0\/1 complete/, /goal active/, /Worker/, /Build/]) assert.match(screen, label);
     const provider = globalThis[Symbol.for("pi-better-harness.navigator.state")].providers.get("subagents");
-    assert.equal(provider.detail(id, Date.now()).title, "Worker");
-    assert.equal(provider.close(id).action, "requested");
+    if (!daemon) assert.equal(provider.detail(id, Date.now()).title, "Worker");
+    if (mode === "embedded") {
+        assert.equal(provider.close(id).action, "requested");
+        await flush();
+        assert.deepEqual(stop, { tool: "subagent_stop", id, branch: true });
+        assert.equal((await activity()).activeBackgroundCount, 2);
+        recipient.activity([]);
+    } else {
+        const finish = () => writeMeta({ ...worker, status: "failed", endedAt: Date.now() });
+        if (direct) owner.run(finish);
+        else finish();
+    }
     await flush();
-    assert.deepEqual(stop, { tool: "subagent_stop", id, branch: true });
-    assert.equal((await activity()).activeBackgroundCount, 2);
-    recipient.activity([]);
-    await flush();
-    assert.equal((await activity()).activeBackgroundCount, 1);
-    t.mock.timers.tick(60_000);
+    await waitForCount(1);
+    if (!daemon) t.mock.timers.tick(60_000);
     await flush();
     assert.equal(messages.length, before, "a remaining Background Task keeps the Goal waiting");
-    snapshot.rows = [];
-    snapshot.seq++;
-    for (const notify of listeners) notify(snapshot);
-    await getObservedWaitHost(pi).reconcileNow();
+    if (mode !== "embedded") writeFileSync(done, "");
+    else {
+        snapshot.rows = [];
+        snapshot.seq++;
+        for (const notify of listeners) notify(snapshot);
+        await getObservedWaitHost(pi).reconcileNow();
+    }
     await flush();
-    assert.equal((await activity()).activeBackgroundCount, 0);
-    t.mock.timers.tick(60_000);
-    await flush();
-    assert.equal(messages.length, before + 1);
+    await waitForCount(0, true);
+    if (!daemon) {
+        t.mock.timers.tick(60_000);
+        await flush();
+        assert.equal(messages.length, before + 1);
+    }
     assert.match(render(), /todo.*0\/1 complete/);
 });

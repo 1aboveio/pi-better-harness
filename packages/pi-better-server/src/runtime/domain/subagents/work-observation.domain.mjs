@@ -31,7 +31,9 @@ export function onWorkObservation(notify) {
     observationListeners.add(notify);
     return () => { observationListeners.delete(notify); };
 }
-export function workObservation() { return snapshot; }
+let directObservation;
+export function configureDirectObservation(read) { directObservation = read; }
+export function workObservation() { return directObservation ? directObservation() : snapshot; }
 export function hasWorkObservationContext() { return context !== undefined; }
 export function workObservationStarted() { return Boolean(connecting || client || retry || snapshot); }
 export function workObservationFailure() { return snapshot?.reason ?? failure; }
@@ -381,6 +383,7 @@ export async function observedAssignment(id) {
 }
 export async function observedList(scope) { return query(scope); }
 export function stopWorkObservation() {
+    directObservation = undefined;
     selectedDetail?.stop();
     generation++;
     context = undefined;

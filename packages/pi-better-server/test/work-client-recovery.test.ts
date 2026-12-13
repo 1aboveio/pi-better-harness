@@ -24,6 +24,33 @@ async function until(predicate: () => boolean) {
 }
 const snapshot = (epoch: string) => ({instanceId:epoch,seq:1,status:'ready',rows:[]});
 
+test('a late switch receipt restores the last acknowledged scope without a server event', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  t.after(() => f.client.close());
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const first = f.client.subscribe({ sessionId: 'A' });
+  await flush();
+  const a = f.requests[1];
+  f.reply(a, snapshot('same'));
+  await first;
+  const switched = assert.rejects(f.client.subscribe({ sessionId: 'B' }), /timed out/);
+  await flush();
+  const b = f.requests[2];
+  t.mock.timers.tick(5000);
+  await switched;
+  f.reply(b, { ...snapshot('same'), rows: ['late B'] });
+  f.publish({ ...snapshot('same'), seq: 2, rows: ['B'] }, b.subscriptionGeneration);
+  assert.equal(f.client.snapshot?.status, 'degraded');
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(f.requests.length, 4);
+  assert.deepEqual(f.requests[3].scope, a.scope);
+  f.reply(f.requests[3], { ...snapshot('same'), seq: 3 });
+  f.publish({ ...snapshot('same'), seq: 4, rows: ['A'] }, a.subscriptionGeneration);
+  assert.deepEqual(f.client.snapshot?.rows, ['A']);
+});
+
 test('guarded fixture readiness retains the original instance until explicit runner handoff', async () => {
   let registered!: (hello: any) => void;
   let closed = false, announced = false;
