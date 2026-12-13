@@ -26,13 +26,18 @@ const goal = "pi-better-goal";
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const manifestOf = directory => json(join(directory, "package.json"));
 const related = [background, subagents, server];
-const baseline = { [name]: "0.0.0-coexistence-a", [background]: "0.23.1", [subagents]: "0.44.1", [server]: "0.14.1" };
-const candidate = Object.fromEntries([name, ...related].map(name => [name, manifestOf(packageDir(name)).version]));
+const harness = manifestOf(packageDir(name));
+// Keep unrelated pins stable so the update changes only the retained runtime.
+const fixed = Object.fromEntries(Object.entries(harness.dependencies).filter(([dependency]) =>
+  dependency.startsWith("pi-better-") && !related.includes(dependency)));
+const baseline = { [name]: "0.0.0-coexistence-a", [background]: "0.23.1", [subagents]: "0.44.1", [server]: "0.14.1", ...fixed };
+const candidate = { ...Object.fromEntries([name, ...related].map(name => [name, manifestOf(packageDir(name)).version])), ...fixed };
 function successor(generation) {
-  return Object.fromEntries(Object.entries(candidate).map(([name, version]) => {
+  return { ...Object.fromEntries([name, ...related].map(name => {
+    const version = candidate[name];
     const [major, minor, patch] = version.split("-")[0].split(".");
     return [name, `${major}.${minor}.${Number(patch) + 1}-coexistence.${generation}`];
-  }));
+  })), ...fixed };
 }
 const next = successor(2), interrupted = successor(3);
 const piVersion = "1.7.0";
@@ -108,6 +113,7 @@ await inParallel([
 
 const packages = [];
 const serverIdentities = {};
+const goalArchives = {};
 function recordPackage(manifest, path) {
   const bytes = readFileSync(path);
   packages.push({ manifest, path, bytes, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` });
@@ -144,9 +150,7 @@ function componentManifest(manifest, plan) {
   return { ...manifest, version: plan[manifest.name], dependencies: { ...manifest.dependencies, [server]: plan[server] } };
 }
 
-const goalVersion = manifestOf(packageDir(goal)).version;
 function harnessManifest(manifest, plan) {
-  assert.equal(manifest.dependencies[goal], goalVersion, `Harness must use the candidate ${goal} pin`);
   const dependencies = { ...manifest.dependencies };
   for (const dependency of related) {
     assert.equal(dependencies[dependency], candidate[dependency], `Harness must use the candidate ${dependency} pin`);
@@ -165,10 +169,14 @@ await inParallel([
   [`Pack ${server}`, packServer],
   ...[background, subagents].map(component => [`Pack ${component}`, () => packVersions(component, componentManifest)]),
   [`Pack ${name}`, () => packVersions(name, harnessManifest)],
-  [`Pack ${goal}`, async () => {
-    const stage = stagePackage(goal);
-    await pack(stage, manifestOf(stage));
-  }],
+  ...Object.entries(fixed).map(([component, version]) => [`Pack ${component}`, async () => {
+    const stage = stagePackage(component);
+    const manifest = manifestOf(stage);
+    assert.equal(manifest.version, version, `Harness must use the candidate ${component} pin`);
+    await pack(stage, manifest);
+    if (component === goal) goalArchives[version] = { tarball: `/${goal}/-/${goal}-${version}.tgz`,
+      permissionSha256: createHash("sha256").update(readFileSync(join(stage, "src/permission-hold.ts"))).digest("hex") };
+  }]),
 ]);
 if (needsRollback) {
   recordPackage(manifestOf(join(inputs, server)), baselineTarball(server));
@@ -186,16 +194,15 @@ if (needsRollback) {
   await pack(stage, manifest);
 }
 const fetched = [];
-const localVersions = { ...candidate, [goal]: goalVersion };
 const registry = createServer((req, res) => {
   const path = req.url;
   const metadataPackage = path?.slice(1);
-  if (Object.hasOwn(localVersions, metadataPackage)) {
+  if (Object.hasOwn(candidate, metadataPackage)) {
     const base = `http://127.0.0.1:${registry.address().port}`;
     fetched.push(path);
     res.setHeader("content-type", "application/json");
     res.setHeader("cache-control", "no-store");
-    const latest = metadataPackage === name ? readFileSync(join(root, "latest"), "utf8") : localVersions[metadataPackage];
+    const latest = metadataPackage === name ? readFileSync(join(root, "latest"), "utf8") : candidate[metadataPackage];
     res.end(JSON.stringify({ name: metadataPackage, "dist-tags": { latest }, versions: Object.fromEntries(packages.filter(({ manifest }) => manifest.name === metadataPackage).map(({ manifest, integrity }) => [manifest.version,
       { ...manifest, dist: { integrity, tarball: `${base}/${metadataPackage}/-/${metadataPackage}-${manifest.version}.tgz` } }])) }));
     return;
@@ -210,7 +217,8 @@ const registry = createServer((req, res) => {
     } else res.end(item.bytes);
     return;
   }
-  res.writeHead(307, { location: `https://registry.npmjs.org${path}` }).end();
+  if (Object.hasOwn(candidate, metadataPackage?.split("/")[0])) res.writeHead(404).end();
+  else res.writeHead(307, { location: `https://registry.npmjs.org${path}` }).end();
 });
 await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
 try {
@@ -227,7 +235,7 @@ try {
   }
   // Store expected artifact integrity alongside the acceptance evidence.
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
-  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities }, null, 2));
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities, goalArchives }, null, 2));
   if (mode !== "shared-subagent") {
     await install(agent, mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
     writeFileSync(join(root, "latest"), candidate[name]);

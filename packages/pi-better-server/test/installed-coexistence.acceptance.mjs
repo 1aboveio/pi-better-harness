@@ -112,8 +112,8 @@ function packageCommand(label, args = ["update", "--extensions", "--no-approve"]
 }
 function verifyInstalledArtifacts(generation) {
   const lock = json(join(npm, "package-lock.json")).packages;
-  for (const name of [harness, server, ...(generation[harness] === artifacts.baseline[harness] ? [] : names)]) {
-    const version = generation[name];
+  for (const [name, version] of Object.entries(generation)) {
+    if (generation[harness] === artifacts.baseline[harness] && names.includes(name)) continue;
     const path = name === harness ? join(modules, harness, "package.json") : componentManifest(modules, name);
     const entry = lock[relative(npm, dirname(path))];
     assert.equal(json(path).version, version, path);

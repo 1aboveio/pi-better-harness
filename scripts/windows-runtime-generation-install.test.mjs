@@ -7,13 +7,14 @@ import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { attestInstalledPackages } from "../packages/pi-better-server/test/support/installed-embedded-stages.mjs";
-import { waitForCandidatePacks } from "./fixtures/windows-runtime-generation.mjs";
+import { validateCandidatePacks, waitForCandidatePacks } from "./fixtures/windows-runtime-generation.mjs";
 
 const fixture = fileURLToPath(new URL("./fixtures/windows-runtime-generation.mjs", import.meta.url));
 const npm = process.env.npm_execpath ?? (process.platform === "win32"
   ? join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js")
   : realpathSync(process.env.PATH.split(delimiter).map(path => join(path, "npm")).find(existsSync)));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
+const extensionPacks = ["pi-better-goal", "pi-better-sandbox", "pi-better-ssh"];
 
 test("the ordinary Embedded install waits for complete candidate packs and observes build failure", { timeout: 5_000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "pi embedded handoff "));
@@ -113,9 +114,9 @@ test("worker readiness still validates the B packs before installing A", t => {
     assert.doesNotMatch(result.stdout, /Generation A reification/);
   }
 
-  const pinned = [pack("pinned", "pi-better-server", "1.0.0"), pack("pinned", goal, "1.0.0"),
+  const pinned = [pack("pinned", "pi-better-server", "1.0.0"), ...extensionPacks.map(name => pack("pinned", name, "1.0.0")),
     ...components.map(component => pack("pinned", component, "1.0.0", { "pi-better-server": "1.0.0" })),
-    pack("pinned", "pi-better-harness", "1.0.0", Object.fromEntries(["pi-better-server", ...components, goal].map(name => [name, "1.0.0"])))];
+    pack("pinned", "pi-better-harness", "1.0.0", Object.fromEntries(["pi-better-server", ...components, ...extensionPacks].map(name => [name, "1.0.0"])))];
   const inspect = join(root, "inspect-registry.mjs");
   writeFileSync(inspect, `
     import assert from 'node:assert/strict';
@@ -131,7 +132,7 @@ test("worker readiness still validates the B packs before installing A", t => {
     } else {
       const root = join(process.cwd(), '../..');
       const { candidate, next, goalArchives, integrity, serverIdentities, hostedCheck } = JSON.parse(readFileSync(join(root, 'artifacts.json')));
-      const names = ${JSON.stringify(["pi-better-harness", ...components, goal, "pi-better-server"])};
+      const names = ${JSON.stringify(["pi-better-harness", ...components, ...extensionPacks, "pi-better-server"])};
       const synthetic = next['pi-better-harness'] === '999.0.0-windows-embedded';
       const aDir = join(root, candidate['pi-better-goal'] ? '../pinned' : '../a');
       const bDir = synthetic ? root : join(root, '../reviewed-b');
@@ -149,14 +150,16 @@ test("worker readiness still validates the B packs before installing A", t => {
         if (candidate[name]) await verifyArchive(versions[candidate[name]], name, candidate[name], aDir);
         if (next[name]) {
           await verifyArchive(versions[next[name]], name, next[name], bDir);
-          if (name !== 'pi-better-server' && name !== 'pi-better-goal') assert.equal(versions[next[name]].dependencies['pi-better-server'], next['pi-better-server']);
-          if (name === 'pi-better-harness') for (const component of ${JSON.stringify([...components, goal])}) {
+          if (${JSON.stringify(["pi-better-harness", ...components])}.includes(name)) assert.equal(versions[next[name]].dependencies['pi-better-server'], next['pi-better-server']);
+          if (name === 'pi-better-harness') for (const component of ${JSON.stringify([...components, ...extensionPacks])}) {
             if (next[component]) assert.equal(versions[next[name]].dependencies[component], next[component]);
           }
         }
       }
-      const absent = await fetch(process.env.npm_config_registry + '/pi-better-goal/-/unreviewed.tgz', { redirect: 'manual' });
-      assert.equal(absent.status, 404);
+      for (const name of ${JSON.stringify(extensionPacks)}) {
+        const absent = await fetch(process.env.npm_config_registry + '/' + name + '/-/unreviewed.tgz', { redirect: 'manual' });
+        assert.equal(absent.status, 404);
+      }
       const goal = goalArchives[next['pi-better-goal']];
       const response = await fetch(process.env.npm_config_registry + goal.tarball);
       assert.equal(response.status, 200);
@@ -206,7 +209,7 @@ test("worker readiness still validates the B packs before installing A", t => {
   assert.match(hosted.stdout, /Pinned A and exact B registry proved before driver/, hosted.stderr);
   assert.match(hosted.stderr, /Generation A reification exited \(7\)/);
   const packed = [...hosted.stdout.matchAll(/^Fixture npm packed pack-(.*)$/gm)].map(([, name]) => name).sort();
-  assert.deepEqual(packed, process.platform === "darwin" ? [] : ["pi-better-harness", "pi-better-server", ...components, goal].sort());
+  assert.deepEqual(packed, process.platform === "darwin" ? [] : ["pi-better-harness", "pi-better-server", ...components, ...extensionPacks].sort());
 
   const policy = spawnSync(process.execPath, [fixture, "--embedded-test", join(root, "run-policy"), inspect, ...pinned, "--hosted-check=policy"], {
     cwd: root, encoding: "utf8", timeout: 25_000,
@@ -218,7 +221,7 @@ test("worker readiness still validates the B packs before installing A", t => {
   assert.doesNotMatch(policy.stdout, /Generation A reification|Installed Embedded driver/);
 
   const nextDir = "reviewed-b";
-  const bPins = Object.fromEntries(["pi-better-server", ...components, goal].map(name => [name, "2.0.0"]));
+  const bPins = Object.fromEntries(["pi-better-server", ...components, ...extensionPacks].map(name => [name, "2.0.0"]));
   pack(nextDir, "pi-better-server", "2.0.0");
   for (const component of components) pack(nextDir, component, "2.0.0", { "pi-better-server": "2.0.0" });
   pack(nextDir, "pi-better-harness", "2.0.0", bPins);
@@ -227,6 +230,9 @@ test("worker readiness still validates the B packs before installing A", t => {
       `--stage=${stage}`, `--evidence=${root}`, `--next-packs=${join(root, selectedB)}`], { cwd: root, encoding: "utf8", timeout: 15_000 });
   assert.match(explicit("unbound-goal", pinned).stderr, /Expected one exact B tarball for pi-better-goal/);
   pack(nextDir, goal, "2.0.0");
+  assert.match(explicit("unbound-sandbox", pinned).stderr, /Expected one exact B tarball for pi-better-sandbox/);
+  pack(nextDir, "pi-better-sandbox", "2.0.0");
+  pack(nextDir, "pi-better-ssh", "2.0.0");
   const damaged = pack("bad-a", components[0], "1.0.0", { "pi-better-server": "9.0.0" });
   assert.match(explicit("wrong-a-dependency", pinned.map(path => path.includes(components[0]) ? damaged : path)).stderr,
     /A pi-better-background-tasks pin for pi-better-server/);
@@ -308,13 +314,14 @@ test("generation A reifies the Pi package closure and reports bounded npm failur
     writeFileSync(join(stage, "package.json"), JSON.stringify({ name, version, dependencies }));
     return join(root, runNpm(stage, "pack", "--pack-destination", root, "--quiet").trim());
   };
-  const runtimeDeps = { "pi-better-server": "1.0.0", "pi-better-background-tasks": "1.0.0", "pi-better-subagents": "1.0.0", "pi-better-goal": "1.0.0" };
+  const runtimeDeps = Object.fromEntries(["pi-better-server", "pi-better-background-tasks", "pi-better-subagents", ...extensionPacks].map(name => [name, "1.0.0"]));
   const original = pack("pi-better-harness", "1.0.0", runtimeDeps), update = pack("pi-better-harness", "2.0.0", runtimeDeps);
-  const server = pack("pi-better-server", "1.0.0");
-  const background = pack("pi-better-background-tasks", "1.0.0");
-  const subagents = pack("pi-better-subagents", "1.0.0");
-  const goal = pack("pi-better-goal", "1.0.0");
-  const setup = spawnSync(process.execPath, [fixture, "--install-generation-a", agent, npm, original, server, background, subagents, goal], {
+  const deps = Object.keys(runtimeDeps).map(name => pack(name, "1.0.0"));
+  assert.deepEqual(Object.keys(validateCandidatePacks([original, ...deps])).sort(), ["pi-better-harness", ...Object.keys(runtimeDeps)].sort());
+  assert.throws(() => validateCandidatePacks([original, ...deps.slice(0, -1)]), /Expected one candidate tarball for pi-better-ssh/);
+  const wrongSsh = pack("pi-better-ssh", "2.0.0");
+  assert.throws(() => validateCandidatePacks([original, ...deps.slice(0, -1), wrongSsh]), /Harness pin for pi-better-ssh/);
+  const setup = spawnSync(process.execPath, [fixture, "--install-generation-a", agent, npm, original, ...deps], {
     cwd: common, env: { ...env, npm_config_offline: "true" }, encoding: "utf8", timeout: 15000,
   });
   assert.equal(setup.status, 0, setup.stderr);
@@ -336,8 +343,8 @@ test("generation A reifies the Pi package closure and reports bounded npm failur
   runNpm(prefix, "install", "--save-exact", join(agent, "packs", "pi-better-harness-1.0.0.tgz"));
   assert.equal(json(installed).version, "1.0.0");
 
-  const missingInput = pack("pi-better-harness", "3.0.0", { "pi-fixture-uncached": "1.0.0" });
-  const missing = spawnSync(process.execPath, [fixture, "--install-generation-a", join(root, "incomplete"), npm, missingInput, server, background, subagents], {
+  const missingInput = pack("pi-better-harness", "3.0.0", { ...runtimeDeps, "pi-fixture-uncached": "1.0.0" });
+  const missing = spawnSync(process.execPath, [fixture, "--install-generation-a", join(root, "incomplete"), npm, missingInput, ...deps], {
     cwd: common, env: { ...env, npm_config_registry: "http://127.0.0.1:1/", npm_config_fetch_retries: "10" },
     encoding: "utf8", timeout: 15000,
   });

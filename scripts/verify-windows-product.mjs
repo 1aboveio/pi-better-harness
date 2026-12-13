@@ -7,6 +7,7 @@ import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { corporateTimeline } from "./fixtures/windows-corporate-timeline.mjs";
+import { validateCandidatePacks } from "./fixtures/windows-runtime-generation.mjs";
 
 assert.equal(process.platform + "-" + process.arch, "win32-x64");
 const { homedir, username } = userInfo();
@@ -53,12 +54,10 @@ if ([embeddedStage, embeddedNext, embeddedEvidence, embeddedApproval, embeddedAp
 if (directSuite !== undefined) {
   assert.ok(directOnly && !registry && !corporate && ["harness", "standalone"].includes(directSuite), "Invalid installed Direct suite");
 }
+let candidateArchives;
 function findCandidatePacks(packs) {
   const files = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  const embedded = embeddedStage !== undefined || directSuite === "harness";
-  const goalPacks = files.filter(path => /[\\/]pi-better-goal-[^/\\]+\.tgz$/.test(path));
-  assert.ok(goalPacks.length <= 1, "Expected at most one exact candidate Goal archive");
-  assert.equal(files.length, directSuite === "standalone" ? 3 : 4 + (embedded ? goalPacks.length : 0));
+  candidateArchives = validateCandidatePacks(files, { standalone: directSuite === "standalone", historical: baseline });
   if (sandboxBaseline || corporate) {
     for (const file of files) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
   }
@@ -369,33 +368,12 @@ async function runProductAcceptance() {
   }
   let installed;
   if (directSuite !== "standalone") {
-    const tar = join(process.env.SystemRoot, "System32", "tar.exe");
-    const member = (pack, name) => execFileSync(tar, ["-xOf", pack, `package/${name}`], { windowsHide: true, timeout: 30000 });
-    const goal = "pi-better-goal";
-    let goalWitness;
-    if (directSuite === "harness") {
-      const harnessPack = candidates.find(path => /[\\/]pi-better-harness-[^/\\]+\.tgz$/.test(path));
-      assert.ok(harnessPack, "Missing candidate Harness archive");
-      const harness = JSON.parse(member(harnessPack, "package.json"));
-      if (harness.dependencies?.[goal] !== undefined && !harness.bundledDependencies?.includes(goal)) {
-        const goalPack = candidates.find(path => /[\\/]pi-better-goal-[^/\\]+\.tgz$/.test(path));
-        assert.ok(goalPack, "Missing exact candidate Goal archive");
-        const { name, version } = JSON.parse(member(goalPack, "package.json"));
-        assert.equal(name, goal);
-        assert.equal(version, harness.dependencies[goal]);
-        goalWitness = { version, integrity: `sha512-${createHash("sha512").update(readFileSync(goalPack)).digest("base64")}`,
-          permissionSha256: createHash("sha256").update(member(goalPack, "src/permission-hold.ts")).digest("hex") };
-      }
-    }
     record("npm-candidate", () => {
       mkdirSync(install);
       npmRun(install, ["install", ...candidates, ...sdk]);
     });
-    if (goalWitness) {
-      const { attestInstalledPackages } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
-      attestInstalledPackages(install, { [goal]: goalWitness.version }, { [`${goal}@${goalWitness.version}`]: goalWitness.integrity },
-        { hidden: true, goalPermissionSha256: goalWitness.permissionSha256 });
-    }
+    const attest = await candidateAttestation();
+    attest?.(install);
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
     installed = record("installed-package-checks", () => {
       if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
@@ -460,6 +438,7 @@ async function runProductAcceptance() {
         mkdirSync(reinstall);
         npmRun(reinstall, ["install", ...candidates, ...sdk]);
       });
+      attest?.(reinstall);
       record("reinstall-offline", () => verify(reinstall, "offline"));
 
       const upgrade = join(packages, "registry upgrade");
@@ -468,6 +447,7 @@ async function runProductAcceptance() {
         npmRun(upgrade, ["install", "pi-better-harness@0.63.6", ...sdk]);
       });
       record("npm-upgrade-new", () => npmRun(upgrade, ["install", ...candidates]));
+      attest?.(upgrade);
       record("upgrade-offline", () => verify(upgrade, "offline"));
     }
     // Finish Managed acceptance before the ACL fixture uses the same runner and test volume.
@@ -482,6 +462,19 @@ async function runProductAcceptance() {
     }
     if (baseline) console.log("Baseline observation complete");
   }
+}
+async function candidateAttestation() {
+  if (registry || baseline) return;
+  const entries = Object.values(candidateArchives);
+  const generation = Object.fromEntries(entries.map(({ manifest: { name, version } }) => [name, version]));
+  const integrity = Object.fromEntries(entries.map(({ file, manifest: { name, version } }) =>
+    [`${name}@${version}`, `sha512-${createHash("sha512").update(readFileSync(file)).digest("base64")}`]));
+  const goal = candidateArchives["pi-better-goal"];
+  const tar = join(process.env.SystemRoot, "System32", "tar.exe");
+  const goalPermissionSha256 = goal && createHash("sha256").update(execFileSync(tar,
+    ["-xOf", goal.file, "package/src/permission-hold.ts"], { windowsHide: true, timeout: 30000 })).digest("hex");
+  const { attestInstalledPackages } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
+  return directory => attestInstalledPackages(directory, generation, integrity, { hidden: true, goalPermissionSha256 });
 }
 try {
   await runProductAcceptance();

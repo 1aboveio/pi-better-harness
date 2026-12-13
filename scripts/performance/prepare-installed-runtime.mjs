@@ -41,7 +41,8 @@ try {
   npm("build-doctor", ["run", "build:doctor", "-w", server]);
   npm("build-web", ["run", "build:web", "-w", harness]);
   const packageDir = name => join(checkout, "packages", name);
-  const candidatePackages = [server, harness, "pi-better-subagents", "pi-better-background-tasks", "pi-better-goal"];
+  const { dependencies } = json(join(packageDir(harness), "package.json"));
+  const candidatePackages = [harness, ...Object.keys(dependencies).filter(name => name.startsWith("pi-better-"))];
   const tarballs = candidatePackages.map(packageDir).map((path, index) => {
     const [packed] = JSON.parse(npm(`pack-${index}`, ["pack", "--json", "--ignore-scripts", "--pack-destination", join(root, "tarballs"), path]));
     const { name, version, integrity, filename } = packed;

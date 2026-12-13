@@ -14,6 +14,11 @@ const load = path => import(pathToFileURL(path).href);
 const harnessAt = agent => join(agent, "npm", "node_modules", "pi-better-harness");
 const stateAt = agent => join(agent, "runtime-generations-windows-v1");
 const version = async root => (await import(pathToFileURL(join(root, "package.json")).href, { with: { type: "json" } })).default.version;
+const harnessName = "pi-better-harness";
+const runtimePacks = ["pi-better-server", "pi-better-background-tasks", "pi-better-subagents"];
+const packsFor = (files, name) => files.filter(pack => basename(pack).startsWith(`${name}-`) && pack.endsWith(".tgz"));
+const externalPins = manifest => Object.keys(manifest.dependencies ?? {}).filter(name =>
+  name.startsWith("pi-better-") && !manifest.bundledDependencies?.includes(name));
 
 export function waitForCandidatePacks(directory) {
   return new Promise((resolve, reject) => {
@@ -264,14 +269,7 @@ function installGenerationA(agent, npm, packs, env) {
   agent = realpathSync(agent);
   const npmRoot = join(agent, "npm"), localPacks = join(agent, "packs");
   // Pi uses the host SDK. Install the matching local tarballs for the owned runtime dependencies.
-  const names = ["pi-better-harness", "pi-better-server", "pi-better-background-tasks", "pi-better-subagents"];
-  if (packs.some(pack => /^pi-better-goal-.*\.tgz$/.test(basename(pack)))) names.push("pi-better-goal");
-  const local = names.map(name => {
-    const candidates = packs.filter(pack => basename(pack).startsWith(name + "-") && pack.endsWith(".tgz"));
-    assert.equal(candidates.length, 1, `Expected one candidate tarball for ${name}`);
-    const source = candidates[0];
-    return { source, path: join(localPacks, basename(source)) };
-  });
+  const local = Object.values(validateCandidatePacks(packs)).map(({ file: source }) => ({ source, path: join(localPacks, basename(source)) }));
   mkdirSync(npmRoot, { recursive: true });
   mkdirSync(localPacks);
   for (const pack of local) copyFileSync(pack.source, pack.path);
@@ -316,6 +314,26 @@ export function publishWindowsEmbeddedSummary({ stageName, hostedCheck, passed, 
 
 function readArchiveMember(tar, archive, path) {
   return execFileSync(tar, ["-xOf", archive, `package/${path}`], { windowsHide: true, timeout: 30000 });
+}
+
+export function validateCandidatePacks(packs, { standalone = false, historical = false } = {}) {
+  const tar = process.platform === "win32" ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+  const readPack = (name, expectedVersion) => {
+    const files = packsFor(packs, name);
+    assert.equal(files.length, 1, `Expected one candidate tarball for ${name}`);
+    const [file] = files;
+    if (historical || standalone) return { file };
+    const manifest = JSON.parse(readArchiveMember(tar, file, "package.json"));
+    assert.equal(manifest.name, name, file);
+    if (name !== harnessName) assert.equal(manifest.version, expectedVersion, `Harness pin for ${name}`);
+    return { file, manifest };
+  };
+  const harness = standalone ? undefined : readPack(harnessName);
+  const pins = harness?.manifest?.dependencies;
+  const names = new Set([...runtimePacks, ...(harness?.manifest ? externalPins(harness.manifest) : [])]);
+  const entries = [...(harness ? [[harnessName, harness]] : []), ...[...names].map(name => [name, readPack(name, pins?.[name])])];
+  assert.equal(new Set(entries.map(([, { file }]) => file)).size, packs.length, "Unexpected candidate tarballs");
+  return Object.fromEntries(entries);
 }
 
 function overlayArchive(tar, source, destination, stage, updates) {
@@ -383,8 +401,6 @@ async function runEmbedded(root, npm, packs, options) {
   const candidate = {}, next = {}, serverIdentities = {}, integrity = {}, goalArchives = {};
   const components = ["pi-better-background-tasks", "pi-better-subagents"];
   const goal = "pi-better-goal";
-  const dependencies = [...components, goal];
-  const packsFor = (files, packageName) => files.filter(pack => basename(pack).startsWith(`${packageName}-`) && pack.endsWith(".tgz"));
   const harnessManifest = files => {
     const matches = packsFor(files, name);
     assert.equal(matches.length, 1, `Expected one exact tarball for ${name}`);
@@ -393,11 +409,13 @@ async function runEmbedded(root, npm, packs, options) {
   const harnessA = harnessManifest(packs);
   const harnessB = nextPacks ? harnessManifest(nextPacks) : harnessA;
   const bundled = (harness, component) => harness.bundledDependencies?.includes(component);
-  const external = harness => dependencies.filter(component =>
-    (component !== goal || harness.dependencies?.[goal] !== undefined) && !bundled(harness, component));
+  const external = harness => externalPins(harness).filter(name => name !== server);
   const externalA = external(harnessA);
   const externalB = external(harnessB);
+  for (const dependency of externalA) assert.ok(harnessB.dependencies?.[dependency], `B Harness lost its ${dependency} pin`);
   if (harnessA.dependencies?.[goal] !== undefined) assert.ok(harnessB.dependencies?.[goal], "B Harness lost its Goal pin");
+  const dependencies = [...new Set([...externalA, ...externalB])];
+  const localNames = new Set([name, server, ...components, goal, ...dependencies]);
   function record(file, manifest, permissionSha256) {
     const bytes = readFileSync(file);
     const digest = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
@@ -406,7 +424,7 @@ async function runEmbedded(root, npm, packs, options) {
     if (manifest.name === goal) goalArchives[manifest.version] = { tarball, permissionSha256 };
     artifacts.push({ manifest, bytes, digest, path: tarball });
   }
-  for (const packageName of [server, ...dependencies.filter(component => externalA.includes(component) || externalB.includes(component)), name]) {
+  for (const packageName of [server, ...dependencies, name]) {
     const needsA = !dependencies.includes(packageName) || externalA.includes(packageName);
     const needsB = !dependencies.includes(packageName) || externalB.includes(packageName);
     const stage = join(root, `pack-${packageName}`);
@@ -468,11 +486,11 @@ async function runEmbedded(root, npm, packs, options) {
       assert.notEqual(after, before, "Server version source did not match the candidate manifest");
       updates.set(path, after);
       serverIdentities[nextVersion] = createHash("sha256").update(after).digest("hex");
-    } else if (packageName !== goal) {
+    } else if (packageName === name || components.includes(packageName)) {
       manifest.dependencies[server] = nextVersion;
     }
     if (packageName === name) {
-      if (externalB.includes(goal)) manifest.dependencies[goal] = nextVersion;
+      for (const dependency of externalB) manifest.dependencies[dependency] = nextVersion;
       for (const component of components) {
         manifest.dependencies[component] = nextVersion;
         if (!bundled(harnessA, component)) continue;
@@ -519,7 +537,7 @@ async function runEmbedded(root, npm, packs, options) {
     } else if (item) {
       fetched.add(item.path);
       res.end(item.bytes);
-    } else if (new URL(req.url, "http://127.0.0.1").pathname.split("/")[1] === goal) {
+    } else if (localNames.has(new URL(req.url, "http://127.0.0.1").pathname.split("/")[1])) {
       res.writeHead(404).end();
     } else {
       res.writeHead(307, { location: `https://registry.npmjs.org${req.url}` }).end();

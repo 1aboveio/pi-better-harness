@@ -48,10 +48,11 @@ export function sourceFiles(root) {
 
 function candidateFiles(directory) {
   const names = readdirSync(directory).filter(name => name.endsWith(".tgz"));
-  const packages = /^pi-better-(background-tasks|harness|server|subagents)-\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\.tgz$/;
+  const packages = /^pi-better-(background-tasks|harness|server|subagents|goal|sandbox|ssh)-\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\.tgz$/;
   const identities = names.map(name => packages.exec(name)?.[1]);
-  if (names.length !== 4 || identities.includes(undefined) || new Set(identities).size !== 4) {
-    throw new Error("Expected one npm tarball each for Harness, server, subagents and background-tasks.");
+  if (identities.includes(undefined) || new Set(identities).size !== names.length ||
+      !["harness", "server", "subagents", "background-tasks"].every(name => identities.includes(name))) {
+    throw new Error("Expected one npm tarball each for Harness, Server, Subagents and Background Tasks, with optional Goal, Sandbox and SSH tarballs.");
   }
   return names.map(name => ({ from: join(directory, name), to: "runtime-packs/" + name }));
 }

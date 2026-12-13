@@ -6,17 +6,56 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.74.0] - 2026-12-13
+
 ### Added
 
 - Join the [Agentier Discord community](https://agentier.app/community) for Pi Better Harness support, feature discussions, and workflow examples. (#1186)
+- Explore instruction experiments and discovered cases in the Experiments Console.
+- Manage persistent SSH sessions from Background Tasks. (#1239)
 
 ### Changed
 
-- Raise the minimum supported Pi version to 1.0.0. Upgrade Pi before installing this Harness version or its standalone extensions.
+- Require Pi 1.0.0 or newer and Node.js 22.19 or newer. Upgrade Pi before installing this Harness version or its standalone extensions.
 - Agents Settings acceptance now uses the configured Harness CLI for the keyboard reset journey, unless an Agents-specific CLI is set.
 - Restore fullscreen tool-name animation on Pi hosts that cache child rows. The selected tool must be visible for the animation to run.
-- Pin Harness to Goal 0.18.12 so npm replaces the older bundled Goal when updating an existing installation.
+- Pin Harness to Goal 0.19.0 so npm replaces the older bundled Goal when updating an existing installation.
 - Install the exact Background Tasks and Subagents versions as npm dependencies of Harness. Harness still loads both extensions by default and keeps running sessions on their original runtime generation across updates.
+
+### Known limitations
+
+- On macOS, subscribers can take more than one second to discover a newly created run directory or show an edit to an already-completed run. With 4,416 archived runs and ten subscribers, two of five edits took 1.77 s and 2.50 s to appear.
+
+## [pi-better-server@0.17.0] - 2026-12-13
+
+- Support scoped Supervisor investigations, recorded findings, and approved steering delivery.
+- Improve Pi 1.0 session activation and extension registration.
+- Known limitation on macOS: newly created run directories and edits to already-completed runs can take more than one second to appear in subscriptions.
+
+## [pi-better-subagents@0.45.0] - 2026-12-13
+
+- Support scoped Supervisor investigations and follow-ups, including recorded findings and approved advice.
+- Use the shared Embedded runtime for installed Windows Harness Auto mode.
+
+## [pi-better-background-tasks@0.24.0] - 2026-12-13
+
+- Manage persistent SSH sessions from Background Tasks. (#1239)
+- Protect retained task history during cleanup and use the shared Embedded runtime for installed Windows Harness Auto mode.
+
+## [pi-better-sandbox@0.16.0] - 2026-12-13
+
+- Require Pi 1.0.0 or newer and Node.js 22.19 or newer.
+- Fix permissions row selection with Pi system themes.
+
+## [pi-better-goal@0.19.0] - 2026-12-13
+
+- Version the standalone Goal payload so upgrades replace the older copy bundled with Harness.
+- Require Pi 1.0.0 or newer and Node.js 22.19 or newer.
+
+## [pi-better-ssh@0.2.0] - 2026-12-13
+
+- Manage persistent SSH sessions through Background Tasks, with support for OpenSSH target aliases and jump aliases. (#1239)
+- Require Pi 1.0.0 or newer and Node.js 22.19 or newer.
 
 ## [pi-better-harness@0.73.1] - 2026-12-10
 
