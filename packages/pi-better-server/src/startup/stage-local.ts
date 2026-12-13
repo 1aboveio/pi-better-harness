@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -177,6 +177,21 @@ export function selectLocalNodeVersion(platform: RuntimePlatform, versions: read
   return fallback;
 }
 
+function localExtractor(systemRoot?: string) {
+  if (systemRoot) return { tar: join(systemRoot, "System32", "tar.exe"), env: { SystemRoot: systemRoot } };
+  // npm prepends package binaries. Keep them and cwd-relative entries out of both tar and its gzip lookup.
+  const dirs = (process.env.PATH ?? "/usr/bin:/bin").split(":")
+    .filter(dir => isAbsolute(dir) && !dir.split("/").includes("node_modules"));
+  for (const dir of dirs) {
+    const tar = join(dir, "tar");
+    try {
+      accessSync(tar, constants.X_OK);
+      if (statSync(tar).isFile()) return { tar, env: { PATH: dirs.join(":") } };
+    } catch { /* Try the next PATH entry. */ }
+  }
+  throw new Error("Runtime staging: no executable tar found on PATH");
+}
+
 /** Resolve an official archive once, before committing its hashes to a new build. */
 export async function resolveNodeIntegrity(platform: RuntimePlatform, version: string, options?: LocalRoot, signal?: AbortSignal): Promise<ServerBuild["nodeIntegrity"]> {
   const paths = managedNodeDownload(platform, version);
@@ -196,8 +211,8 @@ export async function resolveNodeIntegrity(platform: RuntimePlatform, version: s
     const cached = root && readCachedNodeArchive(root, { ...paths, archiveSha256, executableSha256: "" });
     const bytes = cached || await download(paths.url, `sha256-${archiveSha256}`, signal);
     writeFileSync(archive, bytes, { mode: 0o600 });
-    const tar = windows ? join(windowsSystemRoot(), "System32", "tar.exe") : "/usr/bin/tar";
-    const { stdout } = await execute(tar, ["-xOf", archive, paths.executable], { signal, encoding: "buffer", maxBuffer: MAX_DOWNLOAD_BYTES, timeout: 30_000, windowsHide: true });
+    const { tar, env } = localExtractor(windows ? windowsSystemRoot() : undefined);
+    const { stdout } = await execute(tar, ["-xOf", archive, paths.executable], { env, signal, encoding: "buffer", maxBuffer: MAX_DOWNLOAD_BYTES, timeout: 30_000, windowsHide: true });
     if (!stdout.length) throw new Error(`Node ${version} archive has no executable for ${platform}`);
     if (cachePath) cacheVerifiedArchive(archive, cachePath);
     return { archiveSha256, executableSha256: digest(stdout) };
@@ -287,9 +302,8 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
       writeFileSync(archive, bytes, { mode: 0o600 });
       // The entire official distribution is pinned before passing it to the system extractor.
       // Extract into an empty, private directory using tar's default path and link protections.
-      const tar = systemRoot ? join(systemRoot, "System32", "tar.exe") : "/usr/bin/tar";
-      await execute(tar, ["-xf", archive], { cwd: work, signal, timeout: 120_000, windowsHide: true,
-        env: systemRoot ? { SystemRoot: systemRoot } : { PATH: "/usr/bin:/bin" } });
+      const { tar, env } = localExtractor(systemRoot);
+      await execute(tar, ["-xf", archive], { cwd: work, env, signal, timeout: 120_000, windowsHide: true });
       renameSync(join(work, distribution.directory), join(work, "node"));
     }
     if (!lstatSync(node).isFile() || digest(readFileSync(node)) !== distribution.executableSha256) throw new Error("Node executable integrity mismatch");
