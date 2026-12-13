@@ -104,6 +104,7 @@ export class WorkReadModel {
   private rootWatchIdentities = new Map<string, string>();
   private listeners = new Set<() => void>();
   private subagentListeners = new Set<() => void>();
+  private detailListeners = new Map<string, Set<() => void>>();
   private timer?: ReturnType<typeof setInterval>;
   private pending?: Promise<void>;
   private dirty = false;
@@ -394,7 +395,20 @@ export class WorkReadModel {
     };
     const listeners = scope && !scope.background ? this.subagentListeners : this.listeners;
     listeners.add(notify);
-    return () => { listeners.delete(notify); release?.(); };
+    const id = scope?.detail && !scope.background ? scope.id : undefined;
+    if (id) {
+      const group = this.detailListeners.get(id) ?? new Set<() => void>();
+      group.add(notify);
+      this.detailListeners.set(id, group);
+    }
+    return () => {
+      listeners.delete(notify);
+      if (id) {
+        const group = this.detailListeners.get(id);
+        if (group?.delete(notify) && !group.size) this.detailListeners.delete(id);
+      }
+      release?.();
+    };
   }
   get inboxDiagnostics() {
     // The owner can yield while applying a batch. Only sample committed queue state.
@@ -477,10 +491,16 @@ export class WorkReadModel {
   private scopeKey(scope: WorkScope) { return hash({ ...scope, cursor: undefined }); }
   private scopeEntry(scope: WorkScope) {
     const key = this.scopeKey(scope), now = Date.now();
-    for (const [id, entry] of this.scopes) if (now - entry.used >= 300000) this.scopes.delete(id);
     let entry = this.scopes.get(key);
+    if (entry && now - entry.used >= 300000) {
+      this.scopes.delete(key);
+      entry = undefined;
+    }
     if (!entry) {
       if (scope.cursor) throw new Error("resync_required: cursor retention expired");
+      if (this.scopes.size >= 128) {
+        for (const [id, cached] of this.scopes) if (now - cached.used >= 300000) this.scopes.delete(id);
+      }
       if (this.scopes.size >= 128) this.scopes.delete(this.scopes.keys().next().value!);
       entry = { scope: { ...scope, cursor: undefined }, token: ++this.scopeSequence, revision: 0, used: now, status: hash(this.scopeStatus(scope)) };
       this.scopes.set(key, entry);
@@ -491,13 +511,18 @@ export class WorkReadModel {
   prepareBackgroundQuery() {
     this.background.prepareQuery();
   }
+  // The list tracks projected fields. Only a matching detail also exposes the raw transcript.
+  private detailRevision(scope: WorkScope) {
+    if (!scope.detail || !scope.id || !this.matchesScope(scope, this.projected.get(scope.id))) return "";
+    return this.logs.get(scope.id) ?? "missing";
+  }
   contentRevision(scope: WorkScope = {}, fromRefresh = false) {
     if (scope.background) {
       if (!this.observationInitialized) return hash([this.state, this.reason]);
       return this.background.contentRevision(scope, fromRefresh);
     }
     const entry = this.scopeEntry(scope);
-    return `${entry.token}:${entry.revision}`;
+    return `${entry.token}:${entry.revision}:${this.detailRevision(scope)}`;
   }
   private matchesScope(scope: WorkScope, row: any, activity = false) {
     if (!row) return false;
@@ -571,7 +596,7 @@ export class WorkReadModel {
           || (meta.status === "lost" && meta.lostCallbackSentAt === undefined && meta.lostCallbackSuppressedAt === undefined)
           || (meta.callback !== false && (meta.assignment ? outcome && !outcome.deliveryReceipt && !outcome.disposition
             : meta.completionCallbackPendingAt !== undefined && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined)));
-        updated.push({ ...row, assignment, recipientPending, sourceRevision: hash([meta, assignment.revision, row.display, row.health, recipientPending, row.failurePending, this.failureJournals.get(meta.id), this.logs.get(meta.id)]) });
+        updated.push({ ...row, assignment, recipientPending, sourceRevision: hash([meta, assignment.revision, row.display, row.health, recipientPending, row.failurePending, this.failureJournals.get(meta.id)]) });
       }
       let changed = false;
       const changedRows: WorkReadModel["changedRows"] = [];
@@ -997,7 +1022,7 @@ export class WorkReadModel {
           if (deadlineChanged) this.invalidations.healthDeadline++;
           this.counters.healthRecomputations++;
           const health = healthWithThresholds(row.health, healthConfig.config, meta);
-          row = { ...row, health, sourceRevision: hash([meta, row.assignment.revision, row.display, health, row.recipientPending, row.failurePending, failureJournals.get(meta.id), logs.get(meta.id)]) };
+          row = { ...row, health, sourceRevision: hash([meta, row.assignment.revision, row.display, health, row.recipientPending, row.failurePending, failureJournals.get(meta.id)]) };
         } else if (assignmentChanged || logChanged || failureChanged) {
           if (!row) this.invalidations.initial++;
           else {
@@ -1063,7 +1088,7 @@ export class WorkReadModel {
             || (meta.status === "lost" && meta.lostCallbackSentAt === undefined && meta.lostCallbackSuppressedAt === undefined)
             || (meta.callback !== false && (meta.assignment ? outcome && !outcome.deliveryReceipt && !outcome.disposition
               : meta.completionCallbackPendingAt !== undefined && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined)));
-          row = { meta, assignment, display, health, recipientPending, failurePending, sourceRevision: hash([meta, assignment.revision, display, health, recipientPending, failurePending, failureJournals.get(meta.id), logs.get(meta.id)]) };
+          row = { meta, assignment, display, health, recipientPending, failurePending, sourceRevision: hash([meta, assignment.revision, display, health, recipientPending, failurePending, failureJournals.get(meta.id)]) };
         }
         rows.push(row!);
         if (++batch % 256 === 0 || performance.now() - sliceStarted >= 8) {
@@ -1143,13 +1168,18 @@ export class WorkReadModel {
       const insert = this.db.prepare("INSERT OR REPLACE INTO rows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
       const remove = this.db.prepare("DELETE FROM rows WHERE id = ?");
       let semanticChange = false;
+      const transcriptChanges: string[] = [];
       const changedRows: WorkReadModel["changedRows"] = [];
       const publishCheckpoints: Array<() => void> = [];
       try {
         for (const id of this.projected.keys()) if (!metas.has(id)) { changedRows.push({ before: this.projected.get(id) }); remove.run(id); this.db.prepare("DELETE FROM assignment_members WHERE id=?").run(id); this.db.prepare("DELETE FROM terminal_log_folds WHERE id=?").run(id); semanticChange = true; }
         for (const id of terminalLogChanges) this.db.prepare("INSERT INTO terminal_log_folds VALUES (?, ?, 1, ?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, pending=1, queue_position=CASE WHEN terminal_log_folds.pending=0 THEN excluded.queue_position ELSE terminal_log_folds.queue_position END").run(id, hash([logs.get(id), metas.get(id)?.status]), ++this.foldQueueSequence);
         for (const row of rows) {
-          if (this.projected.get(row.meta.id)?.sourceRevision === row.sourceRevision) continue;
+          if (this.projected.get(row.meta.id)?.sourceRevision === row.sourceRevision) {
+            // Compare against the published state, including changes staged in earlier batches.
+            if (this.logs.get(row.meta.id) !== logs.get(row.meta.id)) transcriptChanges.push(row.meta.id);
+            continue;
+          }
           semanticChange = true;
           changedRows.push({ before: this.projected.get(row.meta.id), after: row });
           const m = row.meta;
@@ -1200,6 +1230,11 @@ export class WorkReadModel {
       if ((this.imported || paths.length === 128) && (semanticChange || previousState !== this.state || previousReason !== this.reason)) {
         this.changedRows = changedRows;
         this.publish();
+      } else if (this.imported && transcriptChanges.length) {
+        this.revision++;
+        for (const id of transcriptChanges) {
+          for (const notify of this.detailListeners.get(id) ?? []) notify();
+        }
       }
     } catch (error) {
       releaseCoordinator?.(); releaseCoordinator = undefined;
@@ -1315,7 +1350,7 @@ export class WorkReadModel {
       return row;
     });
     const deadlines = rows.map((row: any) => row.health?.nextDeadline).filter((deadline: any) => typeof deadline === "number");
-    const snapshot: WorkSnapshot = { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([key, entry.token, entry.revision]), seq: this.revision,
+    const snapshot: WorkSnapshot = { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([key, entry.token, entry.revision, this.detailRevision(scope)]), seq: this.revision,
       observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision }, ...this.scopeStatus(scope),
       totalMatching,
       rows: page.map((record: any, index: number) => ({ ...rows[index], cursor: Buffer.from(JSON.stringify([key, this.instanceId, `${entry.token}:${entry.revision}`, record.started, record.id])).toString("base64url") })),
@@ -1344,7 +1379,7 @@ export class WorkReadModel {
     for (const { watcher } of this.rootParents.values()) watcher.close();
     this.rootParents.clear();
     this.watchers.clear(); this.rootWatchIdentities.clear();
-    await this.pending; await this.repairWrite; this.listeners.clear(); this.subagentListeners.clear(); await this.background.close(); this.reader?.close(); this.checkpoints.close(); this.db.close();
+    await this.pending; await this.repairWrite; this.listeners.clear(); this.subagentListeners.clear(); this.detailListeners.clear(); await this.background.close(); this.reader?.close(); this.checkpoints.close(); this.db.close();
     await this.repair?.return(undefined);
   }
 }

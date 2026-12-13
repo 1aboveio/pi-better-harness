@@ -426,7 +426,7 @@ test("a detail read between a log append and indexing recovers on the same subsc
   } finally { queries.close(); await model.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("replacing a log with the same size and mtime refreshes cached detail", async () => {
+for (const count of [1, 16]) test(`a transcript replacement refreshes only the matching detail with ${count} unrelated subscribers`, async t => {
   const root = mkdtempSync(join(tmpdir(), "scope-replaced-log-"));
   const id = "sa_detail", dir = join(root, "runs", id), log = join(dir, "output.log");
   mkdirSync(dir, { recursive: true });
@@ -443,10 +443,29 @@ test("replacing a log with the same size and mtime refreshes cached detail", asy
     await model.reconcile();
     const first = model.snapshot(scope);
     assert.equal(first.rows[0]?.detail?.transcript.entries[0].content[0].text, "first");
+    const list = model.snapshot({});
+    let unrelated = 0, updates = 0;
+    for (let i = 0; i < count; i++) {
+      model.onChange(() => unrelated++, i % 2 ? { id: "other-" + i, detail: true } : { cwd: root, sessionId: "other-" + i });
+    }
+    const unsubscribe = model.onChange(() => updates++, scope);
+    const revision = t.mock.method(model, "contentRevision");
+    const scans = t.mock.method(model["scopes"], Symbol.iterator);
     write("other");
     await model.reconcile();
+    t.diagnostic(JSON.stringify({ count, checks: revision.mock.callCount(), sweeps: scans.mock.callCount(), updates, unrelated }));
+    assert.equal(updates, 1);
+    assert.equal(unrelated, 0);
+    assert.equal(revision.mock.callCount(), 1);
+    assert.equal(scans.mock.callCount(), 0);
+    assert.equal(model.snapshot({}).scopeRevision, list.scopeRevision);
     const next = model.snapshot(scope);
     assert.notEqual(next.scopeRevision, first.scopeRevision, "the worker must invalidate its encoded snapshot too");
     assert.equal(next.rows[0]?.detail?.transcript.entries[0].content[0].text, "other");
+    unsubscribe();
+    write("third");
+    await model.reconcile();
+    assert.equal(revision.mock.callCount(), 1);
+    assert.equal(updates, 1);
   } finally { await model.close(); rmSync(root, { recursive: true, force: true }); }
 });

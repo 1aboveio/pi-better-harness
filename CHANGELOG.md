@@ -6,6 +6,25 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.74.1] - 2026-12-13
+
+### Fixed
+
+- Send `compaction_trigger` directly on OpenAI Responses routes for manual and automatic compaction. Gateways that accept the trigger receive the conversation once. Codex keeps its dedicated endpoint first. (#1248)
+- Update Server, Subagents and Background Tasks together so transcript replacements refresh only the affected run's detail subscribers when the task list is unchanged.
+
+## [pi-better-server@0.17.1] - 2026-12-13
+
+- Route transcript-only updates by run ID and avoid sweeping the scope cache on each subscription lookup.
+
+## [pi-better-subagents@0.45.1] - 2026-12-13
+
+- Pin Server 0.17.1 for scoped transcript updates.
+
+## [pi-better-background-tasks@0.24.1] - 2026-12-13
+
+- Pin Server 0.17.1 to share the runtime with Subagents 0.45.1.
+
 ## [pi-better-harness@0.74.0] - 2026-12-13
 
 ### Added
