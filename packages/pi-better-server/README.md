@@ -13,7 +13,7 @@ Start or restart Pi to load the commands.
 
 ## Run
 
-`pi install` and `pi update` install the package without downloading Node or starting the daemon. The first managed request can download the pinned Node runtime if it is missing from the local cache. To prepare the runtime ahead of time or activate an upgrade explicitly, run `~/.pi/agent/npm/node_modules/.bin/pi-better-server-install` (adjust the prefix for a custom agent directory).
+`pi install` and `pi update` start a best-effort background task that prepares the versioned Server release, including its private Node and dependencies. npm returns without waiting for preparation. The task leaves the running daemon and active version alone. Offline installs and installs with `--ignore-scripts` skip this step. If preparation fails, the first managed request can retry it. To prepare the runtime or activate an upgrade explicitly, run `~/.pi/agent/npm/node_modules/.bin/pi-better-server-install` (adjust the prefix for a custom agent directory).
 
 The installer returns `ready` after verifying the live socket, or `deferred` while the activation worker waits for work to finish. If another upgrade is already running, the local installer queues the installed build. When that upgrade releases the daemon, the latest queued install proceeds automatically. An installed package version can therefore be newer than the serving version. The active build and upgrade phase are recorded in `server/active-runtime.json` and `server/activation.json` under the selected agent directory.
 
@@ -357,7 +357,7 @@ Older releases without an archive still use a verified upload for compatibility.
 A present but corrupted release is an error, not permission to replace it. A new
 build still needs the normal first-install downloads and verification.
 
-A local npm installation replaces the running managed server as soon as the new
+The explicit installer replaces the running managed server as soon as the new
 build is staged and the installer verifies the previous owner. An unfinished
 hosted turn or dialog is interrupted. Reopen the persisted session to retry it.
 Independently supervised background commands retain their task IDs and continue

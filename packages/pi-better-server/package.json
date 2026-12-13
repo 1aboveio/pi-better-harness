@@ -47,6 +47,7 @@
     ]
   },
   "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
     "pretest": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-domain.mjs && npm run build:doctor",
     "build:installer": "esbuild src/startup/install-local.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/install.mjs",
     "build:doctor": "esbuild src/runtime/doctor.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/doctor.mjs",

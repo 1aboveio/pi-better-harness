@@ -1,22 +1,22 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
-import { isInstalledForegroundGeneration, resolveRetainedDependency, retainForegroundGeneration, type Generation } from "../runtime-generation/generation.ts";
+import { embeddedEntry, isInstalledForegroundGeneration, resolveRetainedDependency, retainForegroundGeneration, type ForegroundGeneration } from "../runtime-generation/generation.ts";
 
 export default async function backgroundTasks(pi: ExtensionAPI) {
   const installed = fileURLToPath(new URL("../../", import.meta.url)).replace(/[/\\]$/, "");
   const hosted = isHostedRuntime(pi.events);
   const agent = getAgentDir();
   const profile = hosted ? undefined : foregroundProfile(agent);
-  let generation: Generation | undefined;
+  let generation: ForegroundGeneration | undefined;
   if (profile?.modes.backgroundTasks.effectiveMode === "auto" && isInstalledForegroundGeneration(agent, installed)) {
     let retentionFailure: unknown;
     try { generation = await retainForegroundGeneration(agent, installed); }
     catch (error) { retentionFailure = error; }
     const retained = generation;
-    profile.offerEmbedded({ generation: retained?.root, async start() {
+    profile.offerEmbedded({ generation: retained && "release" in retained ? retained.release : retained?.root, async start() {
       if (!retained) throw retentionFailure;
-      const module = await import(pathToFileURL(resolveRetainedDependency(retained.root, "pi-better-server/src/runtime/embedded.ts")).href);
+      const module = await import(pathToFileURL(embeddedEntry(retained)).href);
       if (typeof module.startSharedEmbeddedBackground !== "function") {
         throw Object.assign(new Error("The installed Server does not support shared Embedded Background"),
           process.platform === "win32" ? {} : { code: "EMBEDDED_UNSUPPORTED" });

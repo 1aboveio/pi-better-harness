@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, read, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, type BigIntStats } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { checkCommit, copyBuild, installedBuild, lockBuildStore, safeFile, type CheckWindowsPath, type InstalledBuild } from "./installed-build.ts";
 
@@ -38,17 +39,53 @@ export function isInstalledForegroundGeneration(agent: string, installed: string
   return windows ? installed.toLowerCase() === canonical.toLowerCase() : installed === canonical;
 }
 
-const windowsSelections = new Map<string, Promise<Generation>>();
+export type ForegroundGeneration = Generation | { root: string; release: string; leaseFd?: undefined };
+const foregroundKey = Symbol.for("pi-better-harness:foreground-build-v1");
+const foregrounds: Map<string, Promise<ForegroundGeneration>> = (globalThis as any)[foregroundKey] ??= new Map();
 
 export function retainForegroundGeneration(agent: string, installed: string) {
-  if (process.platform !== "win32") return retainInstalledGeneration(agent, installed);
-  const key = agent.toLowerCase();
-  let pending = windowsSelections.get(key);
+  const key = process.platform === "win32" ? agent.toLowerCase() : agent;
+  let pending = foregrounds.get(key);
   if (!pending) {
-    pending = retainWindowsInstalledGeneration(agent, installed);
-    windowsSelections.set(key, pending);
+    pending = selectForeground(agent, installed);
+    foregrounds.set(key, pending);
+    pending.catch(() => foregrounds.delete(key));
   }
   return pending;
+}
+
+async function selectForeground(agentPath: string, installed: string): Promise<ForegroundGeneration> {
+  const windows = process.platform === "win32";
+  try {
+    const native = windows ? await import("pi-better-server/src/runtime/windows-directory.ts") : undefined;
+    if (native) native.ensureWindowsCodeDirectory(agentPath, false);
+    else privateDirectory(agentPath, true);
+    const { agent, npm } = installedLocation(agentPath, installed, windows);
+    if (native) native.ensureWindowsCodeDirectory(npm, false);
+    else privateDirectory(npm, true);
+    const check = native?.checkWindowsPrivateChild;
+    const build = installedBuild(npm, check);
+    const server = dirname(resolveRetainedDependency(installed, "pi-better-server/package.json"));
+    const key = relative(npm, server).split(sep).join("/");
+    const version = build.selected.get(key)?.version;
+    if (!version) throw new Error("Server is missing from the committed runtime dependencies");
+    const installer = join(server, "dist/install.mjs");
+    if (lstatSync(installer, { throwIfNoEntry: false })) {
+      safeFile(installer, check);
+      const { preparedServerRoot } = await import(pathToFileURL(installer).href);
+      const release = preparedServerRoot?.(server, agent, version);
+      checkCommit(build, check);
+      if (release) return { root: installed, release };
+    }
+  } catch (error) { throw selectionError(error); }
+  // npm may skip scripts or the detached prewarm may still be running.
+  // Keep the offline selection pinned through updates for this process.
+  return windows ? retainWindowsInstalledGeneration(agentPath, installed) : retainInstalledGeneration(agentPath, installed);
+}
+
+export function embeddedEntry(generation: ForegroundGeneration) {
+  return "release" in generation ? join(generation.release, "src/runtime/embedded.ts")
+    : resolveRetainedDependency(generation.root, "pi-better-server/src/runtime/embedded.ts");
 }
 
 export function resolveRetainedDependency(root: string, specifier: string): string {
