@@ -227,6 +227,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     let pendingUpgrade: UpgradeRequest | undefined;
     if(controlStore.store.backgroundRequests().hasPending()) void initializeBackground().catch(error => log(`Background request recovery unavailable: ${String(error)}`));
     const reconnectControllers = new Map<ConnectionControl, boolean>();
+    const legacyControllerAttached = (live: HostedSession[]) => live.some(hosted => hosted.controllerIs(controller =>
+      !(controller instanceof ConnectionControl) || reconnectControllers.get(controller) !== true));
     let upgradeFenced = false;
     const deliveryReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
       sessionFile: review => deliveryDriftSessionFile(resultRoot, review),
@@ -608,6 +610,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               throw new Error("The restart request does not match this daemon instance");
             }
             await sessionMaintenance.withIdleSessions("upgrade", async (live, lease) => {
+              if (legacyControllerAttached(live)) throw new Error("Waiting for legacy controllers to detach");
               const current = inspectDaemonOwner(serverDir);
               const guardian = inspectDaemonOwner(serverDir, "guardian-owner");
               if (current.status !== "live" || !sameOwner(current.owner, owner.owner) || !ownerIdentityVerified(current.owner)
@@ -910,8 +913,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                 if (draining) return;
                 await sessionMaintenance.withIdleSessions("upgrade", async (live, lease) => {
                   // Older attached views have no replacement-transport contract. Let them detach first.
-                  const legacyController = () => live.some(hosted => hosted.controllerIs(controller =>
-                    !(controller instanceof ConnectionControl) || reconnectControllers.get(controller) !== true));
+                  const legacyController = () => legacyControllerAttached(live);
                   if (legacyController()) throw new Error("Waiting for legacy controllers to detach");
                   // HostedSession idleness does not cover detached accepted work.
                   // Unknown observation fails closed for an irreversible activation.

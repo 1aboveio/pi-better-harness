@@ -88,14 +88,14 @@ test("cleanup includes exact attempts across a continuation, not linked or same-
     assert.deepEqual(cleanupIds(store), ["owned-a", "owned-b"]);
 });
 
-test("unverified group exit survives a terminal result and restart until exact verification", () => {
+for (const cleanup of ["unproven", "taskkill"]) test(`unverified group exit survives a terminal result and restart until exact verification (${cleanup})`, () => {
     const h = createHarness();
     h.store.registerAssignment({ ...assignment, attemptId });
     const { operation } = registerOperation(h.store, { assignmentAttemptId: attemptId });
     h.store.recordAssignmentOutcome(outcomeInput);
     h.store.recordTerminalOutcome({ operationId: operation.operationId, eventId: "unproven-exit", owner: workerOwner,
         outcome: "cancelled", reason: "Runner wrote a result without proving group exit",
-        evidence: [{ kind: "terminal-record", ref: "result.json", summary: "status=cancelled groupCleanup=unproven" }] });
+        evidence: [{ kind: "terminal-record", ref: "result.json", summary: `status=cancelled groupCleanup=${cleanup}` }] });
     h.reopen();
     assert.deepEqual(cleanupIds(h.store), [operation.operationId]);
     assert.equal(h.store.verifyAssignmentCleanup(operation.operationId, "wrong-token", 1), false);

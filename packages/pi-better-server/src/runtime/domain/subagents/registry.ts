@@ -1297,7 +1297,13 @@ export function writeMeta(meta: RunMeta, options: {
     /** Build a field update from current metadata under the existing run lock. */
     patch?: (current: Readonly<RunMeta>) => Partial<RunMeta> | undefined;
 } = {}): RunMeta | undefined {
-    if (options.patch && !readMeta(meta.id)) return;
+    if (options.patch) {
+        const current = readMeta(meta.id);
+        if (!current) return;
+        // An empty lock directory shadows a reclaimed archive. Only create it
+        // for a proposed change, then recheck the patch under the run lock.
+        if (!existsSync(runDir(meta.id)) && !options.patch(current)) return;
+    }
     mkdirSync(runDir(meta.id), { recursive: true });
     let written = false;
     withRunMetaLock(meta.id, (owns) => {

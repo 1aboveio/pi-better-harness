@@ -1629,8 +1629,17 @@ for (const rootRecreated of [false, true]) test(`a raw directory observed before
       if ((f.executor.metrics().inventories ?? 0) > before && client.snapshot?.rows.length === 0) break;
       await new Promise(resolve => setTimeout(resolve, 10));
     } while (true);
-    writeFileSync(metaPath, JSON.stringify({ id, sessionId: "worker", cwd: f.root, status: "completed", startedAt: 1,
+    writeFileSync(metaPath + ".tmp", JSON.stringify({ id, sessionId: "worker", cwd: f.root, status: "completed", startedAt: 1,
       endedAt: Date.now(), callbackOrigin: { cwd: f.root, sessionId: "parent" }, name: "original" }));
+    // The existing subscriber must see the first rename before any new
+    // subscription, follow-up commit or snapshot request can help it.
+    const start = performance.now();
+    renameSync(metaPath + ".tmp", metaPath);
+    while (client.snapshot?.status !== "ready" || client.snapshot.rows[0]?.meta.name !== "original") {
+      assert.ok(performance.now() - start < 1000, "first metadata commit missed the existing subscriber");
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    t.diagnostic(`First metadata commit visible within ${(performance.now() - start).toFixed(3)} ms`);
     const report = await measureEventPublication({ socketPath: f.path, agentDir: f.root, scope, metaPath, taskId: id,
       subscribers: 1, commits: 1, phase: rootRecreated ? "metadata-after-root-recreation" : "metadata-after-directory-hint", diagnostics: () => f.executor.metrics() });
     assert.ok(report.ms.max <= 1000, JSON.stringify(report));
@@ -1689,6 +1698,67 @@ test("directory entry watchers publish repeated atomic commits without the inven
     assert.equal(f.executor.metrics().sourceWatchers, 1, "deleted raw directories release their watchers");
   } finally { await f.close(); }
   assert.equal(f.executor.metrics().executor.worker, "stopped");
+});
+
+test("a rejected scope switch keeps the previous subscription live", { timeout: 10000 }, async () => {
+  const f = await fixture();
+  try {
+    const id = "sa_switch", directory = join(f.root, "runs", id), path = join(directory, "meta.json");
+    mkdirSync(directory);
+    writeFileSync(path, JSON.stringify({ id, cwd: f.root, status: "completed", startedAt: 1, name: "original" }));
+    const client = await f.client(); await ready(f, client);
+    await client.subscribe({ cwd: f.root });
+    await assert.rejects(client.subscribe({ cwd: join(f.root, "other"), cursor: "expired" }), /cursor|resync/i);
+    await commitMetadata(path, "still-live");
+    const deadline = Date.now() + 3000;
+    while (client.snapshot?.rows[0]?.meta.name !== "still-live") {
+      assert.ok(Date.now() < deadline, "original subscription stopped receiving events");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  } finally { await f.close(); }
+});
+
+test("Darwin shares completed-run publication across unrelated session subscriptions", {
+  skip: process.platform !== "darwin", timeout: 15000,
+}, async t => {
+  const f = await fixture();
+  try {
+    const id = "sa_one_edit", directory = join(f.root, "runs", id), path = join(directory, "meta.json");
+    const scope = { cwd: f.root, sessionId: "parent" };
+    mkdirSync(directory);
+    writeFileSync(path, JSON.stringify({ id, cwd: f.root, status: "completed", startedAt: 1, endedAt: 2,
+      callbackOrigin: scope, name: "original" }));
+    const client = await f.client(); await ready(f, client);
+    assert.equal((await client.subscribe(scope)).rows[0]?.meta.name, "original");
+    const others: WorkClient[] = [];
+    let unrelated = 0, matching = 0;
+    client.onChange(() => { matching++; });
+    for (const count of [1, 16]) {
+      while (others.length < count) {
+        const other = await f.client();
+        await other.subscribe({ cwd: f.root, sessionId: `other-${others.length}` });
+        other.onChange(() => { unrelated++; });
+        others.push(other);
+      }
+      const before = f.executor.metrics() as any;
+      const marker = `edit-${count}`;
+      await commitMetadata(path, marker);
+      const deadline = performance.now() + 1000;
+      while (client.snapshot?.rows[0]?.meta.name !== marker) {
+        assert.ok(performance.now() < deadline, "missing completed-run edit");
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      await Promise.all(others.map(other => other.request("ping")));
+      await client.get(scope);
+      const after = f.executor.metrics() as any;
+      const work = { reads: after.metadataReads - before.metadataReads, projections: after.projections - before.projections,
+        repairs: after.sourceWork.repair.paths - before.sourceWork.repair.paths, queries: after.queryCount - before.queryCount,
+        matching, unrelated, watches: after.completedMetadataWatchers };
+      t.diagnostic(JSON.stringify({ count, ...work }));
+      assert.deepEqual(work, { reads: 1, projections: 1, repairs: 0, queries: 1, matching: 1, unrelated: 0, watches: 1 });
+      matching = 0;
+    }
+  } finally { await f.close(); }
 });
 
 test("Darwin publishes the first atomic raw metadata commit after a quiet window to ten subscribers", {
@@ -1794,6 +1864,7 @@ test("root recreation after an observed absence publishes without inventory fall
       await client.get({ cwd: f.root, sessionId: "parent", limit: 10 });
       return f.executor.metrics().sourceWatchers === 0;
     });
+    assert.equal(f.executor.metrics().completedMetadataWatchers, 0);
     mkdirSync(directory, { recursive: true });
     writeFileSync(join(directory, "meta.json"), JSON.stringify({ ...meta, name: "recreated" }));
     await waitForEvent(() => client.snapshot?.status === "ready" && client.snapshot.rows[0]?.meta.name === "recreated");
@@ -1802,6 +1873,7 @@ test("root recreation after an observed absence publishes without inventory fall
       await client.get({ cwd: f.root, sessionId: "parent", limit: 10 });
       return f.executor.metrics().sourceWatchers === 2;
     });
+    if (process.platform === "darwin") assert.equal(f.executor.metrics().completedMetadataWatchers, 1);
     const retiredMeta = join(f.root, "old-runs", id, "meta.json");
     writeFileSync(retiredMeta, JSON.stringify({ ...meta, name: "retired-inode" }));
     // A current-root commit supplies the barrier: retired data must never win.

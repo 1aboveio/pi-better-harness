@@ -45,6 +45,12 @@ test("Harness server menu and direct command replace the verified owner and reco
     t.after(() => old.close());
     const originalInstance = old.server!.instanceId;
     const sessionId = (await old.call({ type: "create_session", cwd: env.cwd, name: "Retained session" })).sessionId!;
+    const legacy = await DaemonClient.connect(socketPath, { hello: { capabilities: [] } });
+    try {
+      await legacy.call({ type: "acquire_control", sessionId });
+      await assert.rejects(old.call({ type: "runtime_restart", instanceId: originalInstance }), /legacy controllers/);
+      await legacy.call({ type: "release_control", sessionId });
+    } finally { legacy.close(); }
     const observer = await open();
     t.after(() => observer.close());
     await observer.call({ type: "subscribe", sessionId });

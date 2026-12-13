@@ -365,6 +365,37 @@ test("Background history reads one committed metadata update when sidecar work o
   }
 });
 
+test("Darwin checks recently viewed legacy records only while history has subscribers", {
+  skip: process.platform !== "darwin", timeout: 10000,
+}, async t => {
+  const root = mkdtempSync("/tmp/p754-history-gap-");
+  const model = new WorkReadModel(root, "history-gap", { baseDir: join(root, "raw"), durableDir: join(root, "archive"), intervalMs: 50 });
+  const id = "bg_history_gap", scope = { background: true, backgroundHistory: true, cwd: root, sessionId: "parent" };
+  const put = (name: string) => writeMeta({ id, name, status: "succeeded", kind: "process", startedAt: 1, endedAt: 2,
+    logPath: join(taskDir(id), "output.log"), cwd: root, callbackOrigin: { cwd: root, sessionId: "parent" } });
+  try {
+    put("before");
+    await model.reconcile();
+    await t.waitFor(() => assert.equal(model.snapshot(scope).rows[0]?.meta.name, "before"));
+    const history = (model as any).background.history;
+    for (const watcher of history.watchers.values()) watcher.close();
+    let latest: string | undefined;
+    const off = model.onChange(() => { latest = model.snapshot(scope, true).rows[0]?.meta.name; }, scope);
+    put("after");
+    await t.waitFor(() => assert.equal(latest, "after"), { timeout: 4000 });
+    off();
+    const last = history.nextLegacyProbe;
+    assert.ok(last > 0);
+    history.nextLegacyProbe = 0;
+    await delay(200);
+    assert.equal(history.nextLegacyProbe, 0);
+  } finally {
+    await model.close();
+    rmSync(taskDir(id), { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("an off-page failure hint cannot publish ready before its queued projection runs", { timeout: 15000 }, async () => {
   const root = mkdtempSync("/tmp/p754-offpage-boundary-");
   const baseDir = join(root, "raw");

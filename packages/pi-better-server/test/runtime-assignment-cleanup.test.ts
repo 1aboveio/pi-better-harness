@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,6 +17,35 @@ import { startDaemon } from "../src/server.ts";
 import { ENTITY_BUDGET } from "../src/runtime/work-budget.ts";
 import { Client, makeEnv, waitFor } from "./helpers.ts";
 import { RuntimeResultSupervision } from "../src/runtime/result-supervision.ts";
+
+test("a fenced unclaimed launch releases assignment cleanup without a command group", async () => {
+  const root = mkdtempSync(join(tmpdir(), "unclaimed-cleanup-"));
+  const directory = join(root, "supervisor"), runnerPath = join(root, "unclaimed.mjs");
+  writeFileSync(runnerPath, "process.exit(0);");
+  const supervisor = createLocalSupervisor({ directory, runnerPath });
+  const lease = acquireMutationStore(root);
+  const owner = { kind: "worker-conversation", workspace: root, sessionId: "worker" };
+  const recipient = { kind: "parent-session", workspace: root, sessionId: "parent" };
+  const token = "unclaimed-token", taskId = supervisorTaskIdForToken(token);
+  let host: RuntimeResultSupervision | undefined;
+  try {
+    lease.store.registerAssignment({ assignmentId: "ended", attemptId: "attempt", owner, recipient });
+    lease.store.registerOperation({ operationId: "op", taskId, launchToken: token, owner, assignmentAttemptId: "attempt",
+      observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "original" } });
+    lease.store.handoffResultSupervision({ operationId: "op", expectedHostId: "original", directory,
+      hostId: "server:previous", epoch: "previous", capability: { adapter: "background-results-v1", captured: true, current: true } });
+    await supervisor.start({ operationId: "op", token, cwd: root, argv: [process.execPath, "-e", "process.exit(1)"] });
+    assert.equal(supervisor.inspect(taskId, { claimGraceMs: 0 }).status, "lost");
+    assert.equal(supervisor.snapshot(taskId).neverClaimed, true);
+    lease.store.recordTerminalOutcome({ operationId: "op", eventId: "lost", owner, outcome: "lost", reason: "unclaimed" });
+    lease.store.recordAssignmentOutcome({ assignmentId: "ended", revision: 1, owner, recipient, outcome: "succeeded",
+      reason: "Done", processUncertain: false, evidence: [], waits: [] });
+    assert.equal(lease.store.listAssignmentCleanupOperations(1).length, 1);
+    host = new RuntimeResultSupervision(root, "replacement");
+    host.reconcile();
+    assert.equal(lease.store.listAssignmentCleanupOperations(1).length, 0);
+  } finally { await host?.close(); lease.release(); rmSync(root, { recursive: true, force: true }); }
+});
 
 test("Windows PID and legacy group-empty records cannot verify a process tree", () => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;

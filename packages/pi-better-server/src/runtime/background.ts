@@ -74,6 +74,7 @@ export class BackgroundObservation {
   private enabled = false;
   private allRequested = false;
   private history?: BackgroundHistory;
+  private historySubscriptions = 0;
   private legacy = new Map<string, BackgroundScope>();
   private pollingWorkspaces = false;
   private resolvedWorkspaces = new WeakMap<BackgroundScope, WorkspaceTarget>();
@@ -103,7 +104,7 @@ export class BackgroundObservation {
   contentRevision(scope: WorkScope, fromRefresh: boolean): string {
     if (!this.ready || !scope.cwd) return JSON.stringify([this.status, this.reason]);
     const entry = this.legacyScope(scope, !fromRefresh);
-    if (scope.backgroundHistory) return JSON.stringify([entry.version, this.history?.revision,
+    if (scope.backgroundHistory) return JSON.stringify([entry.version, this.history?.revisionFor(scope, entry.durableWorkspace),
       this.historyStatus, this.historyReason, this.status, this.reason]);
     const legacy = fromRefresh || entry.workspaceIssue ? undefined : this.sourceRevision(scope);
     return JSON.stringify([entry.version, this.status, this.reason, legacy]);
@@ -429,7 +430,7 @@ export class BackgroundObservation {
       // History's source fence must see this newly verified observation, not
       // reject recovery because the previous pass found a partial legacy write.
       for (const [id, op] of this.changedOperations) this.history?.repairOperation(op, id);
-      this.history?.reconcile();
+      this.history?.reconcile(pollLegacy && this.historySubscriptions > 0);
       if (batch) this.inbox.acknowledge(batch, true);
       this.dirtyOperations.clear();
       if (this.inbox.hasPendingChanges) this.schedule();
@@ -743,13 +744,19 @@ export class BackgroundObservation {
   workspaceIssue(scope: WorkScope, published: boolean) {
     return this.ready && scope.cwd ? this.legacyScope(scope, !published).workspaceIssue : undefined;
   }
-  retain(scope: { cwd?: string; sessionId?: string }) {
+  retain(scope: WorkScope) {
     if (!this.ready) this.enabled = true;
     const entry = this.legacyScope(scope);
     entry.references++;
+    if (scope.backgroundHistory) this.historySubscriptions++;
     const key = JSON.stringify([scope.cwd, scope.sessionId]);
     let released = false;
-    return () => { if (!released) { released = true; this.legacy.get(key)!.references--; } };
+    return () => {
+      if (released) return;
+      released = true;
+      this.legacy.get(key)!.references--;
+      if (scope.backgroundHistory) this.historySubscriptions--;
+    };
   }
   private enable(scope: WorkScope) {
     if (!scope.cwd) throw new Error("Background activity requires an exact workspace");

@@ -292,6 +292,24 @@ test("an ambiguous request on the old connection is rejected once and never repl
   release();
 });
 
+test("a restart during the initial snapshot cannot wait indefinitely for a missing replacement", { timeout: 5000 }, async t => {
+  const old = await peer(t, "old-instance", "a".repeat(64));
+  const held = deferred(), requested = deferred();
+  old.handle = async command => { if (command.type === "client_snapshot") { requested.resolve(); await held.promise; } };
+  t.after(() => held.resolve());
+  const connecting = RemoteClientSession.connect(old.client, "session-a", {
+    initialReconnectTimeoutMs: 250,
+    reconnectAfterUpgrade: async (_, signal) => {
+      signal.throwIfAborted();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  await requested.promise;
+  await deliver(old, { type: "runtime_upgrade", phase: "restarting", ...notice });
+  old.client.close();
+  await assert.rejects(connecting, { name: "TimeoutError" });
+});
+
 test("a logged restart during the first snapshot attaches to the replacement and transfers disposal ownership", { timeout: 10_000 }, async t => {
   const old = await peer(t, "old-instance", "a".repeat(64));
   const next = await peer(t, "new-instance");

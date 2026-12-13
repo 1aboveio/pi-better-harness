@@ -42,6 +42,11 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const safeId = /^[A-Za-z0-9_-]+$/;
 const archiveConflict = new Error("Source changed during observation (terminal archive); retrying.");
 const DARWIN_ACTIVE_METADATA_WATCH_LIMIT = 32;
+const DARWIN_COMPLETED_METADATA_WATCH_LIMIT = 16;
+const DARWIN_DISCOVERY_MS = 250;
+const DARWIN_PENDING_LIMIT = 16;
+const DARWIN_PENDING_MS = 5000;
+type MetadataWatch = { identity: string; watcher: FSWatcher; ready: Promise<void>; modified: bigint };
 
 function healthWithThresholds(health: any, config: any, meta: any) {
   if (!health) return undefined;
@@ -99,7 +104,12 @@ export class WorkReadModel {
   private healthRevision = "";
   private details = new Map<string, { revision: string; value: WorkDetail | null }>();
   private watchers = new Map<string, FSWatcher>();
-  private activeMetadataWatches = new Map<string, { identity: string; watcher: FSWatcher; ready: Promise<void> }>();
+  private activeMetadataWatches = new Map<string, MetadataWatch>();
+  private completedMetadataWatches = new Map<string, MetadataWatch>();
+  private pendingMetadata = new Map<string, { expires: number; identity?: string }>();
+  private discoveryTimer?: ReturnType<typeof setInterval>;
+  private discovery?: Promise<void>;
+  private rootVersions = new Map<string, string | undefined>();
   private rootParents = new Map<string, { path: string; identity: string; watcher: FSWatcher }>();
   private rootWatchIdentities = new Map<string, string>();
   private listeners = new Set<() => void>();
@@ -148,7 +158,8 @@ export class WorkReadModel {
   get metrics() { return { ...this.indexCounters, assignments: this.assignmentMetrics }; }
   get indexCounters() {
     return { ...this.counters, initialization: { ...this.initialization }, checkpoints: { ...this.checkpoints.metrics, hotDisplay: this.parseStates.size, hotHealth: this.healthStates.size }, sourceWork: structuredClone(this.sourceWork), scheduling: { ...this.scheduling, queued: this.hints.size }, invalidations: { ...this.invalidations }, logReads: { ...logReadMetrics }, coordinatorConnections: Number(Boolean(this.reader?.connection(false))) + this.background.connectionCount,
-      indexConnections: this.closed ? 0 : 1, sourceWatchers: this.watchers.size, activeMetadataWatchers: this.activeMetadataWatches.size, sourceParentWatchers: this.rootParents.size, rootParentWatchers: this.rootParents.size };
+      indexConnections: this.closed ? 0 : 1, sourceWatchers: this.watchers.size, activeMetadataWatchers: this.activeMetadataWatches.size,
+      completedMetadataWatchers: this.completedMetadataWatches.size, sourceParentWatchers: this.rootParents.size, rootParentWatchers: this.rootParents.size };
   }
   readonly runs: string;
   readonly archives: string;
@@ -192,6 +203,15 @@ export class WorkReadModel {
     // can retain a replaced file's old inode after atomic rename and miss later
     // commits. Flat archives need one watcher; raw runs use one per directory.
     for (const path of [this.runs, this.archives, this.markers]) { this.watchRootParent(path); this.watchDirectory(path); }
+    if (process.platform === "darwin") {
+      this.discoveryTimer = setInterval(() => {
+        if (!this.imported || this.discovery) return;
+        this.discovery = this.discoverSources().catch(() => {
+          // Unavailable sources still use normal repair and retain verified rows.
+        }).finally(() => { this.discovery = undefined; });
+      }, DARWIN_DISCOVERY_MS);
+      this.discoveryTimer.unref();
+    }
     this.timer = setInterval(() => {
       this.checkpointAttemptAllowed = true;
       this.repairOwed = true;
@@ -203,7 +223,64 @@ export class WorkReadModel {
 
   private unwatchDirectory(path: string) {
     this.watchers.get(path)?.close(); this.watchers.delete(path);
+    if (path === this.runs) this.closeRunWatches();
   }
+
+  private closeRunWatches() {
+    for (const path of this.activeMetadataWatches.keys()) this.unwatchMetadata(path);
+    for (const path of this.completedMetadataWatches.keys()) this.unwatchMetadata(path);
+    for (const path of this.pendingMetadata.keys()) if (path.startsWith(this.runs + sep)) this.pendingMetadata.delete(path);
+  }
+
+  // Darwin may hold a directory event for seconds. Check at most three root
+  // identities per model. Only a change in runs membership needs a name diff.
+  private async discoverSources() {
+    for (const [root, previous] of this.rootVersions) {
+      const info = await stat(root, { bigint: true }).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (this.closed) return;
+      const identity = info && `${info.dev}:${info.ino}`;
+      const version = info && root === this.runs ? `${identity}:${info.mtimeNs}` : identity;
+      if (version === previous) continue;
+      if (identity !== this.rootWatchIdentities.get(root)) await this.reconcile();
+      else if (root === this.runs && info) await this.discoverRunEntries();
+      this.rootVersions.set(root, version);
+    }
+    for (const [path, probe] of [...this.pendingMetadata]) {
+      if (Date.now() >= probe.expires) { this.pendingMetadata.delete(path); continue; }
+      const info = await stat(path, { bigint: true }).catch(() => undefined);
+      if (this.closed) return;
+      if (this.pendingMetadata.get(path) !== probe || !info || `${info.dev}:${info.ino}` === probe.identity) continue;
+      this.pendingMetadata.delete(path);
+      this.fileHint(dirname(path), basename(path));
+    }
+  }
+
+  private async discoverRunEntries() {
+    const missing = new Set([...this.watchers.keys()].filter(path => dirname(path) === this.runs));
+    for await (const entry of await opendir(this.runs)) {
+      if (this.closed) return;
+      if (!safeId.test(entry.name)) continue;
+      const path = join(this.runs, entry.name);
+      missing.delete(path);
+      if (!this.watchers.has(path)) this.fileHint(this.runs, entry.name);
+    }
+    for (const path of missing) this.fileHint(this.runs, basename(path));
+    // A directory may have been replaced under the same name.
+    for (const [path, watch] of [...this.activeMetadataWatches, ...this.completedMetadataWatches]) {
+      const current = await stat(path, { bigint: true }).catch(() => undefined);
+      if (this.closed) return;
+      if (!current || `${current.dev}:${current.ino}` !== watch.identity) this.fileHint(dirname(path), "meta.json");
+    }
+  }
+
+  private probeMetadata(path: string, identity?: string) {
+    if (this.pendingMetadata.size >= DARWIN_PENDING_LIMIT) this.pendingMetadata.delete(this.pendingMetadata.keys().next().value!);
+    this.pendingMetadata.set(path, { expires: Date.now() + DARWIN_PENDING_MS, identity });
+  }
+
   private watchRootParent(root: string) {
     if (this.closed) return;
     // A watch follows an inode, not the source pathname. Keep an independent
@@ -238,8 +315,12 @@ export class WorkReadModel {
       try {
         const info = statSync(path, { bigint: true });
         identity = `${info.dev}:${info.ino}`;
+        if (process.platform === "darwin" && !this.rootVersions.has(path)) {
+          this.rootVersions.set(path, path === this.runs ? `${identity}:${info.mtimeNs}` : identity);
+        }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+        if (process.platform === "darwin" && path === this.runs && !this.rootVersions.has(path)) this.rootVersions.set(path, undefined);
       }
       if (!identity || this.rootWatchIdentities.get(path) !== identity) {
         this.unwatchDirectory(path); this.rootWatchIdentities.delete(path);
@@ -269,29 +350,52 @@ export class WorkReadModel {
     } catch { /* Missing roots are discovered by the existing compatibility inventory. */ }
   }
 
-  private unwatchActiveMetadata(path: string) {
-    this.activeMetadataWatches.get(path)?.watcher.close();
-    this.activeMetadataWatches.delete(path);
+  private unwatchMetadata(path: string) {
+    for (const watches of [this.activeMetadataWatches, this.completedMetadataWatches]) {
+      watches.get(path)?.watcher.close();
+      watches.delete(path);
+    }
   }
 
-  private watchActiveMetadata(path: string, entry?: { signature: string; meta: any }) {
+  private watchMetadata(path: string, entry?: { signature: string; meta: any }) {
     if (this.closed || process.platform !== "darwin") return;
-    if (!entry || !["running", "orphaned"].includes(entry.meta.status)) { this.unwatchActiveMetadata(path); return; }
-    // FSEvents may delay or miss an isolated change. Darwin's direct file
-    // watch uses kqueue. Arm it once per active inode, alongside discovery
-    // and repair, and rebind after an atomic replacement.
-    const identity = entry.signature.split(":", 2).join(":");
-    if (this.activeMetadataWatches.get(path)?.identity === identity) return;
-    this.unwatchActiveMetadata(path);
-    if (this.activeMetadataWatches.size >= DARWIN_ACTIVE_METADATA_WATCH_LIMIT) return;
+    this.pendingMetadata.delete(path);
+    if (!path.startsWith(this.runs + sep)) {
+      // Cover the first rename while a previously missing flat source rearms.
+      if (entry && this.sourceErrors.has(path)) this.probeMetadata(path, entry.signature.split(":", 2).join(":"));
+      return;
+    }
+    if (!entry) {
+      this.unwatchMetadata(path);
+      if (this.watchers.has(dirname(path))) this.probeMetadata(path);
+      return;
+    }
+    // kqueue observes the inode immediately even when FSEvents batches the
+    // rename. Reserve separate slots for the most recently edited raw history.
+    const active = ["running", "orphaned"].includes(entry.meta.status);
+    const watches = active ? this.activeMetadataWatches : this.completedMetadataWatches;
+    const parts = entry.signature.split(":");
+    const identity = parts.slice(0, 2).join(":"), modified = BigInt(parts[3]!);
+    const previous = watches.get(path);
+    if (previous?.identity === identity) { previous.modified = modified; return; }
+    this.unwatchMetadata(path);
+    if (active && watches.size >= DARWIN_ACTIVE_METADATA_WATCH_LIMIT) return;
+    if (!active && watches.size >= DARWIN_COMPLETED_METADATA_WATCH_LIMIT) {
+      let oldest: string | undefined, cutoff = modified;
+      for (const [candidate, watch] of watches) {
+        if (watch.modified < cutoff) { oldest = candidate; cutoff = watch.modified; }
+      }
+      if (!oldest) return;
+      this.unwatchMetadata(oldest);
+    }
     try {
       const watcher = this.watch(path, () => {
-        if (this.activeMetadataWatches.get(path)?.watcher === watcher) this.fileHint(dirname(path), "meta.json");
+        if (watches.get(path)?.watcher === watcher) this.fileHint(dirname(path), "meta.json");
       }, "file");
       const retire = () => {
-        if (this.activeMetadataWatches.get(path)?.watcher === watcher) this.unwatchActiveMetadata(path);
+        if (watches.get(path)?.watcher === watcher) this.unwatchMetadata(path);
       };
-      this.activeMetadataWatches.set(path, { identity, watcher, ready: watcher.ready.catch(retire) });
+      watches.set(path, { identity, watcher, modified, ready: watcher.ready.catch(retire) });
       watcher.on("error", retire);
     } catch { /* The directory watch and bounded repair retain coverage. */ }
   }
@@ -795,6 +899,7 @@ export class WorkReadModel {
     await Promise.all([
       ...[...this.watchers.values(), ...[...this.rootParents.values()].map(value => value.watcher)].map(watcher => watcher.ready),
       ...[...this.activeMetadataWatches.values()].map(({ ready }) => ready),
+      ...[...this.completedMetadataWatches.values()].map(({ ready }) => ready),
     ]);
   }
 
@@ -965,7 +1070,7 @@ export class WorkReadModel {
       // A delayed mkdir notification may retire a watch during the awaited reads.
       rearmRawDirectories();
       if (process.platform === "darwin") for (const path of paths) {
-        if (path.startsWith(this.runs + sep) && !failedPaths.has(path)) this.watchActiveMetadata(path, next.get(path));
+        if (!failedPaths.has(path)) this.watchMetadata(path, next.get(path));
       }
       await this.watchRegistrations();
       if (!this.staged && !changed && !failedPaths.size && !this.sourceErrors.size && !logFamilies.size && !assignmentChanges?.size && !deadlineExpired && coordinator === this.coordinator && healthConfig.revision === this.healthRevision && !healthConfig.reason && this.state === "ready") return;
@@ -1373,13 +1478,17 @@ export class WorkReadModel {
 
   async close() {
     this.closed = true; if (this.timer) clearInterval(this.timer);
+    if (this.discoveryTimer) clearInterval(this.discoveryTimer);
+    this.pendingMetadata.clear();
     if (this.conflictRetry) clearTimeout(this.conflictRetry);
     for (const watcher of this.watchers.values()) watcher.close();
-    for (const path of this.activeMetadataWatches.keys()) this.unwatchActiveMetadata(path);
+    this.closeRunWatches();
     for (const { watcher } of this.rootParents.values()) watcher.close();
     this.rootParents.clear();
     this.watchers.clear(); this.rootWatchIdentities.clear();
-    await this.pending; await this.repairWrite; this.listeners.clear(); this.subagentListeners.clear(); this.detailListeners.clear(); await this.background.close(); this.reader?.close(); this.checkpoints.close(); this.db.close();
+    await this.discovery; await this.pending; await this.repairWrite;
+    this.listeners.clear(); this.subagentListeners.clear(); this.detailListeners.clear();
+    await this.background.close(); this.reader?.close(); this.checkpoints.close(); this.db.close();
     await this.repair?.return(undefined);
   }
 }
