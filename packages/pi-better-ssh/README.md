@@ -37,6 +37,8 @@ Use `remote_bash` when the foreground turn should wait for a short remote comman
 | Tool | Purpose |
 | --- | --- |
 | `ssh_session` | Open a persistent SSH terminal and run approved identity and root filesystem checks. |
+| `ssh_menu_session` | Select a host through a bastion menu in tmux and run identity and disk checks on the selected host. |
+| `/ssh-login [--window] HOST_ALIAS` | Start a local interactive SSH login. Use `--window` inside tmux to open a separate window. |
 | `remote_bash` | Run one short remote bash command and wait for its result. |
 | `ssh_profile` | List SSH aliases or manage the active session's host, workdir, and environment defaults. |
 | `ssh_mux` | Inspect or stop reusable ControlMaster connections. |

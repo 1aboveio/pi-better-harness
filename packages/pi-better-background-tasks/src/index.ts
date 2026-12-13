@@ -16,14 +16,17 @@ import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BackgroundWorkProvider } from "./shared-navigator.ts";
 
-export default function backgroundTasksExtension(pi: ExtensionAPI, options?: { observeDirectTask?: Parameters<typeof createDirectBackgroundFrontend>[1] }): void {
+export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
+  observeDirectTask?: Parameters<typeof createDirectBackgroundFrontend>[1];
+  loadModule?: Parameters<typeof createDirectBackgroundFrontend>[2];
+}): void {
   if (typeof pi.registerCommand === "function") harnessMenu(pi);
   const root = getAgentDir();
   const client = new URL("../runtime-client/src/runtime/client.mjs", import.meta.url);
   const profile = isHostedRuntime(pi.events) ? undefined : foregroundProfile(root, "backgroundTasks", {
     client, verifyState: () => verifyManagedFallbackState(root, new URL("./", client)),
   });
-  const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask);
+  const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask, options?.loadModule);
   const {host: observedWaits, proxy, ui, directSelected, managedSelected, embeddedSelected} = createManagedBackgroundFrontend(pi, { direct, profile });
   const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
   pi.events.on("pi-better-background-tasks:register-session-provider", (event: unknown) => {

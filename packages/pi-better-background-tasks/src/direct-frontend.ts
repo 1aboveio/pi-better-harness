@@ -25,15 +25,15 @@ export class DirectPreflightFailure extends Error {
   }
 }
 
-function loadPersistedPolicyReader() {
+function loadPersistedPolicyReader(load = (url: string) => import(url)) {
   const server = createRequire(import.meta.url).resolve("pi-better-server/package.json");
   const module = new URL("src/runtime/domain/sandbox-policy/permission-settings.domain.mjs", pathToFileURL(server));
-  return import(module.href);
+  return load(module.href);
 }
 
 export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (task: {
   id: string; sessionId: string; workspace: string; status: string; exitCode?: number | null;
-}) => void) {
+}) => void, load?: Parameters<typeof loadPersistedPolicyReader>[0]) {
   let directory: string | undefined;
   let sessionId: string | undefined;
   let workspace: string | undefined;
@@ -123,7 +123,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
           throw new DirectPreflightFailure("unsafe-trust-boundary", "shared-runtime-state", message, { cause: error });
         }
       }
-      const { readPermissionSettings } = await (policyReader ??= loadPersistedPolicyReader());
+      const { readPermissionSettings } = await (policyReader ??= loadPersistedPolicyReader(load));
       const mandatory = readPermissionSettings({ agentDir: getAgentDir }).background;
       const captured = currentForegroundSandboxPolicy(pi);
       if (mandatory.enabled && captured?.state !== "failed" && captured?.state !== "unavailable") {

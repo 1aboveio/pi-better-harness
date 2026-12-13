@@ -102,6 +102,17 @@ jobs:
             echo "tag=$TAG"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Check the published SSH package before releasing Harness
+        if: inputs.harness_docs_base == '' && inputs.package == 'pi-better-harness'
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./packages/pi-better-harness/package.json').dependencies['pi-better-ssh']")
+          package_dir=$(mktemp -d)
+          npm pack "pi-better-ssh@$version" --ignore-scripts --registry=https://registry.npmjs.org/ --pack-destination "$package_dir"
+          tar -xzf "$package_dir/pi-better-ssh-$version.tgz" -C "$package_dir"
+          cmp packages/pi-better-ssh/src/index.ts "$package_dir/package/src/index.ts"
+          cmp packages/pi-better-ssh/src/menu-session.ts "$package_dir/package/src/menu-session.ts"
+
       - name: Read the published Server archives pinned by the client
         if: inputs.harness_docs_base == '' && contains(fromJSON('["pi-better-subagents","pi-better-background-tasks","pi-better-harness"]'), inputs.package)
         env:
@@ -189,6 +200,7 @@ jobs:
               ;;
             pi-better-ssh)
               check_pack_file /tmp/package-pack.json src/index.ts
+              check_pack_file /tmp/package-pack.json src/menu-session.ts
               check_pack_file /tmp/package-pack.json src/shared-ssh-core/index.ts
               ;;
             pi-better-subagents|pi-better-harness)

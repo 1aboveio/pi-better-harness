@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, read, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
@@ -27,7 +27,7 @@ function provision(agent: string) {
     writeFileSync(join(npm, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": {}, ...packages } }));
     writeFileSync(join(modules, ".package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
   };
-  return { installed, commit };
+  return { installed, entry, commit };
 }
 
 const readChunk = promisify(read);
@@ -85,7 +85,7 @@ test("Windows tree content reads overlap with bounded buffers and keep the seria
     const stat = lstatSync(path);
     fingerprint.update(JSON.stringify([key, stamp(path)]));
     content.update(JSON.stringify([key, stat.isDirectory() ? "directory" : String(stat.size)]));
-    if (stat.isDirectory()) return readdirSync(path).sort().reduce((total, name) => total + serial(join(path, name), `${key}/${name}`), 0);
+    if (stat.isDirectory()) return readdirSync(path).filter(name => name !== ".package-lock.json").sort().reduce((total, name) => total + serial(join(path, name), `${key}/${name}`), 0);
     content.update(createHash("sha256").update(readFileSync(path)).digest());
     return stat.size;
   }
@@ -154,6 +154,82 @@ test("retains the npm module closure once per process and excludes npm configura
   assert.equal(existsSync(join(retained.root, "../../.npmrc")), false);
 });
 
+test("concurrent starts publish one Server build and subsequent starts skip the source walk", { skip: !posix, timeout: 30_000 }, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "shared-build-")));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const npm = join(agent, "npm"), modules = join(npm, "node_modules");
+  const installed = join(modules, "pi-better-harness");
+  const harness = "node_modules/pi-better-harness", server = harness + "/node_modules/pi-better-server";
+  const dependency = "node_modules/@runtime/helper";
+  const unrelated = "node_modules/other-plugin";
+  const packages = {
+    [harness]: { version: "1", integrity: "h", dependencies: { "pi-better-server": "1", "other-plugin": "1" } },
+    [server]: { version: "1", integrity: "s", dependencies: { "@runtime/helper": "1" }, optionalDependencies: { absent: "1" } },
+    [dependency]: { version: "1", integrity: "d" },
+    [unrelated]: { version: "1", integrity: "u" },
+  };
+  const commit = () => {
+    writeFileSync(join(npm, "package-lock.json"), JSON.stringify({ lockfileVersion: 3,
+      packages: { ...packages, "node_modules/absent": { optional: true, version: "1" } } }));
+    writeFileSync(join(modules, ".package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
+  };
+  for (const [key, entry] of Object.entries(packages)) {
+    mkdirSync(join(npm, key), { recursive: true });
+    writeFileSync(join(npm, key, "package.json"), JSON.stringify(entry));
+  }
+  symlinkSync(agent, join(npm, unrelated, "must-not-visit"));
+  writeFileSync(join(npm, server, "entry.js"), "export default 1");
+  commit();
+  const source = pathToFileURL(join(import.meta.dirname, "../extensions/runtime-generation/generation.ts")).href;
+  const script = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { retainInstalledGeneration, resolveRetainedDependency } from ${JSON.stringify(source)};
+    const modules = ${JSON.stringify(modules)}, copies = [], walks = [];
+    const { cpSync, readdirSync, openSync } = fs;
+    if (process.argv[1] === "interrupt") fs.openSync = (path, ...args) => {
+      if (String(path).endsWith("/lease")) fs.renameSync(modules + "/.replacement", modules + "/.package-lock.json");
+      return openSync(path, ...args);
+    };
+    fs.cpSync = (path, ...args) => { copies.push(path); return cpSync(path, ...args); };
+    fs.readdirSync = (path, ...args) => {
+      if (String(path).startsWith(modules)) walks.push(path);
+      return readdirSync(path, ...args);
+    };
+    syncBuiltinESMExports();
+    const { root } = retainInstalledGeneration(${JSON.stringify(agent)}, ${JSON.stringify(installed)});
+    const entry = resolveRetainedDependency(root, "pi-better-server/entry.js");
+    console.log(JSON.stringify({ root, entry, copies, walks }));`;
+  async function start() {
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script]);
+    return JSON.parse(stdout) as { root: string; entry: string; copies: string[]; walks: string[] };
+  }
+  const starts = await Promise.all(Array.from({ length: 16 }, start));
+  const { root, entry } = starts[0]!;
+  assert.equal(new Set(starts.map(s => s.root)).size, 1);
+  assert.deepEqual(starts.flatMap(s => s.copies).sort(), [harness, server, dependency].map(key => join(npm, key)).sort());
+  assert.equal(starts.filter(s => s.walks.length).length, 1);
+  assert.ok(starts.every(s => !s.walks.includes(modules)));
+  assert.equal(readFileSync(entry, "utf8"), "export default 1");
+  assert.equal(existsSync(join(root, "../other-plugin")), false);
+  packages[unrelated]!.integrity = "new-unrelated-tarball";
+  commit();
+  assert.deepEqual(await start(), { root, entry, copies: [], walks: [] });
+  writeFileSync(join(modules, ".replacement"), readFileSync(join(modules, ".package-lock.json")));
+  await assert.rejects(promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, "interrupt"]),
+    /npm lock changed during runtime selection/);
+  assert.deepEqual(await start(), { root, entry, copies: [], walks: [] });
+  const manifest = join(npm, server, "package.json");
+  writeFileSync(manifest, JSON.stringify({ version: "2" }));
+  await assert.rejects(start(), /Cannot select a committed Runtime generation/);
+  writeFileSync(manifest, JSON.stringify(packages[server]));
+  packages[dependency]!.integrity = "new-helper-tarball";
+  commit();
+  const updated = await start();
+  assert.notEqual(updated.root, root);
+  assert.equal(existsSync(root), false);
+});
+
 test("refuses a stable unfinished npm tree without publishing a copy", { skip: !posix }, async t => {
   const agent = realpathSync(mkdtempSync(join(tmpdir(), "generation-interrupted-")));
   t.after(() => rmSync(agent, { recursive: true, force: true }));
@@ -165,13 +241,13 @@ test("refuses a stable unfinished npm tree without publishing a copy", { skip: !
   await new Promise(resolve => setTimeout(resolve, 25));
   writeFileSync(file, "new");
   assert.throws(() => retainInstalledGeneration(agent, installed), /changed after npm committed/);
-  assert.deepEqual(readdirSync(join(agent, "runtime-generations-wave0")), []);
+  assert.deepEqual(readdirSync(join(agent, "runtime-generations-wave0")), ["publication.sqlite"]);
 });
 
 test("reclaims only after an inherited reader exits, including after foreground death", { skip: !posix, timeout: 10_000 }, async t => {
   const agent = realpathSync(mkdtempSync(join(tmpdir(), "generation-lease-")));
   t.after(() => rmSync(agent, { recursive: true, force: true }));
-  const { installed, commit } = provision(agent);
+  const { installed, entry, commit } = provision(agent);
   commit();
   const source = pathToFileURL(join(import.meta.dirname, "../extensions/runtime-generation/generation.ts")).href;
   const select = `import { retainInstalledGeneration } from ${JSON.stringify(source)};
@@ -196,6 +272,10 @@ test("reclaims only after an inherited reader exits, including after foreground 
     return existsSync(root);
   }
   assert.equal(sweep(), true);
+  entry.version = "2.0.0";
+  writeFileSync(join(installed, "package.json"), JSON.stringify(entry));
+  commit();
+  assert.equal(sweep(), true, "worker still holds the retired build");
   process.kill(worker, "SIGKILL");
   for (let attempt = 0; attempt < 10; attempt++) if (!sweep()) return;
   assert.fail("generation remained after the inherited reader exited");

@@ -278,9 +278,9 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
   return row;
 }
 
-function retainedGeneration(doctorRow, pid, expectedPackage) {
-  const generation = doctorRow.match(/\bretainedGeneration=(live-\d+-[A-Za-z0-9]{6})\b/)?.[1];
-  assert.ok(generation?.startsWith(`live-${pid}-`), doctorRow);
+function retainedGeneration(doctorRow, expectedPackage) {
+  const generation = doctorRow.match(/\bretainedGeneration=(live-[0-9a-f]{64})\b/)?.[1];
+  assert.ok(generation, doctorRow);
   const path = join(agent, "runtime-generations-wave0", generation);
   assert.equal(json(join(path, "node_modules/pi-better-harness/package.json")).version,
     expectedPackage["pi-better-harness"]);
@@ -630,7 +630,7 @@ async function runAcceptance() {
   report.a.task = id;
   report.a.doctor = await doctor(a, artifacts.candidate);
   const generationA = windows ? generationRoot(report.a.doctor, artifacts.candidate["pi-better-harness"])
-    : retainedGeneration(report.a.doctor, a.child.pid, artifacts.candidate);
+    : retainedGeneration(report.a.doctor, artifacts.candidate);
   const workerEntry = generation => join(generation, "node_modules/pi-better-server/src/runtime/domain/subagents/managed-worker.mjs");
   const readStart = windows ? (await import(pathToFileURL(join(dirname(workerEntry(generationA)), "shared-windows-native.mjs")).href)).windowsProcessStart : undefined;
   failureReadStart = readStart;
@@ -756,7 +756,7 @@ async function runAcceptance() {
     report.originalModelGate.bReadyElapsedMs = performance.now() - requestedAt;
     report.b.doctor = await doctor(b, artifacts.next, original ? a.child.pid : undefined);
     generationB = windows ? generationRoot(report.b.doctor, artifacts.next["pi-better-harness"])
-      : retainedGeneration(report.b.doctor, b.child.pid, artifacts.next);
+      : retainedGeneration(report.b.doctor, artifacts.next);
     if (windows) identitySubjects.get("embedded-B").generation = generationB;
   } catch (error) {
     if (windows) report.b.startupObservedMs = performance.now() - b.start;
@@ -775,7 +775,7 @@ async function runAcceptance() {
     assert.deepEqual(active.tcp, []);
     assert.equal(active.owned.some(proc => /(?:daemon-entry|guardian-entry|private-runtime)/i.test(proc.CommandLine ?? "")), false);
   } else {
-    assert.equal(retainedGeneration(report.a.doctor, a.child.pid, artifacts.candidate), generationA);
+    assert.equal(retainedGeneration(report.a.doctor, artifacts.candidate), generationA);
     report.retention = { a: generationA, b: generationB, reclaimed: [] };
   }
   assert.notEqual(artifacts.serverIdentities[artifacts.candidate["pi-better-server"]], artifacts.serverIdentities[artifacts.next["pi-better-server"]]);
@@ -999,9 +999,9 @@ async function runAcceptance() {
     for (const path of [join(agent, "server-registration-v1.json"), join(dirname(coordinatorPath), "server-registration-v1.json")]) assert.equal(existsSync(path), false);
     checkpoint("reclaim-released-generations");
     const resumed = foreground("embedded-reclaim", session);
-    await doctor(resumed, artifacts.next);
+    const current = await doctor(resumed, artifacts.next);
     assert.equal(existsSync(generationA), false);
-    assert.equal(existsSync(generationB), false);
+    assert.equal(generationRoot(current, artifacts.next["pi-better-harness"]), generationB);
     // Doctor can respond during the automatic completion turn. Wait for that
     // turn's post-run hooks to settle before prompting for the recovered result.
     const completionId = `background-terminal:${pending.result.details.operationId}`;
@@ -1188,7 +1188,8 @@ async function checkPolicy(config, coordinatorPath, releasedGenerations) {
   assert.equal(existsSync(deniedMarker), false);
   if (!windows && ordinaryOnly) {
     report.stage = "retained-generation-reclamation";
-    for (const path of releasedGenerations) {
+    assert.ok(existsSync(releasedGenerations.at(-1)), "The current build should be reusable");
+    for (const path of releasedGenerations.slice(0, -1)) {
       assert.equal(existsSync(path), false, `Released generation still exists after the next installed Auto startup: ${path}`);
       report.retention.reclaimed.push(path);
     }

@@ -40,6 +40,7 @@ export function prepareOutcome(current: Outcome | null, input: OutcomeInput, new
 export function restoreOutcome(
   entries: readonly { type: string; customType?: string; data?: unknown }[],
   goal?: GoalSnapshot | null,
+  boundGoalId?: string,
 ): Outcome | null {
   let lastOutcomeIndex = -1;
   let outcome: Outcome | null = null;
@@ -47,6 +48,7 @@ export function restoreOutcome(
     if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
     const data = entry.data as { version?: number; outcome?: Outcome } | null;
     if (data?.version !== 1 || !data.outcome) continue;
+    if (boundGoalId !== undefined && data.outcome.goalId !== boundGoalId) continue;
     try {
       const parsed = prepareOutcome(null, data.outcome);
       if (typeof data.outcome.goalId === "string") parsed.goalId = data.outcome.goalId;

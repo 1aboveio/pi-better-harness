@@ -31,7 +31,7 @@ export default function (pi: ExtensionAPI) {
       const generationApi = harness && await import(pathToFileURL(join(harness, "extensions/runtime-generation/generation.ts")).href);
       const generation = generationApi && generationApi.retainInstalledGeneration(getAgentDir(), harness);
       const { startSharedEmbeddedBackground } = await import(generation
-        ? pathToFileURL(join(generation.root, "../pi-better-server/src/runtime/embedded.ts")).href
+        ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-server/src/runtime/embedded.ts")).href
         : "../../src/runtime/embedded.ts");
       phase("embeddedModule");
       const launchClient = generation

@@ -22,7 +22,7 @@ export default function backgroundTasksExtension(pi, options) {
     const profile = isHostedRuntime(pi.events) ? undefined : foregroundProfile(root, "backgroundTasks", {
         client, verifyState: () => verifyManagedFallbackState(root, new URL("./", client)),
     });
-    const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask);
+    const direct = createDirectBackgroundFrontend(pi, options?.observeDirectTask, options?.loadModule);
     const { host: observedWaits, proxy, ui, directSelected, managedSelected, embeddedSelected } = createManagedBackgroundFrontend(pi, { direct, profile });
     const navigator = createBackgroundTasksNavigator(undefined, ui, direct);
     pi.events.on("pi-better-background-tasks:register-session-provider", (event) => {

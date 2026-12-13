@@ -3,9 +3,11 @@ import { execFile, fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 import { digest, nodeDistribution, stable } from "../scripts/private-runtime/format.ts";
 import { inspectDaemonOwner, ownerIsAlive, ownerIdentityVerified } from "../src/daemon-owner.ts";
@@ -19,12 +21,45 @@ import { readBoundedTail } from "../../pi-better-subagents/shared-log-utils.ts";
 
 const { observeFixtureChild, stopFixtureChild } = await import(String("../../pi-better-subagents/tests/fixture-child.mjs"));
 
-test("npm installation leaves runtime setup to first use or the explicit installer", () => {
+test("npm postinstall detaches preparation, tolerates failure and leaves activation explicit", async () => {
   const manifest = JSON.parse(readFileSync(join(ownPackageDir, "package.json"), "utf8"));
-  for (const hook of ["preinstall", "install", "postinstall"]) {
-    assert.equal(manifest.scripts[hook], undefined, `npm must not run a Server ${hook} hook`);
-  }
+  assert.equal(manifest.scripts.postinstall, "node scripts/postinstall.mjs");
   assert.equal(manifest.bin["pi-better-server-install"], "scripts/install-local.mjs");
+  const { agentDir, vars } = makeEnv();
+  const pkg = join(agentDir, "npm", "node_modules", "pi-better-server");
+  const hook = join(pkg, "scripts", "postinstall.mjs");
+  mkdirSync(dirname(hook), { recursive: true });
+  mkdirSync(join(pkg, "dist"));
+  copyFileSync(join(ownPackageDir, "scripts/postinstall.mjs"), hook);
+  const addon = join(pkg, "node_modules", "@koromix", "koffi-win32-x64", "win32_x64", "koffi.node");
+  if (process.platform === "win32") {
+    mkdirSync(dirname(addon), { recursive: true });
+    const require = createRequire(import.meta.url);
+    copyFileSync(require.resolve("@koromix/koffi-win32-x64"), join(dirname(dirname(addon)), "index.js"));
+    copyFileSync(require.resolve("@koromix/koffi-win32-x64/win32_x64/koffi.node"), addon);
+  }
+  const entered = join(agentDir, "preparing"), release = join(agentDir, "release"), done = join(agentDir, "done");
+  writeFileSync(join(pkg, "dist/install.mjs"), `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { setTimeout } from "node:timers/promises";
+    import { createRequire } from "node:module";
+    export async function prepareInstalledRuntime(pkg, agent) {
+      if (process.platform === "win32") createRequire(import.meta.url)("@koromix/koffi-win32-x64");
+      writeFileSync(${JSON.stringify(entered)}, JSON.stringify({ pkg, agent }));
+      for (let i = 0; i < 500 && !existsSync(${JSON.stringify(release)}); i++) await setTimeout(20);
+      writeFileSync(${JSON.stringify(done)}, "");
+      throw new Error("offline");
+    }`);
+  const env = { ...process.env, ...vars, PI_OFFLINE: "0", PI_SERVER_COMMAND: "", npm_config_offline: "false" };
+  try {
+    await promisify(execFile)(process.execPath, [hook], { env, timeout: 5000 });
+    await waitFor("detached preparation", () => existsSync(entered) || undefined);
+    assert.deepEqual(JSON.parse(readFileSync(entered, "utf8")), { pkg, agent: agentDir });
+    assert.equal(existsSync(done), false);
+    if (process.platform === "win32") unlinkSync(addon);
+  } finally { writeFileSync(release, ""); }
+  await waitFor("failed preparation", () => existsSync(done) || undefined);
+  await promisify(execFile)(process.execPath, [hook, "--prepare"], { env, timeout: 5000 });
 });
 
 // Seed a private release for the explicit installer to verify and reuse. Resolve
@@ -59,6 +94,41 @@ function seedRelease(packageDir: string, agentDir: string, executable: string): 
   if (existsSync(serverDependencies)) symlinkSync(serverDependencies, join(dirname(root), "node_modules"), "dir");
   return runtime;
 }
+
+test("Auto selects the matching sealed Managed release without a foreground copy", {
+  skip: process.platform === "win32" ? "POSIX fixture uses mode bits" : false,
+}, async () => {
+  const { agentDir } = makeEnv();
+  const { node } = privateRuntimeNode();
+  const runtime = seedRelease(ownPackageDir, agentDir, node);
+  const npm = join(agentDir, "npm"), modules = join(npm, "node_modules");
+  const installed = join(modules, "pi-better-harness"), server = join(modules, "pi-better-server");
+  mkdirSync(installed, { recursive: true });
+  mkdirSync(join(server, "runtime-artifacts"), { recursive: true });
+  await build({ entryPoints: [join(ownPackageDir, "src/startup/install-local.ts")], bundle: true, platform: "node",
+    format: "esm", target: "node22", outfile: join(server, "dist/install.mjs") });
+  const version = runtime.build.serverVersion;
+  const packages = { "node_modules/pi-better-harness": { version: "1", dependencies: { "pi-better-server": version } },
+    "node_modules/pi-better-server": { version } };
+  for (const [path, value] of Object.entries(packages)) writeFileSync(join(npm, path, "package.json"), JSON.stringify(value));
+  writeFileSync(join(server, "runtime-artifacts", runtime.build.platform + ".build.gz"),
+    gzipSync(JSON.stringify({ build: runtime.build }).slice(0, -1)));
+  for (const file of ["runtime.json", "managed-build.json", "integrity.json", "src/runtime/embedded.ts", "src/runtime/query-worker.mjs"]) {
+    chmodSync(join(runtime.root, file), 0o400);
+  }
+  const lock = JSON.stringify({ lockfileVersion: 3, packages });
+  writeFileSync(join(npm, "package-lock.json"), lock);
+  writeFileSync(join(modules, ".package-lock.json"), lock);
+  const { preparedServerRoot } = await import("../src/startup/install-local.ts");
+  assert.equal(preparedServerRoot(server, agentDir, "0.0.0"), undefined);
+  const { retainForegroundGeneration, embeddedEntry } = await import(String("../../pi-better-harness/extensions/runtime-generation/generation.ts"));
+  const foreground = await retainForegroundGeneration(agentDir, installed);
+  assert.equal(embeddedEntry(foreground), join(runtime.root, "src/runtime/embedded.ts"));
+  assert.equal(existsSync(join(agentDir, "runtime-generations-wave0")), false);
+  assert.equal(await retainForegroundGeneration(agentDir, installed), foreground);
+  chmodSync(join(runtime.root, "src/runtime/embedded.ts"), 0o600);
+  assert.throws(() => preparedServerRoot(server, agentDir, version), /Unsafe published Server file/);
+});
 
 test("managed workers and a later retry deliver to the original session after the installer preload disappears", {
   timeout: 65_000,

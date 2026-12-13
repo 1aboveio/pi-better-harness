@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.74.2",
+  "version": "0.75.0",
   "description": "Make Pi a reliable coding agent. Run background tasks, delegate code reviews to subagents, and track work with Goals and Todo. Includes an opt-in write sandbox and SSH tools.",
   "license": "MIT",
   "type": "module",
@@ -36,7 +36,7 @@
       "extensions/minimal-output/index.ts",
       "extensions/tool-call-guard/index.ts",
       "extensions/recap/index.ts",
-      "extensions/supervisor/index.ts",
+      "extensions/supervisor/activate.ts",
       "extensions/settings/index.ts",
       "extensions/runtime-doctor/index.ts",
       "extensions/harness-instructions/index.ts"
@@ -61,6 +61,7 @@
   },
   "files": [
     "README.md",
+    "dist/extensions/extensions/supervisor",
     "docs/runtime-doctor.md",
     "docs/case-discovery.md",
     "docs/supervisor-replay.md",
@@ -84,7 +85,8 @@
     "extensions/harness-instructions/**/*.md"
   ],
   "scripts": {
-    "prepack": "npm run build:web && node ../../scripts/generate-harness-changelog.mjs && node ../../scripts/sync-shared-log-utils.mjs",
+    "postinstall": "node lib/compile-extensions.mjs",
+    "prepack": "node ../../scripts/sync-runtime-client.mjs pi-better-harness && npm run build:web && node ../../scripts/generate-harness-changelog.mjs && node ../../scripts/sync-shared-log-utils.mjs && node lib/compile-extensions.mjs --pack",
     "build:web": "node lib/build-session-chat.mjs",
     "pretest": "npm run build:doctor -w pi-better-server",
     "typecheck": "tsc --noEmit --allowImportingTsExtensions --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck --types node extensions/minimal-output/index.ts extensions/minimal-output/hook.ts extensions/settings/index.ts extensions/execution-policy.ts extensions/worktree-context.ts extensions/project-context/index.ts extensions/tool-call-guard/index.ts extensions/tool-call-guard/waits.ts extensions/recap/index.ts extensions/supervisor/index.ts extensions/supervisor/replay.ts extensions/task-context/index.ts extensions/runtime-generation/index.ts extensions/runtime-generation/activate.ts",
@@ -94,12 +96,12 @@
     "@xterm/xterm": "6.0.0",
     "marked": "18.0.5",
     "openai": "6.26.0",
-    "pi-better-background-tasks": "0.24.2",
-    "pi-better-goal": "0.19.0",
-    "pi-better-sandbox": "0.16.0",
-    "pi-better-server": "0.17.2",
-    "pi-better-ssh": "0.2.0",
-    "pi-better-subagents": "0.45.2",
+    "pi-better-background-tasks": "0.24.3",
+    "pi-better-goal": "0.19.1",
+    "pi-better-sandbox": "0.16.1",
+    "pi-better-server": "0.17.3",
+    "pi-better-ssh": "0.3.0",
+    "pi-better-subagents": "0.45.3",
     "proper-lockfile": "^4.1.2",
     "shell-quote": "1.12.0",
     "smol-toml": "1.9.0",

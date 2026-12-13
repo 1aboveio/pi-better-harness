@@ -12,7 +12,13 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const localServer = join(root, "packages/pi-better-server");
 const clients = ["pi-better-subagents", "pi-better-background-tasks"];
 const selected = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url ? process.argv[2] : undefined;
-if (selected && ![...clients, "pi-better-server"].includes(selected)) throw Error("Unknown runtime package: " + selected);
+// The bootstrap must be available even while npm has retired the old Server
+// and the replacement is incomplete. It uses only Node builtins.
+if (!selected || selected === "pi-better-harness") {
+  cpSync(join(localServer, "src/foreground/installed-build.ts"),
+    join(root, "packages/pi-better-harness/extensions/runtime-generation/installed-build.ts"));
+}
+if (selected && ![...clients, "pi-better-server", "pi-better-harness"].includes(selected)) throw Error("Unknown runtime package: " + selected);
 const platforms = Object.keys(NODE_DISTRIBUTIONS);
 async function buildWorkspaceArchives() {
   await import("./sync-runtime-domain.mjs");

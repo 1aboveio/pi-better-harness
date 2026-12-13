@@ -628,3 +628,31 @@ test("durable reminders stay bounded and carry no execution authorization", (t) 
   assert.match(formatted, /does not authorize work/);
   assert.doesNotMatch(formatted, /Item 19/);
 });
+
+test("a detached Goal audits its original ledger without replacing the new association", async t => {
+  const f = fixture(t);
+  const first = createLedger(f);
+  const second = createLedger(f);
+  const h = harness(t, f, { preferences: { enabled: true, display: true, ledger: true } });
+  await h.start();
+  const event = (action: string) => {
+    const request = { action, goalId: "goal-one", objective: "Checkout", ledgerBlocker: undefined };
+    h.events.emit("pi-better-harness:task-context", request);
+    return request;
+  };
+  event("start");
+  await h.command(`attach ${first.id}`);
+  await h.update({ newTask: true, outcome: { objective: "Refunds" } });
+  await h.command(`attach ${second.id}`);
+  assert.match(event("audit").ledgerBlocker ?? "", new RegExp(first.id));
+  for (const entry of h.session.branch) {
+    if (entry.customType === "pi-better-harness:outcome") delete (entry.data as any).detached;
+  }
+  assert.match(event("audit").ledgerBlocker ?? "", new RegExp(first.id), "older sessions retain the original association");
+  openWorkLedgerStore({ cwd: f.cwd, agentDir: f.agentDir, now: clock() }).update({
+    ledgerId: first.id, revision: 1,
+    changes: [{ id: "api", status: "cancelled" }, { id: "docs", status: "cancelled" }],
+  });
+  assert.equal(event("audit").ledgerBlocker, undefined);
+  assert.equal((await h.get()).details.ledger.id, second.id);
+});

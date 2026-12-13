@@ -199,10 +199,39 @@ function taskContextExtension(pi: ExtensionAPI): void {
     if (dynamic.available()) active.push("dynamic_workflow");
     pi.setActiveTools(active);
   };
-  const saveOutcome = (next: Outcome, newTask?: boolean): void => {
+  type DetachedWork = { goalId: string; openSteps: string[]; ledgerId: string | null };
+  const openSteps = (plan: PlanSnapshot | null) =>
+    plan?.steps.filter(step => step.status !== "completed").map(step => step.step) ?? [];
+  const restoreDetachedWork = (entries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>, goalId: string) => {
+    let boundary = entries.length;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]!;
+      if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
+      const data = entry.data as { version?: number; outcome?: Outcome; detached?: DetachedWork } | undefined;
+      if (data?.version !== 1 || !data.outcome) continue;
+      if (data.outcome.goalId === goalId) break;
+      const work = data.detached;
+      if (work?.goalId === goalId && Array.isArray(work.openSteps) && work.openSteps.every(step => typeof step === "string")
+        && (work.ledgerId === null || typeof work.ledgerId === "string")) return work;
+      boundary = i;
+    }
+    // Older switches wrote the replacement plan and detach before the new outcome.
+    const skip = (type: string, ...kinds: string[]) => {
+      const entry = entries[boundary - 1];
+      if (entry?.type === "custom" && entry.customType === type &&
+        kinds.includes((entry.data as { kind?: string })?.kind ?? "")) boundary--;
+    };
+    skip(WORK_LEDGER_ASSOCIATION_ENTRY, "detach");
+    skip(EXTENSION_NAME, "clear", "set");
+    skip(WORKFLOW_PLAN_ENTRY, "clear", "set");
+    skip(WORK_LEDGER_ASSOCIATION_ENTRY, "detach");
+    const previous = entries.slice(0, boundary);
+    return { openSteps: openSteps(reconstructPlanState(previous).plan), ledgerId: restoreWorkLedgerAssociation(previous) };
+  };
+  const saveOutcome = (next: Outcome, newTask?: boolean, detached?: DetachedWork): void => {
     if (next.goalId) delete next.reopenedGoalId;
     outcome = next;
-    pi.appendEntry(OUTCOME_ENTRY, { version: 1, outcome: next, ...(newTask && { newTask }) });
+    pi.appendEntry(OUTCOME_ENTRY, { version: 1, outcome: next, ...(newTask && { newTask }), ...(detached && { detached }) });
     refresh(true);
   };
   let currentPlan: PlanSnapshot | null = null;
@@ -358,19 +387,21 @@ function taskContextExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const assertOutcomeCompletionAllowed = (ctx: ExtensionContext, nextOutcome: Outcome | null): void => {
-    if (!nextOutcome || nextOutcome.status !== "complete" || !ledgerId || !ledgerEnabled) return;
-    refreshAssociatedLedger(ctx);
-    if (!ledger) {
-      throw new Error(`Goal completion is blocked: associated work ledger ${ledgerId} is unavailable `
-        + `(${ledgerError ?? "not found"}). Read it again or detach it before completing the Goal.`);
+  const assertOutcomeCompletionAllowed = (ctx: ExtensionContext, nextOutcome: Outcome | null, id = ledgerId): void => {
+    if (nextOutcome?.status !== "complete" || !id || !ledgerEnabled) return;
+    let associated: WorkLedger;
+    try {
+      associated = readAssociatedWorkLedger(ctx.cwd, id);
+    } catch (error) {
+      throw new Error(`Goal completion is blocked: associated work ledger ${id} is unavailable `
+        + `(${error instanceof Error ? error.message : String(error)}). Read it again or detach it before completing the Goal.`);
     }
-    if (ledger.status !== "active") return;
-    const open = ledger.items.filter((item) =>
+    if (associated.status !== "active") return;
+    const open = associated.items.filter((item) =>
       item.status === "pending" || item.status === "in_progress" || item.status === "blocked");
     if (open.length === 0) return;
     const examples = open.slice(0, 5).map((item) => `${item.id} (${item.status})`).join(", ");
-    throw new Error(`Goal completion is blocked: work ledger ${ledger.id} still has ${open.length} open `
+    throw new Error(`Goal completion is blocked: work ledger ${associated.id} still has ${open.length} open `
       + `high-level item(s): ${examples}${open.length > 5 ? ", ..." : ""}. Complete or cancel them first; `
       + "Todo or execution-plan completion does not complete the overall work.");
   };
@@ -726,6 +757,8 @@ function taskContextExtension(pi: ExtensionAPI): void {
       }
       const replacement = steps?.length ? replacePlan(input.newTask ? null : currentPlan, steps, input.explanation ?? inherited?.explanation) : null;
       const detachOnCommit = input.newTask && ledgerId !== null;
+      const detached = input.newTask && outcome?.goalId
+        ? { goalId: outcome.goalId, openSteps: openSteps(currentPlan), ledgerId } : undefined;
       // Commit task memory only after the requested checklist or workflow operation succeeds.
       const commitOutcome = (summary = ""): string => {
         if (activeRun?.evidence && (input.newTask || input.todo || input.workflow)) dynamic.clear();
@@ -735,7 +768,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
           if (!input.workflow) clearWorkflowPlan();
           if (currentPlan) clearPlan();
         }
-        saveOutcome(nextOutcome, input.newTask);
+        saveOutcome(nextOutcome, input.newTask, detached);
         const sessionId = ctx.sessionManager.getSessionId?.();
         let feedback = "Goal saved.";
         if (typeof sessionId === "string") {
@@ -1051,22 +1084,27 @@ function taskContextExtension(pi: ExtensionAPI): void {
       return;
     }
     if (request.action === "audit") {
-      if (outcome?.goalId && outcome.goalId === request.goalId) {
-        request.objective = outcome.objective;
-        request.doneWhen = outcome.doneWhen?.filter(criterion => criterion.trim());
-        if (sessionContext) {
+      if (request.goalId && sessionContext) {
+        const entries = sessionContext.sessionManager.getBranch();
+        const current = outcome?.goalId === request.goalId;
+        const bound = current ? outcome : restoreOutcome(entries, undefined, request.goalId);
+        if (bound) {
+          request.objective = bound.objective;
+          request.doneWhen = bound.doneWhen?.filter(criterion => criterion.trim());
+          const work = current ? { openSteps: openSteps(currentPlan), ledgerId }
+            : restoreDetachedWork(entries, request.goalId);
           try {
-            assertOutcomeCompletionAllowed(sessionContext, { ...outcome, status: "complete" });
+            assertOutcomeCompletionAllowed(sessionContext, { ...bound, status: "complete" }, work.ledgerId);
           } catch (error) {
             request.ledgerBlocker = error instanceof Error ? error.message : String(error);
           }
+          request.openSteps = work.openSteps;
         }
-        request.openSteps = currentPlan?.steps.filter(step => step.status !== "completed").map(step => step.step);
       }
       const state = request.goalId && sessionContext && readDynamic(sessionContext.sessionManager.getBranch(), request.goalId);
       if (state && "run" in state) {
         const run = state.run;
-        request.openSteps = [...openWork(run),
+        request.openSteps = [...request.openSteps ?? [], ...openWork(run),
           ...(run.evidence ? [] : ["Finish the workflow with evidence for its objective"])];
         const originalCriteria = request.doneWhen?.length ? request.doneWhen
           : request.objective && request.objective !== run.objective ? [request.objective] : [];

@@ -59,7 +59,7 @@ test("install configures every component as a standalone Pi package", () => {
   assert.equal(status, 0);
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const expected = componentPackages.map((name) => {
-    const pinned = ["pi-better-server", "pi-better-subagents", "pi-better-background-tasks", "pi-better-goal"].includes(name);
+    const pinned = ["pi-better-server", "pi-better-subagents", "pi-better-background-tasks", "pi-better-goal", "pi-better-ssh"].includes(name);
     return ["install", pinned ? `npm:${name}@${manifest.dependencies[name]}` : `npm:${name}`];
   });
   assert.ok(componentPackages.includes("pi-better-server"));
@@ -94,6 +94,7 @@ test("install leaves consent prompts and scope selection to Pi", () => {
 
 for (const includeServer of [false, true]) test(`uninstall removes registered components with project-local scope (server: ${includeServer})`, () => {
   const packages = [...componentPackages, "pi-better-harness"].filter(name => includeServer || name !== "pi-better-server");
+  if (!includeServer) packages.splice(-1, 0, "pi-better-model-router");
   const path = join(agentDir, "local-settings.json");
   writeFileSync(path, JSON.stringify({ packages: packages.map(name => ({ source: `npm:${name}@1.0.0` })) }));
   const calls = [];

@@ -19,7 +19,7 @@ export function config(input) {
 export function ttlMinutes(value = "2h") {
   const match = /^(\d+)(h|m)$/.exec(value);
   const minutes = match && Number(match[1]) * (match[2] === "h" ? 60 : 1);
-  if (!(minutes >= 30 && minutes <= 120)) throw new Error("TTL must be 30m through 2h.");
+  if (!(minutes >= 30 && minutes <= 480)) throw new Error("TTL must be 30m through 8h.");
   return minutes;
 }
 

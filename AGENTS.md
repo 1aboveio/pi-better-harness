@@ -4,7 +4,7 @@
 
 ## Windows 验收
 
-Windows 发布候选包在腾讯云临时 VM 上验收，复用仓库的 [winvm 工具](docs/winvm.md#accept-a-windows-release-candidate)。记录普通用户的实测结果，取回日志后销毁实例并核实资源释放。日常 PR 的 Windows CI 保留快速回归检查。
+Windows 发布候选包在腾讯云临时 VM 上验收，复用仓库的 [winvm 工具](docs/winvm.md#accept-a-windows-release-candidate)。普通用户验收和排障可复用同一台实例，单次最长 8 小时。创建时核实腾讯云到期自动销毁任务，期间持续验证修复并及时取回日志。到期后核实实例、系统盘、临时公网地址和临时对象已释放。日常 PR 的 Windows CI 保留快速回归检查。
 
 ## 首页维护
 

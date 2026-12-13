@@ -29,6 +29,7 @@ packages/pi-better-server/runtime-artifacts/
 /packages/pi-better-server/src/runtime/query-model.generated.mjs
 packages/pi-better-subagents/runtime-client/
 packages/pi-better-background-tasks/runtime-client/
+packages/pi-better-harness/extensions/runtime-generation/installed-build.ts
 .work/
 
 # Local Windows verification configuration, session journal and evidence

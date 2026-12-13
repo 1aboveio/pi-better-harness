@@ -324,7 +324,8 @@ export async function collectDoctorReport(options: Options, operations: Operatio
         : refusal?.cause === "incompatible-layout" ? "The database is outside the supported shared Background layout. Its records were left in place."
         : "Process-local Background host and coordination contract.", {
         host: "embedded", coordination: embedded.coordination, pid: embedded.pid ?? null, instanceId: embedded.instanceId ?? null,
-        retainedGeneration: embedded.generation ? basename(dirname(dirname(embedded.generation))) : null,
+        retainedGeneration: embedded.generation ? basename(dirname(embedded.generation)) === "releases"
+          ? basename(embedded.generation) : basename(dirname(dirname(embedded.generation))) : null,
         serverVersion: embedded.serverVersion ?? null,
         serverIdentity: embedded.serverIdentity ?? null,
         migration: contract ? "none" : refusal?.migration ?? "not-attempted",

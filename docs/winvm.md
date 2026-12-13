@@ -43,7 +43,7 @@ Create `.winvm/config.json` at the worktree root. Replace the example identifier
 }
 ```
 
-The CLI checks the selected regional image at each new allocation. The default is the English Windows Server 2022 x64 public image. Another official Windows Server 2022 or 2025 x64 image can be selected. Both allowed instance types, `SA5.LARGE8` and `S5.LARGE8`, have 4 vCPU and 8 GB RAM. The system disk is fixed at 80 GB (balanced SSD, `CLOUD_BSSD`). The TTL defaults to two hours and accepts 30 through 120 minutes inclusive.
+The CLI checks the selected regional image at each new allocation. The default is the English Windows Server 2022 x64 public image. Another official Windows Server 2022 or 2025 x64 image can be selected. Both allowed instance types, `SA5.LARGE8` and `S5.LARGE8`, have 4 vCPU and 8 GB RAM. The system disk is fixed at 80 GB (balanced SSD, `CLOUD_BSSD`). The TTL defaults to two hours and accepts 30 through 480 minutes inclusive. For extended verification use `--ttl 8h` for both the quote and allocation. Reuse the VM for install, upgrade and regression checks during this window. Reusing a session keeps its original expiry.
 
 ## Run a debugging session
 
@@ -116,9 +116,9 @@ for file in environment.log service.log product.log result.txt; do
 done
 ```
 
-Record the candidate commit, package hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, collect the published Harness, Server, Subagents and Background Tasks versions with `npm pack <name>@<version>` in a fresh directory and sync them with `--packs`. Repeat the peer and desktop commands with a fresh result directory, adding `-RegistryVersion <published Harness version>` to the desktop command. The service suite checks the published tarballs. The product suite installs Harness by version alongside its host SDK and lets npm resolve the product dependencies. Pull the four new logs.
+Record the candidate commit, package hashes, Windows version, desktop observations, test outcomes, scheduled expiry and subsequent cleanup verification in the PR or release issue. After publishing, collect the published Harness, Server, Subagents and Background Tasks versions with `npm pack <name>@<version>` in a fresh directory and sync them with `--packs`. Repeat the peer and desktop commands with a fresh result directory, adding `-RegistryVersion <published Harness version>` to the desktop command. The service suite checks the published tarballs. The product suite installs Harness by version alongside its host SDK and lets npm resolve the product dependencies. Pull the four new logs.
 
-After each acceptance session, run the following commands from the operator checkout and verify the reported cleanup.
+Pull logs before the verified cloud termination time. For an extended session, leave the timer in place between runs. After expiry, use the following commands from the operator checkout to verify cleanup. Running `down` earlier terminates the session immediately.
 
 ```sh
 npm run winvm -- down

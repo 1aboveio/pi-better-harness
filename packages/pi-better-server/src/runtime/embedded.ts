@@ -74,10 +74,15 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
   if (agentDirectory !== agentDir || lstatSync(getAgentDir()).isSymbolicLink()) throw new Error("Shared Embedded Background requires the actual Pi agent directory");
   if (process.platform === "win32" && process.arch === "x64") {
     ensureWindowsDirectory(getAgentDir(), false);
-    if (options.generationLease === undefined) throw new Error("Shared Embedded requires a retained Windows runtime generation lease");
-    const leasePath = "./domain/subagents/runtime-generation-lease.mjs";
-    const { assertRuntimeGenerationLease } = await import(leasePath);
-    assertRuntimeGenerationLease(options.generationLease);
+    if (options.generationLease === undefined) {
+      // Published releases are immutable and never subject to foreground reclamation.
+      const { ownPackageDir, readStagedRuntime } = await import("../startup/artifact.ts");
+      readStagedRuntime(join(ownPackageDir, "runtime.json"));
+    } else {
+      const leasePath = "./domain/subagents/runtime-generation-lease.mjs";
+      const { assertRuntimeGenerationLease } = await import(leasePath);
+      assertRuntimeGenerationLease(options.generationLease);
+    }
   }
   const instance = randomUUID();
   const shared = openSharedBackground(agentDir, instance, options.onStage);
@@ -399,7 +404,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   return { client, connect, root, instanceId: instance, pid: process.pid, threadId, sharedSubagentRefusal, supervisorAvailable,
     attachSubagentRecipient: ordinarySubagents ? subagents?.attachRecipient : undefined,
     serverVersion: SERVER_VERSION,
-    serverIdentity: shared && generationLease !== undefined
+    serverIdentity: shared
       ? createHash("sha256").update(readFileSync(new URL("../version.ts", import.meta.url))).digest("hex") : undefined,
     hasBackgroundTask(taskId: string) {
       if (!shared || stopping) throw new Error("Embedded Background namespace is unavailable");
