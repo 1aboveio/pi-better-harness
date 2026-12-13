@@ -368,13 +368,13 @@ async function runProductAcceptance() {
     }
     return;
   }
-  let installed;
+  let installed, attest;
   if (directSuite !== "standalone") {
     record("npm-candidate", () => {
       mkdirSync(install);
       npmRun(install, ["install", ...candidates, ...sdk]);
     });
-    const attest = await candidateAttestation();
+    attest = await candidateAttestation();
     attest?.(install);
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
     installed = record("installed-package-checks", () => {

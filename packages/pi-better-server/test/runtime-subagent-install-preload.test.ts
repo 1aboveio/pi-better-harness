@@ -3,6 +3,7 @@ import { execFile, fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -30,11 +31,18 @@ test("npm postinstall detaches preparation, tolerates failure and leaves activat
   mkdirSync(dirname(hook), { recursive: true });
   mkdirSync(join(pkg, "dist"));
   copyFileSync(join(ownPackageDir, "scripts/postinstall.mjs"), hook);
+  const addon = join(pkg, "node_modules", "@koromix", "koffi-win32-x64", "index.node");
+  if (process.platform === "win32") {
+    mkdirSync(dirname(addon), { recursive: true });
+    copyFileSync(createRequire(import.meta.url).resolve("@koromix/koffi-win32-x64"), addon);
+  }
   const entered = join(agentDir, "preparing"), release = join(agentDir, "release"), done = join(agentDir, "done");
   writeFileSync(join(pkg, "dist/install.mjs"), `
     import { existsSync, writeFileSync } from "node:fs";
     import { setTimeout } from "node:timers/promises";
+    import { createRequire } from "node:module";
     export async function prepareInstalledRuntime(pkg, agent) {
+      if (process.platform === "win32") createRequire(import.meta.url)("@koromix/koffi-win32-x64");
       writeFileSync(${JSON.stringify(entered)}, JSON.stringify({ pkg, agent }));
       for (let i = 0; i < 500 && !existsSync(${JSON.stringify(release)}); i++) await setTimeout(20);
       writeFileSync(${JSON.stringify(done)}, "");
@@ -46,6 +54,7 @@ test("npm postinstall detaches preparation, tolerates failure and leaves activat
     await waitFor("detached preparation", () => existsSync(entered) || undefined);
     assert.deepEqual(JSON.parse(readFileSync(entered, "utf8")), { pkg, agent: agentDir });
     assert.equal(existsSync(done), false);
+    if (process.platform === "win32") unlinkSync(addon);
   } finally { writeFileSync(release, ""); }
   await waitFor("failed preparation", () => existsSync(done) || undefined);
   await promisify(execFile)(process.execPath, [hook, "--prepare"], { env, timeout: 5000 });
