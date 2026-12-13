@@ -97,7 +97,7 @@ export function resolveRetainedDependency(root: string, specifier: string): stri
 }
 
 /** npm writes its hidden lock after reification. Reject a stable but unfinished tree too. */
-function* inspectInstalledTree(npm: string, build: InstalledBuild, checkWindowsPath?: CheckWindowsPath, copy?: string): Generator<ContentEntry, { fingerprint: string; bytes: number }> {
+function* inspectInstalledTree(npm: string, build: InstalledBuild, checkWindowsPath?: CheckWindowsPath, copy?: string, links?: string[]): Generator<ContentEntry, { fingerprint: string; bytes: number }> {
   const root = join(copy ?? npm, "node_modules");
   const { publicLock, hiddenLock } = build;
   const packages = new Map(build.selected);
@@ -135,6 +135,7 @@ function* inspectInstalledTree(npm: string, build: InstalledBuild, checkWindowsP
         throw new Error(`Runtime dependency escapes the npm tree at ${path}`);
       }
       if (layout !== "files") throw new Error(`Unsupported linked npm path ${path}`);
+      links?.push(relative(root, path));
       hash.update(target);
     } else if (stat.isDirectory()) {
       if (checkWindowsPath) yield { path, stamp: JSON.stringify([key, "directory"]), stat };
@@ -161,8 +162,8 @@ function* inspectInstalledTree(npm: string, build: InstalledBuild, checkWindowsP
   return { fingerprint: hash.digest("hex"), bytes };
 }
 
-function installedTree(npm: string, build: InstalledBuild) {
-  const result = inspectInstalledTree(npm, build).next();
+function installedTree(npm: string, build: InstalledBuild, links?: string[]) {
+  const result = inspectInstalledTree(npm, build, undefined, undefined, links).next();
   if (!result.done) throw new Error("Unexpected POSIX content read");
   return result.value;
 }
@@ -337,10 +338,15 @@ export function retainInstalledGeneration(agentPath: string, packagePath: string
     const build = installedBuild(npm);
     const published = join(state, `live-${build.id}`);
     if (!lstatSync(published, { throwIfNoEntry: false })) {
-      const before = installedTree(npm, build);
+      const links: string[] = [];
+      const before = installedTree(npm, build, links);
       stage = mkdtempSync(join(state, `stage-${process.pid}-`));
       copyBuild(npm, stage, build);
       if (before.fingerprint !== installedTree(npm, installedBuild(npm)).fingerprint) throw new Error("Installed runtime changed during retention");
+      const copied = join(stage, "node_modules");
+      for (const link of links) {
+        if (!within(copied, realpathSync(join(copied, link)))) throw new Error(`Runtime dependency escapes the retained npm tree at ${link}`);
+      }
       execFileSync("/usr/bin/mkfifo", ["-m", "600", join(stage, "lease")], { stdio: "ignore" });
       publish(stage, published, build.id, before.bytes);
       stage = undefined;

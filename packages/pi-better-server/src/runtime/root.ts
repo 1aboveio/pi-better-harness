@@ -1,5 +1,5 @@
 import { lstatSync, linkSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { checkWindowsContents, checkWindowsFile, ensureWindowsDirectory, verifiedWindowsTemp } from "./windows-directory.ts";
@@ -55,12 +55,23 @@ export function verifyWindowsRuntimeState({ agentDir, serverDir }: { agentDir: s
   }
 }
 
+function recoverTransport(serverDir: string) {
+  if (lstatSync(serverDir, { throwIfNoEntry: false })) return;
+  // A removed parent may have been replaced with a symlink since registration.
+  let parent = dirname(serverDir);
+  while (parent !== dirname(parent) && !lstatSync(parent, { throwIfNoEntry: false })) parent = dirname(parent);
+  if (realpathSync(parent) !== parent) throw new Error(`runtime-unavailable: registered transport parent changed at ${parent}`);
+  ensureDirectory(serverDir);
+}
+
 /** Transport selection is durable and independent of installation or package version. */
 export function runtimeRoot(agentDir: string, requestedServerDir: string): { agentDir: string; serverDir: string } {
   ensureDirectory(agentDir);
   agentDir = realpathSync(agentDir);
   const path = join(agentDir, "server-registration-v1.json");
-  const read = () => readRuntimeRegistration(agentDir);
+  // Only startup may recreate a cleaned-up transport. Keep the registered path
+  // even when this caller supplies a different default.
+  const read = () => readRuntimeRegistration(agentDir, undefined, recoverTransport);
   try { return read(); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   ensureDirectory(requestedServerDir);
