@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -17,6 +17,12 @@ test("Pi workspace state beside installed packages is excluded from the retained
   writeFileSync(join(npm, "package-lock.json"), lock);
   writeFileSync(join(modules, ".package-lock.json"), lock);
   mkdirSync(join(modules, ".pi", "loops"), { recursive: true });
+  const link = join(installed, "loops");
+  symlinkSync("../.pi/loops", link);
+  writeFileSync(join(modules, ".package-lock.json"), lock);
+  assert.throws(() => retainInstalledGeneration(agent, installed), /ENOENT/);
+  rmSync(link);
+  writeFileSync(join(modules, ".package-lock.json"), lock);
   const generation = retainInstalledGeneration(agent, installed);
   assert.equal(existsSync(join(generation.root, "..", ".pi")), false);
   writeFileSync(join(installed, "package.json"), JSON.stringify({ version: "2.0.0" }));

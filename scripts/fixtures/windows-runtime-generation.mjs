@@ -657,6 +657,7 @@ async function run(agent, npm, packs) {
     piBetterHarness: { runtime: { executionMode: "direct" }, subagents: { providerExtensions: { openai: fixture } } } }));
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
   const old = installGenerationA(agent, npm, packs, env);
+  mkdirSync(join(npmRoot, "node_modules", ".pi", "loops"), { recursive: true });
   const aVersion = json(join(installed, "package.json")).version;
   const stage = join(agent, "pack-b"), bVersion = "999.0.0-generation-test";
   mkdirSync(stage);
@@ -691,6 +692,7 @@ async function run(agent, npm, packs) {
       diagnostic?.recordStartupInput(join(npmRoot, "node_modules", ".package-lock.json"), Math.round(performance.now() - selectionStarted), a ? "received" : "failed");
     }
     assert.equal(a.pid, owner.pid);
+    assert.equal(existsSync(join(dirname(a.root), ".pi")), false);
     assert.equal(a.node, process.execPath);
     const { stale, unrelated } = await message("stale");
     const uncertain = join(stateAt(agent), `live-${process.pid}-absent`);
