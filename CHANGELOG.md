@@ -6,6 +6,24 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.74.2] - 2026-12-13
+
+### Fixed
+
+- Installing or updating Harness no longer waits for Server to download Node or activate a daemon. A runtime download timeout can no longer roll back the npm install.
+
+## [pi-better-server@0.17.2] - 2026-12-13
+
+- Remove the npm postinstall hook. Managed startup can prepare the runtime on demand. Use `pi-better-server-install` to prepare or activate it explicitly.
+
+## [pi-better-subagents@0.45.2] - 2026-12-13
+
+- Pin Server 0.17.2 to defer runtime setup until needed.
+
+## [pi-better-background-tasks@0.24.2] - 2026-12-13
+
+- Pin Server 0.17.2 to defer runtime setup until needed.
+
 ## [pi-better-harness@0.74.1] - 2026-12-13
 
 ### Fixed

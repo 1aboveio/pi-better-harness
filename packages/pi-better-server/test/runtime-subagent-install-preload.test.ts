@@ -19,7 +19,15 @@ import { readBoundedTail } from "../../pi-better-subagents/shared-log-utils.ts";
 
 const { observeFixtureChild, stopFixtureChild } = await import(String("../../pi-better-subagents/tests/fixture-child.mjs"));
 
-// Seed a private release for the real postinstall to verify and reuse. Resolve
+test("npm installation leaves runtime setup to first use or the explicit installer", () => {
+  const manifest = JSON.parse(readFileSync(join(ownPackageDir, "package.json"), "utf8"));
+  for (const hook of ["preinstall", "install", "postinstall"]) {
+    assert.equal(manifest.scripts[hook], undefined, `npm must not run a Server ${hook} hook`);
+  }
+  assert.equal(manifest.bin["pi-better-server-install"], "scripts/install-local.mjs");
+});
+
+// Seed a private release for the explicit installer to verify and reuse. Resolve
 // SDK dependencies from the cache's parent directory, outside the release inventory.
 function seedRelease(packageDir: string, agentDir: string, executable: string): StagedRuntime {
   const platform = `${process.platform}-${process.arch}` as RuntimePlatform;
@@ -54,7 +62,7 @@ function seedRelease(packageDir: string, agentDir: string, executable: string): 
 
 test("managed workers and a later retry deliver to the original session after the installer preload disappears", {
   timeout: 65_000,
-  skip: process.platform === "win32" ? "The npm postinstall hook activates managed runtimes on POSIX" : false,
+  skip: process.platform === "win32" ? "This fixture uses POSIX daemon ownership and signals" : false,
 }, async t => {
   const { node } = privateRuntimeNode();
   const { root, agentDir, serverDir, cwd, vars } = makeEnv();
@@ -122,10 +130,10 @@ test("managed workers and a later retry deliver to the original session after th
   writeFileSync(preload, `import {writeFileSync} from "node:fs";
     if (process.argv[1] === ${JSON.stringify(installer)}) writeFileSync(${JSON.stringify(witness)}, String(process.pid));
   `);
-  const { stdout } = await promisify(execFile)(node, [installer, "--postinstall"], {
+  const { stdout } = await promisify(execFile)(node, [installer], {
     cwd, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }, timeout: 25_000, signal: t.signal,
   });
-  assert.ok(existsSync(witness), "the npm postinstall command actually loaded the temporary module");
+  assert.ok(existsSync(witness), "the explicit installer loaded the temporary module");
   const installed = JSON.parse(stdout) as ActivationResult;
   assert.equal(installed.status, "ready", `${stdout}\n${readBoundedTail(join(serverDir, "activation.log"), 4096).text}`);
   assert.equal(installed.readiness.hello.build?.contentId, runtime.build.contentId);
