@@ -70,16 +70,36 @@ try {
     $invalidPath = $maxExpected.Insert(7, 'a')
     $invalidLine = "PI_EMBEDDED_IDENTITY`twriter`t99`tmismatch`t10`t12347`t$(& $encode $invalidPath)`t$(& $encode $actual)"
     $module = [Uri]::new((Join-Path $PSScriptRoot 'windows-runtime-generation.mjs')).AbsoluteUri
+    $diagnosticModule = [Uri]::new((Join-Path $PSScriptRoot '../../packages/pi-better-server/test/support/installed-embedded-stages.mjs')).AbsoluteUri
     $completion = @"
 import { publishWindowsEmbeddedSummary } from '$module';
+import { embeddedFailureKind, writeEmbeddedDiagnostic } from '$diagnosticModule';
+const workerTimeout = { code: 'EMBEDDED_WORKER_TIMEOUT', stack: 'PRIVATE_PATH', message: 'PRIVATE_PATH' };
+writeEmbeddedDiagnostic('driver', 'startup', 'progress');
+writeEmbeddedDiagnostic('driver', 'ordinary-subagent-admission', 'progress');
+writeEmbeddedDiagnostic('driver', 'ordinary-subagent-admission', embeddedFailureKind(workerTimeout), workerTimeout);
+const assertion = { code: 'ERR_ASSERTION', stack: 'PRIVATE_PATH/installed-embedded.acceptance.mjs:123:4' };
+writeEmbeddedDiagnostic('driver', 'ordinary-subagent-admission', embeddedFailureKind(assertion), assertion);
+writeEmbeddedDiagnostic('cleanup', 'namespace-cleanup', embeddedFailureKind(assertion), assertion);
+writeEmbeddedDiagnostic('launcher', 'driver-run', 'child-exit', { status: 1 });
+const foregrounds = Object.fromEntries(['embedded-A', 'embedded-B', 'embedded-subagent-sibling', 'embedded-reclaim', 'explicit-direct',
+    'embedded-restricted', 'embedded-untrusted-state', 'embedded-degraded', 'embedded-degraded-explicit-direct']
+    .map((name, i) => [name, { firstReplyMs: 7 + 2 * i, lifetimeMs: 8 + 2 * i, private: 'PRIVATE_PATH' }]));
 publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, candidateManifest: {},
+    windowsPreparation: { sdkInstallMs: 100, registryReadyMs: 200, installAMs: 300, driverMs: 400, ignored: 'PRIVATE_PATH' },
+    windowsTiming: { processes: { count: 1, ms: 2 }, endpoints: { count: 3, ms: 4 }, sessionManagerMs: 5, updateMs: 6, foregrounds },
     activeRpcMs: { samples: 12, median: 1.25, max: 27, unrelated: 'PRIVATE_PATH' } });
 "@
     $emitted = & node --input-type=module -e $completion
     if ($LASTEXITCODE -ne 0) { throw 'Hosted completion emitter failed.' }
+    $driver = "PI_EMBEDDED_DRIVER_MS`t" + ((1..24) -join "`t")
     $raw = "PI_EMBEDDED_FAILURE`tobserve-and-stop-from-B`tERR_ASSERTION`tinstalled-embedded.acceptance.mjs:123:4`n$line`n" +
         "PI_EMBEDDED_RESULT`tworker-readiness`t12345678-0000-4000-8000-000000000001`t$('a' * 64)`tworker-ready`n" +
         "$invalidLine`n$line`tunexpected`n" + ("$maxLine`n" * 9) +
+        "PI_EMBEDDED_PHASE_MS`t1`t2`t3`t4`tPRIVATE_PATH`n" +
+        "$driver`tPRIVATE_PATH`n" + ($driver -replace "`t24$", "`t3600001") + "`n" +
+        "PI_EMBEDDED_DIAGNOSTIC`tdriver`tPRIVATE_PATH`tassertion`t12`t4`t0`n" +
+        "PI_EMBEDDED_DIAGNOSTIC`tcleanup`tnamespace-cleanup`tassertion`t123`t4`t0`tPRIVATE_PATH`n" +
         "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms`tPRIVATE_PATH`n" + ($emitted -join "`n") + "`n$line"
     [IO.File]::WriteAllText((Join-Path $ordinary.FullName 'diagnostic.json'), $maxActual)
     $live = Join-Path $private.FullName 'embedded-timeline-live.tsv'
@@ -103,8 +123,25 @@ publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, c
             [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[9])) -cne $maxActual) { throw 'Embedded capture lost the exact multibyte path pair.' }
     }
     $summary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($live)
+    if ([WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($live) -cne "PI_EMBEDDED_PHASE_MS`t100`t200`t300`t400") { throw 'Hosted phase durations did not match.' }
+    if ([WindowsCorporateCapture]::ReadEmbeddedDriverSummary($live) -cne $driver -or
+        @(Select-String -LiteralPath $live -SimpleMatch 'PI_EMBEDDED_DRIVER_MS').Count -ne 1) { throw 'Hosted driver durations did not match.' }
+    $diagnostics = [WindowsCorporateCapture]::ReadEmbeddedDiagnostics($live)
+    $expectedDiagnostics = @(
+        "PI_EMBEDDED_DIAGNOSTIC`tdriver`tordinary-subagent-admission`tworker-timeout`t0`t0`t0",
+        "PI_EMBEDDED_DIAGNOSTIC`tcleanup`tnamespace-cleanup`tassertion`t123`t4`t0",
+        "PI_EMBEDDED_DIAGNOSTIC`tlauncher`tdriver-run`tchild-exit`t0`t0`t1",
+        "PI_EMBEDDED_DIAGNOSTIC`tdriver`tordinary-subagent-admission`tprogress`t0`t0`t0"
+    )
+    if (($diagnostics -join "`n") -cne ($expectedDiagnostics -join "`n")) { throw 'Hosted diagnostics did not retain the first failures and last stage.' }
     if ($summary -cne "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms" -or
         [IO.File]::ReadAllText($live) -match 'PI_EMBEDDED_IDENTITY|PRIVATE_PATH' -or
         [IO.File]::ReadAllText($protectedPath).Contains('PI_EMBEDDED_RPC')) { throw 'Hosted timing readback was missing or exposed private data.' }
     'Verified exact long ASCII and maximum multibyte path readback after ordinary teardown, capture limits, and hosted numeric timing output.'
+    $fallback = Join-Path (New-Item -ItemType Directory -Path "$directory/fallback").FullName 'embedded-timeline-live.tsv'
+    $launcherFailure = "PI_EMBEDDED_DIAGNOSTIC`tlauncher`tdriver-run`twatchdog`t0`t0`t1"
+    $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes("$launcherFailure`n")), $fallback)
+    if (!$capture.Finish(3000) -or ([WindowsCorporateCapture]::ReadEmbeddedDiagnostics($fallback) -join "`n") -cne $launcherFailure) {
+        throw 'Hosted launcher failure must survive without a driver record.'
+    }
 } finally { Remove-Item -LiteralPath $directory -Force -Recurse }

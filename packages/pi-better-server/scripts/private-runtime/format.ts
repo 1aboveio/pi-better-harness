@@ -116,12 +116,24 @@ export function safeSourcePath(path: unknown): path is string {
     && (path.startsWith("src/") || ["package.json", "scripts/private-runtime/format.ts", "scripts/private-runtime/installer.ts", "scripts/private-runtime/package.json", "scripts/private-runtime/package-lock.json"].includes(path));
 }
 export function validatePayload(value: any): ArtifactPayload {
-  if (!value || value.format !== 1 || !Array.isArray(value.files) || value.files.length > 10000) throw new Error("Artifact: invalid file table");
+  if (!value || value.format !== 1) throw new Error("Artifact: invalid file table");
+  validateFileTable(value.files);
   validateBuild(value.build);
+  validateSourceFiles(value.files);
+  if (digest(stable(value.files)) !== value.build.sourceDigest) throw new Error("Artifact: source integrity mismatch");
+  validateSourceLock(value.files, value.build);
+  return value;
+}
+
+export function validateFileTable(files: unknown): asserts files is ArtifactPayload["files"] {
+  if (!Array.isArray(files) || files.length > 10000) throw new Error("Artifact: invalid file table");
+}
+
+export function validateSourceFiles(files: ArtifactPayload["files"]): void {
   const paths = new Set<string>();
   const keys = new Set<string>();
   let size = 0;
-  for (const file of value.files) {
+  for (const file of files) {
     if (!file || Object.keys(file).sort().join(",") !== "data,path" || !safeSourcePath(file.path) || keys.has(file.path.toLowerCase())) throw new Error("Artifact: unsafe or duplicate path");
     if (typeof file.data !== "string" || file.data.length > 16 * 1024 * 1024 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(file.data)) throw new Error("Artifact: invalid or oversized file");
     size += Buffer.byteLength(file.data, "base64");
@@ -133,15 +145,16 @@ export function validatePayload(value: any): ArtifactPayload {
     for (let parent = posix.dirname(path); parent !== "."; parent = posix.dirname(parent)) if (keys.has(parent.toLowerCase())) throw new Error("Artifact: file/directory path collision");
   }
   for (const required of ["src/cli.ts", "src/server.ts", "package.json", "scripts/private-runtime/format.ts", "scripts/private-runtime/installer.ts", "scripts/private-runtime/package-lock.json", "scripts/private-runtime/package.json"]) if (!paths.has(required)) throw new Error(`Artifact: missing ${required}`);
-  if (digest(stable(value.files)) !== value.build.sourceDigest) throw new Error("Artifact: source integrity mismatch");
-  const lock = JSON.parse(Buffer.from(value.files.find((f: any) => f.path === "scripts/private-runtime/package-lock.json").data, "base64").toString());
-  if (digest(stable(lock)) !== value.build.dependencyLockDigest || lock.lockfileVersion !== 3 || lock.packages?.[""]?.dependencies?.["@earendil-works/pi-coding-agent"] !== value.build.piSdkVersion) throw new Error("Artifact: dependency lock mismatch");
+}
+
+export function validateSourceLock(files: ArtifactPayload["files"], build: ServerBuild): void {
+  const lock = JSON.parse(Buffer.from(files.find(file => file.path === "scripts/private-runtime/package-lock.json")!.data, "base64").toString());
+  if (digest(stable(lock)) !== build.dependencyLockDigest || lock.lockfileVersion !== 3 || lock.packages?.[""]?.dependencies?.["@earendil-works/pi-coding-agent"] !== build.piSdkVersion) throw new Error("Artifact: dependency lock mismatch");
   for (const [path, pkg] of Object.entries(lock.packages) as [string, any][]) {
     if (!path) continue;
     if (!path.startsWith("node_modules/") || path.includes("..") || pkg.link || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(pkg.version)
       || typeof pkg.resolved !== "string" || !pkg.resolved.startsWith("https://registry.npmjs.org/") || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(pkg.integrity)) throw new Error(`Artifact: dependency lacks official locked integrity: ${path}`);
   }
-  return value;
 }
 export function validateStaged(value: any): StagedRuntime {
   if (!value || value.format !== 1) throw new Error("Staging: invalid runtime manifest");

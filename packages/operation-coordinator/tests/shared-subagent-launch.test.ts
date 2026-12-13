@@ -21,7 +21,7 @@ test("shared Subagent admission retains exact slots through contention and ambig
     const peer = openStore({ path, sharedBackground: true, busyTimeoutMs: 25 });
     const lock = new DatabaseSync(path);
     t.after(() => { lock.close(); peer.close(); original.close(); });
-    const launch = original.sharedSubagentLaunchJournal(), observed = peer.sharedSubagentLaunchJournal();
+    const launch = original.sharedSubagentLaunchJournal();
     const owner = { instance: "original", pid: 100, start: "original-start" };
     const foreign = { instance: "peer", pid: 200, start: "peer-start" };
     const capacity = { capacity: SHARED_EXECUTION_CAPACITY };
@@ -32,11 +32,17 @@ test("shared Subagent admission retains exact slots through contention and ambig
     lock.exec("BEGIN IMMEDIATE");
     try { assert.throws(() => launch.accept("branch", "key", "content", owner), /Another process is writing/); }
     finally { lock.exec("ROLLBACK"); }
-    assert.equal(observed.read("branch", "key"), undefined);
+    assert.equal(launch.read("branch", "key"), undefined);
     assert.equal(launch.accept("branch", "key", "content", owner).prior, false);
     lock.exec("BEGIN IMMEDIATE");
-    try { assert.equal(observed.accept("branch", "key", "content", foreign).prior, true); }
+    try {
+        const observed = peer.sharedSubagentLaunchJournal();
+        assert.equal(observed.accept("branch", "key", "content", foreign).prior, true);
+        assert.throws(() => observed.accept("branch", "new-key", "content", foreign), { code: "store-busy" });
+        assert.equal(observed.read("branch", "new-key"), undefined);
+    }
     finally { lock.exec("ROLLBACK"); }
+    const observed = peer.sharedSubagentLaunchJournal();
     assert.equal(observed.accept("branch", "key", "content", foreign).prior, true);
     assert.throws(() => observed.accept("branch", "key", "other-content", foreign), /request-conflict/);
     assert.throws(() => observed.reserve("branch", "key", foreign, 1), /stale-execution-owner/);
@@ -67,4 +73,30 @@ test("shared Subagent admission retains exact slots through contention and ambig
     assert.deepEqual(observed.active(), []);
     assert.equal(observed.accept("branch", "key", "content", foreign).prior, true);
     assert.equal(launch.settle(input.id, owner, "completed"), false);
+});
+
+test("shared Subagent journal requires a write lock for fresh and incomplete schema", {
+    skip: process.platform !== "darwin" && process.platform !== "linux",
+}, t => {
+    const root = join(realpathSync(dirname(createHarness().path)), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const original = openStore({ path, sharedBackground: true, busyTimeoutMs: 0 });
+    const peer = openStore({ path, sharedBackground: true, busyTimeoutMs: 0 });
+    const lock = new DatabaseSync(path);
+    t.after(() => { lock.close(); peer.close(); original.close(); });
+
+    lock.exec("BEGIN IMMEDIATE");
+    try { assert.throws(() => original.sharedSubagentLaunchJournal(), { code: "store-busy" }); }
+    finally { lock.exec("ROLLBACK"); }
+    const owner = { instance: "original", pid: 100, start: "original-start" };
+    const intent = original.sharedSubagentLaunchJournal().accept("branch", "key", "content", owner);
+
+    // Model an older journal with its tables and records but without an additive index.
+    lock.exec("DROP INDEX shared_subagent_attempt_page_v1; BEGIN IMMEDIATE");
+    try { assert.throws(() => peer.sharedSubagentLaunchJournal(), { code: "store-busy" }); }
+    finally { lock.exec("ROLLBACK"); }
+    const observed = peer.sharedSubagentLaunchJournal();
+    assert.equal(observed.read("branch", "key")?.writer, intent.writer);
+    assert.ok(lock.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='shared_subagent_attempt_page_v1'").get());
 });

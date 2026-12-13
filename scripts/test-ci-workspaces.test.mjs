@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { selectWorkspaces } from "./test-ci-workspaces.mjs";
+import { selectSubagentCiFiles, selectWorkspaces } from "./test-ci-workspaces.mjs";
 
 const script = fileURLToPath(new URL("./test-ci-workspaces.mjs", import.meta.url));
 
@@ -25,7 +25,9 @@ function workspace(root, dir, pkg) {
 }
 
 function run(root, args = []) {
-  return spawnSync(process.execPath, [script, ...args], { cwd: root, encoding: "utf8" });
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  return spawnSync(process.execPath, [script, ...args], { cwd: root, encoding: "utf8", env });
 }
 
 test("runs new workspaces sequentially with pretest, skipping server and missing scripts", (t) => {
@@ -122,6 +124,39 @@ test("all CI shards run a distinct subagent partition through npm", (t) => {
     assert.equal(result.status, 0, result.stderr);
     assert.ok(result.stdout.trimEnd().endsWith(`partition=${expected}`));
   }
+});
+
+test("the seven-way plan includes every subagent file once and reserves lane 6 for pinned compatibility", () => {
+  const root = fileURLToPath(new URL("../packages/pi-better-subagents/", import.meta.url));
+  const lanes = Array.from({ length: 7 }, (_, index) => selectSubagentCiFiles(root, index + 1));
+  const expected = readdirSync(join(root, "tests")).filter(name => name.endsWith(".test.mjs")).map(name => `tests/${name}`).sort();
+  assert.deepEqual(lanes.flat().sort(), expected);
+  assert.equal(lanes[0][0], "tests/extension_health_lifecycle.test.mjs");
+  assert.equal(lanes[3][0], "tests/continuation.test.mjs");
+  assert.deepEqual(lanes[5], []);
+});
+
+test("the seven-way runner keeps pinned compatibility on lane 6 and propagates native shard failure", (t) => {
+  const root = fixture(t);
+  workspace(root, "pi-better-server", {});
+  workspace(root, "operation-coordinator", { scripts: { test: "node -e \"console.log('compatibility')\"" } });
+  workspace(root, "pi-better-subagents", { scripts: {
+    test: "exit 9",
+    "pretest:shard": "node -e \"console.log('shard pretest')\"",
+    "test:shard": "node --test",
+  } });
+  const tests = join(root, "packages/pi-better-subagents/tests");
+  mkdirSync(tests);
+  writeFileSync(join(tests, "continuation.test.mjs"), "throw new Error('intentional shard failure')");
+  const compatibility = run(root, ["--shard", "6/7"]);
+  assert.equal(compatibility.status, 0, compatibility.stderr);
+  assert.match(compatibility.stdout, /compatibility/);
+  assert.doesNotMatch(compatibility.stdout, /shard pretest/);
+  const failed = run(root, ["--shard", "4/7"]);
+  assert.equal(failed.status, 1);
+  assert.match(failed.stdout, /shard pretest/);
+  assert.match(failed.stdout, /intentional shard failure/);
+  assert.doesNotMatch(failed.stdout, /compatibility/);
 });
 
 test("invalid arguments fail closed before running any workspace", (t) => {

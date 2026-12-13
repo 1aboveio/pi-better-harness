@@ -41,6 +41,7 @@ export interface WorkSnapshot {
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const safeId = /^[A-Za-z0-9_-]+$/;
 const archiveConflict = new Error("Source changed during observation (terminal archive); retrying.");
+const DARWIN_ACTIVE_METADATA_WATCH_LIMIT = 32;
 
 function healthWithThresholds(health: any, config: any, meta: any) {
   if (!health) return undefined;
@@ -98,6 +99,7 @@ export class WorkReadModel {
   private healthRevision = "";
   private details = new Map<string, { revision: string; value: WorkDetail | null }>();
   private watchers = new Map<string, FSWatcher>();
+  private activeMetadataWatches = new Map<string, { identity: string; watcher: FSWatcher; ready: Promise<void> }>();
   private rootParents = new Map<string, { path: string; identity: string; watcher: FSWatcher }>();
   private rootWatchIdentities = new Map<string, string>();
   private listeners = new Set<() => void>();
@@ -145,7 +147,7 @@ export class WorkReadModel {
   get metrics() { return { ...this.indexCounters, assignments: this.assignmentMetrics }; }
   get indexCounters() {
     return { ...this.counters, initialization: { ...this.initialization }, checkpoints: { ...this.checkpoints.metrics, hotDisplay: this.parseStates.size, hotHealth: this.healthStates.size }, sourceWork: structuredClone(this.sourceWork), scheduling: { ...this.scheduling, queued: this.hints.size }, invalidations: { ...this.invalidations }, logReads: { ...logReadMetrics }, coordinatorConnections: Number(Boolean(this.reader?.connection(false))) + this.background.connectionCount,
-      indexConnections: this.closed ? 0 : 1, sourceWatchers: this.watchers.size, sourceParentWatchers: this.rootParents.size, rootParentWatchers: this.rootParents.size };
+      indexConnections: this.closed ? 0 : 1, sourceWatchers: this.watchers.size, activeMetadataWatchers: this.activeMetadataWatches.size, sourceParentWatchers: this.rootParents.size, rootParentWatchers: this.rootParents.size };
   }
   readonly runs: string;
   readonly archives: string;
@@ -255,7 +257,7 @@ export class WorkReadModel {
           else for (const watched of this.watchers.keys()) if (watched.startsWith(this.runs + sep)) this.unwatchDirectory(watched);
         }
         this.fileHint(path, filename ? String(filename) : undefined);
-      }, dirname(path) === this.runs);
+      }, dirname(path) === this.runs ? "shared-run" : undefined);
       watcher.on("error", () => {
         if (this.watchers.get(path) !== watcher) return;
         this.unwatchDirectory(path);
@@ -264,6 +266,33 @@ export class WorkReadModel {
       this.watchers.set(path, watcher);
       if (identity) this.rootWatchIdentities.set(path, identity);
     } catch { /* Missing roots are discovered by the existing compatibility inventory. */ }
+  }
+
+  private unwatchActiveMetadata(path: string) {
+    this.activeMetadataWatches.get(path)?.watcher.close();
+    this.activeMetadataWatches.delete(path);
+  }
+
+  private watchActiveMetadata(path: string, entry?: { signature: string; meta: any }) {
+    if (this.closed || process.platform !== "darwin") return;
+    if (!entry || !["running", "orphaned"].includes(entry.meta.status)) { this.unwatchActiveMetadata(path); return; }
+    // FSEvents may delay or miss an isolated change. Darwin's direct file
+    // watch uses kqueue. Arm it once per active inode, alongside discovery
+    // and repair, and rebind after an atomic replacement.
+    const identity = entry.signature.split(":", 2).join(":");
+    if (this.activeMetadataWatches.get(path)?.identity === identity) return;
+    this.unwatchActiveMetadata(path);
+    if (this.activeMetadataWatches.size >= DARWIN_ACTIVE_METADATA_WATCH_LIMIT) return;
+    try {
+      const watcher = this.watch(path, () => {
+        if (this.activeMetadataWatches.get(path)?.watcher === watcher) this.fileHint(dirname(path), "meta.json");
+      }, "file");
+      const retire = () => {
+        if (this.activeMetadataWatches.get(path)?.watcher === watcher) this.unwatchActiveMetadata(path);
+      };
+      this.activeMetadataWatches.set(path, { identity, watcher, ready: watcher.ready.catch(retire) });
+      watcher.on("error", retire);
+    } catch { /* The directory watch and bounded repair retain coverage. */ }
   }
 
   /** File notifications are hints, never authority. Unknown names owe scoped repair. */
@@ -738,7 +767,10 @@ export class WorkReadModel {
   }
 
   private async watchRegistrations() {
-    await Promise.all([...this.watchers.values(), ...[...this.rootParents.values()].map(value => value.watcher)].map(watcher => watcher.ready));
+    await Promise.all([
+      ...[...this.watchers.values(), ...[...this.rootParents.values()].map(value => value.watcher)].map(watcher => watcher.ready),
+      ...[...this.activeMetadataWatches.values()].map(({ ready }) => ready),
+    ]);
   }
 
   private async scan(paths: string[]) {
@@ -907,6 +939,9 @@ export class WorkReadModel {
       };
       // A delayed mkdir notification may retire a watch during the awaited reads.
       rearmRawDirectories();
+      if (process.platform === "darwin") for (const path of paths) {
+        if (path.startsWith(this.runs + sep) && !failedPaths.has(path)) this.watchActiveMetadata(path, next.get(path));
+      }
       await this.watchRegistrations();
       if (!this.staged && !changed && !failedPaths.size && !this.sourceErrors.size && !logFamilies.size && !assignmentChanges?.size && !deadlineExpired && coordinator === this.coordinator && healthConfig.revision === this.healthRevision && !healthConfig.reason && this.state === "ready") return;
       const metas = new Map<string, any>();
@@ -1305,6 +1340,7 @@ export class WorkReadModel {
     this.closed = true; if (this.timer) clearInterval(this.timer);
     if (this.conflictRetry) clearTimeout(this.conflictRetry);
     for (const watcher of this.watchers.values()) watcher.close();
+    for (const path of this.activeMetadataWatches.keys()) this.unwatchActiveMetadata(path);
     for (const { watcher } of this.rootParents.values()) watcher.close();
     this.rootParents.clear();
     this.watchers.clear(); this.rootWatchIdentities.clear();

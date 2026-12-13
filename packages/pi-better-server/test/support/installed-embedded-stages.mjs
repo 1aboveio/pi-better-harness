@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, writeSync } from "node:fs";
 import { dirname, join, relative, sep, win32 } from "node:path";
 
 export function attestInstalledPackages(npm, generation, integrity, { hidden = false, goalPermissionSha256, goalTarball } = {}) {
@@ -65,7 +65,9 @@ export function fixtureStage(name) {
   return name;
 }
 
-export function embeddedInvocation({ scenario, nextPacks, evidence, approval, approvalSha256 } = {}) {
+export function embeddedInvocation({ scenario, hostedCheck, nextPacks, evidence, approval, approvalSha256 } = {}) {
+  assert.ok(hostedCheck === undefined || (scenario === undefined && ["lifecycle", "policy"].includes(hostedCheck)),
+    "Invalid hosted Embedded check");
   if (scenario === undefined) {
     assert.ok([nextPacks, evidence, approval, approvalSha256].every(value => value === undefined), "Embedded inputs require an explicit stage");
     return { stage: "full", hosted: true, driverMs: 240_000, launcherMs: 360_000 };
@@ -80,6 +82,23 @@ export function embeddedInvocation({ scenario, nextPacks, evidence, approval, ap
 
 // These are fixture watchdogs. Startup latencies are separate evidence.
 export const foregroundReadyMs = 180_000;
+
+export function embeddedFailureKind(error) {
+  switch (error?.code) {
+    case "ERR_ASSERTION": return "assertion";
+    case "EMBEDDED_WORKER_TIMEOUT": return "worker-timeout";
+    case "ETIMEDOUT": return "timeout";
+    default: return "error";
+  }
+}
+
+export function writeEmbeddedDiagnostic(layer, stage, kind, error) {
+  const location = String(error?.stack ?? "").match(/installed-embedded\.acceptance\.mjs:([0-9]{1,6}):([0-9]{1,6})\b/);
+  const status = Number.isInteger(error?.status) && Math.abs(error.status) <= 0xffffffff ? error.status : 0;
+  try { writeSync(1, ["PI_EMBEDDED_DIAGNOSTIC", layer, stage, kind, location?.[1] ?? 0, location?.[2] ?? 0, status].join("\t") + "\n"); }
+  catch { /* A closed diagnostic pipe must not interfere with teardown. */ }
+}
+
 export const fixtureDeadlineMs = stage => ({ "worker-readiness": 240_000, "active-update": 535_000,
   ownership: 600_000, cancellation: 660_000, "result-delivery": 660_000, full: 1_080_000 })[fixtureStage(stage)];
 
@@ -93,6 +112,76 @@ export async function sampleActiveRpc(scenario, rpc) {
   }
   timings.sort((a, b) => a - b);
   return { samples: timings.length, median: timings[6], max: timings.at(-1), samplingIntervalMs: 30 };
+}
+
+export function windowsProcessSampler(launch = args => {
+  const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return spawn(powershell, args, { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+}) {
+  let host;
+  const close = async () => {
+    if (!host) return;
+    const { child, closed } = host;
+    host = undefined;
+    child.kill("SIGKILL");
+    await closed;
+  };
+  const start = () => {
+    // Reuse the shell and loaded CIM cmdlet. Each request still enumerates the
+    // current processes, and EOF ends the sampler if the driver exits.
+    const child = launch(["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
+      "while ([Console]::ReadLine() -eq 'sample') { " +
+      "$rows = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate); " +
+      "[Console]::WriteLine((ConvertTo-Json -Compress -InputObject $rows)) }"]);
+    let rejectSample, terminalError;
+    const fail = error => {
+      terminalError ??= error;
+      rejectSample?.(terminalError);
+    };
+    const closed = new Promise(resolve => child.once("close", (code, signal) => {
+      fail(new Error(`Windows process inventory sampler exited (${code ?? signal})`));
+      resolve();
+    }));
+    child.on("error", fail);
+    child.stdin.on("error", fail);
+    child.stdout.on("error", fail);
+    const sample = timeout => new Promise((resolve, reject) => {
+      if (terminalError) return reject(terminalError);
+      const chunks = [];
+      let bytes = 0;
+      const finish = (callback, value) => {
+        clearTimeout(timer);
+        child.stdout.off("data", receive);
+        rejectSample = undefined;
+        callback(value);
+      };
+      const receive = chunk => {
+        bytes += chunk.length;
+        if (bytes > 4 * 1024 * 1024) return fail(new Error("Windows process inventory exceeded 4 MiB"));
+        chunks.push(chunk);
+        if (!chunk.includes(10)) return;
+        try {
+          const rows = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+          assert.ok(Array.isArray(rows), "Windows process inventory must be an array");
+          finish(resolve, rows);
+        } catch (error) { fail(error); }
+      };
+      const timer = setTimeout(() => fail(Object.assign(new Error("Windows process inventory timed out"), { code: "ETIMEDOUT" })), timeout);
+      rejectSample = error => finish(reject, error);
+      child.stdout.on("data", receive);
+      child.stdin.write("sample\n");
+    });
+    return { child, closed, sample };
+  };
+  return {
+    async sample(timeout = 15000) {
+      host ??= start();
+      try { return await host.sample(timeout); }
+      catch (error) { await close(); throw error; }
+    },
+    close,
+  };
 }
 
 export function ownedProcessLedger() {
@@ -122,8 +211,16 @@ export function assertOwnedProcessesGone(sampled, known) {
   assert.ok(sampled && known.every(row => row.state === "absent" || row.state === "reused"), "Known process cleanup is incomplete");
 }
 
-export function stageRun(name, now = () => performance.now()) {
-  const plan = plans[fixtureStage(name)];
+export function stageRun(name, now = () => performance.now(), hostedCheck) {
+  let plan = plans[fixtureStage(name)];
+  if (hostedCheck !== undefined) {
+    assert.equal(name, "full");
+    if (hostedCheck === "lifecycle") plan = [...plan.slice(0, -1), "lifecycle-checked"];
+    else {
+      assert.equal(hostedCheck, "policy");
+      plan = ["policy-state-ready", "policy-checked"];
+    }
+  }
   const start = now(), deadline = start + fixtureDeadlineMs(name);
   const checkpoints = [];
   const remaining = (limit = Infinity) => {

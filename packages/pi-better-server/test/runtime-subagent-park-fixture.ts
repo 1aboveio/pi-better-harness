@@ -245,7 +245,7 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
       let lastStatus: any;
       if (diagnostic) try {
         trace?.mark("runtime-clients-detached");
-        const detachedBy = Date.now() + 10000;
+        const detachedBy = terminalObservedAt + 10000;
         do {
           lastStatus = await diagnostic.request("runtime_get_status");
           assert.equal(lastStatus.instanceId, observedInstance);
@@ -253,31 +253,36 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
           if (!lastStatus.livenessReasons.some((reason: any) => reason.kind === "connection")) break;
           assert.ok(Date.now() < detachedBy, `Runtime clients did not detach: ${JSON.stringify(lastStatus)}`); await delay(25);
         } while (true);
-        // Status is a cached inventory, not a fresh liveness query. An older
-        // runner observation may remain until the idle shutdown recheck.
-        const assertFreshLiveness = () => {
-          if (lastStatus.livenessObservation.observedAt >= terminalObservedAt)
-            assert.equal(onlyStatusProbeRemains(lastStatus), true, "terminal unavailable work grants no fresh runtime liveness beyond its exact status dispatch");
+        // The passive inventory may carry a pre-terminal runner sample. A fresh
+        // sample must converge to the exact status dispatch after control work drains.
+        const assertQuietIfFresh = () => {
+          if (lastStatus.livenessObservation.observedAt >= terminalObservedAt) {
+            assert.ok(onlyStatusProbeRemains(lastStatus),
+              `terminal unavailable work grants no fresh runtime liveness beyond its exact status dispatch: ${JSON.stringify(lastStatus.livenessReasons)}`);
+          }
         };
-        assertFreshLiveness();
-        // Measure the current successor's real 30-second idle + five-second
-        // shutdown contract. Never advance the preceding fixture daemon's clock.
+        // The daemon sets its idle origin when the last registered client
+        // detaches. Measure the real idle and shutdown window from that proof.
         const idleStarted = Date.now(), idleDeadline = idleStarted + 35000;
         trace?.mark("idle-socket-close");
-        if (lastStatus.nextIdleDeadline !== null) assert.ok(lastStatus.nextIdleDeadline <= idleStarted + 30000);
+        if (lastStatus.nextIdleDeadline !== null) {
+          assert.ok(lastStatus.nextIdleDeadline <= idleStarted + 30000, `Unexpected successor idle deadline: ${JSON.stringify(lastStatus)}`);
+        }
         while (existsSync(join(transport, "pi-server.sock"))) {
           assert.ok(Date.now() < idleDeadline, `Unavailable wait kept runtime management active: ${JSON.stringify(lastStatus)}`);
-          await delay(50);
+          await delay(100);
           if (!existsSync(join(transport, "pi-server.sock"))) break;
           try {
             lastStatus = await diagnostic.request("runtime_get_status");
             assert.equal(lastStatus.instanceId, observedInstance, "idle observation stays on the accepted successor");
-            assertFreshLiveness();
           } catch (error) {
             if (existsSync(join(transport, "pi-server.sock")) && !diagnostic.closed) throw error;
             // The real shutdown can close the diagnostic before unlinking socket.
+            continue;
           }
+          if (Date.now() >= detachedBy) assertQuietIfFresh();
         }
+        assertQuietIfFresh();
         // Socket close is the start of shutdown; the fixed CLI can still write
         // its clean-stop checkpoint and release leases before actually exiting.
         trace?.mark("exact-runtime-owner-exit");

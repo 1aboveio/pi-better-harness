@@ -88,6 +88,7 @@ const AREA_PATTERNS = {
     "scripts/fixtures/direct-background-tools.mjs",
     "scripts/fixtures/windows-auto-subagents.mjs",
     "scripts/fixtures/windows-runtime-generation.mjs",
+    "scripts/fixtures/build-windows-installed-packs.ps1",
     "scripts/windows-runtime-generation-install.test.mjs",
     "scripts/fixtures/startup-runtime-profile.mjs",
     "scripts/smoke-direct-subagents.mjs",
@@ -271,11 +272,17 @@ export function readChangedFiles(env = process.env) {
     return null;
   }
   try {
-    const output = execFileSync("git", ["diff", "--name-only", `origin/${base}...HEAD`], {
+    let range = `origin/${base}...HEAD`;
+    if (env.CI_PR_BASE_SHA || env.CI_PR_HEAD_SHA) {
+      const parents = execFileSync("git", ["show", "-s", "--format=%P", "HEAD"], { encoding: "utf8" }).trim();
+      if (parents !== `${env.CI_PR_BASE_SHA} ${env.CI_PR_HEAD_SHA}`) return null;
+      range = "HEAD^1..HEAD";
+    }
+    const output = execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", range], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    return output.split("\n");
+    return output.split("\0");
   } catch (error) {
     console.error(`Could not diff against origin/${base}: ${error.message}`);
     return null;

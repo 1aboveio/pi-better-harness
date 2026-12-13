@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import ts from "typescript";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -25,6 +25,7 @@ async function buildWorkspaceArchives() {
   }
 }
 if (!selected || selected === "pi-better-server") await buildWorkspaceArchives();
+let workspaceClient;
 for (const name of clients) {
   if (selected && name !== selected) continue;
   const client = join(root, "packages", name, "package.json");
@@ -32,6 +33,14 @@ for (const name of clients) {
   const source = selected ? process.env.PI_RUNTIME_SERVER_PACKAGE_DIR ?? dirname(createRequire(client).resolve("pi-better-server/package.json")) : localServer;
   const manifest = JSON.parse(readFileSync(join(source, "package.json"), "utf8"));
   if (manifest.name !== "pi-better-server" || manifest.version !== pinned) throw Error(name + " requires pi-better-server@" + pinned);
+  const target = join(root, "packages", name, "runtime-client");
+  // During a workspace install both packages consume exactly the same local Server.
+  // Each package's version pin is checked above, even when reusing generated files.
+  if (!selected && workspaceClient) {
+    rmSync(target, { recursive: true, force: true });
+    cpSync(workspaceClient, target, { recursive: true });
+    continue;
+  }
   // A fresh workspace has no generated archives. A supplied published package must be complete.
   if (selected && !process.env.PI_RUNTIME_SERVER_PACKAGE_DIR && source === localServer &&
       ["source.gz", ...platforms.flatMap(platform => BUNDLED_NODE_VERSIONS.map(version => `${serverArchiveVariant(platform, version)}.build.gz`))]
@@ -45,7 +54,6 @@ for (const name of clients) {
     if (build.platform !== platform || build.serverVersion !== pinned || build.nodeVersion !== version) throw Error("Unexpected pinned Server archive for " + platform);
     return [{build, sha256:digest(bytes)}];
   }));
-  const target = join(root, "packages", name, "runtime-client");
   rmSync(target, { recursive: true, force: true });
   const sources = ["src/runtime/client.ts", "src/runtime/root.ts", "src/runtime/windows-directory.ts", "src/runtime/socket.ts", "src/runtime/windows-native.ts", "src/runtime/status-cli.ts", "src/daemon-owner.ts",
     "src/startup/artifact.ts", "src/startup/install.ts", "src/startup/stage-local.ts", "src/startup/runtime.ts", "src/startup/managed-types.ts", "scripts/private-runtime/format.ts"];
@@ -65,4 +73,5 @@ for (const name of clients) {
   for (const { build, sha256 } of artifacts) {
     writeFileSync(join(target, "artifacts", `${serverArchiveVariant(build.platform, build.nodeVersion)}.json`), JSON.stringify({ build, sha256 }));
   }
+  workspaceClient = target;
 }

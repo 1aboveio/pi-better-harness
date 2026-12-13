@@ -417,32 +417,50 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       assert.equal(operation?.terminal_revision, 1);
       assert.equal(operation?.terminal_outcome, "succeeded");
       assert.equal(readFileSync(join(directory, "executions"), "utf8").trim().split("\n").length, 1);
-      // Outlast the shared connection's 250 ms SQLite wait. The original
-      // claim request must resolve after the lock clears, without redelivery.
+      // Hold the lock through the bounded refusal, then issue a fresh poll
+      // after unlocking. Readiness markers cannot time a peer's retry window.
       const notificationLock = new DatabaseSync(join(hosts[0].root, SHARED_BACKGROUND_DATABASE));
       const callbackState = database.prepare("SELECT value FROM coordinator_state WHERE key=?");
       const callbackKey = `shared-background-callback-v1:${operationId}`;
+      const pending = database.prepare("SELECT 1 FROM background_parent_callbacks WHERE operation_id=?");
+      let claimant: number;
       try {
         notificationLock.exec("BEGIN IMMEDIATE");
         signal("notify");
-        await until("both notification attempts", () => participants.every(name => existsSync(pathFor(name, "notification-started"))));
-        await delay(400);
+        await until("both notification refusals", () => participants.every(name => existsSync(pathFor(name, "notification-busy"))));
+        const claimBusyMs = participants.map(name => read(pathFor(name, "notification-busy")).elapsedMs);
+        assert.ok(claimBusyMs.every(ms => ms >= 1000), JSON.stringify(claimBusyMs));
         assert.equal(callbackState.get(callbackKey), undefined);
+        assert.ok(pending.get(operationId));
         notificationLock.exec("COMMIT");
-        await until("notification claim", () => participants.some(name => existsSync(pathFor(name, "notification-claimed"))));
+        signal("notify-unlocked");
+
+        await until("both notification claims", () => participants.every(name => existsSync(pathFor(name, "notification-claim"))));
+        const counts = participants.map(name => read(pathFor(name, "notification-claim")).count);
+        claimant = counts.indexOf(1);
+        assert.ok(claimant !== -1 && counts[1 - claimant] === 0, JSON.stringify(counts));
+        const handoff = { writer: hosts[claimant].instance, terminalRevision: 1, state: "handoff-unknown" };
+        assert.deepEqual(JSON.parse(String(callbackState.get(callbackKey)?.value)), handoff);
+        assert.equal(pending.get(operationId), undefined);
+
         notificationLock.exec("BEGIN IMMEDIATE");
         signal("notify-receipt");
-        await until("notification receipt attempt", () => participants.some(name => existsSync(pathFor(name, "receipt-started"))));
-        await delay(400);
-        assert.equal(JSON.parse(String(callbackState.get(callbackKey)?.value)).state, "handoff-unknown");
+        const refusedReceipt = pathFor(participants[claimant]!, "receipt-busy");
+        await until("notification receipt refusal", () => existsSync(refusedReceipt));
+        const receiptBusyMs = read(refusedReceipt).elapsedMs;
+        assert.ok(receiptBusyMs >= 1000, String(receiptBusyMs));
+        t.diagnostic(JSON.stringify({ claimBusyMs, receiptBusyMs, claimant: participants[claimant] }));
+        assert.deepEqual(JSON.parse(String(callbackState.get(callbackKey)?.value)), handoff);
         notificationLock.exec("COMMIT");
+        signal("receipt-unlocked");
       } finally { notificationLock.close(); }
-      await until("terminal notification claims", () => participants.every(name => existsSync(pathFor(name, "notification"))));
+      await until("terminal notification receipts", () => participants.every(name => existsSync(pathFor(name, "notification"))));
       const notifications = participants.map(name => read(pathFor(name, "notification")));
       const claimed = notifications.flatMap(item => item.delivery.deliveries);
       assert.equal(claimed.length, 1);
       assert.equal(claimed[0].receiptId, `background-terminal:${operationId}`);
-      assert.equal(notifications.filter(item => item.ack?.receipted === true).length, 1);
+      assert.equal(notifications[claimant].ack.receipted, true);
+      assert.equal(notifications[1 - claimant].ack.receipted, false);
       assert.ok(notifications.every(item => item.foreign.deliveries.length === 0 && item.repeated.deliveries.length === 0));
       assert.equal(JSON.parse(String(callbackState.get(callbackKey)?.value)).state, "delivered");
       await until("both Supervisor recipient attachments", () => participants.every(name => existsSync(pathFor(name, "recipient"))));

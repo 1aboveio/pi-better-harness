@@ -99,7 +99,11 @@ export default function(pi){
     }
     throw new Error(`TUI condition timed out:\n${frame}\nProvider calls: ${existsSync(callsPath) ? readFileSync(callsPath, "utf8") : "none"}`);
   };
-  const calls = () => existsSync(callsPath) ? readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
+  const calls = () => {
+    if (!existsSync(callsPath)) return [];
+    // The provider appends a newline after each record. Its last write can still be in progress.
+    return readFileSync(callsPath, "utf8").split("\n").slice(0, -1).map(JSON.parse);
+  };
   const preferences = () => JSON.parse(readFileSync(join(agent, "settings.json"), "utf8")).piBetterHarness.outcomeTodo;
   const selectedSetting = frame => frame.split("\n").find(line => /^\s*>/.test(line));
   const selectSetting = label => {

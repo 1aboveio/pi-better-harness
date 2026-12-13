@@ -25,6 +25,9 @@ const option = name => {
   assert.ok(matches.length <= 1, `Duplicate ${name}`);
   return matches[0]?.slice(name.length + 1);
 };
+const harnessCheck = option("--harness-check") ?? "all";
+assert.ok(["all", "direct", "generation", "embedded"].includes(harnessCheck) &&
+  (harnessCheck === "all" || directSuite === "harness"), "Invalid installed Harness check");
 const embeddedStage = option("--embedded-stage");
 const embeddedNext = option("--embedded-next-packs");
 const embeddedEvidence = option("--embedded-evidence");
@@ -34,6 +37,15 @@ const embeddedStageSource = option("--embedded-stage-source");
 const embeddedStageSourceSha256 = option("--embedded-stage-source-sha256");
 const embeddedAttempt = option("--embedded-attempt");
 const embeddedProtectedPipe = process.argv.includes("--embedded-protected-pipe");
+const awaitCandidatePacks = process.argv.includes("--await-candidate-packs");
+const hostedCheck = option("--hosted-embedded-check");
+if (hostedCheck !== undefined) {
+  assert.ok(awaitCandidatePacks && ["lifecycle", "policy"].includes(hostedCheck), "Invalid hosted Embedded check");
+}
+if (awaitCandidatePacks) {
+  assert.ok(!registry && harnessCheck === "embedded" && embeddedProtectedPipe && process.argv[2] === "candidate-input/packs" && !embeddedStage,
+    "Parallel candidate build requires the hosted Embedded pack handoff");
+}
 if ([embeddedStage, embeddedNext, embeddedEvidence, embeddedApproval, embeddedApprovalSha256].some(value => value !== undefined)) {
   assert.ok(embeddedStage && embeddedNext && embeddedEvidence && !registry && !corporate && !baseline && !directOnly && !sandboxBaseline,
     "Use --embedded-stage, --embedded-next-packs and --embedded-evidence together with local A packs");
@@ -41,21 +53,22 @@ if ([embeddedStage, embeddedNext, embeddedEvidence, embeddedApproval, embeddedAp
 if (directSuite !== undefined) {
   assert.ok(directOnly && !registry && !corporate && ["harness", "standalone"].includes(directSuite), "Invalid installed Direct suite");
 }
+function findCandidatePacks(packs) {
+  const files = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
+  const embedded = embeddedStage !== undefined || directSuite === "harness";
+  const goalPacks = files.filter(path => /[\\/]pi-better-goal-[^/\\]+\.tgz$/.test(path));
+  assert.ok(goalPacks.length <= 1, "Expected at most one exact candidate Goal archive");
+  assert.equal(files.length, directSuite === "standalone" ? 3 : 4 + (embedded ? goalPacks.length : 0));
+  if (sandboxBaseline || corporate) {
+    for (const file of files) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
+  }
+  return files;
+}
 let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
   candidates = ["pi-better-harness@" + process.argv[3]];
-} else {
-  const packs = resolve(process.argv[2]);
-  candidates = readdirSync(packs).filter(name => name.endsWith(".tgz")).map(name => join(packs, name));
-  const embedded = embeddedStage !== undefined || directSuite === "harness";
-  const goalPacks = candidates.filter(path => /[\\/]pi-better-goal-[^/\\]+\.tgz$/.test(path));
-  assert.ok(goalPacks.length <= 1, "Expected at most one exact candidate Goal archive");
-  assert.equal(candidates.length, directSuite === "standalone" ? 3 : 4 + (embedded ? goalPacks.length : 0));
-  if (sandboxBaseline || corporate) {
-    for (const file of candidates) console.log("Candidate SHA-256", createHash("sha256").update(readFileSync(file)).digest("hex"), file);
-  }
-}
+} else if (!awaitCandidatePacks) candidates = findCandidatePacks(resolve(process.argv[2]));
 const ancestor = corporate ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
 const approvedCache = corporate ? readFileSync("corporate-cache.txt", "utf8") : undefined;
@@ -291,9 +304,9 @@ function privateEmbeddedEvidence(name) {
   `], { env: { ...process.env, PI_EMBEDDED_EVIDENCE: path, PI_EMBEDDED_SID: sid }, windowsHide: true, timeout: 10000 });
   return path;
 }
-async function verifyEmbedded(directory, scenario) {
+async function verifyEmbedded(directory, scenario, sdkInstallMs) {
   const { embeddedInvocation } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
-  const { stage, hosted, launcherMs } = embeddedInvocation({ scenario, nextPacks: embeddedNext, evidence: embeddedEvidence,
+  const { stage, hosted, launcherMs } = embeddedInvocation({ scenario, hostedCheck, nextPacks: embeddedNext, evidence: embeddedEvidence,
     approval: embeddedApproval, approvalSha256: embeddedApprovalSha256 });
   const tests = join(directory, "test");
   mkdirSync(tests);
@@ -312,19 +325,46 @@ async function verifyEmbedded(directory, scenario) {
   if (evidence) assert.ok(!existsSync(join(evidence, `${stage}.json`)), `Evidence already exists for ${stage}`);
   execFileSync(process.execPath, ["windows-runtime-generation.mjs", "--embedded-test", join(root, "embedded"), npm, ...candidates,
     ...(hosted ? [] : [`--stage=${stage}`, `--evidence=${evidence}`, `--next-packs=${resolve(embeddedNext)}`]),
+    ...(hostedCheck ? [`--hosted-check=${hostedCheck}`] : []),
     ...(embeddedProtectedPipe ? ["--protected-pipe"] : []),
     ...(embeddedStageSource !== undefined ? [`--stage-source=${resolve(embeddedStageSource)}`] : []),
     ...(embeddedStageSourceSha256 !== undefined ? [`--stage-source-sha256=${embeddedStageSourceSha256}`] : []),
     ...(embeddedAttempt !== undefined ? [`--attempt=${embeddedAttempt}`] : []),
     ...(embeddedApproval ? [`--approval=${resolve(embeddedApproval)}`, `--approval-sha256=${embeddedApprovalSha256}`] : [])], {
-    cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: launcherMs,
+    cwd: directory, env: { ...env, PI_TEST_EMBEDDED_SDK_INSTALL_MS: String(sdkInstallMs) }, stdio: "inherit", windowsHide: true, timeout: launcherMs,
   });
 }
+async function embeddedDiagnostic(layer, phase, error) {
+  try {
+    const { embeddedFailureKind, writeEmbeddedDiagnostic } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
+    writeEmbeddedDiagnostic(layer, phase, embeddedFailureKind(error), error);
+  } catch { /* Keep the original fixture failure if its diagnostic helper cannot load. */ }
+}
 async function runProductAcceptance() {
-  if (embeddedStage !== undefined) {
-    mkdirSync(install);
-    npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
-    await verifyEmbedded(install, embeddedStage);
+  // Both lifecycle fixtures install the exact candidate in their own Pi npm root.
+  if (embeddedStage !== undefined || harnessCheck === "generation" || harnessCheck === "embedded") {
+    let phase = "sdk-install";
+    try {
+      mkdirSync(install);
+      const start = performance.now();
+      npmRun(install, ["install", ...sdk, "tsx@4.22.3"]);
+      const sdkInstallMs = Math.round(performance.now() - start);
+      if (awaitCandidatePacks) {
+        phase = "candidate-handoff";
+        const { waitForCandidatePacks } = await import("./fixtures/windows-runtime-generation.mjs");
+        const directory = resolve(process.argv[2]);
+        await waitForCandidatePacks(directory);
+        candidates = findCandidatePacks(directory);
+      }
+      if (harnessCheck === "generation") verifyGeneration(install);
+      else {
+        phase = "embedded-launcher";
+        await verifyEmbedded(install, embeddedStage, sdkInstallMs);
+      }
+    } catch (error) {
+      if (embeddedProtectedPipe && harnessCheck !== "generation") await embeddedDiagnostic("fixture", phase, error);
+      throw error;
+    }
     return;
   }
   let installed;
@@ -372,7 +412,9 @@ async function runProductAcceptance() {
     });
     if (directSuite === "harness") {
       const failures = [];
-      for (const [check, verify] of [["runtime-doctor", verifyDoctor], ["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]]) {
+      const checks = [["runtime-doctor", verifyDoctor]];
+      if (harnessCheck === "all") checks.push(["runtime-generation", verifyGeneration], ["runtime-embedded", verifyEmbedded]);
+      for (const [check, verify] of checks) {
         console.log(JSON.stringify({ check, status: "started" }));
         try {
           await verify(install);
@@ -450,6 +492,13 @@ try {
   // The service releases its logs and SQLite handles after the idle timeout.
   for (const path of new Set([root, packages])) {
     try { record("ordinary-cleanup", () => rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 })); }
-    catch (error) { console.error("Installed-package cleanup failed", path, error); process.exitCode = 1; }
+    catch (error) {
+      if (embeddedProtectedPipe && (harnessCheck === "embedded" || embeddedStage !== undefined)) {
+        // The staged fixture module is outside both ordinary install directories.
+        await embeddedDiagnostic("cleanup", "ordinary-cleanup", error);
+      }
+      console.error("Installed-package cleanup failed", path, error);
+      process.exitCode = 1;
+    }
   }
 }

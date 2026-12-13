@@ -5,8 +5,9 @@ import { basename, dirname, relative, sep } from "node:path";
 import { isMainThread, type MessagePort } from "node:worker_threads";
 
 export interface SourceWatcher extends EventEmitter { ready: Promise<void>; close(): void }
-export type SourceWatch = (path: string, listener: (event: string, name?: string) => void, shareParent?: boolean) => SourceWatcher;
-export type WatchBackend = (path: string, changed: (name?: string) => void, failed: (error: Error) => void, shareParent?: boolean) => () => Promise<void>;
+type WatchMode = "shared-run" | "file";
+export type SourceWatch = (path: string, listener: (event: string, name?: string) => void, mode?: WatchMode) => SourceWatcher;
+export type WatchBackend = (path: string, changed: (name?: string) => void, failed: (error: Error) => void, mode?: WatchMode) => () => Promise<void>;
 
 type ChangeListener = (name?: string) => void;
 interface DarwinRunStream {
@@ -59,16 +60,17 @@ function watchDarwinRun(parent: string, root: string, changed: ChangeListener): 
   };
 }
 
-export const nativeWatch: WatchBackend = (path, changed, failed, shareParent) => {
+export const nativeWatch: WatchBackend = (path, changed, failed, mode) => {
   const root = realpathSync(path);
-  if (process.platform !== "darwin") {
+  if (process.platform !== "darwin" || mode === "file") {
     const watcher = watch(root, (_event, name) => changed(name ?? undefined));
-    watcher.on("error", failed);
-    return () => new Promise(resolve => { watcher.once("close", resolve); watcher.close(); });
+    let broken = false;
+    watcher.on("error", error => { broken = true; failed(error); });
+    return () => broken ? Promise.resolve() : new Promise(resolve => { watcher.once("close", resolve); watcher.close(); });
   }
   // Loaded only by the owner, never by an executor worker.
   if (!isMainThread) throw new Error("Darwin native source watches require the host transport");
-  if (shareParent && dirname(root) === realpathSync(dirname(path))) return watchDarwinRun(dirname(root), root, changed);
+  if (mode === "shared-run" && dirname(root) === realpathSync(dirname(path))) return watchDarwinRun(dirname(root), root, changed);
   const native = require("fsevents");
   return native.watch(root, (entry: string, flags: number) => {
     const name = relative(root, entry);
@@ -77,11 +79,11 @@ export const nativeWatch: WatchBackend = (path, changed, failed, shareParent) =>
   });
 };
 
-export const watchSource: SourceWatch = (path, listener, shareParent) => {
+export const watchSource: SourceWatch = (path, listener, mode) => {
   const watcher = new EventEmitter() as SourceWatcher;
   let closed = false;
   watcher.on("change", listener);
-  const stop = nativeWatch(path, name => { if (!closed) watcher.emit("change", "rename", name); }, error => { if (!closed) watcher.emit("error", error); }, shareParent);
+  const stop = nativeWatch(path, name => { if (!closed) watcher.emit("change", "rename", name); }, error => { if (!closed) watcher.emit("error", error); }, mode);
   watcher.ready = Promise.resolve();
   watcher.close = () => { if (!closed) { closed = true; void stop().then(() => watcher.emit("close"), error => watcher.emit("error", error)); } };
   return watcher;
@@ -121,7 +123,7 @@ export class HostSourceWatches {
           if (!value.live) return;
           send({ type: "source-watch-error", id, error: String(error).slice(0, 512) });
           void this.retire(key, value).catch(() => {});
-        }, message.shareParent === true); }
+        }, message.mode === "shared-run" || message.mode === "file" ? message.mode : undefined); }
         catch (error) { this.entries.delete(key); throw error; }
         send({ type: "source-watch-subscribed", id });
       } catch (error) { send({ type: "source-watch-subscribed", id, error: String(error).slice(0, 512) }); }
@@ -168,7 +170,7 @@ export function workerSourceWatch(port: MessagePort): SourceWatch {
       if (message.error) entry.watcher.emit("error", new Error(message.error)); else entry.watcher.emit("close");
     }
   });
-  return (path, listener, shareParent) => {
+  return (path, listener, mode) => {
     // Preserve synchronous missing-path semantics; the model owns ancestor selection.
     realpathSync(path);
     const id = ++counter, watcher = new EventEmitter() as SourceWatcher;
@@ -178,7 +180,7 @@ export function workerSourceWatch(port: MessagePort): SourceWatch {
     const entry = { watcher, resolve, reject, closed: false };
     entries.set(id, entry); watcher.on("change", listener);
     watcher.close = () => { if (!entry.closed) { entry.closed = true; port.postMessage({ type: "source-watch-unsubscribe", id }); } };
-    port.postMessage({ type: "source-watch-subscribe", id, path, shareParent });
+    port.postMessage({ type: "source-watch-subscribe", id, path, mode });
     return watcher;
   };
 }

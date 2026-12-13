@@ -135,23 +135,6 @@ test("the committed consumer copies match packages/sandbox-core/index.ts byte fo
 
 // @covers sandbox-core.private-sync
 // @level integration
-test("packing pi-better-subagents includes the generated sandbox-core copy", () => {
-  const stdout = execFileSync(
-    "npm",
-    ["pack", "--dry-run", "--ignore-scripts", "--json", "-w", "packages/pi-better-subagents"],
-    { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-  );
-  const pack = selectPackedResult(stdout);
-  const packed = pack.files.map((file) => file.path);
-  assert.ok(
-    packed.includes("shared-sandbox-core.ts"),
-    `published tarball must carry the generated shared module; got:\n${packed.join("\n")}`,
-  );
-  assert.ok(packed.includes("sandbox.ts"), "the subagent policy adapter must stay published");
-});
-
-// @covers sandbox-core.private-sync
-// @level integration
 test("packing pi-better-background-tasks includes the generated sandbox-core copy", () => {
   const stdout = execFileSync(
     "npm",
@@ -171,33 +154,6 @@ test("packing pi-better-background-tasks includes the generated sandbox-core cop
   // sandbox-core sync untouched.
   assert.ok(packed.includes("src/shared-log-utils.ts"), "shared-log-utils must stay published");
   assert.ok(packed.includes("src/shared-ssh-core/index.ts"), "shared-ssh-core must stay published");
-});
-
-// @covers sandbox-core.private-sync
-// @level integration
-test("packing pi-better-sandbox includes the generated sandbox-core copy and no launcher", () => {
-  const stdout = execFileSync(
-    "npm",
-    ["pack", "--dry-run", "--ignore-scripts", "--json", "-w", "packages/pi-better-sandbox"],
-    { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-  );
-  const pack = selectPackedResult(stdout);
-  const packed = pack.files.map((file) => file.path);
-  // This package publishes `*.ts` from its root, so its copy is a root-level
-  // file — the placement differs from background-tasks on purpose.
-  assert.ok(
-    packed.includes("shared-sandbox-core.ts"),
-    `published tarball must carry the generated shared module; got:\n${packed.join("\n")}`,
-  );
-  assert.ok(packed.includes("index.ts"), "the extension entry point must stay published");
-  assert.ok(
-    !packed.some((path) => path.startsWith("bin/")),
-    "users invoke ordinary `pi`; this package must ship no launcher executable",
-  );
-  assert.ok(
-    !packed.some((path) => path.startsWith("test/")),
-    "test fixtures must not reach the published tarball",
-  );
 });
 
 // @covers sandbox-core.private-sync

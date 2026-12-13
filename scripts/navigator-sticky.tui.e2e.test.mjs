@@ -38,6 +38,7 @@ const skip = spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0
       ? `extension is missing: ${missingExtension}`
       : false;
 const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+const startupTimeoutMs = 45_000;
 
 // Distinctive, markdown-safe tokens: the Todo text is the one content anchor
 // that has to survive both renderings (pinned widget and transcript entry).
@@ -75,35 +76,43 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
   writeFileSync(preferences, JSON.stringify({ tuiMode: "fullscreen", packages: [], quietStartup: true }));
   writeFileSync(fixture, fixtureExtension({ log, ready, steps: seedSteps }));
 
-  const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8" });
-  const screen = () => tmux("capture-pane", "-t", "test", "-p").replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+  const tmux = (...args) => execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8", timeout: 5_000 });
+  const capture = () => {
+    const [status, ...lines] = tmux("display-message", "-p", "-t", "test", "#{?pane_dead,Pi exited (status #{pane_dead_status}),}",
+      ";", "capture-pane", "-t", "test", "-p").split("\n");
+    return { status, pane: lines.join("\n").replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "") };
+  };
+  const screen = () => capture().pane;
   const send = (text) => tmux("send-keys", "-t", "test", "-l", text);
   const key = (name) => tmux("send-keys", "-t", "test", name);
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
   const wait = (predicate, what, timeoutMs = 20_000) => {
-    const deadline = Date.now() + timeoutMs;
-    let pane = "";
-    while (Date.now() < deadline) {
-      pane = screen();
+    const deadline = performance.now() + timeoutMs;
+    let frame;
+    do {
+      frame = capture();
+      const { status, pane } = frame;
+      if (status) break;
       if (predicate(pane)) return pane;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
-    }
-    throw new Error(`Timed out waiting for ${what}. Current screen:\n${pane}\nModel calls: ${existsSync(log) ? readFileSync(log, "utf8") : "none"}`);
+      Atomics.wait(sleeper, 0, 0, 50);
+    } while (performance.now() < deadline);
+    throw new Error(`${frame.status || "Timed out"} waiting for ${what}. Current screen:\n${frame.pane}\nModel calls: ${existsSync(log) ? readFileSync(log, "utf8") : "none"}`);
   };
   const settlesWithin = (predicate, timeoutMs) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (predicate(screen())) return true;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+      Atomics.wait(sleeper, 0, 0, 30);
     }
     return false;
   };
   /** Type a command, then submit it once the editor owns the text (a reload can swallow the first Enter). */
   const command = (text) => {
     send(text);
-    wait((pane) => editorText(pane).includes(text), `the command line "${text}" to be typed`);
+    wait((pane) => editorText(pane)?.trim() === text, `the command line "${text}" to be typed`);
     for (let attempt = 0; attempt < 3; attempt++) {
       key("Enter");
-      if (settlesWithin((pane) => !editorText(pane).includes(text), 1_500)) return;
+      if (settlesWithin((pane) => editorText(pane)?.trim() !== text, 1_500)) return;
     }
     assert.fail(`the command "${text}" was typed but never ran:\n${screen()}`);
   };
@@ -138,10 +147,10 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
   const reload = (trigger = "/reload", below) => {
     rmSync(ready, { force: true });
     command(trigger);
-    wait(() => existsSync(ready), "the reloaded session");
     // session_start runs before Pi finishes restoring its editor. Starting the
     // next custom UI before that restoration can dismiss it during reload.
     wait((pane) => {
+      if (!existsSync(ready) || editorText(pane)?.trim() !== "") return false;
       const status = rowsContaining(pane, reloadStatusLine);
       if (status.length === 0) return false;
       if (below === undefined) return true;
@@ -165,9 +174,10 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
       `--session-dir ${quote(join(dir, "sessions"))}`,
       "--name navigator-sticky-tui-e2e",
     ].join(" ");
-    tmux("new-session", "-d", "-s", "test", "-x", "120", "-y", "40", launch);
-    tmux("set-option", "-w", "-t", "test", "remain-on-exit", "on");
-    wait(() => existsSync(ready), "Pi to start the session");
+    tmux("start-server", ";", "set-option", "-gw", "remain-on-exit", "on", ";",
+      "new-session", "-d", "-s", "test", "-x", "120", "-y", "40", launch);
+    wait((pane) => existsSync(ready) && editorText(pane)?.trim() === "",
+      "Pi to start the session and render the editor", startupTimeoutMs);
     const owner = inspectDaemonOwner(serverDir);
     assert.equal(owner.status, "live", "fixture runtime must have a verified owner");
     assert.deepEqual(owner.owner, runtimeOwner, "session startup must reuse the prepared runtime");
@@ -228,7 +238,7 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
 
     assert.deepEqual(calls(), [], "the whole journey must not invoke the model");
   } finally {
-    spawnSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
+    spawnSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore", timeout: 5_000 });
   }
 });
 
@@ -274,7 +284,7 @@ function rowsContaining(pane, needle) {
 function editorText(pane) {
   const rows = pane.split("\n");
   const borders = rows.flatMap((line, index) => (/^─{20,}$/u.test(line) ? [index] : []));
-  if (borders.length < 2) return "";
+  if (borders.length < 2) return null;
   return rows.slice(borders[0] + 1, borders[1]).join("\n");
 }
 

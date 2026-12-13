@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { observeFixtureChild, stopFixtureChild } from './fixture-child.mjs';
 export async function decideRecipientSend(child, request, sendMessage) {
     try { await sendMessage(request.message, request.options, []); child.send({ type: 'send-decision', id: request.id }); }
     catch (error) { child.send({ type: 'send-decision', id: request.id, error: String(error) }); }
@@ -11,8 +12,7 @@ export async function sdkRecipient({ cwd, sessionId, sent, notes, sendMessage, b
     const directory = mkdtempSync(join(tmpdir(), 'sdk-recipient-'));
     const child = fork(new URL('./sdk-recipient-worker.mjs', import.meta.url), [], { execArgv: ['--import', 'tsx'],
         env: { ...process.env, ...(batchWindowMs === undefined ? {} : { PI_BETTER_CALLBACK_BATCH_MS: String(batchWindowMs) }), RECIPIENT_FIXTURE: JSON.stringify({ cwd, sessionId, directory, preflight: Boolean(sendMessage) }) }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-    let errors = '';
-    child.stderr.on('data', chunk => { errors += chunk; });
+    const observation = observeFixtureChild(child);
     child.on('message', message => {
         if (message.sendRequest) {
             const request = message.sendRequest;
@@ -22,8 +22,8 @@ export async function sdkRecipient({ cwd, sessionId, sent, notes, sendMessage, b
         if (message.notice) notes.push(message.notice);
     });
     const ready = new Promise(resolve => child.on('message', message => { if (message.ready) resolve(); }));
-    await Promise.race([ready, once(child, 'exit').then(() => { throw new Error(errors); })]);
-    let sequence = 0;
+    await Promise.race([ready, once(child, 'exit').then(() => { throw new Error(observation.stderr); })]);
+    let sequence = 0, stopping;
     async function request(type, value) {
         if (!child.connected) return;
         const id = ++sequence;
@@ -35,7 +35,7 @@ export async function sdkRecipient({ cwd, sessionId, sent, notes, sendMessage, b
         async diagnostics(id) {
             let timer;
             try { return await Promise.race([request('diagnostics', id), new Promise(resolve => {
-                timer = setTimeout(() => resolve({ unavailable: 'recipient diagnostics deadline', exitCode: child.exitCode, connected: child.connected, stderr: errors.slice(-2048) }), 1000);
+                timer = setTimeout(() => resolve({ unavailable: 'recipient diagnostics deadline', exitCode: child.exitCode, connected: child.connected, stderr: observation.stderr.slice(-2048) }), 1000);
             })]); } finally { clearTimeout(timer); }
         },
         rows: () => request('rows'), detail: id => request('detail', id), captureBranch: () => request('capture-branch'), branch: id => request('branch', id), busy: () => request('busy'), settle: () => request('settle'),
@@ -51,6 +51,6 @@ export async function sdkRecipient({ cwd, sessionId, sent, notes, sendMessage, b
             const done = new Promise(resolve => { const listener = message => { if (message.id === id) { child.off('message', listener); resolve(); } }; child.on('message', listener); });
             child.send({ id, type: 'failure', value }); await done;
         },
-        async close() { if (child.exitCode !== null || !child.connected) return; const exited = once(child, 'exit'); child.send({ type: 'stop' }); await exited; },
+        close() { return stopping ??= stopFixtureChild(child, { type: 'stop' }); },
     };
 }

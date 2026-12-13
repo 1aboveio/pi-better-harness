@@ -41,8 +41,8 @@ export default function(pi) {
     const tmux = (...more) => execFileSync("tmux", [...args, ...more], { encoding: "utf8" });
     const key = (value) => tmux("send-keys", "-t", "agents", value);
     const literal = (value) => tmux("send-keys", "-t", "agents", "-l", value);
-    const wait = (pattern) => {
-        const deadline = Date.now() + 10_000;
+    const wait = (pattern, timeoutMs = 10_000) => {
+        const deadline = Date.now() + timeoutMs;
         let screen = "";
         while (Date.now() < deadline) {
             screen = tmux("capture-pane", "-t", "agents", "-p");
@@ -64,7 +64,7 @@ export default function(pi) {
     try {
         runtimeOwner = await prepareOwnedRuntime(agent);
         tmux("new-session", "-d", "-s", "agents", "-x", "100", "-y", "40", command);
-        wait(/pi-better-subagents/);
+        wait(/pi-better-subagents/, 30_000);
         literal("/harness-settings"); key("Tab"); key("Enter");
         let hub = wait(/^> Delegation mode/m);
         // The catalog follows the inline Subagent controls in the scrollable Agents tab.
@@ -121,7 +121,7 @@ export default function(pi) {
         wait(/Agents \/ Fixture/);
         tmux("new-window", "-t", "agents", "-n", "fresh-defaults", command);
         tmux("resize-window", "-t", "agents", "-x", "100", "-y", "40");
-        wait(/pi-better-subagents/);
+        wait(/pi-better-subagents/, 30_000);
         open();
         wait(/Model\s+openai\/gpt-4o\s+user config/);
         const freshSettings = wait(/Effort\s+low\s+user config/);

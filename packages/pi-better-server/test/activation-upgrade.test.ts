@@ -169,6 +169,49 @@ test("explicit restart of an activated server keeps its build and completes unde
   assert.equal(readActivationJournal(env.serverDir)?.phase, "ready");
 });
 
+test("activate waits for coordinator release before reporting ready to restart", { timeout: 30_000 }, async t => {
+  const env = fixture(t);
+  const runtime = staged(env, "activation-release");
+  const live = gate(env, "activation-live"), ambiguous = gate(env, "activation-ambiguous");
+  env.vars.NODE_OPTIONS = `--import=${new URL("./fixtures/activation-release-race.mjs", import.meta.url).href}`;
+  const activation = run(env, runtime, activationArgs(runtime, env.agentDir, env.serverDir, "initial"));
+  void activation.result.catch(() => {});
+  const restart = () => restartLocalServer({ serverDir: env.serverDir, agentDir: env.agentDir });
+  try {
+    for (const [status, boundary] of [["live", live], ["ambiguous", ambiguous]] as const) {
+      await waitFor(`${status} coordinator during release`, boundary.started);
+      assert.equal(readActivationJournal(env.serverDir)?.phase, "ready");
+      assert.equal(inspectDaemonOwner(env.serverDir, "activation-owner").status, status);
+      const owner = inspectDaemonOwner(env.serverDir);
+      await assert.rejects(restart(), /A server upgrade is in progress/);
+      assert.deepEqual(inspectDaemonOwner(env.serverDir), owner);
+      const observer = await run(env, runtime, [...activationArgs(runtime, env.agentDir, env.serverDir, "observer"), "--timeout-ms", "100"]).result;
+      assert.equal(observer.status, "deferred", `${status} coordinator still owns the release boundary`);
+      assert.equal(activation.child.exitCode, null, "the activating CLI must keep waiting for release");
+      boundary.release();
+    }
+  } finally {
+    live.release();
+    ambiguous.release();
+    await activation.result.catch(() => {});
+  }
+  const initial = await activation.result;
+  assert.equal(initial.status, "ready", JSON.stringify(initial));
+  assert.equal(inspectDaemonOwner(env.serverDir, "activation-owner").status, "missing");
+  const guardian = inspectDaemonOwner(env.serverDir, "guardian-owner");
+  assert.equal(guardian.status, "live");
+  await restart();
+  const next = await DaemonClient.connect(initial.readiness.socketPath);
+  t.after(() => next.close());
+  const owner = inspectDaemonOwner(env.serverDir);
+  assert.ok(owner.status === "live");
+  assert.equal(next.server?.instanceId, owner.owner.token);
+  assert.notEqual(next.server?.instanceId, initial.readiness.hello.instanceId);
+  assert.equal(next.server?.build?.contentId, runtime.build.contentId);
+  assert.deepEqual(inspectDaemonOwner(env.serverDir, "guardian-owner"), guardian);
+  assert.equal(readActivationJournal(env.serverDir)?.operationId, "initial");
+});
+
 test("managed CLI retires a stale legacy activation after owner exit and preserves sessions", { timeout: 30_000 }, async t => {
   const env = fixture(t);
   const before = staged(env, "stale-legacy");

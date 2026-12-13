@@ -12,6 +12,25 @@ const sameWriter = (a: SharedSubagentOwner, b: SharedSubagentOwner) => a.instanc
 const attemptOrder = "printf('%04d', length(id)) || id";
 
 export function installSharedSubagentJournal(context: StoreContext) {
+    // Earlier journals can lack additive indexes. Check the complete catalog
+    // before acquiring the writer lock for the idempotent installation.
+    const missing = context.db.prepare(`
+        WITH required(type, name, tbl_name) AS (VALUES
+            ('table', 'shared_subagent_intents_v1', 'shared_subagent_intents_v1'),
+            ('table', 'shared_subagent_attempts_v1', 'shared_subagent_attempts_v1'),
+            ('table', 'shared_subagent_notifications_v1', 'shared_subagent_notifications_v1'),
+            ('table', 'shared_subagent_slots_v1', 'shared_subagent_slots_v1'),
+            ('index', 'shared_subagent_attempt_intent_v1', 'shared_subagent_attempts_v1'),
+            ('index', 'shared_subagent_attempt_page_v1', 'shared_subagent_attempts_v1'),
+            ('index', 'shared_subagent_unresolved_conversation_v1', 'shared_subagent_attempts_v1'),
+            ('index', 'shared_subagent_intent_key_v1', 'shared_subagent_intents_v1'),
+            ('index', 'shared_subagent_pending_notifications_v1', 'shared_subagent_notifications_v1'),
+            ('index', 'shared_subagent_unbound_v1', 'shared_subagent_slots_v1'))
+        SELECT 1 FROM required WHERE NOT EXISTS (
+            SELECT 1 FROM main.sqlite_schema AS actual
+            WHERE actual.type=required.type AND actual.name=required.name AND actual.tbl_name=required.tbl_name
+        ) LIMIT 1`).get();
+    if (!missing) return;
     context.transaction(() => context.db.exec(`
         CREATE TABLE IF NOT EXISTS shared_subagent_intents_v1 (
             owner TEXT NOT NULL, key TEXT NOT NULL, digest TEXT NOT NULL, writer TEXT NOT NULL, result TEXT,

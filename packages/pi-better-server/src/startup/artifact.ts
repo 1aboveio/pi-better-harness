@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync, gunzipSync } from "node:zlib";
 import type { ServerArtifact, ServerBuild, RuntimePlatform, StagedRuntime } from "./managed-types.ts";
-import { PINNED_NODE_VERSION, digest, nodeDistribution, stable, validateBuild, validatePayload, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
+import { PINNED_NODE_VERSION, digest, nodeDistribution, stable, validateBuild, validateFileTable, validatePayload, validateSourceFiles, validateSourceLock, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
 
 export const ownPackageDir = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -40,19 +40,27 @@ export function createServerArchiveParts(platforms: readonly RuntimePlatform[], 
   for (const name of ["format.ts", "installer.ts", "package.json", "package-lock.json"]) add(`scripts/private-runtime/${name}`);
   files.push({ path: "package.json", data: Buffer.from(stable({ name: metadata.name, version: metadata.version, type: "module" })).toString("base64") });
   files.sort((a, b) => a.path.localeCompare(b.path, "en"));
+  const canonicalFiles = stable(files);
   const commonIdentity = {
-    format: 1 as const, sourceDigest: digest(stable(files)), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
+    format: 1 as const, sourceDigest: digest(canonicalFiles), piSdkVersion: lock.packages[""].dependencies["@earendil-works/pi-coding-agent"],
     dependencyLockDigest: digest(stable(lock)), protocolVersion: 1, serverVersion: metadata.version,
     backgroundResultRecovery: 1 as const,
   };
+  let sourceValidated = false;
   const headers = platforms.flatMap(platform => nodeVersions.map(nodeVersion => {
     const identity = { ...commonIdentity, platform, nodeVersion, ...(nodeIntegrity ? { nodeIntegrity } : {}) };
     const build: ServerBuild = { ...identity, contentId: digest(stable(identity)) };
-    validatePayload({ format: 1, build, files });
+    if (!sourceValidated) validateFileTable(files);
+    validateBuild(build);
+    if (!sourceValidated) {
+      validateSourceFiles(files);
+      validateSourceLock(files, build);
+      sourceValidated = true;
+    }
     return { build, bytes: gzipMember(`{"build":${stable(build)}`) };
   }));
   // Concatenated gzip members decode to the existing format-1 payload.
-  const source = gzipMember(`,"files":${stable(files)},"format":1}`);
+  const source = gzipMember(`,"files":${canonicalFiles},"format":1}`);
   return { source, headers };
 }
 

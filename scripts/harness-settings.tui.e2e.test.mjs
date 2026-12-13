@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const installed = process.env.PI_HARNESS_SETTINGS_PACKAGE_DIR;
@@ -57,10 +58,10 @@ export default function(pi){
   const ansiScreen = () => tmux("capture-pane", "-t", "test", "-p", "-e");
   const send = text => tmux("send-keys", "-t", "test", "-l", text);
   const key = name => tmux("send-keys", "-t", "test", name);
-  const wait = predicate => {
+  const wait = (predicate, capture = screen) => {
     const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
-      const pane = screen();
+      const pane = capture();
       if (predicate(pane)) return pane;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
     }
@@ -140,10 +141,15 @@ export default function(pi){
     assert.equal(defaults.openaiNativeCompaction, false);
     assert.equal(defaults.openaiModelInstructionTemplate, undefined);
     select("Pin work panels");
-    wait(pane => /^> Pin work panels\s+On/m.test(pane) && pane.includes("Keeps the work panels above the editor"));
+    const pinSelected = /^> Pin work panels\s+On/m;
+    const pinHelp = "Keeps the work panels above the editor";
+    const pinHelpWide = `${pinHelp} as the conversation scrolls.`;
+    wait(pane => pinSelected.test(pane) && pane.includes(pinHelpWide));
+    // tmux can resize the pane before Pi reflows it. Wait for each painted width.
     tmux("resize-window", "-t", "test", "-x", "48", "-y", "28");
-    wait(pane => /^> Pin work panels\s+On/m.test(pane));
+    wait(pane => pinSelected.test(pane) && pane.includes(pinHelp) && !pane.includes(pinHelpWide));
     tmux("resize-window", "-t", "test", "-x", "100", "-y", "32");
+    wait(pane => pinSelected.test(pane) && pane.includes(pinHelpWide));
     select("Tool output");
     wait(pane => /^> Tool output\s+Compact/m.test(pane));
     key("Space");
@@ -162,19 +168,32 @@ export default function(pi){
     assert.match(folded, /^ {3}\u25b8 2 tool calls/m);
     if (mouseRouting) {
       const background = /\x1b\[(?:48;|4[0-7]m|10[0-7]m|7m)/;
-      const row = text => screen().split("\n").findIndex(line => line.includes(text));
-      const highlighted = text => background.test(ansiScreen().split("\n")[row(text)] ?? "");
-      const move = text => send(`\x1b[<35;5;${row(text) + 1}M`);
-      const click = text => { const y = row(text) + 1; send(`\x1b[<0;5;${y}M`); send(`\x1b[<0;5;${y}m`); };
-      assert.equal(highlighted("2 tool calls"), false);
-      wait(() => { move("2 tool calls"); return highlighted("2 tool calls"); });
+      const locate = (pane, text) => {
+        const lines = pane.split("\n");
+        const index = lines.findIndex(line => stripVTControlCharacters(line).includes(text));
+        if (index >= 0) return { y: index + 1, highlighted: background.test(lines[index]) };
+      };
+      const mouseY = text => {
+        const target = locate(ansiScreen(), text);
+        assert.ok(target, `Mouse target is visible: ${text}`);
+        return target.y;
+      };
+      const move = text => send(`\x1b[<35;5;${mouseY(text)}M`);
+      const click = text => {
+        const y = mouseY(text);
+        // Queue both reports together so Pi can dispatch one complete click.
+        send(`\x1b[<0;5;${y}M\x1b[<0;5;${y}m`);
+      };
+      assert.equal(locate(ansiScreen(), "2 tool calls")?.highlighted, false);
+      move("2 tool calls");
+      wait(pane => locate(pane, "2 tool calls")?.highlighted, ansiScreen);
       move("Settings journey answer");
-      wait(() => !highlighted("2 tool calls"));
+      wait(pane => locate(pane, "2 tool calls")?.highlighted === false, ansiScreen);
       click("2 tool calls");
       const open = wait(pane => pane.includes("fixture-first.txt") && pane.includes("fixture-second.txt"));
       assert.match(open, /^ {6}\u25a4 Read/m, "icons are centered in the three-column gutter");
       move("fixture-first.txt");
-      wait(() => highlighted("fixture-first.txt"));
+      wait(pane => locate(pane, "fixture-first.txt")?.highlighted, ansiScreen);
       click("fixture-first.txt");
       wait(pane => pane.includes("TOOL_DETAIL_SENTINEL fixture-first"));
       key("C-o");

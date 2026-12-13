@@ -7,11 +7,13 @@ import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSyn
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Socket } from "node:net";
+import type { Worker } from "node:worker_threads";
 import { BackgroundHistory } from "../src/runtime/background-history.ts";
 import { BackgroundObservation } from "../src/runtime/background.ts";
 import { WorkQueryExecutor } from "../src/runtime/query-executor.ts";
 import { WorkReadModel } from "../src/runtime/read-model.ts";
 import { workScope } from "../src/runtime/queries.ts";
+import { querySourceReady } from "./support/query-bootstrap.ts";
 const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
 const { writeMeta, taskDir } = await import(new URL("../../pi-better-background-tasks/src/registry.ts", import.meta.url).href);
 const { formatList } = await import(new URL("../../pi-better-background-tasks/src/output.ts", import.meta.url).href);
@@ -37,6 +39,9 @@ test("Background history queries observe work completed between shared active re
     }
   };
   try {
+    // Wait for inventory publication before the first history caller's deadline starts.
+    const worker = (executor as unknown as { worker: Worker }).worker;
+    await querySourceReady(worker, () => executor.observation());
     await read(); await delay(200);
     assert.equal((await read()).rows.length, 0);
     const owner = { kind: "parent-session", sessionId: "parent", workspace: realpathSync(root) };

@@ -225,14 +225,17 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
   const request = { ...options, serverDir, agentDir: realpathSync(absolutePath(options.agentDir, "agentDir")) };
   const { name, unreserve } = reserve(request);
   const installReservation = options.installed ? name : undefined;
-  // A live coordinator can be replacing a ready journal. Keep the installer
-  // reservation until that owner releases the slot and the build still matches.
-  const installSlotFree = () => !installReservation || inspectDaemonOwner(serverDir, LOCK).status !== "live";
+  // The worker publishes ready before releasing its claim. Restart still
+  // refuses during that interval, including a partially removed claim.
+  const coordinatorReleased = () => {
+    const { status } = inspectDaemonOwner(serverDir, LOCK);
+    return status === "missing" || status === "dead";
+  };
   const abort = () => unreserve();
   options.signal?.addEventListener("abort", abort, { once: true });
   try {
     checkAbort(options.signal);
-    const existing = readActivationJournal(serverDir);
+    let existing = readActivationJournal(serverDir);
     if (installReservation) {
       if (existing && existing.agentDir !== request.agentDir) { unreserve(); return conflict(existing); }
       if (existing?.phase === "recovery-required" && existing.desiredBuild.contentId !== request.runtime.build.contentId) {
@@ -251,14 +254,26 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
         || pending?.rollbackPermit !== undefined) unreserve();
       return outcome;
     }
+    const deadline = Date.now() + (options.timeoutMs ?? 15_000);
+    // Observe a matching ready journal as its worker finishes. Spawning a new
+    // worker here would introduce another claim for the same completed build.
+    while (existing?.phase === "ready" && existing.desiredBuild.contentId === options.runtime.build.contentId) {
+      if (coordinatorReleased()) {
+        const probe = await defaultActivationPorts.probe(serverDir);
+        checkAbort(options.signal);
+        if (!matches(probe, existing)) break;
+        if (coordinatorReleased()) { unreserve(); return result(existing); }
+      }
+      if (Date.now() >= deadline) {
+        unreserve();
+        return { status: "deferred", operationId: existing.operationId, reason: "Waiting for activation coordinator release" };
+      }
+      await delay(50, undefined, { signal: options.signal });
+      existing = readActivationJournal(serverDir);
+    }
     if (existing?.rollbackPermit !== undefined && !freshRollbackRequest(existing, request)) {
       unreserve();
       return result(existing);
-    }
-    if (existing?.phase === "ready" && existing.desiredBuild.contentId === options.runtime.build.contentId) {
-      const probe = await defaultActivationPorts.probe(serverDir);
-      checkAbort(options.signal);
-      if (matches(probe, existing) && installSlotFree()) { unreserve(); return result(existing); }
     }
     if (!installReservation && existing && !["ready", "staged"].includes(existing.phase) && !cancelledPreparation(existing) && existing.desiredBuild.contentId !== options.runtime.build.contentId) {
       unreserve();
@@ -268,7 +283,6 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
     const worker = spawnDetached(process.execPath, [fileURLToPath(new URL("../cli.ts", import.meta.url)), "activation-worker", "--agent", "pi",
       "--runtime", options.runtime.manifestPath, "--server-dir", serverDir, "--agent-dir", request.agentDir, "--operation-id", options.operationId, ...(installReservation ? ["--install-reservation", installReservation] : [])], serverDir);
     await new Promise<void>((resolve, reject) => { worker.once("spawn", resolve); worker.once("error", reject); });
-    const deadline = Date.now() + (options.timeoutMs ?? 15_000);
     while (Date.now() < deadline) {
       checkAbort(options.signal);
       const journal = readActivationJournal(serverDir);
@@ -300,8 +314,11 @@ export async function activateStagedRuntime(options: ActivateOptions): Promise<A
           const awaitingWorker = (journal.phase === "staged" || cancelledPreparation(journal)) && worker.exitCode === null && worker.signalCode === null;
           if ((journal.phase !== "ready" && !awaitingWorker) || !reservedAgainst(request, journal.operationId)) { unreserve(); return conflict(journal); }
         } else if (journal.phase === "ready") {
-          const probe = await defaultActivationPorts.probe(serverDir);
-          if (matches(probe, journal) && installSlotFree()) { unreserve(); return result(journal); }
+          if (coordinatorReleased()) {
+            const probe = await defaultActivationPorts.probe(serverDir);
+            checkAbort(options.signal);
+            if (matches(probe, journal) && coordinatorReleased()) { unreserve(); return result(journal); }
+          }
         } else if (journal.phase === "recovery-required" || (journal.reason && !(installReservation
           && journal.phase === "prepared" && currentInstall(request, installReservation) && worker.exitCode === null && worker.signalCode === null))) {
           if (journal.rollbackPermit !== undefined) unreserve();

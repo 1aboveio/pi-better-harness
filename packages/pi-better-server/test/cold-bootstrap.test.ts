@@ -24,14 +24,15 @@ class Mailbox extends EventEmitter {
   }
 }
 
-for (const admission of ["before-delay", "during-import"]) test(`actual cold fixture retains the expired query and cancel until RPC owns them: ${admission}`, async t => {
+for (const admission of ["before-listener", "held-at-gate", "during-import"]) test(`actual cold fixture retains the expired query and cancel until RPC owns them: ${admission}`, async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const mailbox = new Mailbox(), rpc: any[] = [];
+  const clock = new BigInt64Array(new SharedArrayBuffer(BigInt64Array.BYTES_PER_ELEMENT));
   let executor: WorkQueryExecutor;
   const worker = { postMessage(message: any) { mailbox.send(message); },
     terminate: async () => 0, unref() {} };
   const prototype = WorkQueryExecutor.prototype as any, startWorker = prototype.startWorker;
-  prototype.startWorker = () => worker;
+  prototype.startWorker = function () { this.heartbeat = clock; return worker; };
   try { executor = new WorkQueryExecutor("unused-injected-root", "cold", { timeoutMs: 400, watchdogMs: 2000 }); }
   finally { prototype.startWorker = startWorker; }
   (mailbox as any).postMessage = (message: any) => (executor as any).receive(message);
@@ -52,9 +53,10 @@ for (const admission of ["before-delay", "during-import"]) test(`actual cold fix
   const importing = new Promise<void>(resolve => { beginImport = resolve; });
   const releaseImport = new Promise<void>(resolve => { finishImport = resolve; });
   const load = async (path: string): Promise<any> => {
-    if (path === "node:worker_threads") return { parentPort: mailbox };
+    if (path === "node:worker_threads") return { parentPort: mailbox, workerData: { heartbeat: clock } };
+    if (path === "./bootstrap-heartbeat.mjs") return { bootstrapHeartbeat };
     assert.equal(path, "./cancellable-query-worker.mjs");
-    const stopHeartbeat = bootstrapHeartbeat(mailbox);
+    const stopHeartbeat = bootstrapHeartbeat(mailbox, clock);
     // Actual heartbeat ownership starts before the production RPC import settles.
     beginImport();
     await releaseImport;
@@ -67,15 +69,24 @@ for (const admission of ["before-delay", "during-import"]) test(`actual cold fix
     stopHeartbeat();
   };
   const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+  const expireSubscription = () => assert.rejects(client.handle({ type: "runtime_subscribe", scope: {} }),
+    /runtime-timeout: caller read deadline exceeded/);
+  const early = admission === "before-listener" ? expireSubscription() : undefined;
+  const releaseBootstrap = () => mailbox.send({ type: "release-bootstrap" });
   const bootstrap = new AsyncFunction("load", output)(load);
   try {
     await new Promise<void>(resolve => setImmediate(resolve));
-    if (admission === "during-import") { t.mock.timers.tick(600); await importing; }
-    const timedOut = assert.rejects(client.handle({ type: "runtime_subscribe", scope: {} }), /runtime-timeout: caller read deadline exceeded/);
+    const firstHeartbeat = Atomics.load(clock, 0);
+    assert.ok(firstHeartbeat > 0n, "the held gate must publish liveness before imports");
+    if (admission === "during-import") { releaseBootstrap(); await importing; }
+    const timedOut = early ?? expireSubscription();
     t.mock.timers.tick(400); await timedOut;
     assert.equal(executor.metrics().executor.callerTimeouts, 1);
     assert.equal(executor.observation().status, "rebuilding");
-    if (admission === "before-delay") { t.mock.timers.tick(200); await importing; }
+    if (admission !== "during-import") {
+      assert.ok(Atomics.load(clock, 0) > firstHeartbeat, "the bootstrap clock must advance while the caller waits");
+      releaseBootstrap(); await importing;
+    }
     finishImport(); await bootstrap;
     assert.deepEqual(rpc.map(message => message.type), ["query", "cancel"], "expired work must reach the installed RPC exactly once and in order");
     assert.equal(executor.observation().status, "rebuilding", "late expired reply cannot verify source coverage");
