@@ -31,10 +31,12 @@ test("npm postinstall detaches preparation, tolerates failure and leaves activat
   mkdirSync(dirname(hook), { recursive: true });
   mkdirSync(join(pkg, "dist"));
   copyFileSync(join(ownPackageDir, "scripts/postinstall.mjs"), hook);
-  const addon = join(pkg, "node_modules", "@koromix", "koffi-win32-x64", "index.node");
+  const addon = join(pkg, "node_modules", "@koromix", "koffi-win32-x64", "win32_x64", "koffi.node");
   if (process.platform === "win32") {
     mkdirSync(dirname(addon), { recursive: true });
-    copyFileSync(createRequire(import.meta.url).resolve("@koromix/koffi-win32-x64"), addon);
+    const require = createRequire(import.meta.url);
+    copyFileSync(require.resolve("@koromix/koffi-win32-x64"), join(dirname(dirname(addon)), "index.js"));
+    copyFileSync(require.resolve("@koromix/koffi-win32-x64/win32_x64/koffi.node"), addon);
   }
   const entered = join(agentDir, "preparing"), release = join(agentDir, "release"), done = join(agentDir, "done");
   writeFileSync(join(pkg, "dist/install.mjs"), `

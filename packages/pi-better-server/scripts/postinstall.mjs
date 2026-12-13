@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 // Windows keeps native modules locked until the loading process exits. Run
 // the bundled installer with its own addon so npm can replace the package.
 function prepareWindows(packageDir, agentDir) {
-  const binding = createRequire(import.meta.url).resolve("@koromix/koffi-win32-x64");
+  const binding = createRequire(import.meta.url).resolve("@koromix/koffi-win32-x64/win32_x64/koffi.node");
   const work = mkdtempSync(join(homedir(), ".pi-server-install-"));
   try {
     const addon = join(work, "node_modules", "@koromix", "koffi-win32-x64");
