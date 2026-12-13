@@ -42,7 +42,8 @@ export class BackgroundHistory {
   get revision() { return this.changes; }
   private parentChanges = new Map<string, number>();
   private unknownChange = 0;
-  private recentLegacy = new Map<string, string>();
+  private recentLegacy = new Map<string, { resource: string; signature: string; failure: string }>();
+  private nextLegacyProbe = 0;
   revisionFor(scope: WorkScope, durableWorkspace = scope.cwd) {
     if (scope.backgroundAll) return this.changes;
     const parent = scope.sessionId || `process:${scope.processId ?? -1}`;
@@ -154,10 +155,30 @@ export class BackgroundHistory {
     this.invalidateOperation("");
   }
 
-  reconcile() {
+  reconcile(checkRecent = false) {
     if (!this.activated || this.closed) return;
     const version = this.sourceVersion();
     if (version !== this.observedVersion) { this.observedVersion = version; this.invalidateLegacy(); }
+    if (checkRecent && process.platform === "darwin" && Date.now() >= this.nextLegacyProbe && this.queryStatus === "ready") {
+      this.nextLegacyProbe = Date.now() + 1000;
+      this.checkRecentLegacy();
+    }
+  }
+
+  // FSEvents can lag or coalesce an off-page edit. Share one bounded check
+  // across subscribers and send only changed IDs through the existing queue.
+  private checkRecentLegacy(resource?: string) {
+    for (const [id, row] of this.recentLegacy) {
+      if (resource !== undefined && row.resource !== resource) continue;
+      const path = join(tasksDir(), id);
+      this.metrics.inputStats += 3;
+      const signature = currentIdentity(join(path, "meta.json"));
+      const failure = digest([currentIdentity(join(path, "failures.jsonl")), currentIdentity(join(path, "failures.jsonl.observed"))]);
+      if (row.signature !== signature || row.failure !== failure) {
+        this.dirtyLegacy.add(id);
+        this.invalidateOperation("");
+      }
+    }
   }
 
   private startRefresh(version?: string) {
@@ -224,28 +245,17 @@ export class BackgroundHistory {
     // An explicit status check covers recently visited pages even when the
     // directory notification for a legacy incident has not arrived yet.
     if (!published && scope.cursor && !anchor && this.queryStatus === "ready") {
-      const previous = this.db.prepare("SELECT failure FROM background_history WHERE key = ?");
-      for (const [id, owner] of this.recentLegacy) {
-        if (owner !== resource) continue;
-        const row = previous.get(`l:${id}`);
-        if (!row) { this.recentLegacy.delete(id); continue; }
-        const path = join(tasksDir(), id, "failures.jsonl");
-        this.metrics.inputStats += 2;
-        if (row.failure !== digest([currentIdentity(path), currentIdentity(path + ".observed")])) {
-          this.dirtyLegacy.add(id);
-          this.invalidateOperation("");
-        }
-      }
+      this.checkRecentLegacy(resource);
     }
     const after = anchor ? " AND (started < ? OR (started = ? AND id < ?))" : "";
     const anchorArgs = anchor ? [anchor.time, anchor.time, anchor.id] : [];
     const before = anchor ? Number(this.db.prepare(`SELECT count(*) AS n FROM background_history WHERE ${where} AND (started > ? OR (started = ? AND id >= ?))`).get(...args, ...anchorArgs).n) : 0;
-    const selected = this.db.prepare(`SELECT key, id, payload, context FROM background_history WHERE ${where}${after} ORDER BY started DESC, id DESC LIMIT ?`)
+    const selected = this.db.prepare(`SELECT key, id, payload, context, failure FROM background_history WHERE ${where}${after} ORDER BY started DESC, id DESC LIMIT ?`)
       .all(...args, ...anchorArgs, (scope.limit ?? 10) + 1);
     if (!published) for (const row of selected) {
       if (row.key.startsWith("l:")) {
         this.recentLegacy.delete(row.id);
-        this.recentLegacy.set(row.id, resource);
+        this.recentLegacy.set(row.id, { resource, signature: row.context, failure: row.failure });
         if (this.recentLegacy.size > 32) this.recentLegacy.delete(this.recentLegacy.keys().next().value!);
       }
       if (row.key.startsWith("d:")) this.metrics.operationQueries++;
@@ -384,6 +394,11 @@ export class BackgroundHistory {
         const record = inspectMeta(id);
         if (record.found) save(key, record.meta, signature, failure, !record.meta);
       }
+      const recent = this.recentLegacy.get(id);
+      if (recent) {
+        if (!seen.has(key)) this.recentLegacy.delete(id);
+        else { recent.signature = signature; recent.failure = failure; }
+      }
       if (++batch % 128 === 0) await yieldTurn();
     }
     while (ownerBusy()) await delay(10);
@@ -393,6 +408,7 @@ export class BackgroundHistory {
         ...dirty.map(id => ({ key: `d:${id}` })), ...dirtyLegacy.map(id => ({ key: `l:${id}` }))];
     for (const row of removals) {
       const affected = row.key.startsWith("d:") ? baseline || dirty.includes(row.key.slice(2)) : legacy || dirtyLegacy.includes(row.key.slice(2));
+      if (affected && !seen.has(row.key) && row.key.startsWith("l:")) this.recentLegacy.delete(row.key.slice(2));
       if (affected && !seen.has(row.key) && previous.get(row.key)) { this.changes++; bump(previous.get(row.key), true, true); this.db.prepare("DELETE FROM background_history WHERE key = ?").run(row.key); }
     }
     this.version = version;
