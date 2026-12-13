@@ -35,6 +35,41 @@ export function workObservation() { return snapshot; }
 export function hasWorkObservationContext() { return context !== undefined; }
 export function workObservationStarted() { return Boolean(connecting || client || retry || snapshot); }
 export function workObservationFailure() { return snapshot?.reason ?? failure; }
+export function embeddedWorkObservation(embedded, read, changed) {
+    const current = generation;
+    const rows = new Map();
+    snapshot = { status: "rebuilding", rows: [], reason: "Waiting for Embedded subagent activity." };
+    const activity = runs => {
+        if (current !== generation)
+            return true;
+        const active = new Set(runs.map(run => run.id));
+        let updated = false;
+        for (const id of rows.keys())
+            if (!active.has(id)) {
+                rows.delete(id);
+                updated = true;
+            }
+        for (const { id, branchId } of runs) {
+            if (rows.has(id))
+                continue;
+            const row = read(id, branchId);
+            if (row) {
+                rows.set(id, row);
+                updated = true;
+            }
+        }
+        const ready = rows.size === runs.length;
+        if (!ready && snapshot.status === "rebuilding" && !updated)
+            return false;
+        snapshot = { status: ready ? "ready" : "rebuilding", rows: [...rows.values()], embedded,
+            activity: { active: rows.size }, observedAtLocal: Date.now() };
+        changed();
+        for (const notify of observationListeners)
+            notify();
+        return ready;
+    };
+    return activity;
+}
 function degraded(error) {
     failure = String(error);
     snapshot = { ...snapshot, status: "degraded", reason: failure, rows: snapshot?.rows ?? [] };
