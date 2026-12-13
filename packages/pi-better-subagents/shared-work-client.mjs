@@ -50,6 +50,8 @@ export class WorkClient {
     recoveryDelay = 100;
     scopeGeneration = 0;
     requestedGeneration = 0;
+    pendingSubscriptions = new Set();
+    initialSubscription;
     snapshotGeneration = 0;
 
     constructor(socketPath, agentDir, requiredCapabilities = []) {
@@ -115,6 +117,7 @@ export class WorkClient {
                         if (!this.closed && params.subscriptionGeneration > this.scopeGeneration) {
                             this.scopeGeneration = params.subscriptionGeneration;
                             this.scope = params.scope;
+                            this.initialSubscription = undefined;
                             clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined;
                             this.recoveryAgain = false; this.recoveryDelay = 100;
                         }
@@ -164,8 +167,9 @@ export class WorkClient {
         this.recoveryTimer.unref?.();
     }
     async recover() {
-        const generation = this.scopeGeneration;
         this.recoveryActive = true;
+        while (this.pendingSubscriptions.size) await Promise.allSettled(this.pendingSubscriptions);
+        const generation = this.scopeGeneration;
         let retry = false;
         try { await this.resync(); this.recoveryDelay = 100; }
         catch (error) {
@@ -185,10 +189,18 @@ export class WorkClient {
     }
     async subscribe(scope) {
         await this.ready;
-        const generation = ++this.requestedGeneration;
-        return this.request("runtime_subscribe", { scope, subscriptionGeneration: generation });
+        const params = { scope, subscriptionGeneration: ++this.requestedGeneration };
+        // Until the first receipt, a replacement read worker has no accepted scope to replay.
+        if (!this.scopeGeneration) this.initialSubscription = params;
+        const request = this.request("runtime_subscribe", params);
+        this.pendingSubscriptions.add(request);
+        try { return await request; }
+        finally { this.pendingSubscriptions.delete(request); }
     }
     async resync() {
+        // The server replaces its observer in wire order, even for an older generation.
+        while (this.pendingSubscriptions.size) await Promise.allSettled(this.pendingSubscriptions);
+        if (this.initialSubscription) return this.request("runtime_subscribe", this.initialSubscription);
         const generation = this.scopeGeneration;
         return this.request("runtime_subscribe", { scope: this.scope, subscriptionGeneration: generation,
             sinceSeq: this.snapshotGeneration === generation ? this.snapshot?.seq : undefined, instanceId: this.snapshot?.instanceId });

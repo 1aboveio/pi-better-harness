@@ -6,6 +6,28 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.75.1] - 2026-12-14
+
+- Keep Goal, Todo and the work navigator visible when an embedded subagent starts. Scrolling panels stay in the foreground conversation.
+- Restore task updates and completion notifications after a read worker fails during initial subscription or a session switch.
+
+## [pi-better-server@0.17.4] - 2026-12-14
+
+- Retry the initial subscription with its original scope. Wait for pending session switches before restoring the accepted subscription.
+- Keep embedded print sessions from taking over the foreground navigator.
+
+## [pi-better-subagents@0.45.4] - 2026-12-14
+
+- Keep foreground panels visible during embedded launches and restore updates for the correct session after a read worker restarts.
+
+## [pi-better-background-tasks@0.24.4] - 2026-12-14
+
+- Preserve the active task list and recover notifications for the selected session after a read worker restarts.
+
+## [pi-better-goal@0.19.2] - 2026-12-14
+
+- Keep the Goal panel attached to the foreground conversation when an embedded subagent starts.
+
 ## [pi-better-harness@0.75.0] - 2026-12-13
 
 - Share a versioned Server build across Pi sessions. Reuse prepared releases and precompile extension entrypoints before packing. Installation checks the artifacts and can compile missing local builds. (#1257)

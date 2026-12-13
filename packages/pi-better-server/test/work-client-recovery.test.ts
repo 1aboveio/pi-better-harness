@@ -85,6 +85,54 @@ test(`${name} client retries a replacement subscription after a startup deadline
 });
 }
 
+test('worker recovery retries the initial scope when its first receipt failed', async () => {
+  const f = fixture();
+  try {
+    const scope = { sessionId: 'A', background: true };
+    const first = f.client.subscribe(scope);
+    await until(() => f.requests.length === 2);
+    f.reply(f.requests[1], undefined, 'runtime-unhealthy: worker exited');
+    await assert.rejects(first, /worker exited/);
+    f.event();
+    await until(() => f.requests.length === 3);
+    const retry = f.requests[2];
+    assert.deepEqual(retry.scope, scope);
+    assert.equal(retry.subscriptionGeneration, f.requests[1].subscriptionGeneration);
+    f.reply(retry, snapshot('new'));
+    f.publish({ ...snapshot('new'), seq: 2, rows: ['A updated'] }, retry.subscriptionGeneration);
+    assert.deepEqual(f.client.snapshot?.rows, ['A updated']);
+  } finally { f.client.close(); }
+});
+
+for (const accepted of [true, false]) {
+  test(`recovery waits for a pending switch that is ${accepted ? 'accepted' : 'rejected'}`, async () => {
+    const f = fixture();
+    try {
+      const first = f.client.subscribe({ sessionId: 'A' });
+      await until(() => f.requests.length === 2);
+      f.reply(f.requests[1], snapshot('same'));
+      await first;
+      const second = f.client.subscribe({ sessionId: 'B' });
+      await until(() => f.requests.length === 3);
+      f.event();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      const beforeReceipt = f.requests.map(r => r.scope?.sessionId).slice(1);
+      f.reply(f.requests[2], snapshot('same'), accepted ? undefined : 'Invalid scope');
+      if (accepted) await second;
+      else await assert.rejects(second, /Invalid scope/);
+      assert.deepEqual(beforeReceipt, ['A', 'B']);
+      await until(() => f.requests.length === 4);
+      const retry = f.requests[3];
+      const expected = accepted ? 'B' : 'A';
+      assert.equal(retry.scope.sessionId, expected);
+      assert.equal(retry.subscriptionGeneration, f.requests[accepted ? 2 : 1].subscriptionGeneration);
+      f.reply(retry, snapshot('same'));
+      f.publish({ ...snapshot('same'), seq: 2, rows: [expected] }, retry.subscriptionGeneration);
+      assert.deepEqual(f.client.snapshot?.rows, [expected]);
+    } finally { f.client.close(); }
+  });
+}
+
 test('switching sessions accepts its older snapshot and fences late responses and events', async () => {
   const f = fixture();
   try {
