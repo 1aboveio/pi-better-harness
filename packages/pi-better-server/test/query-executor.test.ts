@@ -116,6 +116,25 @@ test("host-owned native streams survive forced read worker termination during ac
   }
 });
 
+test("CLI exit terminates the read worker before deferred watch cleanup", { timeout: 10000 }, async () => {
+  const f = await fixture();
+  let cleanup: (() => void) | undefined;
+  try {
+    const client = await f.client();
+    await ready(f, client);
+    const worker = f.worker;
+    const stopped = once(worker, "exit");
+    await f.executor.close(false, stop => { cleanup = stop; });
+    await stopped;
+    assert.equal(worker.threadId, -1);
+    assert.ok(f.executor.metrics().sourceSubscriptions.retiring > 0);
+    assert.ok(cleanup);
+    cleanup();
+    await f.executor.close();
+    assert.equal(f.executor.metrics().sourceSubscriptions.allocated, 0);
+  } finally { cleanup?.(); await f.close(); }
+});
+
 test("executor close retains delayed native stops within its existing bounded shutdown", { timeout: 10000 }, async () => {
   const f = await fixture();
   let release!: () => void;

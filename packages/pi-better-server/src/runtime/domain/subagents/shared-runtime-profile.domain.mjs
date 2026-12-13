@@ -59,7 +59,10 @@ class StartupProfile {
             this.embeddedFactory = factory;
     }
     embedded() { return this.embeddedHost; }
-    async stopEmbedded() { await this.pending; await this.embeddedHost?.stop(); }
+    async stopEmbedded(deferWatchCleanup) {
+        await this.pending;
+        await this.embeddedHost?.stop(deferWatchCleanup);
+    }
     start() {
         return this.pending ??= this.initialize().then(({ managed, backends, refusals }) => {
             if (managed.status === "unavailable")
