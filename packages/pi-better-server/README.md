@@ -13,7 +13,7 @@ Start or restart Pi to load the commands.
 
 ## Run
 
-`pi install` and `pi update` install the package without downloading Node or starting the daemon. The first managed request can download the pinned Node runtime if it is missing from the local cache. To prepare the runtime ahead of time or activate an upgrade explicitly, run `~/.pi/agent/npm/node_modules/.bin/pi-better-server-install` (adjust the prefix for a custom agent directory).
+`pi install` and `pi update` install the package without downloading Node or starting the daemon. The first managed request can download the pinned Node runtime if it is missing from the local cache. On Linux and macOS, keep `tar` and `gzip` on `PATH` in absolute directories outside `node_modules`. To prepare the runtime ahead of time or activate an upgrade explicitly, run `~/.pi/agent/npm/node_modules/.bin/pi-better-server-install` (adjust the prefix for a custom agent directory).
 
 The installer returns `ready` after verifying the live socket, or `deferred` while the activation worker waits for work to finish. If another upgrade is already running, the local installer queues the installed build. When that upgrade releases the daemon, the latest queued install proceeds automatically. An installed package version can therefore be newer than the serving version. The active build and upgrade phase are recorded in `server/active-runtime.json` and `server/activation.json` under the selected agent directory.
 

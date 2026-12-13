@@ -8,8 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
 import { createServerArtifact, decodeServerArtifact, ownPackageDir, readStagedRuntime } from "../src/startup/artifact.ts";
-import { digest, nodeDistribution, NODE_DISTRIBUTIONS, stable, BUNDLED_NODE_VERSIONS } from "../scripts/private-runtime/format.ts";
-import { selectLocalNodeVersion, stageLocalRuntime } from "../src/startup/stage-local.ts";
+import { digest, managedNodeDownload, nodeDistribution, NODE_DISTRIBUTIONS, stable, BUNDLED_NODE_VERSIONS } from "../scripts/private-runtime/format.ts";
+import { resolveNodeIntegrity, selectLocalNodeVersion, stageLocalRuntime } from "../src/startup/stage-local.ts";
 import { MAX_DOWNLOAD_BYTES, stageRuntime } from "../src/startup/install.ts";
 import type { RunRemote, RuntimePlatform } from "../src/startup/managed-types.ts";
 import { privateRuntimeNode } from "./private-runtime-node.ts";
@@ -438,7 +438,7 @@ function localNodeArchiveFixture(t: TestContext, npmScript?: string) {
   const executableSha256 = digest(readFileSync(join(source, distribution.nodePath)));
   renameSync(join(source, "node"), join(source, distribution.directory));
   const archive = join(source, "fixture.tar.gz");
-  execFileSync("/usr/bin/tar", ["-czf", archive, "-C", source, distribution.directory]);
+  execFileSync("tar", ["-czf", archive, "-C", source, distribution.directory]);
   const bytes = readFileSync(archive);
   const archiveSha256 = digest(bytes);
   const pins = NODE_DISTRIBUTIONS[platform];
@@ -530,6 +530,45 @@ test(`a failed local installer removes its private stage after ${stop}`, { skip:
   }
 });
 }
+
+test("local Node verification and extraction find tar and gzip on a nonstandard PATH", async t => {
+  const setup = localNodeArchiveFixture(t);
+  writeFileSync(setup.cache, setup.bytes);
+  const { platform } = setup.artifact.build;
+  const version = "24.22.3";
+  const paths = managedNodeDownload(platform, version);
+  const executable = join(setup.home, paths.executable);
+  mkdirSync(join(setup.home, paths.directory, "bin"), { recursive: true });
+  writeFileSync(executable, "fixture executable");
+  const archive = execFileSync("tar", ["-czf", "-", "-C", setup.home, paths.directory]);
+  const archiveSha256 = digest(archive);
+  t.mock.method(globalThis, "fetch", async (url: string | URL) => new Response(String(url) === paths.url
+    ? archive : `${archiveSha256}  ${paths.directory}.tar.gz\n`));
+
+  const bin = join(setup.home, "system tools");
+  const npmBin = join(setup.home, "node_modules/.bin");
+  mkdirSync(bin);
+  mkdirSync(npmBin, { recursive: true });
+  for (const tool of ["tar", "gzip"]) {
+    const path = execFileSync("/bin/sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).trim();
+    symlinkSync(path, join(bin, "system-" + tool));
+    writeFileSync(join(npmBin, tool), "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+  }
+  symlinkSync("system-gzip", join(bin, "gzip"));
+  writeFileSync(join(bin, "tar"), `#!/bin/sh
+    [ -z "$TAR_OPTIONS" ] && command -v gzip >/dev/null || exit 98
+    printf '%s\\n' "$1" >> "$0.log"
+    exec system-tar "$@"
+  `, { mode: 0o755 });
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = { ...env, PATH: `${npmBin}:${bin}`, TAR_OPTIONS: "--invalid-option" };
+  assert.deepEqual(await resolveNodeIntegrity(platform, version, setup.options), {
+    archiveSha256, executableSha256: digest("fixture executable"),
+  });
+  await stageLocalRuntime(setup.options);
+  assert.equal(readFileSync(join(bin, "tar.log"), "utf8"), "-xOf\n-xf\n");
+});
 
 test("local staging uses a verified pinned Node archive before network", async t => {
   const setup = localNodeArchiveFixture(t);
