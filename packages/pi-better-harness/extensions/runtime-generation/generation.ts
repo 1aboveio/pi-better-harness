@@ -86,7 +86,7 @@ function supports(values: string[] | undefined, value: string) {
 }
 
 /** npm writes its hidden lock after reification. Reject a stable but unfinished tree too. */
-function* inspectInstalledTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: string): Generator<ContentEntry, { fingerprint: string; bytes: number }> {
+function* inspectInstalledTree(npm: string, checkWindowsPath?: CheckWindowsPath, copy?: string, links?: string[]): Generator<ContentEntry, { fingerprint: string; bytes: number }> {
   const root = join(copy ?? npm, "node_modules");
   const publicLock = readLock(join(npm, "package-lock.json"), checkWindowsPath);
   const hiddenLock = readLock(join(root, ".package-lock.json"), checkWindowsPath);
@@ -137,10 +137,12 @@ function* inspectInstalledTree(npm: string, checkWindowsPath?: CheckWindowsPath,
         throw new Error(`Runtime dependency escapes the npm tree at ${path}`);
       }
       if (layout !== "files") throw new Error(`Unsupported linked npm path ${path}`);
+      links?.push(relative(root, path));
       hash.update(target);
     } else if (stat.isDirectory()) {
       if (checkWindowsPath) yield { path, stamp: JSON.stringify([key, "directory"]), stat };
       for (const name of readdirSync(path).sort()) {
+        if (path === root && name === ".pi") continue;
         let child: typeof layout = "files";
         if (layout === "modules") {
           if (name.startsWith(".") && name !== ".bin" && name !== ".package-lock.json") throw new Error(`Unexpected npm entry ${join(path, name)}`);
@@ -160,8 +162,8 @@ function* inspectInstalledTree(npm: string, checkWindowsPath?: CheckWindowsPath,
   return { fingerprint: hash.digest("hex"), bytes };
 }
 
-function installedTree(npm: string) {
-  const result = inspectInstalledTree(npm).next();
+function installedTree(npm: string, links?: string[]) {
+  const result = inspectInstalledTree(npm, undefined, undefined, links).next();
   if (!result.done) throw new Error("Unexpected POSIX content read");
   return result.value;
 }
@@ -304,12 +306,18 @@ export function retainInstalledGeneration(agentPath: string, packagePath: string
   try {
     privateDirectory(npm, true);
     privateDirectory(installed, true);
-    const before = installedTree(npm);
+    const links: string[] = [];
+    const before = installedTree(npm, links);
     stage = mkdtempSync(join(state, `stage-${process.pid}-`));
     cpSync(installed, join(stage, "node_modules"), {
+      filter: path => path !== join(installed, ".pi"),
       recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true, mode: constants.COPYFILE_FICLONE,
     });
     if (before.fingerprint !== installedTree(npm).fingerprint) throw new Error("Installed runtime changed during retention");
+    const copied = join(stage, "node_modules");
+    for (const link of links) {
+      if (!within(copied, realpathSync(join(copied, link)))) throw new Error(`Runtime dependency escapes the retained npm tree at ${link}`);
+    }
     const lease = join(stage, "lease");
     execFileSync("/usr/bin/mkfifo", ["-m", "600", lease], { stdio: "ignore" });
     leaseFd = openSync(lease, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
@@ -351,7 +359,9 @@ export async function retainWindowsInstalledGeneration(agentPath: string, packag
           checkWindowsPrivateChild(published, true);
           // Create the lease before copying. Only this owner can select the copy.
           leaseFd = createWindowsGenerationLease(published);
-          cpSync(installed, join(published, "node_modules"), { recursive: true, force: false, errorOnExist: true });
+          cpSync(installed, join(published, "node_modules"), {
+            recursive: true, force: false, errorOnExist: true, filter: path => path !== join(installed, ".pi"),
+          });
           const snapshot = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, published);
           const after = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile);
           if (before.fingerprint !== after.fingerprint || before.contents !== after.contents || before.contents !== snapshot.contents) {
