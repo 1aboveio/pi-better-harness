@@ -42,7 +42,9 @@ function fixture() {
 test("region, TTL, approval and fixed per-subnet IP bound the allocation across independent starters", async () => {
   assert.equal(ttlMinutes(), 120);
   assert.equal(ttlMinutes("30m"), 30);
-  for (const invalid of ["29m", "121m", "0h", "1.5h"]) assert.throws(() => ttlMinutes(invalid));
+  assert.equal(ttlMinutes("8h"), 480);
+  assert.equal(ttlMinutes("480m"), 480);
+  for (const invalid of ["29m", "481m", "9h", "0h", "1.5h"]) assert.throws(() => ttlMinutes(invalid));
   for (const invalid of [{ region: "ap-beijing" }, { instanceType: "GPU.LARGE" }, { account: 123 }]) assert.throws(() => config({ ...c, ...invalid }));
   const requests = ["first", "second"].map(id => instanceRequest(c, subnet, { id, expires: "expiry" }));
   for (const r of requests) {

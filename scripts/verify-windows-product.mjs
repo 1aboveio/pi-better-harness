@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { createRequire } from "node:module";
 import { release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -476,6 +478,21 @@ async function candidateAttestation() {
   const { attestInstalledPackages } = await import("../packages/pi-better-server/test/support/installed-embedded-stages.mjs");
   return directory => attestInstalledPackages(directory, generation, integrity, { hidden: true, goalPermissionSha256 });
 }
+// A Windows process may still hold a file after the service has stopped.
+// Retry the tree with one shared budget and preserve the failing leaf path.
+async function removeInstallation(path) {
+  const deadline = performance.now() + 42_000;
+  for (;;) {
+    try {
+      await rm(path, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0 || !["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"].includes(error.code)) throw error;
+      await delay(Math.min(500, remaining));
+    }
+  }
+}
 try {
   await runProductAcceptance();
 } catch (error) {
@@ -484,7 +501,7 @@ try {
 } finally {
   // The service releases its logs and SQLite handles after the idle timeout.
   for (const path of new Set([root, packages])) {
-    try { record("ordinary-cleanup", () => rmSync(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 350 })); }
+    try { await record("ordinary-cleanup", () => removeInstallation(path)); }
     catch (error) {
       if (embeddedProtectedPipe && (harnessCheck === "embedded" || embeddedStage !== undefined)) {
         // The staged fixture module is outside both ordinary install directories.
