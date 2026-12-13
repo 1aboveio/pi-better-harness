@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { HostSourceWatches } from "../src/runtime/source-watch.ts";
+import { HostSourceWatches, watchSource } from "../src/runtime/source-watch.ts";
+import { EventEmitter } from "node:events";
 import { WorkReadModel } from "../src/runtime/read-model.ts";
-import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, renameSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -78,6 +79,40 @@ test("backend registration failure returns an error without consuming capacity",
   assert.equal(host.metrics().allocated, 0);
 });
 
+test("Darwin discovers a delayed first commit and rebinds replacements with directory events withheld", {
+  skip: process.platform !== "darwin", timeout: 10000,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "source-delayed-"));
+  const runs = join(root, "runs"), id = "sa_delayed", directory = join(runs, id), path = join(directory, "meta.json");
+  mkdirSync(runs);
+  const model = new WorkReadModel(root, "delayed", { baseDir: root, durableDir: join(root, "durable"), intervalMs: 60000,
+    watch: (path, listener, mode) => mode === "file" ? watchSource(path, listener, mode)
+      : Object.assign(new EventEmitter(), { ready: Promise.resolve(), close() {} }) });
+  const wait = async (seen: () => boolean) => {
+    const deadline = performance.now() + 1000;
+    while (!seen()) {
+      assert.ok(performance.now() < deadline, "missing discovery or publication");
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await model.reconcile();
+    let last: string | undefined;
+    model.onChange(() => { last = model.snapshot({}).rows[0]?.meta.name; });
+    mkdirSync(directory);
+    await wait(() => model.metrics.sourceWork.entity.batches === 1);
+    for (const name of ["first", "second", "third"]) {
+      writeFileSync(path + ".tmp", JSON.stringify({ id, cwd: root, status: "completed", startedAt: 1, name }));
+      renameSync(path + ".tmp", path);
+      await wait(() => last === name);
+    }
+    assert.equal(model.metrics.metadataReads, 3);
+    assert.equal(model.metrics.sourceWork.repair.paths, 0);
+    assert.equal(model.metrics.completedMetadataWatchers, 1);
+  } finally { await model.close(); rmSync(root, { recursive: true, force: true }); }
+  assert.equal(model.metrics.completedMetadataWatchers, 0);
+});
+
 test("Darwin raw run watches leave file descriptors available for Background admission", { skip: process.platform !== "darwin" }, async () => {
   const root = mkdtempSync(join(tmpdir(), "source-fd-budget-"));
   const baseline = readdirSync("/dev/fd").length;
@@ -91,6 +126,8 @@ test("Darwin raw run watches leave file descriptors available for Background adm
   try {
     await model.reconcile();
     assert.ok(model.metrics.sourceWatchers >= 48, "all run directories subscribed");
+    assert.equal(model.metrics.completedMetadataWatchers, 16);
+    assert.equal(model.metrics.activeMetadataWatchers, 0);
     const growth = readdirSync("/dev/fd").length - baseline;
     assert.ok(growth < 120, `48 run subscriptions consumed ${growth} file descriptors`);
     const id = "sa_fd_47";

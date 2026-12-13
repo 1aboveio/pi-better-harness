@@ -64,6 +64,8 @@ const { managedDomainPort } = await import("./managed-domain-port.mjs");
 const { default: betterSubagents } = await import("../index.ts");
 const {
     baseDir,
+    inspectRunMeta,
+    listRunRecords,
     listMetas,
     nextRunId,
     readMeta,
@@ -343,6 +345,19 @@ describe("durable native-session persistence", () => {
             switchVolatileRoot(VOLATILE_A);
             process.env.PATH = originalPath;
         }
+    });
+
+    it("keeps a reclaimed continuation visible after a declined callback patch", () => {
+        const id = nextRunId();
+        writeCompletedRecipeAttempt(id, { cwd: WORKSPACE, overrides: { operations: { resumeLaunchToken: "resumed" } } });
+        rmSync(runDir(id), { recursive: true, force: true });
+        const archived = readMeta(id);
+        assert.equal(archived.operations.resumeLaunchToken, "resumed");
+        assert.equal(writeMeta(archived, { patch: current =>
+            current.operations?.resumeLaunchToken ? undefined : { completionCallbackSuppressedAt: Date.now() } }), undefined);
+        assert.equal(existsSync(runDir(id)), false);
+        assert.equal(inspectRunMeta(id).kind, "ok");
+        assert.ok(listRunRecords().metas.some(meta => meta.id === id));
     });
 
     it("keeps an owned clone workspace for a persistent recipe, and refuses when history is explicitly deleted", () => {

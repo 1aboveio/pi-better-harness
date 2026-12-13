@@ -49,6 +49,7 @@ export class WorkClient {
     recoveryAgain = false;
     recoveryDelay = 100;
     scopeGeneration = 0;
+    requestedGeneration = 0;
     snapshotGeneration = 0;
 
     constructor(socketPath, agentDir, requiredCapabilities = []) {
@@ -109,8 +110,16 @@ export class WorkClient {
                 if (trace) trace.receivedAt = Date.now();
                 // Apply subscription receipts in wire order, including events in the same socket chunk.
                 try {
-                    if (type === "runtime_subscribe" && Number.isSafeInteger(params.subscriptionGeneration))
+                    if (type === "runtime_subscribe" && Number.isSafeInteger(params.subscriptionGeneration)) {
+                        // Keep the previous observer live until the server accepts its replacement.
+                        if (!this.closed && params.subscriptionGeneration > this.scopeGeneration) {
+                            this.scopeGeneration = params.subscriptionGeneration;
+                            this.scope = params.scope;
+                            clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined;
+                            this.recoveryAgain = false; this.recoveryDelay = 100;
+                        }
                         this.accept(value, undefined, params.subscriptionGeneration);
+                    }
                     resolve(value);
                 } catch (error) { reject(error); }
             }, reject: error => {
@@ -176,10 +185,7 @@ export class WorkClient {
     }
     async subscribe(scope) {
         await this.ready;
-        const generation = ++this.scopeGeneration;
-        clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined;
-        this.recoveryAgain = false; this.recoveryDelay = 100;
-        this.scope = scope;
+        const generation = ++this.requestedGeneration;
         return this.request("runtime_subscribe", { scope, subscriptionGeneration: generation });
     }
     async resync() {

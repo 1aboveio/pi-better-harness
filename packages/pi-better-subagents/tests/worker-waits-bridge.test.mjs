@@ -50,20 +50,22 @@ import {
 } from "./worker-waits-support.mjs";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
-test("standalone registration refuses a dependency-only host without assignment outcome capability", async () => {
+for (const missing of ["assignmentOutcomesVersion", "assignmentTaskOwnership"]) test(`standalone registration refuses a host without ${missing}`, async () => {
     const stack = await startStack();
     const bridge = createWorkerOperationsHost({ pi: stack.pi, childExtensionPath: join(packageRoot, "child-operations.ts"), rpc: { call: async (method, params) => {
         const reply = await stack.bridge.rpc.call(method, params);
         if (method !== "register-run") return reply;
-        const { assignmentOutcomesVersion: _unsupported, ...legacy } = reply;
+        const { [missing]: _unsupported, ...legacy } = reply;
         return legacy;
     } } });
     try {
         await bridge.start();
         const plan = defaultPlan();
         await assert.rejects(() => bridge.register({ runId: "unsupported-outcomes", conversationId: "unsupported-conversation", workspace: stack.workspace,
+            ...(missing === "assignmentTaskOwnership" ? { assignment: { assignmentId: "owned" } } : {}),
             authorityReference: "policy", policy: { version: 1, sandbox: null, tools: [], clean: false, deadlineAt: null, authorityReference: "policy", workspace: stack.workspace },
-            capabilities: plan.capabilities, tools: plan.tools, schemas: schemasFor(stack.pi, plan.tools), attemptId: "unsupported-outcomes", owner: { sessionId: "parent-session-1", workspace: stack.workspace, branchId: "branch-1", goalId: null } }), /durable assignment outcomes v1/);
+            capabilities: plan.capabilities, tools: plan.tools, schemas: schemasFor(stack.pi, plan.tools), attemptId: "unsupported-outcomes", owner: { sessionId: "parent-session-1", workspace: stack.workspace, branchId: "branch-1", goalId: null } }),
+            missing === "assignmentTaskOwnership" ? /assignment task ownership/ : /durable assignment outcomes v1/);
         assert.equal(bridge.getRun("unsupported-outcomes"), undefined);
     } finally { await bridge.close(); }
 });

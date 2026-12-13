@@ -8,11 +8,20 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { claimDaemonOwner, inspectDaemonOwner } from "../src/daemon-owner.ts";
-import { runtimeRoot } from "../src/runtime/root.ts";
+import { readRuntimeRegistration, runtimeRoot } from "../src/runtime/root.ts";
 import { createServerArtifact, ownPackageDir } from "../src/startup/artifact.ts";
 import type { RuntimePlatform } from "../src/startup/managed-types.ts";
 
 const workspace = process.env.PI_RUNTIME_PACK_WORKSPACE ?? resolve(import.meta.dirname, "../../..");
+test("startup restores a cleared registered transport while inspection leaves it absent", t => {
+  const root = mkdtempSync(join(workspace, ".work", "root-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const original = runtimeRoot(join(root, "agent"), join(root, "s"));
+  rmSync(original.serverDir, { recursive: true });
+  assert.throws(() => readRuntimeRegistration(original.agentDir), { code: "ENOENT" });
+  assert.equal(existsSync(original.serverDir), false);
+  assert.deepEqual(runtimeRoot(original.agentDir, original.serverDir), original);
+});
 // jiti belongs to the selected host SDK, not the eval child's working directory.
 const hostRequire = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const hostJiti = pathToFileURL(hostRequire.resolve("jiti")).href;

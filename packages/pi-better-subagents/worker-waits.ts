@@ -980,10 +980,13 @@ export function createWorkerOperationsHost(options: WorkerOperationsHostOptions)
             owner,
             ...(registration.writerLeaseId ? { writerLeaseId: registration.writerLeaseId } : {}),
         }) : { assignmentOutcomesVersion: 1 };
-        if (registered.assignmentOutcomesVersion !== 1) {
+        const missingOwnership = supervised && registration.assignment !== undefined && registered.assignmentTaskOwnership !== true;
+        if (registered.assignmentOutcomesVersion !== 1 || missingOwnership) {
             runs.delete(registration.runId);
             try { await rpc.call("release-run", { runId: registration.runId, reason: "assignment outcome capability mismatch" }); } catch { /* preserve the capability refusal */ }
-            throw new WorkerOperationsRefusal("service-unavailable", "Background host does not support durable assignment outcomes v1; upgrade the standalone packages together.");
+            throw new WorkerOperationsRefusal("service-unavailable", missingOwnership
+                ? "Background host did not acknowledge assignment task ownership; upgrade the standalone packages together."
+                : "Background host does not support durable assignment outcomes v1; upgrade the standalone packages together.");
         }
 
         /**

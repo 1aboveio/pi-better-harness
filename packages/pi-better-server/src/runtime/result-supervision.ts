@@ -328,7 +328,7 @@ export class RuntimeResultSupervision {
     if (inspection.terminal) {
       if (inspection.status !== "lost" && inspection.result?.groupCleanup !== "unproven") return;
       const pgid = inspection.command?.pgid ?? inspection.command?.pid;
-      if (processGroupExitVerified(pgid, inspection.cleanup?.groupEmpty)) {
+      if (inspection.neverClaimed || processGroupExitVerified(pgid, inspection.cleanup?.groupEmpty)) {
         this.store.verifyAssignmentCleanup(operation.operationId, operation.launchToken, operation.terminalRevision);
         return;
       }

@@ -32,6 +32,7 @@ export interface ClientSnapshot {
 }
 
 export interface RemoteClientSessionOptions {
+  initialReconnectTimeoutMs?: number;
   onDisconnect?: () => void;
   onLocalCommand?: (text: string) => Promise<boolean>;
   localCommandCompletions?: (prefix: string) => ReturnType<typeof remoteArgumentCompletions> | Promise<ReturnType<typeof remoteArgumentCompletions>>;
@@ -505,7 +506,16 @@ export class RemoteClientSession {
   private readonly presentationSignal = new AbortController();
 
   static async connect(client: DaemonClient, sessionId: string, options: RemoteClientSessionOptions = {}): Promise<RemoteClientSession> {
-    return this.attach(client, sessionId, options);
+    const deadline = AbortSignal.timeout(options.initialReconnectTimeoutMs ?? 60_000);
+    const reconnect = options.reconnectAfterUpgrade;
+    let attached = false;
+    const session = await this.attach(client, sessionId, !reconnect ? options : {
+      ...options,
+      reconnectAfterUpgrade: (notice, signal, previous) =>
+        reconnect(notice, attached ? signal : AbortSignal.any([deadline, signal]), previous),
+    });
+    attached = true;
+    return session;
   }
 
   private static async attach(client: DaemonClient, sessionId: string, options: RemoteClientSessionOptions,

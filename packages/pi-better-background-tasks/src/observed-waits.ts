@@ -1339,7 +1339,9 @@ export class ObservedWaitHost {
         this.reconcileFollowerRunning();
         this.reconcileOwnerChanges();
       }
-      if (discovery?.cleanupPending) await this.reconcileAssignmentCleanup();
+      if (discovery?.cleanupPending || (role === "holder" && discovery?.anyCleanupPending)) {
+        await this.reconcileAssignmentCleanup(role === "holder");
+      }
       this.retryPendingTerminalCallbacks();
       await this.dispatchOutbox();
     } finally {
@@ -1347,20 +1349,27 @@ export class ObservedWaitHost {
     }
   }
 
-  private async reconcileAssignmentCleanup(): Promise<void> {
+  private async reconcileAssignmentCleanup(global = false): Promise<void> {
     const store = this.requireStore();
-    const [candidate] = store.listAssignmentCleanupOperations(1, this.assignmentCleanupCursor, this.hostId);
+    const [candidate] = store.listAssignmentCleanupOperations(1, this.assignmentCleanupCursor, global ? undefined : this.hostId);
     this.assignmentCleanupCursor = candidate?.operationId;
-    if (!candidate || candidate.resultManaged || this.supervisionAuthority(candidate) !== "self") return;
+    if (!candidate || candidate.resultManaged) return;
+    const authority = this.supervisionAuthority(candidate);
+    if (authority === "foreign") return;
     const { taskId, launchToken } = candidate;
     try {
       const inspection = this.supervisor.snapshot(taskId);
       const stop = readStopRequest(this.directory, taskId);
       if (inspection?.token !== launchToken || (stop && stop.token !== launchToken)) return;
+      if (authority === "replace") {
+        if (!global || !candidate.terminalRevision || !candidate.supervision?.hostId) return;
+        store.recordSupervision({ operationId: candidate.operationId, owner: candidate.owner,
+          expectedHostId: candidate.supervision.hostId, supervision: this.supervision() });
+      }
       if (inspection.terminal) {
         if (inspection.status !== "lost" && inspection.result?.groupCleanup !== "unproven") return;
         const pgid = inspection.command?.pgid ?? inspection.command?.pid;
-        if (processGroupExitVerified(pgid, inspection.cleanup?.groupEmpty)) {
+        if (inspection.neverClaimed || processGroupExitVerified(pgid, inspection.cleanup?.groupEmpty)) {
           store.verifyAssignmentCleanup(candidate.operationId, launchToken, candidate.terminalRevision);
           return;
         }
@@ -2857,7 +2866,8 @@ export class ObservedWaitHost {
       ...(typeof params.writerPid === "number" && params.writerPid > 0 ? { writerPid: params.writerPid } : {}),
       ...(typeof params.writerLeaseId === "string" ? { writerLeaseId: params.writerLeaseId } : {}),
     }));
-    return { runId, conversationId, workspace, attemptId, workerOperations: true, assignmentOutcomesVersion: 1 };
+    return { runId, conversationId, workspace, attemptId, workerOperations: true, assignmentOutcomesVersion: 1,
+      assignmentTaskOwnership: params.assignmentTaskOwnership === true };
   }
 
   private rpcReleaseRun(params: JsonRecord): JsonRecord {
