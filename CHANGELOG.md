@@ -22,10 +22,15 @@ All notable changes to this project are documented in this file. The format is b
 - Pin Harness to Goal 0.19.0 so npm replaces the older bundled Goal when updating an existing installation.
 - Install the exact Background Tasks and Subagents versions as npm dependencies of Harness. Harness still loads both extensions by default and keeps running sessions on their original runtime generation across updates.
 
+### Known limitations
+
+- On macOS, subscribers can take more than one second to discover a newly created run directory or show an edit to an already-completed run. With 4,416 archived runs and ten subscribers, two of five edits took 1.77 s and 2.50 s to appear.
+
 ## [pi-better-server@0.17.0] - 2026-12-13
 
 - Support scoped Supervisor investigations, recorded findings, and approved steering delivery.
 - Improve Pi 1.0 session activation and extension registration.
+- Known limitation on macOS: newly created run directories and edits to already-completed runs can take more than one second to appear in subscriptions.
 
 ## [pi-better-subagents@0.45.0] - 2026-12-13
 
