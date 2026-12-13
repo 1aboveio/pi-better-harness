@@ -1,9 +1,11 @@
 import { withHarnessCommands } from "../settings/commands.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { KeyId } from "@earendil-works/pi-tui";
 import { registerNavigatorToolStyle } from "pi-better-background-tasks/src/shared-navigator.ts";
 import { installMinimalOutputHook, loadToolPrototype, loadCompactionPrototype, loadCustomMessagePrototype, type MinimalOutputHook } from "./hook.ts";
 import type { SettingsControl } from "../settings/registry.ts";
 import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.ts";
+import { resolveHarnessShortcut } from "../shared-harness-shortcut.ts";
 
 const ENTRY = "pi-better-harness-tool-style";
 const LEGACY_ENTRY = "pi-better-harness-tool-output";
@@ -23,6 +25,7 @@ function minimalOutputExtension(pi: ExtensionAPI): void {
   let initialDefault: boolean | undefined;
   let legacyMotion: boolean | undefined;
   let navigator: ReturnType<typeof registerNavigatorToolStyle> | undefined;
+  let shortcutWarning: string | undefined;
 
   function defaultEnabled(): boolean {
     if (initialDefault !== undefined) return initialDefault;
@@ -109,6 +112,10 @@ function minimalOutputExtension(pi: ExtensionAPI): void {
   subscribe();
   register();
   pi.on("session_start", async (_event, ctx) => {
+    if (shortcutWarning) {
+      ctx.ui.notify(shortcutWarning, "warning");
+      shortcutWarning = undefined;
+    }
     initialDefault = undefined;
     if (ctx.mode === "tui") {
       try { legacyMotion = readEnabled("toolAnimation"); }
@@ -147,7 +154,10 @@ function minimalOutputExtension(pi: ExtensionAPI): void {
     legacyMotion = undefined;
   });
 
-  pi.registerShortcut?.("alt+t", {
+  // The UI is not up at load time; a bad value is reported on the first session start and Alt+T is kept.
+  const toolOutput = resolveHarnessShortcut("toolOutputShortcut", "alt+t");
+  if (toolOutput.error) shortcutWarning = toolOutput.error;
+  if (toolOutput.key) pi.registerShortcut?.(toolOutput.key as KeyId, {
     description: "Switch between Compact and Full tool output",
     handler: ctx => selectStyle(ctx),
   });

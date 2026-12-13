@@ -12,6 +12,11 @@ const failureObservationsSource = resolve(root, "packages/failure-observations/i
 const permissionBlockerSource = resolve(root, "packages/failure-observations/permission-blocker.ts");
 const callbackBatcherSource = resolve(root, "packages/callback-batcher/index.ts");
 const harnessSettingsSource = resolve(root, "packages/harness-settings/index.ts");
+const harnessShortcutSource = resolve(root, "packages/harness-settings/shortcut.ts");
+const harnessShortcutTargets = [
+  "packages/pi-better-goal/src/shared-harness-shortcut.ts",
+  "packages/pi-better-harness/extensions/shared-harness-shortcut.ts",
+];
 const executionPolicySource = resolve(root, "packages/pi-better-harness/extensions/execution-policy.ts");
 const executionPolicyTargets = [
   "packages/pi-better-subagents/shared-execution-policy.ts",
@@ -103,6 +108,11 @@ for (const target of worktreeContextTargets) {
 
 for (const target of harnessSettingsTargets) {
   writeFileAtomically(resolve(root, target), `// Generated from packages/harness-settings/index.ts. Do not edit directly.\n${readFileSync(harnessSettingsSource, "utf8")}`);
+}
+
+for (const target of harnessShortcutTargets) {
+  const code = readFileSync(harnessShortcutSource, "utf8").replaceAll('"./index.ts"', '"./shared-harness-settings.ts"');
+  writeFileAtomically(resolve(root, target), `// Generated from packages/harness-settings/shortcut.ts. Do not edit directly.\n${code}`);
 }
 
 for (const directory of ["pi-better-subagents", "pi-better-background-tasks/src", "pi-better-harness/extensions"]) {
