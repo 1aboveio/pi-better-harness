@@ -657,3 +657,34 @@ test("agent completion consults bound dynamic work and reuses the recorded objec
   assert.equal((await h.complete()).details.ok, true);
   assert.equal(h.goal()?.status, "complete");
 });
+
+test("evidence cannot complete a detached Goal with a required Todo", async t => {
+  const h = await fixture(t);
+  await h.update({ outcome: accepted });
+  await h.update({ todo: [{ step: "Verify checkout", status: "pending" }] });
+  await h.update({ newTask: true, outcome: { objective: "Refunds" },
+    todo: [{ step: "Verify refunds", status: "pending" }] });
+  await h.emit("session_tree");
+  const result = await h.complete(accepted.doneWhen.map(criterion => ({ criterion, result: "Test passed" })));
+  assert.equal(result.details.ok, false);
+  assert.deepEqual(result.details.missing, []);
+  assert.deepEqual(result.details.openSteps, ["Verify checkout"]);
+  assert.equal(h.goal()?.status, "active");
+});
+
+test("switching tasks keeps the original Goal's latest acceptance criteria on the branch", async t => {
+  const h = await fixture(t);
+  await h.update({ outcome: accepted });
+  const doneWhen = ["Checkout succeeds", "Receipt arrives"];
+  await h.update({ outcome: { ...accepted, doneWhen } });
+  await h.update({ newTask: true, outcome: { objective: "Document refunds", doneWhen: ["Guide published"] },
+    todo: [{ step: "Publish guide", status: "pending" }] });
+  await h.emit("session_tree");
+  assert.deepEqual((await h.complete()).details.missing, doneWhen);
+  assert.deepEqual((await h.complete([{ criterion: "Guide published", result: "Published the guide" }])).details.missing, doneWhen);
+  assert.equal(h.goal()?.status, "active");
+  const evidence = doneWhen.map((criterion, i) => ({ criterion, result: ["Checkout test passed", "Test inbox received the receipt"][i]! }));
+  assert.equal((await h.complete(evidence)).details.ok, true);
+  assert.equal(h.outcome()?.objective, "Document refunds");
+  assert.equal(h.outcome()?.status, "active");
+});

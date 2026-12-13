@@ -53,7 +53,7 @@ describe("pi-better-ssh extension", () => {
     const harness = createHarness();
     sshExtension(harness.pi);
 
-    expect([...harness.tools.keys()]).toEqual(["remote_bash", "ssh_profile", "ssh_mux", "ssh_session"]);
+    expect([...harness.tools.keys()]).toEqual(["remote_bash", "ssh_profile", "ssh_mux", "ssh_session", "ssh_menu_session"]);
     expect(harness.tools.has("bash")).toBe(false);
     const tool = harness.tools.get("remote_bash")!;
     expect(tool.parameters?.required?.sort()).toEqual(["command"]);
@@ -384,10 +384,10 @@ describe("pi-better-ssh extension", () => {
         "--import", "tsx", "--input-type=module", "-e",
         `import extension from ${JSON.stringify(pathToFileURL(join(directory, "package", manifest.pi.extensions[0])).href)};
          const tools = [];
-         extension({ registerTool(tool) { tools.push(tool.name); }, on() {} });
+         extension({ registerTool(tool) { tools.push(tool.name); }, registerCommand(name) { tools.push("/" + name); }, on() {} });
          console.log(JSON.stringify(tools));`,
       ], { cwd: directory, encoding: "utf8" });
-      expect(JSON.parse(output)).toEqual(["remote_bash", "ssh_profile", "ssh_mux", "ssh_session"]);
+      expect(JSON.parse(output)).toEqual(["remote_bash", "ssh_profile", "ssh_mux", "ssh_session", "ssh_menu_session", "/ssh-login"]);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -437,6 +437,7 @@ function createHarness(sessionId = "session-216", entries: SessionEntry[] = []) 
     appendEntry(customType: string, data: unknown) {
       entries.push({ type: "custom", customType, data });
     },
+    registerCommand() {},
     registerTool(tool: RegisteredTool) {
       tools.set(tool.name, tool);
     },

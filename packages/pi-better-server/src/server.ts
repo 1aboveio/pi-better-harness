@@ -623,7 +623,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                 throw new Error("A server upgrade is in progress. Retry after it finishes.");
               }
               if (draining || inFlight !== 1 || launches?.busy || backgroundTools?.busy || cancellations?.busy
-                || resultSupervision?.busy || cleanupBlocksShutdown() || hasQueuedCleanup()) {
+                || resultSupervision?.busy || cleanupBlocksShutdown()) {
                 throw new Error("The server is finishing work. Retry when it is idle.");
               }
               checkStartupAdmission({ canonicalServerDir: serverDir, agentDir, build, intent: { kind: "ordinary" } });
@@ -918,17 +918,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
                   // HostedSession idleness does not cover detached accepted work.
                   // Unknown observation fails closed for an irreversible activation.
                   upgradeBlockers = initialBlockers ?? await observeUpgradeBlockers(request, transferable);
-                  if (cleanupBlocksShutdown() || hasQueuedCleanup()) upgradeBlockers.push({ kind: "assignment-cleanup", id: resultSupervision?.hostId });
+                  if (cleanupBlocksShutdown()) upgradeBlockers.push({ kind: "assignment-cleanup", id: resultSupervision?.hostId });
                   if (upgradeBlockers.length) throw new Error(`Waiting for runtime work: ${JSON.stringify(upgradeBlockers)}`);
                   if (launches?.cleaningRegistry) throw new Error("Waiting for subagent registry cleanup");
                   if (inFlight > 0 || resultSupervision?.busy || cancellations?.busy) throw new Error("Waiting for in-flight runtime admission");
                   // A separate process can admit work during the first read. Fence writers
                   // for the final authoritative check, releasing them on every busy pass.
+                  const cleanupRevision = controlStore.store.serverAssignmentCleanupRevision();
                   setUpgradeFence(instanceId!);
                   try {
                     upgradeBlockers = await observeUpgradeBlockers(request, transferable);
                     if (upgradeBlockers.length || inFlight > 0 || launches?.busy || backgroundTools?.busy
-                      || resultSupervision?.busy || cancellations?.busy || cleanupBlocksShutdown() || hasQueuedCleanup()) {
+                      || resultSupervision?.busy || cancellations?.busy || controlStore.store.serverAssignmentCleanupRevision() !== cleanupRevision || legacyController()) {
                       throw new Error("Waiting for work admitted during the upgrade check");
                     }
                     commitActivationStop(request, lease, () => { draining = true; upgradeCommitted = true; });

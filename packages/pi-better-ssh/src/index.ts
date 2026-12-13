@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { registerMenuSession } from "./menu-session.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_MAX_BYTES,
@@ -246,6 +248,43 @@ export function registerSshExtension(pi: ExtensionAPI, dependencies: RegisterSsh
 
 export default function sshExtension(pi: ExtensionAPI): void {
   registerSshExtension(pi, { runner: createProcessRemoteRunner() });
+  registerMenuSession(pi);
+  pi.registerCommand("ssh-login", {
+    description: "Open an interactive SSH login: /ssh-login [--window] HOST_ALIAS",
+    async handler(args, ctx) {
+      const match = /^(?:(--window)\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(args.trim());
+      const host = match?.[2];
+      if (!host) {
+        throw new Error("Usage: /ssh-login [--window] HOST_ALIAS");
+      }
+      if (ctx.mode !== "tui" || !process.stdin.isTTY || !process.stdout.isTTY) {
+        throw new Error("Interactive SSH login requires a local Pi terminal.");
+      }
+      if (match?.[1]) {
+        const pane = process.env.TMUX_PANE;
+        if (!process.env.TMUX || !pane || !/^%\d+$/.test(pane)) {
+          throw new Error("Start Pi inside tmux to use /ssh-login --window.");
+        }
+        const result = spawnSync("tmux", ["new-window", "-a", "-t", pane, "-n", `ssh-${host}`, "ssh", "-t", "--", host], { encoding: "utf8" });
+        if (result.error) throw result.error;
+        if (result.status !== 0) throw new Error(result.stderr.trim() || "tmux could not open the SSH window.");
+        return;
+      }
+      const status = await ctx.ui.custom<number | null>((tui, _theme, _keys, done) => {
+        tui.stop();
+        try {
+          const result = spawnSync("ssh", ["-t", "--", host], { stdio: "inherit" });
+          if (result.error) throw result.error;
+          done(result.status);
+        } finally {
+          tui.start();
+          tui.requestRender(true);
+        }
+        return { render: () => [], invalidate() {} };
+      });
+      ctx.ui.notify(status === 0 ? "SSH session closed." : `SSH ended (${status ?? "signal"}).`, status === 0 ? "info" : "warning");
+    },
+  });
 }
 
 function formatProfileList(aliases: string[], active: SshProfile | undefined): string {

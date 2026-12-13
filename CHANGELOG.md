@@ -6,6 +6,39 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.75.0] - 2026-12-13
+
+- Share a versioned Server build across Pi sessions. Reuse prepared releases and precompile extension entrypoints before packing. Installation checks the artifacts and can compile missing local builds. (#1257)
+- Keep the original Goal's required Todo steps, acceptance criteria and ledger checks after switching tasks.
+- Remove only registered components during uninstall, including Model Router from older installations.
+- Include SSH 0.3.0 with interactive login and bastion menu sessions.
+
+## [pi-better-server@0.17.3] - 2026-12-13
+
+- Prepare the shared runtime in the background after installation. npm can finish while preparation runs.
+- Keep unverified cleanup records for later recovery without blocking idle shutdown, restart or upgrade. Preserve subscriptions after a rejected switch and refuse restarts with legacy controllers attached.
+- Improve macOS change detection, recover missing socket directories and support tar in nonstandard locations.
+
+## [pi-better-subagents@0.45.3] - 2026-12-13
+
+- Ship a precompiled extension and use Server 0.17.3 with shared runtime builds.
+
+## [pi-better-background-tasks@0.24.3] - 2026-12-13
+
+- Ship a precompiled extension and use Server 0.17.3 with shared runtime builds.
+
+## [pi-better-goal@0.19.1] - 2026-12-13
+
+- Include a precompiled Goal entrypoint for Harness startup.
+
+## [pi-better-sandbox@0.16.1] - 2026-12-13
+
+- Include a precompiled Sandbox entrypoint for Harness startup.
+
+## [pi-better-ssh@0.3.0] - 2026-12-13
+
+- Add `/ssh-login` and `ssh_menu_session` for interactive access and bastion diagnostics. Keep existing `ssh_session` support and ship a precompiled entrypoint.
+
 ## [pi-better-harness@0.74.2] - 2026-12-13
 
 ### Fixed

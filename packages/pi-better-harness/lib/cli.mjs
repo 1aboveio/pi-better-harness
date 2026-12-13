@@ -25,6 +25,7 @@ export const componentPackages = [
 
 // Pi saves the install spec. Resolve the server and its clients as a tested set.
 const installVersions = {
+  "pi-better-ssh": dependencies["pi-better-ssh"],
   "pi-better-goal": dependencies["pi-better-goal"],
   [HARNESS_PACKAGE]: version,
   "pi-better-server": dependencies["pi-better-server"],
@@ -119,7 +120,7 @@ export function run(argv, options = {}) {
   let packages = [...componentPackages, HARNESS_PACKAGE];
   if (command === "uninstall") {
     try {
-      packages = registeredHarnessPackages(local, packages, options.settings);
+      packages = registeredHarnessPackages(local, [...componentPackages, "pi-better-model-router", HARNESS_PACKAGE], options.settings);
     } catch (error) {
       stderr.write(`Could not read the selected Pi registrations: ${error.message}\n`);
       return 1;
