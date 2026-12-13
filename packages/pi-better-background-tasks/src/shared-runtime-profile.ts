@@ -13,7 +13,8 @@ type Decision = Readonly<{ managed: Managed; backends: Readonly<Partial<Record<R
     refusals?: Readonly<Partial<Record<RuntimeComponent, RuntimeFailure>>> }>;
 type Participant = { client: URL; verifyState(): Promise<void> };
 export type EmbeddedHost = {
-    root: string; pid: number; instanceId: string; connect(onSupervisorWake?: (event: unknown) => void): EmbeddedConnection; stop(): Promise<void>;
+    root: string; pid: number; instanceId: string; connect(onSupervisorWake?: (event: unknown) => void): EmbeddedConnection;
+    stop(deferWatchCleanup?: (cleanup: () => void) => void): Promise<void>;
     hasBackgroundTask(taskId: string): boolean;
     serverVersion?: string;
     serverIdentity?: string;
@@ -94,7 +95,10 @@ class StartupProfile {
 
     embedded() { return this.embeddedHost; }
 
-    async stopEmbedded() { await this.pending; await this.embeddedHost?.stop(); }
+    async stopEmbedded(deferWatchCleanup?: (cleanup: () => void) => void) {
+        await this.pending;
+        await this.embeddedHost?.stop(deferWatchCleanup);
+    }
 
     start(): Promise<Decision> {
         return this.pending ??= this.initialize().then(({ managed, backends, refusals }) => {

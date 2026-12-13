@@ -93,6 +93,7 @@ interface Subscription { live: boolean; busy: boolean; names: Set<string | undef
 /** One executor owns native lifetimes even when its worker cannot run cleanup. */
 export class HostSourceWatches {
   private entries = new Map<string, Subscription>();
+  private exiting = false;
   private revoked = new Set<number>();
   private stopFailures = 0;
   private backend: WatchBackend;
@@ -101,6 +102,7 @@ export class HostSourceWatches {
   metrics() { return { allocated: this.entries.size, retiring: [...this.entries.values()].filter(value => !value.live).length, stopFailures: this.stopFailures }; }
   handle(generation: number, message: any, send: (value: any) => void) {
     if (!String(message.type).startsWith("source-watch-")) return false;
+    if (this.exiting) return true;
     const id = message.id, key = `${generation}:${id}`;
     if (!Number.isSafeInteger(id) || id < 1) return true;
     const entry = this.entries.get(key);
@@ -145,11 +147,25 @@ export class HostSourceWatches {
     entry.live = false;
     return entry.retiring ??= Promise.resolve().then(entry.stop).then(() => { this.entries.delete(key); }, error => { this.stopFailures++; throw error; });
   }
+  // Native FSEvents stops can block the main thread. Detach all callbacks
+  // synchronously, retaining the handles until exit or the fallback cleanup.
+  deferStopsForExit(defer: (cleanup: () => void) => void) {
+    if (this.exiting) return;
+    this.exiting = true;
+    const pending = [...this.entries].filter(([, entry]) => !entry.retiring);
+    for (const [, entry] of pending) entry.live = false;
+    if (pending.length) defer(() => {
+      for (const [key, entry] of pending) void this.retire(key, entry).catch(() => {});
+    });
+  }
   revoke(generation: number) {
     this.revoked.add(generation);
+    if (this.exiting) return Promise.resolve([]);
     return Promise.all([...this.entries].filter(([key]) => key.startsWith(`${generation}:`)).map(([key, entry]) => this.retire(key, entry)));
   }
-  close() { return Promise.all([...this.entries].map(([key, entry]) => this.retire(key, entry))); }
+  close() {
+    return Promise.all([...this.entries].map(([key, entry]) => this.exiting ? entry.retiring : this.retire(key, entry)));
+  }
 }
 
 export function workerSourceWatch(port: MessagePort): SourceWatch {

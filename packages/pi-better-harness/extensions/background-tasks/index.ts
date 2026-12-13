@@ -1,4 +1,5 @@
 import { loadExtension } from "../compiled.ts";
+import { quitWatchCleanup } from "../quit-cleanup.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
@@ -28,8 +29,8 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
         ordinarySubagents: true,
       });
     } });
-    pi.on("session_shutdown", async event => {
-      if (event.reason === "quit") await profile.stopEmbedded();
+    pi.on("session_shutdown", async (event, ctx) => {
+      if (event.reason === "quit") await profile.stopEmbedded(quitWatchCleanup(event.reason, ctx.hasUI));
     });
   }
   const specifier = "pi-better-background-tasks/src/index.ts";

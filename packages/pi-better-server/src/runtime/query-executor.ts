@@ -483,8 +483,9 @@ export class WorkQueryExecutor {
     this.worker.unref();
   }
 
-  async close(waitForWorkerExit = false) {
+  async close(waitForWorkerExit = false, deferWatchCleanup?: (cleanup: () => void) => void) {
     this.closed = true;
+    if (deferWatchCleanup) this.sourceWatches.deferStopsForExit(deferWatchCleanup);
     if (this.watchdog) clearInterval(this.watchdog);
     if (this.watchdogCheck) clearImmediate(this.watchdogCheck);
     if (this.recoveryTimer) { clearTimeout(this.recoveryTimer); this.recoveryTimer = undefined; }

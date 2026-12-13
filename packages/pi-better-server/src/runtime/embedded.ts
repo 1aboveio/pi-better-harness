@@ -433,7 +433,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
           .map(owner => ({ instanceId: owner.instance, pid: owner.pid, status: executionOwnerStatus(owner) }));
       } catch { return undefined; }
     },
-    mutationMetrics: () => mutationStoreMetrics(root), stop() {
+    mutationMetrics: () => mutationStoreMetrics(root), stop(deferWatchCleanup?: (cleanup: () => void) => void) {
     return stopping ??= Promise.resolve().then(async () => {
       clearTimeout(recoveryTimer);
       for (const current of clients) current.close();
@@ -445,7 +445,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         try { try { await subagents?.close(); } finally { await cancellation?.close(); } }
         finally {
           try { await supervision?.close(); }
-          finally { ports.delete(root); try { await (retiringReads ?? work?.close()); } finally { lease.release(); } }
+          finally { ports.delete(root); try { await (retiringReads ?? work?.close(false, deferWatchCleanup)); } finally { lease.release(); } }
         }
       }
     });
