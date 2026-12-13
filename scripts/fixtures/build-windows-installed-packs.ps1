@@ -10,7 +10,7 @@ $clock = [Diagnostics.Stopwatch]::StartNew()
 try {
     if ($ParallelEmbedded) {
         if ($Suite -ne 'harness') { throw 'Parallel Embedded packing requires the Harness suite.' }
-        npm.cmd ci --prefer-offline --no-audit --no-fund --include-workspace-root --workspace=pi-better-server --workspace=pi-better-subagents --workspace=pi-better-background-tasks --workspace=pi-better-goal --workspace=pi-better-harness
+        npm.cmd ci --prefer-offline --no-audit --no-fund --include-workspace-root --workspace=pi-better-server --workspace=pi-better-subagents --workspace=pi-better-background-tasks --workspace=pi-better-goal --workspace=pi-better-sandbox --workspace=pi-better-ssh --workspace=pi-better-harness
         if ($LASTEXITCODE -ne 0) { throw "Locked dependencies for Windows candidate packs failed (exit $LASTEXITCODE)." }
     }
     node scripts/sync-operation-coordinator.mjs
@@ -23,8 +23,8 @@ try {
     npm.cmd run pack:compact-background -- $output
     if ($LASTEXITCODE -ne 0) { throw "Background packing failed (exit $LASTEXITCODE)." }
     if ($Suite -eq 'harness') {
-        npm.cmd pack --quiet -w pi-better-goal -w pi-better-harness --pack-destination $output
-        if ($LASTEXITCODE -ne 0) { throw "Goal and Harness packing failed (exit $LASTEXITCODE)." }
+        npm.cmd pack --quiet -w pi-better-goal -w pi-better-sandbox -w pi-better-ssh -w pi-better-harness --pack-destination $output
+        if ($LASTEXITCODE -ne 0) { throw "Goal, Sandbox, SSH and Harness packing failed (exit $LASTEXITCODE)." }
     }
     if ($ParallelEmbedded) {
         # Publish the complete archive set with one same-volume rename.

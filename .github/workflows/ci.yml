@@ -64,7 +64,7 @@ jobs:
         run: |
           Write-Host "Package candidate and fixture revision: $env:GITHUB_SHA"
           New-Item -ItemType Directory -Path runtime-packs | Out-Null
-          npm.cmd pack --silent --pack-destination runtime-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-harness
+          npm.cmd pack --silent --pack-destination runtime-packs -w pi-better-server -w pi-better-subagents -w pi-better-background-tasks -w pi-better-goal -w pi-better-sandbox -w pi-better-ssh -w pi-better-harness
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\scripts\verify-windows-runtime-user.ps1 -Packs runtime-packs -Product -CorporateProfile
       - name: Verify packaged staging, concurrent reuse and cross-user IPC
@@ -380,7 +380,7 @@ jobs:
           # Keep the root build tools and the workspaces that produce this shard's packs.
           $workspaces = @('--workspace=pi-better-server', '--workspace=pi-better-subagents', '--workspace=pi-better-background-tasks')
           if ($env:SUITE -eq 'harness') {
-            $workspaces += '--workspace=pi-better-goal', '--workspace=pi-better-harness'
+            $workspaces += '--workspace=pi-better-goal', '--workspace=pi-better-sandbox', '--workspace=pi-better-ssh', '--workspace=pi-better-harness'
           }
           npm ci --prefer-offline --no-audit --no-fund --include-workspace-root @workspaces
 

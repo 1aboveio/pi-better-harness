@@ -82,11 +82,11 @@ TAT combines stdout and stderr. `exec` defaults to 300 seconds and accepts 1 thr
 
 ## Accept a Windows release candidate
 
-Use the same VM for the packaged runtime and the installed public tools. Start the session using the quote, budget and TTL above. From the candidate checkout, prepare the four release tarballs or use the four artifacts from the release build. `sync --packs` adds these exact files to the verified source snapshot under `runtime-packs/`.
+Use the same VM for the packaged runtime and the installed public tools. Start the session using the quote, budget and TTL above. From the candidate checkout, prepare the Harness tarball and its six pinned first-party dependencies, or use those artifacts from the release build. `sync --packs` adds these exact files to the verified source snapshot under `runtime-packs/`.
 
 ```sh
 mkdir -p .winvm/packs
-npm pack --silent --pack-destination "$PWD/.winvm/packs" -w pi-better-server -w pi-better-subagents -w pi-better-harness
+npm pack --silent --pack-destination "$PWD/.winvm/packs" -w pi-better-server -w pi-better-subagents -w pi-better-goal -w pi-better-sandbox -w pi-better-ssh -w pi-better-harness
 npm run pack:compact-background -- "$PWD/.winvm/packs"
 npm run winvm -- sync --packs .winvm/packs
 ```
@@ -99,7 +99,7 @@ Choose a new result directory for each attempt. From the operator checkout start
 npm run winvm -- exec --timeout 900 '& .\scripts\verify-windows-runtime-user.ps1 -ObservePipeIn "$env:PUBLIC\Pi VM acceptance\candidate-1\exchange"'
 ```
 
-On the signed-in Windows desktop, open **Windows PowerShell** (5.1) from Start and run the following command. This loads the built-in Windows modules used to hash the four tarballs.
+On the signed-in Windows desktop, open **Windows PowerShell** (5.1) from Start and run the following command. This loads the built-in Windows modules used to hash the tarballs.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\winvm-work\source\scripts\verify-windows-vm.ps1 -Results "$env:PUBLIC\Pi VM acceptance\candidate-1"
@@ -116,7 +116,7 @@ for file in environment.log service.log product.log result.txt; do
 done
 ```
 
-Record the candidate commit, four hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, collect each of the four published versions with `npm pack <name>@<version>` in a fresh directory and sync them with `--packs`. Repeat the peer and desktop commands with a fresh result directory, adding `-RegistryVersion <published Harness version>` to the desktop command. The service suite checks the published tarballs. The product suite installs Harness by version alongside its host SDK and lets npm resolve the product dependencies. Pull the four new logs.
+Record the candidate commit, package hashes, Windows version, desktop observations, test outcomes and verified cleanup in the PR or release issue. After publishing, collect the published Harness, Server, Subagents and Background Tasks versions with `npm pack <name>@<version>` in a fresh directory and sync them with `--packs`. Repeat the peer and desktop commands with a fresh result directory, adding `-RegistryVersion <published Harness version>` to the desktop command. The service suite checks the published tarballs. The product suite installs Harness by version alongside its host SDK and lets npm resolve the product dependencies. Pull the four new logs.
 
 After each acceptance session, run the following commands from the operator checkout and verify the reported cleanup.
 
@@ -129,7 +129,7 @@ npm run winvm -- status
 
 For changes to Windows sandbox admission or enforcement, use the existing Windows Server 2022 or 2025 x64 test scope. Request the operator's approval for the quote and TTL before allocating the CVM. Run the commands below as the existing limited `PiWinTest` user through `winvm exec`. No desktop sign-in is needed.
 
-Start from a clean candidate checkout. Record `git rev-parse HEAD`, the region, instance type and image, and the SHA-256 printed by sync. Use the four candidate tarballs prepared above, then run the installed-product check and pull its log, including when the check fails.
+Start from a clean candidate checkout. Record `git rev-parse HEAD`, the region, instance type and image, and the SHA-256 printed by sync. Use the candidate tarballs prepared above, then run the installed-product check and pull its log, including when the check fails.
 
 ```sh
 npm run winvm -- sync --packs .winvm/packs
