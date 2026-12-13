@@ -179,6 +179,8 @@ function mountHost(s) {
     }, { placement: "aboveEditor" });
 }
 function changeSticky(value, ctx) {
+    if (!isTui(ctx))
+        return;
     if (value !== "On" && value !== "Off")
         throw new Error("Sticky navigator expects On or Off.");
     const s = state();
@@ -199,15 +201,6 @@ export function initializeNavigatorPanels(pi) {
     const s = state();
     if (s.owners.has(pi))
         return;
-    s.pi = pi;
-    try {
-        s.sticky = parsePreference(readHarnessSetting("navigator")).sticky;
-    }
-    catch {
-        s.sticky = true;
-    }
-    if (!canScroll(pi))
-        s.sticky = true;
     if (canScroll(pi))
         pi.registerEntryRenderer(NAVIGATOR_ENTRY_TYPE, (entry) => {
             const data = entry.data;
@@ -230,10 +223,24 @@ export function initializeNavigatorPanels(pi) {
     owner.stop = pi.events?.on?.("harness-settings:request", register);
     register();
     pi.on("session_start", (_event, ctx) => {
+        if (!isTui(ctx))
+            return;
+        owner.ui = ctx.ui;
+        s.pi = pi;
+        try {
+            s.sticky = parsePreference(readHarnessSetting("navigator")).sticky;
+        }
+        catch {
+            s.sticky = true;
+        }
+        if (!canScroll(pi))
+            s.sticky = true;
         adoptContext(s, ctx);
         s.anchor = restoreAnchor(ctx);
     });
     pi.on("session_tree", (_event, ctx) => {
+        if (!isTui(ctx))
+            return;
         adoptContext(s, ctx);
         s.anchor = restoreAnchor(ctx);
         refreshNavigatorPanels(ctx);
@@ -241,8 +248,15 @@ export function initializeNavigatorPanels(pi) {
     pi.on("session_shutdown", () => {
         owner.stop?.();
         s.owners.delete(pi);
-        if (s.owners.size)
+        if (!owner.ui || owner.ui !== s.ui)
             return;
+        for (const peer of s.owners.values()) {
+            if (peer.ui !== s.ui)
+                continue;
+            if (s.pi === pi)
+                s.pi = peer.pi;
+            return;
+        }
         clearHost(s);
         s.panels.clear();
         s.anchor = undefined;
@@ -270,6 +284,8 @@ export function setNavigatorPanel(ctx, key, content, _options) {
     s.tui?.requestRender?.();
 }
 export function refreshNavigatorPanels(ctx) {
+    if (ctx && !isTui(ctx))
+        return;
     const s = state();
     if (ctx)
         adoptContext(s, ctx);

@@ -12,7 +12,7 @@ export type NavigatorPanelLayout = { availableRows(): number };
 export type NavigatorPanelFactory = (tui: TUI, theme: Theme, layout: NavigatorPanelLayout) => PanelComponent;
 type Panel = { factory: NavigatorPanelFactory; component?: PanelComponent | undefined };
 type Preference = { version: 1; sticky: boolean };
-type Owner = { pi: ExtensionAPI; stop?: (() => void) | undefined };
+type Owner = { pi: ExtensionAPI; ui?: ExtensionContext["ui"]; stop?: (() => void) | undefined };
 type State = {
   panels: Map<string, Panel>;
   owners: Map<ExtensionAPI, Owner>;
@@ -181,6 +181,7 @@ function mountHost(s: State): void {
   }, { placement: "aboveEditor" });
 }
 function changeSticky(value: string, ctx: ExtensionContext): void {
+  if (!isTui(ctx)) return;
   if (value !== "On" && value !== "Off") throw new Error("Sticky navigator expects On or Off.");
   const s = state();
   if (value === "Off" && !canScroll(s.pi)) {
@@ -198,10 +199,6 @@ function changeSticky(value: string, ctx: ExtensionContext): void {
 export function initializeNavigatorPanels(pi: ExtensionAPI): void {
   const s = state();
   if (s.owners.has(pi)) return;
-  s.pi = pi;
-  try { s.sticky = parsePreference(readHarnessSetting("navigator")).sticky; }
-  catch { s.sticky = true; }
-  if (!canScroll(pi)) s.sticky = true;
   if (canScroll(pi)) pi.registerEntryRenderer(NAVIGATOR_ENTRY_TYPE, (entry) => {
     const data = entry.data as { version?: number; anchor?: string } | undefined;
     if (data?.version !== 1 || !data.anchor) return undefined;
@@ -225,10 +222,18 @@ export function initializeNavigatorPanels(pi: ExtensionAPI): void {
   owner.stop = pi.events?.on?.("harness-settings:request", register);
   register();
   pi.on("session_start", (_event, ctx) => {
+    // Embedded subagents share this process but start their own print sessions.
+    if (!isTui(ctx)) return;
+    owner.ui = ctx.ui;
+    s.pi = pi;
+    try { s.sticky = parsePreference(readHarnessSetting("navigator")).sticky; }
+    catch { s.sticky = true; }
+    if (!canScroll(pi)) s.sticky = true;
     adoptContext(s, ctx);
     s.anchor = restoreAnchor(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
+    if (!isTui(ctx)) return;
     adoptContext(s, ctx);
     s.anchor = restoreAnchor(ctx);
     refreshNavigatorPanels(ctx);
@@ -236,7 +241,12 @@ export function initializeNavigatorPanels(pi: ExtensionAPI): void {
   pi.on("session_shutdown", () => {
     owner.stop?.();
     s.owners.delete(pi);
-    if (s.owners.size) return;
+    if (!owner.ui || owner.ui !== s.ui) return;
+    for (const peer of s.owners.values()) {
+      if (peer.ui !== s.ui) continue;
+      if (s.pi === pi) s.pi = peer.pi;
+      return;
+    }
     clearHost(s);
     s.panels.clear();
     s.anchor = undefined;
@@ -261,6 +271,7 @@ export function setNavigatorPanel(
   s.tui?.requestRender?.();
 }
 export function refreshNavigatorPanels(ctx?: ExtensionContext): void {
+  if (ctx && !isTui(ctx)) return;
   const s = state();
   if (ctx) adoptContext(s, ctx);
   mountHost(s);

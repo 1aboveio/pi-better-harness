@@ -39,6 +39,7 @@ function fixture(t: TestContext, sticky = true) {
     setWidget(key: string, content: any) { widgets.get(key)?.dispose(); widgets.set(key, content?.(tui, theme)); },
   } };
   initializeNavigatorPanels(pi);
+  for (const start of hooks.get("session_start") ?? []) start({}, ctx);
   const registry = createSettingsRegistry(pi);
   t.after(() => registry.dispose());
   const control = () => { registry.refresh(); return registry.controls().find(control => control.id === "navigator-sticky")!; };
@@ -63,6 +64,47 @@ test("all packages share one host, preserve native TUI access, and route pointer
   f.widget().handleMouse({ type: "click", button: "left", x: 1, y: 2, width: 80 });
   assert.deepEqual(clicks, ["work:0"]);
   assert.equal(existsSync(f.path), false, "initialization must not save defaults");
+});
+
+function embeddedSession() {
+  type Handler = (event: object, ctx: object) => void;
+  const hooks = new Map<string, Handler>();
+  const pi = {
+    on(name: string, fn: Handler) { hooks.set(name, fn); },
+    registerEntryRenderer() {},
+    appendEntry() {},
+  };
+  initializeNavigatorPanels(pi as any);
+  const ctx = { mode: "print", hasUI: false, ui: {}, sessionManager: { getBranch: () => [] } };
+  return (name: string) => hooks.get(name)!({}, ctx);
+}
+
+test("an embedded print session cannot replace or retain the foreground navigator", async t => {
+  const f = fixture(t);
+  for (const key of ["pi-better-goal", "pi-better-plan", "background-work-list"]) {
+    setNavigatorPanel(f.ctx, key, () => ({ render: () => [key], invalidate() {} }));
+  }
+  const host = f.widget();
+  const child = embeddedSession();
+  child("session_start");
+  assert.equal(f.widget(), host);
+  child("session_tree");
+  assert.deepEqual(f.widget().render(80), ["pi-better-goal", "pi-better-plan", "background-work-list"]);
+  await f.fire("session_shutdown");
+  assert.equal(f.widget(), undefined, "a running print session must not delay TUI teardown");
+  child("session_shutdown");
+});
+
+test("scrolling panels still write to the foreground branch after embedded startup", async t => {
+  const f = fixture(t, false);
+  const child = embeddedSession();
+  child("session_start");
+  setNavigatorPanel(f.ctx, "pi-better-plan", () => ({ render: () => ["todo"], invalidate() {} }));
+  assert.deepEqual(f.widget().render(80), []);
+  await Promise.resolve();
+  assert.equal(f.entries.length, 1);
+  child("session_shutdown");
+  assert.deepEqual(f.transcript().render(80), ["todo"]);
 });
 
 test("Off scrolls one live entry, preserves clicks and idle repaint, and On pins it again", async t => {
@@ -136,6 +178,7 @@ test("multiple owners deduplicate the setting and dispose the shared host after 
   const f = fixture(t);
   const peer = { ...f.pi };
   initializeNavigatorPanels(peer);
+  await f.fire("session_start");
   assert.equal(f.control().get(), "On", "identical shared contributions must not conflict");
   let disposed = 0;
   setNavigatorPanel(f.ctx, "pi-better-goal", () => ({ render: () => ["goal"], invalidate() {}, dispose() { disposed++; } }));
