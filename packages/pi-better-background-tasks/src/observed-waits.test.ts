@@ -1052,6 +1052,33 @@ describe("worker operation service", () => {
     };
   }
 
+  it("takes over terminal cleanup only after the original supervisor closes", async () => {
+    const root = workspace("assignment-departed");
+    const supervisor = fakeSupervisor(root, "lost");
+    const holder = startHost({ root, supervisor }).host;
+    await holder.reconcileNow();
+    const original = startHost({ root }).host;
+    const store = openStore({ path: join(root, "operations.sqlite") });
+    cleanups.push(() => store.close());
+    const owner = { kind: "worker-conversation" as const, sessionId: "worker", workspace: root };
+    const recipient = { kind: "parent-session" as const, sessionId: "parent", workspace: root };
+    const hostId = (original as unknown as { hostId: string }).hostId;
+    store.registerAssignment({ assignmentId: "ended", attemptId: "attempt", owner, recipient });
+    store.registerOperation({ operationId: "departed", taskId: supervisorTaskIdForToken("token"), launchToken: "token",
+      owner, assignmentAttemptId: "attempt", observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId } });
+    store.recordTerminalOutcome({ operationId: "departed", eventId: "lost", owner, outcome: "lost", reason: "lost runner" });
+    store.recordAssignmentOutcome({ assignmentId: "ended", owner, recipient, revision: 1, outcome: "succeeded",
+      reason: "done", processUncertain: true, waits: [], evidence: [] });
+    const inspect = supervisor.snapshot.bind(supervisor);
+    supervisor.snapshot = id => ({ ...inspect(id)!, neverClaimed: true });
+    await holder.reconcileNow();
+    expect(store.listAssignmentCleanupOperations(1)[0]?.supervision?.hostId).toBe(hostId);
+    original.close();
+    await until(holder, () => !store.listAssignmentCleanupOperations(1).length, 3000);
+    expect(store.getOperation("departed")?.supervision?.hostId).not.toBe(hostId);
+    expect(store.getOperation("departed")?.terminalOutcome).toBe("lost");
+  });
+
   it("stops assignment work on its live supervisor while another host holds discovery", async () => {
     const root = workspace("assignment-owner-follower");
     const holder = startHost({ root }).host;

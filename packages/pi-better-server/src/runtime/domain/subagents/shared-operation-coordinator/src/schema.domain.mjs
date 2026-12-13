@@ -56,7 +56,7 @@ function needsAssignmentCleanup(row) {
     return `(${row}.terminal_revision = 0 OR ${row}.terminal_outcome = 'lost' OR EXISTS (
         SELECT 1 FROM operation_evidence e WHERE e.operation_id = ${row}.operation_id
           AND e.terminal_revision = ${row}.terminal_revision AND e.kind = 'terminal-record'
-          AND e.summary LIKE '%groupCleanup=unproven%'))`;
+          AND (e.summary LIKE '%groupCleanup=unproven%' OR e.summary LIKE '%groupCleanup=taskkill%')))`;
 }
 const CLEANUP_FOR_ASSIGNMENT = `SELECT op.operation_id, op.supervision_host_id
     FROM assignment_attempts a JOIN operations op ON op.assignment_attempt_id = a.attempt_id
@@ -412,12 +412,13 @@ function ensureAssignmentCleanupSchema(ctx) {
     const hasPending = () => !!getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'assignment_cleanup_pending'");
     const needsWindowsGuard = () => process.platform === "win32" &&
         !getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'assignment_cleanup_windows_proof'");
-    if (hasPending() && !needsWindowsGuard())
+    const needsTreeProof = () => !getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'assignment_cleanup_terminal' AND sql LIKE '%groupCleanup=taskkill%'");
+    if (hasPending() && !needsWindowsGuard() && !needsTreeProof())
         return;
     ctx.transaction(() => {
         const createQueue = !hasPending();
         const installGuard = needsWindowsGuard();
-        if (!createQueue && !installGuard)
+        if (!createQueue && !installGuard && !needsTreeProof())
             return;
         if (createQueue) {
             ctx.db.exec(ASSIGNMENT_ATTEMPTS_DDL);
@@ -426,6 +427,12 @@ function ensureAssignmentCleanupSchema(ctx) {
             ctx.db.exec(ASSIGNMENT_CLEANUP_INDEX);
             for (const statement of PENDING_CLEANUP_DDL)
                 ctx.db.exec(statement);
+        }
+        else if (needsTreeProof()) {
+            for (const name of ["assignment_cleanup_enqueue", "assignment_cleanup_terminal"]) {
+                ctx.db.exec(`DROP TRIGGER IF EXISTS ${name}`);
+                ctx.db.exec(PENDING_CLEANUP_DDL.find(sql => sql.startsWith(`CREATE TRIGGER ${name} `)));
+            }
         }
         if (installGuard) {
             ctx.db.exec(WINDOWS_CLEANUP_PROOF_GUARD);

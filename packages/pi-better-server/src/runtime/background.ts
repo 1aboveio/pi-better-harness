@@ -103,7 +103,7 @@ export class BackgroundObservation {
   contentRevision(scope: WorkScope, fromRefresh: boolean): string {
     if (!this.ready || !scope.cwd) return JSON.stringify([this.status, this.reason]);
     const entry = this.legacyScope(scope, !fromRefresh);
-    if (scope.backgroundHistory) return JSON.stringify([entry.version, this.history?.revision,
+    if (scope.backgroundHistory) return JSON.stringify([entry.version, this.history?.revisionFor(scope, entry.durableWorkspace),
       this.historyStatus, this.historyReason, this.status, this.reason]);
     const legacy = fromRefresh || entry.workspaceIssue ? undefined : this.sourceRevision(scope);
     return JSON.stringify([entry.version, this.status, this.reason, legacy]);

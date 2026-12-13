@@ -459,8 +459,13 @@ class Supervisor implements LocalSupervisor {
     const paths = supervisorPaths(this.directory, taskId);
     const result = readTerminalRecord(this.directory, taskId).value;
     const lostRecord = readLostRecord(this.directory, taskId).value;
-    const claim = readClaimRecord(this.directory, taskId).value;
-    const command = readCommandRecord(this.directory, taskId).value;
+    const claimRead = readClaimRecord(this.directory, taskId);
+    const commandRead = readCommandRecord(this.directory, taskId);
+    const claim = claimRead.value;
+    const command = commandRead.value;
+    const neverClaimed = !result && lostRecord?.token === launch.token && lostRecord.taskId === taskId
+      && !lostRecord.runner && lostRecord.reason.startsWith("no runner claimed the launch token within ")
+      && claimRead.missing && commandRead.missing;
     const stop = readStopRequest(this.directory, taskId);
     const cleanup = readCleanupRecord(this.directory, taskId);
     const status: SupervisorTaskStatus = result
@@ -495,6 +500,7 @@ class Supervisor implements LocalSupervisor {
         }),
       ...(result === undefined ? {} : { result }),
       ...(lostRecord === undefined ? {} : { lost: lostRecord }),
+      ...(neverClaimed ? { neverClaimed: true as const } : {}),
       ...(cleanup === undefined ? {} : { cleanup }),
       ...(stop === undefined ? {} : { stopRequestedAt: stop.requestedAt }),
       taskDir: paths.dir,

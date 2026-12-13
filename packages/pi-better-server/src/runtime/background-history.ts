@@ -40,6 +40,15 @@ export class BackgroundHistory {
   private timer?: ReturnType<typeof setInterval>;
   private changes = 0;
   get revision() { return this.changes; }
+  private parentChanges = new Map<string, number>();
+  private unknownChange = 0;
+  private recentLegacy = new Map<string, string>();
+  revisionFor(scope: WorkScope, durableWorkspace = scope.cwd) {
+    if (scope.backgroundAll) return this.changes;
+    const parent = scope.sessionId || `process:${scope.processId ?? -1}`;
+    const revision = (cwd: string | undefined) => this.parentChanges.get(JSON.stringify([cwd, parent])) ?? 0;
+    return Math.max(this.unknownChange, revision(scope.cwd), revision(durableWorkspace));
+  }
   private observedVersion = "";
   private imported = false;
   private dirty = new Set<string>();
@@ -212,12 +221,33 @@ export class BackgroundHistory {
     const where = clauses.join(" AND ");
     const aggregate = this.db.prepare(`SELECT count(*) AS n FROM background_history WHERE ${where}`).get(...args);
     const anchor = rowCursorKey(scope.cursor, resource);
+    // An explicit status check covers recently visited pages even when the
+    // directory notification for a legacy incident has not arrived yet.
+    if (!published && scope.cursor && !anchor && this.queryStatus === "ready") {
+      const previous = this.db.prepare("SELECT failure FROM background_history WHERE key = ?");
+      for (const [id, owner] of this.recentLegacy) {
+        if (owner !== resource) continue;
+        const row = previous.get(`l:${id}`);
+        if (!row) { this.recentLegacy.delete(id); continue; }
+        const path = join(tasksDir(), id, "failures.jsonl");
+        this.metrics.inputStats += 2;
+        if (row.failure !== digest([currentIdentity(path), currentIdentity(path + ".observed")])) {
+          this.dirtyLegacy.add(id);
+          this.invalidateOperation("");
+        }
+      }
+    }
     const after = anchor ? " AND (started < ? OR (started = ? AND id < ?))" : "";
     const anchorArgs = anchor ? [anchor.time, anchor.time, anchor.id] : [];
     const before = anchor ? Number(this.db.prepare(`SELECT count(*) AS n FROM background_history WHERE ${where} AND (started > ? OR (started = ? AND id >= ?))`).get(...args, ...anchorArgs).n) : 0;
     const selected = this.db.prepare(`SELECT key, id, payload, context FROM background_history WHERE ${where}${after} ORDER BY started DESC, id DESC LIMIT ?`)
       .all(...args, ...anchorArgs, (scope.limit ?? 10) + 1);
     if (!published) for (const row of selected) {
+      if (row.key.startsWith("l:")) {
+        this.recentLegacy.delete(row.id);
+        this.recentLegacy.set(row.id, resource);
+        if (this.recentLegacy.size > 32) this.recentLegacy.delete(this.recentLegacy.keys().next().value!);
+      }
       if (row.key.startsWith("d:")) this.metrics.operationQueries++;
       const op = row.key.startsWith("d:") ? this.source()?.prepare("SELECT * FROM operations WHERE operation_id=?").get(row.key.slice(2)) : undefined;
       const path = row.key.startsWith("d:") ? join(op ? this.directoryFor(op) : this.directory, "observed", `${row.id}.json`) : join(tasksDir(), row.id, "meta.json");
@@ -271,6 +301,14 @@ export class BackgroundHistory {
     const previous = this.db.prepare("SELECT * FROM background_history WHERE key = ?");
     const bump = (row: any, content: boolean, failure: boolean) => {
       const session = row.session || `process:${row.spawn_pid ?? -1}`;
+      // Unknown-owner diagnostics are visible in every scoped history.
+      if (!row.known) this.unknownChange = this.changes;
+      else {
+        const key = JSON.stringify([row.workspace, session]);
+        this.parentChanges.delete(key);
+        this.parentChanges.set(key, this.changes);
+        if (this.parentChanges.size > 1024) this.parentChanges.delete(this.parentChanges.keys().next().value!);
+      }
       const keys = new Map([[JSON.stringify([row.workspace, session, row.state]), [row.workspace, session, row.state]],
         [JSON.stringify([row.workspace, session, "*"]), [row.workspace, session, "*"]],
         [JSON.stringify(["", "", row.state]), ["", "", row.state]], [JSON.stringify(["", "", "*"]), ["", "", "*"]]]);

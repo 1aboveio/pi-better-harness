@@ -1700,6 +1700,24 @@ test("directory entry watchers publish repeated atomic commits without the inven
   assert.equal(f.executor.metrics().executor.worker, "stopped");
 });
 
+test("a rejected scope switch keeps the previous subscription live", { timeout: 10000 }, async () => {
+  const f = await fixture();
+  try {
+    const id = "sa_switch", directory = join(f.root, "runs", id), path = join(directory, "meta.json");
+    mkdirSync(directory);
+    writeFileSync(path, JSON.stringify({ id, cwd: f.root, status: "completed", startedAt: 1, name: "original" }));
+    const client = await f.client(); await ready(f, client);
+    await client.subscribe({ cwd: f.root });
+    await assert.rejects(client.subscribe({ cwd: join(f.root, "other"), cursor: "expired" }), /cursor|resync/i);
+    await commitMetadata(path, "still-live");
+    const deadline = Date.now() + 3000;
+    while (client.snapshot?.rows[0]?.meta.name !== "still-live") {
+      assert.ok(Date.now() < deadline, "original subscription stopped receiving events");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  } finally { await f.close(); }
+});
+
 test("Darwin shares completed-run publication across unrelated session subscriptions", {
   skip: process.platform !== "darwin", timeout: 15000,
 }, async t => {

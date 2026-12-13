@@ -276,6 +276,8 @@ export interface SupervisorInspection {
   command?: { pid: number; pgid?: number; pidStartTime?: string; startedAt: number; attempt: number; alive: boolean };
   result?: SupervisorTerminalRecord;
   lost?: SupervisorLostRecord;
+  /** A durable fenced loss before any runner acquired this token. */
+  neverClaimed?: true;
   /** Last explicit stop cleanup, when one ran. */
   cleanup?: SupervisorCleanupRecord;
   /**

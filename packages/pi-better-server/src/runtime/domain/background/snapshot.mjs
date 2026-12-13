@@ -28,8 +28,13 @@ export function snapshot(directory, taskId) {
     const paths = supervisorPaths(directory, taskId);
     const result = readTerminalRecord(directory, taskId).value;
     const lostRecord = readLostRecord(directory, taskId).value;
-    const claim = readClaimRecord(directory, taskId).value;
-    const command = readCommandRecord(directory, taskId).value;
+    const claimRead = readClaimRecord(directory, taskId);
+    const commandRead = readCommandRecord(directory, taskId);
+    const claim = claimRead.value;
+    const command = commandRead.value;
+    const neverClaimed = !result && lostRecord?.token === launch.token && lostRecord.taskId === taskId
+        && !lostRecord.runner && lostRecord.reason.startsWith("no runner claimed the launch token within ")
+        && claimRead.missing && commandRead.missing;
     const stop = readStopRequest(directory, taskId);
     const cleanup = readCleanupRecord(directory, taskId);
     const status = result
@@ -64,6 +69,7 @@ export function snapshot(directory, taskId) {
             }),
         ...(result === undefined ? {} : { result }),
         ...(lostRecord === undefined ? {} : { lost: lostRecord }),
+        ...(neverClaimed ? { neverClaimed: true } : {}),
         ...(cleanup === undefined ? {} : { cleanup }),
         ...(stop === undefined ? {} : { stopRequestedAt: stop.requestedAt }),
         taskDir: paths.dir,
