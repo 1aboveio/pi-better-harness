@@ -9,6 +9,17 @@ import type { Socket } from "node:net";
 import { WorkReadModel, type WorkSnapshot } from "../src/runtime/read-model.ts";
 import { WorkQueries } from "../src/runtime/queries.ts";
 
+// These tests drive source changes at precise scan boundaries. Native file
+// events and Darwin's discovery pass would otherwise race the injected write.
+function manualModel(root: string, instance: string) {
+  const model = new WorkReadModel(root, instance, {
+    baseDir: root, durableDir: join(root, "durable"), intervalMs: 60000,
+    watch: () => Object.assign(new EventEmitter(), { ready: Promise.resolve(), close() {} }),
+  });
+  clearInterval((model as any).discoveryTimer);
+  return model;
+}
+
 test("A staged source race degrades A but preserves verified B frames and cursor", async () => {
   const root = mkdtempSync(join(tmpdir(), "scope-source-race-"));
   const write = (id: string, cwd: string, name: string) => {
@@ -17,11 +28,9 @@ test("A staged source race degrades A but preserves verified B frames and cursor
   };
   const a = join(root, "a"), b = join(root, "b");
   write("sa_a", a, "old"); write("sa_b1", b, "b1"); write("sa_b2", b, "b2");
-  const model = new WorkReadModel(root, "scope-race", { baseDir: root, durableDir: join(root, "durable"), intervalMs: 60000 });
+  const model = manualModel(root, "scope-race");
   try {
     await model.reconcile();
-    for (const watcher of (model as any).watchers.values()) watcher.close();
-    for (const entry of (model as any).rootParents.values()) entry.watcher.close();
     const scope = { cwd: b, limit: 1 }, first = model.snapshot(scope);
     let bFrames = 0;
     const aFrames: any[] = [];
@@ -70,11 +79,9 @@ test("verification retries a changed archive when only the live run was hinted",
   const live = join(runDir, "meta.json"), archive = join(archives, id + ".json");
   writeFileSync(live, JSON.stringify(meta));
   writeFileSync(archive, JSON.stringify({ version: 1, meta }));
-  const model = new WorkReadModel(root, "archive-race", { baseDir: root, durableDir, intervalMs: 60000 });
+  const model = manualModel(root, "archive-race");
   try {
     await model.reconcile();
-    for (const watcher of (model as any).watchers.values()) watcher.close();
-    for (const entry of (model as any).rootParents.values()) entry.watcher.close();
     writeFileSync(live, JSON.stringify({ ...meta, name: "updated" }));
     appendFileSync(archive, "\n");
     await (model as any).scan([live]);
@@ -389,7 +396,7 @@ test("a detail read between a log append and indexing recovers on the same subsc
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "meta.json"), JSON.stringify({ id, cwd: root, startedAt: 1, status: "running", pid: process.pid }));
   writeFileSync(log, event("first"));
-  const model = new WorkReadModel(root, "live-detail", { baseDir: root, durableDir: join(root, "durable"), intervalMs: 60000 });
+  const model = manualModel(root, "live-detail");
   const events: any[] = [];
   const socket = Object.assign(new EventEmitter(), { write(line: string) { events.push(JSON.parse(line).event); return true; } });
   const queries = new WorkQueries(model, socket as unknown as Socket);
@@ -413,6 +420,7 @@ test("a detail read between a log append and indexing recovers on the same subsc
 
     const oversized = { type: "message_end", message: { role: "assistant", content: "x".repeat(1600 * 1024) } };
     writeFileSync(log, JSON.stringify(oversized) + "\n");
+    model.fileHint(dir, "output.log");
     await model.reconcile();
     await t.waitFor(() => assert.equal(events.at(-1)?.snapshot?.status, "degraded"));
     const rejected = events.at(-1).snapshot;
@@ -421,6 +429,7 @@ test("a detail read between a log append and indexing recovers on the same subsc
     assert.equal(rejected.rows[0].meta.id, id);
     assert.equal(rejected.rows[0].detail, undefined);
     writeFileSync(log, event("fits again"));
+    model.fileHint(dir, "output.log");
     await model.reconcile();
     await t.waitFor(() => assert.equal(events.at(-1)?.snapshot?.rows[0]?.detail?.transcript.entries[0].content[0].text, "fits again"));
   } finally { queries.close(); await model.close(); rmSync(root, { recursive: true, force: true }); }
