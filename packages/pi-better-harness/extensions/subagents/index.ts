@@ -1,5 +1,5 @@
-import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadExtension } from "../compiled.ts";
+import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
 import { isInstalledForegroundGeneration, resolveRetainedDependency, retainForegroundGeneration } from "../runtime-generation/generation.ts";
@@ -14,8 +14,7 @@ export default async function subagents(pi: ExtensionAPI) {
     // The Background entrypoint owns reporting a retention failure at startup.
     try { retained = await retainForegroundGeneration(agent, installed); } catch { /* The installed extension still registers its tools. */ }
   }
-  const { default: activate } = retained
-    ? await import(pathToFileURL(resolveRetainedDependency(retained.root, "pi-better-subagents/index.ts")).href)
-    : await import("pi-better-subagents/index.ts");
+  const specifier = "pi-better-subagents/index.ts";
+  const { default: activate } = await loadExtension(specifier, retained && resolveRetainedDependency(retained.root, specifier));
   activate(pi);
 }

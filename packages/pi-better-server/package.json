@@ -11,6 +11,8 @@
     "pi-remote": "bin/pi-remote.mjs"
   },
   "files": [
+    "dist/extensions",
+    "extensions",
     "bin",
     "runtime-artifacts/source.gz",
     "runtime-artifacts/*.build.gz",
@@ -42,8 +44,8 @@
   },
   "pi": {
     "extensions": [
-      "./src/detach/extension.ts",
-      "./src/remote-client/extension.ts"
+      "./extensions/detach.ts",
+      "./extensions/remote-client.ts"
     ]
   },
   "scripts": {
@@ -51,7 +53,7 @@
     "pretest": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-domain.mjs && npm run build:doctor",
     "build:installer": "esbuild src/startup/install-local.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/install.mjs",
     "build:doctor": "esbuild src/runtime/doctor.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/doctor.mjs",
-    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-client.mjs pi-better-server && npm run build:installer && npm run build:doctor",
+    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../../scripts/sync-runtime-client.mjs pi-better-server && npm run build:installer && npm run build:doctor && node ../pi-better-harness/lib/compile-extensions.mjs --pack",
     "test": "node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "verify": "npm run typecheck && npm test"

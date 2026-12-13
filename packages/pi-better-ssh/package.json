@@ -31,11 +31,12 @@
   },
   "scripts": {
     "pretest": "node ../../scripts/sync-shared-ssh-core.mjs",
-    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs",
+    "prepack": "node ../../scripts/sync-shared-ssh-core.mjs && node ../pi-better-harness/lib/compile-extensions.mjs --pack",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "files": [
+    "dist/extensions",
     "src/**/*.ts",
     "!src/**/*.test.ts",
     "!src/shared-ssh-core/test-support/**",

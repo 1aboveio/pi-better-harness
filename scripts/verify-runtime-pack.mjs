@@ -6,6 +6,9 @@ const required = {
   "pi-better-harness": [
     "bin/pi-better-harness.mjs",
     "lib/cli.mjs",
+    "lib/compile-extensions.mjs",
+    "dist/extensions/extensions/supervisor/index.ts.cjs",
+    "dist/extensions/extensions/supervisor/index.ts.json",
     "bin/pi-remote.mjs",
     "extensions/execution-policy.ts",
     "extensions/tool-call-guard/waits.ts",
@@ -27,6 +30,10 @@ const required = {
     "extensions/runtime-generation/generation.ts"
   ],
   "pi-better-subagents": [
+    "dist/extensions/index.ts.cjs",
+    "dist/extensions/index.ts.json",
+    "dist/extensions/support.cjs",
+    "dist/extensions/support.json",
     "supervisor-client.mjs",
     "shared-navigator.ts",
     "shared-sandbox-core.ts",
@@ -49,6 +56,10 @@ const required = {
     "worker-waits.ts"
   ],
   "pi-better-background-tasks": [
+    "dist/extensions/src/index.ts.cjs",
+    "dist/extensions/src/index.ts.json",
+    "dist/extensions/support.cjs",
+    "dist/extensions/support.json",
     "src/shared-navigator.ts",
     "src/shared-sandbox-core.ts",
     "src/shared-sandbox-diagnostics.ts",

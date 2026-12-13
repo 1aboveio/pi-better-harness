@@ -1,3 +1,4 @@
+import { loadExtension } from "../compiled.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
@@ -31,8 +32,7 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
       if (event.reason === "quit") await profile.stopEmbedded();
     });
   }
-  const { default: activate } = generation
-    ? await import(pathToFileURL(resolveRetainedDependency(generation.root, "pi-better-background-tasks/src/index.ts")).href)
-    : await import("pi-better-background-tasks/src/index.ts");
-  activate(pi);
+  const specifier = "pi-better-background-tasks/src/index.ts";
+  const { default: activate } = await loadExtension(specifier, generation && resolveRetainedDependency(generation.root, specifier));
+  activate(pi, { loadModule: (url: string) => import(url) });
 }
