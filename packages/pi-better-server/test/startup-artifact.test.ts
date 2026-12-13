@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { createServerArtifact, createServerArchiveParts, decodeServerArtifact, ownPackageDir, readPackagedServerArchive, readStagedRuntime, serverArchiveVariant } from "../src/startup/artifact.ts";
 import { BUNDLED_NODE_VERSIONS, NODE_DISTRIBUTIONS, digest, isSupportedManagedNode, stable } from "../scripts/private-runtime/format.ts";
@@ -45,6 +46,23 @@ function fixture(t: any) {
   cpSync(join(ownPackageDir, "scripts/private-runtime"), join(root, "scripts/private-runtime"), { recursive: true });
   return root;
 }
+test("a server staged directly from source can load all bundled roles", async t => {
+  const root = mkdtempSync(join(ownPackageDir, "test", "pi-staged-catalog-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { files } = decodeServerArtifact(createServerArtifact({ platform: "linux-x64" }));
+  for (const { path, data } of files) {
+    if (!path.startsWith("src/runtime/domain/")) continue;
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), Buffer.from(data, "base64"));
+  }
+  const store = await import(pathToFileURL(join(root, "src/runtime/domain/catalog/catalog-store.mjs")).href);
+  const source = join(ownPackageDir, "../pi-better-subagents/roles");
+  const roles = readdirSync(source).filter(file => file.endsWith(".md")).sort();
+  assert.ok(roles.includes("role.developer.md"));
+  const bundled = store.bundledRolesRoot();
+  assert.deepEqual(readdirSync(bundled).sort(), roles);
+  for (const name of roles) assert.deepEqual(readFileSync(join(bundled, name)), readFileSync(join(source, name)), name);
+});
 test("artifact identity tracks unpublished source and target, ignores formatting and unrelated files", (t) => {
   const packageDir = fixture(t);
   const options = { platform: "linux-x64" as const, packageDir };

@@ -5,7 +5,7 @@ import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeRec
 import { captureLaunchContext } from "./launch-context.ts";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { directStorage } from "./session-store.ts";
+import { directStorage, sharedSubagentStorage } from "./session-store.ts";
 import { subagentRuntimeMode, writeExecutionMode } from "./config.ts";
 import { RUNTIME_MODE_STATUS_REQUEST, canFallbackToDirect, isExecutionOverride, type RuntimeAvailability,
     type RuntimeBackend, type RuntimeFailure, type RuntimeModeStatusRequest } from "./shared-runtime-mode.ts";
@@ -25,7 +25,7 @@ import { verifyManagedFallbackState } from "./managed-launch-client.ts";
  *   launch is the result · completion posts back · the foreground never blocks
  */
 
-import { createAssignmentProjector } from "./assignment-projection.mjs";
+import { createAssignmentProjector, projectAssignment } from "./assignment-projection.mjs";
 import { historicalWaits, attentionRevision, attentionDismissed, dismissAttention } from "./historical-attention.ts";
 import { registerAssignmentAttempt, commitAssignmentTerminal, readOutcome, receiptOutcome, outcomeTranscriptReceipt, inspectOutcome, createOutcomeHost, closeOutcomeHost, claimOutcome, type AssignmentBinding } from "./assignment-outcomes.ts";
 import { currentSandboxPermissions } from "./permission-policy.ts";
@@ -38,7 +38,7 @@ import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.ts";
-import { workObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.ts";
+import { workObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, configureDirectObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.ts";
 import { withAssignmentObservations } from "./assignment-projection.mjs";
 import { formatNavigatorHealthFacts } from "./health-surface.mjs";
 import { matchesKey, Key, truncateToWidth, type AutocompleteItem } from "@earendil-works/pi-tui";
@@ -205,7 +205,7 @@ import {
     type ContinuationPlan,
     type ConversationLease,
 } from "./continuation.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { assertThinkingLevel, parseModelThinking, type ThinkingLevel } from "./thinking.ts";
 import {
     absolutizeSkillPaths,
@@ -1665,7 +1665,7 @@ const pendingNavigatorDismissals = new Set<string>();
 
 function navigatorRunningCount(): number {
     const snapshot = workObservation();
-    return (directNavigatorOwner?.runningCount ?? 0) + (snapshot?.rows.filter((row: any) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt && ["running", "waiting"].includes(row.assignment.state)).length ?? 0) +
+    return (snapshot?.rows.filter((row: any) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt && ["running", "waiting"].includes(row.assignment.state)).length ?? 0) +
         (workObservationStarted() && snapshot?.status !== "ready" ? 1 : 0);
 }
 
@@ -1765,11 +1765,7 @@ function statusTone(status: string): BackgroundWorkRow["statusTone"] {
 
 function subagentWorkRows(now: number): BackgroundWorkRow[] {
     const snapshot = workObservation();
-    const owner = directNavigatorOwner;
-    const local = owner?.runs.size ? owner.run(() => sessionVisibleNavigatorRuns(now).map(meta => ({
-        meta, assignment: createAssignmentProjector()(meta, effectiveStatus(meta))
-    }))) : [];
-    const sourceRows = [...(snapshot?.rows ?? []), ...local];
+    const sourceRows = snapshot?.rows ?? [];
     if (snapshot?.status === "ready" && pendingNavigatorDismissals.size) {
         // A successful local dismissal is already durable; hide its old observation until acknowledged.
         const undismissed = new Set(sourceRows.filter((row: any) => !row.meta.dismissedAt).map((row: any) => row.meta.id));
@@ -1873,10 +1869,14 @@ function subagentWorkDetail(id: string, now: number, options?: { logTailLines?: 
         footerActions: [],
     };
     const local = directNavigatorOwner?.runs.has(id);
-    const row = local ? undefined : requestWorkDetail(id);
-    if (!local && !row?.detail) return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure(), format: "diagnostic" } };
+    const snapshot = workObservation();
+    const embedded = snapshot?.embedded && snapshot.rows.find((entry: any) => entry.meta.id === id);
+    const row = local || embedded ? undefined : requestWorkDetail(id);
+    if (!local && !embedded && !row?.detail) return { providerId: "subagents", id, title: id, status: row?.observationError ? "degraded" : "rebuilding", statusTone: "warning", metadata: [], evidence: { label: "observation", text: row?.observationError ?? workObservationFailure(), format: "diagnostic" } };
     const health = row?.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? row.meta.status : row.assignment.processStatus, now, startedAt: row.meta.startedAt }) : undefined;
-    const detail = local ? directNavigatorOwner!.run(() => navigatorDetail(id, now)) : withAssignmentObservations([row], () => buildNavigatorDetail(id, {
+    const detail = embedded ? sharedSubagentStorage.run(snapshot.embedded.root, () =>
+        withAssignmentObservations([embedded], () => navigatorDetail(id, now)))
+        : local ? directNavigatorOwner!.run(() => navigatorDetail(id, now)) : withAssignmentObservations([row], () => buildNavigatorDetail(id, {
         readMeta: () => row.meta, effectiveStatus: () => row.assignment.processStatus, parseRun: () => row.detail.parsed,
         shortModel, fmtElapsed, fmtSpend, now, effortFor: (meta: RunMeta) => meta.effort, healthFor: () => health,
     }));
@@ -2000,6 +2000,12 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
         armCloseLabel: (row) => pendingNavigatorPark(workObservation()?.rows.find((observed: any) => observed.meta.id === row.id)?.meta) ? "x again to cancel resume" : row.status === "running" || row.status === "orphaned" ? "x again to stop" : "x again to dismiss",
         close: (id) => {
             if (id === "runtime-observation") return { action: "not-closable", providerId: "subagents", id };
+            const snapshot = workObservation();
+            if (snapshot?.embedded) {
+                if (!snapshot.rows.some((row: any) => row.meta.id === id)) return { action: "missing", providerId: "subagents", id };
+                snapshot.embedded.stop(id);
+                return { action: "requested", providerId: "subagents", id };
+            }
             const owner = directNavigatorOwner;
             const outcome = (owner?.runs.has(id) ? owner.run(() => navigatorCloseRun(id)) : navigatorCloseRun(id)) as { action: string; id: string; status?: string };
             return { ...outcome, providerId: "subagents" };
@@ -2696,7 +2702,9 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             },
         };
     };
-    const effectiveSettings = () => effectiveSubagentSettings(settingsConfig(), countRunning(), capacityGate().pending);
+    const effectiveSettings = () => effectiveSubagentSettings(settingsConfig(),
+        profile?.snapshot().backends.subagents === "embedded" ? workObservation()?.activity?.active ?? 0 : countRunning(),
+        capacityGate().pending);
     const saveSettings = (): { ok: boolean; message: string } => {
         try {
             const skills = activeSkills();
@@ -2843,6 +2851,14 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     const unsubscribeDelegationRequest = pi.events?.on?.(DELEGATION_MODE_REQUEST, (data: unknown) => {
         if (data && typeof data === "object") (data as { mode?: DelegationMode }).mode = activeDelegationMode();
     });
+    // Direct writes are synchronous, but later readers run outside the launch's
+    // private storage context. Publish before the Navigator and Goal listeners.
+    const directRows = new Map<string, { meta: RunMeta; assignment: ReturnType<typeof projectAssignment> }>();
+    const captureDirect = (meta?: RunMeta) => {
+        if (!meta || !directStorage.getStore() || !foreground.runs.has(meta.id)) return;
+        directRows.set(meta.id, { meta, assignment: projectAssignment(meta, meta.status) });
+    };
+    let offDirect = profile ? onMetaChanged(captureDirect) : undefined;
     // Capture for the health ticker (module-level); needed for orphaned/lost
     // coordinator follow-ups that fire outside a tool-call stack (#65).
     healthPi = pi;
@@ -2916,12 +2932,14 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                         throw error;
                     }
                 }
-                return launchDirect(fallback);
+                return observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", () => launchDirect(fallback));
             }
             if (backend === "embedded") {
                 if (request.workflow) throw new Error("Durable workflow assignments require Managed execution.");
-                const result = await embeddedRequest(key, definition.name, params, ctx, signal);
-                return result.isError ? result : withLaunchDetails(result, "embedded");
+                return observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", async () => {
+                    const result = await embeddedRequest(key, definition.name, params, ctx, signal);
+                    return result.isError ? result : withLaunchDetails(result, "embedded");
+                });
             }
             const expected = startup?.managed.status === "available" ? startup.managed.owner : undefined;
             const { submitManagedLaunch } = await import("./managed-launch-client.ts");
@@ -5034,6 +5052,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         const startupPending = profile?.start();
         pendingNavigatorDismissals.clear();
         await foreground.close();
+        directRows.clear();
+        if (profile) offDirect ??= onMetaChanged(captureDirect);
         foreground = new DirectOwner();
         directAvailability = { status: "untested" };
         directNavigatorOwner = managed ? undefined : foreground;
@@ -5076,6 +5096,26 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         if (hosted) restoreObservationForSession();
         void startupPending?.then(() => {
             restoreObservationForSession();
+            if (!sessionTornDown && foreground === sessionOwner && profile?.snapshot().backends.subagents === "direct") {
+                const origin = activeCallbackOrigin;
+                configureDirectObservation(() => {
+                    const now = Date.now();
+                    let branch: Set<string> | undefined;
+                    const rows = [...directRows.values()].filter(({ meta, assignment }) => {
+                        if (!origin || !belongsToOrigin(meta, origin) || !sessionOwner.runs.has(meta.id)) return false;
+                        if (meta.endedAt && isTerminalNavigatorStatus(assignment.state)
+                            && now - meta.endedAt >= TERMINAL_NAVIGATOR_RETENTION_MS) {
+                            directRows.delete(meta.id);
+                            return false;
+                        }
+                        const id = meta.callbackOrigin?.branchId;
+                        if (!id) return true;
+                        branch ??= new Set(ctx.sessionManager.getBranch().map(entry => entry.id));
+                        return branch.has(id);
+                    });
+                    return { status: "ready", rows };
+                });
+            }
             if (!sessionTornDown && foreground === sessionOwner && profile?.snapshot().backends.subagents === "embedded") {
                 let branch: ReturnType<typeof ctx.sessionManager.getBranch> = [];
                 let leaf: string | null | undefined;
@@ -5083,7 +5123,23 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 let reconciledLeaf: string | undefined;
                 const receipted = new Set<string>();
                 const origin = verifiedOriginFromContext(ctx);
-                if (origin?.sessionId) detachEmbeddedRecipient = profile.embedded()?.attachSubagentRecipient?.({
+                const host = profile.embedded();
+                if (origin?.sessionId && host) detachEmbeddedRecipient = host.attachSubagentRecipient?.({
+                    activity: embeddedWorkObservation({
+                        root: host.root,
+                        stop(id) {
+                            void embeddedRequest(randomUUID(), "subagent_stop", { id }, ctx).then(result => {
+                                if (result.isError) throw new Error(result.content[0]?.text ?? "Stop request failed");
+                            }).catch(error => {
+                                if (!sessionTornDown && foreground === sessionOwner) ctx.ui.notify(`Cannot stop ${id}: ${String(error)}`, "warning");
+                            });
+                        },
+                    }, (id, branchId) => {
+                        if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id)) return;
+                        const meta = sharedSubagentStorage.run(host.root, () => readMeta(id));
+                        if (!meta || meta.id !== id || !belongsToOrigin(meta, origin) || meta.callbackOrigin?.branchId !== branchId) return;
+                        return { meta, assignment: projectAssignment(meta, meta.status) };
+                    }, () => refreshBackgroundWorkNavigator(ctx)),
                     scope() {
                         if (sessionTornDown || foreground !== sessionOwner || ctx.sessionManager.getSessionId() !== origin.sessionId) return;
                         const next = ctx.sessionManager.getLeafId();
@@ -5187,6 +5243,9 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     // Tear down the timer and clear the widget when the session ends.
     pi.on("session_shutdown", async (event, ctx) => {
         directNavigatorOwner = undefined;
+        offDirect?.();
+        offDirect = undefined;
+        directRows.clear();
         await foreground.close();
         closeCatalogHost();
         cancelDeferredObservation();

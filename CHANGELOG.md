@@ -6,6 +6,24 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.75.2] - 2026-12-14
+
+- Show active workers alongside Background Tasks, Todo and Goal in the work navigator across Embedded, Managed and Direct sessions. Goal waits while either kind of work is running.
+- Keep task updates flowing after a session switch times out. Reduce delays when quitting interactive Pi on macOS.
+
+## [pi-better-server@0.17.5] - 2026-12-14
+
+- Send the foreground session updates when its branch gains or loses an Embedded worker. Restore the last confirmed subscription after a switch times out.
+- Defer native file watcher cleanup when interactive Pi exits on macOS.
+
+## [pi-better-subagents@0.45.5] - 2026-12-14
+
+- Share active Embedded and Direct worker status between Goal and the work navigator. Open worker details and request a stop from the navigator.
+
+## [pi-better-background-tasks@0.24.5] - 2026-12-14
+
+- Recover task updates after a subscription switch times out and release interactive sessions promptly on macOS.
+
 ## [pi-better-harness@0.75.1] - 2026-12-14
 
 - Keep Goal, Todo and the work navigator visible when an embedded subagent starts. Scrolling panels stay in the foreground conversation.

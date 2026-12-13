@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-client.mjs";
 import { observedProfile, verifyRuntimeOwner, type RuntimeOwner } from "./shared-runtime-profile.ts";
 import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.ts";
+import type { EmbeddedSubagentRecipient } from "./shared-runtime-profile.ts";
 export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 
 let client: WorkClient | undefined;
@@ -32,10 +33,39 @@ export function onWorkObservation(notify: () => void) {
     return () => { observationListeners.delete(notify); };
 }
 
-export function workObservation() { return snapshot; }
+let directObservation: (() => unknown) | undefined;
+export function configureDirectObservation(read: () => unknown) { directObservation = read; }
+export function workObservation() { return directObservation ? directObservation() : snapshot; }
 export function hasWorkObservationContext() { return context !== undefined; }
 export function workObservationStarted() { return Boolean(connecting || client || retry || snapshot); }
 export function workObservationFailure() { return snapshot?.reason ?? failure; }
+
+/** Embedded grants access by native branch, never by a caller-supplied cwd. */
+export function embeddedWorkObservation<Row>(embedded: { root: string; stop(id: string): void },
+    read: (id: string, branchId: string) => Row | undefined, changed: () => void) {
+    const current = generation;
+    const rows = new Map<string, Row>();
+    snapshot = { status: "rebuilding", rows: [], reason: "Waiting for Embedded subagent activity." };
+    const activity: NonNullable<EmbeddedSubagentRecipient["activity"]> = runs => {
+        if (current !== generation) return true;
+        const active = new Set(runs.map(run => run.id));
+        let updated = false;
+        for (const id of rows.keys()) if (!active.has(id)) { rows.delete(id); updated = true; }
+        for (const { id, branchId } of runs) {
+            if (rows.has(id)) continue;
+            const row = read(id, branchId);
+            if (row) { rows.set(id, row); updated = true; }
+        }
+        const ready = rows.size === runs.length;
+        if (!ready && snapshot.status === "rebuilding" && !updated) return false;
+        snapshot = { status: ready ? "ready" : "rebuilding", rows: [...rows.values()], embedded,
+            activity: { active: rows.size }, observedAtLocal: Date.now() };
+        changed();
+        for (const notify of observationListeners) notify();
+        return ready;
+    };
+    return activity;
+}
 
 function degraded(error: unknown) {
     failure = String(error);
@@ -288,6 +318,7 @@ export async function observedAssignment(id: string) {
 export async function observedList(scope: object) { return query(scope); }
 
 export function stopWorkObservation() {
+    directObservation = undefined;
     selectedDetail?.stop();
     generation++; context = undefined;
     if (collectionRetry) clearTimeout(collectionRetry); collectionRetry = undefined;

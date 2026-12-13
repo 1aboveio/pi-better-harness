@@ -26,6 +26,8 @@ export type EmbeddedHost = {
 };
 export type EmbeddedSubagentRecipient = {
     scope(): { workspace: string; sessionId: string; branchIds: readonly string[] } | undefined;
+    /** Return false while a reserved attempt is still publishing its metadata. */
+    activity?(runs: readonly { id: string; branchId: string }[]): boolean;
     reconcile(receipt: (id: string, entryId: string) => void): void;
     enqueue(event: { id: string; label: string; status: string; claim(): boolean }): void;
 };
