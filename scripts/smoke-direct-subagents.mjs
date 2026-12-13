@@ -21,6 +21,12 @@ mkdirSync(agentDir);
 process.env.PI_CODING_AGENT_DIR = agentDir;
 process.env.PI_BETTER_CALLBACK_BATCH_MS = "50";
 process.env.PI_OFFLINE = "1";
+// The offline fallback must miss even after an earlier install warmed the user's cache.
+if (process.platform === "win32") {
+    delete process.env.PI_SERVER_RUNTIME_ROOT;
+    process.env.LOCALAPPDATA = join(dir, "local");
+    mkdirSync(process.env.LOCALAPPDATA);
+}
 process.env.PATH = [resolve("node_modules/.bin"), process.env.PATH].join(delimiter);
 for (const key of ["TMPDIR", "TEMP", "TMP"]) process.env[key] = dir;
 const requests = [];
