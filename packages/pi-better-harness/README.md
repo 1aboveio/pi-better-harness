@@ -198,7 +198,7 @@ need interactive confirmation. Full policy: [pi-better-sandbox](https://github.c
 
 In the interactive TUI, **Tool output** defaults to **Compact**. In fullscreen Pi,
 click **Compact / Full** beside **Flat / Tree** on the right of the Navigator.
-Press **Alt+T** or use **Tool output** in `/harness-settings` to switch from the keyboard.
+Press **Alt+T** (remappable, see below) or use **Tool output** in `/harness-settings` to switch from the keyboard.
 
 Minimal mode folds each tool call into a single-line header, including running
 calls. The tool-specific icon and tool name share a state color: accent while
@@ -243,6 +243,10 @@ and the background-work navigator are independent UI surfaces and remain visible
 Changing tool output saves the choice in
 global `settings.json` under `piBetterHarness.toolStyle`, as well as the current
 session. New sessions inherit it; resumed branches retain their own saved choice.
+To free **Alt+T** for another extension, set `piBetterHarness.toolOutputShortcut`
+in the global `settings.json` to another shortcut (for example `"alt+m"`) or to
+`"off"` to drop the key. It defaults to `alt+t` and applies on the next session;
+an invalid value warns and keeps the default.
 The adapter uses internal TUI APIs. If those APIs are incompatible, Harness warns and keeps ordinary output enabled. Print/RPC output and
 exported transcripts are unchanged.
 

@@ -1,11 +1,12 @@
 import { withHarnessCommands } from "./shared-harness-commands.ts";
 import type { CustomEditor, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import type { AutocompleteItem, KeyId } from "@earendil-works/pi-tui";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
 import { Type } from "typebox";
 import { commandAvailable, commandInvocation, resolveGoalCommand } from "./command-binding.js";
 import { goalPreferencesPath, readGoalPreferences, writeGoalPreference, type GoalPreferences } from "./preferences.js";
+import { resolveHarnessShortcut } from "./shared-harness-shortcut.js";
 import { createGoalSettingsPage } from "./settings-page.js";
 import { OPERATION_RESUME_ADMISSION, operationOwnerMatches, type OperationResumeRequest } from "./operation-admission.js";
 
@@ -94,8 +95,17 @@ const MAX_NO_PROGRESS_RETRIES = parseRetryLimit(
  */
 /** Model-callable resume, active only while an escape-paused goal waits. */
 export const GOAL_RESUME_TOOL = "goal_resume";
-/** Hotkey that resumes any paused goal, like `/goal resume`. */
+/** Default hotkey that resumes any paused goal, like `/goal resume`. */
 export const GOAL_RESUME_SHORTCUT = "alt+g";
+
+// Resolved at install from `piBetterHarness.goalResumeShortcut`; "off" drops the key.
+let goalResumeShortcut: string | undefined = GOAL_RESUME_SHORTCUT;
+let shortcutConfigError: string | undefined;
+
+/** How the user resumes: `/goal resume` always, plus the shortcut key unless it is off. */
+export function resumeHint(): string {
+  return goalResumeShortcut ? `/goal resume or ${goalResumeShortcut}` : "/goal resume";
+}
 
 /** When the agent may call `goal_resume`; shared by the tool description and the paused prompt. */
 const GOAL_RESUME_RULE =
@@ -121,7 +131,7 @@ function pausedGoalPrompt(goal: GoalSnapshot, conversationalResume: boolean, inc
         ? `Pi Better Goal is paused because the user pressed escape.${includeObjective ? ` Goal: ${goal.objective}` : ""}`
         : `Pi Better Goal is paused.${includeObjective ? ` Goal: ${goal.objective}` : ""}`,
     "Treat the user's messages as ordinary conversation: answer them, but do not continue the goal's work until it is resumed.",
-    agentResumable(goal, conversationalResume) ? GOAL_RESUME_RULE : "Only the user can resume this goal, with /goal resume or alt+g. A conversational go-ahead does not resume it.",
+    agentResumable(goal, conversationalResume) ? GOAL_RESUME_RULE : `Only the user can resume this goal, with ${resumeHint()}. A conversational go-ahead does not resume it.`,
   ].join("\n");
 }
 
@@ -285,11 +295,11 @@ function formatGoal(
     `Observable progress: ${stall?.state ?? "unknown"}`,
     continuationStatus,
     settings,
-    ...(continuation?.blocked && goal.status === "active" ? ["Resume: /goal resume or alt+g"] : []),
+    ...(continuation?.blocked && goal.status === "active" ? [`Resume: ${resumeHint()}`] : []),
     ...(goal.status === "paused"
       ? [agentResumable(goal, preferences.conversationalResume)
-        ? 'Resume: say "go" (the agent calls goal_resume), /goal resume, or alt+g'
-        : "Resume: /goal resume or alt+g"]
+        ? `Resume: say "go" (the agent calls goal_resume), ${resumeHint()}`
+        : `Resume: ${resumeHint()}`]
       : []),
   ].join("\n");
 }
@@ -508,7 +518,7 @@ function installGoal(pi: ExtensionAPI): void {
     setGoal(goalWithStatus(goal, "paused", undefined, held ? undefined : "interrupt"), ctx, "runtime");
     notifyGoal(ctx, preferences.conversationalResume && !held
       ? 'Goal paused. Say "go" to resume it, or use /goal resume.'
-      : "Goal paused. Use /goal resume or alt+g to resume it.");
+      : `Goal paused. Use ${resumeHint()} to resume it.`);
   };
 
   const escapeAbortIsSuppressed = (): boolean =>
@@ -572,7 +582,7 @@ function installGoal(pi: ExtensionAPI): void {
       return { ok: false, message: current.status === "active" ? "This Goal is already running." : `This Goal is ${current.status}.` };
     }
     if (source === "tool" && currentContinuationState(ctx, current.goalId)?.blocked) {
-      return { ok: false, message: "Only /goal resume or alt+g can reopen a no-progress hold." };
+      return { ok: false, message: `Only ${resumeHint()} can reopen a no-progress hold.` };
     }
     const owner = resolveResumeOwner(current, ctx);
     if (typeof owner === "string") return { ok: false, message: owner };
@@ -1429,7 +1439,7 @@ function installGoal(pi: ExtensionAPI): void {
       const current = getGoal(ctx);
       if (!preferences.conversationalResume) {
         return {
-          content: [{ type: "text", text: "Conversational goal resume is disabled. Only the user can resume with /goal resume or alt+g." }],
+          content: [{ type: "text", text: `Conversational goal resume is disabled. Only the user can resume with ${resumeHint()}.` }],
           details: { ok: false, goal: current },
         };
       }
@@ -1450,7 +1460,10 @@ function installGoal(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerShortcut?.(GOAL_RESUME_SHORTCUT, {
+  const goalResume = resolveHarnessShortcut("goalResumeShortcut", GOAL_RESUME_SHORTCUT);
+  if (goalResume.error) shortcutConfigError = goalResume.error;
+  goalResumeShortcut = goalResume.key;
+  if (goalResumeShortcut) pi.registerShortcut?.(goalResumeShortcut as KeyId, {
     description: "Start or resume work on the current Goal and Todo",
     handler: (ctx) => {
       currentCtx = ctx;
@@ -1548,7 +1561,10 @@ function installGoal(pi: ExtensionAPI): void {
     providerCache.clear();
     dirtyProviders.clear();
     currentCtx = ctx;
-    foregroundRunning = !ctx.isIdle();
+    if (shortcutConfigError) {
+      notifyGoal(ctx, shortcutConfigError, "error");
+      shortcutConfigError = undefined;
+    }
     agentLoopActive = false;
     try {
       preferences = readGoalPreferences();
@@ -1696,7 +1712,7 @@ function installGoal(pi: ExtensionAPI): void {
       ? " A blocking user question (ask_user_question) holds this whole turn until the user answers, and background completions wait behind it. Harvest finished background results before asking, and ask only when the answer is needed to proceed."
       : "";
     const heldInstruction = goal?.status === "active" && currentContinuationState(ctx, goal.goalId)?.blocked
-      ? "Automatic Goal continuation is held for no progress. Answer the current user message or inspect delivered background results without restarting autonomous Goal work. Only /goal resume or alt+g reopens this hold."
+      ? "Automatic Goal continuation is held for no progress. Answer the current user message or inspect delivered background results without restarting autonomous Goal work. Only " + resumeHint() + " reopens this hold."
       : "";
 
     if (owner) {
@@ -1910,7 +1926,7 @@ function installGoal(pi: ExtensionAPI): void {
       refreshGoalWidget?.();
       if (ctx.hasUI) {
         ctx.ui.notify(
-          `Goal automatic continuation is waiting after ${noProgressRetries} identical retries (${evidence.summary}). Use /goal resume or alt+g to resume it.`,
+          `Goal automatic continuation is waiting after ${noProgressRetries} identical retries (${evidence.summary}). Use ${resumeHint()} to resume it.`,
           "warning",
         );
       }
