@@ -128,6 +128,18 @@ test("real daemon catalog isolates two projects, freezes branch reads, rejects s
     assert.equal((await clients[0]!.request("runtime_edit_catalog", edit)).ok, true);
     await assert.rejects(clients[1]!.request("runtime_edit_catalog", edit), /catalog-conflict/);
     assert.equal((await get(1)).savedSettings["role.fixture"].effort, "high");
+    const setup = { action: "initialize", expectedRevision: (await get(0)).revision, defaults: {
+      "role.supervisor": { model: "local/fast", effort: "off" },
+      "role.reviewer": { model: "local/reason" },
+    } };
+    await assert.rejects(clients[0]!.request("runtime_edit_catalog", { ...setup,
+      defaults: { ...setup.defaults, "role.fixture": { model: "local/other" } } }), /Cannot initialize/);
+    assert.equal((await get(1)).savedSettings["role.supervisor"], undefined);
+    assert.equal((await clients[0]!.request("runtime_edit_catalog", setup)).ok, true);
+    await assert.rejects(clients[1]!.request("runtime_edit_catalog", setup), /catalog-conflict/);
+    assert.deepEqual((await get(2)).savedSettings["role.supervisor"], setup.defaults["role.supervisor"]);
+    assert.deepEqual((await get(1)).savedSettings["role.reviewer"], setup.defaults["role.reviewer"]);
+    await assert.rejects(clients[1]!.request("runtime_edit_catalog", { ...setup, expectedRevision: (await get(1)).revision }), /Cannot initialize/);
     assert.equal(frozen.savedSettings["role.fixture"].effort, "medium", "edits only affect future batch admission");
     writeFileSync(join(projects[0], ".pi/agents/roles/fixture.md"), markdown("External"));
     assert.equal(role(await get(1)).definition.name, "External");

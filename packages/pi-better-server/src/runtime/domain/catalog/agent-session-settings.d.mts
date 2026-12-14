@@ -26,5 +26,12 @@ export declare function createAgentSessionSettings(pi: {
 export declare function sessionPreferences(definition: CatalogDefinition, settings?: AgentSessionOverrides, saved?: AgentSessionOverrides): PortablePreferences;
 /** A launch batch retains this immutable overlay, even if the UI changes later. */
 export declare function withAgentSessionSettings(snapshot: CatalogSnapshot, settings?: AgentSessionOverrides): CatalogSnapshot;
+export declare function canInitializeRole(snapshot: CatalogSnapshot, id: string): boolean;
+export declare function initializeAgentDefaults(snapshot: CatalogSnapshot, defaults: AgentSessionOverrides, userRoot: string): {
+    ok: boolean;
+    scope: "user";
+    path: any;
+    diagnostics: never[];
+};
 /** Save selected preference edits without copying or rewriting Markdown definitions. */
 export declare function saveAgentSessionDefaults(snapshot: CatalogSnapshot, id: string, settings: AgentSessionOverrides, location: LoadCatalogInput): SaveResult;

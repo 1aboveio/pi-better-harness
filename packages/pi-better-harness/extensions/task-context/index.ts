@@ -653,6 +653,8 @@ function taskContextExtension(pi: ExtensionAPI): void {
             return () => { selectedStep = selectedStep === step ? undefined : step; };
           },
           { resizeAt: (x, y) => workflowFrame?.resizeAt(x, y), save: saveWorkflowSplit },
+          tui,
+          () => startButton,
         );
         invalidateWidget = widget.invalidate;
         return {

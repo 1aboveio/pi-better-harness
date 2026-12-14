@@ -3,7 +3,7 @@ export const DEFAULT_TIER_POLICY = {
     tiers: {
         efficient: { members: ["openai/gpt-6-luna"], candidates: [] },
         balanced: { members: ["openai/gpt-6.1-sol"], candidates: [] },
-        frontier: { members: ["openai/gpt-6-astra"], candidates: [] },
+        frontier: { members: ["openai/gpt-6.3-astra"], candidates: [] },
     },
 };
 export function configureTierPolicy(overrides, base = DEFAULT_TIER_POLICY) {

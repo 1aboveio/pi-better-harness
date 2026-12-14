@@ -113,17 +113,46 @@ File diagnostics for an id live on that catalog entry. `snapshot.diagnostics` ca
 
 Model availability, same-tier fallback, and nearest-effort adjustment are not decided here. Saved agent effort overrides are marked `explicit: true` so a later resolver can fail them when unsupported, while role defaults stay non-explicit.
 
+## Set up missing models
+
+Open **Agents → Initialize agent models** in `/harness-settings` or run
+`/harness-settings agents init`. Review the proposed model and effort for each
+role, then confirm once to save them. Cancelling leaves the settings unchanged.
+
+Setup uses the first available configured tier candidate allowed by the
+tier policy and session scope. Otherwise it minimizes the total change in
+reasoning levels across the group, preferring the current model and then its
+provider on ties. Remaining ties use picker order.
+
+The interactive TUI offers this command once per personal agent directory when Pi cannot find a
+bundled model in its available models. If none are available, connect a provider
+with `/login` first. Detection uses the local registry and makes no inference calls.
+
+For manual setup, press F2 in the agent list or run `/harness-settings agents init custom`.
+Choose a model for each affected group (Frontier, Balanced, Efficient and
+Writing), or use the current model for all groups when it is available in the
+session scope. Writing groups the Writer role without changing its tier.
+Review the model and effort for each role before confirming. Skip leaves
+preferences unchanged. You can reopen setup at any time.
+
+Setup skips roles whose models are available, custom definitions, named agents
+and roles with saved or session preferences. It saves the remaining choices
+together in `$PI_CODING_AGENT_DIR/agents/settings.json`. Roles keep inheriting
+their default effort when supported. Otherwise setup saves the nearest supported
+effort, including `off` for models without reasoning. Edit a single role in the
+agent list to change an existing choice.
+
 ## Approved bundled roles
 
 | Role | Stored id | Name | Model | Effort | Tier |
 | --- | --- | --- | --- | --- | --- |
-| `researcher` | `role.researcher` | Researcher | `openai/gpt-6.1-terra` | medium | balanced |
+| `researcher` | `role.researcher` | Researcher | `openai/gpt-6.3-astra` | high | frontier |
 | `explorer` | `role.explorer` | Explorer | `openai/gpt-6-luna` | medium | efficient |
 | `product-manager` | `role.product-manager` | Product Manager | `openai/gpt-6.1-sol` | medium | balanced |
 | `developer` | `role.developer` | Developer | `openai/gpt-6.1-sol` | high | balanced |
-| `reviewer` | `role.reviewer` | Reviewer | `openai/gpt-6-astra` | medium | frontier |
-| `architect` | `role.architect` | Architect | `openai/gpt-6-astra` | high | frontier |
-| `supervisor` | `role.supervisor` | Supervisor | `openai/gpt-6.1-sol` | medium | balanced |
+| `reviewer` | `role.reviewer` | Reviewer | `openai/gpt-6.3-astra` | medium | frontier |
+| `architect` | `role.architect` | Architect | `openai/gpt-6.3-astra` | high | frontier |
+| `supervisor` | `role.supervisor` | Supervisor | `openai/gpt-6.3-astra` | high | frontier |
 | `writer` | `role.writer` | Writer | `openai/gpt-6.1-terra` | medium | unset |
 
 Bundled descriptions are routing boundaries for coordinator mode. Researcher owns

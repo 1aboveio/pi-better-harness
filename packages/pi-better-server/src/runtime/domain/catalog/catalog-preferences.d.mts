@@ -15,3 +15,9 @@ export declare function writeCatalogPreferences(root: string, id: string, value:
     settings: CatalogPreferences;
     digest: string;
 };
+/** Apply setup in one replacement, including the conflict check under the settings lock. */
+export declare function initializeCatalogPreferences(root: string, defaults: CatalogPreferences): {
+    settings: CatalogPreferences;
+    digest: string;
+    path: any;
+};

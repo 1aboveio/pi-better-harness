@@ -3,7 +3,7 @@ import { truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } 
 import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
 import type { Component } from "@earendil-works/pi-tui";
 import { createRenderScheduler, type RenderScheduler } from "./shared-render-scheduler.ts";
-import { setNavigatorPanel, type NavigatorPanelLayout } from "./shared-navigator-panels.ts";
+import { createNavigatorPointer, setNavigatorPanel, type NavigatorPanelLayout, type NavigatorPointerHost } from "./shared-navigator-panels.ts";
 
 export default function navigatorExtension(): void {
   // Internal shared package. Pi may scan its symlink in the extension directory
@@ -528,65 +528,23 @@ function toolStyleSwitch(width: number, compact: boolean, theme: unknown, hovere
   return { start: width - size, text: hovered ? highlightPointerTarget(theme, label, size) : label };
 }
 
-// Fullscreen Pi sends a move only to its destination component. Observe the
-// viewport dispatch while a Navigator target is highlighted to detect an exit.
-const HOVER_WATCH = Symbol.for("pi-better-harness.navigator.hover-watch");
-type PointerHost = {
-  requestRender?(): void;
-  handleViewportInput?(data: string): unknown;
-  [HOVER_WATCH]?: { leave: (() => void) | undefined; stop(): void };
-};
-
-function watchPointerExit(host: PointerHost, leave: () => void): void {
-  const existing = host[HOVER_WATCH];
-  if (existing) { existing.leave = leave; return; }
-  const dispatch = host.handleViewportInput;
-  if (!dispatch) return;
-  const watch = {
-    leave: leave as (() => void) | undefined,
-    stop() {
-      if (host.handleViewportInput !== observe || watch.leave) return;
-      host.handleViewportInput = dispatch;
-      delete host[HOVER_WATCH];
-    },
-  };
-  function observe(this: PointerHost, data: string): unknown {
-    const previous = watch.leave;
-    if (!previous || !data.startsWith("\x1b[<35;") && data !== "\x1b[O") return dispatch!.call(this, data);
-    watch.leave = undefined;
-    try { return dispatch!.call(this, data); }
-    finally {
-      // The destination reclaims the watch in handleMouse if still hovered.
-      if (watch.leave !== previous) previous();
-      watch.stop();
-    }
-  }
-  host[HOVER_WATCH] = watch;
-  host.handleViewportInput = observe;
-}
-
-function createPointerNavigation(host: PointerHost, targetAt: (event: WidgetMouseEvent) => string | undefined, activate: (target: string) => boolean) {
+function createPointerNavigation(host: NavigatorPointerHost, targetAt: (event: WidgetMouseEvent) => string | undefined, activate: (target: string) => boolean) {
   let hovered: string | undefined;
   let pressed: { target: string; y: number } | undefined;
-  function releaseHover() {
-    hovered = undefined;
-    const watch = host[HOVER_WATCH];
-    if (watch?.leave === leave) { watch.leave = undefined; watch.stop(); }
-  }
-  function leave() {
+  const setPointer = createNavigatorPointer(host, () => {
     if (!hovered) return;
-    releaseHover();
+    hovered = undefined;
     host.requestRender?.();
-  }
+  });
   return {
     get hovered() { return hovered; },
-    reset() { releaseHover(); pressed = undefined; },
+    reset() { setPointer(); hovered = undefined; pressed = undefined; },
     handleMouse(event: WidgetMouseEvent): WidgetMouseResult | undefined {
       if (event.type === "move" || event.type === "leave") {
         const target = event.type === "leave" ? undefined : targetAt(event);
         const changed = hovered !== target;
-        if (target) { hovered = target; watchPointerExit(host, leave); }
-        else releaseHover();
+        hovered = target;
+        setPointer(target ? "pointer" : undefined);
         return changed || target ? { handled: true, render: changed } : undefined;
       }
       if (event.button !== "left" || event.shift || event.alt || event.ctrl) {

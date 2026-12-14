@@ -106,6 +106,24 @@ function acquire(path) {
 }
 export function writeCatalogPreferences(root, id, value) {
     const selected = typeof value === "function" ? (preferences(id, {}), undefined) : preferences(id, value);
+    return updatePreferences(root, settings => {
+        const next = selected ?? preferences(id, value(settings[id] ?? Object.freeze({})));
+        if (Object.keys(next).length)
+            settings[id] = next;
+        else
+            delete settings[id];
+    });
+}
+export function initializeCatalogPreferences(root, defaults) {
+    return updatePreferences(root, settings => {
+        for (const [id, value] of Object.entries(defaults)) {
+            if (Object.hasOwn(settings, id))
+                throw new Error(`Preferences changed for ${id}. Reopen model setup.`);
+            settings[id] = preferences(id, value);
+        }
+    });
+}
+function updatePreferences(root, edit) {
     root = resolve(root);
     const path = join(root, "settings.json");
     let release;
@@ -124,11 +142,7 @@ export function writeCatalogPreferences(root, id, value) {
         checkFile(path);
         release = acquire(path);
         const settings = { ...readCatalogPreferences(root).settings };
-        const next = selected ?? preferences(id, value(settings[id] ?? Object.freeze({})));
-        if (Object.keys(next).length)
-            settings[id] = next;
-        else
-            delete settings[id];
+        edit(settings);
         const result = snapshot(settings);
         pending = join(root, `.settings.json.${randomUUID()}.tmp`);
         const fd = openSync(pending, "wx", 0o600);

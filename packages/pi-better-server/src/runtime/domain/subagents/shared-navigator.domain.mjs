@@ -2,7 +2,7 @@
 import { truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
 import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
 import { createRenderScheduler } from "./shared-render-scheduler.domain.mjs";
-import { setNavigatorPanel } from "./shared-navigator-panels.domain.mjs";
+import { createNavigatorPointer, setNavigatorPanel } from "./shared-navigator-panels.domain.mjs";
 export default function navigatorExtension() {
 }
 export function getNavigatorView() { return state().view ?? "flatten"; }
@@ -421,72 +421,24 @@ function toolStyleSwitch(width, compact, theme, hovered) {
     const size = piVisibleWidth(label);
     return { start: width - size, text: hovered ? highlightPointerTarget(theme, label, size) : label };
 }
-const HOVER_WATCH = Symbol.for("pi-better-harness.navigator.hover-watch");
-function watchPointerExit(host, leave) {
-    const existing = host[HOVER_WATCH];
-    if (existing) {
-        existing.leave = leave;
-        return;
-    }
-    const dispatch = host.handleViewportInput;
-    if (!dispatch)
-        return;
-    const watch = {
-        leave: leave,
-        stop() {
-            if (host.handleViewportInput !== observe || watch.leave)
-                return;
-            host.handleViewportInput = dispatch;
-            delete host[HOVER_WATCH];
-        },
-    };
-    function observe(data) {
-        const previous = watch.leave;
-        if (!previous || !data.startsWith("\x1b[<35;") && data !== "\x1b[O")
-            return dispatch.call(this, data);
-        watch.leave = undefined;
-        try {
-            return dispatch.call(this, data);
-        }
-        finally {
-            if (watch.leave !== previous)
-                previous();
-            watch.stop();
-        }
-    }
-    host[HOVER_WATCH] = watch;
-    host.handleViewportInput = observe;
-}
 function createPointerNavigation(host, targetAt, activate) {
     let hovered;
     let pressed;
-    function releaseHover() {
-        hovered = undefined;
-        const watch = host[HOVER_WATCH];
-        if (watch?.leave === leave) {
-            watch.leave = undefined;
-            watch.stop();
-        }
-    }
-    function leave() {
+    const setPointer = createNavigatorPointer(host, () => {
         if (!hovered)
             return;
-        releaseHover();
+        hovered = undefined;
         host.requestRender?.();
-    }
+    });
     return {
         get hovered() { return hovered; },
-        reset() { releaseHover(); pressed = undefined; },
+        reset() { setPointer(); hovered = undefined; pressed = undefined; },
         handleMouse(event) {
             if (event.type === "move" || event.type === "leave") {
                 const target = event.type === "leave" ? undefined : targetAt(event);
                 const changed = hovered !== target;
-                if (target) {
-                    hovered = target;
-                    watchPointerExit(host, leave);
-                }
-                else
-                    releaseHover();
+                hovered = target;
+                setPointer(target ? "pointer" : undefined);
                 return changed || target ? { handled: true, render: changed } : undefined;
             }
             if (event.button !== "left" || event.shift || event.alt || event.ctrl) {

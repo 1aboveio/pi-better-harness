@@ -5,7 +5,7 @@ id: role.architect
 name: Architect
 description: Owns architecture choices and cross-module boundaries; excludes implementation and acceptance policy.
 defaults:
-  model: openai/gpt-6-astra
+  model: openai/gpt-6.3-astra
   effort: high
   tier: frontier
 ---

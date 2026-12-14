@@ -98,6 +98,24 @@ function acquire(path: string): () => void {
 export function writeCatalogPreferences(root: string, id: string, value: CatalogPreference | ((current: CatalogPreference) => CatalogPreference)): { path: string; settings: CatalogPreferences; digest: string } {
     // Validate literal input before touching disk; updater callbacks run under the lock.
     const selected = typeof value === "function" ? (preferences(id, {}), undefined) : preferences(id, value);
+    return updatePreferences(root, settings => {
+        const next = selected ?? preferences(id, (value as (current: CatalogPreference) => CatalogPreference)(settings[id] ?? Object.freeze({})));
+        if (Object.keys(next).length) settings[id] = next;
+        else delete settings[id];
+    });
+}
+
+/** Apply setup in one replacement, including the conflict check under the settings lock. */
+export function initializeCatalogPreferences(root: string, defaults: CatalogPreferences) {
+    return updatePreferences(root, settings => {
+        for (const [id, value] of Object.entries(defaults)) {
+            if (Object.hasOwn(settings, id)) throw new Error(`Preferences changed for ${id}. Reopen model setup.`);
+            settings[id] = preferences(id, value);
+        }
+    });
+}
+
+function updatePreferences(root: string, edit: (settings: Record<string, CatalogPreference>) => void) {
     root = resolve(root);
     const path = join(root, "settings.json");
     let release: (() => void) | undefined;
@@ -112,9 +130,7 @@ export function writeCatalogPreferences(root: string, id: string, value: Catalog
         checkFile(path);
         release = acquire(path);
         const settings = { ...readCatalogPreferences(root).settings };
-        const next = selected ?? preferences(id, (value as (current: CatalogPreference) => CatalogPreference)(settings[id] ?? Object.freeze({})));
-        if (Object.keys(next).length) settings[id] = next;
-        else delete settings[id];
+        edit(settings);
         const result = snapshot(settings);
         pending = join(root, `.settings.json.${randomUUID()}.tmp`);
         const fd = openSync(pending, "wx", 0o600);

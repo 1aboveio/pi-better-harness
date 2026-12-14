@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { EFFORT_LEVELS, type CatalogDefinition, type PortablePreferences, type ThinkingLevel } from "./catalog-schema.ts";
 import { contentDigest, projectCatalogPaths, userCatalogPaths, type CatalogSnapshot, type LoadCatalogInput, type SaveResult } from "./catalog-store.ts";
-import { writeCatalogPreferences } from "./catalog-preferences.ts";
+import { initializeCatalogPreferences, writeCatalogPreferences } from "./catalog-preferences.ts";
 
 export const AGENT_SESSION_SETTINGS_ENTRY = "pi-better-subagents-agent-settings";
 export type AgentSettingKey = "model" | "effort";
@@ -95,6 +95,27 @@ export function withAgentSessionSettings(snapshot: CatalogSnapshot, settings?: A
     })]));
     const digest = contentDigest(JSON.stringify([snapshot.digest, ordered]));
     return Object.freeze({ ...snapshot, digest, revision: digest, sessionSettings: Object.freeze(ordered) });
+}
+
+export function canInitializeRole(snapshot: CatalogSnapshot, id: string): boolean {
+    const role = snapshot.roles.get(id);
+    return role?.scope === "bundled" && role.schemaLaunchable && role.definition?.kind === "role"
+        && !snapshot.savedSettings?.[id] && !snapshot.sessionSettings?.[id];
+}
+
+export function initializeAgentDefaults(snapshot: CatalogSnapshot, defaults: AgentSessionOverrides, userRoot: string) {
+    if (!Object.keys(defaults).length || snapshot.diagnostics.some(d => d.code === "catalog-preferences" && d.blocking)) {
+        throw new Error("Check catalog preferences before running model setup.");
+    }
+    for (const [id, patch] of Object.entries(defaults)) {
+        if (!canInitializeRole(snapshot, id) || !patch.model || patch.effort === null) {
+            throw new Error(`Cannot initialize ${id}. Reopen model setup.`);
+        }
+    }
+    const root = userCatalogPaths(userRoot).root;
+    mkdirSync(dirname(root), { recursive: true, mode: 0o700 });
+    const { path } = initializeCatalogPreferences(root, defaults);
+    return { ok: true, scope: "user" as const, path, diagnostics: [] };
 }
 
 /** Save selected preference edits without copying or rewriting Markdown definitions. */

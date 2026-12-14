@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { EFFORT_LEVELS } from "./catalog-schema.domain.mjs";
 import { contentDigest, projectCatalogPaths, userCatalogPaths } from "./catalog-store.domain.mjs";
-import { writeCatalogPreferences } from "./catalog-preferences.domain.mjs";
+import { initializeCatalogPreferences, writeCatalogPreferences } from "./catalog-preferences.domain.mjs";
 export const AGENT_SESSION_SETTINGS_ENTRY = "pi-better-subagents-agent-settings";
 function validId(id) {
     return typeof id === "string" && /^(role|agent)\.[a-z0-9]+(?:[.-][a-z0-9]+)*$/.test(id);
@@ -83,6 +83,25 @@ export function withAgentSessionSettings(snapshot, settings) {
         })]));
     const digest = contentDigest(JSON.stringify([snapshot.digest, ordered]));
     return Object.freeze({ ...snapshot, digest, revision: digest, sessionSettings: Object.freeze(ordered) });
+}
+export function canInitializeRole(snapshot, id) {
+    const role = snapshot.roles.get(id);
+    return role?.scope === "bundled" && role.schemaLaunchable && role.definition?.kind === "role"
+        && !snapshot.savedSettings?.[id] && !snapshot.sessionSettings?.[id];
+}
+export function initializeAgentDefaults(snapshot, defaults, userRoot) {
+    if (!Object.keys(defaults).length || snapshot.diagnostics.some(d => d.code === "catalog-preferences" && d.blocking)) {
+        throw new Error("Check catalog preferences before running model setup.");
+    }
+    for (const [id, patch] of Object.entries(defaults)) {
+        if (!canInitializeRole(snapshot, id) || !patch.model || patch.effort === null) {
+            throw new Error(`Cannot initialize ${id}. Reopen model setup.`);
+        }
+    }
+    const root = userCatalogPaths(userRoot).root;
+    mkdirSync(dirname(root), { recursive: true, mode: 0o700 });
+    const { path } = initializeCatalogPreferences(root, defaults);
+    return { ok: true, scope: "user", path, diagnostics: [] };
 }
 export function saveAgentSessionDefaults(snapshot, id, settings, location) {
     const entry = snapshot.roles.get(id) ?? snapshot.agents.get(id);
