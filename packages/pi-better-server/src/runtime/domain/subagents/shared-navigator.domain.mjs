@@ -776,7 +776,7 @@ function buildMainListLayout(rows, width, truncate, fg, options = {}) {
 function shortcutsLine(focused, fg) {
     const selected = state().mainListRows?.find(row => row.navigatorId === state().mainListSelectedId);
     const keys = focused
-        ? `↑↓ switch · Enter detail${selected?.readOnly || selected?.parentRow ? "" : " · x stop"} · Esc unfocus · v layout`
+        ? `↑↓ switch · Enter ${selected?.enterAction ?? "detail"}${selected?.readOnly || selected?.parentRow ? "" : ` · x ${selected?.closeAction ?? "stop"}`} · Esc unfocus · v layout`
         : "← work navigator";
     return dim(keys, fg);
 }
@@ -1039,6 +1039,9 @@ function wrapEditor(inner, deps) {
     state().editorFocusTarget = proxy;
     return proxy;
 }
+function activateProviderView(row) {
+    return Boolean(row?.enterAction && state().providers.get(row.providerId)?.handleDetailInput?.(row.id, "enter"));
+}
 function handleMainListInput(data, deps) {
     const s = state();
     if (!s.mainListFocused && deps.isOpenTrigger(data)) {
@@ -1081,6 +1084,11 @@ function handleMainListInput(data, deps) {
         return true;
     }
     if (deps.matchKey(data, "enter")) {
+        if (activateProviderView(selectedMainListRow())) {
+            unfocusMainList();
+            dismissOverlay();
+            return true;
+        }
         openNavigator();
         return true;
     }
@@ -1519,6 +1527,10 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             }
             else if (deps.matchKey(data, "enter")) {
                 const row = selectedRow();
+                if (activateProviderView(row)) {
+                    backToMain();
+                    return;
+                }
                 if (row?.parentRow || row?.navigatorId !== detailId)
                     openDetail();
                 else {
@@ -1692,7 +1704,7 @@ function buildDetailLines(detail, width, truncate, fg, options = {}) {
     const foldedAction = toggleableSectionId
         ? (options.expandedSections?.has(toggleableSectionId) ? "Enter collapse" : "Enter expand")
         : null;
-    const actions = [foldedAction, ...(detail.footerActions?.length ? detail.footerActions : ["x close"]), "l 10/25"].filter(Boolean).join(" · ");
+    const actions = [foldedAction, ...(detail.footerActions?.length ? detail.footerActions : ["x close"]), detail.evidence.label && "l 10/25"].filter(Boolean).join(" · ");
     lines.push(`   ${options.backControl ?? fg("accent", BACK_TO_MAIN)}${dim(` · ${actions}`, fg)}`);
     lines.push("");
     lines.push(`   status   ${fg(toneColor(detail.statusTone, detail.status), detail.status)}`);
@@ -1740,7 +1752,7 @@ function buildDetailLines(detail, width, truncate, fg, options = {}) {
                 lines.push(raw ? `   ${raw}` : "   ");
         }
     }
-    else {
+    else if (detail.evidence.label) {
         const tailEvidence = isTailEvidence(detail);
         const evidenceLabel = tailEvidence ? `${detail.evidence.label} · latest ${tailRows} rows` : detail.evidence.label;
         lines.push(dim(section(evidenceLabel, width), fg));
@@ -1784,7 +1796,7 @@ function applyDefaultExpandedSections(detail, expandedSections, initializedSecti
     }
 }
 function isFoldableEvidence(detail) {
-    return detail.evidence.format !== "diagnostic" && !isTailEvidence(detail);
+    return Boolean(detail.evidence.label) && detail.evidence.format !== "diagnostic" && !isTailEvidence(detail);
 }
 function isTailEvidence(detail) {
     return /log|transcript/i.test(detail.evidence.label);

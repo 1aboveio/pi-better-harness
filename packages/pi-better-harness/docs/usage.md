@@ -201,10 +201,10 @@ The goal extension also provides the `/goal` and `/harness-settings better-activ
 
 ## Keep An SSH Connection Open
 
-1. In a local Pi terminal with OpenSSH and tmux, ask: “Open a managed SSH connection to `ops@build.example`.” Use the target alias even when SSH config routes it through `ProxyJump`. Interactive menus are unsupported.
-2. Approve the connection and complete any authentication in the private terminal. Pi returns automatically when the OpenSSH master is ready.
-3. Approve verification and confirm the host and account. Ask “Check my identity on this connection,” then “Check free space on `/` on this connection.” Approve each read separately. Pi runs each read on the same login without retrying an uncertain command.
-4. From an empty Pi editor, press **Left**, select the SSH row, and press **Enter**. Press **o** to reopen the same terminal. Return with **F12** (or **Fn-F12** on some Macs), or press **Ctrl+B**, release both keys, then press **D**. Press **x** twice on the row to disconnect.
+1. In a local Pi terminal with OpenSSH and tmux, type `ssh ops@build.example`. Use the target alias even when SSH config routes it through `ProxyJump`. Interactive menus are unsupported.
+2. Complete authentication in the private terminal. Pi returns automatically when the OpenSSH master is ready. Opening the connection runs no diagnostics.
+3. Once Pi is idle, press **Left** in an empty editor, select the SSH row and press **Enter** to view the live terminal read-only. Press **Esc** to return to Pi. The connection stays open.
+4. When you request an identity or disk check, Pi asks permission to read the hostname and account and prompts you to confirm the target on first use. Approve each further read separately. Press **x** twice on the SSH row to disconnect.
 
 See the [SSH package guide](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-ssh#keep-an-ssh-connection-open) for terminal requirements.
 

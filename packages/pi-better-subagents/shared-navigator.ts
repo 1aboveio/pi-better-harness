@@ -32,6 +32,9 @@ export type BackgroundWorkRow = {
   agentId?: string;
   parentAgentId?: string;
   readOnly?: boolean;
+  /** An explicit Enter can open a provider view instead of the generic detail. */
+  enterAction?: string;
+  closeAction?: string;
   treeDepth?: number;
   lastChild?: boolean;
 
@@ -91,7 +94,7 @@ export type BackgroundWorkProvider = {
   detail(id: string, now: number, options?: { logTailLines?: number }): BackgroundWorkDetail | null;
   armCloseLabel(row: BackgroundWorkRow): string;
   close(id: string): BackgroundWorkCloseOutcome;
-  /** Return true when this detail handled the key. The navigator refreshes the sheet. */
+  /** Return true when handled. "enter" and "o" transfer focus out of the navigator. */
   handleDetailInput?(id: string, data: string): boolean;
   /** An explicit navigator interaction may attach a deferred work subscription. */
   onOpen?(): void;
@@ -877,7 +880,7 @@ function buildMainListLayout(
 function shortcutsLine(focused: boolean, fg: (color: string, value: string) => string): string {
   const selected = state().mainListRows?.find(row => row.navigatorId === state().mainListSelectedId);
   const keys = focused
-    ? `↑↓ switch · Enter detail${selected?.readOnly || selected?.parentRow ? "" : " · x stop"} · Esc unfocus · v layout`
+    ? `↑↓ switch · Enter ${selected?.enterAction ?? "detail"}${selected?.readOnly || selected?.parentRow ? "" : ` · x ${selected?.closeAction ?? "stop"}`} · Esc unfocus · v layout`
     : "← work navigator";
   return dim(keys, fg);
 }
@@ -1111,6 +1114,10 @@ function wrapEditor(inner: any, deps: HostDeps): unknown {
   return proxy;
 }
 
+function activateProviderView(row: InternalRow | undefined): boolean {
+  return Boolean(row?.enterAction && state().providers.get(row.providerId)?.handleDetailInput?.(row.id, "enter"));
+}
+
 function handleMainListInput(data: string, deps: HostDeps): boolean {
   const s = state();
   if (!s.mainListFocused && deps.isOpenTrigger(data)) {
@@ -1149,6 +1156,11 @@ function handleMainListInput(data: string, deps: HostDeps): boolean {
     return true;
   }
   if (deps.matchKey(data, "enter")) {
+    if (activateProviderView(selectedMainListRow())) {
+      unfocusMainList();
+      dismissOverlay();
+      return true;
+    }
     openNavigator();
     return true;
   }
@@ -1592,6 +1604,7 @@ function createOverlayComponent(
       }
       else if (deps.matchKey(data, "enter")) {
         const row = selectedRow();
+        if (activateProviderView(row)) { backToMain(); return; }
         if (row?.parentRow || row?.navigatorId !== detailId) openDetail();
         else {
           const sectionId = firstToggleableSectionId(detail);
@@ -1781,7 +1794,7 @@ function buildDetailLines(
   const foldedAction = toggleableSectionId
     ? (options.expandedSections?.has(toggleableSectionId) ? "Enter collapse" : "Enter expand")
     : null;
-  const actions = [foldedAction, ...(detail.footerActions?.length ? detail.footerActions : ["x close"]), "l 10/25"].filter(Boolean).join(" · ");
+  const actions = [foldedAction, ...(detail.footerActions?.length ? detail.footerActions : ["x close"]), detail.evidence.label && "l 10/25"].filter(Boolean).join(" · ");
   lines.push(`   ${options.backControl ?? fg("accent", BACK_TO_MAIN)}${dim(` · ${actions}`, fg)}`);
   lines.push("");
   lines.push(`   status   ${fg(toneColor(detail.statusTone, detail.status), detail.status)}`);
@@ -1824,7 +1837,7 @@ function buildDetailLines(
       lines.push(dim(section(`${detail.evidence.label} · showing ${shown.length}/${wrapped.length} rows`, width), fg));
       for (const raw of shown) lines.push(raw ? `   ${raw}` : "   ");
     }
-  } else {
+  } else if (detail.evidence.label) {
     const tailEvidence = isTailEvidence(detail);
     const evidenceLabel = tailEvidence ? `${detail.evidence.label} · latest ${tailRows} rows` : detail.evidence.label;
     lines.push(dim(section(evidenceLabel, width), fg));
@@ -1867,7 +1880,7 @@ function applyDefaultExpandedSections(detail: BackgroundWorkDetail | null, expan
 }
 
 function isFoldableEvidence(detail: BackgroundWorkDetail): boolean {
-  return detail.evidence.format !== "diagnostic" && !isTailEvidence(detail);
+  return Boolean(detail.evidence.label) && detail.evidence.format !== "diagnostic" && !isTailEvidence(detail);
 }
 
 function isTailEvidence(detail: BackgroundWorkDetail): boolean {

@@ -18,6 +18,7 @@ bind-key -n F12 detach-client
 export interface ManagedTerminal {
   login(signal?: AbortSignal): Promise<void>;
   attach(signal?: AbortSignal): Promise<void>;
+  view(): Promise<void>;
   readIdentity(signal?: AbortSignal): Promise<string>;
   readDisk(identity: SshIdentity, signal?: AbortSignal): Promise<string>;
   close(): Promise<void>;
@@ -102,14 +103,20 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     }
   }
 
+  async function checkMaster(signal?: AbortSignal) {
+    await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", "check", "--", host],
+      { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
+  }
+
+  let authenticated = false;
   async function returnAfterLogin(client: ChildProcess, signal: AbortSignal) {
     // The socket can appear before the listener is ready. Only this local
     // check is retried, never the detach or a remote diagnostic.
     for (let remaining = 5; remaining > 0; remaining--) {
       if (closing || signal.aborted) return;
       try {
-        await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", "check", "--", host],
-          { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
+        await checkMaster(signal);
+        authenticated = true;
         break;
       } catch {
         if (remaining === 1) return;
@@ -127,11 +134,21 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     }
   }
 
-  async function attach(signal?: AbortSignal, login = false) {
+  async function attach(mode: "login" | "view" | "interactive", signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (closing) throw new Error("The SSH terminal is unavailable.");
     const args = [...base, "attach-session", "-t", "=ssh"];
-    if (login) args.push(";", "wait-for", "-S", "login-attached");
+    if (mode === "login") args.push(";", "wait-for", "-S", "login-attached");
+    if (mode === "view") {
+      // Enforce read-only input at the tmux client. No pane text crosses into Pi.
+      args.push("-r", ";", "bind-key", "-n", "Escape", "detach-client",
+        ";", "set-option", "-g", "status-format[0]", `Read-only  |  SSH ${host}`,
+        ";", "set-option", "-g", "status-format[1]", "Esc  Return to Pi",
+        ";", "set-option", "-g", "status-format[2]", "SSH stays connected");
+    }
+    if (mode === "interactive") {
+      args.push(";", "unbind-key", "-n", "Escape", ";", "source-file", configPath);
+    }
     const client = spawn("tmux", args, { cwd, env, signal, stdio: "inherit" });
     const lifetime = new AbortController();
     const checkSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
@@ -145,7 +162,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
           if (failed || code !== 0) reject(new Error("Could not attach to the local SSH terminal."));
           else resolve();
         });
-        if (!login) return;
+        if (mode !== "login") return;
         let started = false;
         const checkReady = () => {
           if (started || closing || checkSignal.aborted || !existsSync(control)) return;
@@ -165,11 +182,15 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
       lifetime.abort();
       watcher?.close();
     }
+    // Manual detach can precede authentication. Verify the local socket
+    // before reporting a connection, without opening a remote command channel.
+    if (mode === "login" && !authenticated) await checkMaster(signal);
   }
 
   return {
-    login(signal) { return attach(signal, true); },
-    attach,
+    login(signal) { return attach("login", signal); },
+    attach(signal) { return attach("interactive", signal); },
+    view() { return attach("view"); },
     readIdentity(signal) { return readDirect("hostname && id -un", signal); },
     readDisk(identity, signal) {
       return readDirect(`test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)} && LC_ALL=C df -Pk /`, signal);

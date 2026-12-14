@@ -96,9 +96,9 @@ activate Main or Background confinement by default.
 
 ### Managed SSH connections
 
-With `pi-better-ssh` installed, each managed SSH connection has one Background Tasks row. It shows login, connected and closed states, the requested target, the confirmed host and effective account. Use a target alias with `ProxyJump` for an authorized bastion route. Shared menus are unsupported. Completing an identity or disk diagnostic leaves the row connected.
+With `pi-better-ssh` installed, each managed SSH connection has one Background Tasks row. It shows the requested target and connection status. The hostname and account appear after you confirm them for a diagnostic. Use a target alias with `ProxyJump` for an authorized bastion route. Shared menus are unsupported.
 
-Focus Background Tasks with **Left** from an empty editor and press **Enter** on the SSH row. Press **o** for **Open terminal** to reattach to the same connection. Press **x** twice for **Disconnect**. If SSH exits, the row changes to **closed** automatically. Login stays in the local terminal.
+When Pi is idle, press **Left** in an empty editor and select the SSH row. Press **Enter** to view the same terminal live in read-only mode. Press **Esc** to return to Pi without disconnecting. Press **x** twice on the row to disconnect. If SSH exits, the row changes to **closed** automatically. Login and terminal output stay in the local terminal.
 
 
 ### Remote commands and watches

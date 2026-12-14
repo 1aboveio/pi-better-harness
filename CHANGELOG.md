@@ -6,6 +6,28 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.77.0] - 2026-12-14
+
+- Open a persistent SSH connection with a direct request such as `ssh build.example`. In Work Navigator, press Enter on the SSH row to view the live terminal read-only. Press Esc to return to Pi and keep the connection open.
+- Pi now waits until you request a diagnostic to read and confirm the remote hostname and login account.
+
+## [pi-better-ssh@0.4.0] - 2026-12-14
+
+- Skip the connection prompt once for a recognized interactive request that names the exact target. Check local OpenSSH readiness without running a diagnostic on login.
+- View the existing terminal read-only from Work Navigator. Request the `terminal` action explicitly for an interactive shell.
+
+## [pi-better-server@0.18.1] - 2026-12-14
+
+- Update the bundled Work Navigator to support read-only SSH views.
+
+## [pi-better-subagents@0.46.1] - 2026-12-14
+
+- Open the read-only SSH view from the shared work list alongside subagents.
+
+## [pi-better-background-tasks@0.24.8] - 2026-12-14
+
+- Show the SSH row's view and disconnect actions. Press Enter to view the session without opening a folded detail.
+
 ## [pi-better-harness@0.76.0] - 2026-12-14
 
 - Choose **Agents → Initialize agent models** in `/harness-settings` to review replacements for missing models and save them in one step. Press F2 in the agent list to choose by tier.

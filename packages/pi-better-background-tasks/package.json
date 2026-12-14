@@ -1,6 +1,6 @@
 {
   "name": "pi-better-background-tasks",
-  "version": "0.24.7",
+  "version": "0.24.8",
   "description": "Pi extension for durable background shell tasks, watchers, logs, and status inspection.",
   "license": "MIT",
   "type": "module",
@@ -75,7 +75,7 @@
     "vitest": "^3.0.0"
   },
   "dependencies": {
-    "pi-better-server": "0.18.0",
+    "pi-better-server": "0.18.1",
     "proper-lockfile": "^4.1.2"
   }
 }
