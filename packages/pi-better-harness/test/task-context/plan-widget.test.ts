@@ -4,6 +4,49 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { replacePlan } from "../../extensions/task-context/plan-state.js";
 import { renderCompactPlan } from "../../extensions/task-context/plan-render.js";
 import { createPlanWidget } from "../../extensions/task-context/plan-widget.js";
+import { renderWorkflowFrame, type WorkflowFrame } from "../../extensions/task-context/workflow-view.js";
+
+test("the workflow divider uses its drag bounds and releases the pointer outside the panel", () => {
+  const writes: string[] = [];
+  const resize = "\x1b]22;ew-resize\x1b\\";
+  const reset = "\x1b]22;\x1b\\";
+  const dispatch = (_data: string) => false;
+  const tui = { terminal: { write: (data: string) => writes.push(data) }, handleViewportInput: dispatch };
+  let frame: WorkflowFrame;
+  const widget = createPlanWidget(width => {
+    const node = { ids: ["ship"], name: "ship", label: [{ color: "text", text: "Ship" }], parents: [] };
+    frame = renderWorkflowFrame([], [node], ["Heading"], width, { fg: (_, text) => text }, false);
+    return frame.lines;
+  }, () => false, () => false, () => assert.fail("unexpected toggle"), undefined,
+  { resizeAt: (x, y) => frame.resizeAt(x, y), save: () => assert.fail("unexpected save") }, tui);
+  const width = 80;
+  const lines = widget.render(width);
+  const y = lines.findIndex(line => line.includes(" │ "));
+  assert.ok(y > 1);
+  const x = lines[y]!.indexOf("│");
+  const move = { type: "move", button: "none", x, y, width };
+  widget.handleMouse({ ...move, y: y - 1 });
+  widget.handleMouse({ ...move, x: x - 2 });
+  assert.deepEqual(writes, []);
+  for (const dx of [-1, 0, 1]) {
+    assert.deepEqual(widget.handleMouse({ ...move, x: x + dx }), { handled: true, render: false });
+  }
+  assert.deepEqual(writes, [resize]);
+  tui.handleViewportInput("\x1b[<35;1;1M");
+  assert.deepEqual(writes, [resize, reset]);
+  assert.equal(tui.handleViewportInput, dispatch);
+  widget.handleMouse(move);
+  tui.handleViewportInput("\x1b[O");
+  assert.equal(tui.handleViewportInput, dispatch);
+  widget.handleMouse(move);
+  widget.render(30);
+  widget.handleMouse({ ...move, width: 30, x: 15 });
+  assert.deepEqual(writes, [resize, reset, resize, reset, resize, reset]);
+  widget.render(width);
+  widget.handleMouse(move);
+  widget.invalidate();
+  assert.equal(writes.at(-1), reset);
+});
 
 test("plain left clicks unfold and fold the real plan render without capturing editor keys", () => {
   const plan = replacePlan(null, Array.from({ length: 9 }, (_, index) => ({ step: `Task ${index + 1}`, status: "pending" })), undefined, 100);

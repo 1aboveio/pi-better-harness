@@ -1,4 +1,5 @@
 import type { Component } from "@earendil-works/pi-tui";
+import { createNavigatorPointer, type NavigatorPointerHost } from "../shared-navigator-panels.js";
 import type { WorkflowFrame } from "./workflow-view.js";
 
 // Structural typing keeps keyboard-only Pi versions compatible with the fullscreen mouse API.
@@ -29,16 +30,36 @@ export function createPlanWidget(
   toggle: () => void,
   actionAt?: (x: number, y: number) => (() => void) | undefined,
   divider?: { resizeAt: WorkflowFrame["resizeAt"]; save(share: number): void },
+  tui?: NavigatorPointerHost,
 ): Component & { handleMouse(event: PlanMouseEvent): PlanMouseResult | undefined } {
   let lines: string[] = [];
   let drag: { start: number; width: number; shareAt(x: number): number; preview?: number } | undefined;
+  let hover: PlanMouseEvent | undefined;
+  const setPointer = tui && createNavigatorPointer(tui, () => { hover = undefined; });
+  function updateHover(event?: PlanMouseEvent) {
+    hover = undefined;
+    if (event && event.x >= 0 && event.x < event.width && event.y >= 1 && event.y <= lines.length) {
+      const y = event.y - 1;
+      const shape = divider?.resizeAt(event.x, y) ? "col-resize" : actionAt?.(event.x, y) ? "pointer" : undefined;
+      if (shape) {
+        hover = event;
+        setPointer?.(shape);
+        return { handled: true as const, render: false };
+      }
+    }
+    setPointer?.();
+    return undefined;
+  }
   return {
     render(width) {
       if (drag && drag.width !== width) drag = undefined;
       lines = render(width, isFoldable() ? isExpanded() ? "▾" : "▸" : undefined, drag?.preview);
+      if (hover && !drag) updateHover(hover.width === width ? hover : undefined);
       return lines.length ? ["", ...lines] : [];
     },
     handleMouse(event) {
+      if (event.type === "leave") return updateHover();
+      if (event.type === "move") return updateHover(event);
       if (drag && (event.type === "drag" || event.type === "release")) {
         const share = event.x === drag.start ? undefined : drag.shareAt(event.x);
         const changed = share !== drag.preview;
@@ -46,6 +67,7 @@ export function createPlanWidget(
         if (event.type === "release") {
           drag = undefined;
           if (share !== undefined) divider?.save(share);
+          updateHover(event);
         }
         return { handled: true, render: changed };
       }
@@ -55,6 +77,8 @@ export function createPlanWidget(
       if (shareAt) {
         if (event.type === "click") return { handled: true, render: false };
         drag = { start: event.x, width: event.width, shareAt };
+        hover = event;
+        setPointer?.("col-resize");
         // Capture this widget with its local origin inside the composite navigator panel.
         if (event.screenX === undefined || event.screenY === undefined) return { handled: true, capture: true, render: false };
         return {
@@ -72,6 +96,6 @@ export function createPlanWidget(
       action();
       return { handled: true, render: true };
     },
-    invalidate() { lines = []; drag = undefined; },
+    invalidate() { lines = []; drag = undefined; updateHover(); },
   };
 }

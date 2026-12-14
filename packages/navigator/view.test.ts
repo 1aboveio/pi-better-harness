@@ -33,7 +33,10 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
   try {
     loadNavigatorView(); assert.equal(getNavigatorView(),'flatten');
     ensureBackgroundWorkNavigator(ctx,{createDefaultEditor:()=>({getText:()=>'',handleInput(){}}),isOpenTrigger:data=>data==='left',matchKey:(data,key)=>data===key,truncate:truncateToWidth});
-    const mounted = widget({requestRender(){}}, theme);
+    const writes: string[] = [];
+    const pointer = '\x1b]22;pointer\x1b\\';
+    const reset = '\x1b]22;\x1b\\';
+    const mounted = widget({requestRender(){}, terminal:{write:(data:string)=>writes.push(data)}}, theme);
     const render = (width:number) => mounted.render(width) as string[];
     assert.match(render(100).join('\n'),/subagents/);
     assert.equal((render(100).join('\n').match(/developer/g) ?? []).length,1,'flatten merges attempts of one conversation');
@@ -44,7 +47,9 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     assert.deepEqual(mounted.handleMouse(move), {handled:true, render:true});
     assert.match(render(100)[y]!, /\x1b\[7m≡ \[Flat\] \/ Tree\x1b\[27m$/);
     assert.deepEqual(mounted.handleMouse(move), {handled:true, render:false});
+    assert.deepEqual(writes, [pointer]);
     assert.deepEqual(mounted.handleMouse({...move, type:'leave', y:-1}), {handled:true, render:true});
+    assert.deepEqual(writes, [pointer, reset]);
     assert.doesNotMatch(render(100)[y]!, /\x1b\[7m/);
     assert.equal(providerReads, reads, 'hover and paint reuse the visible rows');
     mounted.handleMouse({...move, type:'press', button:'left'});
@@ -80,6 +85,10 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
         const x = lines[y]!.indexOf(label);
         assert.ok(x >= 0);
         const event = { button: 'left', x, y, width: 100 };
+        writes.length = 0;
+        mounted.handleMouse({ ...event, type: 'move', button: 'none' });
+        mounted.handleMouse({ ...event, type: 'move', button: 'none', x: 0 });
+        assert.deepEqual(writes, [pointer, reset], label);
         assert.deepEqual(mounted.handleMouse({ ...event, type: 'press' }), { handled: true, render: false });
         assert.deepEqual(mounted.handleMouse({ ...event, type: 'click' }), { handled: true, render: true });
       };
