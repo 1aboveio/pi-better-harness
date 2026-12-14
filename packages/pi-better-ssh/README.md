@@ -45,12 +45,15 @@ Use `remote_bash` when the foreground turn should wait for a short remote comman
 
 ## Keep An SSH Connection Open
 
-Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. The target needs a POSIX-compatible shell and `hostname`, `id`, and `df`. Install `pi-better-background-tasks` to manage the connection from the navigator, or use the `terminal` and `disconnect` actions of `ssh_session`.
+Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. Install `pi-better-background-tasks` for Work Navigator. Only diagnostics require a POSIX-compatible shell, `hostname`, `id`, and `df` on the target.
 
-1. Ask Pi to open a managed connection to a target alias or `user@host`. OpenSSH reads the route, including any authorized `ProxyJump`, from your SSH config.
-2. Approve the connection. Verify host keys and complete any password or MFA prompts in the private SSH terminal. Pi returns automatically when it detects the authenticated OpenSSH master.
-3. Approve the identity check and confirm the hostname and effective login account. Ask Pi for `identity` or `disk` with the session ID. Each approval runs a fresh read on a separate command channel of that connection. The disk check verifies the host and account before running `df -Pk /`.
-4. In Background Tasks, press **o** to reopen the same terminal. Return with **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then **D**. These shortcuts also work if automatic return is unavailable after login. Press **x** twice on the row to disconnect.
+1. Type a direct request such as `ssh airflow-prod` or `ssh 到 airflow-prod 并保持连接`. Pi skips the open prompt once when it recognizes the request and the target matches exactly. Otherwise it asks before connecting. OpenSSH reads the route, including any configured `ProxyJump`, from your SSH config.
+2. Verify host keys and complete any password or MFA prompts in the private SSH terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
+3. Once Pi is idle, press **Left** in an empty editor, select the SSH row and press **Enter**. The live terminal opens read-only. Keystrokes never reach the remote shell in this view. Press **Esc** to return to Pi and keep the connection open. Press **x** twice on the navigator row to disconnect.
+
+For interactive input, explicitly request the `terminal` action with the session ID and confirm. Return with **F12** or **Ctrl+B**, then **D**.
+
+The first `identity` or `disk` request asks permission to read the hostname and login account, then asks you to confirm the target. Declining leaves the connection open. Pi asks before each further read. Diagnostics use a separate channel on the same connection, so their output appears in Pi. The disk check verifies the confirmed host and account before running `df -Pk /`.
 
 For example, open the target alias configured below with `ssh_session`:
 

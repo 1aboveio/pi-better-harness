@@ -13,15 +13,14 @@ const fixtureKey = "synthetic-menu-password";
 it.skipIf(!hasTmux)("hands off a private SSH login automatically and runs separately approved reads on the same master", async () => {
   const root = mkdtempSync("/tmp/pi-managed-ssh-");
   const env = {
-    ...process.env, TMUX: "", TMUX_TMPDIR: root, TERM: "xterm-256color",
+    HOME: root, LANG: "en_US.UTF-8", TMUX: "", TMUX_TMPDIR: root, TERM: "xterm-256color",
     PATH: `${root}:${process.env.PATH}`, PI_CODING_AGENT_DIR: join(root, "agent"),
     PI_OFFLINE: "1", PI_FIXTURE_ROOT: root,
   };
-  for (const name of ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"]) {
-    delete (env as NodeJS.ProcessEnv)[name];
-  }
   const resultPath = join(root, "result.json");
-  const terminal = (...args: string[]) => execFileSync("tmux", ["-L", "fixture", "-f", "/dev/null", ...args], { env, encoding: "utf8", timeout: 3000 });
+  const terminal = (...args: string[]) => execFileSync("tmux", ["-L", "fixture", "-f", "/dev/null", ...args], {
+    env, encoding: "utf8", timeout: args[0] === "new-session" ? 10_000 : 3000,
+  });
   const screen = () => terminal("capture-pane", "-p", "-e", "-t", "pi");
   const key = (...keys: string[]) => terminal("send-keys", "-t", "pi", ...keys);
   const line = (text: string) => { key("-l", text); key("Enter"); };
@@ -51,9 +50,7 @@ it.skipIf(!hasTmux)("hands off a private SSH login automatically and runs separa
     else { key("C-b"); key("d"); }
   }
   async function start(host: string) {
-    line(`/fixture-ssh ${JSON.stringify({ action: "open", host })}`);
-    await see(/Open managed SSH connection/);
-    key("Enter");
+    line(`/fixture-ssh ${JSON.stringify({ action: "open", host, prompt: `ssh 到 ${host} 并保持链接` })}`);
     if (host === "buildbot$@jump-target.example") {
       await see(/Fixture password/);
       line(fixtureKey);
@@ -76,6 +73,16 @@ it.skipIf(!hasTmux)("hands off a private SSH login automatically and runs separa
     return output;
   }
 
+  async function confirmIdentity(id: string) {
+    line(`/fixture-ssh ${JSON.stringify({ action: "identity", session_id: id })}`);
+    await see(/Read the hostname and login account/);
+    key("Enter");
+    await see(/reports buildbot\$@selected\.example/);
+    key("Enter");
+    await expectResult(/selected\.example\\nbuildbot\$/);
+    await see(/connected.*@selected\.example/);
+  }
+
   try {
     mkdirSync(env.PI_CODING_AGENT_DIR);
     const serial = join(root, "shell-pid");
@@ -95,6 +102,7 @@ exec "${realTmux}" "$@"
 if [ "$1" = -F ]; then
   if [ "$5" = -O ] && [ "$6" = check ]; then
     [ -f "$4" ] || exit 1
+    [ -f "$PI_FIXTURE_ROOT/manual" ] && exit 0
     # The control path can appear before the master accepts a local check.
     echo check >> "$PI_FIXTURE_ROOT/control-checks"
     [ "$(wc -l < "$PI_FIXTURE_ROOT/control-checks")" -gt 1 ] || exit 1
@@ -127,6 +135,7 @@ if [ "$target" = 'buildbot$@jump-target.example' ]; then
   exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
 fi
 [ "$target" = build.example ] || [ "$target" = 'buildbot$@build.example' ] || exit 1
+echo "$4" > "$PI_FIXTURE_ROOT/manual"
 export FIXTURE_ACCOUNT='buildbot$'
 exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
 `, { mode: 0o700 });
@@ -157,7 +166,11 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 2
 import { registerManagedSsh } from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/managed-session.ts"))};
 export default function(pi) {
   let tool;
+  const handlers = {};
+  // Slash commands run before input handlers. Never send stray test keys to a model.
+  pi.on("input", () => ({ action: "handled" }));
   registerManagedSsh(new Proxy(pi, { get(target, key) {
+    if (key === 'on') return (name, handler) => { handlers[name] = handler; pi.on(name, handler); };
     if (key === 'registerTool') return definition => { tool = definition; pi.registerTool(definition); };
     const value = target[key];
     return typeof value === 'function' ? value.bind(target) : value;
@@ -166,7 +179,20 @@ export default function(pi) {
     try {
       const params = JSON.parse(args);
       const rows = () => globalThis[Symbol.for('pi-better-harness.navigator.state')].mainListRows;
-      const { foreign, attemptReattach, ...input } = params;
+      if (params.action === 'show-main') {
+        pi.events.emit("pi-better-background-tasks:register-session-provider", { ctx, provider: {
+          id: "subagents", label: "Subagents", priority: 10, visibleCount: () => 1, listRows: () => [],
+          parentRow: () => ({ providerId: "subagents", id: "main", name: "main", status: "idle",
+            statusTone: "muted", kind: "main agent", primary: "idle", elapsed: "", sortStartedAt: 0 }),
+          detail: () => null,
+        }});
+        return;
+      }
+      const { foreign, attemptReattach, prompt, source = 'interactive', ...input } = params;
+      if (prompt) {
+        handlers.input({ source, text: prompt }, ctx);
+        handlers.before_agent_start({ prompt }, ctx);
+      }
       const scope = foreign === 'workspace' ? { ...ctx, cwd: ctx.cwd + '/foreign' } : foreign === 'session' ? {
         ...ctx, sessionManager: { getSessionId: () => 'foreign-session' },
       } : ctx;
@@ -186,15 +212,52 @@ export default function(pi) {
       "-e", fixtureExtension, "--approve", "--no-skills", "--no-context-files", "--no-session");
     await see(/Press ctrl\+o to show full startup help/);
 
+    line('/fixture-ssh {"action":"open","host":"other.example","prompt":"ssh build.example"}');
+    await see(/Connect to other.example/);
+    key("Down", "Enter");
+    await expectResult(/SSH login cancelled/);
+    expect(sshSockets()).toHaveLength(0);
+
+    line('/fixture-ssh {"action":"open","host":"build.example","prompt":"ssh build.example","source":"extension"}');
+    await see(/Connect to build.example/);
+    key("Down", "Enter");
+    await expectResult(/SSH login cancelled/);
+    await start("build.example");
+    detach("F12");
+    await expectResult(/SSH terminal closed before handoff/);
+    await expect.poll(() => sshSockets().length).toBe(0);
+    line('/fixture-ssh {"action":"open","host":"build.example"}');
+    await see(/Connect to build.example/);
+    key("Down", "Enter");
+    await expectResult(/SSH login cancelled/);
+    key("Left", "x");
+    await see(/x again to dismiss/);
+    key("x");
+    await expect.poll(() => stripVTControlCharacters(screen())).not.toMatch(/SSH build\.example/);
+
     await start("build.example");
     line("ssh_fixture_value=kept");
+    const manual = join(root, "manual");
+    const finishLogin = () => writeFileSync(readFileSync(manual, "utf8").trim(), "");
+    finishLogin();
     detach("F12");
-    await see(/Verify selected SSH host/);
-    key("Enter");
-    await see(/Use buildbot\$@selected\.example/);
-    key("Enter");
-    const opened = JSON.parse(await expectResult(/buildbot\$@selected\.example/));
+    const opened = JSON.parse(await expectResult(/SSH connected to build\.example/));
     const id = opened.details.session_id;
+    expect(existsSync(join(root, "identity-calls"))).toBe(false);
+    const originalShell = readFileSync(serial, "utf8");
+    await see(/SSH build\.example.*connected/);
+    for (let i = 0; i < 2; i++) {
+      key("Left", "Enter");
+      await see(/Read-only.*SSH build\.example/);
+      await see(/target-fixture>/);
+      line('touch "$PI_FIXTURE_ROOT/should-not-exist"');
+      key("Escape");
+      await see(/SSH build\.example.*connected/);
+      expect(readFileSync(serial, "utf8")).toBe(originalShell);
+      expect(existsSync(join(root, "should-not-exist"))).toBe(false);
+      expect(sshSockets()).toHaveLength(1);
+    }
+    expect(existsSync(join(root, "identity-calls"))).toBe(false);
     for (const foreign of ["workspace", "session"]) {
       line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: id, foreign })}`);
       await expectResult(/belongs to this Pi session/);
@@ -210,27 +273,43 @@ export default function(pi) {
     key("Down", "Enter");
     await expectResult(/SSH diagnostic declined/);
     expect(existsSync(diskCalls)).toBe(false);
-    await diagnostic("identity", id, /selected\.example\\nbuildbot\$/);
+    await confirmIdentity(id);
+    expect(readFileSync(join(root, "identity-calls"), "utf8")).toBe("identity\n");
     await diagnostic("disk", id, /fixture 100 20 80/);
     expect(readFileSync(diskCalls, "utf8")).toBe("buildbot$\n");
-    key("Left", "Enter");
-    await see(/Open terminal.*Disconnect/);
-    key("o");
+    line(`/fixture-ssh ${JSON.stringify({ action: "terminal", session_id: id })}`);
     await see(/Open SSH terminal/);
     key("Enter");
     await see(/target-fixture>/);
     line("clear; printf '%s\\n' \"$ssh_fixture_value\"");
     const redrawn = await see(/^kept\s*$/m);
     expect(redrawn).toContain("SSH stays connected");
+    expect(redrawn).toContain("F12");
+    expect(redrawn).not.toContain("Read-only");
     detach("prefix");
+    await expectResult(/SSH terminal handed back/);
     await see(/connected.*buildbot\$@selected\.example/);
     await expect.poll(() => stripVTControlCharacters(screen()).match(/connected.*buildbot\$@selected\.example/g)?.length, { timeout: 2500 }).toBe(1);
     line('/fixture-ssh {"action":"rows"}');
     const rows = JSON.parse(await expectResult(/"status":"connected"/));
     expect(rows).toMatchObject([{ id, status: "connected" }]);
     expect(rows).toHaveLength(1);
-    key("Left", "Enter");
-    await see(/Open terminal.*Disconnect/);
+    line('/fixture-ssh {"action":"show-main"}');
+    await see(/main.*idle/);
+    key("Left");
+    await see(/Enter detail/);
+    if (!stripVTControlCharacters(screen()).includes("[Tree]")) key("v");
+    await see(/\[Tree\]/);
+    key("Down");
+    const sheet = stripVTControlCharacters(await see(/Enter View read-only/));
+    expect(sheet).not.toMatch(/folded|Enter expand|10\/25|Login stays/);
+    key("Enter");
+    await see(/Read-only.*SSH build\.example/);
+    await see(/^kept\s*$/m);
+    key("Escape");
+    await see(/SSH build\.example.*connected/);
+    key("Left", "Down");
+    await see(/Enter view read-only.*x disconnect/);
     key("x");
     await see(/x again to disconnect/);
     key("x");
@@ -240,12 +319,10 @@ export default function(pi) {
     key("Escape", "Escape");
 
     await start("build.example");
+    finishLogin();
     detach("F12");
-    await see(/Verify selected SSH host/);
-    key("Enter");
-    await see(/Use buildbot\$@selected\.example/);
-    key("Enter");
-    const changedId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
+    const changedId = JSON.parse(await expectResult(/SSH connected to build\.example/)).details.session_id;
+    await confirmIdentity(changedId);
     const changedAccount = join(root, "change-account");
     writeFileSync(changedAccount, "");
     const diskBeforeChange = readFileSync(diskCalls, "utf8");
@@ -258,15 +335,16 @@ export default function(pi) {
     rmSync(changedAccount);
 
     await start("build.example");
+    finishLogin();
     detach("F12");
-    await see(/Verify selected SSH host/);
-    key("Enter");
-    await see(/Use buildbot\$@selected\.example/);
-    key("Enter");
-    const interruptedId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
+    const interruptedId = JSON.parse(await expectResult(/SSH connected to build\.example/)).details.session_id;
     writeFileSync(join(root, "hold-disk"), "");
     line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: interruptedId })}`);
-    await see(/Run read-only SSH diagnostic/);
+    await see(/Read the hostname and login account/);
+    key("Enter");
+    await see(/reports buildbot\$@selected\.example/);
+    key("Enter");
+    await see(/Read root filesystem usage on buildbot\$@selected\.example/);
     key("Enter");
     await expect.poll(() => existsSync(diskPid)).toBe(true);
     const disk = Number(readFileSync(diskPid, "utf8"));
@@ -281,12 +359,9 @@ export default function(pi) {
     await expect.poll(() => sshSockets().length).toBe(0);
 
     await start("buildbot$@build.example");
+    finishLogin();
     detach("F12");
-    await see(/Verify selected SSH host/);
-    key("Enter");
-    await see(/Use buildbot\$@selected\.example/);
-    key("Enter");
-    const { details: { session_id: lostId } } = JSON.parse(await expectResult(/SSH connected to buildbot\$@selected\.example/));
+    const { details: { session_id: lostId } } = JSON.parse(await expectResult(/SSH connected to buildbot\$@build\.example/));
     process.kill(Number(readFileSync(serial, "utf8")), "SIGKILL");
     await expect.poll(() => sshSockets().length).toBe(0);
     line(`/fixture-ssh ${JSON.stringify({ action: "identity", session_id: lostId })}`);
@@ -297,12 +372,10 @@ export default function(pi) {
       await expectResult(/Shared menus are unsupported/);
     }
     rmSync(join(root, "hold-disk"));
+    rmSync(manual);
     await start("buildbot$@jump-target.example");
-    await see(/Verify selected SSH host/);
-    key("Enter");
-    await see(/Use buildbot\$@selected\.example/);
-    key("Enter");
     const jumpId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
+    await confirmIdentity(jumpId);
     const beforeDisk = readFileSync(diskCalls, "utf8");
     const beforeIdentity = readFileSync(join(root, "identity-calls"), "utf8");
     await diagnostic("identity", jumpId, /selected\.example\\nbuildbot\$/);
@@ -319,13 +392,13 @@ export default function(pi) {
     await expect.poll(() => sshSockets().length).toBe(0);
 
     writeFileSync(join(root, "slow-attach"), "");
-    line('/fixture-ssh {"action":"open","host":"fast-key.example"}');
-    await see(/Open managed SSH connection/);
-    key("Enter");
-    await see(/Verify selected SSH host/);
+    line('/fixture-ssh {"action":"open","host":"fast-key.example","prompt":"ssh fast-key.example"}');
+    const fastId = JSON.parse(await expectResult(/SSH connected to fast-key/)).details.session_id;
     expect(readFileSync(join(root, "key-logins"), "utf8")).toBe("login\n");
-    key("Down", "Enter");
-    await expectResult(/SSH handoff declined/);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: fastId })}`);
+    await see(/Disconnect SSH/);
+    key("Enter");
+    await expectResult(/SSH connection closed/);
     await expect.poll(() => sshSockets().length).toBe(0);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });
