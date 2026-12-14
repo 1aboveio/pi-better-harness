@@ -8,13 +8,15 @@ import { createDefinition, catalogSnapshotFromWire, defaultUserRoot, loadCatalog
 import { listCatalog } from "./catalog-resolver.domain.mjs";
 import { CODEX_FORMAT, PI_VS_CODEX_PRECEDENCE, agentIdFromDisplayName, buildImportedAgent, codexSourceRef, parseCodexSource, renderReimportPreview, suggestBaseRoles, } from "./codex-import.domain.mjs";
 import { resolveRoleAssignment } from "./role-assignment.domain.mjs";
-import { saveAgentSessionDefaults, withAgentSessionSettings } from "./agent-session-settings.domain.mjs";
+import { initializeAgentDefaults, saveAgentSessionDefaults, withAgentSessionSettings } from "./agent-session-settings.domain.mjs";
+import { chooseCatalogDefaults } from "./catalog-setup.domain.mjs";
 import { saveSkillExposure } from "./catalog-skill-edits.domain.mjs";
 import { openSharedCatalog } from "./shared-catalog.domain.mjs";
 const MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const TIER_PATTERN = /^[a-z][a-z0-9-]{0,32}$/;
 const KNOWN_FLAGS = new Set(["role", "scope", "name", "id", "mode", "description", "instructions", "model", "effort", "tier", "help"]);
 const USAGE = [
+    "/harness-settings agents init [custom]",
     "/harness-settings agents list",
     "/harness-settings agents show <id>    (inspect is the same command)",
     "/harness-settings agents create [--role <role>] [--name <name>] [--scope user|project] [--mode add|replace] [--instructions <text>] [--model <provider/model>] [--effort <level>] [--tier <label>]",
@@ -25,9 +27,9 @@ const USAGE = [
 ].join("\n");
 export function registerAgentCommands(pi, deps = {}) {
     pi.registerCommand("agents", {
-        description: "[list|show|create|reload|import-codex] — List, inspect, create, reload, or import agent definitions",
+        description: "[list|init|show|create|reload|import-codex] Manage agents and set up missing models",
         getArgumentCompletions(prefix) {
-            const commands = ["list", "inspect", "show", "create", "reload", "import-codex", "help"];
+            const commands = ["list", "init", "inspect", "show", "create", "reload", "import-codex", "help"];
             const first = prefix.trim().split(/\s+/)[0] ?? "";
             if (first !== prefix.trim() && first.length > 0)
                 return null;
@@ -43,6 +45,8 @@ export function executeAgentsCommandContext(args, ctx, deps = {}) {
     deps.propagateCommandContext?.(ctx);
     const discoveredSkills = deps.discoverSkills?.(ctx) ?? deps.discoveredSkills;
     return executeAgentsCommand(args, {
+        modelRegistry: ctx.modelRegistry,
+        foregroundModel: ctx.model && `${ctx.model.provider}/${ctx.model.id}`,
         cwd: ctx.cwd,
         hasUI: ctx.hasUI,
         mode: ctx.mode,
@@ -70,6 +74,10 @@ export async function executeAgentsCommand(args, host, deps = {}) {
         return finish(host, result("ok", "help", false, USAGE));
     }
     const command = parsed.positionals[0];
+    if (command === "init" && (host.mode !== "tui" || !host.hasUI || !host.modelRegistry || parsed.flags.size ||
+        parsed.positionals.length > 2 || parsed.positionals.length === 2 && parsed.positionals[1] !== "custom")) {
+        return finish(host, result("error", command, false, "Run /harness-settings agents init [custom] in the interactive TUI."));
+    }
     if ((deps.sharedCatalog ?? !deps.userRoot) && !deps.sharedState) {
         const loc = location(host, deps);
         const remote = await openSharedCatalog(host.cwd, loc.userRoot, "agents-command", loc.projectTrusted);
@@ -116,6 +124,29 @@ export async function executeAgentsCommand(args, host, deps = {}) {
         }
     }
     const loc = location(host, deps);
+    if (command === "init") {
+        try {
+            const snapshot = readCatalog(loc);
+            const expectedRevision = deps.sharedState?.snapshot.revision;
+            const { defaults, message } = await chooseCatalogDefaults({
+                snapshot, registry: host.modelRegistry, foreground: host.foregroundModel, scoped: host.scopedModels, ui: host.ui,
+                custom: parsed.positionals[1] === "custom", policy: deps.setupTiers?.(),
+            });
+            if (!defaults)
+                return finish(host, result("ok", command, false, message));
+            if (readCatalog(location(host, deps)).revision !== snapshot.revision)
+                throw new Error("Catalog changed. Reopen model setup.");
+            const saved = deps.sharedState
+                ? await deps.sharedState.edit({ action: "initialize", defaults, expectedRevision })
+                : initializeAgentDefaults(snapshot, defaults, loc.userRoot);
+            if (!saved.ok)
+                throw new Error(saved.message ?? "Could not save personal defaults.");
+            return finish(host, { ...result("ok", command, true, message), scope: "user", path: saved.path });
+        }
+        catch (error) {
+            return finish(host, result("error", command, false, error instanceof Error ? error.message : String(error)));
+        }
+    }
     if (command === "list")
         return finishInspection(host, await runList(parsed, loc, deps), deps);
     if (command === "show" || command === "inspect")
@@ -677,7 +708,8 @@ async function finishInspection(host, commandResult, deps) {
         try {
             host.ui.setWidget?.("agents-catalog", undefined);
             let viewportHeight = 30;
-            await host.ui.custom((tui, theme, _keys, done) => createCatalogComponent(entries, theme, () => tui.requestRender(), () => done(), view?.id, deps.sessionSettings ? {
+            const action = await host.ui.custom((tui, theme, _keys, done) => createCatalogComponent(entries, theme, () => tui.requestRender(), () => done(undefined), view?.id, deps.sessionSettings ? {
+                setup: host.modelRegistry ? () => done("init") : undefined,
                 onChange: deps.sharedState?.onChange,
                 beginEdit: deps.sharedState?.beginEdit,
                 get: () => presentCatalog(readCatalog(location(host, deps)), deps.enrich, deps.readSkillDefaults),
@@ -785,6 +817,8 @@ async function finishInspection(host, commandResult, deps) {
                     visible: (_width, height) => { viewportHeight = height; return true; },
                 },
             });
+            if (action === "init")
+                return executeAgentsCommand("init custom", host, deps);
             if (deps.sessionSettings) {
                 const current = readCatalog(location(host, deps));
                 const refreshed = view ? presentCatalogEntry(current, view.id, deps.enrich, deps.readSkillDefaults) : presentCatalog(current, deps.enrich, deps.readSkillDefaults);

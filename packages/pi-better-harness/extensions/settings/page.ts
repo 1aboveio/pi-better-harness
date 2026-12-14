@@ -24,7 +24,7 @@ const groups: [string, string, string[]][] = [
   ["Goals", "Workflows", ["setting:dynamic-workflow", "action:Skill workflow", "action:Start or continue dynamic workflow"]],
   ["Goals", "Todo and ledgers", ["setting:outcome-todo", "setting:outcome-todo-ledger", "action:Current Todo", "action:Project ledgers"]],
   ["Agents", "Delegation", ["link:subagents", "action:Subagent settings"]],
-  ["Agents", "Catalog", ["link:catalog-web", "link:agents", "action:Agent catalog"]],
+  ["Agents", "Catalog", ["link:catalog-web", "link:agents", "action:Agent catalog", "action:Initialize agent models"]],
   ["Agents", "History", ["action:Historical subagent waits"]],
   ["Sandbox", "Permissions", ["link:sandbox", "action:Sandbox settings", "action:Sandbox activation"]],
   ["Sandbox", "Rules and diagnostics", ["action:Sandbox rules and diagnostics"]],

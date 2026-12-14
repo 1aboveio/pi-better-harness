@@ -266,6 +266,7 @@ import {
     type WorkerOperationsHost,
 } from "./worker-waits.ts";
 import { defaultUserRoot, type CatalogSnapshot } from "./catalog-store.ts";
+import { suggestCatalogSetup } from "./catalog-setup.ts";
 import { restrictContextFilesToWorktree } from "./shared-worktree-context.ts";
 import { noteCatalogHostContext, closeCatalogHost } from "./catalog-host-admission.ts";
 
@@ -4737,6 +4738,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     publishAcceptanceHooks();
 
     const agentOperations = createAgentOperations({
+        setupTiers: () => tiersForLaunch(loadConfig()),
         get sharedCatalog() { return !directSelected() && profile?.snapshot().backends.subagents !== "embedded"; },
         projectConfigDirName,
         sessionSettings: agentSessionSettings,
@@ -5064,6 +5066,12 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         restoreDelegationMode(ctx);
         uiCtx = ctx;
         try { noteCatalogHost(catalogHostFrom(ctx)); } catch { /* catalog inspection stays undecided */ }
+        if (!managed && ctx.mode === "tui" && ctx.hasUI && event.reason === "startup") {
+            suggestCatalogSetup(ctx, {
+                cwd: ctx.cwd, userRoot: defaultUserRoot(), projectConfigDirName,
+                projectTrusted: ctx.isProjectTrusted?.() === true,
+            }, agentSessionSettings.snapshot());
+        }
         try { mainAgentStartedAt = ctx.isIdle() ? undefined : Date.now(); }
         catch { mainAgentStartedAt = undefined; }
         mainAgentTools.clear();

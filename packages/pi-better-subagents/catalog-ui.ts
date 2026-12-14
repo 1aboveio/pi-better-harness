@@ -15,6 +15,7 @@ function settleEdit(result: PendingEdit, done: (result: EditResult) => void, fai
 }
 
 export interface CatalogEditor {
+    setup?(): void;
     beginEdit?(id: string): void;
     onChange?(changed: () => void): void;
     get(): OperationList;
@@ -525,7 +526,8 @@ export function createCatalogComponent(
                 ...catalog.diagnostics.slice(0, 2).map((diagnostic) => theme.fg("warning", `! ${diagnostic.message}`)),
                 ...(catalog.diagnostics.length > 2 ? [theme.fg("warning", `! ${catalog.diagnostics.length - 2} more catalog diagnostics`)] : []),
             ];
-            if (editor) lines.push("", theme.fg("dim", "Ctrl+S Save defaults"));
+            if (editor) lines.push("", theme.fg("dim", mode === "list" && editor.setup
+                ? "F2 Set up missing models  ·  Ctrl+S Save defaults" : "Ctrl+S Save defaults"));
             if (messageLines.length) lines.push("", ...messageLines);
             return fit(lines);
         },
@@ -544,6 +546,7 @@ export function createCatalogComponent(
                 requestRender();
                 return;
             }
+            if (mode === "list" && editor?.setup && matchesKey(data, "f2")) { editor.setup(); return; }
             if (editor && matchesKey(data, "ctrl+s")) { save(); return; }
             if (mode !== "list" && (matchesKey(data, "tab") || matchesKey(data, "shift+tab"))) {
                 const tabs = ["detail", "prompt", "files"] as const;

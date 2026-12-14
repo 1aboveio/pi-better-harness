@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { saveDefinition, resetRuntimeToBundled, resetUserDefinition, listScopedAgents } from "./domain/catalog/catalog-store.mjs";
-import { withAgentSessionSettings, saveAgentSessionDefaults } from "./domain/catalog/agent-session-settings.mjs";
+import { withAgentSessionSettings, saveAgentSessionDefaults, initializeAgentDefaults } from "./domain/catalog/agent-session-settings.mjs";
 import { saveSkillExposure } from "./domain/catalog/catalog-skill-edits.mjs";
 import { parseDefinition } from "./domain/catalog/catalog-schema.mjs";
 import { CatalogAdmission } from "./catalog-admission.ts";
@@ -148,6 +148,9 @@ export class SharedCatalog {
       // No await between comparison and atomic domain write: cooperating clients
       // serialize here. External writers do not participate in this transaction.
       if (typeof command.expectedRevision !== "string" || command.expectedRevision !== snapshot.revision) throw new Error("catalog-conflict: content revision changed; reload before editing");
+      if (command.action === "initialize") {
+        return initializeAgentDefaults(snapshot, validateOverlay(command.defaults), loc.userRoot);
+      }
       const id = command.catalogId;
       if (typeof id !== "string") throw new Error("Invalid catalog id");
       const entry = snapshot.roles.get(id) ?? snapshot.agents.get(id);

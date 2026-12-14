@@ -83,6 +83,7 @@ import { clarifyCatalogRequest, createLaunchEnricher, blankCatalogSelector, hasC
 import { registerSubagentsGoalProvider } from "./goal-provider.domain.mjs";
 import { DEFAULT_WORKER_BRIDGE_TOOLS, PreSpawnResumeError, assertAssignmentPermissionScope, assertFinalResumeDispatch, releaseChild, cancelParkedWait, branchContains, captureWorkerPolicy, createOwnedAttemptStopper, childBridgeExtensionPath, childWriterLeaseEnv, createResumeOrchestration, createWorkerOperationsHost, finalizeWorkerParkAfterExit, manualResumeRefusal, ownerBindingFromContext, parkedWaitForRun, planWorkerBridgeTools, reconcileParkedWaits, resolveProductionSchemas, resumePrompt, settleResumedAttemptExit, } from "./worker-waits.domain.mjs";
 import { defaultUserRoot } from "./catalog-store.domain.mjs";
+import { suggestCatalogSetup } from "./catalog-setup.domain.mjs";
 import { restrictContextFilesToWorktree } from "./shared-worktree-context.domain.mjs";
 import { noteCatalogHostContext, closeCatalogHost } from "./catalog-host-admission.domain.mjs";
 const SUBAGENT_MODE_ACTIONS = [
@@ -3966,6 +3967,7 @@ function installSubagents(pi, managed, generationFd) {
     pi.registerTool(acceptanceStopToolRef);
     publishAcceptanceHooks();
     const agentOperations = createAgentOperations({
+        setupTiers: () => tiersForLaunch(loadConfig()),
         get sharedCatalog() { return !directSelected() && profile?.snapshot().backends.subagents !== "embedded"; },
         projectConfigDirName,
         sessionSettings: agentSessionSettings,
@@ -4297,6 +4299,12 @@ function installSubagents(pi, managed, generationFd) {
             noteCatalogHost(catalogHostFrom(ctx));
         }
         catch { }
+        if (!managed && ctx.mode === "tui" && ctx.hasUI && event.reason === "startup") {
+            suggestCatalogSetup(ctx, {
+                cwd: ctx.cwd, userRoot: defaultUserRoot(), projectConfigDirName,
+                projectTrusted: ctx.isProjectTrusted?.() === true,
+            }, agentSessionSettings.snapshot());
+        }
         try {
             mainAgentStartedAt = ctx.isIdle() ? undefined : Date.now();
         }

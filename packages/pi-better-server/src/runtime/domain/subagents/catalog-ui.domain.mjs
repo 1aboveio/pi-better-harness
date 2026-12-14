@@ -514,7 +514,8 @@ export function createCatalogComponent(catalog, theme, requestRender, close, ini
                 ...(catalog.diagnostics.length > 2 ? [theme.fg("warning", `! ${catalog.diagnostics.length - 2} more catalog diagnostics`)] : []),
             ];
             if (editor)
-                lines.push("", theme.fg("dim", "Ctrl+S Save defaults"));
+                lines.push("", theme.fg("dim", mode === "list" && editor.setup
+                    ? "F2 Set up missing models  ·  Ctrl+S Save defaults" : "Ctrl+S Save defaults"));
             if (messageLines.length)
                 lines.push("", ...messageLines);
             return fit(lines);
@@ -534,6 +535,10 @@ export function createCatalogComponent(catalog, theme, requestRender, close, ini
                 else
                     picker.handleInput(data);
                 requestRender();
+                return;
+            }
+            if (mode === "list" && editor?.setup && matchesKey(data, "f2")) {
+                editor.setup();
                 return;
             }
             if (editor && matchesKey(data, "ctrl+s")) {
