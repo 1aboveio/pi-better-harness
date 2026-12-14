@@ -11,7 +11,7 @@ register(new URL("./pi_host_stub_hooks.mjs", import.meta.url));
 process.env.PI_CATALOG_ACCEPTANCE_PROBE = "1";
 const { default: extension } = await import("../index.ts");
 const { foregroundProfile } = await import("../shared-runtime-profile.ts");
-const { MAIN_LIST_WIDGET_KEY } = await import("../shared-navigator.ts");
+const { MAIN_LIST_WIDGET_KEY, setNavigatorView } = await import("../shared-navigator.ts");
 const { prepareSharedSubagentLaunch } = await import("../../pi-better-server/src/runtime/subagent-launch.ts");
 const { sharedSubagentOwnerKey } = await import("../../operation-coordinator/src/shared-subagent-launch.ts");
 
@@ -34,6 +34,7 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     profile.embedded = () => ({ root, attachSubagentRecipient: runtime.attachRecipient });
     const handlers = new Map(), tools = new Map(), widgets = new Map();
     const ctx = { cwd, mode: "tui", hasUI: true, isIdle: () => true,
+        model: { id: "foreground-model" },
         sessionManager: { getSessionId: () => sessionId, getLeafId: () => branchId,
             getBranch: () => branchId ? [{ id: branchId }] : [], getSessionFile: () => undefined },
         ui: { theme: { fg: (_c, s) => s }, notify() {}, setStatus() {},
@@ -56,6 +57,16 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     await handlers.get("session_start")({}, ctx);
     t.after(() => handlers.get("session_shutdown")({}, ctx));
     const hooks = globalThis[Symbol.for("pi-better-subagents.acceptance-hooks")];
+    setNavigatorView("tree");
+    // The launch host loads its own copy in the same process as the TUI (#1265).
+    const { default: hostExtension } = await import("../../pi-better-server/src/runtime/domain/subagents/index.domain.mjs");
+    const hostHandlers = new Map();
+    hostExtension({ on: (key, fn) => hostHandlers.set(key, fn), registerTool() {},
+        events: { emit() {}, on() {} }, sendMessage() {} },
+        { shared: true, identity: { root }, supervised: () => [] });
+    const hostCtx = { ...ctx, hasUI: false, mode: "print", model: { id: "internal-model" } };
+    await hostHandlers.get("session_start")({}, hostCtx);
+    t.after(() => hostHandlers.get("session_shutdown")({}, hostCtx));
     const activity = async () => (await provider.getActivity(ctx)).items.filter(item => item.active);
     let changes = 0;
     t.after(provider.onActivityChanged(() => changes++, ctx));
@@ -67,11 +78,18 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     assert.equal(changes, 1);
     const settings = await tools.get("subagent_settings").execute("check", {}, undefined, undefined, ctx);
     assert.equal(settings.details.runningCount, 4);
-    const widget = widgets.get(MAIN_LIST_WIDGET_KEY);
-    const mounted = typeof widget === "function" ? widget({ requestRender() {} }, ctx.ui.theme) : widget;
+    function mountNavigator() {
+        const widget = widgets.get(MAIN_LIST_WIDGET_KEY);
+        assert.ok(widget, "expected the foreground Navigator to be mounted");
+        return typeof widget === "function" ? widget({ requestRender() {} }, ctx.ui.theme) : widget;
+    }
+    const mounted = mountNavigator();
     const lines = mounted.render(140).join("\n");
     assert.match(lines, /worker-0/);
+    assert.match(lines, /foreground-model/);
     assert.doesNotMatch(lines, /worker-4/);
+    setNavigatorView("flatten");
+    assert.match(mounted.render(140).join("\n"), /worker-0/);
     const before = reads;
     for (let frame = 0; frame < 60; frame++) mounted.render(140);
     assert.equal(reads, before);
@@ -84,10 +102,13 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     branchId = "sibling";
     runtime.tick();
     assert.deepEqual(hooks.listRows().map(row => row.name), ["worker-4"]);
+    const sibling = mountNavigator();
+    assert.match(sibling.render(140).join("\n"), /worker-4/);
     assert.deepEqual((await activity()).map(row => row.label), ["worker-4"]);
     active.pop();
     runtime.tick();
     assert.equal((await activity()).length, 0);
+    assert.equal(widgets.get(MAIN_LIST_WIDGET_KEY), undefined);
     assert.equal(changes, 4);
     active.push({ id: "sa_test_5", owner: sharedSubagentOwnerKey({ workspace: cwd, sessionId, branchId }),
         writer: { instance: "host", pid: process.pid } });

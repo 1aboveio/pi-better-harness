@@ -1973,7 +1973,8 @@ function createSubagentTranscriptComponent(detail: BackgroundWorkDetail, theme: 
 }
 
 function ensureSubagentProvider(onOpen = () => { void activateWorkObservation(); }): void {
-    if (unregisterSubagentProvider) return;
+    // The headless launch host can share the foreground's global Navigator registry.
+    if (managementPort || unregisterSubagentProvider) return;
     const provider: BackgroundWorkProvider = {
         id: "subagents",
         label: "Subagents",
