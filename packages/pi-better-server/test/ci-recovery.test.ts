@@ -162,7 +162,7 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
         second.resolve();
         const handoff = recoveryFrom(await until(poll, result => !!recoveryFrom(result)));
         assert.match(handoff.notification.event.content, /CI \/ Test/);
-        assert.deepEqual(requested, ['openai/gpt-6.1-sol', 'openai/gpt-6.1-sol']);
+        assert.deepEqual(requested, ['openai/gpt-6.3-astra', 'openai/gpt-6.3-astra']);
         const ownerRead = handoff.notification.event.content.match(/`gh ([^`]+)`/)?.[1];
         assert.ok(ownerRead);
         assert.equal(JSON.parse(execFileSync('gh', ownerRead.split(' '), { encoding: 'utf8' })).jobs[0].steps[0].name, 'Test');

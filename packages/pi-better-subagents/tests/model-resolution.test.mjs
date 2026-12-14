@@ -20,13 +20,13 @@ import {
 } from "../model-resolution.ts";
 
 const APPROVED = [
-    ["role.researcher", "openai/gpt-6.1-terra", "medium"],
+    ["role.researcher", "openai/gpt-6.3-astra", "high"],
     ["role.explorer", "openai/gpt-6-luna", "medium"],
     ["role.product-manager", "openai/gpt-6.1-sol", "medium"],
     ["role.developer", "openai/gpt-6.1-sol", "high"],
-    ["role.reviewer", "openai/gpt-6-astra", "medium"],
-    ["role.architect", "openai/gpt-6-astra", "high"],
-    ["role.supervisor", "openai/gpt-6.1-sol", "medium"],
+    ["role.reviewer", "openai/gpt-6.3-astra", "medium"],
+    ["role.architect", "openai/gpt-6.3-astra", "high"],
+    ["role.supervisor", "openai/gpt-6.3-astra", "high"],
     ["role.writer", "openai/gpt-6.1-terra", "medium"],
 ];
 
@@ -130,7 +130,7 @@ describe("tier policy", () => {
     it("ships membership for the approved tiers and no invented candidates", () => {
         assert.deepEqual([...DEFAULT_TIER_POLICY.tiers.balanced.members], ["openai/gpt-6.1-sol"]);
         assert.deepEqual([...DEFAULT_TIER_POLICY.tiers.efficient.members], ["openai/gpt-6-luna"]);
-        assert.deepEqual([...DEFAULT_TIER_POLICY.tiers.frontier.members], ["openai/gpt-6-astra"]);
+        assert.deepEqual([...DEFAULT_TIER_POLICY.tiers.frontier.members], ["openai/gpt-6.3-astra"]);
         for (const spec of Object.values(DEFAULT_TIER_POLICY.tiers)) assert.deepEqual([...spec.candidates], []);
     });
 });
@@ -149,6 +149,7 @@ describe("T07 approved defaults", () => {
             model("openai", "gpt-6.1-sol"),
             model("openai", "gpt-6-luna"),
             model("openai", "gpt-6-astra"),
+            model("openai", "gpt-6.3-astra"),
             model("openai", "gpt-6.1-terra"),
         ]);
         try {

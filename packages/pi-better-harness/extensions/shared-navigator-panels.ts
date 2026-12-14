@@ -7,6 +7,69 @@ import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-setti
 export const NAVIGATOR_PANEL_WIDGET_KEY = "background-work-list";
 export const NAVIGATOR_ENTRY_TYPE = "pi-better-harness-navigator-panels";
 export const NAVIGATOR_STICKY_SETTING_ID = "navigator-sticky";
+
+export type NavigatorPointerHost = { requestRender?(): void; terminal?: { write?(data: string): void } };
+type PointerShape = "pointer" | "col-resize";
+const HOVER_WATCH = Symbol.for("pi-better-harness.navigator.hover-watch");
+type PointerHost = NavigatorPointerHost & {
+  handleViewportInput?(data: string): unknown;
+  [HOVER_WATCH]?: { leave(): void; shape: PointerShape; claimed: boolean; stop(): void };
+};
+
+// Fullscreen Pi sends a move only to its destination. Share one exit watch across
+// the plan, list and detail panel, including separately packaged copies.
+export function createNavigatorPointer(tui: NavigatorPointerHost, onExit?: () => void) {
+  const host = tui as PointerHost;
+  function write(shape?: PointerShape) {
+    // OSC 22 names the horizontal resize cursor ew-resize. An empty name resets it.
+    host.terminal?.write?.("\x1b]22;" + (shape === "col-resize" ? "ew-resize" : shape ?? "") + "\x1b\\");
+  }
+  function leave() {
+    update();
+    onExit?.();
+  }
+  function update(shape?: PointerShape) {
+    const current = host[HOVER_WATCH];
+    if (!shape) {
+      if (current?.leave === leave) {
+        current.stop();
+        write();
+      }
+      return;
+    }
+    if (current) {
+      current.claimed = true;
+      current.leave = leave;
+      if (current.shape !== shape) {
+        current.shape = shape;
+        write(shape);
+      }
+      return;
+    }
+    const dispatch = host.handleViewportInput;
+    const watch = {
+      leave, shape, claimed: true,
+      stop() {
+        if (dispatch && host.handleViewportInput === observe) host.handleViewportInput = dispatch;
+        delete host[HOVER_WATCH];
+      },
+    };
+    function observe(this: PointerHost, data: string): unknown {
+      if (data !== "\x1b[O" && !data.startsWith("\x1b[<35;")) return dispatch!.call(this, data);
+      const previous = watch.leave;
+      watch.claimed = false;
+      try { return dispatch!.call(this, data); }
+      finally {
+        if (!watch.claimed || watch.leave !== previous) previous();
+      }
+    }
+    host[HOVER_WATCH] = watch;
+    if (dispatch) host.handleViewportInput = observe;
+    write(shape);
+  }
+  return update;
+}
+
 type MouseEvent = { type: string; button: string; x: number; y: number; width: number; shift?: boolean; alt?: boolean; ctrl?: boolean };
 type PanelComponent = Component & { dispose?(): void; handleMouse?(event: MouseEvent): { handled: true; render: boolean } | undefined };
 export type NavigatorPanelLayout = { availableRows(): number };

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -43,7 +43,7 @@ test("golden path: the todo stays passive and right arrow remains editor input",
 // @covers todo.workflow-projection
 // @level e2e
 test("golden path: Rush-owned units appear in the real todo widget", (t) => {
-  const { command, reload, resize, sendLiteral, waitForScreen } = startPiSession(t, {
+  const { command, reload, resize, sendLiteral, waitForScreen, recordOutput } = startPiSession(t, {
     runId: "e2e-run", planRevision: 7, warehouseCanaryRequired: false,
     fleet: { explore: { status: "succeeded" }, implement: { status: "pending" } },
     issues: [
@@ -68,6 +68,11 @@ test("golden path: Rush-owned units appear in the real todo widget", (t) => {
   let adjusted = waitForScreen("the 3:2 Rush split", screen => dividerAt(screen, 59));
   if (testMouse) {
     const y = adjusted.split("\n").findIndex(line => line.includes("#214") && line.includes(" │ ")) + 1;
+    const output = recordOutput();
+    sendLiteral(`\x1b[<35;60;${y}M`);
+    waitForScreen("the divider resize cursor", () => output().includes("\x1b]22;ew-resize\x1b\\"));
+    sendLiteral("\x1b[<35;1;1M");
+    waitForScreen("the default cursor outside the plan", () => output().includes("\x1b]22;\x1b\\"));
     sendLiteral(`\x1b[<0;60;${y}M\x1b[<32;40;${y}M`);
     waitForScreen("the dragged Rush divider", screen => dividerAt(screen, 39)); // while the button is still held
     sendLiteral("\x1b[<0;40;1m"); // release above the widget after the pointer leaves it
@@ -244,7 +249,13 @@ function startPiSession(t, rushPlan) {
   };
   waitForScreen("Pi to start the session and render the editor", (screen) =>
     existsSync(readyPath) && editorText(screen) === "", startupTimeoutMs);
-  return { command, reload, resize, sendKey, sendLiteral, captureScreen, waitForScreen };
+  const recordOutput = () => {
+    const path = join(fixtures, "terminal.log");
+    writeFileSync(path, "");
+    tmux("pipe-pane", "-t", "test", `cat > ${shellQuote(path)}`);
+    return () => readFileSync(path, "utf8");
+  };
+  return { command, reload, resize, sendKey, sendLiteral, captureScreen, waitForScreen, recordOutput };
 }
 
 const sleeper = new Int32Array(new SharedArrayBuffer(4));

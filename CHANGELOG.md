@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
-## [pi-better-harness@0.76.0] - 2026-12-14
+## [pi-better-harness@0.77.0] - 2026-12-14
 
 - Open a persistent SSH connection with a direct request such as `ssh build.example`. In Work Navigator, press Enter on the SSH row to view the live terminal read-only. Press Esc to return to Pi and keep the connection open.
 - Pi now waits until you request a diagnostic to read and confirm the remote hostname and login account.
@@ -16,17 +16,45 @@ All notable changes to this project are documented in this file. The format is b
 - Skip the connection prompt once for a recognized interactive request that names the exact target. Check local OpenSSH readiness without running a diagnostic on login.
 - View the existing terminal read-only from Work Navigator. Request the `terminal` action explicitly for an interactive shell.
 
-## [pi-better-server@0.17.7] - 2026-12-14
+## [pi-better-server@0.18.1] - 2026-12-14
 
 - Update the bundled Work Navigator to support read-only SSH views.
 
-## [pi-better-subagents@0.45.7] - 2026-12-14
+## [pi-better-subagents@0.46.1] - 2026-12-14
 
 - Open the read-only SSH view from the shared work list alongside subagents.
 
-## [pi-better-background-tasks@0.24.7] - 2026-12-14
+## [pi-better-background-tasks@0.24.8] - 2026-12-14
 
 - Show the SSH row's view and disconnect actions. Press Enter to view the session without opening a folded detail.
+
+## [pi-better-harness@0.76.0] - 2026-12-14
+
+- Choose **Agents → Initialize agent models** in `/harness-settings` to review replacements for missing models and save them in one step. Press F2 in the agent list to choose by tier.
+- Architect, Researcher and Supervisor now use GPT-6.3 Astra at high effort. Reviewer uses it at medium effort.
+- Supported terminals show a horizontal resize cursor on the workflow divider and a hand over clickable Work Navigator controls.
+- The saved Goal button now reads `[Goal · Alt+G]` and highlights on hover.
+
+## [pi-better-server@0.18.0] - 2026-12-14
+
+- Save confirmed agent model choices together and reject stale updates across sessions. Use the revised Astra defaults in the shared runtime.
+
+## [pi-better-subagents@0.46.0] - 2026-12-14
+
+- Offer a one-time setup hint for unavailable role models. Preview recommended replacements or select models by tier without overwriting custom choices.
+- Update Architect, Reviewer, Researcher and Supervisor to GPT-6.3 Astra. Show a hand pointer over interactive Work Navigator rows and controls.
+
+## [pi-better-background-tasks@0.24.7] - 2026-12-14
+
+- Show a hand pointer on clickable Work Navigator controls and use Server 0.18.0.
+
+## [pi-better-goal@0.19.3] - 2026-12-14
+
+- Keep model setup and shared pointer handling available when Goal loads the settings menu and navigator panels.
+
+## [pi-better-sandbox@0.16.2] - 2026-12-14
+
+- Include agent model initialization when Sandbox loads the shared settings menu.
 
 ## [pi-better-harness@0.75.3] - 2026-12-14
 

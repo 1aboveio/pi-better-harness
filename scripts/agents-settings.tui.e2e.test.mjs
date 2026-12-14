@@ -10,7 +10,7 @@ import { makeOwnedRuntimeFixture, prepareOwnedRuntime, removeOwnedFixture, stopO
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const hasTmux = spawnSync("tmux", ["-V"], { stdio: "ignore" }).status === 0;
 
-test("agents model and effort edits persist for the session and only Ctrl+S saves catalog defaults in the real TUI", { skip: !hasTmux }, async (t) => {
+test("agent session edits, explicit saves and confirmed model setup in the real TUI", { skip: !hasTmux }, async (t) => {
     const fixture = makeOwnedRuntimeFixture("pi-agents-settings-");
     const agent = join(fixture, "agent");
     let runtimeOwner;
@@ -65,6 +65,7 @@ export default function(pi) {
         runtimeOwner = await prepareOwnedRuntime(agent);
         tmux("new-session", "-d", "-s", "agents", "-x", "100", "-y", "40", command);
         wait(/pi-better-subagents/, 30_000);
+        wait(/agent roles? needs? a model.*agents init/);
         literal("/harness-settings"); key("Tab"); key("Enter");
         let hub = wait(/^> Delegation mode/m);
         // The catalog follows the inline Subagent controls in the scrollable Agents tab.
@@ -78,10 +79,22 @@ export default function(pi) {
         const catalogScreen = wait(/Agents.*definitions/);
         assert.match(catalogScreen.split("\n")[0], /^Agents/);
         assert.match(catalogScreen, /MODEL\s+EFFORT/);
+        assert.match(catalogScreen, /F2 Set up missing models/);
         assert.match(catalogScreen, /Fixture\s+openai\/gpt-4o-mini\s+off/);
         assert.doesNotMatch(catalogScreen, /Harness settings/, "fullscreen catalog covers the settings hub");
         assert.equal(readFileSync(rolePath, "utf8"), original, "the settings shortcut does not write catalog defaults");
-        key("Escape"); wait(/Harness settings/);
+        key("F2");
+        wait(/Set up missing agent models/);
+        key("Escape");
+        wait(/Harness settings/);
+        key("Down");
+        wait(/^> Initialize agent models/m);
+        key("Enter");
+        const proposed = wait(/Apply recommended agent models/);
+        assert.match(proposed, /openai\/gpt-4o@off/);
+        key("Escape");
+        wait(/Harness settings/);
+        assert.equal(existsSync(preferencesPath), false);
         key("Escape"); wait(/^(?![\s\S]*Harness settings)/);
         open();
         const settingsScreen = wait(/Agents \/ Fixture/);
@@ -160,6 +173,43 @@ export default function(pi) {
         assert.equal(readFileSync(join(dirname(developerPath), backup), "utf8"), developerOriginal);
         assert.deepEqual(JSON.parse(readFileSync(preferencesPath, "utf8")).defaults["role.developer"], { bundled: true }, "prompt reset keeps bundled runtime inheritance");
         wait(/Delivery and publishing belong to the coordinator/);
+        key("Escape"); wait(/\[Settings\].*Instructions/);
+        key("Escape"); wait(/Search/);
+        key("Escape"); wait(/^(?![\s\S]*Search)/);
+        literal("/harness-settings agents init custom"); key("Tab"); key("Enter");
+        const setup = wait(/Set up missing agent models/);
+        const tiers = [...setup.split("Set up missing agent models").at(-1).matchAll(/(Frontier|Balanced|Efficient|Writing)\s+Select/g)].map(m => m[1]);
+        assert.ok(tiers.length, setup);
+        for (const [index, tier] of tiers.entries()) {
+            wait(/Set up missing agent models/);
+            for (let i = 0; i < index; i++) key("Down");
+            key("Enter"); wait(new RegExp("Choose a model for " + tier));
+            key("Enter");
+        }
+        wait(/Save personal defaults/);
+        key("Enter");
+        const preview = wait(/Save these personal agent defaults/);
+        assert.match(preview, /openai\/gpt-4o@off/);
+        key("Escape"); wait(/Set up missing agent models/);
+        key("Escape"); wait(/Model setup skipped/);
+        const beforeSetup = JSON.parse(readFileSync(preferencesPath, "utf8")).defaults;
+        literal("/harness-settings"); key("Tab"); key("Enter");
+        hub = wait(/^> Delegation mode/m);
+        for (let i = 0; i < 24 && !/^> Initialize agent models/m.test(hub); i++) {
+            const active = hub.split("\n").find(line => line.startsWith("> "));
+            key("Down");
+            hub = wait(screen => screen.split("\n").some(line => line.startsWith("> ") && line !== active));
+        }
+        assert.match(hub, /^> Initialize agent models/m);
+        key("Enter"); wait(/Apply recommended agent models/);
+        assert.deepEqual(JSON.parse(readFileSync(preferencesPath, "utf8")).defaults, beforeSetup);
+        key("Enter"); wait(/Harness settings/);
+        const settings = JSON.parse(readFileSync(preferencesPath, "utf8")).defaults;
+        const initialized = Object.keys(settings).filter(id => !beforeSetup[id]);
+        assert.ok(initialized.length);
+        for (const id of initialized) assert.deepEqual(settings[id], { model: "openai/gpt-4o", effort: "off" });
+        for (const id in beforeSetup) assert.deepEqual(settings[id], beforeSetup[id]);
+        assert.deepEqual(settings["role.developer"], { bundled: true });
         if (!mouse) t.diagnostic("Verified both Settings and Instructions keyboard resets.");
     } finally {
         spawnSync("tmux", [...args, "kill-server"], { stdio: "ignore" });

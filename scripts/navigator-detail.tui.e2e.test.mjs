@@ -258,10 +258,14 @@ test("plain left clicks open each provider's own detail while headers, blanks an
   const styledSwitchRow = () => execFileSync("tmux", [...tmuxArgs, "capture-pane", "-t", session, "-pe"], { encoding: "utf8" })
     .split("\n")[rowY("[Flat] / Tree")];
   const unhighlighted = styledSwitchRow();
+  const terminalLog = join(fixtures, "terminal.log");
+  writeFileSync(terminalLog, "");
+  execFileSync("tmux", [...tmuxArgs, "pipe-pane", "-t", session, `cat > ${shellQuote(terminalLog)}`]);
   layoutPointer("[Flat] / Tree", 35, "M");
-  waitForScreen(() => styledSwitchRow() !== unhighlighted);
+  waitForScreen(() => styledSwitchRow() !== unhighlighted && readFileSync(terminalLog, "utf8").includes("\x1b]22;pointer\x1b\\"));
   sendLiteral("\x1b[<35;1;1M"); // Move outside the entire Navigator.
-  waitForScreen(() => styledSwitchRow() === unhighlighted);
+  waitForScreen(() => styledSwitchRow() === unhighlighted && readFileSync(terminalLog, "utf8").includes("\x1b]22;\x1b\\"));
+  execFileSync("tmux", [...tmuxArgs, "pipe-pane", "-t", session]);
   for (const [from, to, value] of [["[Flat] / Tree", "Flat / [Tree]", "tree"], ["Flat / [Tree]", "[Flat] / Tree", "flatten"]]) {
     layoutPointer(from, 0, "M");
     layoutPointer(from, 0, "m");

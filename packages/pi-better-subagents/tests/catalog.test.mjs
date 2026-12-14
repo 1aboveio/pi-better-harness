@@ -77,6 +77,7 @@ function launchHost(ctx, extra = {}) {
                 { provider: "openai", id: "gpt-6.1-sol", reasoning: true },
                 { provider: "openai", id: "gpt-6-luna", reasoning: true },
                 { provider: "openai", id: "gpt-6-astra", reasoning: true },
+                { provider: "openai", id: "gpt-6.3-astra", reasoning: true },
             ],
             find: () => undefined,
         },

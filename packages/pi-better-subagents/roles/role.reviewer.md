@@ -5,7 +5,7 @@ id: role.reviewer
 name: Reviewer
 description: Owns independent review of changes and risk findings; excludes implementation and requirement setting.
 defaults:
-  model: openai/gpt-6-astra
+  model: openai/gpt-6.3-astra
   effort: medium
   tier: frontier
 ---

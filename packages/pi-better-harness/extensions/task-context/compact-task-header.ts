@@ -50,8 +50,8 @@ export function renderCompactTaskHeader(summary: string | undefined, width: numb
   }
   if (details.length > 0) {
     lines.push(...details);
-    const fullLabel = "[Resume · Alt+G]";
-    const label = indent + fullLabel.length <= size ? fullLabel : "[Resume]";
+    const fullLabel = "[Goal · Alt+G]";
+    const label = indent + fullLabel.length <= size ? fullLabel : "[Goal]";
     if (header.onStartButton && size >= indent + label.length) {
       header.onStartButton(lines.length, indent, indent + label.length);
       lines.push(" ".repeat(indent) + theme.fg("accent", label));

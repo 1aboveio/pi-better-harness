@@ -24,6 +24,7 @@ const features = [
     { name: "subagents", tab: "Agents", label: "Subagent settings", link: "subagents", operations: { "Settings": [["Open settings", "settings"]] } },
     { name: "subagents", tab: "Agents", label: "Historical subagent waits", operations: { "History": [["Inspect historical waits", "history"]] } },
     { name: "agents", tab: "Agents", label: "Agent catalog", link: "agents" },
+    { name: "agents", tab: "Agents", label: "Initialize agent models", operations: { Catalog: [["Initialize agent models", "init"]] } },
     { name: "sandbox", tab: "Sandbox", label: "Sandbox settings", link: "sandbox" },
     { name: "sandbox", tab: "Sandbox", label: "Sandbox activation", operations: { "Session": [
                 ["Show status", "status"], ["Enable for session", "on"], ["Disable for session", "off"],
