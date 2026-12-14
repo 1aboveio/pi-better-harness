@@ -31,30 +31,45 @@ export function createPlanWidget(
   actionAt?: (x: number, y: number) => (() => void) | undefined,
   divider?: { resizeAt: WorkflowFrame["resizeAt"]; save(share: number): void },
   tui?: NavigatorPointerHost,
+  goalButton?: () => { y: number; left: number; right: number } | undefined,
 ): Component & { handleMouse(event: PlanMouseEvent): PlanMouseResult | undefined } {
   let lines: string[] = [];
   let drag: { start: number; width: number; shareAt(x: number): number; preview?: number } | undefined;
   let hover: PlanMouseEvent | undefined;
-  const setPointer = tui && createNavigatorPointer(tui, () => { hover = undefined; });
+  let goalHovered = false;
+  const setPointer = tui && createNavigatorPointer(tui, () => {
+    hover = undefined;
+    if (goalHovered) { goalHovered = false; tui.requestRender?.(); }
+  });
   function updateHover(event?: PlanMouseEvent) {
+    const previous = goalHovered;
+    goalHovered = false;
     hover = undefined;
     if (event && event.x >= 0 && event.x < event.width && event.y >= 1 && event.y <= lines.length) {
       const y = event.y - 1;
       const shape = divider?.resizeAt(event.x, y) ? "col-resize" : actionAt?.(event.x, y) ? "pointer" : undefined;
       if (shape) {
+        const button = goalButton?.();
+        goalHovered = !!button && button.y === y && event.x >= button.left && event.x < button.right;
         hover = event;
         setPointer?.(shape);
-        return { handled: true as const, render: false };
+        return { handled: true as const, render: previous !== goalHovered };
       }
     }
     setPointer?.();
-    return undefined;
+    return previous ? { handled: true as const, render: true } : undefined;
   }
   return {
     render(width) {
       if (drag && drag.width !== width) drag = undefined;
       lines = render(width, isFoldable() ? isExpanded() ? "▾" : "▸" : undefined, drag?.preview);
       if (hover && !drag) updateHover(hover.width === width ? hover : undefined);
+      const button = goalHovered && goalButton?.();
+      if (button) {
+        // This dedicated row has a plain indent followed by the styled button.
+        const line = lines[button.y]!;
+        lines[button.y] = line.slice(0, button.left) + "\x1b[7m" + line.slice(button.left) + "\x1b[27m";
+      }
       return lines.length ? ["", ...lines] : [];
     },
     handleMouse(event) {
@@ -67,7 +82,8 @@ export function createPlanWidget(
         if (event.type === "release") {
           drag = undefined;
           if (share !== undefined) divider?.save(share);
-          updateHover(event);
+          const highlight = updateHover(event);
+          return { handled: true, render: changed || !!highlight?.render };
         }
         return { handled: true, render: changed };
       }

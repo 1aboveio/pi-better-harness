@@ -6,6 +6,23 @@ import { renderCompactPlan } from "../../extensions/task-context/plan-render.js"
 import { createPlanWidget } from "../../extensions/task-context/plan-widget.js";
 import { renderWorkflowFrame, type WorkflowFrame } from "../../extensions/task-context/workflow-view.js";
 
+test("the Goal button changes pointer and highlight only at its visible edges", () => {
+  const writes: string[] = [];
+  const button = { y: 0, left: 2, right: 8 };
+  const widget = createPlanWidget(() => ["  [Goal]"], () => false, () => false, () => {},
+    (x, y) => y === 0 && x >= 2 && x < 8 ? () => assert.fail("hover must not start a Goal") : undefined,
+    undefined, { terminal: { write: text => writes.push(text) } }, () => button);
+  const move = (x: number) => widget.handleMouse({ type: "move", button: "none", x, y: 1, width: 12 });
+  widget.render(12);
+  assert.equal(move(1), undefined);
+  assert.equal(move(2)?.render, true);
+  assert.equal(widget.render(12)[1], "  \x1b[7m[Goal]\x1b[27m");
+  assert.equal(move(7)?.render, false);
+  assert.equal(move(8)?.render, true);
+  assert.equal(widget.render(12)[1], "  [Goal]");
+  assert.deepEqual(writes, ["\x1b]22;pointer\x1b\\", "\x1b]22;\x1b\\"]);
+});
+
 test("the workflow divider uses its drag bounds and releases the pointer outside the panel", () => {
   const writes: string[] = [];
   const resize = "\x1b]22;ew-resize\x1b\\";

@@ -11,6 +11,7 @@ All notable changes to this project are documented in this file. The format is b
 - Choose **Agents → Initialize agent models** in `/harness-settings` to review replacements for missing models and save them in one step. Press F2 in the agent list to choose by tier.
 - Architect, Researcher and Supervisor now use GPT-6.3 Astra at high effort. Reviewer uses it at medium effort.
 - Supported terminals show a horizontal resize cursor on the workflow divider and a hand over clickable Work Navigator controls.
+- The saved Goal button now reads `[Goal · Alt+G]` and highlights on hover.
 
 ## [pi-better-server@0.18.0] - 2026-12-14
 

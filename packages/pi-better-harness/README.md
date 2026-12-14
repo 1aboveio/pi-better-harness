@@ -59,7 +59,7 @@ configured OpenAI provider for paired first-action probes with inert tools.
 
 The Goal records what the user wants to achieve. Its Todo lists the steps. The
 panel shows checklist progress on the left and Goal status on the right. A
-saved Goal has a **Resume** button, even without a checklist. Click it, press
+saved Goal has a **Goal** button, even without a checklist. Click it, press
 **Alt+G**, or enter `/goal resume` to start the saved work. The Goal keeps any
 existing checklist. Use `/goal pause` to interrupt foreground work and hold continuation.
 

@@ -25,8 +25,8 @@ test("the task header groups its subtitle with progress and runtime without chan
   assert.match(stripVTControlCharacters(lines[1]!), /\.\.\.$/);
 });
 
-test("the saved Goal button's click target fits the visible Resume label", () => {
-  for (const [width, label] of [[80, "[Resume · Alt+G]"], [10, "[Resume]"], [9, ""]] as const) {
+test("the saved Goal button's click target fits the visible Goal label", () => {
+  for (const [width, label] of [[80, "[Goal · Alt+G]"], [8, "[Goal]"], [7, ""]] as const) {
     let hit: number[] | undefined;
     const lines = renderCompactTaskHeader(undefined, width, theme, {
       subtitle: "Check access", runtime: { status: "saved" },
