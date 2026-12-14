@@ -1621,7 +1621,7 @@ function createSubagentTranscriptComponent(detail, theme) {
     return container;
 }
 function ensureSubagentProvider(onOpen = () => { void activateWorkObservation(); }) {
-    if (managementPort || unregisterSubagentProvider)
+    if (managementPort?.shared || unregisterSubagentProvider)
         return;
     const provider = {
         id: "subagents",
