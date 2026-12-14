@@ -24,7 +24,7 @@ try {
     });
     const request = {
         version: 1, harness: 'pi', cwd: root, userRoot: join(root, 'empty-user'), projectTrusted: false,
-        available: ['openai/gpt-6.1-sol', 'openai/gpt-6-luna', 'openai/gpt-6-astra'].map((model) => ({
+        available: ['openai/gpt-6.1-sol', 'openai/gpt-6-luna', 'openai/gpt-6.3-astra'].map((model) => ({
             model, supportedEfforts: ['medium', 'high'],
         })),
     };

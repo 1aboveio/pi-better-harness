@@ -121,8 +121,8 @@ Model availability, same-tier fallback, and nearest-effort adjustment are not de
 | `explorer` | `role.explorer` | Explorer | `openai/gpt-6-luna` | medium | efficient |
 | `product-manager` | `role.product-manager` | Product Manager | `openai/gpt-6.1-sol` | medium | balanced |
 | `developer` | `role.developer` | Developer | `openai/gpt-6.1-sol` | high | balanced |
-| `reviewer` | `role.reviewer` | Reviewer | `openai/gpt-6-astra` | medium | frontier |
-| `architect` | `role.architect` | Architect | `openai/gpt-6-astra` | high | frontier |
+| `reviewer` | `role.reviewer` | Reviewer | `openai/gpt-6.3-astra` | medium | frontier |
+| `architect` | `role.architect` | Architect | `openai/gpt-6.3-astra` | high | frontier |
 | `supervisor` | `role.supervisor` | Supervisor | `openai/gpt-6.1-sol` | medium | balanced |
 | `writer` | `role.writer` | Writer | `openai/gpt-6.1-terra` | medium | unset |
 

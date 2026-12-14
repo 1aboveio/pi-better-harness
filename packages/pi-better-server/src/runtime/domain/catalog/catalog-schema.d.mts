@@ -66,13 +66,13 @@ export declare const APPROVED_ROLE_DEFAULTS: readonly [{
 }, {
     readonly id: "role.reviewer";
     readonly name: "Reviewer";
-    readonly model: "openai/gpt-6-astra";
+    readonly model: "openai/gpt-6.3-astra";
     readonly effort: "medium";
     readonly tier: "frontier";
 }, {
     readonly id: "role.architect";
     readonly name: "Architect";
-    readonly model: "openai/gpt-6-astra";
+    readonly model: "openai/gpt-6.3-astra";
     readonly effort: "high";
     readonly tier: "frontier";
 }, {

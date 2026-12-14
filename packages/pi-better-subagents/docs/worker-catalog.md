@@ -30,8 +30,8 @@ discovery, extensions, or network connection is needed. The CLI uses the package
       "supportedEfforts": ["low", "medium", "high"]
     },
     {
-      "model": "openai/gpt-6-astra",
-      "nativeModel": "gpt-6-astra",
+      "model": "openai/gpt-6.3-astra",
+      "nativeModel": "gpt-6.3-astra",
       "supportedEfforts": ["low", "medium", "high"]
     }
   ],

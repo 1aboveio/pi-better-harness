@@ -66,6 +66,7 @@ function fixture() {
                     model("openai", "gpt-6.1-sol"),
                     model("openai", "gpt-6-luna"),
                     model("openai", "gpt-6-astra"),
+                    model("openai", "gpt-6.3-astra"),
                     model("openai", "gpt-6.1-sol-backup"),
                 ),
                 ...extra,
@@ -558,6 +559,7 @@ fi
                 model("openai", "gpt-6.1-sol"),
                 model("openai", "gpt-6-luna"),
                 model("openai", "gpt-6-astra"),
+                model("openai", "gpt-6.3-astra"),
             ),
             isProjectTrusted: () => true,
             ui: { setWidget() {}, notify() {}, select: async () => undefined },
@@ -706,7 +708,7 @@ fi
         const result = await tools.subagent_spawn_batch.execute("tc", {
             jobs: [
                 { prompt: "Implement.", agent: "agent.payments", model: "openai/gpt-6.1-sol", thinking: "high" },
-                { prompt: "Review.", agent: "agent.review", model: "openai/gpt-6-astra", thinking: "medium" },
+                { prompt: "Review.", agent: "agent.review", model: "openai/gpt-6.3-astra", thinking: "medium" },
             ],
             shared: { tools: "read,bash", sandbox: false },
         }, null, null, ctx());
@@ -719,7 +721,7 @@ fi
         const metas = ids.map((id) => JSON.parse(readFileSync(join(runtimeTmp, "pi-better-subagents", "runs", id, "meta.json"), "utf8")));
         assert.equal(metas[0].catalog.snapshotDigest, metas[1].catalog.snapshotDigest);
         assert.equal(metas[0].model, "openai/gpt-6.1-sol");
-        assert.equal(metas[1].model, "openai/gpt-6-astra");
+        assert.equal(metas[1].model, "openai/gpt-6.3-astra");
         assert.equal(metas[0].effort, "high");
         assert.equal(metas[1].effort, "medium");
         assert.notEqual(metas[0].catalog.id, metas[1].catalog.id);
@@ -763,13 +765,13 @@ fi
                 { prompt: "Implement B.", alias: "dev-b" },
                 { prompt: "Review.", role: "role.reviewer", alias: "rev" },
             ],
-            shared: { role: "role.developer", model: "openai/gpt-6-astra", tools: "read,bash", sandbox: false },
+            shared: { role: "role.developer", model: "openai/gpt-6.3-astra", tools: "read,bash", sandbox: false },
         }, null, null, ctx());
         const text = textOf(result);
         const lines = text.split("\n").filter((line) => line.startsWith("• "));
         assert.equal(lines.length, 3, text);
-        assert.match(lines[0], /^• \S*dev-a\S* → sa_[a-z0-9_]+ · model openai\/gpt-6-astra@high \(role developer default openai\/gpt-6\.1-sol@high\)$/);
-        assert.match(lines[1], /^• \S*dev-b\S* → sa_[a-z0-9_]+ · model openai\/gpt-6-astra@high \(role developer default openai\/gpt-6\.1-sol@high\)$/);
+        assert.match(lines[0], /^• \S*dev-a\S* → sa_[a-z0-9_]+ · model openai\/gpt-6\.3-astra@high \(role developer default openai\/gpt-6\.1-sol@high\)$/);
+        assert.match(lines[1], /^• \S*dev-b\S* → sa_[a-z0-9_]+ · model openai\/gpt-6\.3-astra@high \(role developer default openai\/gpt-6\.1-sol@high\)$/);
         // The reviewer default is astra@medium, so the shared model changes nothing there.
         assert.match(lines[2], /^• \S*rev\S* → sa_[a-z0-9_]+$/);
     });
@@ -1092,7 +1094,7 @@ fi
             assert.equal(ids.length, 2, textOf(result));
             const metas = await Promise.all(ids.map(settledMeta));
             assert.deepEqual(metas.map((meta) => meta.catalog.roleId), ["role.reviewer", "role.developer"]);
-            assert.deepEqual(metas.map((meta) => meta.model), ["openai/gpt-6-astra", "openai/gpt-6.1-sol"]);
+            assert.deepEqual(metas.map((meta) => meta.model), ["openai/gpt-6.3-astra", "openai/gpt-6.1-sol"]);
             // A per-job override names the short role in its default note.
             const noted = await tools.subagent_spawn_batch.execute("tc", {
                 jobs: [{ prompt: "Build.", role: "developer", model: "openai/gpt-6-astra@high", name: "noted" }],
