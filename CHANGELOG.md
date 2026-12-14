@@ -6,6 +6,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.75.3] - 2026-12-14
+
+- Keep running Embedded subagents visible in Tree and Flat views. The main row continues to show the foreground model and context usage. (#1265)
+
+## [pi-better-server@0.17.6] - 2026-12-14
+
+- Keep the internal launch host from replacing the foreground Work Navigator provider. (#1265)
+
+## [pi-better-subagents@0.45.6] - 2026-12-14
+
+- Preserve the foreground worker list when the Embedded host starts. (#1265)
+
+## [pi-better-background-tasks@0.24.6] - 2026-12-14
+
+- Use the same Server 0.17.6 runtime as Subagents and Harness. (#1265)
+
 ## [pi-better-harness@0.75.2] - 2026-12-14
 
 - Show active workers alongside Background Tasks, Todo and Goal in the work navigator across Embedded, Managed and Direct sessions. Goal waits while either kind of work is running.
