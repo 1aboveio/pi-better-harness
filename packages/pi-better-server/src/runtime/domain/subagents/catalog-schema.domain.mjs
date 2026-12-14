@@ -41,13 +41,13 @@ export const PARSER_LIMITS = {
     maxStringLength: 64 * 1024,
 };
 export const APPROVED_ROLE_DEFAULTS = [
-    { id: "role.researcher", name: "Researcher", model: "openai/gpt-6.1-terra", effort: "medium", tier: "balanced" },
+    { id: "role.researcher", name: "Researcher", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
     { id: "role.explorer", name: "Explorer", model: "openai/gpt-6-luna", effort: "medium", tier: "efficient" },
     { id: "role.product-manager", name: "Product Manager", model: "openai/gpt-6.1-sol", effort: "medium", tier: "balanced" },
     { id: "role.developer", name: "Developer", model: "openai/gpt-6.1-sol", effort: "high", tier: "balanced" },
     { id: "role.reviewer", name: "Reviewer", model: "openai/gpt-6.3-astra", effort: "medium", tier: "frontier" },
     { id: "role.architect", name: "Architect", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
-    { id: "role.supervisor", name: "Supervisor", model: "openai/gpt-6.1-sol", effort: "medium", tier: "balanced" },
+    { id: "role.supervisor", name: "Supervisor", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
     { id: "role.writer", name: "Writer", model: "openai/gpt-6.1-terra", effort: "medium", tier: undefined },
 ];
 export const DiagnosticCodes = {

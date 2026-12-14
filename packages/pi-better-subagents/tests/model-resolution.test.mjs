@@ -20,13 +20,13 @@ import {
 } from "../model-resolution.ts";
 
 const APPROVED = [
-    ["role.researcher", "openai/gpt-6.1-terra", "medium"],
+    ["role.researcher", "openai/gpt-6.3-astra", "high"],
     ["role.explorer", "openai/gpt-6-luna", "medium"],
     ["role.product-manager", "openai/gpt-6.1-sol", "medium"],
     ["role.developer", "openai/gpt-6.1-sol", "high"],
     ["role.reviewer", "openai/gpt-6.3-astra", "medium"],
     ["role.architect", "openai/gpt-6.3-astra", "high"],
-    ["role.supervisor", "openai/gpt-6.1-sol", "medium"],
+    ["role.supervisor", "openai/gpt-6.3-astra", "high"],
     ["role.writer", "openai/gpt-6.1-terra", "medium"],
 ];
 

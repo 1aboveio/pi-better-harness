@@ -42,9 +42,9 @@ export declare const PARSER_LIMITS: {
 export declare const APPROVED_ROLE_DEFAULTS: readonly [{
     readonly id: "role.researcher";
     readonly name: "Researcher";
-    readonly model: "openai/gpt-6.1-terra";
-    readonly effort: "medium";
-    readonly tier: "balanced";
+    readonly model: "openai/gpt-6.3-astra";
+    readonly effort: "high";
+    readonly tier: "frontier";
 }, {
     readonly id: "role.explorer";
     readonly name: "Explorer";
@@ -78,9 +78,9 @@ export declare const APPROVED_ROLE_DEFAULTS: readonly [{
 }, {
     readonly id: "role.supervisor";
     readonly name: "Supervisor";
-    readonly model: "openai/gpt-6.1-sol";
-    readonly effort: "medium";
-    readonly tier: "balanced";
+    readonly model: "openai/gpt-6.3-astra";
+    readonly effort: "high";
+    readonly tier: "frontier";
 }, {
     readonly id: "role.writer";
     readonly name: "Writer";
