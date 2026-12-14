@@ -61,7 +61,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     request = host ? { scope: scopeOf(ctx), prompt: event.text, host, active: false } : undefined;
   });
   pi.on("before_agent_start", (event, ctx) => {
-    if (request && !request.active && request.scope === scopeOf(ctx) && request.prompt === event.prompt) request.active = true;
+    if (request && !request.active && "prompt" in event && request.scope === scopeOf(ctx) && request.prompt === event.prompt) request.active = true;
     else request = undefined;
   });
   pi.on("agent_end", () => { request = undefined; });
