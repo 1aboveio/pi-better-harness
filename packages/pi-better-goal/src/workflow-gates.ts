@@ -402,17 +402,23 @@ function admissionBinding(entries: Iterable<EntryLike>): string {
     && (entry.customType === WORKFLOW_ENTRY || entry.customType === WORKFLOW_PLAN_ENTRY)));
 }
 
+function metadata(path: string): string {
+  try {
+    const stat = statSync(path, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+    throw error;
+  }
+}
+
+export function completionPlan(entries: Iterable<EntryLike>, owner: WorkflowOwner) {
+  const plan = boundPlanEntry(entries, owner);
+  return plan && { ...plan, revision: metadata(plan.path) };
+}
+
 /** Check scheduler inputs without walking the workers' workspaces. */
 function admissionInputs({ script, runDir }: PlannedRun): string {
-  const metadata = (path: string): string => {
-    try {
-      const stat = statSync(path, { bigint: true });
-      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
-      throw error;
-    }
-  };
   const inputs = [script, ...["task-plan.json", "issue-tree.json", "next-actions-seen.json"].map((name) => join(runDir, name))];
   for (const name of ["reviews", "results"]) {
     const dir = join(runDir, name);

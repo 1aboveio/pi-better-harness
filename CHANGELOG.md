@@ -6,6 +6,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.79.0] - 2026-12-15
+
+- Pass the ID from `ssh_session open` to `remote_bash` to run approved commands over the same authenticated connection.
+- Goal checks the bound plan for changes before accepting scheduler completion and explains why a saved workflow cannot reopen.
+
+## [pi-better-ssh@0.5.0] - 2026-12-15
+
+- Use `remote_bash` with `session_id` for a fresh Bash shell on a managed SSH connection. Each command requires confirmation. A missing connection never triggers a new login.
+
+## [pi-better-goal@0.19.4] - 2026-12-15
+
+- Reject scheduler completion if the bound plan changes during the check, even within the same run.
+- Show an error when a skill or its workflow binding prevents reopening a saved Goal. The saved work remains available to retry.
+
 ## [pi-better-harness@0.78.0] - 2026-12-15
 
 - Closed SSH sessions now disappear from Work Navigator after 30 seconds. Refreshing the list does not restart the countdown.

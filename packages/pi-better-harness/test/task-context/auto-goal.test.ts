@@ -332,6 +332,9 @@ test("reopening a Goal restores the run bound after its handback and resume", as
 
 test("a failed workflow reopen keeps its binding across edits and reload", async t => {
   const h = await fixture(t, { workflow: "available" });
+  const errors: string[] = [];
+  h.ctx.hasUI = true;
+  h.ctx.ui.notify = (message: string, type: string) => { if (type === "error") errors.push(message); };
   await h.update({ outcome: accepted });
   const original = h.goal()!;
   await h.command("complete");
@@ -339,6 +342,8 @@ test("a failed workflow reopen keeps its binding across edits and reload", async
   const contents = readFileSync(skill);
   rmSync(skill);
   await h.update({ outcome: { ...accepted, status: "active" } });
+  assert.match(errors.at(-1) ?? "", /Cannot reopen Goal: .*rush-issues/);
+  errors.length = 0;
   await h.emit("session_tree");
   const refinement = { objective: "Verify deployment", doneWhen: ["Deployment checked"] };
   await h.update({ outcome: refinement });
@@ -354,6 +359,7 @@ test("a failed workflow reopen keeps its binding across edits and reload", async
   assert.equal(h.goal()?.status, "complete");
   await h.update({ outcome: refinement });
   assert.equal(h.goal()?.status, "complete");
+  assert.match(errors.at(-1) ?? "", /Cannot reopen Goal: Reinvoke the original workflow/);
   writeFileSync(skill, contents);
   await h.update({ outcome: refinement });
   assert.deepEqual(h.goal()?.command, original.command);

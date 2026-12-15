@@ -65,6 +65,7 @@ describe("pi-better-ssh extension", () => {
       "jump",
       "options",
       "port",
+      "session_id",
       "timeout",
       "user",
       "workdir",

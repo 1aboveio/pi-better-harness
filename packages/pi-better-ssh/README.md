@@ -39,13 +39,13 @@ Use `remote_bash` when the foreground turn should wait for a short remote comman
 | `ssh_session` | Open a persistent SSH terminal and run approved identity and root filesystem checks. |
 | `ssh_menu_session` | Select a host through a bastion menu in tmux and run identity and disk checks on the selected host. |
 | `/ssh-login [--window] HOST_ALIAS` | Start a local interactive SSH login. Use `--window` inside tmux to open a separate window. |
-| `remote_bash` | Run one short remote bash command and wait for its result. |
+| `remote_bash` | Run a short Bash command on a managed session or an SSH target and wait for its result. |
 | `ssh_profile` | List SSH aliases or manage the active session's host, workdir, and environment defaults. |
 | `ssh_mux` | Inspect or stop reusable ControlMaster connections. |
 
 ## Keep An SSH Connection Open
 
-Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. Install `pi-better-background-tasks` for Work Navigator. Only diagnostics require a POSIX-compatible shell, `hostname`, `id`, and `df` on the target.
+Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. Install `pi-better-background-tasks` for Work Navigator. Managed commands and diagnostics require a POSIX-compatible login shell, `hostname` and `id` on the target. Commands also require Bash and disk checks require `df`.
 
 1. Type a direct request such as `ssh airflow-prod` or `ssh 到 airflow-prod 并保持连接`. Pi skips the open prompt once when it recognizes the request and the target matches exactly. Otherwise it asks before connecting. OpenSSH reads the route, including any configured `ProxyJump`, from your SSH config.
 2. Verify host keys and complete any password or MFA prompts in the private SSH terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
@@ -61,9 +61,19 @@ For example, open the target alias configured below with `ssh_session`:
 {"action":"open","host":"airflow-prod"}
 ```
 
-Shared menus are unsupported: a menu can silently replace the selected shell. Use the target alias, not the menu address. Pi never injects keystrokes, reads login screens or returns stored diagnostics. If a command channel is lost, Pi reports an unknown outcome and closes the connection without retrying.
+Pass the returned ID to `remote_bash` in the same Pi session and workspace.
 
-Managed SSH follows the Main sandbox admission rules for SSH. With Main confinement enabled, Pi refuses to open, reattach to, or run a diagnostic on a managed terminal. Login stays private. Quitting, reloading Pi, replacing the Pi session, or exiting SSH closes the managed connection.
+```json
+{"session_id":"<ID from ssh_session open>","command":"pwd","workdir":"/opt/app","timeout":30}
+```
+
+Pi asks you to confirm the host and account on first use, then asks before each command. Each call opens a fresh Bash shell on the authenticated connection and checks the target before running the script. Set `workdir` and `env` explicitly when needed. The interactive terminal's shell state and the active SSH profile do not carry over. Omit `host`, `user`, `port`, `identity_file`, `jump` and `options`.
+
+A missing or closed ID never starts another login. SSH status 255 can mean a lost connection, even when the program itself returned 255. Pi treats this outcome as unknown, closes the connection and does not retry. Check the remote state before repeating a command.
+
+Shared menus are unsupported. Use the target alias because a menu can silently replace the selected shell. Pi never injects keystrokes or reads login screens.
+
+Managed SSH follows the Main sandbox admission rules for SSH. With Main confinement enabled, Pi blocks login, reattachment, diagnostics and commands on managed connections. Login stays private. Quitting, reloading Pi, replacing the Pi session, or exiting SSH closes the managed connection.
 
 ## SSH Hosts
 
@@ -81,7 +91,7 @@ Tool calls can use the alias (`airflow-prod`) or an explicit `user@host` target.
 
 ## Run A Command
 
-`remote_bash` requires `command`. It requires `host` unless an active profile supplies one. `workdir` and `env` apply on the remote host; `timeout` is an optional positive number of seconds.
+`remote_bash` requires `command`. Choose a managed `session_id`, an explicit `host`, or a host from your active profile. `workdir` and `env` apply on the remote host; `timeout` is an optional positive number of seconds.
 
 ```json
 {
@@ -118,7 +128,7 @@ Call `ssh_profile` with `status` to inspect the active profile or `clear` to rem
 
 On Windows, commands use independent SSH connections because native Windows OpenSSH does not support working ControlMaster sockets. Mux options from callers and SSH config are overridden. `ssh_mux status` reports mux down with an explanation, and `stop` has no master to stop. Linux and macOS retain connection reuse.
 
-`remote_bash` checks for a reusable ControlMaster and opens one when needed. It places the ControlPath under `ssh-control` in the Pi agent directory (usually `~/.pi/agent`). If the full socket path would exceed 100 bytes, it uses the per-user directory `/tmp/pi-ssh-<uid>`. The socket directory uses mode `0700`, and the socket key includes the connection identity and Pi session. A stale socket is removed and reopened once. Repeated commands for the same target and session reuse the master.
+Without `session_id`, `remote_bash` checks for a reusable ControlMaster and opens one when needed. It places the ControlPath under `ssh-control` in the Pi agent directory (usually `~/.pi/agent`). If the full socket path would exceed 100 bytes, it uses the per-user directory `/tmp/pi-ssh-<uid>`. The socket directory uses mode `0700`, and the socket key includes the connection identity and Pi session. A stale socket is removed and reopened once. Repeated commands for the same target and session reuse the master.
 
 Use `ssh_mux` with `status` or `stop` and either a target, the active profile, or `all:true` for masters observed in the current Pi process and session:
 

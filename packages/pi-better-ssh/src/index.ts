@@ -26,6 +26,7 @@ import { resolveSshCommand } from "./shared-ssh-core/index.js";
 
 const RemoteBashParams = Type.Object({
   command: Type.String({ description: "Bash command string to execute remotely." }),
+  session_id: Type.Optional(Type.String({ minLength: 1, description: "Reuse this ssh_session open ID only. Omit host and all connection overrides. Ignores the active profile." })),
   host: Type.Optional(Type.String({ description: "SSH Host alias or user@host target. Optional when an active SSH profile supplies the host." })),
   workdir: Type.Optional(Type.String({ description: "Remote working directory applied before the command." })),
   timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout). Cancels only this SSH slave command." })),
@@ -61,6 +62,7 @@ const SshProfileParams = Type.Object({
 });
 
 export interface RegisterRemoteBashDependencies {
+  runManaged?: ReturnType<typeof registerManagedSsh>;
   runner: RemoteBashDependencies["runner"];
   controlPathRoot?: string;
   platform?: NodeJS.Platform;
@@ -78,17 +80,20 @@ export function registerRemoteBashTool(pi: ExtensionAPI, dependencies: RegisterR
   pi.registerTool({
     name: "remote_bash",
     label: "Remote Bash",
-    description: `Run one short remote bash command synchronously over SSH. Reuses a ControlMaster on Linux/macOS; uses independent connections on Windows. Pass an SSH Host alias or user@host, or omit host when an active SSH profile supplies it; optional workdir, env, timeout, and structured identity fields are supported. Required SSH safety options cannot be disabled. Returns remote output and exitCode without turning a non-zero remote exit into a tool failure. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first), with full output saved locally. For long-running remote work, use bg_task_spawn (or bg_task_* lifecycle tools) with structured ssh instead. Pi's built-in bash remains local.`,
+    description: `Run one short remote bash command synchronously over SSH. Reuses a ControlMaster on Linux/macOS; uses independent connections on Windows. Pass session_id from ssh_session open to use only that connection with user approval. Otherwise pass an SSH Host alias or user@host, or omit host when an active SSH profile supplies it; optional workdir, env, timeout, and structured identity fields are supported. Required SSH safety options cannot be disabled. Returns remote output and exitCode without turning a non-zero remote exit into a tool failure. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first), with full output saved locally. For long-running remote work, use bg_task_spawn (or bg_task_* lifecycle tools) with structured ssh instead. Pi's built-in bash remains local.`,
     promptSnippet: "Run a short synchronous remote command through safe reusable SSH",
     promptGuidelines: [
       "Use remote_bash for short synchronous remote commands instead of writing ssh commands inside local bash.",
+      "For an existing ssh_session, pass its session_id without host or connection options. Each approved command runs in a fresh Bash shell. Never put credentials in commands.",
       "Use bg_task_spawn with structured ssh for long-running or durable remote work instead of remote_bash.",
     ],
     parameters: RemoteBashParams,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const sessionScope = ctx.sessionManager.getSessionId();
-      const activeProfile = dependencies.getActiveProfile?.();
+      const activeProfile = params.session_id === undefined ? dependencies.getActiveProfile?.() : undefined;
+      const runManaged = dependencies.runManaged;
       const result = await executeRemoteBash(params, {
+        runManaged: runManaged && ((...args) => runManaged(ctx, signal, ...args)),
         runner: dependencies.runner,
         sessionScope,
         ...(dependencies.platform !== undefined ? { platform: dependencies.platform } : {}),
@@ -118,6 +123,7 @@ export function registerSshExtension(pi: ExtensionAPI, dependencies: RegisterSsh
     ...dependencies,
     muxRegistry,
     getActiveProfile: () => activeProfile,
+    runManaged: (...args) => runManaged(...args),
     onResult: () => {},
   });
 
@@ -243,7 +249,7 @@ export function registerSshExtension(pi: ExtensionAPI, dependencies: RegisterSsh
   };
   pi.on("session_start", async (_event, ctx) => restore(ctx));
   pi.on("session_tree", async (_event, ctx) => restore(ctx));
-  registerManagedSsh(pi);
+  const runManaged = registerManagedSsh(pi);
 }
 
 export default function sshExtension(pi: ExtensionAPI): void {
