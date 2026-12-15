@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [pi-better-harness@0.78.0] - 2026-12-15
 
+- Closed SSH sessions now disappear from Work Navigator after 30 seconds. Refreshing the list does not restart the countdown.
 - Work Navigator shows an eye for watches and recognized polling loops, and an infinity sign for connected SSH sessions and common dev servers. Ordinary background commands keep `>` in Tree view.
 - Harness no longer binds Alt+T. Switch between Compact and Full with the Navigator controls or `/harness-settings tool-output`.
 
@@ -21,6 +22,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [pi-better-background-tasks@0.24.9] - 2026-12-15
 
+- Apply the same 30-second retention to closed SSH connections and finished background tasks.
 - Mark running watches, recognized polling loops and development servers in both Navigator layouts. Finished tasks keep their outcome icons.
 
 ## [pi-better-harness@0.77.0] - 2026-12-14

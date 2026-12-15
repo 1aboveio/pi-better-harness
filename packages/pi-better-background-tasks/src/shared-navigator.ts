@@ -114,7 +114,7 @@ export function createTerminalRowRetention(retentionMs = 30_000) {
       for (const id of dismissed) if (!present.has(id)) dismissed.delete(id);
       for (const row of rows) {
         if (dismissed.has(row.id)) continue;
-        const terminal = ["completed", "succeeded", "failed", "cancelled", "killed", "lost", "timed_out"].includes(row.status);
+        const terminal = ["completed", "succeeded", "failed", "cancelled", "killed", "lost", "timed_out", "closed"].includes(row.status);
         if (!terminal) { held.delete(row.id); result.push(row); continue; }
         let entry = held.get(row.id);
         if (!entry) { entry = {row, until: now + retentionMs}; held.set(row.id, entry); }
