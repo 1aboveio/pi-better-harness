@@ -6,6 +6,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.79.1] - 2026-12-16
+
+- SSH guidance now recommends a managed session for ongoing work on one host, even with key-based login. Quick checks can still use direct mode.
+
+## [pi-better-ssh@0.5.1] - 2026-12-16
+
+- Guide agents to reuse a matching session for troubleshooting, deployment and repeated verification. A successful login shows how to pass its session ID to `remote_bash`.
+- When the user asks only to connect, the guidance tells the agent to stop after login.
+
 ## [pi-better-harness@0.79.0] - 2026-12-15
 
 - Pass the ID from `ssh_session open` to `remote_bash` to run approved commands over the same authenticated connection.
