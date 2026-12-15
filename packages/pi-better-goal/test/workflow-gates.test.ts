@@ -343,6 +343,21 @@ for (const field of ["path", "runId"]) test("scheduler finish is refused after r
   assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
 });
 
+test("scheduler finish is refused after a revision change in the same bound run", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  h.scheduler([FINISH]);
+  const save = (planRevision: number) => writeFileSync(join(h.runDir, "task-plan.json"),
+    JSON.stringify({ runId: "run-1", planRevision, units: [] }));
+  save(1);
+  const pending = h.run("update_goal", { status: "complete" });
+  save(2);
+  assert.match(h.text(await pending), /bound workflow run changed/);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+  assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
+  assert.equal(h.text(await h.run("update_goal", { status: "complete" })), "Goal marked complete.");
+});
+
 test("update_goal complete is allowed once the scheduler reports finish", async (t) => {
   const h = setup(t);
   await h.startGoal();

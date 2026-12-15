@@ -45,7 +45,7 @@ import { createRenderScheduler } from "./shared-render-scheduler.js";
 import { initializeNavigatorPanels, setNavigatorPanel } from "./shared-navigator-panels.js";
 import { collectSubagentActivity } from "./subagents.js";
 import { currentWorkflowOwner, restoredWorkflowMatches, ISSUE_WORKFLOW_SKILLS, skillCommandName, workflowEntry, workflowOwnerFromSkill, WORKFLOW_ENTRY_TYPE } from "./workflow.js";
-import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
+import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, completionPlan, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
 import { canStartGoalFromOutcome, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
 import {
@@ -1108,7 +1108,10 @@ function installGoal(pi: ExtensionAPI): void {
     }
     if (!preferences.autoStartFromOutcome) return "Goal saved. Use /goal resume to start it.";
     const prepared = prepareSavedGoal(ctx, objective, reopenedGoal);
-    if (typeof prepared === "string") return `Goal saved. ${prepared}`;
+    if (typeof prepared === "string") {
+      if (reopenedGoal) notifyGoal(ctx, `Cannot reopen Goal: ${prepared}`, "error");
+      return `Goal saved. ${prepared}`;
+    }
     if (prepared.restore) recordWorkflow(prepared.restore, prepared.plan);
     setGoal(prepared.goal, ctx, "runtime", "bind");
     resetContinuationState(prepared.goal);
@@ -1366,7 +1369,7 @@ function installGoal(pi: ExtensionAPI): void {
       const releaseOwner = boundWorkflow(current, ctx);
       const gated = current.status === "active" ? releaseOwner : null;
       const branch = ctx.sessionManager.getBranch();
-      const checkedPlan = gated ? boundPlanEntry(branch, gated) : undefined;
+      const checkedPlan = gated ? completionPlan(branch, gated) : undefined;
       const verdict = gated ? await completionGate(branch, gated) : null;
       if (verdict && !verdict.allow) {
         return {
@@ -1382,8 +1385,9 @@ function installGoal(pi: ExtensionAPI): void {
       if (releaseOwner?.name !== activeOwner?.name || releaseOwner?.path !== activeOwner?.path) {
         return { content: [{ type: "text", text: "Workflow changed during the completion check. Read the current Goal." }], details: { ok: false, goal: latest } };
       }
-      const activePlan = gated && activeOwner ? boundPlanEntry(ctx.sessionManager.getBranch(), activeOwner) : undefined;
-      if (checkedPlan?.path !== activePlan?.path || checkedPlan?.runId !== activePlan?.runId) {
+      const activePlan = gated && activeOwner ? completionPlan(ctx.sessionManager.getBranch(), activeOwner) : undefined;
+      if (checkedPlan?.path !== activePlan?.path || checkedPlan?.runId !== activePlan?.runId ||
+          checkedPlan?.revision !== activePlan?.revision) {
         return { content: [{ type: "text", text: "The bound workflow run changed during the completion check. Check the current run before completing the Goal." }],
           details: { ok: false, goal: latest } };
       }
