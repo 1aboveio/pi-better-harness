@@ -2,6 +2,39 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createTerminalRowRetention, observeNavigatorLaunch, ensureBackgroundWorkNavigator, disposeBackgroundWorkNavigator, registerBackgroundWorkProvider, refreshBackgroundWorkNavigator, type BackgroundWorkRow} from './index.ts';
 const row: BackgroundWorkRow = {providerId:'tasks', id:'one', status:'failed', statusTone:'failed', kind:'task', elapsed:'', primary:'failure', sortStartedAt:0, expiresAt:100};
+test('only finished work expires after thirty seconds, regardless of the row color', () => {
+  const groups = [
+    { kind: 'process', active: ['starting', 'running'], finished: ['succeeded', 'failed', 'cancelled', 'timed_out', 'lost'] },
+    { kind: 'watch', active: ['starting', 'running'], finished: ['succeeded', 'failed', 'cancelled', 'timed_out', 'lost'] },
+    { kind: 'subagent', active: ['running', 'waiting', 'orphaned', 'held'], finished: ['completed', 'failed', 'cancelled', 'killed', 'lost'] },
+    { kind: 'ssh connection', active: ['waiting for login', 'connected', 'disconnecting'], finished: ['closed'] },
+    { kind: 'launch-error', active: [], finished: ['failed'] },
+    { kind: 'observation', active: ['degraded'], finished: [] },
+  ];
+  for (const { kind, active, finished } of groups) {
+    const cache = createTerminalRowRetention();
+    const rows = [...active, ...finished].map(status => ({
+      ...row, kind, id: status, status, statusTone: 'warning' as const, expiresAt: undefined,
+    }));
+    cache.merge(rows, 0);
+    assert.equal(cache.merge(rows, 29_999).length, rows.length, kind);
+    assert.deepEqual(cache.merge(rows, 30_000).map(item => item.status), active, kind);
+    assert.deepEqual(cache.merge(rows, 60_000).map(item => item.status), active, kind);
+  }
+});
+
+test('a resumed task clears its previous deadline and gets a full window when it finishes again', () => {
+  const cache = createTerminalRowRetention();
+  const running = { ...row, status: 'running', expiresAt: undefined };
+  cache.merge([row], 0);
+  cache.merge([running], 15_000);
+  assert.deepEqual(cache.merge([running], 30_000), [running]);
+  const completed = { ...row, status: 'completed' };
+  assert.equal(cache.merge([completed], 31_000)[0]?.expiresAt, 61_000);
+  assert.equal(cache.merge([], 60_999).length, 1);
+  assert.equal(cache.merge([], 61_000).length, 0);
+});
+
 test('a late terminal observation remains for thirty seconds, including omission and reconnect', () => {
  const cache=createTerminalRowRetention();
  assert.equal(cache.merge([row],10000)[0].expiresAt,40000);

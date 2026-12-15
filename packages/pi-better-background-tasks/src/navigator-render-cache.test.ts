@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { createBackgroundTasksNavigator } from "./navigator-provider.js";
@@ -19,7 +19,9 @@ afterEach(() => {
 const navigatorState = () => (globalThis as any)[Symbol.for("pi-better-harness.navigator.state")];
 
 describe("background-work navigator projection cache", () => {
-  it.each([1, 16])("delivers one connection change only to its navigator with %i unrelated sessions", (unrelated) => {
+  it.each([1, 16])("updates and expires SSH rows only in their navigator with %i unrelated sessions", (unrelated) => {
+    vi.useFakeTimers();
+    cleanups.push(() => vi.useRealTimers());
     const ui = { setStatus() {}, setWidget() {}, setEditorComponent() {} };
     const ctx = {
       cwd: "/fixture/workspace", mode: "tui", hasUI: true, ui,
@@ -36,7 +38,7 @@ describe("background-work navigator projection cache", () => {
       id: "fixture-ssh", label: "Background Tasks", priority: 21, visibleCount: () => 1,
       listRows() {
         reads++;
-        return [{ id: "ssh-1", providerId: "fixture-ssh", status, statusTone: "running" as const,
+        return [{ id: "ssh-1", providerId: "fixture-ssh", status, statusTone: status === "closed" ? "muted" as const : "running" as const,
           kind: "ssh connection", elapsed: "", primary: status, sortStartedAt: 1 }];
       },
       detail: () => null,
@@ -58,6 +60,22 @@ describe("background-work navigator projection cache", () => {
     expect(notifications).toBe(1);
     expect(reads).toBe(1);
     expect(navigatorState().mainListRows).toMatchObject([{ id: "ssh-1", status: "connected" }]);
+    vi.advanceTimersByTime(31_000);
+    expect(navigatorState().mainListRows).toMatchObject([{ id: "ssh-1", status: "connected" }]);
+
+    reads = 0;
+    status = "closed";
+    changed!();
+    expect(notifications).toBe(2);
+    expect(reads).toBe(1);
+    vi.advanceTimersByTime(29_999);
+    expect(navigatorState().mainListRows).toMatchObject([{ id: "ssh-1", status: "closed" }]);
+    reads = 0;
+    vi.advanceTimersByTime(1);
+    expect(navigatorState().mainListRows).toEqual([]);
+    expect(reads).toBe(1);
+    changed!();
+    expect(navigatorState().mainListRows).toEqual([]);
   });
 
   it("reuses unchanged durable rows across panel redraws without reading unrelated history", async () => {
