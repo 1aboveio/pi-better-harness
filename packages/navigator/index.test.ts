@@ -75,6 +75,68 @@ function renderWidget(value: unknown, width: number, theme: unknown = { fg: (_co
 }
 
 describe("shared background work navigator", () => {
+  it("aligns watch, service and ordinary tasks in both views and preserves terminal states", () => {
+    const previousView = getNavigatorView();
+    const tasks = provider("background-tasks", "Tasks", 20, 100, () => {});
+    const ssh = provider("managed-ssh", "SSH", 30, 100, () => {});
+    const cases = [
+      ["native", "watch", "curl localhost", "👁"],
+      ["delivery", "process", "node /scripts/watch-pr-delivery.mjs --repo a/b --pr 1", "👁"],
+      ["poll", "process", "while true; do curl -f localhost && break; sleep 2; done", "👁"],
+      ["retry", "process", "until pg_isready; do sleep 3; done", "👁"],
+      ["wrapped", "process", "bash -lc 'until ./ready.sh; do sleep 2; done'", "👁"],
+      ["bounded", "process", "for i in {1..10}; do\n sleep 1\n test -f ready && break\ndone", "👁"],
+      ["frontend", "process", "npm run dev -- --host", "∞"],
+      ["backend", "process", "python3 -m http.server 8080", "∞"],
+      ["build", "process", "vite build", ""],
+      ["once", "process", "sleep 1; curl localhost", ""],
+      ["delay", "process", "while true; do sleep 1; done", ""],
+      ["batch", "process", "for f in *.txt; do cp $f out/; sleep 1; done", ""],
+    ] as const;
+    const unregisterTasks = registerBackgroundWorkProvider({ ...tasks, listRows: now => [
+      ...cases.map(([id, kind, command]) => ({ ...tasks.listRows(now)[0]!, id, name: id, kind, command })),
+      { ...tasks.listRows(now)[0]!, id: "broken", name: "broken", kind: "watch", status: "failed", statusTone: "failed" },
+    ] });
+    const unregisterSSH = registerBackgroundWorkProvider({ ...ssh, listRows: now => [
+      { ...ssh.listRows(now)[0]!, name: "gateway", kind: "ssh connection", status: "connected" },
+      { ...ssh.listRows(now)[0]!, id: "offline", name: "offline", kind: "ssh connection", status: "closed", statusTone: "muted" },
+    ] });
+    let widget: unknown;
+    const ctx = { mode: "tui", hasUI: true, ui: {
+      setStatus() {}, getEditorComponent() {}, setEditorComponent() {},
+      setWidget(key: string, value: unknown) { if (key === MAIN_LIST_WIDGET_KEY) widget = value; },
+    } } as any;
+    try {
+      ensureBackgroundWorkNavigator(ctx, {
+        createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+        isOpenTrigger: data => data === "left", matchKey: (data, key) => data === key,
+        truncate: truncateToWidth,
+      });
+      for (const view of ["tree", "flatten"]) {
+        setNavigatorView(view);
+        const lines = renderWidget(widget, 100);
+        const columns = new Set<number>();
+        function check(name: string, glyph: string) {
+          const line = lines.find(value => value.includes(" " + name + " "));
+          assert.ok(line, lines.join("\n"));
+          const prefix = line.slice(0, line.indexOf(name));
+          assert.ok(prefix.trimEnd().endsWith(glyph), line);
+          columns.add(visibleWidth(prefix));
+        }
+        for (const [id, , , glyph] of cases) check(id, glyph || (view === "tree" ? ">" : "●"));
+        check("gateway", "∞");
+        check("offline", "·");
+        check("broken", "✕");
+        assert.equal(columns.size, 1, lines.join("\n"));
+      }
+    } finally {
+      disposeBackgroundWorkNavigator(ctx);
+      unregisterTasks();
+      unregisterSSH();
+      setNavigatorView(previousView);
+    }
+  });
+
   it("renders the provider’s listed row and keeps details available after the row leaves the list", (t) => {
     const source = provider("example", "Example", 1, 1, () => undefined);
     t.after(registerBackgroundWorkProvider(source));
@@ -1018,11 +1080,11 @@ describe("shared background work navigator", () => {
       editor.handleInput("left");
       let focused = renderWidget(widgets.at(-1), 120, ui.theme).join("\n");
       assert.match(focused, /^› ●\s+reviewer/m, "initial focus should land on the first visible provider section");
-      assert.doesNotMatch(focused, /^› ●\s+watch-pr-merge/m);
+      assert.doesNotMatch(focused, /^› 👁\s+watch-pr-merge/m);
 
       editor.handleInput("down");
       focused = renderWidget(widgets.at(-1), 120, ui.theme).join("\n");
-      assert.match(focused, /^› ●\s+watch-pr-merge/m, "down should move to the next visual section");
+      assert.match(focused, /^› 👁\s+watch-pr-merge/m, "down should move to the next visual section");
 
       editor.handleInput("up");
       editor.handleInput("enter");
@@ -1309,7 +1371,7 @@ describe("shared background work navigator", () => {
       const lines = renderWidget(widgets.at(-1), 118, ui.theme);
       const text = lines.join("\n");
       assert.doesNotMatch(text, /background work/);
-      assert.match(text, /●\s+watch-ci-1396\s+every 1m 00s\s+23s/);
+      assert.match(text, /👁\s+watch-ci-1396\s+every 1m 00s\s+23s/);
       assert.doesNotMatch(text, /evidence\s+gh run watch 1396/);
       assert.match(text, /^background tasks$/m, "compact rail should keep the provider lane title visible");
       assert.doesNotMatch(text, /^main$/m, "background work is not grouped under a confusing main lane");

@@ -788,8 +788,7 @@ function formatMainListRow(row, selected, fg, width) {
     const prefix = (selected ? fg("accent", "› ") : "  ") + (row.treeDepth === 1 ? dim(`    ${row.lastChild ? "└─" : "├─"} `, fg) : "");
     const name = rowDisplayName(row);
     const summary = singleLine(rowSummary(row));
-    const indicator = statusIndicator(row);
-    const status = fg(indicator.color, indicator.glyph);
+    const status = fg(toneColor(row.statusTone, row.status), statusGlyph(row));
     const elapsed = singleLine(row.elapsed || "-");
     const elapsedWidth = Math.min(Math.max(piVisibleWidth(elapsed), 4), 12);
     const statusWidth = 2;
@@ -803,6 +802,40 @@ function formatMainListRow(row, selected, fg, width) {
     const gap = Math.max(1, width - piVisibleWidth(left) - piVisibleWidth(right));
     return `${left}${" ".repeat(gap)}${right}`;
 }
+function runningGlyph(row) {
+    if (row.kind === "ssh connection")
+        return "∞";
+    if (row.kind === "watch" || row.kind === "command_watch")
+        return "👁";
+    if (row.providerId !== "background-tasks")
+        return RUNNING_DOT_GLYPH;
+    const command = (row.command ?? "").trim().replace(/^(?:\/\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"]?/, "");
+    if (isPollingCommand(command))
+        return "👁";
+    if (isServerCommand(command) || /^(?:dev|development)[ -]server\b/i.test(row.name ?? ""))
+        return "∞";
+    return row.treeDepth === 1 ? ">" : RUNNING_DOT_GLYPH;
+}
+function isPollingCommand(command) {
+    if (/^(?:watch\s|gh\s+(?:run\s+watch\b|pr\s+checks\b.*\s--watch\b))/.test(command)
+        || /\/watch-pr-delivery\.mjs\s+--repo\b/.test(command))
+        return true;
+    if (!command.includes("sleep"))
+        return false;
+    const loop = /(?:^|[;&|(\n])\s*(while|until|for)\s+/.exec(command);
+    if (!loop)
+        return false;
+    const body = command.slice(loop.index + loop[0].length).split(/\bdone\b/, 1)[0];
+    if (!/\bsleep(?:\s|\()/.test(body))
+        return false;
+    return loop[1] === "until" || (loop[1] === "while" && body.startsWith("!"))
+        || /\b(?:curl|wget|pg_isready|nc|ping|gh|kubectl|grep|test|probe|check|status|break)\b|\[\s/.test(body);
+}
+function isServerCommand(command) {
+    const start = command.replace(/^(?:cd\s+[^;&\n]+&&\s*)?(?:\w+=\S+\s+)*(?:exec\s+)?/, "");
+    return /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|serve|preview)(?:\s|$)/.test(start)
+        || /^(?:npx\s+)?(?:vite(?!\s+(?:build|optimize)\b)|next\s+dev|nuxt\s+dev|webpack\s+serve|http-server|serve|uvicorn|python3?\s+-m\s+http\.server)(?:\s|$)/.test(start);
+}
 function statusGlyph(row) {
     if (row.statusTone === "success")
         return "✓";
@@ -811,15 +844,8 @@ function statusGlyph(row) {
     if (row.statusTone === "warning")
         return "◇";
     if (row.statusTone === "running")
-        return RUNNING_DOT_GLYPH;
+        return runningGlyph(row);
     return "·";
-}
-function statusIndicator(row, now = Date.now()) {
-    void now;
-    if (row.statusTone !== "running")
-        return { glyph: statusGlyph(row), color: toneColor(row.statusTone, row.status) };
-    const glyph = row.treeDepth === 1 && row.providerId === "background-tasks" ? ">" : RUNNING_DOT_GLYPH;
-    return { glyph, color: "accent" };
 }
 function mainListSignature(rows, options = {}) {
     return JSON.stringify({

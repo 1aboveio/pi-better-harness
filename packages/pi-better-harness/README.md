@@ -198,7 +198,7 @@ need interactive confirmation. Full policy: [pi-better-sandbox](https://github.c
 
 In the interactive TUI, **Tool output** defaults to **Compact**. In fullscreen Pi,
 click **Compact / Full** beside **Flat / Tree** on the right of the Navigator.
-Press **Alt+T** or use **Tool output** in `/harness-settings` to switch from the keyboard.
+Use **Tool output** in `/harness-settings` to switch from the keyboard.
 
 Minimal mode folds each tool call into a single-line header, including running
 calls. The tool-specific icon and tool name share a state color: accent while
