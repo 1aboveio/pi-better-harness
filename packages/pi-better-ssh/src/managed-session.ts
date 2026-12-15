@@ -376,8 +376,12 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     name: "ssh_session",
     label: "Managed SSH",
     description: "Open a persistent SSH connection to a target alias or user@host. OpenSSH handles ProxyJump and private authentication. Opening runs no diagnostics. Request identity or disk only when needed. The user can view the terminal read-only in Work Navigator. The terminal action requests interactive access. Shared menus are unsupported. Requires local tmux.",
-    promptSnippet: "Open and use a managed persistent SSH connection with user-approved read-only diagnostics",
-    promptGuidelines: ["Use ssh_session open alone when the user asks to connect or keep SSH open. Do not request identity, disk or an interactive terminal unless asked. For commands on this connection, pass its session_id to remote_bash. Never request credentials in chat."],
+    promptSnippet: "Keep an SSH connection open for ongoing work or interactive login",
+    promptGuidelines: [
+      "Prefer ssh_session for ongoing work on one host, even without a password. Use it for interactive authentication (password or MFA) or when asked to keep a connection open. Never request credentials in chat.",
+      "Reuse a matching session or open one and keep it open while related work continues. Pass its session_id to remote_bash for each requested command.",
+      "If the user only asks to connect, stop after connecting. Request identity or disk only when asked. Use terminal only for the user's own interactive input.",
+    ],
     parameters: Parameters,
     async execute(_call, params, signal, _update, ctx) {
       requireTerminal(ctx, signal);
@@ -390,7 +394,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           if (!params.host || params.session_id !== undefined) throw new Error("Opening SSH requires a host and no session ID.");
           if (!owner) { owner = createOwner(ctx); owners.set(scope, owner); }
           const connection = await owner.open(ctx, params.host, signal);
-          const connected = `SSH connected to ${connection.host}. Session ID ${connection.id}.`;
+        const connected = `SSH connected to ${connection.host}. Session ID ${connection.id}.\nFor requested commands, use remote_bash with {"session_id":"${connection.id}","command":"..."}.`;
           return reply(connected, connection.id);
         }
         const id = params.session_id;

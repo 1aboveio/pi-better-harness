@@ -77,6 +77,12 @@ describe("pi-better-ssh extension", () => {
     expect(tool.promptSnippet).toContain("short synchronous remote");
     expect(tool.promptGuidelines?.join(" ")).toContain("Use remote_bash");
     expect(tool.promptGuidelines?.join(" ")).toContain("bg_task_spawn");
+    const guidance = tool.promptGuidelines?.join(" ");
+    expect(guidance).toMatch(/Direct mode:.*independent checks across hosts/);
+    expect(guidance).toMatch(/Managed mode:.*repeated work on one host.*session_id.*key-based login/);
+    const session = harness.tools.get("ssh_session")!.promptGuidelines?.join(" ");
+    expect(session).toContain("keep it open while related work continues");
+    expect(session).toContain("stop after connecting");
     expect(tool.parameters?.properties?.host?.description).toContain("Host alias or user@host");
     expect(tool.parameters?.properties?.options?.description).toContain("cannot disable");
   });

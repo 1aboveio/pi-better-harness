@@ -242,6 +242,7 @@ export default function(pi) {
     finishLogin();
     detach("F12");
     const opened = JSON.parse(await expectResult(/SSH connected to build\.example/));
+    expect(opened.content[0].text).toContain(`remote_bash with {"session_id":"${opened.details.session_id}"`);
     const id = opened.details.session_id;
     expect(existsSync(join(root, "identity-calls"))).toBe(false);
     const originalShell = readFileSync(serial, "utf8");
