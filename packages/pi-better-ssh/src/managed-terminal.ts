@@ -9,6 +9,8 @@ import type { CommandSpec } from "./shared-ssh-core/index.js";
 const exec = promisify(execFile);
 const config = `set-option -g history-limit 0
 set-option -g status 3
+set-option -g status-interval 0
+set-hook -g client-detached 'set-option -g status-interval 0'
 set-option -g status-style bg=green,fg=black
 set-option -g status-format[0] 'Done at the shell? SSH stays connected.'
 set-option -g status-format[1] 'Return to Pi   #[bold]F12'
@@ -147,7 +149,13 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     signal?.throwIfAborted();
     if (closing) throw new Error("The SSH terminal is unavailable.");
     const args = [...base, "attach-session", "-t", "=ssh"];
-    if (mode === "login") args.push(";", "wait-for", "-S", "login-attached");
+    if (mode === "login") {
+      // Animate in tmux's own status line. Keep the host fixed as the dots change.
+      const dots = "#{?#{m:*[02468],%S},.. ,#{?#{m:*[159],%S},.  ,...}}";
+      args.push(";", "set-option", "-g", "status-interval", "1",
+        ";", "set-option", "-g", "status-format[0]", `Connecting${dots}  ${host}`,
+        ";", "wait-for", "-S", "login-attached");
+    }
     if (mode === "view") {
       // Enforce read-only input at the tmux client. No pane text crosses into Pi.
       args.push("-r", ";", "bind-key", "-n", "Escape", "detach-client",

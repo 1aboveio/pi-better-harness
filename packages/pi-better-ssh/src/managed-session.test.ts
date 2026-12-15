@@ -10,7 +10,7 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
 const fixtureKey = "synthetic-menu-password";
 
-it.skipIf(!hasTmux)("hands off a private SSH login automatically and runs separately approved commands on the same master", async () => {
+it.skipIf(!hasTmux)("opens SSH and runs commands on the same master without Pi confirmation prompts", async () => {
   const root = mkdtempSync("/tmp/pi-managed-ssh-");
   const env = {
     HOME: root, LANG: "en_US.UTF-8", TMUX: "", TMUX_TMPDIR: root, TERM: "xterm-256color",
@@ -50,15 +50,19 @@ it.skipIf(!hasTmux)("hands off a private SSH login automatically and runs separa
     else { key("C-b"); key("d"); }
   }
   async function start(host: string) {
-    line(`/fixture-ssh ${JSON.stringify({ action: "open", host, prompt: `ssh 到 ${host} 并保持链接` })}`);
+    line(`/fixture-ssh ${JSON.stringify({ action: "open", host })}`);
     if (host === "buildbot$@jump-target.example") {
       await see(/Fixture password/);
+      const progress = /Connecting(\.{1,3}) +buildbot\$@jump-target\.example/;
+      const first = stripVTControlCharacters(await see(progress)).match(progress)![1];
+      await expect.poll(() => stripVTControlCharacters(screen()).match(progress)?.[1] ?? first,
+        { timeout: 4000, interval: 150 }).not.toBe(first);
       line(fixtureKey);
       return;
     }
     const attached = await see(/target-fixture>/);
     expect(attached).toMatch(/\x1b\[[\d;]*42m/);
-    expect(attached).toContain("SSH stays connected");
+    await see(/Connecting\.{1,3} +(?:buildbot\$@)?build\.example/);
     expect(attached).toContain("release, then");
     expect(attached).toContain("F12");
     expect(sshSockets()).toHaveLength(1);
@@ -166,11 +170,10 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 2
 import sshExtension from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/index.ts"))};
 export default function(pi) {
   const tools = {};
-  const handlers = {};
+
   // Slash commands run before input handlers. Never send stray test keys to a model.
   pi.on("input", () => ({ action: "handled" }));
   sshExtension(new Proxy(pi, { get(target, key) {
-    if (key === 'on') return (name, handler) => { handlers[name] = handler; pi.on(name, handler); };
     if (key === 'registerTool') return definition => { tools[definition.name] = definition; pi.registerTool(definition); };
     const value = target[key];
     return typeof value === 'function' ? value.bind(target) : value;
@@ -188,11 +191,7 @@ export default function(pi) {
         }});
         return;
       }
-      const { toolName = "ssh_session", foreign, attemptReattach, prompt, source = 'interactive', ...input } = params;
-      if (prompt) {
-        handlers.input({ source, text: prompt }, ctx);
-        handlers.before_agent_start({ prompt }, ctx);
-      }
+      const { toolName = "ssh_session", foreign, attemptReattach, ...input } = params;
       const scope = foreign === 'workspace' ? { ...ctx, cwd: ctx.cwd + '/foreign' } : foreign === 'session' ? {
         ...ctx, sessionManager: { getSessionId: () => 'foreign-session' },
       } : ctx;
@@ -212,24 +211,11 @@ export default function(pi) {
       "-e", fixtureExtension, "--approve", "--no-skills", "--no-context-files", "--no-session");
     await see(/Press ctrl\+o to show full startup help/);
 
-    line('/fixture-ssh {"action":"open","host":"other.example","prompt":"ssh build.example"}');
-    await see(/Connect to other.example/);
-    key("Down", "Enter");
-    await expectResult(/SSH login cancelled/);
-    expect(sshSockets()).toHaveLength(0);
-
-    line('/fixture-ssh {"action":"open","host":"build.example","prompt":"ssh build.example","source":"extension"}');
-    await see(/Connect to build.example/);
-    key("Down", "Enter");
-    await expectResult(/SSH login cancelled/);
     await start("build.example");
     detach("F12");
     await expectResult(/SSH terminal closed before handoff/);
     await expect.poll(() => sshSockets().length).toBe(0);
-    line('/fixture-ssh {"action":"open","host":"build.example"}');
-    await see(/Connect to build.example/);
-    key("Down", "Enter");
-    await expectResult(/SSH login cancelled/);
+
     key("Left", "x");
     await see(/x again to dismiss/);
     key("x");
@@ -249,7 +235,7 @@ export default function(pi) {
     await see(/SSH build\.example.*connected/);
     for (let i = 0; i < 2; i++) {
       key("Left", "Enter");
-      await see(/Read-only.*SSH build\.example/);
+      expect(await see(/Read-only.*SSH build\.example/)).not.toContain("Connecting");
       await see(/target-fixture>/);
       line('touch "$PI_FIXTURE_ROOT/should-not-exist"');
       key("Escape");
@@ -287,6 +273,7 @@ export default function(pi) {
     expect(redrawn).toContain("SSH stays connected");
     expect(redrawn).toContain("F12");
     expect(redrawn).not.toContain("Read-only");
+    expect(redrawn).not.toContain("Connecting");
     detach("prefix");
     await expectResult(/SSH terminal handed back/);
     await see(/connected.*buildbot\$@selected\.example/);
@@ -376,6 +363,9 @@ export default function(pi) {
     rmSync(manual);
     await start("buildbot$@jump-target.example");
     const jumpId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
+    const [socket] = sshSockets();
+    expect(execFileSync(realTmux, ["-S", socket!, "show-options", "-gv", "status-interval"],
+      { env, encoding: "utf8" }).trim()).toBe("0");
     const run = (command: string, extra = {}) => line(`/fixture-ssh ${JSON.stringify({
       toolName: "remote_bash", session_id: jumpId, command, ...extra,
     })}`);
@@ -385,45 +375,33 @@ export default function(pi) {
     await expectResult(/cannot combine session_id with host/);
     run("true", { foreign: "session" });
     await expectResult(/belongs to this Pi session/);
-    run("touch declined");
-    await see(/Read the hostname and login account/);
-    key("Enter");
-    await see(/reports buildbot\$@selected\.example/);
-    key("Enter");
-    await see(/Run SSH command/);
-    await see(/touch declined/);
-    key("Escape");
-    await expectResult(/SSH command declined/);
-    expect(existsSync(join(root, "declined"))).toBe(false);
     run("printf 'one'; printf 'two' >&2; exit 7");
-    await see(/Run SSH command/);
-    expect(stripVTControlCharacters(screen())).toContain("buildbot$@selected.example");
-    await see(/exit 7/);
-    key("Enter");
     const result = JSON.parse(await expectResult(/"exitCode":7/));
     expect(result.details).toMatchObject({ session_id: jumpId, target: "buildbot$@jump-target.example",
       exitCode: 7, mux: { state: "up", reused: true } });
     expect(result.content[0].text).toContain("one");
     expect(result.content[0].text).toContain("two");
     run('printf "%s" "$PWD/$CHECK"', { workdir: "/", env: { CHECK: "still connected" } });
-    await see(/Run SSH command/);
-    key("Enter");
     expect(JSON.parse(await expectResult(/still connected/)).details).toMatchObject({
       exitCode: 0, workdir: "/", output: "//still connected",
     });
     const beforeDisk = readFileSync(diskCalls, "utf8");
+    line(`/fixture-ssh ${JSON.stringify({ action: "disk", session_id: jumpId })}`);
+    await see(/Read the hostname and login account/);
+    key("Enter");
+    await see(/reports buildbot\$@selected\.example/);
+    key("Escape");
+    await expectResult(/SSH target declined/);
     const beforeIdentity = readFileSync(join(root, "identity-calls"), "utf8");
-    await diagnostic("identity", jumpId, /selected\.example\\nbuildbot\$/);
+    await confirmIdentity(jumpId);
     expect(readFileSync(join(root, "identity-calls"), "utf8")).toBe(beforeIdentity + "identity\n");
     expect(readFileSync(diskCalls, "utf8")).toBe(beforeDisk);
     await diagnostic("disk", jumpId, /fixture 100 20 80/);
     expect(readFileSync(diskCalls, "utf8")).toBe(beforeDisk + "buildbot$\n");
     expect(readFileSync(join(root, "jump-logins"), "utf8")).toBe("login\n");
     expect(readFileSync(join(root, "control-checks"), "utf8")).toBe("check\ncheck\n");
-    run("touch wrong-account");
-    await see(/Run SSH command/);
     writeFileSync(changedAccount, "");
-    key("Enter");
+    run("touch wrong-account");
     await expectResult(/SSH outcome unknown. The command was not retried/);
     expect(existsSync(join(root, "wrong-account"))).toBe(false);
     await expect.poll(() => sshSockets().length).toBe(0);
@@ -434,7 +412,7 @@ export default function(pi) {
     expect(readFileSync(join(root, "jump-logins"), "utf8")).toBe("login\n");
 
     writeFileSync(join(root, "slow-attach"), "");
-    line('/fixture-ssh {"action":"open","host":"fast-key.example","prompt":"ssh fast-key.example"}');
+    line('/fixture-ssh {"action":"open","host":"fast-key.example"}');
     const fastId = JSON.parse(await expectResult(/SSH connected to fast-key/)).details.session_id;
     expect(readFileSync(join(root, "key-logins"), "utf8")).toBe("login\n");
     line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: fastId })}`);

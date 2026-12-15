@@ -6,6 +6,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.80.1] - 2026-12-16
+
+- Managed SSH connections and commands now run without Pi confirmation dialogs. The tmux login screen shows the target and an animated `Connecting...` indicator. OpenSSH still handles host keys, passwords and MFA.
+
+## [pi-better-ssh@0.5.2] - 2026-12-16
+
+- `ssh_session open` starts login directly. The tmux status bar shows the target and animates while you connect. Refresh stops when you return to Pi.
+- `remote_bash` on a managed session records the host and account automatically and checks both before every command without prompting. Explicit diagnostics still ask you to confirm the target on first use.
+
 ## [pi-better-harness@0.80.0] - 2026-12-16
 
 - Open the Agents tab with `/agents` for the agent catalog or `/subagents` for delegation settings. Existing `/subagents` arguments still work.
