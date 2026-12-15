@@ -1,16 +1,21 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/brand/logo-on-charcoal.webp"><img src="https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/brand/logo.png" alt="" width="34" height="34" align="absmiddle"></picture> Pi Better Harness</h1>
 
+[![npm version](https://img.shields.io/npm/v/pi-better-harness?logo=npm&logoColor=white&color=0969b5)](https://www.npmjs.com/package/pi-better-harness)<br>
+[![Monthly npm downloads](https://img.shields.io/npm/dm/pi-better-harness?color=21783b)](https://www.npmjs.com/package/pi-better-harness)<br>
+[![License](https://img.shields.io/npm/l/pi-better-harness?color=007677)](https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE)<br>
+[![Latest CI run on main](https://img.shields.io/github/actions/workflow/status/1aboveio/pi-better-harness/ci.yml?branch=main&label=CI&logo=github)](https://github.com/1aboveio/pi-better-harness/actions/workflows/ci.yml?query=branch%3Amain)<br>
+[![Required Node.js version](https://img.shields.io/node/v/pi-better-harness?logo=nodedotjs&logoColor=white&color=21783b)](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/package.json)<br>
+[![macOS and Linux on x64 or arm64, Windows on x64](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/readme/platforms-stacked.svg)](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#compatibility)
+
 <p align="center"><strong>Make <a href="https://pi.dev">Pi</a> a reliable coding agent.</strong> Track progress in Todo and keep using the prompt while tests run or a subagent reviews your code.</p>
 
-[Watch the terminal demo · MP4, 31s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4) · The HD preview plays as it loads.
+[Watch the terminal demo in HD · MP4, 31s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4)
 
-[![Pi Better Harness runs a CSV release check in the terminal.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/csv-release-check-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4)
-
-<div align="right">
-
-[![macOS and Linux on x64 or arm64, Windows on x64](https://raw.githubusercontent.com/1aboveio/pi-better-harness/c432f23d19d0f8dc97c99258f24e1be2d36f739c/docs/images/readme/platforms.svg)](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#compatibility)
-
-</div>
+<p align="center">
+  <a href="https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/csv-release-check.mp4">
+    <img src="https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/csv-release-check-1080p60.webp" width="896" alt="Pi Better Harness runs a CSV release check in the terminal.">
+  </a>
+</p>
 
 <a name="try-it"></a><a name="install-the-whole-harness"></a>
 
@@ -56,7 +61,7 @@ Watch the checklist go from **0/2 to 2/2** as Pi inspects the exporter and runs 
 
 [Watch the Todo comparison · MP4, 18s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
 
-[![Native Pi and Harness run the exporter tests side by side.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/compare/todo-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
+[![Play the side-by-side comparison of Native Pi and Harness running the exporter tests.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/todo-play.webp "Play the Todo comparison (18s)")](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/todo.mp4)
 
 [Todo setup](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md#goal--todo) · [Tool output settings](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#minimal-tool-output)
 
@@ -66,7 +71,7 @@ Ask a second Pi to review how the exporter handles commas. **The main prompt is 
 
 [Watch the subagent comparison · MP4, 21s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
 
-[![A second Pi reviews the exporter while the main prompt stays available.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/compare/subagent-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
+[![Play the comparison showing a second Pi reviewing the exporter while the main prompt stays available.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/subagent-play.webp "Play the subagent comparison (21s)")](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/subagent.mp4)
 
 [Subagent tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#tools)
 
@@ -76,7 +81,7 @@ Ask Pi a question while `npm test` runs. The task row shows elapsed time, and **
 
 [Watch the background task comparison · MP4, 37s](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
 
-[![The exporter tests run in the background while the conversation continues.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/readme-previews-v1/compare/background-task-1080p60.webp)](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
+[![Play the comparison showing the exporter tests running in the background while the conversation continues.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/background-task-play.webp "Play the background task comparison (37s)")](https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4)
 
 [Background task tools](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#tools) · [Completion callbacks](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md#completion-callbacks)
 

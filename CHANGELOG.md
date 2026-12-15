@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.79.2] - 2026-12-16
+
+- The README now shows package and platform badges and loads three comparison videos only when you click their covers. The terminal demo keeps its original quality in a smaller preview.
+
 ## [pi-better-harness@0.79.1] - 2026-12-16
 
 - SSH guidance now recommends a managed session for ongoing work on one host, even with key-based login. Quick checks can still use direct mode.
