@@ -10,6 +10,34 @@ const executeRemoteBash: typeof executeRemoteBashProduction = (params, dependenc
 // @covers pi-better-ssh.remote-bash
 // @level integration
 describe("executeRemoteBash", () => {
+  it("runs only on the selected managed connection, ignoring profile defaults and preserving timeout handling", async () => {
+    const runner = new FakeRemoteRunner([{ ...failedResult(1, "partial"), timedOut: true }]);
+    const result = await executeRemoteBash({ session_id: "managed", command: "pwd", timeout: 3 }, {
+      runner, sessionScope: "pi",
+      activeProfile: { host: "other", workdir: "/other", env: { FROM_PROFILE: "yes" } },
+      async runManaged(id, command, run) {
+        expect(id).toBe("managed");
+        expect(command).toBe("bash -c 'pwd'");
+        return { target: "selected", result: await run({ argv: ["ssh", command], shell: false }) };
+      },
+    });
+    expect(runner.runTimeouts).toEqual([3000]);
+    expect(result).toMatchObject({ target: "selected", timedOut: true, cancelled: true, output: "partial" });
+    expect(result.exitCode).toBeUndefined();
+  });
+
+  it("never opens a new connection for invalid, conflicting or unavailable session IDs", async () => {
+    const runner = new FakeRemoteRunner([]);
+    const deps = { runner, sessionScope: "pi", activeProfile: { host: "other" } };
+    const request = { session_id: "managed", command: "true" };
+    for (const override of [{ host: "other" }, { user: "u" }, { port: 22 }, { identity_file: "file" }, { jump: "j" }, { options: {} }]) {
+      await expect(executeRemoteBash({ ...request, ...override }, deps)).rejects.toThrow(/cannot combine/);
+    }
+    await expect(executeRemoteBash({ ...request, session_id: "" }, deps)).rejects.toThrow(/non-empty/);
+    await expect(executeRemoteBash(request, deps)).rejects.toThrow(/unavailable/);
+    expect(runner.runCalls).toHaveLength(0);
+  });
+
   it("runs on Windows without opening a ControlMaster or honoring caller mux options", async () => {
     const runner = new FakeRemoteRunner([successfulResult("windows ssh works\n")]);
     const result = await executeRemoteBash({

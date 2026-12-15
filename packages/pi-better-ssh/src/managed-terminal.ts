@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import type { CommandSpec } from "./shared-ssh-core/index.js";
 
 const exec = promisify(execFile);
 const config = `set-option -g history-limit 0
@@ -21,6 +22,7 @@ export interface ManagedTerminal {
   view(): Promise<void>;
   readIdentity(signal?: AbortSignal): Promise<string>;
   readDisk(identity: SshIdentity, signal?: AbortSignal): Promise<string>;
+  commandSpec(identity: SshIdentity, command: string): CommandSpec;
   close(): Promise<void>;
 }
 
@@ -28,6 +30,10 @@ export type SshIdentity = { hostname: string; account: string };
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function verifyTarget(identity: SshIdentity) {
+  return `test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)}`;
 }
 
 export async function startManagedTerminal(host: string, cwd: string, lost: () => void): Promise<ManagedTerminal> {
@@ -88,14 +94,17 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
   observer.stdin.on("error", disconnected);
   observer.stdin.write("set-option -s exit-unattached on\n");
 
+  // ProxyCommand=false blocks a fresh connection if this master disappears.
+  function channelArgs(command: string) {
+    if (closing) throw new Error("The SSH terminal is unavailable.");
+    return ["-F", "/dev/null", "-n", "-T", "-S", control, "-o", "ControlMaster=no",
+      "-o", "ProxyCommand=false", "--", host, command];
+  }
+
   async function readDirect(command: string, signal?: AbortSignal): Promise<string> {
     signal?.throwIfAborted();
-    if (closing) throw new Error("The SSH terminal is unavailable.");
-    // Use a command channel on the existing master. ProxyCommand=false blocks
-    // fallback to a fresh connection if the master goes away.
     try {
-      const result = await exec("ssh", ["-F", "/dev/null", "-n", "-T", "-S", control, "-o", "ControlMaster=no",
-        "-o", "ProxyCommand=false", "--", host, command], { cwd, env, signal, timeout: 8_000, maxBuffer: 4096 });
+      const result = await exec("ssh", channelArgs(command), { cwd, env, signal, timeout: 8_000, maxBuffer: 4096 });
       if (closing) throw new Error();
       return result.stdout.trim();
     } catch {
@@ -193,7 +202,11 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     view() { return attach("view"); },
     readIdentity(signal) { return readDirect("hostname && id -un", signal); },
     readDisk(identity, signal) {
-      return readDirect(`test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)} && LC_ALL=C df -Pk /`, signal);
+      return readDirect(`${verifyTarget(identity)} && LC_ALL=C df -Pk /`, signal);
+    },
+    commandSpec(identity, command) {
+      const guarded = `${verifyTarget(identity)} || exit 255; ${command}`;
+      return { argv: ["ssh", ...channelArgs(guarded)], shell: false, cwd, env };
     },
     close,
   };

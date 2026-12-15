@@ -12,7 +12,7 @@ import {
   resolveSshCommand,
   wrapRemoteBashCommand,
 } from "./shared-ssh-core/index.js";
-import type { RemoteRunner, SshConnectionParams } from "./shared-ssh-core/index.js";
+import type { CommandResult, CommandSpec, RemoteRunner, SshConnectionParams } from "./shared-ssh-core/index.js";
 import type { SshMuxRegistry } from "./mux-registry.js";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -20,6 +20,7 @@ const REMOTE_CAPTURE_BYTES = DEFAULT_MAX_BYTES * 2;
 
 export interface RemoteBashParams {
   command: string;
+  session_id?: string;
   host?: string;
   workdir?: string;
   timeout?: number;
@@ -31,7 +32,14 @@ export interface RemoteBashParams {
   options?: Record<string, string>;
 }
 
+export type RunManagedCommand = (
+  id: string,
+  command: string,
+  run: (spec: CommandSpec) => Promise<CommandResult>,
+) => Promise<{ target: string; result: CommandResult }>;
+
 export interface RemoteBashDependencies {
+  runManaged?: RunManagedCommand;
   runner: RemoteRunner;
   sessionScope: string;
   controlPathRoot?: string;
@@ -45,6 +53,7 @@ export interface RemoteBashDependencies {
 }
 
 export interface RemoteBashResult {
+  session_id?: string;
   output: string;
   exitCode: number | undefined;
   cancelled: boolean;
@@ -65,6 +74,24 @@ export async function executeRemoteBash(
   dependencies: RemoteBashDependencies,
   signal?: AbortSignal,
 ): Promise<RemoteBashResult> {
+  if (params.session_id !== undefined) {
+    if (typeof params.session_id !== "string" || !params.session_id.trim()) throw new Error("remote_bash requires a non-empty session_id.");
+    for (const key of ["host", "user", "port", "identity_file", "jump", "options"] as const) {
+      if (params[key] !== undefined) throw new Error(`remote_bash cannot combine session_id with ${key}.`);
+    }
+    if (!dependencies.runManaged) throw new Error("Managed SSH sessions are unavailable.");
+    const timeoutMs = resolveTimeoutMs(params.timeout);
+    const command = wrapRemoteBashCommand({ command: params.command, workdir: params.workdir, env: params.env });
+    if (/[\p{Cc}\p{Cf}]/u.test(command.replaceAll("\n", "").replaceAll("\t", ""))) {
+      throw new Error("Managed SSH commands cannot contain hidden control characters.");
+    }
+    const { target, result } = await dependencies.runManaged(params.session_id, command,
+      spec => dependencies.runner.runOnce(spec, REMOTE_CAPTURE_BYTES, timeoutMs, signal));
+    return formatRemoteResult(result, {
+      session_id: params.session_id, target, mux: { state: "up", reused: true }, workdir: params.workdir,
+    }, signal);
+  }
+
   const effectiveParams = applyActiveProfile(params, dependencies.activeProfile);
   const ssh = resolveRemoteBashConnection(effectiveParams);
   const timeoutMs = resolveTimeoutMs(effectiveParams.timeout);
@@ -90,6 +117,18 @@ export async function executeRemoteBash(
     timeoutMs,
     signal,
   );
+  return formatRemoteResult(commandResult, {
+    target: resolved.identity.target,
+    mux: { state: muxState.state, reused: muxState.reused },
+    workdir: effectiveParams.workdir,
+  }, signal);
+}
+
+function formatRemoteResult(
+  commandResult: CommandResult,
+  connection: Pick<RemoteBashResult, "session_id" | "target" | "mux" | "workdir">,
+  signal?: AbortSignal,
+): RemoteBashResult {
   const combinedOutput = commandResult.outputCapture?.output ?? `${commandResult.stdout}${commandResult.stderr}`;
   const retainedTruncation = truncateTail(combinedOutput, {
     maxLines: DEFAULT_MAX_LINES,
@@ -113,9 +152,7 @@ export async function executeRemoteBash(
     cancelled,
     timedOut: commandResult.timedOut === true,
     truncated: truncation.truncated,
-    target: resolved.identity.target,
-    ...(effectiveParams.workdir !== undefined ? { workdir: effectiveParams.workdir } : {}),
-    mux: { state: muxState.state, reused: muxState.reused },
+    ...connection,
     ...(truncation.truncated ? { truncation } : {}),
     ...(fullOutputPath ? { fullOutputPath } : {}),
   };
