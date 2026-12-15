@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="64" viewBox="0 0 144 64" role="img" aria-labelledby="title" font-family="Verdana, DejaVu Sans, sans-serif" font-size="11" text-anchor="middle" fill="#fff">
+  <title id="title">macOS and Linux on x64 or arm64, Windows on x64</title>
+  <g>
+    <rect width="144" height="20" rx="3" fill="#0969b5"/>
+    <path d="M3 0H60V20H3Q0 20 0 17V3Q0 0 3 0Z" fill="#505050"/>
+    <text x="30" y="14">macOS</text>
+    <text x="102" y="14">x64 / arm64</text>
+  </g>
+  <g transform="translate(0 22)">
+    <rect width="144" height="20" rx="3" fill="#21783b"/>
+    <path d="M3 0H60V20H3Q0 20 0 17V3Q0 0 3 0Z" fill="#505050"/>
+    <text x="30" y="14">Linux</text>
+    <text x="102" y="14">x64 / arm64</text>
+  </g>
+  <g transform="translate(0 44)">
+    <rect width="94" height="20" rx="3" fill="#007677"/>
+    <path d="M3 0H60V20H3Q0 20 0 17V3Q0 0 3 0Z" fill="#505050"/>
+    <text x="30" y="14">Windows</text>
+    <text x="77" y="14">x64</text>
+  </g>
+</svg>
