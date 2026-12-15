@@ -32,6 +32,13 @@ SSH execution adapter. Main sandbox admission is unchanged.
 
 ## Choose The Right Tool
 
+Prefer an existing managed session for the requested target. Otherwise choose the mode based on the work you expect to do.
+
+- **Direct mode** works well for a single check or independent checks across hosts. Call `remote_bash` with `host` or an active profile.
+- **Managed mode** fits troubleshooting, deployment and repeated verification on one host, even with key-based login. Use it for interactive authentication or when asked to keep a connection open. Call `ssh_session` with `open`, then pass the returned `session_id` to `remote_bash` across turns. Keep the session open while the work continues.
+
+If the user only asks to connect, stop after login. Each `remote_bash` call starts a fresh shell. Pass `workdir` and `env` explicitly when needed.
+
 Use `remote_bash` when the foreground turn should wait for a short remote command's output and exit code. Use `bg_task_spawn` and the `bg_task_*` lifecycle tools with structured `ssh` for long-running or durable remote jobs; those jobs use remote tmux for lifecycle control.
 
 | Tool | Purpose |
