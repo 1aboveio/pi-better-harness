@@ -100,7 +100,11 @@ Linux confinement requires a usable `bubblewrap` backend and Pi SDK 1.0.0 or new
 ## Delegation Modes
 
 The user config sets `delegationMode` to `manual`, `adaptive` (default), or
-`coordinator`. `/subagents settings` (or `/subagents`) opens a settings page
+`coordinator`. Both `/agents` and `/subagents` open the **Agents** tab in
+`/harness-settings`. The first selects **Agent catalog** and the second
+selects **Delegation mode**. Use the arrow keys to switch tabs.
+
+`/subagents settings` opens a settings page
 for delegation mode, the concurrent-subagent cap (default 6), and Git workspace
 (Clone or Worktree). Run timeout supports a duration or **24 hours**. The
 tool-wait alert (default 5 minutes) and no-progress alert (default 10 minutes)

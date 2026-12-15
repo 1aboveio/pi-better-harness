@@ -56,7 +56,22 @@ test("real Pi registers only the requested Harness entries, with every enabled a
     ...["task-context", "minimal-output", "recap", "supervisor", "harness-instructions", "settings"].map(name => join(harness, name, "index.ts")),
     join(harness, "server/remote.ts"), join(harness, "server/detach.ts"), external];
   const { commands, skills } = await load(dir, paths);
-  assert.deepEqual([...commands.keys()].sort(), ["better-harness-settings", "goal", "harness-settings", "subagents", "unrelated"]);
+  assert.deepEqual([...commands.keys()].sort(), ["agents", "better-harness-settings", "goal", "harness-settings", "subagents", "unrelated"]);
+  assert.equal(commands.get("agents").getArgumentCompletions, undefined);
+  for (const [name, focus] of [["agents", /> Agent catalog/], ["subagents", /> Delegation mode/]]) {
+    await commands.get(name).handler("", { mode: "tui", hasUI: true, sessionManager: { getBranch: () => [] }, ui: {
+      notify(text) { assert.fail(text); },
+      custom: build => new Promise(resolve => {
+        const page = build({ terminal: { rows: 60 } }, theme, {}, resolve);
+        assert.match(page.render(120).join("\n"), focus);
+        page.handleInput("\x1b[C");
+        assert.doesNotMatch(page.render(120).join("\n"), focus);
+        page.handleInput("\x1b[D");
+        assert.match(page.render(120).join("\n"), focus);
+        page.handleInput("\x1b");
+      }),
+    } });
+  }
   assert.ok(skills.some(skill => skill.name === "fixture-skill"));
   for (const name of ["harness-settings", "better-harness-settings"]) {
     const entry = commands.get(name);

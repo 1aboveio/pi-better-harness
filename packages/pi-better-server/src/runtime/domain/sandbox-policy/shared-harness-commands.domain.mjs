@@ -101,6 +101,47 @@ export function availableActions(actions, links, controls) {
     const contributed = new Set([...links, ...controls].map(item => item.id));
     return actions.filter(action => !action.link || !contributed.has(action.link));
 }
+async function openSettingsMenu(pi, host, ctx, selected) {
+    if (ctx.mode !== "tui") {
+        ctx.ui.notify("Harness settings requires the interactive TUI.", "warning");
+        return;
+    }
+    const actions = menuActions(host.commands);
+    if (host.open) {
+        await host.open(ctx, actions, selected);
+        return;
+    }
+    const { chooseHarnessSetting } = await import("./shared-harness-page.domain.mjs");
+    const { createSettingsRegistry } = await import("./shared-harness-registry.domain.mjs");
+    const registry = createSettingsRegistry(pi);
+    try {
+        while (true) {
+            registry.refresh();
+            const links = registry.list();
+            const controls = registry.controls();
+            const available = availableActions(actions, links, controls);
+            selected = await chooseHarnessSetting(ctx, links, selected, undefined, controls, available);
+            if (!selected)
+                return;
+            try {
+                const action = available.find(item => item.id === selected);
+                if (action) {
+                    if (await action.run(ctx) && action.exitsMenu)
+                        return;
+                }
+                else {
+                    await links.find(link => `link:${link.id}` === selected)?.open(ctx);
+                }
+            }
+            catch (error) {
+                ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+            }
+        }
+    }
+    finally {
+        registry.dispose();
+    }
+}
 export function harnessMenu(pi) {
     let found;
     const channel = "pi-better-harness:command-menu:host";
@@ -135,46 +176,7 @@ export function harnessMenu(pi) {
                 ctx.ui.notify("Unknown Harness action: " + name, "warning");
                 return;
             }
-            if (ctx.mode !== "tui") {
-                ctx.ui.notify("Harness settings requires the interactive TUI.", "warning");
-                return;
-            }
-            const actions = menuActions(host.commands);
-            if (host.open) {
-                await host.open(ctx, actions);
-                return;
-            }
-            const { chooseHarnessSetting } = await import("./shared-harness-page.domain.mjs");
-            const { createSettingsRegistry } = await import("./shared-harness-registry.domain.mjs");
-            const registry = createSettingsRegistry(pi);
-            let selected;
-            try {
-                while (true) {
-                    registry.refresh();
-                    const links = registry.list();
-                    const controls = registry.controls();
-                    const available = availableActions(actions, links, controls);
-                    selected = await chooseHarnessSetting(ctx, links, selected, undefined, controls, available);
-                    if (!selected)
-                        return;
-                    try {
-                        const action = available.find(item => item.id === selected);
-                        if (action) {
-                            if (await action.run(ctx) && action.exitsMenu)
-                                return;
-                        }
-                        else {
-                            await links.find(link => `link:${link.id}` === selected)?.open(ctx);
-                        }
-                    }
-                    catch (error) {
-                        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-                    }
-                }
-            }
-            finally {
-                registry.dispose();
-            }
+            await openSettingsMenu(pi, host, ctx);
         },
     };
     for (const name of settingsNames)
@@ -191,8 +193,23 @@ export function withHarnessCommands(install) {
             host ??= harnessMenu(pi);
             if (host.commands.has(name))
                 return;
-            if (name === "goal" || name === "subagents")
+            if (name === "goal")
                 pi.registerCommand(name, command);
+            if (name === "agents" || name === "subagents") {
+                const menu = host;
+                pi.registerCommand(name, {
+                    ...(name === "subagents" ? command : { description: "Open the Agents tab at Agent catalog" }),
+                    async handler(args, ctx) {
+                        if (name === "subagents" && (args.trim() || ctx.mode !== "tui"))
+                            return command.handler(args, ctx);
+                        if (args.trim()) {
+                            ctx.ui.notify("Use /agents without arguments to open the Agents tab.", "warning");
+                            return;
+                        }
+                        await openSettingsMenu(pi, menu, ctx, `link:${name}`);
+                    },
+                });
+            }
             host.commands.set(name, command);
         };
         return install(api, ...args);
