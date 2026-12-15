@@ -22,26 +22,12 @@ type Connection = {
   started: number;
   host: string;
   identity?: SshIdentity;
+  diagnosticTargetConfirmed?: boolean;
   state: "waiting for login" | "connected" | "disconnecting" | "closed";
   busy: boolean;
   terminal?: ManagedTerminal;
 };
 
-// Only a direct, single-target interactive request can replace the open prompt.
-// Quoted instructions, commands with extra arguments and ambiguous prose fall back to confirmation.
-function requestedHost(text: string): string | undefined {
-  const input = text.trim().replace(/^(?:请\s*|please\s+)/i, "");
-  const prefix = /^(?:ssh(?:\s+to)?\s+|(?:open|start)\s+(?:a\s+)?(?:managed\s+)?ssh\s+(?:connection|session)\s+to\s+)/i;
-  const chinese = /^(?:用\s*)?ssh\s*(?:到|连接到?)\s*/i;
-  const command = chinese.exec(input) ?? prefix.exec(input);
-  if (!command) return;
-  const target = input.slice(command[0].length)
-    .replace(/[。！!]$/, "")
-    .replace(/[，,]? *(?:并且?)?保持(?: *ssh *)?(?:连接|链接|会话)(?:打开)?$/i, "")
-    .replace(/,? +and keep (?:it|the connection) open$/i, "")
-    .trim().replace(/^`([^`]+)`\.?$/, "$1");
-  return TARGET.test(target) ? target : undefined;
-}
 
 function identityFrom(hostname: string | undefined, account: string | undefined): SshIdentity {
   if (!hostname || !/^[a-zA-Z0-9_.-]{1,253}$/.test(hostname) ||
@@ -56,16 +42,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
   // explicit even when the same module is cached across foreground sessions.
   const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.cwd, ctx.sessionManager.getSessionId()]);
   const owners = new Map<string, ReturnType<typeof createOwner>>();
-  let request: { scope: string; prompt: string; host: string; active: boolean } | undefined;
-  pi.on("input", (event, ctx) => {
-    const host = event.source === "interactive" && !event.streamingBehavior && requestedHost(event.text);
-    request = host ? { scope: scopeOf(ctx), prompt: event.text, host, active: false } : undefined;
-  });
-  pi.on("before_agent_start", (event, ctx) => {
-    if (request && !request.active && "prompt" in event && request.scope === scopeOf(ctx) && request.prompt === event.prompt) request.active = true;
-    else request = undefined;
-  });
-  pi.on("agent_end", () => { request = undefined; });
+
   let interacting = false;
   async function interact<T>(action: () => Promise<T>): Promise<T> {
     if (interacting) throw new Error("Another managed SSH interaction is in progress.");
@@ -188,7 +165,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
       });
     }
 
-    async function verify(connection: Connection, context: ExtensionContext, refresh: boolean, signal?: AbortSignal) {
+    async function verify(connection: Connection, context: ExtensionContext, action: "identity" | "disk" | "command", signal?: AbortSignal) {
       const approveRead = async (what: string) => {
         if (!await approved(context, "Run read-only SSH diagnostic", `Read ${what} on ${target(connection)}?`, signal)) {
           throw new Error("SSH diagnostic declined.");
@@ -196,21 +173,26 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         requireConnected(connection);
         checkPermission();
       };
-      if (!connection.identity || refresh) {
-        await approveRead("the hostname and login account");
+      const confirmTarget = action !== "command" && !connection.diagnosticTargetConfirmed;
+      if (!connection.identity || action === "identity" || confirmTarget) {
+        if (action !== "command") await approveRead("the hostname and login account");
         const identity = await closeOnFailure(connection, () => readIdentity(connection, signal));
         requireConnected(connection);
-        if (!connection.identity) {
+        if (connection.identity && (identity.hostname !== connection.identity.hostname || identity.account !== connection.identity.account)) {
+          await disconnect(connection);
+          throw new Error("The SSH target changed.");
+        }
+        if (confirmTarget) {
           if (!await approved(context, "Confirm SSH diagnostic target",
             `${connection.host} reports ${identity.account}@${identity.hostname}. Confirm this SSH target?`, signal)) {
             throw new Error("SSH target declined.");
           }
           requireConnected(connection);
+          connection.diagnosticTargetConfirmed = true;
+        }
+        if (!connection.identity) {
           connection.identity = identity;
           notify?.();
-        } else if (identity.hostname !== connection.identity.hostname || identity.account !== connection.identity.account) {
-          await disconnect(connection);
-          throw new Error("The confirmed SSH diagnostic target changed.");
         }
       }
       return { identity: connection.identity, approveRead };
@@ -281,11 +263,8 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           throw new Error("Use an SSH Host alias or user@host for the target.");
         }
         if ([...connections.values()].filter(row => row.state !== "closed").length >= MAX_CONNECTIONS) throw new Error("Disconnect an SSH connection before opening another.");
-        const requested = request?.active && request.scope === scopeOf(context) && request.host === host;
-        request = undefined;
-        if ((!requested && !await approved(context, "Open SSH connection", `Connect to ${host} using your SSH config?`, signal)) || disposed) {
-          throw new Error("SSH login cancelled.");
-        }
+        signal?.throwIfAborted();
+        if (disposed) throw new Error("SSH login cancelled.");
         checkPermission();
         const connection: Connection = { id: randomUUID(), started: Date.now(), host, state: "waiting for login", busy: true };
         connections.set(connection.id, connection);
@@ -312,11 +291,8 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         if (!connection || disposed) throw new Error("No managed SSH connection with that ID belongs to this Pi session.");
         return use(connection, async () => {
           requireConnected(connection);
-          const { identity } = await verify(connection, context, false, signal);
-          if (!await approved(context, "Run SSH command",
-            `Run on ${target(connection)} via ${connection.host} in a fresh shell?\n${command}`, signal)) {
-            throw new Error("SSH command declined.");
-          }
+          const { identity } = await verify(connection, context, "command", signal);
+          signal?.throwIfAborted();
           requireConnected(connection);
           checkPermission();
           return closeOnFailure(connection, async () => {
@@ -343,7 +319,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         }
         return use(connection, async () => {
           requireConnected(connection);
-          const { identity, approveRead } = await verify(connection, context, action === "identity", signal);
+          const { identity, approveRead } = await verify(connection, context, action, signal);
           if (action === "identity") return `${identity.hostname}\n${identity.account}`;
           await approveRead("root filesystem usage");
           return closeOnFailure(connection, async () => {
@@ -365,7 +341,6 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
   }
 
   pi.on("session_shutdown", async (_event, ctx) => {
-    request = undefined;
     const key = scopeOf(ctx);
     const owner = owners.get(key);
     owners.delete(key);

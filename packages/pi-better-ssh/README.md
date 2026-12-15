@@ -54,13 +54,13 @@ Use `remote_bash` when the foreground turn should wait for a short remote comman
 
 Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. Install `pi-better-background-tasks` for Work Navigator. Managed commands and diagnostics require a POSIX-compatible login shell, `hostname` and `id` on the target. Commands also require Bash and disk checks require `df`.
 
-1. Type a direct request such as `ssh airflow-prod` or `ssh 到 airflow-prod 并保持连接`. Pi skips the open prompt once when it recognizes the request and the target matches exactly. Otherwise it asks before connecting. OpenSSH reads the route, including any configured `ProxyJump`, from your SSH config.
-2. Verify host keys and complete any password or MFA prompts in the private SSH terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
+1. Request a connection with `ssh airflow-prod` or `ssh 到 airflow-prod 并保持连接`. Pi opens the SSH terminal without a confirmation dialog. OpenSSH reads the route, including any configured `ProxyJump`, from your SSH config.
+2. The tmux status bar shows `Connecting...` and the target while you sign in. Verify host keys and complete any password or MFA prompts in the private SSH terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
 3. Once Pi is idle, press **Left** in an empty editor, select the SSH row and press **Enter**. The live terminal opens read-only. Keystrokes never reach the remote shell in this view. Press **Esc** to return to Pi and keep the connection open. Press **x** twice on the navigator row to disconnect.
 
 For interactive input, explicitly request the `terminal` action with the session ID and confirm. Return with **F12** or **Ctrl+B**, then **D**.
 
-The first `identity` or `disk` request asks permission to read the hostname and login account, then asks you to confirm the target. Declining leaves the connection open. Pi asks before each further read. Diagnostics use a separate channel on the same connection, so their output appears in Pi. The disk check verifies the confirmed host and account before running `df -Pk /`.
+Pi asks before each explicit `identity` or `disk` diagnostic. The first diagnostic also asks you to confirm the reported hostname and login account, even if `remote_bash` already recorded them. Declining leaves the connection open. Diagnostics use a separate channel on the same connection, so their output appears in Pi. The disk check verifies the recorded host and account before running `df -Pk /`.
 
 For example, open the target alias configured below with `ssh_session`:
 
@@ -74,7 +74,7 @@ Pass the returned ID to `remote_bash` in the same Pi session and workspace.
 {"session_id":"<ID from ssh_session open>","command":"pwd","workdir":"/opt/app","timeout":30}
 ```
 
-Pi asks you to confirm the host and account on first use, then asks before each command. Each call opens a fresh Bash shell on the authenticated connection and checks the target before running the script. Set `workdir` and `env` explicitly when needed. The interactive terminal's shell state and the active SSH profile do not carry over. Omit `host`, `user`, `port`, `identity_file`, `jump` and `options`.
+`remote_bash` runs without a Pi confirmation dialog. If the session has no recorded identity yet, it automatically records the hostname and login account from the authenticated connection. It checks both before every command, including the first. Each command runs in a fresh Bash shell. Set `workdir` and `env` explicitly when needed. The interactive terminal's shell state and the active SSH profile do not carry over. Omit `host`, `user`, `port`, `identity_file`, `jump` and `options`.
 
 A missing or closed ID never starts another login. SSH status 255 can mean a lost connection, even when the program itself returned 255. Pi treats this outcome as unknown, closes the connection and does not retry. Check the remote state before repeating a command.
 
