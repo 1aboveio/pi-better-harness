@@ -160,9 +160,9 @@ export default function(pi){
     wait(pane => !pane.includes("Harness settings"));
     const navigator = wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ [Compact] / Full"));
     assert.match(navigator, / {2,}≡ \[Flat\] \/ Tree {3}⚒ \[Compact\] \/ Full$/m);
-    key("M-t");
+    send("\x1b[200~/harness-settings tool-output normal\x1b[201~"); key("Enter");
     wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ Compact / [Full]") && !pane.includes("2 tool calls"));
-    key("M-t");
+    send("\x1b[200~/harness-settings tool-output minimal\x1b[201~"); key("Enter");
     const folded = wait(pane => pane.includes("≡ [Flat] / Tree   ⚒ [Compact] / Full") && pane.includes("2 tool calls") && pane.includes("Settings journey answer"));
     assert.equal(folded.includes("TOOL_DETAIL_SENTINEL"), false);
     assert.match(folded, /^ {3}\u25b8 2 tool calls/m);
