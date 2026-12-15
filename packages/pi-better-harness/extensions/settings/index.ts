@@ -12,9 +12,8 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
   pi.on("session_start", () => registry.refresh());
   pi.on("session_shutdown", () => registry.dispose());
 
-  harnessMenu(pi).open = async (ctx, actions) => {
+  harnessMenu(pi).open = async (ctx, actions, selected) => {
     registry.refresh();
-    let selected: string | undefined;
     const reported = new Set<string>();
     const readSettings = (): ReturnType<typeof getCallbackSettings> => {
       try { return getCallbackSettings(ctx); }

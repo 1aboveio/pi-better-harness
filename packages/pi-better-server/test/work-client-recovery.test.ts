@@ -24,6 +24,30 @@ async function until(predicate: () => boolean) {
 }
 const snapshot = (epoch: string) => ({instanceId:epoch,seq:1,status:'ready',rows:[]});
 
+test('a timed-out first subscription recovers on the open socket without a server event', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  t.after(() => f.client.close());
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const pending = assert.rejects(f.client.subscribe({ sessionId: 'A' }), /timed out/);
+  await flush();
+  const initial = f.requests[1];
+  t.mock.timers.tick(5000);
+  await pending;
+  f.reply(initial, snapshot('same'));
+  f.publish({ ...snapshot('same'), seq: 2, rows: ['late'] }, initial.subscriptionGeneration);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(f.requests.length, 3);
+  const retry = f.requests[2];
+  assert.deepEqual(retry.scope, initial.scope);
+  assert.equal(retry.subscriptionGeneration, initial.subscriptionGeneration);
+  assert.notEqual(retry.id, initial.id);
+  f.reply(retry, { ...snapshot('same'), seq: 3 });
+  f.publish({ ...snapshot('same'), seq: 4, rows: ['current'] }, retry.subscriptionGeneration);
+  assert.deepEqual(f.client.snapshot?.rows, ['current']);
+});
+
 test('a late switch receipt restores the last acknowledged scope without a server event', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture();

@@ -159,6 +159,7 @@ test("subagents contributes the standalone settings opener with shared session a
     assert.equal(entries.at(-1).data.mode,"worktree");
     keys = ["\x13"]; // save via standalone command
     await commands.get("subagents").handler("", ctx);
+    assert.match(pages.at(-1), /> Delegation mode/);
     assert.match(pages.at(-1), /Delegation mode\s+adaptive/);
     assert.match(pages.at(-1), /Run timeout\s+90 min/, "the session timeout wins over the environment");
     assert.equal(loadConfig().delegationMode, "adaptive");
@@ -206,6 +207,11 @@ test("subagents contributes the standalone settings opener with shared session a
     assert.match(hubCatalog, /Agents/);
     await commands.get("harness-settings").handler("agents", ctx);
     assert.equal(pages.at(-1), hubCatalog, "the hub opens the same catalog as /harness-settings agents");
+    keyBatches.push(["\r"], ["\x1b"], ["\x1b"]);
+    await commands.get("agents").handler("", ctx);
+    assert.match(pages.at(-3), /> Agent catalog/);
+    assert.equal(pages.at(-2), hubCatalog);
+    assert.match(pages.at(-1), /> Agent catalog/);
     assert.equal(entries.length, beforeCatalog, "opening the catalog does not change saved session settings");
 
     const beforeAgents = entries.length;

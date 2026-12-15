@@ -6,6 +6,24 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.80.0] - 2026-12-16
+
+- Open the Agents tab with `/agents` for the agent catalog or `/subagents` for delegation settings. Existing `/subagents` arguments still work.
+- Task updates recover when the first subscription receipt times out on a live connection.
+
+## [pi-better-server@0.18.3] - 2026-12-16
+
+- Retry a timed-out initial subscription and resume receiving updates on the same socket.
+
+## [pi-better-subagents@0.47.0] - 2026-12-16
+
+- Open the shared Agents tab with the catalog or delegation controls selected using `/agents` or `/subagents`.
+- Recover task observation after an initial subscription timeout.
+
+## [pi-better-background-tasks@0.24.10] - 2026-12-16
+
+- Resume background updates after a delayed initial subscription receipt.
+
 ## [pi-better-harness@0.79.2] - 2026-12-16
 
 - The README now shows package and platform badges and loads three comparison videos only when you click their covers. The terminal demo keeps its original quality in a smaller preview.

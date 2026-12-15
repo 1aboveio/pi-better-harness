@@ -130,9 +130,10 @@ export class WorkClient {
                     trace.timedOutAt = Date.now();
                 const error = new Error(`runtime-unhealthy: ${type} timed out${trace ? ` (${trace.id})` : ""}`);
                 rejectPending(snapshotRead ? Object.assign(error, { snapshotTrace: trace }) : error);
-                // The server may have installed the switch even though its receipt is late.
-                // Replay the last acknowledged scope after all newer requests have settled.
-                if (type === "runtime_subscribe" && params.subscriptionGeneration > this.scopeGeneration && this.scopeGeneration > 0) {
+                // Replay the initial scope until acknowledged, then the last accepted scope.
+                // A recovery request already retries timeouts with backoff.
+                if (type === "runtime_subscribe" && params.subscriptionGeneration > this.scopeGeneration &&
+                    (this.scopeGeneration > 0 || (params === this.initialSubscription && !this.recoveryActive))) {
                     this.scheduleRecovery();
                     this.degrade("runtime-unhealthy: subscription receipt timed out, resync required");
                 }

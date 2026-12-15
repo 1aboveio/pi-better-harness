@@ -117,8 +117,36 @@ export function availableActions(actions: HarnessAction[], links: { id: string }
 
 type MenuHost = {
   commands: Map<string, Command>;
-  open?: (ctx: ExtensionCommandContext, actions: HarnessAction[]) => Promise<void>;
+  open?: (ctx: ExtensionCommandContext, actions: HarnessAction[], selected?: string) => Promise<void>;
 };
+
+async function openSettingsMenu(pi: ExtensionAPI, host: MenuHost, ctx: ExtensionCommandContext, selected?: string) {
+  if (ctx.mode !== "tui") { ctx.ui.notify("Harness settings requires the interactive TUI.", "warning"); return; }
+  const actions = menuActions(host.commands);
+  if (host.open) { await host.open(ctx, actions, selected); return; }
+  // A standalone installation uses the same grouped controls as the full bundle.
+  const { chooseHarnessSetting } = await import("./shared-harness-page.ts");
+  const { createSettingsRegistry } = await import("./shared-harness-registry.ts");
+  const registry = createSettingsRegistry(pi);
+  try {
+    while (true) {
+      registry.refresh();
+      const links = registry.list();
+      const controls = registry.controls();
+      const available = availableActions(actions, links, controls);
+      selected = await chooseHarnessSetting(ctx, links, selected, undefined, controls, available);
+      if (!selected) return;
+      try {
+        const action = available.find(item => item.id === selected);
+        if (action) {
+          if (await action.run(ctx) && action.exitsMenu) return;
+        } else {
+          await links.find(link => `link:${link.id}` === selected)?.open(ctx);
+        }
+      } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
+    }
+  } finally { registry.dispose(); }
+}
 
 // Pi may give each extension its own events facade. Discover the owner through
 // the session event bus, including when standalone packages load before Harness.
@@ -152,32 +180,7 @@ export function harnessMenu(pi: ExtensionAPI): MenuHost {
         ctx.ui.notify("Unknown Harness action: " + name, "warning");
         return;
       }
-      if (ctx.mode !== "tui") { ctx.ui.notify("Harness settings requires the interactive TUI.", "warning"); return; }
-      const actions = menuActions(host.commands);
-      if (host.open) { await host.open(ctx, actions); return; }
-      // A standalone installation uses the same grouped controls as the full bundle.
-      const { chooseHarnessSetting } = await import("./shared-harness-page.ts");
-      const { createSettingsRegistry } = await import("./shared-harness-registry.ts");
-      const registry = createSettingsRegistry(pi);
-      let selected: string | undefined;
-      try {
-        while (true) {
-          registry.refresh();
-          const links = registry.list();
-          const controls = registry.controls();
-          const available = availableActions(actions, links, controls);
-          selected = await chooseHarnessSetting(ctx, links, selected, undefined, controls, available);
-          if (!selected) return;
-          try {
-            const action = available.find(item => item.id === selected);
-            if (action) {
-              if (await action.run(ctx) && action.exitsMenu) return;
-            } else {
-              await links.find(link => `link:${link.id}` === selected)?.open(ctx);
-            }
-          } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
-        }
-      } finally { registry.dispose(); }
+      await openSettingsMenu(pi, host, ctx);
     },
   };
   for (const name of settingsNames) pi.registerCommand(name, entry);
@@ -193,7 +196,21 @@ export function withHarnessCommands<Args extends unknown[], Result>(install: (pi
     api.registerCommand = (name, command) => {
       host ??= harnessMenu(pi);
       if (host.commands.has(name)) return;
-      if (name === "goal" || name === "subagents") pi.registerCommand(name, command);
+      if (name === "goal") pi.registerCommand(name, command);
+      if (name === "agents" || name === "subagents") {
+        const menu = host;
+        pi.registerCommand(name, {
+          ...(name === "subagents" ? command : { description: "Open the Agents tab at Agent catalog" }),
+          async handler(args, ctx) {
+            if (name === "subagents" && (args.trim() || ctx.mode !== "tui")) return command.handler(args, ctx);
+            if (args.trim()) {
+              ctx.ui.notify("Use /agents without arguments to open the Agents tab.", "warning");
+              return;
+            }
+            await openSettingsMenu(pi, menu, ctx, `link:${name}`);
+          },
+        });
+      }
       host.commands.set(name, command);
     };
     return install(api, ...args);
