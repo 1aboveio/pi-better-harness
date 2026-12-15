@@ -806,12 +806,12 @@ function runningGlyph(row) {
     if (row.kind === "ssh connection")
         return "∞";
     if (row.kind === "watch" || row.kind === "command_watch")
-        return "👁️";
+        return "👁";
     if (row.providerId !== "background-tasks")
         return RUNNING_DOT_GLYPH;
     const command = (row.command ?? "").trim().replace(/^(?:\/\S*\/)?(?:ba|z)?sh\s+-[a-z]*c\s+['"]?/, "");
     if (isPollingCommand(command))
-        return "👁️";
+        return "👁";
     if (isServerCommand(command) || /^(?:dev|development)[ -]server\b/i.test(row.name ?? ""))
         return "∞";
     return row.treeDepth === 1 ? ">" : RUNNING_DOT_GLYPH;

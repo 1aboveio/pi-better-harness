@@ -80,12 +80,12 @@ describe("shared background work navigator", () => {
     const tasks = provider("background-tasks", "Tasks", 20, 100, () => {});
     const ssh = provider("managed-ssh", "SSH", 30, 100, () => {});
     const cases = [
-      ["native", "watch", "curl localhost", "👁️"],
-      ["delivery", "process", "node /scripts/watch-pr-delivery.mjs --repo a/b --pr 1", "👁️"],
-      ["poll", "process", "while true; do curl -f localhost && break; sleep 2; done", "👁️"],
-      ["retry", "process", "until pg_isready; do sleep 3; done", "👁️"],
-      ["wrapped", "process", "bash -lc 'until ./ready.sh; do sleep 2; done'", "👁️"],
-      ["bounded", "process", "for i in {1..10}; do\n sleep 1\n test -f ready && break\ndone", "👁️"],
+      ["native", "watch", "curl localhost", "👁"],
+      ["delivery", "process", "node /scripts/watch-pr-delivery.mjs --repo a/b --pr 1", "👁"],
+      ["poll", "process", "while true; do curl -f localhost && break; sleep 2; done", "👁"],
+      ["retry", "process", "until pg_isready; do sleep 3; done", "👁"],
+      ["wrapped", "process", "bash -lc 'until ./ready.sh; do sleep 2; done'", "👁"],
+      ["bounded", "process", "for i in {1..10}; do\n sleep 1\n test -f ready && break\ndone", "👁"],
       ["frontend", "process", "npm run dev -- --host", "∞"],
       ["backend", "process", "python3 -m http.server 8080", "∞"],
       ["build", "process", "vite build", ""],
@@ -1080,11 +1080,11 @@ describe("shared background work navigator", () => {
       editor.handleInput("left");
       let focused = renderWidget(widgets.at(-1), 120, ui.theme).join("\n");
       assert.match(focused, /^› ●\s+reviewer/m, "initial focus should land on the first visible provider section");
-      assert.doesNotMatch(focused, /^› 👁️\s+watch-pr-merge/m);
+      assert.doesNotMatch(focused, /^› 👁\s+watch-pr-merge/m);
 
       editor.handleInput("down");
       focused = renderWidget(widgets.at(-1), 120, ui.theme).join("\n");
-      assert.match(focused, /^› 👁️\s+watch-pr-merge/m, "down should move to the next visual section");
+      assert.match(focused, /^› 👁\s+watch-pr-merge/m, "down should move to the next visual section");
 
       editor.handleInput("up");
       editor.handleInput("enter");
@@ -1371,7 +1371,7 @@ describe("shared background work navigator", () => {
       const lines = renderWidget(widgets.at(-1), 118, ui.theme);
       const text = lines.join("\n");
       assert.doesNotMatch(text, /background work/);
-      assert.match(text, /👁️\s+watch-ci-1396\s+every 1m 00s\s+23s/);
+      assert.match(text, /👁\s+watch-ci-1396\s+every 1m 00s\s+23s/);
       assert.doesNotMatch(text, /evidence\s+gh run watch 1396/);
       assert.match(text, /^background tasks$/m, "compact rail should keep the provider lane title visible");
       assert.doesNotMatch(text, /^main$/m, "background work is not grouped under a confusing main lane");
