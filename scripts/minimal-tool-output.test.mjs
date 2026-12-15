@@ -1168,18 +1168,19 @@ test("the contributed hub control changes real tool rows, shares command state, 
   registry.dispose();
 });
 
-test("tool style respects legacy animation opt-out and starts or stops live shimmer with the shortcut", async (t) => {
+test("tool style respects legacy animation opt-out and toggles live shimmer via /harness-settings without Alt+T", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 0 });
   const settingsPath = join(settingsRoot, "settings.json");
   writeFileSync(settingsPath, JSON.stringify({ piBetterHarness: {
     toolOutput: { version: 1, enabled: true }, toolAnimation: { version: 1, enabled: false },
   } }));
   const handlers = new Map();
-  const shortcuts = new Map();
+  let command;
   const legacyEntry = { type: "custom", customType: "pi-better-harness-tool-output", data: { version: 1, enabled: true } };
   let branch = [legacyEntry];
-  const pi = { events: events(), on: recordHooks(handlers), registerCommand() {}, appendEntry() {},
-    registerShortcut: (key, shortcut) => shortcuts.set(key, shortcut) };
+  const pi = { events: events(), on: recordHooks(handlers), appendEntry() {},
+    registerCommand(name, definition) { if (name === "harness-settings") command = definition; },
+    registerShortcut(key) { assert.notEqual(key, "alt+t"); } };
   minimalOutputExtension(pi);
   const registry = createSettingsRegistry(pi);
   const ctx = { mode: "tui", sessionManager: { getBranch: () => branch }, ui: {
@@ -1190,7 +1191,7 @@ test("tool style respects legacy animation opt-out and starts or stops live shim
   registry.refresh();
   const output = registry.controls().find(control => control.id === "tool-output");
   assert.equal(output.get(), "Full");
-  const toggle = () => shortcuts.get("alt+t").handler(ctx);
+  const toggle = () => command.handler("tool-output", ctx);
   let component;
   let redraws = 0;
   const ui = animationUI(() => [component], () => { redraws++; component?.render(80); });

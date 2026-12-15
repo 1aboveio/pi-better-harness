@@ -6,6 +6,23 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.78.0] - 2026-12-15
+
+- Work Navigator shows an eye for watches and recognized polling loops, and an infinity sign for connected SSH sessions and common dev servers. Ordinary background commands keep `>` in Tree view.
+- Harness no longer binds Alt+T. Switch between Compact and Full with the Navigator controls or `/harness-settings tool-output`.
+
+## [pi-better-server@0.18.2] - 2026-12-15
+
+- Update the bundled Work Navigator to distinguish watches and persistent services.
+
+## [pi-better-subagents@0.46.2] - 2026-12-15
+
+- Distinguish watches and persistent services in the shared work list alongside agents.
+
+## [pi-better-background-tasks@0.24.9] - 2026-12-15
+
+- Mark running watches, recognized polling loops and development servers in both Navigator layouts. Finished tasks keep their outcome icons.
+
 ## [pi-better-harness@0.77.0] - 2026-12-14
 
 - Open a persistent SSH connection with a direct request such as `ssh build.example`. In Work Navigator, press Enter on the SSH row to view the live terminal read-only. Press Esc to return to Pi and keep the connection open.

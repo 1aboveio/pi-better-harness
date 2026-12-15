@@ -94,7 +94,7 @@ function minimalOutputExtension(pi: ExtensionAPI): void {
     navigator?.refresh();
   }
 
-  async function selectStyle(ctx: ExtensionContext, next = !enabled): Promise<void> {
+  async function selectStyle(ctx: ExtensionContext, next: boolean): Promise<void> {
     try { await change(next ? "Compact" : "Full", ctx); }
     catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning"); }
   }
@@ -145,11 +145,6 @@ function minimalOutputExtension(pi: ExtensionAPI): void {
     running = false;
     initialDefault = undefined;
     legacyMotion = undefined;
-  });
-
-  pi.registerShortcut?.("alt+t", {
-    description: "Switch between Compact and Full tool output",
-    handler: ctx => selectStyle(ctx),
   });
 
   pi.registerCommand("tool-output", {
