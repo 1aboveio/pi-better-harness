@@ -7,6 +7,7 @@ import {
   wrapTextWithAnsi as piWrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { advertiseBackgroundAdapter } from "./adapter-contract.js";
+import type { SpawnBatchParams } from "./batch.js";
 import { refreshBackgroundTasksNavigator } from "./navigator-provider.js";
 import {
   classifyOwnership,
@@ -30,7 +31,7 @@ import { getObservedWaitHost } from "./observed-wait-client.js";
 import type { DurableTaskKind, DurableLaunch, WaitView } from "./observed-waits.js";
 import { backgroundListNeedsHistory, backgroundObservation } from "./work-observation.js";
 import { directRegistry, inspectMeta, listMetasForOrigin, readMeta, writeMeta } from "./registry.js";
-import type { WatchTaskParams, BackgroundTaskRuntime } from "./runtime.js";
+import type { SpawnTaskParams, WatchTaskParams, BackgroundTaskRuntime } from "./runtime.js";
 import { backgroundProcessDiagnosticsAccess, ForegroundSandboxBlockedError } from "./sandbox.js";
 import { inspectTaskProcess } from "./task-diagnostics.js";
 import type { BackgroundTaskCallbackOrigin, BackgroundTaskMeta } from "./types.js";
@@ -40,7 +41,8 @@ import { CursorFields, ListParams } from "./list-schema.js";
 
 export { formatLaunch } from "./output.js";
 
-type ToolRuntime = Pick<BackgroundTaskRuntime, "awaitFirstWatchCheck" | "resumeRunningTask" | "spawnTask" | "startWatchTask" | "stopTask">;
+type ToolRuntime = Pick<BackgroundTaskRuntime, "awaitFirstWatchCheck" | "resumeRunningTask" | "spawnTask" | "startWatchTask" | "stopTask">
+  & Partial<Pick<BackgroundTaskRuntime, "rebindTask">>;
 
 const JsonPathSchema = Type.String({
   pattern: JSON_PATH_ROOT_PATTERN,
@@ -64,7 +66,7 @@ function StringMap(description: string) {
   return Type.Unsafe<Record<string, string>>({ type: "object", additionalProperties: { type: "string" }, description });
 }
 
-const SshSchema = Type.Object({
+const PublishedSshSchema = Type.Object({
   host: Type.String({ description: "SSH host. Required when ssh is set." }),
   user: Type.Optional(Type.String({ description: "SSH user." })),
   port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65_535, description: "SSH port." })),
@@ -73,6 +75,16 @@ const SshSchema = Type.Object({
   options: Type.Optional(StringMap("Additional SSH -o key/value options. Agent-safe defaults remain enforced.")),
 }, {
   description: "Structured SSH connection for remote background tasks. Set ssh instead of wrapping command in a hand-written ssh command; command is the remote command, and Pi keeps durable local logs, status, callbacks, and remote stop semantics.",
+});
+
+const HostSshSchema = Type.Object(PublishedSshSchema.properties, { not: { required: ["session_id"] } });
+
+const SessionSshSchema = Type.Object({
+  session_id: Type.String({ minLength: 1, description: "ID from ssh_session open. Uses only this connection and ignores the active SSH profile." }),
+}, { additionalProperties: false });
+
+const SshSchema = Type.Union([HostSshSchema, SessionSshSchema], {
+  description: "SSH connection for the remote command. Pass host and optional connection settings, or session_id by itself to reuse a live ssh_session connection.",
 });
 
 const RemoteSchema = Type.Object({
@@ -201,6 +213,7 @@ const ActionParams = Type.Object({
     Type.Literal("log"),
     Type.Literal("stop"),
     Type.Literal("clear"),
+    Type.Literal("rebind"),
   ]),
   id: Type.Optional(Type.String()),
   status: Type.Optional(Type.Array(Type.String())),
@@ -290,15 +303,97 @@ const BACKGROUND_ORCHESTRATION_GUIDELINES = [
   "Do not treat launch as completion of the parent milestone; relevant background work must be terminal, inspected, and integrated before verification or completion.",
 ];
 
-export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNavigator = refreshBackgroundTasksNavigator, options: { resumeLocal?: boolean; directLocal?: (id: string) => boolean } = {}): void {
+function hasSshSessionId(ssh: unknown): ssh is { session_id: unknown } {
+  return ssh !== null && typeof ssh === "object" && Object.hasOwn(ssh, "session_id");
+}
+
+function readSshSessionId(ssh: unknown): string | undefined {
+  if (!hasSshSessionId(ssh)) return;
+  if (typeof ssh.session_id !== "string" || !ssh.session_id.trim() || ssh.session_id.includes("\0")) {
+    throw new Error("ssh.session_id must be a non-empty string without NUL bytes.");
+  }
+  const override = Object.keys(ssh).find(key => key !== "session_id");
+  if (override !== undefined) throw new Error(`ssh.session_id cannot be combined with ssh.${override}.`);
+  return ssh.session_id;
+}
+
+function assertSshSessionRuntime(runtime: ToolRuntime, origin: BackgroundTaskCallbackOrigin): asserts runtime is ToolRuntime & Pick<BackgroundTaskRuntime, "rebindTask"> {
+  if (typeof runtime.rebindTask !== "function") throw new Error("This Background Tasks runtime does not support ssh.session_id.");
+  if (!origin.sessionId || !origin.cwd) throw new Error("ssh.session_id requires the owning Pi session and workspace.");
+}
+
+function validateSshSessionLaunch(params: Record<string, unknown>, kind: "spawn" | "watch"): string | undefined {
+  const sessionId = readSshSessionId(params.ssh);
+  if (sessionId === undefined) return;
+  if (kind === "spawn" && (params.remote as { session?: unknown } | undefined)?.session === "direct") {
+    throw new Error("ssh.session_id spawn requires remote tmux. Omit remote.session or set it to tmux.");
+  }
+  return sessionId;
+}
+
+function validateBatchSshSessions(params: SpawnBatchParams): boolean {
+  const shared = params.shared;
+  readSshSessionId(shared?.ssh);
+  let usesSession = false;
+  // A job replaces the shared ssh and remote objects as a whole, as in spawnTaskBatch.
+  const jobs = Array.isArray(params.jobs) ? params.jobs : [];
+  for (const [index, job] of jobs.entries()) {
+    try {
+      const sessionId = validateSshSessionLaunch({ ssh: job?.ssh === undefined ? shared?.ssh : job.ssh,
+        remote: job?.remote === undefined ? shared?.remote : job.remote }, "spawn");
+      usesSession ||= sessionId !== undefined;
+    } catch (error) {
+      throw new Error(`Invalid batch job ${index + 1}: ${readableError(error)}`);
+    }
+  }
+  return usesSession;
+}
+
+function rejectSshSessionSelector(params: Record<string, unknown>): void {
+  if (hasSshSessionId(params.ssh)) throw new Error("ssh.session_id is only supported for spawning, watching, or rebinding a background task.");
+}
+
+// Existing clients and the Server hash the complete published schema. The extra
+// selector and rebind action only exist in the foreground that owns the login.
+const wireSchemas = new WeakMap<object, object>();
+export function backgroundWireSchema(parameters: object) {
+  return wireSchemas.get(parameters) ?? parameters;
+}
+
+function publishedParameters(name: string, parameters: object) {
+  const ssh = Type.Optional(PublishedSshSchema);
+  switch (name) {
+    case "bg_task_spawn": return Type.Object({ ...SpawnParams.properties, ssh });
+    case "bg_task_watch": return Type.Object({ ...WatchParams.properties, ssh });
+    case "bg_task": return Type.Object({ ...ActionParams.properties, ssh,
+      action: Type.Union(ActionParams.properties.action.anyOf.filter(item => item.const !== "rebind")) });
+    case "bg_task_spawn_batch": {
+      const { shared, jobs } = BatchParams.properties;
+      return { ...BatchParams, properties: { ...BatchParams.properties,
+        shared: { ...shared, properties: { ...shared.properties, ssh: PublishedSshSchema } },
+        jobs: { ...jobs, items: { ...jobs.items, properties: { ...jobs.items.properties, ssh: PublishedSshSchema } } },
+      } };
+    }
+    default: return parameters;
+  }
+}
+
+export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNavigator = refreshBackgroundTasksNavigator, options: { resumeLocal?: boolean; directLocal?: (id: string) => boolean; foregroundSsh?: boolean } = {}): void {
   let activeSession: BackgroundTaskCallbackOrigin | undefined;
   const getActiveSession = () => activeSession;
   const schemas = new Map<string, object>();
   const register: ExtensionAPI["registerTool"] = (definition) => {
     // A reload must not share schema identity with the previous registration.
-    const parameters = { ...definition.parameters };
+    const wire = publishedParameters(definition.name, definition.parameters);
+    const parameters = { ...(options.foregroundSsh ? definition.parameters : wire) } as typeof definition.parameters;
+    let description = definition.description;
+    if (options.foregroundSsh && wire !== definition.parameters) {
+      wireSchemas.set(parameters, wire);
+      description += " To reuse a live login pass ssh:{session_id} alone from ssh_session open. Omit remote.workdir for the channel's initial directory. Managed jobs require remote tmux.";
+      if (definition.name === "bg_task") description += " Use action:rebind with the original task id and ssh:{session_id} after reconnecting.";
+    }
     schemas.set(definition.name, parameters);
-    pi.registerTool({ ...definition, parameters });
+    pi.registerTool({ ...definition, parameters, description });
   };
   advertiseBackgroundAdapter(pi, schemas, options.directLocal);
 
@@ -346,11 +441,11 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const origin = getCallbackOrigin(ctx);
       activeSession = origin;
-      if (directRegistry.getStore()) {
-        const { spawnTask } = runtime ?? await import("./runtime.js");
-        const meta = spawnTask(pi, params, ctx.cwd, origin, getActiveSession);
-        refreshNavigator(ctx);
-        return text(formatLaunch(meta), { id: meta.id });
+      const sessionId = validateSshSessionLaunch(params, "spawn");
+      if (sessionId !== undefined || directRegistry.getStore()) {
+        const selected = runtime ?? await import("./runtime.js");
+        if (sessionId !== undefined) assertSshSessionRuntime(selected, origin);
+        return receiptedSpawn(pi, params, ctx, origin, getActiveSession, selected, refreshNavigator);
       }
       let receipt: DurableLaunch | undefined;
       const durable = await durableLaunchText(pi, "process", params, ctx, launch => { receipt = launch; });
@@ -372,9 +467,13 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
     promptGuidelines: BACKGROUND_ORCHESTRATION_GUIDELINES,
     parameters: BatchParams,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      activeSession = getCallbackOrigin(ctx);
+      const origin = getCallbackOrigin(ctx);
+      activeSession = origin;
+      const usesSession = validateBatchSshSessions(params);
+      const selected = usesSession ? runtime ?? await import("./runtime.js") : runtime;
+      if (usesSession && selected) assertSshSessionRuntime(selected, origin);
       const { formatBatchLaunch, spawnTaskBatch } = await import("./batch.js");
-      const launched = spawnTaskBatch(pi, params, ctx.cwd, activeSession, getActiveSession, {}, runtime);
+      const launched = spawnTaskBatch(pi, params, ctx.cwd, origin, getActiveSession, {}, selected);
       refreshNavigator(ctx);
       return text(formatBatchLaunch(launched), launched);
     },
@@ -389,13 +488,11 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const origin = getCallbackOrigin(ctx);
       activeSession = origin;
-      if (directRegistry.getStore()) {
-        const { startWatchTask, awaitFirstWatchCheck } = runtime ?? await import("./runtime.js");
-        const meta = startWatchTask(pi, params, ctx.cwd, origin, getActiveSession);
-        const outcome = await awaitFirstWatchCheck(meta.id, FIRST_WATCH_CHECK_WAIT_MS, signal);
-        const latest = readMeta(meta.id) ?? meta;
-        refreshNavigator(ctx);
-        return text(formatLaunch(latest, outcome), { id: meta.id });
+      const sessionId = validateSshSessionLaunch(params, "watch");
+      if (sessionId !== undefined || directRegistry.getStore()) {
+        const selected = runtime ?? await import("./runtime.js");
+        if (sessionId !== undefined) assertSshSessionRuntime(selected, origin);
+        return receiptedWatch(pi, params, ctx, origin, getActiveSession, selected, refreshNavigator, signal);
       }
       let receipt: DurableLaunch | undefined;
       const durable = await durableLaunchText(pi, "watch", params, ctx, launch => { receipt = launch; });
@@ -415,6 +512,7 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
     description: "List durable background tasks as compact rows under a 1 KiB UTF-8 budget (10 entries default), newest first. Current-session only unless all:true. Nonblocking. Pass the returned nextCursor as cursor to page further (every task is reachable), or statusCursor to get a small no-change response or failure-only updates; a higher limit/max_bytes gives a larger explicit page.",
     parameters: ListParams,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      rejectSshSessionSelector(params);
       activeSession = getCallbackOrigin(ctx);
       return text(await durableAwareList(pi, params, activeSession, ctx));
     },
@@ -426,6 +524,7 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
     description: "Inspect one background task. Default output is a compact model-facing summary (1 KiB UTF-8) with matched condition, exit/signal, stop error, and failure counts before progress. Current-session only unless all:true; unknown ownership is a gap, not missing or healthy. Pass verbose:true only when full raw metadata is explicitly needed. Environment values are omitted. A raw log nextCursor passed as cursor continues the raw log page; an incidentCursor pages incidents that need action; history:true lists failure history too. After a terminal callback, call this first and call bg_task_log only if the summary is insufficient.",
     parameters: StatusParams,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      rejectSshSessionSelector(params);
       const origin = getCallbackOrigin(ctx);
       activeSession = origin;
       const durable = await durableStatusText(pi, params.id, ctx, params);
@@ -443,6 +542,7 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
       return renderBackgroundTaskLogDisplay(result, options, theme);
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      rejectSshSessionSelector(params);
       const origin = getCallbackOrigin(ctx);
       activeSession = origin;
       const durable = await durableLogText(pi, params.id, params, ctx);
@@ -454,9 +554,10 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
   register({
     name: "bg_task_stop",
     label: "BG Stop",
-    description: "Cancel a watcher or terminate a background task. Only a task owned by the current session stops; a foreign-session or unverifiable task is refused unless all:true. For a tmux-backed SSH task, stop kills its remote tmux session before marking it cancelled. Direct SSH stop only tears down the local client and may leave the remote process running.",
+    description: "Cancel a watcher or terminate a background task. A managed SSH task requires its original Pi session and workspace. For other tasks, all:true can override the current-session scope. For a tmux-backed SSH task, stop kills its remote tmux session before marking it cancelled. Direct SSH stop only tears down the local client and may leave the remote process running.",
     parameters: Type.Object({ ...IdParams.properties, request_id: Type.Optional(Type.String({ description: "Stable cancellation request identity. Reuse this value after a disconnect." })) }),
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      rejectSshSessionSelector(params);
       const origin = getCallbackOrigin(ctx);
       activeSession = origin;
       const durable = await durableStopText(pi, params.id, ctx, params.request_id ?? toolCallId);
@@ -480,8 +581,40 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
       return renderBackgroundTaskLogDisplay(result, options, theme);
     },
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
-      activeSession = getCallbackOrigin(ctx);
-      return actionText(pi, { ...params, request_id: params.request_id ?? toolCallId }, ctx, activeSession, getActiveSession, signal, runtime ?? await import("./runtime.js"), refreshNavigator);
+      const origin = getCallbackOrigin(ctx);
+      activeSession = origin;
+      const selected = runtime ?? await import("./runtime.js");
+      switch (params.action) {
+        case "rebind": {
+          if (typeof params.id !== "string" || !params.id.trim()) throw new Error("rebind requires a background task id.");
+          const sessionId = readSshSessionId(params.ssh);
+          if (sessionId === undefined) throw new Error("rebind requires ssh:{session_id}.");
+          if (Object.keys(params).some(key => key !== "action" && key !== "id" && key !== "ssh")) {
+            throw new Error("rebind accepts only action, id, and ssh:{session_id}.");
+          }
+          assertSshSessionRuntime(selected, origin);
+          signal?.throwIfAborted();
+          const meta = await selected.rebindTask(pi, params.id, sessionId, ctx, getActiveSession);
+          refreshNavigator(ctx);
+          return text(formatStatus(meta, scopeOptions(origin)), { id: meta.id });
+        }
+        case "spawn":
+          if (validateSshSessionLaunch(params, "spawn") !== undefined) {
+            assertSshSessionRuntime(selected, origin);
+            return receiptedSpawn(pi, params, ctx, origin, getActiveSession, selected, refreshNavigator);
+          }
+          break;
+        case "watch":
+          if (validateSshSessionLaunch(params, "watch") !== undefined) {
+            assertSshSessionRuntime(selected, origin);
+            if (!params.success_when) throw new Error("watch requires success_when.");
+            return receiptedWatch(pi, { ...params, success_when: params.success_when }, ctx, origin, getActiveSession, selected, refreshNavigator, signal);
+          }
+          break;
+        default:
+          rejectSshSessionSelector(params);
+      }
+      return actionText(pi, { ...params, request_id: params.request_id ?? toolCallId }, ctx, origin, getActiveSession, signal, selected, refreshNavigator);
     },
   });
 
@@ -494,6 +627,7 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
       return renderBackgroundTaskLogDisplay(result, options, theme);
     },
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      rejectSshSessionSelector(params);
       activeSession = getCallbackOrigin(ctx);
       return actionText(pi, { ...params, request_id: params.request_id ?? toolCallId }, ctx, activeSession, getActiveSession, undefined, runtime ?? await import("./runtime.js"), refreshNavigator);
     },
@@ -614,6 +748,22 @@ export function text(textValue: string, details?: unknown) {
   return { content: [{ type: "text" as const, text: textValue }], details };
 }
 
+function receiptedSpawn(pi: ExtensionAPI, params: SpawnTaskParams, ctx: ExtensionContext, origin: BackgroundTaskCallbackOrigin,
+  getActiveSession: () => BackgroundTaskCallbackOrigin | undefined, runtime: ToolRuntime, refreshNavigator: typeof refreshBackgroundTasksNavigator) {
+  const meta = runtime.spawnTask(pi, params, ctx.cwd, origin, getActiveSession);
+  refreshNavigator(ctx);
+  return text(formatLaunch(meta), { id: meta.id });
+}
+
+async function receiptedWatch(pi: ExtensionAPI, params: WatchTaskParams, ctx: ExtensionContext, origin: BackgroundTaskCallbackOrigin,
+  getActiveSession: () => BackgroundTaskCallbackOrigin | undefined, runtime: ToolRuntime, refreshNavigator: typeof refreshBackgroundTasksNavigator, signal?: AbortSignal) {
+  const meta = runtime.startWatchTask(pi, params, ctx.cwd, origin, getActiveSession);
+  const outcome = await runtime.awaitFirstWatchCheck(meta.id, FIRST_WATCH_CHECK_WAIT_MS, signal);
+  const latest = readMeta(meta.id) ?? meta;
+  refreshNavigator(ctx);
+  return text(formatLaunch(latest, outcome), { id: meta.id });
+}
+
 function launchReceipt(launch?: DurableLaunch) {
   return launch ? { id: launch.id, operationId: launch.operationId, kind: launch.kind,
     owner: launch.owner, started: launch.started, claimed: launch.claimed } : undefined;
@@ -675,9 +825,10 @@ function listOptions(params: Record<string, unknown>, origin?: BackgroundTaskCal
 
 /** Combine one indexed Managed page with the owning foreground's in-memory Direct rows. */
 export async function mixedBackgroundList(pi: ExtensionAPI, params: Record<string, unknown>, ctx: ExtensionContext,
-  direct: DirectBackgroundFrontend, signal?: AbortSignal) {
+  direct: DirectBackgroundFrontend, signal?: AbortSignal, directOnly = false) {
   const options = listOptions(params, getCallbackOrigin(ctx));
   const records = selectDirectListRecords(direct.records(), options);
+  if (directOnly) return text(formatList(options, { records: [] }, { records, read: direct.read }));
   if (!records.length) return undefined;
   const snapshot = await backgroundObservation(pi, ctx, true, options.all, {
     limit: listEntryLimit(options.limit), statuses: options.statuses, cursor: options.cursor,
@@ -1118,9 +1269,11 @@ async function formatStop(
   const existing = inspectMeta(id);
   if (!existing.meta && !existing.found) return formatStopResult(existing, options);
   if (!existing.meta) return formatMissingTask(existing, options);
-  // Same ownership rule as reads (#322): only a task owned by the current
-  // session stops unless the caller passes all:true.
-  const ownership = classifyOwnership(existing.meta, options);
+  const managed = existing.meta.remote?.managed !== undefined;
+  const ownership = classifyOwnership(existing.meta, managed ? { ...options, all: false } : options);
+  if (managed && (!options.origin?.sessionId || ownership !== "allow")) {
+    return `Only the original Pi session and workspace can stop managed SSH task ${id}.`;
+  }
   if (ownership !== "allow") return formatMutationRefusal(id, ownership, "stop", options);
   const meta = await stopTask(pi, id, getActiveSession);
   if (!meta) return formatStopResult({ id, found: existing.found, readable: false, error: existing.error }, options);

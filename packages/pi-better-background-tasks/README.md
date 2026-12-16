@@ -101,7 +101,31 @@ With `pi-better-ssh` installed, each managed SSH connection has one Background T
 When Pi is idle, press **Left** in an empty editor and select the SSH row. Press **Enter** to view the same terminal live in read-only mode. Press **Esc** to return to Pi without disconnecting. Press **x** twice on the row to disconnect. If SSH exits, the row changes to **closed** automatically. Login and terminal output stay in the local terminal.
 
 
-### Remote commands and watches
+### Run work over an existing login
+
+Pass the ID from `ssh_session open` to `bg_task_spawn` in the same Pi session and workspace. This also works after signing in with a password or MFA. Leave out `remote.workdir` to start in the fresh SSH channel's default directory. The interactive terminal's `cd` and exported variables do not carry over.
+
+```json
+{"ssh":{"session_id":"<connection-id>"},"command":"./build.sh","remote":{"workdir":"/srv/app"}}
+```
+
+The task ID confirms admission. Check status for remote startup. Each job runs once in its own remote tmux session (tmux 3.2 or later). Log reads use the remote `base64` utility to preserve UTF-8 characters across chunks. You can run `remote_bash` on the same connection while it runs. For a repeatable check, `bg_task_watch` uses a short channel per check and needs no remote tmux.
+
+```json
+{"ssh":{"session_id":"<connection-id>"},"command":"test -f ready","success_when":{"type":"exit_code","equals":0}}
+```
+
+Use `session_id` alone inside `ssh`. The active profile is ignored. These jobs require both Main and Background tasks confinement to be off. Submit session-based batches separately from local and host-based work. `remote.session=direct` is unavailable for session-based jobs.
+
+If the connection closes or Pi reloads, the remote job can continue. Pi pauses observation and retains the local log. Open a new connection to the same target in the original Pi session and workspace, then call `bg_task` with the original task ID and the new connection ID.
+
+```json
+{"action":"rebind","id":"<task-id>","ssh":{"session_id":"<new-connection-id>"}}
+```
+
+Pi checks the hostname and account and verifies the original job before resuming from the saved log offset. It never repeats a launch or replays missed watch checks. A stop or deadline while offline cannot guarantee termination. Pi checks for a recorded exit before stopping a verified live job. Stopping a watch only ends its checks.
+
+### Host-based remote commands and watches
 
 For short synchronous remote commands that should return output in the current
 turn, install `pi-better-ssh` and use `remote_bash`. Use background tasks for
@@ -132,7 +156,7 @@ timeouts, and v1 non-goals.
 
 ## Reloads and session switches
 
-SSH and legacy tasks belong to the Pi session that started them. After `/reload`,
+Host-based SSH and legacy tasks belong to the Pi session that started them. After `/reload`,
 that session resumes polling watches and collecting remote tmux output. The
 runtime checks delivery receipts and recovers pending callbacks. For supervised
 local tasks (`bgs_`), see [Observed operations and waits](#observed-operations-and-waits).

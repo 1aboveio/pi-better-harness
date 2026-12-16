@@ -6,6 +6,15 @@ import { createProcessRemoteRunner } from "./process-runner.js";
 // @covers pi-better-ssh.process-runner
 // @level integration
 describe("process remote runner", () => {
+  it("reports exactly which managed channel streams lost evidence", async () => {
+    const runner = createProcessRemoteRunner({ retainFullOutput: false });
+    const result = await runner.runOnce({ shell: false, argv: [process.execPath, "-e",
+      `process.stdout.write('FAIL' + 'x'.repeat(4092)); process.stderr.write('y'.repeat(1500))`] }, 1024);
+    expect(result).toMatchObject({ exitCode: 0, stdout: "x".repeat(1024), stderr: "y".repeat(1024),
+      captureTruncated: true, stdoutDiscardedBytes: 3072, stderrDiscardedBytes: 476 });
+    expect(result.outputCapture).toBeUndefined();
+  });
+
   it("captures a complete large output while retaining a bounded tail", async () => {
     const runner = createProcessRemoteRunner();
     const fullOutput = Array.from({ length: 2100 }, (_, i) => `line-${i + 1}:${"x".repeat(100)}\n`).join("");

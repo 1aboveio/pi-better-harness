@@ -52,13 +52,13 @@ export default function backgroundTasksExtension(pi, options) {
             return deliverBackgroundTasksPrompt(event, directSelected() || embeddedSelected());
     });
     const directGoalActivity = () => directSelected() ? [...direct.records()] : undefined;
-    registerBackgroundTasksGoalProvider(pi, directGoalActivity);
+    registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct);
     navigator.ensureBackgroundTasksNavigatorProvider(pi);
     observeForegroundSandboxPolicy(pi);
     pi.on("session_start", async (_event, ctx) => {
         stopReviewSettings ??= pi.events.on("harness-settings:request", registerReviewSetting);
         registerReviewSetting();
-        registerBackgroundTasksGoalProvider(pi, directGoalActivity);
+        registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct);
         navigator.ensureBackgroundTasksNavigator(ctx);
     });
     let startupSession;
@@ -71,8 +71,9 @@ export default function backgroundTasksExtension(pi, options) {
         navigator.clearBackgroundTasksNavigatorSession();
         await direct.close(ctx);
     });
-    registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, { resumeLocal: false, directLocal: direct.isLocal });
+    registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, { resumeLocal: false, directLocal: direct.isLocal, foregroundSsh: true });
     pi.on("session_start", (event, ctx) => {
+        direct.restoreSsh(ctx);
         const session = startupSession = {};
         const restore = shouldRestoreWorkObservation(event, ctx.sessionManager);
         observedWaits.start(ctx, !profile && restore);

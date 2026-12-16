@@ -24,6 +24,16 @@ describe("resolveJsonPath", () => {
 });
 
 describe("evaluateCondition", () => {
+  it("distinguishes retained matches from unknown absence in truncated streams", () => {
+    const result = { ...baseResult, captureTruncated: true, stdoutDiscardedBytes: 5 };
+    expect(evaluateCondition({ type: "stdout_contains", value: "FAIL" }, result).error).toContain("truncated");
+    expect(evaluateCondition({ type: "stdout_contains", value: "done" }, result)).toEqual({ matched: true });
+    expect(evaluateCondition({ type: "json_path_exists", path: "$.status" }, result).error).toContain("truncated");
+    const condition = { type: "stderr_contains", value: "FAIL" } as const;
+    expect(evaluateCondition(condition, result)).toEqual({ matched: false });
+    expect(evaluateCondition(condition, { ...result, stderrDiscardedBytes: 8 }).error).toContain("stderr");
+  });
+
   it("matches exit code and stdout", () => {
     expect(evaluateCondition({ type: "exit_code", equals: 0 }, baseResult).matched).toBe(true);
     expect(evaluateCondition({ type: "exit_code", equals: 1 }, baseResult).matched).toBe(false);

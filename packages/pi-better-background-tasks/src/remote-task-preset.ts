@@ -3,6 +3,7 @@ import type { SpawnedProcess } from "./process.js";
 import {
   createTmuxSessionController,
   resolveSshCommand,
+  wrapRemoteBashCommand,
 } from "./shared-ssh-core/index.js";
 import type {
   RemoteRunner,
@@ -36,6 +37,7 @@ export interface SshRemoteTaskIntent {
   operation: "spawn" | "watch";
   taskId?: string;
   sessionName?: string;
+  executionId?: string;
   command?: string;
   cwd?: string;
   env?: Record<string, string>;
@@ -53,6 +55,7 @@ export interface ResolvedSshRemoteTask {
   startTmuxSession(tmuxPath: string): Promise<CommandResult>;
   pollTmuxSession(logOffset: number, timeoutMs?: number): Promise<TmuxSessionPollResult>;
   killTmuxSession(): Promise<CommandResult>;
+  verifyTmuxSession?(): Promise<boolean>;
   spawn(logPath: string, detached: boolean): SpawnedProcess;
   runOnce(maxBufferBytes?: number, timeoutMs?: number): Promise<CommandResult>;
 }
@@ -68,7 +71,8 @@ export function expandSshRemoteTaskPreset(
   runner: RemoteRunner = processRemoteRunner,
 ): ResolvedSshRemoteTask {
   const resolved = resolveSshCommand({
-    command: intent.command,
+    command: intent.executionId && intent.operation === "watch" && intent.remote?.workdir !== undefined
+      ? wrapRemoteBashCommand({ command: intent.command ?? "", workdir: intent.remote.workdir }) : intent.command,
     cwd: intent.cwd,
     env: intent.env,
     ssh: intent.ssh,
@@ -91,6 +95,7 @@ export function expandSshRemoteTaskPreset(
   };
   const controller = createTmuxSessionController({
     ...resolved,
+    ...(intent.executionId ? { executionId: intent.executionId } : {}),
     runner,
     sessionName: sessionName ?? "pi-bg-unused",
     command,
@@ -103,6 +108,7 @@ export function expandSshRemoteTaskPreset(
 
   return {
     commandSpec: resolved.commandSpec,
+    ...(intent.executionId ? { verifyTmuxSession: () => controller.verifyTmuxSession() } : {}),
     metadata: { ssh: resolved.identity, remote },
     bootstrapTmux: (options) => controller.bootstrapTmux(options),
     startTmuxSession: (tmuxPath) => {

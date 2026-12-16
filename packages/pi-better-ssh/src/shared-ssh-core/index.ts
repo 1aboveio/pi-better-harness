@@ -1,6 +1,6 @@
 // Generated from packages/ssh-core/index.ts. Do not edit directly.
 import type { ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,6 +29,9 @@ export interface CommandResult {
   endedAt: number;
   timedOut?: boolean;
   outputCapture?: CommandOutputCapture;
+  captureTruncated?: boolean;
+  stdoutDiscardedBytes?: number;
+  stderrDiscardedBytes?: number;
 }
 
 export interface SpawnedProcess {
@@ -199,6 +202,8 @@ export interface TmuxBootstrapOptions {
 }
 
 export interface TmuxSessionPollResult {
+  /** A recorded exit is waiting behind the remaining log chunks. */
+  moreOutput?: boolean;
   status: "running" | "missing" | "timed_out" | number;
   logSize: number;
   output: string;
@@ -208,6 +213,8 @@ export interface TmuxSessionPollResult {
 export interface TmuxSessionControllerOptions extends ResolvedSshCommand {
   runner: RemoteRunner;
   sessionName: string;
+  /** Unique, persisted before start and reused when rebinding the same execution. */
+  executionId?: string;
   command: string;
   workdir?: string;
   installTmux: boolean;
@@ -216,6 +223,8 @@ export interface TmuxSessionControllerOptions extends ResolvedSshCommand {
 export interface TmuxSessionController {
   bootstrapTmux(options?: TmuxBootstrapOptions): Promise<TmuxBootstrapResult>;
   startTmuxSession(tmuxPath: string): Promise<CommandResult>;
+  /** Checks live or recorded identity without reading logs. Returns false without an executionId and rejects on channel failure. */
+  verifyTmuxSession(): Promise<boolean>;
   pollTmuxSession(logOffset: number, timeoutMs?: number): Promise<TmuxSessionPollResult>;
   killTmuxSession(): Promise<CommandResult>;
 }
@@ -477,26 +486,26 @@ export function createSshMuxController(options: SshMuxControllerOptions): SshMux
 }
 
 export function createTmuxSessionController(options: TmuxSessionControllerOptions): TmuxSessionController {
+  const bootstrap = (bootstrapOptions?: TmuxBootstrapOptions) => bootstrapTmux(
+    options.commandSpec,
+    options.identity.target,
+    options.runner,
+    options.installTmux,
+    resolveBootstrapTimeoutMs(bootstrapOptions?.timeoutMs),
+  );
+  const run = (remoteCommand: string, timeoutMs?: number) => options.runner.runOnce(
+    // Allow for base64 expansion, line wrapping, and the status and offset headers.
+    withRemoteCommand(options.commandSpec, remoteCommand), options.executionId ? TMUX_CAPTURE_CHUNK_BYTES * 2 : undefined, timeoutMs,
+  );
   return {
-    bootstrapTmux: (bootstrapOptions) => bootstrapTmux(
-      options.commandSpec,
-      options.identity.target,
-      options.runner,
-      options.installTmux,
-      resolveBootstrapTimeoutMs(bootstrapOptions?.timeoutMs),
-    ),
-    startTmuxSession: (tmuxPath) => options.runner.runOnce(withRemoteCommand(
-      options.commandSpec,
-      tmuxStartCommand(tmuxPath, options.sessionName, options.command, options.workdir),
-    )),
-    pollTmuxSession: async (logOffset, timeoutMs) => parseTmuxPollResult(await options.runner.runOnce(withRemoteCommand(
-      options.commandSpec,
-      tmuxPollCommand(options.sessionName, logOffset),
-    ), undefined, timeoutMs), logOffset),
-    killTmuxSession: () => options.runner.runOnce(withRemoteCommand(
-      options.commandSpec,
-      `tmux kill-session -t ${shellQuote(options.sessionName)}`,
-    )),
+    bootstrapTmux: bootstrap,
+    ...(options.executionId === undefined ? {
+      startTmuxSession: (tmuxPath: string) => run(tmuxStartCommand(tmuxPath, options.sessionName, options.command, options.workdir)),
+      verifyTmuxSession: async () => false,
+      pollTmuxSession: async (logOffset: number, timeoutMs?: number) =>
+        parseTmuxPollResult(await run(tmuxPollCommand(options.sessionName, logOffset), timeoutMs), logOffset),
+      killTmuxSession: () => run(`tmux kill-session -t ${shellQuote(options.sessionName)}`),
+    } : managedTmuxSession(options, options.executionId, run)),
   };
 }
 
@@ -602,20 +611,143 @@ function tmuxStartCommand(tmuxPath: string, sessionName: string, command: string
 
 function tmuxPollCommand(sessionName: string, logOffset: number): string {
   const normalizedOffset = Math.max(0, Math.floor(logOffset));
-  const logPath = tmuxLogPath(sessionName);
+  const logPath = shellQuote(tmuxLogPath(sessionName));
   const exitPath = tmuxExitPath(sessionName);
   return [
     "status=running",
     `if test -f ${shellQuote(exitPath)}; then status=$(cat ${shellQuote(exitPath)}); elif ! tmux has-session -t ${shellQuote(sessionName)} 2>/dev/null; then status=missing; fi`,
-    `size=$(wc -c < ${shellQuote(logPath)} 2>/dev/null || printf '0')`,
+    ...tmuxLogReadCommands(logPath, normalizedOffset),
+  ].join("; ");
+}
+
+function tmuxLogReadCommands(quotedLogPath: string, normalizedOffset: number, managed = false): string[] {
+  const start = managed ? Math.max(0, normalizedOffset - 3) : normalizedOffset;
+  return [
+    `size=$(wc -c < ${quotedLogPath} 2>/dev/null || printf '0')`,
     "size=$(printf '%s' \"$size\" | tr -d '[:space:]')",
     `next_offset=$(( ${normalizedOffset} + ${TMUX_CAPTURE_CHUNK_BYTES} ))`,
     "if test \"$next_offset\" -gt \"$size\"; then next_offset=$size; fi",
     "reported_status=$status",
-    "if test \"$next_offset\" -lt \"$size\"; then reported_status=running; fi",
+    managed ? 'if test "$next_offset" -lt "$size" && test "$status" != running; then reported_status=draining; fi'
+      : 'if test "$next_offset" -lt "$size"; then reported_status=running; fi',
     `printf '${TMUX_STATUS_PREFIX}%s\\n${TMUX_SIZE_PREFIX}%s\\n' "$reported_status" "$next_offset"`,
-    `if test "$next_offset" -gt ${normalizedOffset}; then tail -c +${normalizedOffset + 1} ${shellQuote(logPath)} | head -c $(( next_offset - ${normalizedOffset} )); fi`,
-  ].join("; ");
+    `if test "$next_offset" -gt ${normalizedOffset}; then tail -c +${start + 1} ${quotedLogPath} | head -c $(( next_offset - ${start} ))${managed ? " | base64" : ""}; fi`,
+  ];
+}
+
+function managedTmuxSession(
+  options: TmuxSessionControllerOptions,
+  executionId: string,
+  run: (remoteCommand: string, timeoutMs?: number) => Promise<CommandResult>,
+): Omit<TmuxSessionController, "bootstrapTmux"> {
+  const executionKey = createHash("sha256").update(requireValue(executionId, "tmux executionId must not be empty")).digest("hex");
+  const sessionKey = createHash("sha256").update(options.sessionName).digest("hex");
+  const jobPaths = [
+    ': "${HOME:?remote HOME is required}"',
+    'root="$HOME/.pi-bg-tmux"',
+    `job_dir="$root/${executionKey}"`,
+  ];
+  const remoteState = [
+    ...jobPaths,
+    "load_claim() {",
+    '  [ ! -L "$root" ] || return 1',
+    '  [ -d "$job_dir" ] && [ ! -L "$job_dir" ] && [ -f "$job_dir/claim" ] || return 1',
+    '  IFS=" " read -r binding token <"$job_dir/claim" || return 1',
+    `  [ "$binding" = ${sessionKey} ] && [ "\${#token}" -eq 32 ] || return 1`,
+    '  case "$token" in *[!0-9a-f]*) return 1 ;; esac',
+    "}",
+    "read_exit() {",
+    '  [ -f "$job_dir/exit" ] && IFS=" " read -r exit_token exit_status <"$job_dir/exit" || return 1',
+    '  [ "$exit_token" = "$token" ] || return 1',
+    '  case "$exit_status" in [0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5]) return 0 ;; *) return 1 ;; esac',
+    "}",
+    "status=missing",
+    "if load_claim; then",
+    "  if read_exit; then status=$exit_status; else",
+    '    command -v tmux >/dev/null || exit 127',
+    '    matches="#{==:#{PI_BG_EXECUTION},$token}"',
+    `    session_id=$(tmux display-message -p -t ${shellQuote(`=${options.sessionName}:`)} "#{?$matches,#{session_id},}" 2>/dev/null) || session_id=`,
+    // The pane can finish between the first exit read and the tmux lookup.
+    '    if read_exit; then status=$exit_status; elif [ -n "$session_id" ]; then status=running; fi',
+    "  fi",
+    "fi",
+  ];
+  const jobScript = [
+    'exec >"$1/log" 2>&1',
+    // Use the starting channel's cwd, including as the base for a relative workdir.
+    '(cd -- "$2" &&',
+    ...(options.workdir !== undefined ? [`cd -- ${shellQuote(options.workdir)} &&`] : []),
+    `sh -c ${shellQuote(options.command)})`,
+    "status=$?",
+    `printf '%s %s\\n' "$PI_BG_EXECUTION" "$status" >"$1/exit.tmp" && mv -f -- "$1/exit.tmp" "$1/exit"`,
+    'exit "$status"',
+  ].join("\n");
+
+  return {
+    startTmuxSession: (tmuxPath) => {
+      const token = randomBytes(16).toString("hex");
+      return run([
+        ...jobPaths,
+        "(",
+        "  umask 077",
+        '  mkdir -p -- "$root" && [ ! -L "$root" ] || exit 1',
+        // Keep the claim even when start fails or its acknowledgement is lost.
+        '  mkdir -- "$job_dir" || { printf "Remote tmux execution is already claimed or cannot be reserved\\n" >&2; exit 1; }',
+        `  printf '%s %s\\n' ${sessionKey} ${token} >"$job_dir/claim"`,
+        ") || exit $?",
+        `${shellQuote(tmuxPath)} new-session -d -s ${shellQuote(options.sessionName)} -e PI_BG_EXECUTION=${token} sh -c ${shellQuote(jobScript)} pi-bg "$job_dir/." "$PWD/."`,
+      ].join("\n"));
+    },
+    verifyTmuxSession: async () => {
+      const result = await run([...remoteState, `printf '${TMUX_STATUS_PREFIX}%s\\n${TMUX_SIZE_PREFIX}0\\n' "$status"`].join("\n"));
+      return parseManagedTmuxPollResult(result, 0).status !== "missing";
+    },
+    pollTmuxSession: async (logOffset, timeoutMs) => {
+      const offset = Math.max(0, Math.floor(logOffset));
+      const result = await run([
+        ...remoteState,
+        `if [ "$status" = missing ]; then printf '${TMUX_STATUS_PREFIX}missing\\n${TMUX_SIZE_PREFIX}%s\\n' ${offset}; exit 0; fi`,
+        ...tmuxLogReadCommands('"$job_dir/log"', offset, true),
+      ].join("\n"), timeoutMs);
+      // A partial response has no confirmed next offset. Re-read from the saved offset on recovery.
+      if (result.timedOut) return { status: "timed_out", logSize: offset, output: "", commandResult: result };
+      const poll = parseManagedTmuxPollResult(result, offset);
+      if (poll.logSize === offset && !poll.output) return poll;
+      // Each SSH channel decodes stdout independently. Transfer bytes as ASCII, then
+      // prime the decoder with up to three preceding bytes to complete a split UTF-8
+      // character even after a rebind. Already emitted characters are discarded.
+      const prefix = Math.min(3, offset);
+      const bytes = Buffer.from(poll.output, "base64");
+      if (poll.logSize <= offset || bytes.length !== prefix + poll.logSize - offset) {
+        throw new Error("Incomplete managed SSH log range. Remote offset unchanged.");
+      }
+      const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+      decoder.decode(bytes.subarray(0, prefix), { stream: true });
+      const output = decoder.decode(bytes.subarray(prefix), { stream: poll.status === "running" });
+      return { ...poll, output };
+    },
+    killTmuxSession: () => run([
+      ...remoteState,
+      'refuse_stop() { printf "No verified live tmux session for this execution\\n" >&2; exit 1; }',
+      '[ "$status" = running ] || refuse_stop',
+      // Recheck in tmux and target its internal ID, including if its server restarted since lookup.
+      'refused=$(tmux if-shell -F -t "$session_id" "$matches" "kill-session -t $session_id" "display-message -p unverified") || exit $?',
+      '[ -z "$refused" ] || refuse_stop',
+    ].join("\n")),
+  };
+}
+
+function parseManagedTmuxPollResult(result: CommandResult, logOffset: number): TmuxSessionPollResult {
+  if (!commandSucceeded(result)) {
+    const detail = resultDetail(result);
+    throw new Error(`managed remote tmux inspection ${result.timedOut ? "timed out" : "failed"}${detail ? `: ${detail}` : ""}`);
+  }
+  const draining = `${TMUX_STATUS_PREFIX}draining\n`;
+  if (result.stdout.startsWith(draining)) {
+    const stdout = `${TMUX_STATUS_PREFIX}running\n${result.stdout.slice(draining.length)}`;
+    return { ...parseTmuxPollResult({ ...result, stdout }, logOffset), moreOutput: true };
+  }
+  return parseTmuxPollResult(result, logOffset);
 }
 
 function parseTmuxPollResult(result: CommandResult, logOffset: number): TmuxSessionPollResult {
@@ -952,6 +1084,7 @@ function shellQuote(value: string): string {
 function withRemoteCommand(spec: CommandSpec, remoteCommand: string): CommandSpec {
   return {
     ...spec,
+    // Managed channel runners send this complete remote command as-is.
     command: remoteCommand,
     argv: [...(spec.argv?.slice(0, -1) ?? []), remoteCommand],
   };

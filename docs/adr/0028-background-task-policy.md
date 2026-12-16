@@ -4,6 +4,8 @@
 
 Accepted. This ADR owns Background task execution, progress, waits and the conditions that produce notifications. The shared delivery contract governs routing, retries and receipts. [Notification delivery](0029-notification-delivery.md)
 
+[ADR 0039](0039-managed-ssh-background-tasks.md) defines explicit connection selection and recovery for SSH jobs and watches. Existing host-based tasks keep their current lifecycle.
+
 ## Core invariants
 
 - **Keep the original execution and owner.** A task has a stable identity, an execution owner and retrievable status, logs and terminal evidence. For supervised local work, reconnect to the recorded runner. An uncertain launch or a frontend restart cannot authorize rerunning the command.

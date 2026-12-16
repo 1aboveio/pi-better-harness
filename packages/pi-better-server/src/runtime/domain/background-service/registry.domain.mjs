@@ -11,6 +11,17 @@ const metaCache = new Map();
 const indexIdsCache = new Map();
 const initializedIndexes = new Set();
 const metaChangedListeners = new Set();
+const sshListeners = new Map();
+export function onSshMetaChanged(storage, listener) {
+    const listeners = sshListeners.get(storage) ?? new Set();
+    sshListeners.set(storage, listeners);
+    listeners.add(listener);
+    return () => {
+        listeners.delete(listener);
+        if (!listeners.size && sshListeners.get(storage) === listeners)
+            sshListeners.delete(storage);
+    };
+}
 const registryIo = { fullDirectoryReads: 0, indexDirectoryReads: 0, metadataFileReads: 0, terminalMetadataFileReads: 0, indexRevisionChecks: 0 };
 export const directRegistry = new AsyncLocalStorage();
 export const isDirectTaskId = (id) => typeof id === "string" && id.startsWith("bg_direct_");
@@ -57,12 +68,23 @@ export function nextTaskId() {
 export function ensureTaskDir(id) {
     mkdirSync(taskDir(id), { recursive: true });
 }
+export function checkpointSshMeta(meta) {
+    const path = metaPathFor(meta.id);
+    const pending = `${path}.${process.pid}.tmp`;
+    writeFileSync(pending, JSON.stringify(meta, null, 2), { mode: 0o600 });
+    renameSync(pending, path);
+    metaCache.delete(meta.id);
+}
 export function writeMeta(meta) {
     ensureTaskDir(meta.id);
-    writeFileSync(metaPathFor(meta.id), JSON.stringify(meta, null, 2));
+    if (meta.remote?.managed)
+        checkpointSshMeta(meta);
+    else
+        writeFileSync(metaPathFor(meta.id), JSON.stringify(meta, null, 2));
     metaCache.set(meta.id, meta);
     indexMeta(meta);
-    for (const listener of metaChangedListeners) {
+    const storage = meta.remote?.managed && directRegistry.getStore();
+    for (const listener of storage ? sshListeners.get(storage) ?? [] : metaChangedListeners) {
         try {
             listener(meta);
         }

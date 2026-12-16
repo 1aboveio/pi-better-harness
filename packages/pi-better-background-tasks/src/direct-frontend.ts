@@ -1,10 +1,11 @@
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { directRegistry, onMetaChanged } from "./registry.js";
+import { directRegistry, listMetasForOrigin, onMetaChanged, onSshMetaChanged } from "./registry.js";
 import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createBackgroundTaskRuntime } from "./runtime.js";
 import { isTerminalStatus, type BackgroundTaskMeta } from "./types.js";
@@ -35,6 +36,9 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
   id: string; sessionId: string; workspace: string; status: string; exitCode?: number | null;
 }) => void, load?: Parameters<typeof loadPersistedPolicyReader>[0]) {
   let directory: string | undefined;
+  let sshDirectory: string | undefined;
+  let offSsh: (() => void) | undefined;
+  const sshObservers = new Set<() => void>();
   let sessionId: string | undefined;
   let workspace: string | undefined;
   let observationWorkspace: string | undefined;
@@ -46,7 +50,8 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
   const decisions = new Map<string, { runtimeMode: ResolvedRuntimeMode; fallback?: RuntimeFailure }>();
   const authorize = new AsyncLocalStorage<(() => void) | undefined>();
   const offMeta = onMetaChanged(meta => {
-    if (!meta || !directory || directRegistry.getStore() !== directory) return;
+    const storage = directRegistry.getStore();
+    if (!meta || !storage || (storage !== directory && storage !== sshDirectory)) return;
     records.set(meta.id, meta);
     if (observeTask && workspace && sessionId && !meta.ssh && !meta.remote) {
       try { observeTask({ id: meta.id, workspace: observationWorkspace ??= realpathSync(workspace), sessionId, status: meta.status, exitCode: meta.lastExitCode }); }
@@ -106,6 +111,27 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
     return directory;
   }
 
+  function sshStorage(context: ExtensionContext, create: boolean) {
+    const owner = context.sessionManager.getSessionId();
+    if (!owner || closed) return;
+    const key = createHash("sha256").update(JSON.stringify([context.cwd, owner])).digest("hex");
+    const path = join(getAgentDir(), `background-ssh-${key}`);
+    if (!create && !existsSync(path)) return;
+    open(context);
+    if (!sshDirectory) {
+      if (create) mkdirSync(path, { recursive: true, mode: 0o700 });
+      privateDirectory(path);
+      sshDirectory = path;
+      offSsh = onSshMetaChanged(path, meta => {
+        records.set(meta.id, meta);
+        for (const notify of sshObservers) {
+          try { notify(); } catch { /* An observer must not interrupt a task write. */ }
+        }
+      });
+    }
+    return sshDirectory;
+  }
+
   function cleanupWarning(meta: BackgroundTaskMeta): string | undefined {
     if (meta.stopError) return meta.stopError;
     const cleanup = meta.ownedProcessCleanup;
@@ -114,6 +140,24 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
 
   return {
     runtime,
+    onSshChange(notify: () => void) {
+      sshObservers.add(notify);
+      return () => { sshObservers.delete(notify); };
+    },
+    restoreSsh(context: ExtensionContext) {
+      const storage = sshStorage(context, false);
+      if (!storage) return;
+      const origin = { cwd: context.cwd, sessionId: context.sessionManager.getSessionId() };
+      directRegistry.run(storage, () => {
+        for (const meta of listMetasForOrigin(origin)) {
+          if (!meta.remote?.managed) continue;
+          records.set(meta.id, meta);
+          if (meta.status === "running" || (meta.callback !== false && !meta.callbackSentAt && !meta.callbackSuppressedAt)) {
+            runtime.resumeRunningTask(pi, meta, () => closed ? undefined : origin);
+          }
+        }
+      });
+    },
     async preflight(context: ExtensionContext, signal?: AbortSignal, fallback = false) {
       signal?.throwIfAborted();
       if (fallback) {
@@ -139,10 +183,16 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
       open(context);
     },
     noteParentContext(context: ExtensionContext) { if (!closed) liveContext = context; },
-    run<T>(context: ExtensionContext, work: () => T, check?: () => void): T {
-      return directRegistry.run(open(context), () => authorize.run(check, work));
+    run<T>(context: ExtensionContext, work: () => T, check?: () => void, managedSsh = false): T {
+      const storage = managedSsh ? sshStorage(context, true) : open(context);
+      if (!storage) throw new Error("Managed SSH requires a live Pi session");
+      return directRegistry.run(storage, () => authorize.run(check, work));
     },
-    read<T>(work: () => T): T | undefined { return directory && !closed ? directRegistry.run(directory, work) : undefined; },
+    read<T>(work: () => T, id?: string): T | undefined {
+      const storage = id && records.get(id)?.remote?.managed ? sshDirectory : directory;
+      return storage && !closed ? directRegistry.run(storage, work) : undefined;
+    },
+    ownsSsh(id: string) { return !closed && !!records.get(id)?.remote?.managed; },
     owns(id: string) { return !closed && records.has(id); },
     isLocal(id: string) {
       const meta = records.get(id);
@@ -156,12 +206,15 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
     close(context: ExtensionContext) {
       return closing ??= (async () => {
         closed = true;
+        offSsh?.();
+        sshObservers.clear();
         runtime.suspendScheduledWork();
         if (!directory) { offMeta(); return; }
         const storage = directory;
         const active: BackgroundTaskMeta[] = [];
         const errors: string[] = [];
         for (const meta of records.values()) {
+          if (meta.remote?.managed) continue;
           if (!isTerminalStatus(meta.status)) active.push(meta);
           else {
             const warning = cleanupWarning(meta);

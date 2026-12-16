@@ -21,7 +21,7 @@ export function collectBackgroundTaskGoalActivity(metas = listMetas(), ctx, now 
         nextDeadline: deadlines.length ? Math.min(...deadlines) : null,
     };
 }
-export function registerBackgroundTasksGoalProvider(pi, directActivity) {
+export function registerBackgroundTasksGoalProvider(pi, directActivity, ssh) {
     const emitProvider = () => {
         pi.events?.emit(GOAL_REGISTER_PROVIDER_EVENT, {
             id: "background-tasks",
@@ -39,12 +39,17 @@ export function registerBackgroundTasksGoalProvider(pi, directActivity) {
                     throw new Error(snapshot.reason ?? "Background activity is unverified");
                 const durable = snapshot.rows.filter((row) => row.meta.durable).map((row) => row.meta);
                 const legacy = snapshot.rows.filter((row) => !row.meta.durable).map((row) => row.meta);
+                if (ssh)
+                    for (const meta of ssh.records())
+                        if (meta.remote?.managed)
+                            legacy.push(meta);
                 const activity = collectBackgroundTaskGoalActivity(legacy, ctx, Date.now(), durable);
                 const deadlines = [activity.nextDeadline, snapshot.nextDeadline].filter((value) => typeof value === "number" && value > Date.now());
                 return { ...activity, nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
             },
             onActivityChanged: (notify, ctx) => {
                 const offRuntime = onBackgroundObservation(pi, notify);
+                const offSsh = ssh?.onSshChange(notify);
                 const offMeta = onMetaChanged(meta => {
                     if (ctx && meta && !belongsToGoalActivitySession(meta, ctx))
                         return;
@@ -59,6 +64,7 @@ export function registerBackgroundTasksGoalProvider(pi, directActivity) {
                 });
                 return () => {
                     offRuntime();
+                    offSsh?.();
                     offMeta();
                     offDurable?.();
                 };

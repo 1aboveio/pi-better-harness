@@ -82,6 +82,12 @@ Shared menus are unsupported. Use the target alias because a menu can silently r
 
 Managed SSH follows the Main sandbox admission rules for SSH. With Main confinement enabled, Pi blocks login, reattachment, diagnostics and commands on managed connections. Login stays private. Quitting, reloading Pi, replacing the Pi session, or exiting SSH closes the managed connection.
 
+## Use the login for background work
+
+With `pi-better-background-tasks`, pass `{"ssh":{"session_id":"<connection-id>"},"command":"pwd"}` to `bg_task_spawn`. The remote job runs in its own tmux session. `bg_task_watch` uses the same selector for short checks. Both start in a fresh channel's default directory unless you supply `remote.workdir`. Leave out all other SSH connection fields.
+
+Closing the login leaves a started job on the remote host. To resume observation after a disconnect or Pi reload, open the same target and [rebind the original task](../pi-better-background-tasks/README.md#run-work-over-an-existing-login) using the new connection ID.
+
 ## SSH Hosts
 
 Prefer a literal `Host` alias in `~/.ssh/config`; OpenSSH applies its configured hostname, user, port, key, jump host, and other policy. Wildcard entries are honored by OpenSSH but are not listed by `ssh_profile`.

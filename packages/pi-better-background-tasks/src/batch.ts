@@ -3,6 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readTaskIntent } from "./failures.js";
 import { validateCommandSpec } from "./process.js";
 import { resolveSshCommand } from "./shared-ssh-core/index.js";
+import { resolveManagedChannel } from "./managed-ssh.js";
 import { spawnTask, type ActiveSessionProvider, type BackgroundTaskRuntime, type SpawnTaskParams, type TaskRuntimeDependencies } from "./runtime.js";
 import type { BackgroundTaskCallbackOrigin } from "./types.js";
 
@@ -57,7 +58,10 @@ export function spawnTaskBatch(
         ssh: merged.ssh,
         remote: merged.remote,
       });
-      if (merged.ssh) {
+      if (merged.ssh && "session_id" in merged.ssh) {
+        if (!merged.command?.trim() || merged.remote?.session === "direct") throw new Error("Managed SSH jobs require a command and remote tmux.");
+        resolveManagedChannel(pi, callbackOrigin, merged.ssh);
+      } else if (merged.ssh) {
         resolveSshCommand({ command: merged.command, cwd: merged.cwd ?? defaultCwd, env: merged.env, ssh: merged.ssh });
       } else {
         validateCommandSpec(merged);

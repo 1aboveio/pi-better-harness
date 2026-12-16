@@ -292,6 +292,7 @@ export function formatCallbackFacts(meta: BackgroundTaskMeta): {
 function formatDiagnostics(meta: BackgroundTaskMeta, extra: string[] = []): string | undefined {
   const lines = [...extra];
   if (meta.ssh) lines.push(`remote: ${meta.ssh.target}`);
+  if (meta.remote?.managed?.disconnected) lines.push("SSH disconnected. Reconnect and use bg_task rebind with id and ssh.session_id.");
   if (meta.remote?.session) lines.push(`remote mode: ${meta.remote.session}`);
   if (meta.remote?.sessionName) lines.push(`remote session: ${meta.remote.sessionName}`);
   if (meta.remote?.bootstrapMessage) lines.push(`remote setup: ${oneLine(meta.remote.bootstrapMessage, 180)}`);
@@ -861,7 +862,7 @@ export function formatObservedList(options: OutputOptions, snapshot: { backgroun
 
 export function formatList(options: OutputOptions = {}, index = listTaskRecords(), direct?: {
   records: BackgroundTaskMeta[];
-  read<T>(work: () => T): T | undefined;
+  read<T>(work: () => T, id?: string): T | undefined;
 }): string {
   if (index.indexError) {
     return assembleBackgroundContent({
@@ -912,6 +913,10 @@ export function formatList(options: OutputOptions = {}, index = listTaskRecords(
   let page: TaskIndex["page"] = index.page;
   let candidates = allowed;
   const directIds = new Set<string>();
+  if (direct && !page) {
+    for (const meta of direct.records) directIds.add(meta.id);
+    candidates = [...allowed, ...direct.records].sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id));
+  }
   if (direct && page) {
     const anchor = rowCursorKey(pageCursor, resource);
     const directRemaining = direct.records.filter(meta => !anchor || meta.startedAt < anchor.time
@@ -925,7 +930,7 @@ export function formatList(options: OutputOptions = {}, index = listTaskRecords(
   }
   const total = page?.total ?? candidates.length;
   const states = new Map(candidates.map(meta => [meta.id, (directIds.has(meta.id)
-    ? direct?.read(() => failureStateFor(meta.id)) : undefined) ?? failureStateFor(meta.id)] as const));
+    ? direct?.read(() => failureStateFor(meta.id), meta.id) : undefined) ?? failureStateFor(meta.id)] as const));
   const incidentsOf = (id: string) => actionableFailures(states.get(id)!).length;
   const revision = inspectStatusRevision({
     resource,

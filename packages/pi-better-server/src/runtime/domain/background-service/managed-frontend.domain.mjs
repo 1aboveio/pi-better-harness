@@ -11,7 +11,7 @@ import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure } from "./dir
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST } from "./shared-runtime-mode.domain.mjs";
 import { waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { isDirectTaskId } from "./registry.domain.mjs";
-import { mixedBackgroundList } from "./tools.domain.mjs";
+import { backgroundWireSchema, mixedBackgroundList } from "./tools.domain.mjs";
 export function createManagedBackgroundFrontend(pi, routing) {
     let directAvailability = { status: 'untested' };
     const profile = routing?.profile;
@@ -363,6 +363,17 @@ export function createManagedBackgroundFrontend(pi, routing) {
                             const actionWrapper = ['bg_task', 'bg_status'].includes(definition.name);
                             const list = definition.name === 'bg_task_list' || actionWrapper && params?.action === 'list';
                             const listOrClear = list || actionWrapper && params?.action === 'clear' && !params.id;
+                            const sessionSelector = (ssh) => !!ssh && typeof ssh === 'object' && Object.hasOwn(ssh, 'session_id');
+                            const sessionBatch = definition.name === 'bg_task_spawn_batch' && Array.isArray(params?.jobs)
+                                && params.jobs.some((job) => sessionSelector(job?.ssh ?? params.shared?.ssh));
+                            if (sessionBatch && !params.jobs.every((job) => sessionSelector(job?.ssh === undefined ? params.shared?.ssh : job.ssh))) {
+                                throw new Error('Submit managed SSH jobs separately from local and host-based jobs.');
+                            }
+                            const rebind = definition.name === 'bg_task' && params?.action === 'rebind';
+                            if (rebind && !isDirectTaskId(params?.id))
+                                throw new Error('Rebind requires a managed SSH task ID.');
+                            const sessionTask = sessionBatch || sessionSelector(params?.ssh) || rebind
+                                || (!spawning && isDirectTaskId(params?.id) && routing?.direct.ownsSsh(params.id));
                             if (routing && managedOnly.has(definition.name) && params?.task_ids?.some(isDirectTaskId))
                                 throw new Error(DIRECT_LIMIT);
                             const executeDirect = async (fallback) => {
@@ -374,7 +385,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                                 if (!spawning && isDirectTaskId(params?.id) && !routing.direct.owns(params.id)) {
                                     throw new Error(`Direct task ${params.id} is unavailable to this live session. Inspect it from its original foreground if still open.`);
                                 }
-                                if (spawning) {
+                                if (spawning || params?.action === 'rebind') {
                                     try {
                                         await routing.direct.preflight(context, signal, Boolean(fallback));
                                     }
@@ -399,23 +410,29 @@ export function createManagedBackgroundFrontend(pi, routing) {
                                     if (fallback && !canFallbackToDirect({ mode: runtimeMode.effectiveMode, managedFailure: fallback, supportsDirect: true,
                                         directPreflight: 'passed', cancelled: signal?.aborted === true }))
                                         throw new Error(fallback.message);
-                                });
+                                }, sessionTask);
                                 const launchedIds = result.details?.launched?.map((job) => job.id) ?? (result.details?.id ? [result.details.id] : []);
                                 const decision = spawning ? { runtimeMode, ...(fallback && { fallback }) } : routing.direct.decision(params?.id);
                                 if (spawning && currentScope() && launchedIds.length) {
                                     routing.direct.noteDecision(launchedIds, decision);
                                     directAvailability = { status: 'available' };
                                 }
+                                if (sessionTask)
+                                    return result;
                                 const reason = decision?.fallback?.message;
                                 const owner = { kind: 'foreground-session', workspace: context.cwd, sessionId: context.sessionManager.getSessionId() };
                                 return { ...result, details: { ...result.details, ...decision, executionMode: 'direct', owner, capabilities: DIRECT_CAPABILITIES, fallbackReason: reason },
                                     content: [...result.content, { type: 'text', text: `Backend: Direct · live foreground session ${owner.sessionId}${reason ? `\nAuto fallback: ${reason}` : ''}\n${DIRECT_LIMIT}` }] };
                             };
                             const launch = async () => {
+                                if (sessionTask)
+                                    return executeDirect();
                                 if (profile && listOrClear && !directSelected())
                                     await waitForProfile(profile, signal);
                                 if (!currentScope())
                                     throw new Error('Background request cancelled because its session changed');
+                                if (routing && list && directSelected())
+                                    return mixedBackgroundList(pi, params ?? {}, context, routing.direct, signal, true);
                                 if (routing && (isDirectTaskId(params?.id) || listOrClear && directSelected()))
                                     return executeDirect();
                                 if (spawning && profile) {
@@ -441,7 +458,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                                 }
                                 const existingTask = !!profile && !spawning && !managedOnly.has(definition.name)
                                     && (typeof params?.id === 'string' || !managedSelected());
-                                result ??= await requestBackgroundTool(pi, context, id, definition.name, params, definition.parameters, signal, existingTask);
+                                result ??= await requestBackgroundTool(pi, context, id, definition.name, params, backgroundWireSchema(definition.parameters), signal, existingTask);
                                 if (!routing)
                                     return result;
                                 const owner = result.details?.backgroundOwnership?.owner;
@@ -454,7 +471,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                             const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();
                             if (ctx === context && generation === capturedGeneration && adoptedScope === capturedScope)
                                 rememberOwnership(result.details?.backgroundOwnership, context);
-                            if (result.details?.executionMode !== 'direct' && result.details?.status !== 'outcome_unknown')
+                            if (!sessionTask && result.details?.executionMode !== 'direct' && result.details?.status !== 'outcome_unknown')
                                 await host.reconcileNow().catch(() => undefined);
                             return result;
                         } });

@@ -13,12 +13,13 @@ import type {
 
 const DEFAULT_CAPTURE_BYTES = DEFAULT_MAX_BYTES * 2;
 
-export function createProcessRemoteRunner(): RemoteRunner {
+export function createProcessRemoteRunner({ retainFullOutput = true } = {}): RemoteRunner {
   return {
     spawn(): SpawnedProcess {
       throw new Error("pi-better-ssh does not support detached remote processes; use bg_task_spawn with structured ssh");
     },
-    runOnce: runProcessOnce,
+    runOnce: (spec, maxBufferBytes, timeoutMs, signal) =>
+      runProcessOnce(spec, maxBufferBytes, timeoutMs, signal, retainFullOutput),
   };
 }
 
@@ -27,6 +28,7 @@ function runProcessOnce(
   maxBufferBytes = DEFAULT_CAPTURE_BYTES,
   timeoutMs?: number,
   signal?: AbortSignal,
+  retainFullOutput = true,
 ): Promise<CommandResult> {
   const argv = validateCommandSpec(spec);
   const startedAt = Date.now();
@@ -37,8 +39,8 @@ function runProcessOnce(
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
-  const retainedBytes = Math.max(DEFAULT_CAPTURE_BYTES, Math.floor(maxBufferBytes));
-  const combined = new CommandOutputCaptureBuffer(retainedBytes);
+  const retainedBytes = retainFullOutput ? Math.max(DEFAULT_CAPTURE_BYTES, Math.floor(maxBufferBytes)) : maxBufferBytes;
+  const combined = retainFullOutput ? new CommandOutputCaptureBuffer(retainedBytes) : undefined;
   const stdout = new TailBuffer(retainedBytes);
   const stderr = new TailBuffer(retainedBytes);
   let timedOut = false;
@@ -46,11 +48,11 @@ function runProcessOnce(
 
   child.stdout?.on("data", (chunk: Buffer) => {
     stdout.append(chunk);
-    combined.append(chunk);
+    combined?.append(chunk);
   });
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr.append(chunk);
-    combined.append(chunk);
+    combined?.append(chunk);
   });
 
   return new Promise((resolve, reject) => {
@@ -73,7 +75,7 @@ function runProcessOnce(
     };
     child.on("error", (error) => {
       finish();
-      combined.discard();
+      combined?.discard();
       reject(error);
     });
     child.on("close", (exitCode, childSignal) => {
@@ -86,7 +88,12 @@ function runProcessOnce(
         startedAt,
         endedAt: Date.now(),
         ...(timedOut ? { timedOut: true } : {}),
-        outputCapture: combined.finish(),
+        ...(combined ? { outputCapture: combined.finish() } : {}),
+        ...(!combined && (stdout.discardedBytes || stderr.discardedBytes) ? {
+          captureTruncated: true,
+          stdoutDiscardedBytes: stdout.discardedBytes,
+          stderrDiscardedBytes: stderr.discardedBytes,
+        } : {}),
       });
     });
   });
@@ -102,19 +109,20 @@ function validateCommandSpec(spec: CommandSpec): string[] {
 class TailBuffer {
   private chunks: Buffer[] = [];
   private bytes = 0;
+  discardedBytes = 0;
 
   constructor(private readonly maxBytes: number) {}
 
   append(chunk: Buffer): void {
     this.chunks.push(Buffer.from(chunk));
     this.bytes += chunk.length;
-    while (this.bytes > this.maxBytes && this.chunks.length > 1) {
-      const removed = this.chunks.shift()!;
-      this.bytes -= removed.length;
-    }
-    if (this.bytes > this.maxBytes && this.chunks.length === 1) {
-      this.chunks[0] = this.chunks[0]!.subarray(this.bytes - this.maxBytes);
-      this.bytes = this.chunks[0]!.length;
+    while (this.bytes > this.maxBytes && this.chunks.length) {
+      const first = this.chunks[0]!;
+      const drop = Math.min(first.length, this.bytes - this.maxBytes);
+      if (drop === first.length) this.chunks.shift();
+      else this.chunks[0] = first.subarray(drop);
+      this.bytes -= drop;
+      this.discardedBytes += drop;
     }
   }
 

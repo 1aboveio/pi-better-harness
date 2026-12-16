@@ -60,7 +60,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
     if (managedSelected() || directSelected()) return deliverBackgroundTasksPrompt(event, directSelected() || embeddedSelected());
   });
   const directGoalActivity = () => directSelected() ? [...direct.records()] : undefined;
-  registerBackgroundTasksGoalProvider(pi, directGoalActivity);
+  registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct);
   navigator.ensureBackgroundTasksNavigatorProvider(pi);
   // Subscribed at load so a sandbox extension that publishes later is heard, and
   // asked for a snapshot in case one published before this extension existed.
@@ -69,7 +69,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
   pi.on("session_start", async (_event, ctx) => {
     stopReviewSettings ??= pi.events.on("harness-settings:request", registerReviewSetting);
     registerReviewSetting();
-    registerBackgroundTasksGoalProvider(pi, directGoalActivity);
+    registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct);
     navigator.ensureBackgroundTasksNavigator(ctx);
   });
   let startupSession: object | undefined;
@@ -83,10 +83,11 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
     navigator.clearBackgroundTasksNavigatorSession();
     await direct.close(ctx);
   });
-  registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, {resumeLocal:false, directLocal: direct.isLocal});
+  registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, {resumeLocal:false, directLocal: direct.isLocal, foregroundSsh:true});
   // Registered after registerTools so the callback batcher has its session
   // context before a reconciled delivery can enqueue a parent notification.
   pi.on("session_start", (event, ctx) => {
+    direct.restoreSsh(ctx);
     const session = startupSession = {};
     const restore = shouldRestoreWorkObservation(event, ctx.sessionManager);
     observedWaits.start(ctx, !profile && restore);

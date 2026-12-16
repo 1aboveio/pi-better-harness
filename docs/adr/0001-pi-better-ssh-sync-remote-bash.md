@@ -6,6 +6,8 @@ Epic #184 gave `pi-better-background-tasks` durable remote *jobs* (spawn/watch/s
 
 accepted and implemented by epic [#213](https://github.com/1aboveio/pi-better-harness/issues/213)
 
+[ADR 0039](0039-managed-ssh-background-tasks.md) lets background jobs and watches use the same authenticated connection while keeping `remote_bash` synchronous.
+
 ## Considered Options
 
 1. **Extend `pi-better-background-tasks` with sync `remote_bash`** — smallest ship path, but mixes "never block the turn" with "wait for this command" and invites agents to misuse spawn for short CLI checks.

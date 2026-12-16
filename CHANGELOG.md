@@ -6,6 +6,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.81.0] - 2026-12-16
+
+- Sign in once with `ssh_session open` and reuse the connection for background jobs and watches. After a disconnect, sign in again and use `bg_task` with `action: "rebind"` to resume observation without repeating the job.
+
+## [pi-better-ssh@0.6.0] - 2026-12-16
+
+- Let Background Tasks use short channels on the owning Pi session's existing SSH connection. Foreground commands remain available during remote builds.
+
+## [pi-better-server@0.18.4] - 2026-12-16
+
+- Update the shared runtime to preserve SSH task recovery information and flag incomplete watch conditions when captured output is truncated.
+
+## [pi-better-subagents@0.47.1] - 2026-12-16
+
+- Use the same Server 0.18.4 runtime as Background Tasks 0.25.0.
+
+## [pi-better-background-tasks@0.25.0] - 2026-12-16
+
+- Pass `ssh.session_id` to spawn or watch over an existing login. Omit `remote.workdir` to use the remote channel's initial directory.
+- Resume a verified remote tmux job after reconnecting. Preserve log offsets and UTF-8 text across reads, and expire disconnected watches locally.
+
 ## [pi-better-harness@0.80.1] - 2026-12-16
 
 - Managed SSH connections and commands now run without Pi confirmation dialogs. The tmux login screen shows the target and an animated `Connecting...` indicator. OpenSSH still handles host keys, passwords and MFA.

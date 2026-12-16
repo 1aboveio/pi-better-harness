@@ -10,7 +10,7 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
 const fixtureKey = "synthetic-menu-password";
 
-it.skipIf(!hasTmux)("opens SSH and runs commands on the same master without Pi confirmation prompts", async () => {
+it.skipIf(!hasTmux)("shares the authenticated master with scoped foreground and background commands", async () => {
   const root = mkdtempSync("/tmp/pi-managed-ssh-");
   const env = {
     HOME: root, LANG: "en_US.UTF-8", TMUX: "", TMUX_TMPDIR: root, TERM: "xterm-256color",
@@ -18,7 +18,10 @@ it.skipIf(!hasTmux)("opens SSH and runs commands on the same master without Pi c
     PI_OFFLINE: "1", PI_FIXTURE_ROOT: root,
   };
   const resultPath = join(root, "result.json");
-  const terminal = (...args: string[]) => execFileSync("tmux", ["-L", "fixture", "-f", "/dev/null", ...args], {
+  const backgroundGate = join(root, "release-background");
+  const forbidden = join(root, "unexpected-background-command");
+  const tmuxConfig = join(root, "fixture-tmux.conf");
+  const terminal = (...args: string[]) => execFileSync("tmux", ["-L", "fixture", "-f", tmuxConfig, ...args], {
     env, encoding: "utf8", timeout: args[0] === "new-session" ? 10_000 : 3000,
   });
   const screen = () => terminal("capture-pane", "-p", "-e", "-t", "pi");
@@ -29,6 +32,7 @@ it.skipIf(!hasTmux)("opens SSH and runs commands on the same master without Pi c
     for (let i = 0; i < 180; i++) {
       latest = screen();
       if (pattern.test(stripVTControlCharacters(latest))) return latest;
+      if (terminal("display-message", "-p", "-t", "pi", "#{pane_dead}").trim() === "1") break;
       await setTimeout(50);
     }
     throw new Error(`Expected ${pattern} in the fixture terminal:\n${latest.replaceAll(fixtureKey, "[fixture input]")}`);
@@ -89,6 +93,7 @@ it.skipIf(!hasTmux)("opens SSH and runs commands on the same master without Pi c
 
   try {
     mkdirSync(env.PI_CODING_AGENT_DIR);
+    writeFileSync(tmuxConfig, "set-option -g remain-on-exit on\n");
     const serial = join(root, "shell-pid");
 
     const diskPid = join(root, "disk-pid");
@@ -117,6 +122,7 @@ if [ "$1" = -F ]; then
   fi
   export FIXTURE_ACCOUNT='buildbot$'
   for command do :; done
+  case "$command" in *private-path-fixture*) printf 'SSH diagnostic: %s\n' "$6" >&2 ;; esac
   exec /bin/sh -c "$command"
 fi
 for target do :; done
@@ -166,10 +172,16 @@ fi
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 20 80 20%% /\n'
 `, { mode: 0o700 });
     const fixtureExtension = join(root, "fixture.ts");
-    writeFileSync(fixtureExtension, `import { writeFileSync } from 'node:fs';
+    writeFileSync(fixtureExtension, `import { readFileSync, writeFileSync } from 'node:fs';
 import sshExtension from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/index.ts"))};
 export default function(pi) {
   const tools = {};
+  let policy;
+  let savedChannel;
+  let savedIdentity;
+  pi.events.on('pi-better-sandbox:policy-request', () => {
+    if (policy) pi.events.emit('pi-better-sandbox:policy', policy);
+  });
 
   // Slash commands run before input handlers. Never send stray test keys to a model.
   pi.on("input", () => ({ action: "handled" }));
@@ -195,6 +207,59 @@ export default function(pi) {
       const scope = foreign === 'workspace' ? { ...ctx, cwd: ctx.cwd + '/foreign' } : foreign === 'session' ? {
         ...ctx, sessionManager: { getSessionId: () => 'foreign-session' },
       } : ctx;
+      const resolve = (cwd = ctx.cwd, ownerSessionId = ctx.sessionManager.getSessionId(), sessionId = input.session_id) => {
+        let channel;
+        pi.events.emit('pi-better-ssh:resolve-background-channel', { cwd, ownerSessionId, sessionId,
+          reply: value => { channel = value; } });
+        return channel;
+      };
+      const rejectWith = promise => promise.then(() => null, error => error.message);
+      if (input.action === 'background') {
+        const scopeResults = [resolve(ctx.cwd + '/other'), resolve(ctx.cwd, 'other-session'),
+          resolve(ctx.cwd, ctx.sessionManager.getSessionId(), 'stale-id')].map(Boolean);
+        const identityCalls = () => readFileSync(${JSON.stringify(join(root, "identity-calls"))}, 'utf8');
+        const previousCalls = identityCalls();
+        const channel = resolve();
+        const identities = await Promise.all(Array.from({ length: 16 }, () => resolve().identity()));
+        const additionalIdentityCalls = identityCalls().slice(previousCalls.length);
+        const [identity] = identities;
+        savedChannel = channel;
+        savedIdentity = identity;
+        const blockedCommand = ${JSON.stringify(`touch '${forbidden}'`)};
+        const wrongIdentity = await rejectWith(channel.run({ ...identity, account: 'wrong-account' }, blockedCommand));
+        policy = { state: 'enabled', background: { state: 'disabled' } };
+        const main = await rejectWith(channel.identity());
+        const deniedResolution = Boolean(resolve());
+        policy = { state: 'disabled', background: { state: 'enabled' } };
+        const background = await rejectWith(channel.run(identity, blockedCommand));
+        policy = undefined;
+
+        const held = Promise.all(Array.from({ length: 4 }, () => channel.run(identity,
+          ${JSON.stringify(`while [ ! -f '${backgroundGate}' ]; do sleep 0.05; done; printf ready`)}, undefined, 5000)));
+        const overflow = await rejectWith(channel.run(identity, blockedCommand));
+        const handoff = await rejectWith(tools.ssh_session.execute('handoff', { action: 'terminal', session_id: input.session_id }, undefined, undefined, ctx));
+        let foreground;
+        try {
+          foreground = await tools.remote_bash.execute('foreground', { session_id: input.session_id, command: 'printf foreground' }, undefined, undefined, ctx);
+        } finally {
+          writeFileSync(${JSON.stringify(backgroundGate)}, '');
+        }
+        const finished = await held;
+        const after = await channel.run(identity, 'printf abcdef; printf failure >&2; exit 7', 4);
+        const timeout = await channel.run(identity, 'exec sleep 10', undefined, 100);
+        const diagnostic = await channel.run(identity, 'printf private-path-fixture');
+        const privateControlPath = readFileSync(${JSON.stringify(join(root, "jump-control"))}, 'utf8').trim();
+        writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ scopeResults, target: channel.target, keys: Object.keys(channel),
+          identities, additionalIdentityCalls, wrongIdentity, main, deniedResolution, background, overflow, handoff,
+          foreground: foreground.details.output, finished: finished.map(r => r.stdout), after, timeout,
+          diagnostic: diagnostic.stderr.includes('SSH diagnostic:'), exposedControlPath: JSON.stringify(diagnostic).includes(privateControlPath) }));
+        return;
+      }
+      if (input.action === 'background-reuse') {
+        const result = await rejectWith(savedChannel.run(savedIdentity, input.command));
+        writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ result, resolved: Boolean(resolve()) }));
+        return;
+      }
       const pending = input.action === 'rows' ? rows() : tools[toolName].execute('fixture', input, undefined, undefined, scope);
       if (attemptReattach) {
         const reattach = await tools.ssh_session.execute('reattach', {action: 'terminal', session_id: input.session_id}, undefined, undefined, scope)
@@ -366,6 +431,20 @@ export default function(pi) {
     const [socket] = sshSockets();
     expect(execFileSync(realTmux, ["-S", socket!, "show-options", "-gv", "status-interval"],
       { env, encoding: "utf8" }).trim()).toBe("0");
+    line(`/fixture-ssh ${JSON.stringify({ action: "background", session_id: jumpId })}`);
+    const background = JSON.parse(await expectResult(/"after":/));
+    expect(background).toMatchObject({
+      target: "buildbot$@jump-target.example", scopeResults: [false, false, false], deniedResolution: false,
+      additionalIdentityCalls: "identity\n",
+      wrongIdentity: expect.stringMatching(/expected SSH target/i), main: expect.stringMatching(/Main confinement/),
+      background: expect.stringMatching(/Background tasks confinement/), overflow: expect.stringMatching(/no free background channels/),
+      handoff: expect.stringMatching(/busy with background operations/), foreground: "foreground",
+      finished: ["ready", "ready", "ready", "ready"], after: { exitCode: 7, stdout: "cdef", stderr: "lure" },
+      timeout: { timedOut: true }, diagnostic: true, exposedControlPath: false,
+    });
+    expect(background.keys.sort()).toEqual(["identity", "run", "target"]);
+    expect(background.identities).toEqual(Array.from({ length: 16 }, () => ({ hostname: "selected.example", account: "buildbot$" })));
+    expect(existsSync(forbidden)).toBe(false);
     const run = (command: string, extra = {}) => line(`/fixture-ssh ${JSON.stringify({
       toolName: "remote_bash", session_id: jumpId, command, ...extra,
     })}`);
@@ -401,14 +480,17 @@ export default function(pi) {
     expect(readFileSync(join(root, "jump-logins"), "utf8")).toBe("login\n");
     expect(readFileSync(join(root, "control-checks"), "utf8")).toBe("check\ncheck\n");
     writeFileSync(changedAccount, "");
-    run("touch wrong-account");
-    await expectResult(/SSH outcome unknown. The command was not retried/);
+    const reuse = () => line(`/fixture-ssh ${JSON.stringify({ action: "background-reuse", session_id: jumpId, command: "touch wrong-account" })}`);
+    reuse();
+    expect(JSON.parse(await expectResult(/SSH outcome unknown. The command was not retried/)).resolved).toBe(false);
     expect(existsSync(join(root, "wrong-account"))).toBe(false);
     await expect.poll(() => sshSockets().length).toBe(0);
     rmSync(changedAccount);
 
     run("true");
     await expectResult(/managed SSH connection is not connected/);
+    reuse();
+    expect(JSON.parse(await expectResult(/managed SSH connection is not connected/)).resolved).toBe(false);
     expect(readFileSync(join(root, "jump-logins"), "utf8")).toBe("login\n");
 
     writeFileSync(join(root, "slow-attach"), "");

@@ -51,7 +51,8 @@ export function collectBackgroundTaskGoalActivity(
   };
 }
 
-export function registerBackgroundTasksGoalProvider(pi: ExtensionAPI, directActivity?: () => BackgroundTaskMeta[] | undefined): void {
+export function registerBackgroundTasksGoalProvider(pi: ExtensionAPI, directActivity?: () => BackgroundTaskMeta[] | undefined,
+  ssh?: Pick<import("./direct-frontend.js").DirectBackgroundFrontend, "records" | "onSshChange">): void {
   const emitProvider = (): void => {
     pi.events?.emit(GOAL_REGISTER_PROVIDER_EVENT, {
       id: "background-tasks",
@@ -66,6 +67,7 @@ export function registerBackgroundTasksGoalProvider(pi: ExtensionAPI, directActi
         if (snapshot.status !== "ready") throw new Error(snapshot.reason ?? "Background activity is unverified");
         const durable = snapshot.rows.filter((row: any) => row.meta.durable).map((row: any) => row.meta);
         const legacy = snapshot.rows.filter((row: any) => !row.meta.durable).map((row: any) => row.meta);
+        if (ssh) for (const meta of ssh.records()) if (meta.remote?.managed) legacy.push(meta);
         const activity = collectBackgroundTaskGoalActivity(legacy, ctx, Date.now(), durable);
         const deadlines = [activity.nextDeadline, snapshot.nextDeadline].filter((value): value is number => typeof value === "number" && value > Date.now());
         return { ...activity, nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
@@ -74,6 +76,7 @@ export function registerBackgroundTasksGoalProvider(pi: ExtensionAPI, directActi
       // never writes a mutable legacy registry meta.
       onActivityChanged: (notify: () => void, ctx?: ExtensionContext) => {
         const offRuntime = onBackgroundObservation(pi, notify);
+        const offSsh = ssh?.onSshChange(notify);
         const offMeta = onMetaChanged(meta => {
           if (ctx && meta && !belongsToGoalActivitySession(meta, ctx)) return;
           notify();
@@ -85,6 +88,7 @@ export function registerBackgroundTasksGoalProvider(pi: ExtensionAPI, directActi
         });
         return () => {
           offRuntime();
+          offSsh?.();
           offMeta();
           offDurable?.();
         };
