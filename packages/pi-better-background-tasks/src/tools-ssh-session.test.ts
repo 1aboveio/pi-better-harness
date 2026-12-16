@@ -6,7 +6,8 @@ import { BACKGROUND_ADAPTER_REQUEST, BACKGROUND_ADAPTER_VERSION } from "./adapte
 import { logPathFor, writeMeta } from "./registry.js";
 import type { BackgroundTaskRuntime } from "./runtime.js";
 import { FOREGROUND_SANDBOX_POLICY_CHANNEL, FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL } from "./sandbox.js";
-import { registerTools } from "./tools.js";
+import { backgroundWireSchema, registerTools } from "./tools.js";
+import { backgroundParametersDigest } from "./managed-authority.js";
 import type { BackgroundTaskMeta } from "./types.js";
 
 const ssh = { session_id: "login-7" };
@@ -47,7 +48,7 @@ function harness({ supported = true, sessionId = origin.sessionId, cwd = origin.
     const args = validate ? validateToolArguments(tool, { id: "call", type: "toolCall", name, arguments: input }) : input;
     return tool.execute("call", args, undefined, undefined, ctx);
   }
-  return { pi, ctx, events, call, spawnTask, startWatchTask, awaitFirstWatchCheck, rebindTask, stopTask };
+  return { pi, ctx, events, tools, call, spawnTask, startWatchTask, awaitFirstWatchCheck, rebindTask, stopTask };
 }
 
 it.each([
@@ -72,6 +73,20 @@ it.each([
   if (watch) {
     expect(awaitFirstWatchCheck).toHaveBeenCalledWith("bg_fixture", expect.any(Number), undefined);
     expect(result.content[0]).toMatchObject({ text: expect.stringContaining("connection ready") });
+  }
+});
+
+it("keeps the published Server request schema for every foreground SSH entry", () => {
+  const { tools } = harness();
+  const server = new Map<string, object>();
+  registerTools({ events: new EventEmitter(), on() {}, registerTool(tool: { name: string; parameters: object }) {
+    server.set(tool.name, tool.parameters);
+  } } as unknown as ExtensionAPI);
+  for (const name of ["bg_task_spawn", "bg_task_watch", "bg_task_spawn_batch", "bg_task"]) {
+    const parameters = tools.get(name)!.parameters;
+    expect(JSON.stringify(parameters)).toContain("session_id");
+    expect(JSON.stringify(server.get(name))).not.toContain("session_id");
+    expect(backgroundParametersDigest(backgroundWireSchema(parameters))).toBe(backgroundParametersDigest(server.get(name)));
   }
 });
 

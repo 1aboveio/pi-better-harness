@@ -368,7 +368,7 @@ function publishedParameters(name: string, parameters: object) {
     case "bg_task": return Type.Object({ ...ActionParams.properties, ssh,
       action: Type.Union(ActionParams.properties.action.anyOf.filter(item => item.const !== "rebind")) });
     case "bg_task_spawn_batch": return Type.Object({ ...BatchParams.properties,
-      shared: { ...BatchParams.properties.shared, properties: { ...BatchSharedParams.properties, ssh } },
+      shared: Type.Optional({ ...BatchSharedParams, properties: { ...BatchSharedParams.properties, ssh } }),
       jobs: { ...BatchParams.properties.jobs, items: { ...BatchJobParams, properties: { ...BatchJobParams.properties, ssh } } },
     });
     default: return parameters;
