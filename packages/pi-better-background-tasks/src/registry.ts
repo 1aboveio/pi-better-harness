@@ -14,6 +14,18 @@ const metaCache = new Map<string, BackgroundTaskMeta>();
 const indexIdsCache = new Map<string, { ids: Set<string>; signature: string }>();
 const initializedIndexes = new Set<string>();
 const metaChangedListeners = new Set<(meta?: BackgroundTaskMeta) => void>();
+const sshListeners = new Map<string, Set<(meta: BackgroundTaskMeta) => void>>();
+
+/** Managed SSH storage is private to a foreground owner, including across reloads. */
+export function onSshMetaChanged(storage: string, listener: (meta: BackgroundTaskMeta) => void) {
+  const listeners = sshListeners.get(storage) ?? new Set();
+  sshListeners.set(storage, listeners);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size && sshListeners.get(storage) === listeners) sshListeners.delete(storage);
+  };
+}
 const registryIo = { fullDirectoryReads: 0, indexDirectoryReads: 0, metadataFileReads: 0, terminalMetadataFileReads: 0, indexRevisionChecks: 0 };
 
 export const directRegistry = new AsyncLocalStorage<string>();
@@ -86,12 +98,23 @@ export function ensureTaskDir(id: string): void {
   mkdirSync(taskDir(id), { recursive: true });
 }
 
+// A killed foreground must leave either the rollback point or the committed remote offset intact.
+export function checkpointSshMeta(meta: BackgroundTaskMeta): void {
+  const path = metaPathFor(meta.id);
+  const pending = `${path}.${process.pid}.tmp`;
+  writeFileSync(pending, JSON.stringify(meta, null, 2), { mode: 0o600 });
+  renameSync(pending, path);
+  metaCache.delete(meta.id);
+}
+
 export function writeMeta(meta: BackgroundTaskMeta): void {
   ensureTaskDir(meta.id);
-  writeFileSync(metaPathFor(meta.id), JSON.stringify(meta, null, 2));
+  if (meta.remote?.managed) checkpointSshMeta(meta);
+  else writeFileSync(metaPathFor(meta.id), JSON.stringify(meta, null, 2));
   metaCache.set(meta.id, meta);
   indexMeta(meta);
-  for (const listener of metaChangedListeners) {
+  const storage = meta.remote?.managed && directRegistry.getStore();
+  for (const listener of storage ? sshListeners.get(storage) ?? [] : metaChangedListeners) {
     try { listener(meta); } catch { /* best effort */ }
   }
 }

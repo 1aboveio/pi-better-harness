@@ -123,7 +123,7 @@ const provider: BackgroundWorkProvider = {
     ...(managed ? managed.rows() : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
     ...directMetas(now).map(meta => ({
       ...rowFromMeta(meta, now, false),
-      secondary: direct?.decision(meta.id)?.fallback ? "Direct (Auto fallback)" : "Direct",
+      secondary: meta.remote?.managed ? (meta.remote.managed.disconnected ? "SSH disconnected" : "SSH") : direct?.decision(meta.id)?.fallback ? "Direct (Auto fallback)" : "Direct",
     })),
     ...durableRows(visibleDurableTasks(now), now),
   ],
@@ -131,10 +131,10 @@ const provider: BackgroundWorkProvider = {
   detail: (id, now, options) => {
     if (direct && isDirectTaskId(id)) {
       if (!direct.owns(id)) return null;
-      const detail = direct.read(() => detailFromMeta(readMeta(id), now, options));
+      const detail = direct.read(() => detailFromMeta(readMeta(id), now, options), id);
       if (!detail) return null;
       detail.metadata?.push(
-        { label: "backend", value: "Direct (live foreground)" },
+        { label: "backend", value: direct.ownsSsh(id) ? "Managed SSH" : "Direct (live foreground)" },
         { label: "owner", value: activeNavigatorOrigin?.sessionId ?? "unknown" },
         { label: "capabilities", value: "Live callbacks and local evidence" },
       );
@@ -149,14 +149,14 @@ const provider: BackgroundWorkProvider = {
   armCloseLabel: (row) => row.status === "running" || row.status === "starting" ? "x again to stop" : "x again to dismiss",
   close: (id) => {
     if (direct && isDirectTaskId(id)) {
-      const meta = direct.owns(id) ? direct.read(() => readMeta(id)) : undefined;
+      const meta = direct.owns(id) ? direct.read(() => readMeta(id), id) : undefined;
       if (!meta) return { action: "missing", providerId: "background-tasks", id };
       if (meta.status === "running") {
-        const pending = direct.read(() => direct.runtime.stopTask(piRef!, id));
+        const pending = direct.read(() => direct.runtime.stopTask(piRef!, id), id);
         void pending?.catch(error => navigatorContext?.ui.notify(String(error), "error"));
         return { action: "requested", providerId: "background-tasks", id };
       }
-      direct.read(() => writeMeta({ ...meta, dismissedAt: Date.now() }));
+      direct.read(() => writeMeta({ ...meta, dismissedAt: Date.now() }), id);
       return { action: "dismissed", providerId: "background-tasks", id };
     }
     if (durableTask(id)?.readOnly) return {action: "not-closable", providerId: "background-tasks", id};
@@ -190,6 +190,7 @@ const provider: BackgroundWorkProvider = {
   },
   onVisibleChanged: (notify) => {
     const offMeta = onMetaChanged(notify);
+    const offSsh = direct?.onSshChange(notify);
     const offDurable = getObservedWaitHost(piRef)?.onDurableTaskChange((change) => {
       const active = activeNavigatorOrigin;
       if (!active || change.workspace !== active.cwd || change.sessionId !== active.sessionId) return;
@@ -197,6 +198,7 @@ const provider: BackgroundWorkProvider = {
     });
     return () => {
       offMeta();
+      offSsh?.();
       offDurable?.();
     };
   },

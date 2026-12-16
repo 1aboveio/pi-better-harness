@@ -4,9 +4,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import type { CommandSpec } from "./shared-ssh-core/index.js";
+import { createProcessRemoteRunner } from "./process-runner.js";
+import type { CommandResult, CommandSpec } from "./shared-ssh-core/index.js";
 
 const exec = promisify(execFile);
+const backgroundRunner = createProcessRemoteRunner({ retainFullOutput: false });
+const BACKGROUND_CHANNEL_TIMEOUT_MS = 30_000;
 const config = `set-option -g history-limit 0
 set-option -g status 3
 set-option -g status-interval 0
@@ -25,6 +28,8 @@ export interface ManagedTerminal {
   readIdentity(signal?: AbortSignal): Promise<string>;
   readDisk(identity: SshIdentity, signal?: AbortSignal): Promise<string>;
   commandSpec(identity: SshIdentity, command: string): CommandSpec;
+  runBackground(identity: SshIdentity, command: string, maxBufferBytes: number | undefined,
+    timeoutMs: number | undefined, signal: AbortSignal): Promise<CommandResult>;
   close(): Promise<void>;
 }
 
@@ -101,6 +106,11 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     if (closing) throw new Error("The SSH terminal is unavailable.");
     return ["-F", "/dev/null", "-n", "-T", "-S", control, "-o", "ControlMaster=no",
       "-o", "ProxyCommand=false", "--", host, command];
+  }
+
+  function commandSpec(identity: SshIdentity, command: string): CommandSpec {
+    const guarded = `${verifyTarget(identity)} || exit 255; ${command}`;
+    return { argv: ["ssh", ...channelArgs(guarded)], shell: false, cwd, env };
   }
 
   async function readDirect(command: string, signal?: AbortSignal): Promise<string> {
@@ -212,9 +222,13 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     readDisk(identity, signal) {
       return readDirect(`${verifyTarget(identity)} && LC_ALL=C df -Pk /`, signal);
     },
-    commandSpec(identity, command) {
-      const guarded = `${verifyTarget(identity)} || exit 255; ${command}`;
-      return { argv: ["ssh", ...channelArgs(guarded)], shell: false, cwd, env };
+    commandSpec,
+    async runBackground(identity, command, maxBufferBytes, timeoutMs, signal) {
+      const result = await backgroundRunner.runOnce(commandSpec(identity, command), maxBufferBytes,
+        timeoutMs ?? BACKGROUND_CHANNEL_TIMEOUT_MS, signal);
+      // OpenSSH diagnostics can include its local control path.
+      return { ...result, stdout: result.stdout.replaceAll(directory, "[private SSH directory]"),
+        stderr: result.stderr.replaceAll(directory, "[private SSH directory]") };
     },
     close,
   };

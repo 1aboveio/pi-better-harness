@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { RunManagedCommand } from "./remote-bash.js";
 import { Type } from "typebox";
 import { startManagedTerminal, type ManagedTerminal, type SshIdentity } from "./managed-terminal.js";
+import type { RunManagedCommand } from "./remote-bash.js";
+import type { CommandResult } from "./shared-ssh-core/index.js";
 
 const PROVIDER_ID = "managed-ssh";
 const REGISTER_PROVIDER = "pi-better-background-tasks:register-session-provider";
 const CHECK_PERMISSION = "pi-better-ssh:check-managed-terminal";
+const RESOLVE_BACKGROUND_CHANNEL = "pi-better-ssh:resolve-background-channel";
+const SANDBOX_POLICY = "pi-better-sandbox:policy";
+const REQUEST_SANDBOX_POLICY = "pi-better-sandbox:policy-request";
 const TARGET = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:\$?@[a-zA-Z0-9][a-zA-Z0-9_.:-]*)?$/;
 const MAX_CONNECTIONS = 16;
+const MAX_BACKGROUND_CHANNELS = 4;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const MENU_LIMIT = "Shared menus are unsupported. Use a target SSH alias with ProxyJump in SSH config.";
 const Parameters = Type.Object({
   action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("terminal"), Type.Literal("disconnect")]),
@@ -25,13 +31,41 @@ type Connection = {
   diagnosticTargetConfirmed?: boolean;
   state: "waiting for login" | "connected" | "disconnecting" | "closed";
   busy: boolean;
+  handingOff: boolean;
+  backgroundChannels: number;
+  backgroundIdentity?: Promise<SshIdentity>;
+  backgroundLifetime: AbortController;
   terminal?: ManagedTerminal;
 };
 
+export interface ManagedSshBackgroundChannel {
+  readonly target: string;
+  identity(): Promise<SshIdentity>;
+  run(expected: SshIdentity, command: string, maxBufferBytes?: number, timeoutMs?: number): Promise<CommandResult>;
+}
+
+interface ResolveBackgroundChannelRequest {
+  cwd: string;
+  ownerSessionId: string;
+  sessionId: string;
+  reply(channel: ManagedSshBackgroundChannel): void;
+}
+
+const scopeKey = (cwd: string, sessionId: string) => JSON.stringify([cwd, sessionId]);
+
+function sameIdentity(a: SshIdentity, b: SshIdentity) {
+  return a.hostname === b.hostname && a.account === b.account;
+}
+
+function isUnconfined(policy: unknown) {
+  if (!policy || typeof policy !== "object") return false;
+  const { state, permissions } = policy as { state?: unknown; permissions?: { enabled?: unknown } };
+  return (state === "disabled" || state === "inactive") && (permissions === undefined || permissions?.enabled === false);
+}
 
 function identityFrom(hostname: string | undefined, account: string | undefined): SshIdentity {
-  if (!hostname || !/^[a-zA-Z0-9_.-]{1,253}$/.test(hostname) ||
-      !account || account.length > 128 || !/^[a-zA-Z0-9_.@\\-]+\$?$/.test(account)) {
+  if (typeof hostname !== "string" || !/^[a-zA-Z0-9_.-]{1,253}$/.test(hostname) ||
+      typeof account !== "string" || account.length > 128 || !/^[a-zA-Z0-9_.@\\-]+\$?$/.test(account)) {
     throw new Error("The selected shell did not return a valid host and effective account.");
   }
   return { hostname, account };
@@ -40,7 +74,7 @@ function identityFrom(hostname: string | undefined, account: string | undefined)
 export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(process.stdin.isTTY && process.stdout.isTTY)) {
   // Pi scopes this extension instance to its session lifecycle. Keep ownership
   // explicit even when the same module is cached across foreground sessions.
-  const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.cwd, ctx.sessionManager.getSessionId()]);
+  const scopeOf = (ctx: ExtensionContext) => scopeKey(ctx.cwd, ctx.sessionManager.getSessionId());
   const owners = new Map<string, ReturnType<typeof createOwner>>();
 
   let interacting = false;
@@ -61,7 +95,25 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     pi.events?.emit(CHECK_PERMISSION, { reply: (reason: string | undefined) => { denied ??= reason; } });
     if (denied) throw new Error(denied);
   }
-  function createOwner(ctx: ExtensionContext) {
+
+  function checkBackgroundPermission() {
+    if (!pi.events) return;
+    let published = false;
+    let denied: string | undefined;
+    const stop = pi.events.on(SANDBOX_POLICY, policy => {
+      published = true;
+      if (!isUnconfined(policy)) denied ??= "Sandbox: managed SSH requires Main confinement Off.";
+      if (policy && typeof policy === "object" && "background" in policy && !isUnconfined(policy.background)) {
+        denied ??= "Sandbox: managed SSH requires Background tasks confinement Off.";
+      }
+    });
+    try { pi.events.emit(REQUEST_SANDBOX_POLICY, undefined); }
+    finally { stop(); }
+    if (denied) throw new Error(denied);
+    if (!published) checkPermission();
+  }
+
+  function createOwner(ctx: ExtensionContext, scope: string) {
     const connections = new Map<string, Connection>();
     let notify: (() => void) | undefined;
     let disposed = false;
@@ -81,6 +133,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     async function disconnect(connection: Connection) {
       if (connection.state === "closed") return;
       setState(connection, "disconnecting");
+      connection.backgroundLifetime.abort();
       await connection.terminal?.close();
       setState(connection, "closed");
     }
@@ -127,6 +180,15 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
       finally { connection.busy = false; }
     }
 
+    async function handoff<T>(connection: Connection, action: () => Promise<T>): Promise<T> {
+      return use(connection, async () => {
+        if (connection.backgroundChannels) throw new Error("The managed SSH connection is busy with background operations.");
+        connection.handingOff = true;
+        try { return await action(); }
+        finally { connection.handingOff = false; }
+      });
+    }
+
     async function closeOnFailure<T>(connection: Connection, action: () => Promise<T>): Promise<T> {
       try { return await action(); }
       catch (error) {
@@ -139,13 +201,56 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
       if (disposed || connection.state !== "connected") throw new Error("The managed SSH connection is not connected.");
     }
 
+    function requireBackgroundConnection(connection: Connection) {
+      requireConnected(connection);
+      if (scopeOf(ctx) !== scope) throw new Error("No managed SSH connection with that ID belongs to this Pi session.");
+      if (connection.handingOff) throw new Error("The managed SSH terminal is in use.");
+    }
+
+    function admitBackground(connection: Connection) {
+      requireBackgroundConnection(connection);
+      checkBackgroundPermission();
+      requireBackgroundConnection(connection);
+    }
+
+    async function useBackground<T>(connection: Connection, action: () => Promise<T>): Promise<T> {
+      if (connection.backgroundChannels >= MAX_BACKGROUND_CHANNELS) {
+        throw new Error("The managed SSH connection has no free background channels. Try again later.");
+      }
+      connection.backgroundChannels++;
+      try { return await action(); }
+      finally { connection.backgroundChannels--; }
+    }
+
+    async function backgroundIdentity(connection: Connection) {
+      admitBackground(connection);
+      // Concurrent callers can share a fresh read only within this connection.
+      const pending = connection.backgroundIdentity ??= useBackground(connection, () => closeOnFailure(connection, async () => {
+        const identity = await readIdentity(connection, connection.backgroundLifetime.signal);
+        requireBackgroundConnection(connection);
+        if (connection.identity && !sameIdentity(connection.identity, identity)) throw new Error("The SSH target changed.");
+        if (!connection.identity) {
+          connection.identity = identity;
+          notify?.();
+        }
+        return identity;
+      }));
+      try {
+        const identity = await pending;
+        requireBackgroundConnection(connection);
+        return { ...identity };
+      } finally {
+        if (connection.backgroundIdentity === pending) connection.backgroundIdentity = undefined;
+      }
+    }
+
     function target(connection: Connection) {
       const { identity, host } = connection;
       return identity ? `${identity.account}@${identity.hostname}` : host;
     }
 
     async function view(connection: Connection) {
-      await use(connection, async () => {
+      await handoff(connection, async () => {
         requireConnected(connection);
         checkPermission();
         await attach(connection, ctx, "view");
@@ -153,7 +258,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     }
 
     async function reopen(connection: Connection, context: ExtensionContext, signal?: AbortSignal) {
-      return use(connection, async () => {
+      return handoff(connection, async () => {
         requireConnected(connection);
         if (!await approved(context, "Open SSH terminal",
           `Open the interactive terminal for ${target(connection)}? Typed commands will go to this host.`, signal)) {
@@ -178,7 +283,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         if (action !== "command") await approveRead("the hostname and login account");
         const identity = await closeOnFailure(connection, () => readIdentity(connection, signal));
         requireConnected(connection);
-        if (connection.identity && (identity.hostname !== connection.identity.hostname || identity.account !== connection.identity.account)) {
+        if (connection.identity && !sameIdentity(connection.identity, identity)) {
           await disconnect(connection);
           throw new Error("The SSH target changed.");
         }
@@ -188,12 +293,17 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
             throw new Error("SSH target declined.");
           }
           requireConnected(connection);
+          if (connection.identity && !sameIdentity(connection.identity, identity)) {
+            await disconnect(connection);
+            throw new Error("The SSH target changed.");
+          }
           connection.diagnosticTargetConfirmed = true;
         }
         if (!connection.identity) {
           connection.identity = identity;
           notify?.();
         }
+        return { identity, approveRead };
       }
       return { identity: connection.identity, approveRead };
     }
@@ -258,6 +368,40 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     pi.events?.emit(REGISTER_PROVIDER, { ctx, provider, registered: (dispose: () => void) => { unregister = dispose; } });
 
     return {
+      resolveBackgroundChannel(id: string): ManagedSshBackgroundChannel | undefined {
+        const connection = connections.get(id);
+        if (!connection) return;
+        try { admitBackground(connection); }
+        catch { return; }
+        return Object.freeze<ManagedSshBackgroundChannel>({
+          target: connection.host,
+          identity: () => backgroundIdentity(connection),
+          async run(expected, command, maxBufferBytes, timeoutMs) {
+            admitBackground(connection);
+            const identity = identityFrom(expected?.hostname, expected?.account);
+            if (connection.identity && !sameIdentity(connection.identity, identity)) {
+              throw new Error("The expected SSH target does not match this connection.");
+            }
+            if (maxBufferBytes !== undefined && (!Number.isSafeInteger(maxBufferBytes) || maxBufferBytes <= 0)) {
+              throw new Error("SSH maxBufferBytes must be a positive integer.");
+            }
+            if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS)) {
+              throw new Error(`SSH timeoutMs must be positive and at most ${MAX_TIMEOUT_MS}.`);
+            }
+            return useBackground(connection, () => closeOnFailure(connection, async () => {
+              const result = await connection.terminal!.runBackground(identity, command, maxBufferBytes,
+                timeoutMs, connection.backgroundLifetime.signal).catch(() => {
+                throw new Error("SSH outcome unknown. The command was not retried.");
+              });
+              if (connection.state !== "connected" || (!result.timedOut && (result.exitCode === null || result.exitCode === 255))) {
+                throw new Error("SSH outcome unknown. The command was not retried.");
+              }
+              requireBackgroundConnection(connection);
+              return result;
+            }));
+          },
+        });
+      },
       async open(context: ExtensionContext, host: string, signal?: AbortSignal) {
         if (!TARGET.test(host) || host.length > 253) {
           throw new Error("Use an SSH Host alias or user@host for the target.");
@@ -266,7 +410,10 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         signal?.throwIfAborted();
         if (disposed) throw new Error("SSH login cancelled.");
         checkPermission();
-        const connection: Connection = { id: randomUUID(), started: Date.now(), host, state: "waiting for login", busy: true };
+        const connection: Connection = {
+          id: randomUUID(), started: Date.now(), host, state: "waiting for login", busy: true, handingOff: false,
+          backgroundChannels: 0, backgroundLifetime: new AbortController(),
+        };
         connections.set(connection.id, connection);
         notify?.();
         try {
@@ -340,10 +487,26 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     };
   }
 
+  let stopResolving: (() => void) | undefined;
+  function listenForBackgroundChannels() {
+    stopResolving ??= pi.events?.on(RESOLVE_BACKGROUND_CHANNEL, event => {
+      if (!event || typeof event !== "object") return;
+      const { cwd, ownerSessionId, sessionId, reply } = event as Partial<ResolveBackgroundChannelRequest>;
+      if (typeof cwd !== "string" || typeof ownerSessionId !== "string" || typeof sessionId !== "string" || typeof reply !== "function") return;
+      const channel = owners.get(scopeKey(cwd, ownerSessionId))?.resolveBackgroundChannel(sessionId);
+      if (channel) reply(channel);
+    });
+  }
+  listenForBackgroundChannels();
+
   pi.on("session_shutdown", async (_event, ctx) => {
     const key = scopeOf(ctx);
     const owner = owners.get(key);
     owners.delete(key);
+    if (!owners.size) {
+      stopResolving?.();
+      stopResolving = undefined;
+    }
     await owner?.dispose();
   });
 
@@ -367,7 +530,11 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         let owner = owners.get(scope);
         if (params.action === "open") {
           if (!params.host || params.session_id !== undefined) throw new Error("Opening SSH requires a host and no session ID.");
-          if (!owner) { owner = createOwner(ctx); owners.set(scope, owner); }
+          if (!owner) {
+            owner = createOwner(ctx, scope);
+            owners.set(scope, owner);
+            listenForBackgroundChannels();
+          }
           const connection = await owner.open(ctx, params.host, signal);
         const connected = `SSH connected to ${connection.host}. Session ID ${connection.id}.\nFor requested commands, use remote_bash with {"session_id":"${connection.id}","command":"..."}.`;
           return reply(connected, connection.id);

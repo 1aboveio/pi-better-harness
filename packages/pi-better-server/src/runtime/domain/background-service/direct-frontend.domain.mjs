@@ -1,11 +1,12 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/direct-frontend.ts. Do not edit directly.
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { directRegistry, onMetaChanged } from "./registry.domain.mjs";
+import { directRegistry, listMetasForOrigin, onMetaChanged, onSshMetaChanged } from "./registry.domain.mjs";
 import { isPrivateRuntimePath } from "./shared-windows-native.mjs";
 import { createBackgroundTaskRuntime } from "./runtime.domain.mjs";
 import { isTerminalStatus } from "./types.domain.mjs";
@@ -29,6 +30,9 @@ function loadPersistedPolicyReader(load = (url) => import(url)) {
 }
 export function createDirectBackgroundFrontend(pi, observeTask, load) {
     let directory;
+    let sshDirectory;
+    let offSsh;
+    const sshObservers = new Set();
     let sessionId;
     let workspace;
     let observationWorkspace;
@@ -40,7 +44,8 @@ export function createDirectBackgroundFrontend(pi, observeTask, load) {
     const decisions = new Map();
     const authorize = new AsyncLocalStorage();
     const offMeta = onMetaChanged(meta => {
-        if (!meta || !directory || directRegistry.getStore() !== directory)
+        const storage = directRegistry.getStore();
+        if (!meta || !storage || (storage !== directory && storage !== sshDirectory))
             return;
         records.set(meta.id, meta);
         if (observeTask && workspace && sessionId && !meta.ssh && !meta.remote) {
@@ -109,6 +114,32 @@ export function createDirectBackgroundFrontend(pi, observeTask, load) {
         }
         return directory;
     }
+    function sshStorage(context, create) {
+        const owner = context.sessionManager.getSessionId();
+        if (!owner || closed)
+            return;
+        const key = createHash("sha256").update(JSON.stringify([context.cwd, owner])).digest("hex");
+        const path = join(getAgentDir(), `background-ssh-${key}`);
+        if (!create && !existsSync(path))
+            return;
+        open(context);
+        if (!sshDirectory) {
+            if (create)
+                mkdirSync(path, { recursive: true, mode: 0o700 });
+            privateDirectory(path);
+            sshDirectory = path;
+            offSsh = onSshMetaChanged(path, meta => {
+                records.set(meta.id, meta);
+                for (const notify of sshObservers) {
+                    try {
+                        notify();
+                    }
+                    catch { }
+                }
+            });
+        }
+        return sshDirectory;
+    }
     function cleanupWarning(meta) {
         if (meta.stopError)
             return meta.stopError;
@@ -117,6 +148,26 @@ export function createDirectBackgroundFrontend(pi, observeTask, load) {
     }
     return {
         runtime,
+        onSshChange(notify) {
+            sshObservers.add(notify);
+            return () => { sshObservers.delete(notify); };
+        },
+        restoreSsh(context) {
+            const storage = sshStorage(context, false);
+            if (!storage)
+                return;
+            const origin = { cwd: context.cwd, sessionId: context.sessionManager.getSessionId() };
+            directRegistry.run(storage, () => {
+                for (const meta of listMetasForOrigin(origin)) {
+                    if (!meta.remote?.managed)
+                        continue;
+                    records.set(meta.id, meta);
+                    if (meta.status === "running" || (meta.callback !== false && !meta.callbackSentAt && !meta.callbackSuppressedAt)) {
+                        runtime.resumeRunningTask(pi, meta, () => closed ? undefined : origin);
+                    }
+                }
+            });
+        },
         async preflight(context, signal, fallback = false) {
             signal?.throwIfAborted();
             if (fallback) {
@@ -144,10 +195,17 @@ export function createDirectBackgroundFrontend(pi, observeTask, load) {
         },
         noteParentContext(context) { if (!closed)
             liveContext = context; },
-        run(context, work, check) {
-            return directRegistry.run(open(context), () => authorize.run(check, work));
+        run(context, work, check, managedSsh = false) {
+            const storage = managedSsh ? sshStorage(context, true) : open(context);
+            if (!storage)
+                throw new Error("Managed SSH requires a live Pi session");
+            return directRegistry.run(storage, () => authorize.run(check, work));
         },
-        read(work) { return directory && !closed ? directRegistry.run(directory, work) : undefined; },
+        read(work, id) {
+            const storage = id && records.get(id)?.remote?.managed ? sshDirectory : directory;
+            return storage && !closed ? directRegistry.run(storage, work) : undefined;
+        },
+        ownsSsh(id) { return !closed && !!records.get(id)?.remote?.managed; },
         owns(id) { return !closed && records.has(id); },
         isLocal(id) {
             const meta = records.get(id);
@@ -162,6 +220,8 @@ export function createDirectBackgroundFrontend(pi, observeTask, load) {
         close(context) {
             return closing ??= (async () => {
                 closed = true;
+                offSsh?.();
+                sshObservers.clear();
                 runtime.suspendScheduledWork();
                 if (!directory) {
                     offMeta();
@@ -171,6 +231,8 @@ export function createDirectBackgroundFrontend(pi, observeTask, load) {
                 const active = [];
                 const errors = [];
                 for (const meta of records.values()) {
+                    if (meta.remote?.managed)
+                        continue;
                     if (!isTerminalStatus(meta.status))
                         active.push(meta);
                     else {

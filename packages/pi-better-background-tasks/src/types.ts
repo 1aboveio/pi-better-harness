@@ -81,6 +81,15 @@ export interface RemoteTaskParams {
 }
 
 export interface ResolvedRemoteTaskMetadata {
+  managed?: {
+    executionId: string;
+    identity?: { hostname: string; account: string };
+    startSubmitted?: boolean;
+    /** Local file length before an uncommitted remote log import. */
+    pendingLogStart?: number;
+    disconnected?: boolean;
+    pendingStop?: "cancelled" | "timed_out";
+  };
   command: string;
   session?: "tmux" | "direct";
   installTmux?: boolean;

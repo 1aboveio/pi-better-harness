@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readTaskIntent } from "./failures.domain.mjs";
 import { validateCommandSpec } from "./process.domain.mjs";
 import { resolveSshCommand } from "./shared-ssh-core/index.domain.mjs";
+import { resolveManagedChannel } from "./managed-ssh.domain.mjs";
 import { spawnTask } from "./runtime.domain.mjs";
 function mergeJob(shared, job) {
     return { ...shared, ...Object.fromEntries(Object.entries(job).filter(([, value]) => value !== undefined)) };
@@ -31,7 +32,12 @@ export function spawnTaskBatch(pi, params, defaultCwd, callbackOrigin, getActive
                 ssh: merged.ssh,
                 remote: merged.remote,
             });
-            if (merged.ssh) {
+            if (merged.ssh && "session_id" in merged.ssh) {
+                if (!merged.command?.trim() || merged.remote?.session === "direct")
+                    throw new Error("Managed SSH jobs require a command and remote tmux.");
+                resolveManagedChannel(pi, callbackOrigin, merged.ssh);
+            }
+            else if (merged.ssh) {
                 resolveSshCommand({ command: merged.command, cwd: merged.cwd ?? defaultCwd, env: merged.env, ssh: merged.ssh });
             }
             else {

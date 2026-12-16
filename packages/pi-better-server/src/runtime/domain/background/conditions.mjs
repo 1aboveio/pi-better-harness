@@ -5,6 +5,18 @@ export function validateCondition(condition) {
     return undefined;
 }
 export function evaluateCondition(condition, result) {
+    if (condition.type !== "exit_code") {
+        const stream = condition.type === "stderr_contains" ? "stderr" : "stdout";
+        const lost = stream === "stderr" ? result.stderrDiscardedBytes : result.stdoutDiscardedBytes;
+        const unknownLoss = result.captureTruncated && !result.stdoutDiscardedBytes && !result.stderrDiscardedBytes;
+        // A retained match proves presence. A missing prefix makes absence and JSON parsing uncertain.
+        if (lost || unknownLoss) {
+            if ((condition.type === "stdout_contains" || condition.type === "stderr_contains") && result[stream].includes(condition.value)) {
+                return { matched: true };
+            }
+            return { matched: false, error: `${stream} capture truncated; cannot evaluate ${condition.type}` };
+        }
+    }
     switch (condition.type) {
         case "exit_code":
             return { matched: result.exitCode === condition.equals, value: result.exitCode };

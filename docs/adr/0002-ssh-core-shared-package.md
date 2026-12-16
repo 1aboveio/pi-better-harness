@@ -6,6 +6,8 @@ Both durable remote jobs (`pi-better-background-tasks`) and sync remote exec (`p
 
 accepted and implemented by epic [#213](https://github.com/1aboveio/pi-better-harness/issues/213)
 
+[ADR 0039](0039-managed-ssh-background-tasks.md) defines how to share short SSH channels with Background Tasks. The SSH extension retains ownership of live connections.
+
 ## Considered Options
 
 1. **Duplicate helpers in each extension** — fastest short term; diverges on safety options, quoting, and tmux bootstrap within months.

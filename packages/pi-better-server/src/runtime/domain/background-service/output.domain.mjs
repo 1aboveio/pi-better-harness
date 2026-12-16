@@ -180,6 +180,8 @@ function formatDiagnostics(meta, extra = []) {
     const lines = [...extra];
     if (meta.ssh)
         lines.push(`remote: ${meta.ssh.target}`);
+    if (meta.remote?.managed?.disconnected)
+        lines.push("SSH disconnected. Reconnect and use bg_task rebind with id and ssh.session_id.");
     if (meta.remote?.session)
         lines.push(`remote mode: ${meta.remote.session}`);
     if (meta.remote?.sessionName)
@@ -741,6 +743,11 @@ export function formatList(options = {}, index = listTaskRecords(), direct) {
     let page = index.page;
     let candidates = allowed;
     const directIds = new Set();
+    if (direct && !page) {
+        for (const meta of direct.records)
+            directIds.add(meta.id);
+        candidates = [...allowed, ...direct.records].sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id));
+    }
     if (direct && page) {
         const anchor = rowCursorKey(pageCursor, resource);
         const directRemaining = direct.records.filter(meta => !anchor || meta.startedAt < anchor.time
@@ -755,7 +762,7 @@ export function formatList(options = {}, index = listTaskRecords(), direct) {
     }
     const total = page?.total ?? candidates.length;
     const states = new Map(candidates.map(meta => [meta.id, (directIds.has(meta.id)
-            ? direct?.read(() => failureStateFor(meta.id)) : undefined) ?? failureStateFor(meta.id)]));
+            ? direct?.read(() => failureStateFor(meta.id), meta.id) : undefined) ?? failureStateFor(meta.id)]));
     const incidentsOf = (id) => actionableFailures(states.get(id)).length;
     const revision = inspectStatusRevision({
         resource,

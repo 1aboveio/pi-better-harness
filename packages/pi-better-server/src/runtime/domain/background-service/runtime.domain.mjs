@@ -2,13 +2,14 @@
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { WATCH_FINGERPRINT_VERSION, watchOutcomeFingerprint } from "./watch-fingerprint.domain.mjs";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync, truncateSync } from "node:fs";
+import { managedPreset, resolveManagedChannel } from "./managed-ssh.domain.mjs";
 import { appendLine, appendTaskOutput, appendWatchResult, retainLogTail, resolveMaxLogBytes } from "./logs.domain.mjs";
 import { evaluateCondition, validateCondition } from "./conditions.domain.mjs";
 import { commandExecution, inspectOwnedCommandCleanup, parseStepGateFailure, processExists, resolveWindowsLaunchShell, runCommandOnce, runOwnedCommandOnce, spawnCommand, STEP_GATE_COMMAND_ENV, stepGateScript, stopOwnedCommand, stopProcessGroup, validateCommandSpec } from "./process.domain.mjs";
 import { currentProcessStartToken, readProcessStartToken } from "./process-identity.domain.mjs";
 import { DEFAULT_TMUX_BOOTSTRAP_TIMEOUT_MS, expandSshRemoteTaskPreset } from "./remote-task-preset.domain.mjs";
-import { ensureTaskDir, logPathFor, nextTaskId, readMeta, sandboxProfilePathFor, writeMeta } from "./registry.domain.mjs";
+import { checkpointSshMeta, ensureTaskDir, logPathFor, nextTaskId, readMeta, sandboxProfilePathFor, writeMeta } from "./registry.domain.mjs";
 import { assertBackgroundExecutionAllowed, backgroundExecutionLimits, confineCommandSpec, isCommandTimeoutSeconds, resolveForegroundSandboxPlan, sandboxProvenance } from "./sandbox.domain.mjs";
 import { takeRecoverySnapshot } from "./shared-sandbox-core.domain.mjs";
 import { failurePath, readTaskIntent, recordExitFailure, recordFailure, recoverDeclaredOperation, recoverFailure, createFailureAttention, defaultAttention, terminalFailureAttention } from "./failures.domain.mjs";
@@ -62,6 +63,18 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     const processTimeoutTimers = new Map();
     const activeProcessTimeouts = new Set();
     const activeRemoteTasks = new Map();
+    const rebinding = new Set();
+    function remoteForLaunch(pi, id, operation, params, cwd, origin, dependencies) {
+        const { ssh, command, env, remote } = params;
+        if (!ssh)
+            return;
+        const intent = { operation, taskId: id, command, cwd, env, remote };
+        if (!("session_id" in ssh))
+            return expandSshRemoteTaskPreset({ ...intent, ssh }, dependencies.remoteRunner);
+        const channel = resolveManagedChannel(pi, origin, ssh);
+        const task = managedPreset(pi, channel, intent, () => !scheduledWorkSuspended && activeRemoteTasks.get(id) === task);
+        return task;
+    }
     const remoteSessionStarts = new Map();
     const remoteStopsAwaitingStart = new Set();
     const activePolls = new Set();
@@ -126,6 +139,10 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             clearTimeout(timer);
         handoffTimers.clear();
         watcherTimers.clear();
+        for (const [id, task] of activeRemoteTasks) {
+            if (task.metadata.remote.managed)
+                activeRemoteTasks.delete(id);
+        }
         remoteSessionTimers.clear();
         processTimeoutTimers.clear();
         logRetentionTimers.clear();
@@ -193,18 +210,8 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         const id = nextTaskId();
         admission?.prepared?.(id);
         const logPath = logPathFor(id);
+        const remoteTask = remoteForLaunch(pi, id, "spawn", params, cwd, callbackOrigin, dependencies);
         ensureTaskDir(id);
-        const remoteTask = params.ssh
-            ? expandSshRemoteTaskPreset({
-                operation: "spawn",
-                taskId: id,
-                command: params.command,
-                cwd,
-                env: params.env,
-                ssh: params.ssh,
-                remote: params.remote,
-            }, dependencies.remoteRunner)
-            : undefined;
         const operatorSpec = remoteTask?.commandSpec ?? { ...params, cwd, shell: params.shell ?? true, resolvedWindowsShell };
         const commandSpec = withStepGate(operatorSpec, id, stepGated);
         const sandboxNotices = [];
@@ -354,6 +361,8 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             const bootstrap = await remoteTask.bootstrapTmux(remainingMs === undefined
                 ? undefined
                 : { timeoutMs: Math.min(DEFAULT_TMUX_BOOTSTRAP_TIMEOUT_MS, remainingMs) });
+            if (remoteTask.metadata.remote.managed && activeRemoteTasks.get(id) !== remoteTask)
+                return;
             const latest = readMeta(id);
             if (!latest || latest.status !== "running" || latest.stopRequestedAt)
                 return;
@@ -372,6 +381,10 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 return;
             }
             recoverFailure(latest, "remote-bootstrap", "bootstrap");
+            if (latest.remote.managed) {
+                latest.remote.managed.startSubmitted = true;
+                writeMeta(latest);
+            }
             const startAttempt = remoteTask.startTmuxSession(bootstrap.tmuxPath);
             remoteSessionStarts.set(id, startAttempt);
             let started;
@@ -382,9 +395,16 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 if (remoteSessionStarts.get(id) === startAttempt)
                     remoteSessionStarts.delete(id);
             }
+            if (remoteTask.metadata.remote.managed && activeRemoteTasks.get(id) !== remoteTask)
+                return;
             const afterStart = readMeta(id);
             if (!afterStart)
                 return;
+            if (afterStart.remote?.managed && (afterStart.stopRequestedAt || started.timedOut)) {
+                if (!afterStart.stopRequestedAt)
+                    pauseManaged(pi, getActiveSession, afterStart, "Start acknowledgement timed out");
+                return;
+            }
             if (afterStart.status !== "running" || afterStart.stopRequestedAt) {
                 if (!remoteStopsAwaitingStart.has(id))
                     await killSessionStartedAfterStop(afterStart, remoteTask);
@@ -406,7 +426,8 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             scheduleRemoteSessionPoll(pi, id, 0, getActiveSession);
         }
         catch (error) {
-            failRemoteTask(pi, id, error, getActiveSession);
+            if (!remoteTask.metadata.remote.managed || activeRemoteTasks.get(id) === remoteTask)
+                failRemoteTask(pi, id, error, getActiveSession);
         }
     }
     async function killSessionStartedAfterStop(meta, remoteTask) {
@@ -436,20 +457,36 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             clearTimeout(timer);
         remoteSessionTimers.delete(id);
     }
+    function rollbackPendingLog(meta) {
+        const binding = meta.remote?.managed;
+        if (binding?.pendingLogStart === undefined)
+            return;
+        if (statSync(meta.logPath).size > binding.pendingLogStart)
+            truncateSync(meta.logPath, binding.pendingLogStart);
+        delete binding.pendingLogStart;
+        checkpointSshMeta(meta);
+    }
     async function pollRemoteSession(pi, id, getActiveSession) {
         if (activePolls.has(id))
             return;
         activePolls.add(id);
+        const remoteTask = activeRemoteTasks.get(id);
         try {
             const meta = readMeta(id);
-            const remoteTask = activeRemoteTasks.get(id);
             if (!meta || meta.status !== "running" || meta.remote?.session !== "tmux" || !remoteTask)
                 return;
-            const poll = await remoteTask.pollTmuxSession(meta.remote.logOffset ?? 0, remainingDeadlineMs(processKillDeadlineMs(meta)));
-            if (scheduledWorkSuspended)
+            const poll = await remoteTask.pollTmuxSession(meta.remote.logOffset ?? 0, meta.remote.managed ? 15_000 : remainingDeadlineMs(processKillDeadlineMs(meta)));
+            if (scheduledWorkSuspended || activeRemoteTasks.get(id) !== remoteTask)
                 return;
-            appendTaskOutput(meta.logPath, poll.output);
+            if (!meta.remote.managed)
+                appendTaskOutput(meta.logPath, poll.output);
             if (poll.status === "timed_out") {
+                if (meta.remote.managed) {
+                    const current = readMeta(id);
+                    if (current)
+                        pauseManaged(pi, getActiveSession, current, "SSH log read timed out");
+                    return;
+                }
                 clearProcessTimeout(id);
                 await timeoutProcess(pi, id, getActiveSession);
                 return;
@@ -457,12 +494,33 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             const latest = readMeta(id);
             if (!latest || latest.status !== "running")
                 return;
+            if (latest.remote?.managed && poll.output) {
+                latest.remote.managed.pendingLogStart = statSync(latest.logPath).size;
+                checkpointSshMeta(latest);
+                appendTaskOutput(latest.logPath, poll.output);
+                delete latest.remote.managed.pendingLogStart;
+                latest.remote.logOffset = poll.logSize;
+                checkpointSshMeta(latest);
+            }
             latest.remote = { ...latest.remote, logOffset: poll.logSize };
             latest.lastCheckedAt = poll.commandResult.endedAt;
             if (poll.output)
                 latest.lastProgressAt = poll.commandResult.endedAt;
             enforceLogRetention(latest);
-            if (latest.stopRequestedAt) {
+            if (latest.remote.managed && poll.status === "missing") {
+                pauseManaged(pi, getActiveSession, latest, "Original remote execution could not be verified");
+                return;
+            }
+            if (latest.remote.managed && poll.status === "running" && latest.remote.managed.pendingStop) {
+                writeMeta(latest);
+                if (poll.moreOutput) {
+                    scheduleRemoteSessionPoll(pi, id, 0, getActiveSession);
+                    return;
+                }
+                await stopManaged(pi, latest, remoteTask, getActiveSession);
+                return;
+            }
+            if (latest.stopRequestedAt && !latest.remote.managed) {
                 writeMeta(latest);
                 return;
             }
@@ -479,6 +537,10 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
                 return;
             }
             const commandResult = { ...poll.commandResult, exitCode: poll.status, stdout: poll.output };
+            if (latest.remote.managed) {
+                delete latest.remote.managed.pendingStop;
+                delete latest.stopRequestedAt;
+            }
             latest.lastExitCode = poll.status;
             if (poll.status !== 0)
                 recordExitFailure(latest, "execution", `Remote command exited with code ${poll.status}`, poll.status, "exit");
@@ -492,7 +554,11 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         }
         catch (error) {
             const latest = readMeta(id);
-            if (latest?.status === "running" && latest.deadlineAt !== undefined && Date.now() >= latest.deadlineAt) {
+            if (latest?.remote?.managed) {
+                if (activeRemoteTasks.get(id) === remoteTask)
+                    pauseManaged(pi, getActiveSession, latest, readableError(error));
+            }
+            else if (latest?.status === "running" && latest.deadlineAt !== undefined && Date.now() >= latest.deadlineAt) {
                 clearProcessTimeout(id);
                 await timeoutProcess(pi, id, getActiveSession);
             }
@@ -509,6 +575,8 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         if (!meta || meta.status !== "running" || meta.stopRequestedAt)
             return;
         const reason = error instanceof Error ? error.message : String(error);
+        if (meta.remote?.managed?.startSubmitted)
+            return pauseManaged(pi, getActiveSession, meta, reason);
         meta.error = reason;
         recordFailure(meta, "remote-control", reason, "error", { category: "ssh" });
         finalize(meta, { status: "failed", reason }, pi, getActiveSession);
@@ -536,16 +604,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         admission?.prepared?.(id);
         const now = Date.now();
         const timeoutSeconds = resolveWatchTimeoutSeconds(params.timeout_seconds);
-        const remoteTask = params.ssh
-            ? expandSshRemoteTaskPreset({
-                operation: "watch",
-                command: params.command,
-                cwd,
-                env: params.env,
-                ssh: params.ssh,
-                remote: params.remote,
-            }, dependencies.remoteRunner)
-            : undefined;
+        const remoteTask = remoteForLaunch(pi, id, "watch", params, cwd, callbackOrigin, dependencies);
         const commandSpec = remoteTask?.commandSpec ?? { ...params, cwd, shell: params.shell ?? true, resolvedWindowsShell };
         const sandboxNotices = [];
         const launchSpec = remoteTask
@@ -591,6 +650,8 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         let resolveFirst;
         const firstCheck = new Promise((resolve) => { resolveFirst = resolve; });
         firstCheckWaiters.set(id, { promise: firstCheck, resolve: resolveFirst });
+        if (remoteTask?.metadata.remote.managed)
+            activeRemoteTasks.set(id, remoteTask);
         scheduleWatch(pi, id, 0, getActiveSession, remoteTask
             ? (timeoutMs) => remoteTask.runOnce(undefined, timeoutMs)
             : dependencies.watchPollRunner);
@@ -619,6 +680,19 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         const invalidCap = invalidPersistedCommandCap(meta);
         if (invalidCap) {
             finalize(meta, { status: "failed", reason: invalidCap }, pi, getActiveSession);
+            return meta;
+        }
+        if (meta.remote?.managed) {
+            rollbackPendingLog(meta);
+            if (!activeRemoteTasks.has(meta.id) && !meta.remote.managed.disconnected) {
+                if (!meta.remote.managed.identity || (meta.kind === "process" && !meta.remote.managed.startSubmitted)) {
+                    finalize(meta, { status: "failed", reason: "SSH connection closed before command submission" }, pi, getActiveSession);
+                }
+                else
+                    pauseManaged(pi, getActiveSession, meta, "SSH connection closed on session change");
+            }
+            else if (meta.remote.managed.disconnected)
+                scheduleOfflineDeadline(pi, meta, getActiveSession);
             return meta;
         }
         scheduleFailureAttention(pi, meta.id, getActiveSession);
@@ -725,7 +799,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         void notifyTerminal(pi, meta, getActiveSession);
     }
     function resolvePersistedRemoteTask(meta, remoteRunner) {
-        if (!meta.ssh || !meta.remote?.session)
+        if (!meta.ssh || !meta.remote?.session || meta.remote.managed)
             return undefined;
         return expandSshRemoteTaskPreset({
             operation: meta.kind === "command_watch" ? "watch" : "spawn",
@@ -749,12 +823,139 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             },
         }, remoteRunner);
     }
+    function scheduleOfflineDeadline(pi, meta, getActiveSession) {
+        if (scheduledWorkSuspended || meta.remote?.managed?.pendingStop || meta.status !== "running")
+            return;
+        const deadline = meta.kind === "command_watch" ? meta.deadlineAt : processKillDeadlineMs(meta);
+        if (deadline === undefined)
+            return;
+        if (deadline <= Date.now())
+            void timeoutProcess(pi, meta.id, getActiveSession);
+        else
+            scheduleProcessTimeout(pi, meta.id, deadline, getActiveSession);
+    }
+    function pauseManaged(pi, getActiveSession, meta, reason) {
+        const binding = meta.remote?.managed;
+        if (!binding || meta.status !== "running")
+            return;
+        rollbackPendingLog(meta);
+        const { id } = meta;
+        activeRemoteTasks.delete(id);
+        clearWatchTimer(id);
+        clearRemoteSessionTimer(id);
+        stopLogRetention(id);
+        binding.disconnected = true;
+        meta.error = `${reason}. Observation paused. Reconnect to ${meta.ssh?.target} and use bg_task rebind with this task ID and ssh.session_id.`;
+        if (binding.pendingStop)
+            meta.stopError = "Remote stop unconfirmed. The job may still be running.";
+        appendLine(meta.logPath, `--- ${meta.error} ---`);
+        writeMeta(meta);
+        settleFirstCheck(id, { exitCode: null, signal: null, durationMs: 0, stdout: "", stderr: "", error: meta.error });
+        scheduleOfflineDeadline(pi, meta, getActiveSession);
+    }
+    async function rebindTask(pi, id, sessionId, ctx, getActiveSession) {
+        const meta = readMeta(id);
+        const binding = meta?.remote?.managed;
+        const owner = meta?.callbackOrigin;
+        if (!meta?.ssh || !binding || !owner?.sessionId || owner.sessionId !== ctx.sessionManager.getSessionId() || owner.cwd !== ctx.cwd) {
+            throw new Error("Only the original Pi session and workspace can rebind a managed SSH task.");
+        }
+        if (meta.status !== "running" || !binding.disconnected || rebinding.has(id) || scheduledWorkSuspended) {
+            throw new Error("Rebind requires a disconnected, unfinished SSH task.");
+        }
+        if (!binding.identity || !binding.executionId)
+            throw new Error("Original SSH identity unavailable. No command was replayed.");
+        const operation = meta.kind === "command_watch" ? "watch" : "spawn";
+        const plan = resolveForegroundSandboxPlan(pi, true, meta, operation === "watch" ? "bg_task_watch" : "bg_task_spawn");
+        assertBackgroundExecutionAllowed(meta, plan, { remote: true, cwd: meta.cwd });
+        const channel = resolveManagedChannel(pi, owner, { session_id: sessionId });
+        if (channel.target !== meta.ssh.target)
+            throw new Error("SSH target differs from the original task.");
+        rebinding.add(id);
+        try {
+            const identity = await channel.identity();
+            if (identity.hostname !== binding.identity.hostname || identity.account !== binding.identity.account)
+                throw new Error("SSH hostname or account changed.");
+            const task = managedPreset(pi, channel, {
+                operation, taskId: id, command: meta.command, cwd: meta.cwd, env: meta.env,
+                remote: meta.remote, sessionName: meta.remote.sessionName,
+            }, () => !scheduledWorkSuspended && (rebinding.has(id) || activeRemoteTasks.get(id) === task), binding);
+            if (operation === "spawn" && (!binding.startSubmitted || !await task.verifyTmuxSession?.())) {
+                throw new Error("Cannot verify the original remote execution. No command was replayed.");
+            }
+            const latest = readMeta(id);
+            if (scheduledWorkSuspended || latest?.status !== "running" || !latest.remote?.managed?.disconnected ||
+                latest.remote.managed.executionId !== binding.executionId)
+                throw new Error("SSH task changed while reconnecting.");
+            latest.remote.managed.disconnected = false;
+            delete latest.error;
+            delete latest.stopError;
+            if (operation === "spawn")
+                latest.remote.sessionStarted = true;
+            writeMeta(latest);
+            activeRemoteTasks.set(id, task);
+            scheduleLogRetention(pi, id, getActiveSession);
+            if (operation === "watch") {
+                clearProcessTimeout(id);
+                const due = (latest.lastCheckedAt ?? latest.startedAt) + (latest.intervalMs ?? 30_000);
+                const delay = Math.max(0, Math.min(due, latest.deadlineAt ?? Infinity) - Date.now());
+                scheduleWatch(pi, id, delay, getActiveSession, ms => task.runOnce(undefined, ms));
+            }
+            else {
+                scheduleProcessKill(pi, latest, getActiveSession);
+                scheduleRemoteSessionPoll(pi, id, 0, getActiveSession);
+            }
+            return latest;
+        }
+        finally {
+            rebinding.delete(id);
+        }
+    }
+    async function stopManaged(pi, meta, task, getActiveSession) {
+        const stopped = await task.killTmuxSession();
+        if (activeRemoteTasks.get(meta.id) !== task)
+            return;
+        if (stopped.exitCode !== 0)
+            throw new Error("Remote stop could not be confirmed");
+        const status = meta.remote.managed.pendingStop;
+        delete meta.remote.managed.pendingStop;
+        meta.remote.stopMessage = "Stopped verified remote tmux job.";
+        finalize(meta, { status, reason: status === "timed_out" ? "Remote job exceeded its deadline" : "Remote job stopped" }, pi, getActiveSession);
+    }
+    async function requestManagedStop(pi, meta, status, getActiveSession) {
+        const { id } = meta;
+        const binding = meta.remote.managed;
+        clearProcessTimeout(id);
+        clearRemoteSessionTimer(id);
+        if (!binding.startSubmitted) {
+            finalize(meta, { status, reason: "Stopped before remote launch" }, pi, getActiveSession);
+            return meta;
+        }
+        binding.pendingStop ??= status;
+        meta.stopRequestedAt ??= Date.now();
+        writeMeta(meta);
+        if (!activeRemoteTasks.has(id)) {
+            pauseManaged(pi, getActiveSession, meta, "Stop pending while SSH is disconnected");
+            return meta;
+        }
+        const starting = remoteSessionStarts.get(id);
+        if (starting) {
+            try {
+                await starting;
+            }
+            catch { }
+        }
+        await pollRemoteSession(pi, id, getActiveSession);
+        return readMeta(id) ?? meta;
+    }
     async function stopTask(pi, id, getActiveSession) {
         const meta = readMeta(id);
         if (!meta)
             return undefined;
         if (isTerminalStatus(meta.status) || ownedStops.has(id))
             return meta;
+        if (meta.remote?.managed && meta.kind === "process")
+            return requestManagedStop(pi, meta, "cancelled", getActiveSession);
         meta.stopRequestedAt = Date.now();
         writeMeta(meta);
         clearWatchTimer(id);
@@ -1001,6 +1202,15 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             const meta = readMeta(id);
             if (meta && meta.status === "running" && !ownedStops.has(id)) {
                 const detail = readableError(error);
+                if (meta.remote?.managed) {
+                    if (!scheduledWorkSuspended && activeRemoteTasks.has(id)) {
+                        if (meta.remote.managed.identity)
+                            pauseManaged(pi, getActiveSession, meta, detail);
+                        else
+                            failRemoteTask(pi, id, error, getActiveSession);
+                    }
+                    return;
+                }
                 const reason = meta.ssh ? `SSH poll to ${meta.ssh.target} failed: ${detail}` : detail;
                 if (meta.ssh) {
                     meta.error = reason;
@@ -1152,8 +1362,19 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     }
     async function finalizeProcessTimeout(pi, id, getActiveSession) {
         const meta = readMeta(id);
-        if (!meta || meta.status !== "running" || meta.kind !== "process")
+        if (!meta || meta.status !== "running")
             return;
+        if (meta.kind === "command_watch") {
+            if (meta.remote?.managed?.disconnected && meta.deadlineAt !== undefined && Date.now() >= meta.deadlineAt) {
+                delete meta.error;
+                finalize(meta, { status: "timed_out", reason: watchTimeoutReason(meta) }, pi, getActiveSession);
+            }
+            return;
+        }
+        if (meta.remote?.managed) {
+            await requestManagedStop(pi, meta, "timed_out", getActiveSession);
+            return;
+        }
         let reason = capEndsFirst(meta) ? commandCapReason(meta) : "timeout";
         if (meta.remote?.session === "tmux" && meta.remote.sessionStarted !== true) {
             reason = `timeout before remote tmux session ${meta.remote.sessionName} started on ${meta.ssh?.target}`;
@@ -1416,7 +1637,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         if (prior !== fingerprint)
             meta.lastProgressAt = meta.lastCheckedAt ?? Date.now();
     }
-    return { awaitFirstWatchCheck, suspendScheduledWork, resumeScheduledWork, spawnTask, startWatchTask, resumeRunningTask, stopTask };
+    return { awaitFirstWatchCheck, suspendScheduledWork, resumeScheduledWork, spawnTask, startWatchTask, resumeRunningTask, stopTask, rebindTask };
 }
 const defaultRuntime = createBackgroundTaskRuntime(defaultAttention);
-export const { awaitFirstWatchCheck, suspendScheduledWork, resumeScheduledWork, spawnTask, startWatchTask, resumeRunningTask, stopTask } = defaultRuntime;
+export const { awaitFirstWatchCheck, suspendScheduledWork, resumeScheduledWork, spawnTask, startWatchTask, resumeRunningTask, stopTask, rebindTask } = defaultRuntime;

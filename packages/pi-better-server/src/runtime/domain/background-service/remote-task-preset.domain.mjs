@@ -1,6 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/remote-task-preset.ts. Do not edit directly.
 import { runCommandOnce, spawnCommand } from "./process.domain.mjs";
-import { createTmuxSessionController, resolveSshCommand, } from "./shared-ssh-core/index.domain.mjs";
+import { createTmuxSessionController, resolveSshCommand, wrapRemoteBashCommand, } from "./shared-ssh-core/index.domain.mjs";
 export { DEFAULT_SSH_CONNECT_TIMEOUT_SECONDS, DEFAULT_TMUX_BOOTSTRAP_TIMEOUT_MS, } from "./shared-ssh-core/index.domain.mjs";
 const processRemoteRunner = {
     spawn: spawnCommand,
@@ -9,7 +9,8 @@ const processRemoteRunner = {
 const DIRECT_STOP_WARNING = "Direct SSH mode has weak stop semantics: stopping the local SSH client may leave the remote process running.";
 export function expandSshRemoteTaskPreset(intent, runner = processRemoteRunner) {
     const resolved = resolveSshCommand({
-        command: intent.command,
+        command: intent.executionId && intent.operation === "watch" && intent.remote?.workdir !== undefined
+            ? wrapRemoteBashCommand({ command: intent.command ?? "", workdir: intent.remote.workdir }) : intent.command,
         cwd: intent.cwd,
         env: intent.env,
         ssh: intent.ssh,
@@ -32,6 +33,7 @@ export function expandSshRemoteTaskPreset(intent, runner = processRemoteRunner) 
     };
     const controller = createTmuxSessionController({
         ...resolved,
+        ...(intent.executionId ? { executionId: intent.executionId } : {}),
         runner,
         sessionName: sessionName ?? "pi-bg-unused",
         command,
@@ -44,6 +46,7 @@ export function expandSshRemoteTaskPreset(intent, runner = processRemoteRunner) 
     };
     return {
         commandSpec: resolved.commandSpec,
+        ...(intent.executionId ? { verifyTmuxSession: () => controller.verifyTmuxSession() } : {}),
         metadata: { ssh: resolved.identity, remote },
         bootstrapTmux: (options) => controller.bootstrapTmux(options),
         startTmuxSession: (tmuxPath) => {
