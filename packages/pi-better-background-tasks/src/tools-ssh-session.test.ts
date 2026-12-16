@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { validateToolArguments } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { type JsonObject, validateToolArguments } from "@earendil-works/pi-ai";
 import { expect, it, vi } from "vitest";
 import { BACKGROUND_ADAPTER_REQUEST, BACKGROUND_ADAPTER_VERSION } from "./adapter-contract.js";
 import { logPathFor, writeMeta } from "./registry.js";
@@ -27,7 +27,7 @@ function harness({ supported = true, sessionId = origin.sessionId, cwd = origin.
         run() { throw new Error("Unexpected SSH execution"); } });
     }
   });
-  const ctx = { cwd, sessionManager: { getSessionId: () => sessionId } } as ExtensionContext;
+  const ctx = { cwd, sessionManager: { getSessionId: () => sessionId } } as ExtensionToolContext;
   const meta: BackgroundTaskMeta = {
     id: "bg_fixture", kind: "process", status: "running", startedAt: Date.now(), spawnPid: process.pid,
     cwd: ctx.cwd, callbackOrigin: origin, logPath: "bg-fixture.log",
@@ -42,7 +42,7 @@ function harness({ supported = true, sessionId = origin.sessionId, cwd = origin.
   const runtime = { spawnTask, startWatchTask, awaitFirstWatchCheck, stopTask,
     resumeRunningTask: (_pi: ExtensionAPI, saved: BackgroundTaskMeta) => saved, ...(supported && { rebindTask }) };
   registerTools(pi, useRealRuntime ? undefined : runtime, () => undefined, { resumeLocal: false });
-  async function call(name: string, input: Record<string, unknown>, validate = true) {
+  async function call(name: string, input: JsonObject, validate = true) {
     const tool = tools.get(name)!;
     const args = validate ? validateToolArguments(tool, { id: "call", type: "toolCall", name, arguments: input }) : input;
     return tool.execute("call", args, undefined, undefined, ctx);

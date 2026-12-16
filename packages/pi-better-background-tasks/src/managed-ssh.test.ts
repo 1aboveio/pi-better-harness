@@ -5,7 +5,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmS
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import { createDirectBackgroundFrontend } from "./direct-frontend.js";
 import { createManagedBackgroundFrontend } from "./managed-frontend.js";
@@ -137,7 +137,7 @@ it.skipIf(!tmux || process.platform === "win32")("recovers the same remote job a
   mkdirSync(project);
   writeFileSync(join(home, "tmux"), `#!/bin/sh\nexec "${tmux}" -S "${socket}" -f /dev/null "$@"\n`, { mode: 0o700 });
   vi.stubEnv("PI_CODING_AGENT_DIR", home);
-  const ctx = { cwd: home, isIdle: () => true, sessionManager: { getSessionId: () => "original", getBranch: () => [] } } as unknown as ExtensionContext;
+  const ctx = { cwd: home, isIdle: () => true, sessionManager: { getSessionId: () => "original", getBranch: () => [] } } as unknown as ExtensionToolContext;
   const identity = { hostname: "test.example", account: "operator" };
   let starts = 0;
   const messages: string[] = [];
