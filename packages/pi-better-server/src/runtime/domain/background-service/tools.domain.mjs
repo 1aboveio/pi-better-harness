@@ -30,16 +30,17 @@ const ConditionSchema = Type.Union([
 function StringMap(description) {
     return Type.Unsafe({ type: "object", additionalProperties: { type: "string" }, description });
 }
-const HostSshSchema = Type.Object({
-    host: Type.String({ description: "SSH host." }),
+const PublishedSshSchema = Type.Object({
+    host: Type.String({ description: "SSH host. Required when ssh is set." }),
     user: Type.Optional(Type.String({ description: "SSH user." })),
     port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65_535, description: "SSH port." })),
     identity_file: Type.Optional(Type.String({ description: "SSH identity file path." })),
     jump: Type.Optional(Type.String({ description: "SSH jump host passed with -J." })),
     options: Type.Optional(StringMap("Additional SSH -o key/value options. Agent-safe defaults remain enforced.")),
 }, {
-    not: { required: ["session_id"] },
+    description: "Structured SSH connection for remote background tasks. Set ssh instead of wrapping command in a hand-written ssh command; command is the remote command, and Pi keeps durable local logs, status, callbacks, and remote stop semantics.",
 });
+const HostSshSchema = Type.Object(PublishedSshSchema.properties, { not: { required: ["session_id"] } });
 const SessionSshSchema = Type.Object({
     session_id: Type.String({ minLength: 1, description: "ID from ssh_session open. Uses only this connection and ignores the active SSH profile." }),
 }, { additionalProperties: false });
@@ -49,7 +50,7 @@ const SshSchema = Type.Union([HostSshSchema, SessionSshSchema], {
 const RemoteSchema = Type.Object({
     session: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("direct")], { description: "Remote session mode. SSH spawn defaults to durable tmux. Watch always uses direct one-shot polls. Explicit direct spawn has weaker stop semantics." })),
     install_tmux: Type.Optional(Type.Boolean({ description: "Allow SSH spawn to install tmux non-interactively when missing. Defaults true in tmux mode and is ignored for watch and direct spawn." })),
-    workdir: Type.Optional(Type.String({ description: "Optional directory for a job or managed SSH watch. Defaults to the remote channel's initial directory." })),
+    workdir: Type.Optional(Type.String({ description: "Remote working directory for the spawned command." })),
 }, {
     description: "Remote execution controls used with ssh. Omit session for SSH spawn to get the durable tmux default; SSH watch runs direct one-shot polls regardless of session and does not install tmux.",
 });
@@ -267,14 +268,40 @@ function rejectSshSessionSelector(params) {
     if (hasSshSessionId(params.ssh))
         throw new Error("ssh.session_id is only supported for spawning, watching, or rebinding a background task.");
 }
+const wireSchemas = new WeakMap();
+export function backgroundWireSchema(parameters) {
+    return wireSchemas.get(parameters) ?? parameters;
+}
+function publishedParameters(name, parameters) {
+    const ssh = Type.Optional(PublishedSshSchema);
+    switch (name) {
+        case "bg_task_spawn": return Type.Object({ ...SpawnParams.properties, ssh });
+        case "bg_task_watch": return Type.Object({ ...WatchParams.properties, ssh });
+        case "bg_task": return Type.Object({ ...ActionParams.properties, ssh,
+            action: Type.Union(ActionParams.properties.action.anyOf.filter(item => item.const !== "rebind")) });
+        case "bg_task_spawn_batch": return Type.Object({ ...BatchParams.properties,
+            shared: { ...BatchParams.properties.shared, properties: { ...BatchSharedParams.properties, ssh } },
+            jobs: { ...BatchParams.properties.jobs, items: { ...BatchJobParams, properties: { ...BatchJobParams.properties, ssh } } },
+        });
+        default: return parameters;
+    }
+}
 export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundTasksNavigator, options = {}) {
     let activeSession;
     const getActiveSession = () => activeSession;
     const schemas = new Map();
     const register = (definition) => {
-        const parameters = { ...definition.parameters };
+        const wire = publishedParameters(definition.name, definition.parameters);
+        const parameters = { ...(options.foregroundSsh ? definition.parameters : wire) };
+        let description = definition.description;
+        if (options.foregroundSsh && wire !== definition.parameters) {
+            wireSchemas.set(parameters, wire);
+            description += " To reuse a live login pass ssh:{session_id} alone from ssh_session open. Omit remote.workdir for the channel's initial directory. Managed jobs require remote tmux.";
+            if (definition.name === "bg_task")
+                description += " Use action:rebind with the original task id and ssh:{session_id} after reconnecting.";
+        }
         schemas.set(definition.name, parameters);
-        pi.registerTool({ ...definition, parameters });
+        pi.registerTool({ ...definition, parameters, description });
     };
     advertiseBackgroundAdapter(pi, schemas, options.directLocal);
     pi.on("session_start", async (_event, ctx) => {
@@ -315,7 +342,7 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
     register({
         name: "bg_task_spawn",
         label: "BG Spawn",
-        description: "Start a long-running background process and return immediately with its task id. For remote work, put the remote command in command and pass ssh:{session_id} from ssh_session open or ssh:{host,user}. Spawn defaults to remote tmux with durable local logs and real remote stop. For short synchronous remote commands use remote_bash from pi-better-ssh. If tmux is missing, the preset attempts to install it non-interactively and fails closed with operator guidance when setup cannot proceed. Host-based SSH can use remote.session=direct with weaker stop semantics. Pass require_successful_steps:true for a local chained shell command that should end at its first unhandled failing step. Never wait or poll in the foreground.",
+        description: "Start a long-running background process and return immediately with its task id. For remote work, prefer structured ssh: pass ssh:{host,user} and put the remote command in command; spawn defaults to a remote tmux session with durable local logs and real remote stop. For short synchronous remote commands that should return output now, use remote_bash from pi-better-ssh. If tmux is missing, the preset attempts to install tmux non-interactively and fails closed with operator guidance when setup cannot proceed. Explicit remote.session=direct skips tmux, but direct mode has weaker stop semantics and may leave the remote process running. Pass require_successful_steps:true for a chained shell command whose earlier failing steps must not be masked by a later command's exit 0: it runs under bash errexit and ends at the first unhandled failing step. Never wait or poll in the foreground.",
         promptGuidelines: BACKGROUND_ORCHESTRATION_GUIDELINES,
         parameters: SpawnParams,
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -362,7 +389,7 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
     register({
         name: "bg_task_watch",
         label: "BG Watch",
-        description: `Poll a command in the background until success_when, failure_when, or timeout matches. For remote work, pass ssh:{session_id} from ssh_session open or ssh:{host,user} and provide the remote command in command. Each check uses one SSH channel without tmux. For short synchronous remote commands use remote_bash from pi-better-ssh. Returns its task id once the first check finishes. ${WATCH_CHECK_GUIDANCE} Default timeout 900 seconds; pass timeout_seconds:0 to use the 24-hour maximum.`,
+        description: `Poll a command in the background until success_when, failure_when, or timeout matches. For remote work, prefer structured ssh: pass ssh:{host,user} and provide the remote command in command; each interval opens a direct one-shot SSH poll without tmux installation. For short synchronous remote commands that should return output now, use remote_bash from pi-better-ssh. Returns its task id once the first check finishes. ${WATCH_CHECK_GUIDANCE} Default timeout 900 seconds; pass timeout_seconds:0 to use the 24-hour maximum.`,
         promptGuidelines: BACKGROUND_ORCHESTRATION_GUIDELINES,
         parameters: WatchParams,
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -433,7 +460,7 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
     register({
         name: "bg_task_stop",
         label: "BG Stop",
-        description: "Cancel a watcher or terminate a background task. A managed SSH task requires its original Pi session and workspace. For other tasks, all:true can override the current-session scope. For a tmux-backed SSH task, stop targets its remote tmux session before marking it cancelled. Direct SSH stop only tears down the local client and may leave the remote process running.",
+        description: "Cancel a watcher or terminate a background task. A managed SSH task requires its original Pi session and workspace. For other tasks, all:true can override the current-session scope. For a tmux-backed SSH task, stop kills its remote tmux session before marking it cancelled. Direct SSH stop only tears down the local client and may leave the remote process running.",
         parameters: Type.Object({ ...IdParams.properties, request_id: Type.Optional(Type.String({ description: "Stable cancellation request identity. Reuse this value after a disconnect." })) }),
         async execute(toolCallId, params, _signal, _onUpdate, ctx) {
             rejectSshSessionSelector(params);
@@ -452,7 +479,7 @@ export function registerTools(pi, runtime, refreshNavigator = refreshBackgroundT
     register({
         name: "bg_task",
         label: "BG Task",
-        description: "Action wrapper for background tasks: spawn, watch, list, status, log, stop, clear, or rebind. For remote work, pass ssh:{session_id} from ssh_session open or ssh:{host,user} and put the remote command in command. To reconnect an owned task, pass action:rebind with its id and ssh:{session_id} for the new connection. With action:spawn, require_successful_steps:true ends a local chained shell command at its first unhandled failing step. For short synchronous remote commands use remote_bash from pi-better-ssh. SSH spawn defaults to durable tmux, while watches use one-shot polls without tmux. Host-based SSH can use remote.session=direct with weaker stop semantics. Spawn returns immediately. For action:watch: " + WATCH_CHECK_GUIDANCE + " For action:status, default compact output and use verbose:true only for full metadata. For action:log, default compact tail and use lines:0 to page retained raw bytes. List/status/log default to the current session. Pass all:true to override. Stop and clear change only current-session tasks by default. Clear dismisses owned terminal tasks, or one task with id (all:true allows another session's task by id).",
+        description: "Action wrapper for background tasks: spawn, watch, list, status, log, stop, or clear. For remote work, prefer structured ssh: pass ssh:{host,user} and provide the remote command in command. For action:spawn, require_successful_steps:true runs a chained shell command under bash errexit so it ends at its first unhandled failing step instead of only reporting its last command's exit. For short synchronous remote commands that should return output now, use remote_bash from pi-better-ssh. SSH spawn defaults to durable tmux; SSH watches use direct one-shot polls without tmux installation; remote.session=direct is a weaker-stop spawn escape hatch. Spawn returns immediately; do not poll in foreground. For action:watch: " + WATCH_CHECK_GUIDANCE + " For action:status, default compact output and use verbose:true only for full metadata. For action:log, default compact tail and use lines:0 to page retained raw bytes. Standalone tools and these wrappers share the same output assembler. List/status/log default to the current session; pass all:true to override. Stop and clear change only current-session tasks: clear dismisses every owned terminal task, or one task with id (all:true allows another session's task by id).",
         promptGuidelines: BACKGROUND_ORCHESTRATION_GUIDELINES,
         parameters: ActionParams,
         renderResult(result, options, theme) {

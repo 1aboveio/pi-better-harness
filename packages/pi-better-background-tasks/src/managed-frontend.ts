@@ -14,7 +14,7 @@ import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST, type RuntimeAvailabil
     type RuntimeFailure, type RuntimeModeStatusRequest } from './shared-runtime-mode.ts';
 import { waitForProfile, type foregroundProfile } from './shared-runtime-profile.ts';
 import { isDirectTaskId } from './registry.js';
-import { mixedBackgroundList } from './tools.js';
+import { backgroundWireSchema, mixedBackgroundList } from './tools.js';
 /** Native transcript delivery and cached UI projections; no coordinator or supervisor. */
 export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { direct: DirectBackgroundFrontend; profile?: ReturnType<typeof foregroundProfile> }) {
     let directAvailability: RuntimeAvailability = { status: 'untested' };
@@ -379,7 +379,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                             }
                             const existingTask = !!profile && !spawning && !managedOnly.has(definition.name)
                                 && (typeof params?.id === 'string' || !managedSelected());
-                            result ??= await requestBackgroundTool(pi, context, id, definition.name, params, definition.parameters, signal, existingTask);
+                            result ??= await requestBackgroundTool(pi, context, id, definition.name, params, backgroundWireSchema(definition.parameters), signal, existingTask);
                             if (!routing) return result;
                             const owner = result.details?.backgroundOwnership?.owner;
                             const embedded = embeddedSelected() && result.details?.executionMode !== 'managed';

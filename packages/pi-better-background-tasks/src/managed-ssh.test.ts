@@ -167,7 +167,7 @@ it.skipIf(!tmux || process.platform === "win32")("recovers the same remote job a
     });
     const direct = createDirectBackgroundFrontend(pi, undefined, async () => ({ readPermissionSettings: () => ({ background: { enabled: false } }) }));
     const { proxy, host } = createManagedBackgroundFrontend(pi, { direct });
-    registerTools(proxy, direct.runtime, () => undefined, { resumeLocal: false, directLocal: direct.isLocal });
+    registerTools(proxy, direct.runtime, () => undefined, { resumeLocal: false, directLocal: direct.isLocal, foregroundSsh: true });
     direct.restoreSsh(ctx);
     return {
       call: (name: string, params: Record<string, unknown>) => tools.get(name)!.execute("call", params, undefined, undefined, ctx),

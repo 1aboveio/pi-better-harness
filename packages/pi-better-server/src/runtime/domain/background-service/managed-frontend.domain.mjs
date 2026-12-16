@@ -11,7 +11,7 @@ import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure } from "./dir
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST } from "./shared-runtime-mode.domain.mjs";
 import { waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { isDirectTaskId } from "./registry.domain.mjs";
-import { mixedBackgroundList } from "./tools.domain.mjs";
+import { backgroundWireSchema, mixedBackgroundList } from "./tools.domain.mjs";
 export function createManagedBackgroundFrontend(pi, routing) {
     let directAvailability = { status: 'untested' };
     const profile = routing?.profile;
@@ -458,7 +458,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                                 }
                                 const existingTask = !!profile && !spawning && !managedOnly.has(definition.name)
                                     && (typeof params?.id === 'string' || !managedSelected());
-                                result ??= await requestBackgroundTool(pi, context, id, definition.name, params, definition.parameters, signal, existingTask);
+                                result ??= await requestBackgroundTool(pi, context, id, definition.name, params, backgroundWireSchema(definition.parameters), signal, existingTask);
                                 if (!routing)
                                     return result;
                                 const owner = result.details?.backgroundOwnership?.owner;

@@ -71,7 +71,7 @@ export default function backgroundTasksExtension(pi, options) {
         navigator.clearBackgroundTasksNavigatorSession();
         await direct.close(ctx);
     });
-    registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, { resumeLocal: false, directLocal: direct.isLocal });
+    registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, { resumeLocal: false, directLocal: direct.isLocal, foregroundSsh: true });
     pi.on("session_start", (event, ctx) => {
         direct.restoreSsh(ctx);
         const session = startupSession = {};

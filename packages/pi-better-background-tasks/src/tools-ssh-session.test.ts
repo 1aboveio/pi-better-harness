@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { type JsonObject, validateToolArguments } from "@earendil-works/pi-ai";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import { expect, it, vi } from "vitest";
 import { BACKGROUND_ADAPTER_REQUEST, BACKGROUND_ADAPTER_VERSION } from "./adapter-contract.js";
 import { logPathFor, writeMeta } from "./registry.js";
@@ -41,8 +41,8 @@ function harness({ supported = true, sessionId = origin.sessionId, cwd = origin.
   const stopTask = vi.fn<BackgroundTaskRuntime["stopTask"]>();
   const runtime = { spawnTask, startWatchTask, awaitFirstWatchCheck, stopTask,
     resumeRunningTask: (_pi: ExtensionAPI, saved: BackgroundTaskMeta) => saved, ...(supported && { rebindTask }) };
-  registerTools(pi, useRealRuntime ? undefined : runtime, () => undefined, { resumeLocal: false });
-  async function call(name: string, input: JsonObject, validate = true) {
+  registerTools(pi, useRealRuntime ? undefined : runtime, () => undefined, { resumeLocal: false, foregroundSsh: true });
+  async function call(name: string, input: Parameters<typeof validateToolArguments>[1]["arguments"], validate = true) {
     const tool = tools.get(name)!;
     const args = validate ? validateToolArguments(tool, { id: "call", type: "toolCall", name, arguments: input }) : input;
     return tool.execute("call", args, undefined, undefined, ctx);

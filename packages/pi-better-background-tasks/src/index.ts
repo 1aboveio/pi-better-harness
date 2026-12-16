@@ -83,7 +83,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
     navigator.clearBackgroundTasksNavigatorSession();
     await direct.close(ctx);
   });
-  registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, {resumeLocal:false, directLocal: direct.isLocal});
+  registerTools(proxy, direct.runtime, navigator.refreshBackgroundTasksNavigator, {resumeLocal:false, directLocal: direct.isLocal, foregroundSsh:true});
   // Registered after registerTools so the callback batcher has its session
   // context before a reconciled delivery can enqueue a parent notification.
   pi.on("session_start", (event, ctx) => {
