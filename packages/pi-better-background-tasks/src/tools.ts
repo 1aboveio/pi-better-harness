@@ -367,10 +367,13 @@ function publishedParameters(name: string, parameters: object) {
     case "bg_task_watch": return Type.Object({ ...WatchParams.properties, ssh });
     case "bg_task": return Type.Object({ ...ActionParams.properties, ssh,
       action: Type.Union(ActionParams.properties.action.anyOf.filter(item => item.const !== "rebind")) });
-    case "bg_task_spawn_batch": return Type.Object({ ...BatchParams.properties,
-      shared: Type.Optional({ ...BatchSharedParams, properties: { ...BatchSharedParams.properties, ssh } }),
-      jobs: { ...BatchParams.properties.jobs, items: { ...BatchJobParams, properties: { ...BatchJobParams.properties, ssh } } },
-    });
+    case "bg_task_spawn_batch": {
+      const { shared, jobs } = BatchParams.properties;
+      return { ...BatchParams, properties: { ...BatchParams.properties,
+        shared: { ...shared, properties: { ...shared.properties, ssh: PublishedSshSchema } },
+        jobs: { ...jobs, items: { ...jobs.items, properties: { ...jobs.items.properties, ssh: PublishedSshSchema } } },
+      } };
+    }
     default: return parameters;
   }
 }
