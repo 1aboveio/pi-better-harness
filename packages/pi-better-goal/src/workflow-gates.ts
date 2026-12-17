@@ -81,8 +81,31 @@ function resolvePlanBinding(entries: Iterable<EntryLike>, owner: WorkflowOwner, 
   let plan: { version: 1; kind: "set"; owner: string; path: string; runId?: string } | undefined;
   let ownsRun = false;
   let foundGoal = false;
+  let displaced = false;
+  let restoring: "plan" | "activation" | undefined;
   let handback: "paused" | "released" | "rebound" | undefined;
   for (const entry of entries) {
+    if (displaced) {
+      // Ignore other runs until an explicit resume replays this Goal's original
+      // binding and activates the same Goal. A matching skill alone is insufficient.
+      if (entry.type === "message") restoring = undefined;
+      if (entry.type !== "custom" || !isRecord(entry.data)) continue;
+      const data = entry.data;
+      if (entry.customType === WORKFLOW_ENTRY) {
+        restoring = data.version === 1 && data.kind === "set" && data.resumeGoalId === goalId &&
+          isRecord(data.owner) && data.owner.name === owner.name && data.owner.path === owner.path
+          ? (plan ? "plan" : "activation") : undefined;
+      } else if (entry.customType === WORKFLOW_PLAN_ENTRY) {
+        restoring = restoring === "plan" && data.version === 1 && data.kind === "set" &&
+          data.owner === owner.name && data.path === plan?.path && data.runId === plan?.runId
+          ? "activation" : undefined;
+      } else if (entry.customType === EXTENSION_NAME && data.kind === "set" && isRecord(data.goal)) {
+        if (data.goal.goalId !== goalId || data.goal.status === "complete") break;
+        if (restoring === "activation" && data.goal.status === "active") displaced = false;
+        restoring = undefined;
+      }
+      continue;
+    }
     // resumeGoal records the owner and then activates the same Goal. A separate
     // invocation can bind the same skill, but cannot supply that Goal transition.
     if (handback === "rebound" && entry.type === "message") handback = "released";
@@ -103,6 +126,13 @@ function resolvePlanBinding(entries: Iterable<EntryLike>, owner: WorkflowOwner, 
     }
     if (data.version !== 1) continue;
     if (entry.customType === WORKFLOW_ENTRY) {
+      if (foundGoal && ownsRun && data.resumeGoalId === goalId && data.kind === "set") {
+        displaced = true;
+        handback = undefined;
+        restoring = isRecord(data.owner) && data.owner.name === owner.name && data.owner.path === owner.path
+          ? (plan ? "plan" : "activation") : undefined;
+        continue;
+      }
       if (handback === "paused" && ownsRun && data.kind === "clear") {
         handback = "released";
         continue;
@@ -113,7 +143,10 @@ function resolvePlanBinding(entries: Iterable<EntryLike>, owner: WorkflowOwner, 
         continue;
       }
       // A later invocation, even of the same skill, starts a different run.
-      if (foundGoal && ownsRun && (data.kind === "set" || data.kind === "clear")) return { plan, current: false };
+      if (foundGoal && ownsRun && (data.kind === "set" || data.kind === "clear")) {
+        displaced = true;
+        continue;
+      }
       if (data.kind === "clear") ownsRun = false;
       if (data.kind === "set") {
         ownsRun = isRecord(data.owner) && data.owner.name === owner.name && data.owner.path === owner.path;
@@ -129,7 +162,7 @@ function resolvePlanBinding(entries: Iterable<EntryLike>, owner: WorkflowOwner, 
         ...(typeof data.runId === "string" && { runId: data.runId }) };
     }
   }
-  const current = !goalId || (foundGoal && ownsRun && !handback);
+  const current = !goalId || (foundGoal && ownsRun && !handback && !displaced);
   return { plan: !goalId || (foundGoal && ownsRun) ? plan : undefined, current };
 }
 

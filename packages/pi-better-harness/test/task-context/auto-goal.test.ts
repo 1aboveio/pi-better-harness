@@ -676,6 +676,13 @@ test("evidence cannot complete a detached Goal with a required Todo", async t =>
   assert.deepEqual(result.details.missing, []);
   assert.deepEqual(result.details.openSteps, ["Verify checkout"]);
   assert.equal(h.goal()?.status, "active");
+  const goalId = h.goal()!.goalId;
+  await assert.rejects(h.update({ completeDetached: { goalId, step: "Verify refunds" } }), /not open/);
+  await assert.rejects(h.update({ completeDetached: { goalId: "other", step: "Verify checkout" } }), /No matching/);
+  await h.update({ completeDetached: { goalId, step: "Verify checkout" } });
+  await h.emit("session_tree");
+  assert.equal((await h.complete(accepted.doneWhen.map(criterion => ({ criterion, result: "Test passed" })))).details.ok, true);
+  assert.equal(h.outcome()?.objective, "Refunds");
 });
 
 test("switching tasks keeps the original Goal's latest acceptance criteria on the branch", async t => {

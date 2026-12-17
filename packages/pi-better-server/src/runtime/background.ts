@@ -321,11 +321,22 @@ export class BackgroundObservation {
       this.recent = this.recent.filter(op => Date.now() - op.terminal_at < 30000);
       const changedIds = new Set(this.changedOperations.keys());
       const previousRecent = new Set(previous.recent.map(op => op.operation_id));
+      // A running-task inventory does not invalidate the global terminal window.
+      // File hints and coordinator revisions select changed rows between repair passes.
+      const retained = inventory && !pollLegacy && this.hasInputVersions && this.status === "ready"
+        && !batch?.has("*") && identity === previousIdentity && this.recent.length
+        ? new Map(this.rows.filter(row => row.terminal).map(row => [row.operationId, row])) : undefined;
+      const runningCount = operations.length;
       for (const op of this.recent) {
-        if (inventory || changedIds.has(op.operation_id) || !previousRecent.has(op.operation_id)) operations.push(op);
+        if (changedIds.has(op.operation_id) || !previousRecent.has(op.operation_id) ||
+            (inventory && !retained?.has(op.operation_id))) operations.push(op);
         previousRecent.delete(op.operation_id);
       }
       const updated = this.project(operations);
+      if (retained) {
+        for (const row of updated.splice(runningCount)) retained.set(row.operationId, row);
+        for (const op of this.recent) updated.push(retained.get(op.operation_id));
+      }
       const rows = inventory ? updated : [...this.rows.filter(row => !changedIds.has(row.operationId)
         && !previousRecent.has(row.operationId)), ...updated];
       // A passive runner may finish before its manager publishes the outcome.

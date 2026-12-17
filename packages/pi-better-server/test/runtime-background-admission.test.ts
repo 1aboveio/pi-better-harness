@@ -191,6 +191,14 @@ for (const unrelated of [1, 16]) test('one task publication with ' + unrelated +
         writeFileSync(join(root, 'server-registration-v1.json'), JSON.stringify({ version: 1, agentDir: root, serverDir: root }));
         const owner = { kind: 'parent-session', sessionId: 'owner', workspace: root };
         const id = 'bgs_0123456789abcdef0123';
+        for (let i = 1; i <= unrelated; i++) {
+            const task = 'bgs_' + i.toString(16).padStart(20, '0');
+            const quiet = { ...owner, sessionId: 'quiet-' + i };
+            lease.store.registerOperation({ operationId: task, taskId: task, launchToken: task, owner: quiet,
+                observer: { kind: 'local-supervisor', version: '1' }, supervision: { hostId: 'fixture' } });
+            lease.store.recordTerminalOutcome({ operationId: task, eventId: task, owner: quiet, outcome: 'succeeded',
+                evidence: [{ kind: 'terminal-record', ref: task, summary: 'exit 0' }] });
+        }
         lease.store.registerOperation({ operationId: id, taskId: id, launchToken: id, owner,
             observer: { kind: 'local-supervisor', version: '1' }, supervision: { hostId: 'fixture' } });
         await model.reconcile();
@@ -221,11 +229,16 @@ for (const unrelated of [1, 16]) test('one task publication with ' + unrelated +
         await t.waitFor(() => assert.equal(counts.notifications, 1), { timeout: 5000, interval: 5 });
         assert.equal(queryEncodingMetrics.frames - previousFrames, 1);
         const frames = queryEncodingMetrics.frames, reconciles = service.metrics().reconciles;
+        const before = structuredClone(model.backgroundCounters.sourceWork);
         counts.snapshots = counts.polls = counts.notifications = 0;
         lease.store.recordTerminalOutcome({ operationId: id, eventId: 'task-exit', owner, outcome: 'succeeded',
             evidence: [{ kind: 'terminal-record', ref: id, summary: 'exit 0' }] });
         await model.reconcile();
         assert.equal(queryEncodingMetrics.frames - frames, 1, 'only the owning subscription receives a frame');
+        const work = model.backgroundCounters.sourceWork;
+        assert.ok(work.active.stats - before.active.stats <= 32, 'at most four eight-file checks across publication');
+        assert.equal(work.repair.stats, before.repair.stats, 'no unrelated terminal repair on publication');
+        assert.equal(work.active.snapshots - before.active.snapshots, 1);
         await t.waitFor(() => assert.ok(delivered, String(rpcError ?? "Expected terminal row")), { timeout: 5000, interval: 5 });
         assert.deepEqual(counts, { snapshots: 1, polls: 1, notifications: 1 });
         assert.equal(service.metrics().reconciles - reconciles, 1);

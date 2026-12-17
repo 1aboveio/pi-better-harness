@@ -408,8 +408,8 @@ function installGoal(pi: ExtensionAPI): void {
       return false;
     }
   };
-  const recordWorkflow = (owner: ReturnType<typeof currentWorkflowOwner>, plan?: ReturnType<typeof boundPlanEntry>): void => {
-    pi.appendEntry(WORKFLOW_ENTRY_TYPE, workflowEntry(owner));
+  const recordWorkflow = (owner: ReturnType<typeof currentWorkflowOwner>, plan?: ReturnType<typeof boundPlanEntry>, resumeGoalId?: string): void => {
+    pi.appendEntry(WORKFLOW_ENTRY_TYPE, { ...workflowEntry(owner), ...(resumeGoalId && { resumeGoalId }) });
     if (plan) pi.appendEntry(WORKFLOW_PLAN_ENTRY, plan);
     pi.events.emit("pi-better-workflow:changed", owner);
   };
@@ -579,8 +579,12 @@ function installGoal(pi: ExtensionAPI): void {
     const goal = held ? current : goalWithStatus(current, "active");
     // Resuming a skill-bound goal is explicit re-entry into its workflow: rebind the owner the
     // goal was created with (released by a handback) before the continuation runs.
-    const activeOwner = getWorkflow(ctx);
-    if (owner && (activeOwner?.name !== owner.name || activeOwner.path !== owner.path)) recordWorkflow(owner);
+    if (owner) {
+      const branch = ctx.sessionManager.getBranch();
+      if (!ownsCurrentRun(branch, owner, current.goalId)) {
+        recordWorkflow(owner, boundPlanEntry(branch, owner, current.goalId), current.goalId);
+      }
+    }
     setGoal(goal, ctx, source);
     queueGoalContinuation(goal, ctx);
     return { ok: true, goal };
@@ -1292,8 +1296,9 @@ function installGoal(pi: ExtensionAPI): void {
           return;
         }
         const releaseOwner = current.status !== "complete" ? boundWorkflow(current, ctx) : null;
+        const release = releaseOwner && ownsCurrentRun(ctx.sessionManager.getBranch(), releaseOwner, current.goalId);
         setGoal(goalWithStatus(current, "complete"), ctx, "command");
-        if (releaseOwner) recordWorkflow(null);
+        if (release) recordWorkflow(null);
         notifyGoal(ctx, "Goal marked complete.");
         return;
       }
@@ -1414,8 +1419,9 @@ function installGoal(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: message }], details: { ok: false, goal: current, missing, openSteps: audit.openSteps } };
       }
       const goal = goalWithStatus(latest, "complete");
+      const release = releaseOwner && ownsCurrentRun(ctx.sessionManager.getBranch(), releaseOwner, latest.goalId);
       setGoal(goal, ctx, "tool");
-      if (releaseOwner) recordWorkflow(null);
+      if (release) recordWorkflow(null);
       const warning = verdict?.allow ? verdict.warning : undefined;
       return {
         content: [{ type: "text", text: warning ? `Goal marked complete. ${warning}` : "Goal marked complete." }],
