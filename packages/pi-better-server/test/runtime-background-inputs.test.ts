@@ -149,6 +149,29 @@ test("ending an assignment removes the ready wait from only its cached terminal 
   } finally { await observation.close(); store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+for (const count of [1, 16]) test(`running inventory reuses ${count} unrelated global terminal projections`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "background-global-"));
+  const store = openStore({ path: join(root, "operation-coordinator.sqlite") });
+  const observation = new BackgroundObservation(root, join(root, "supervisor"));
+  const scope = { background: true, backgroundAll: true, cwd: root, sessionId: "owner" };
+  try {
+    for (let i = 0; i <= count; i++) {
+      const id = `bgs_${i.toString(16).padStart(20, "0")}`;
+      const owner = { kind: "parent-session", workspace: root, sessionId: i ? `quiet-${i}` : "owner" };
+      store.registerOperation({ operationId: id, taskId: id, launchToken: id, owner,
+        observer: { kind: "local-supervisor", version: "1" } });
+      if (i) store.recordTerminalOutcome({ operationId: id, eventId: id, owner, outcome: "succeeded",
+        evidence: [{ kind: "terminal-record", ref: id }] });
+    }
+    observation.read(scope);
+    observation.refresh();
+    const before = observation.metrics.inputStats;
+    observation.refresh({ pollLegacy: false, checkRunning: true });
+    assert.equal(observation.metrics.inputStats - before, 8);
+    assert.equal(observation.query(scope, undefined, true).rows.length, count + 1);
+  } finally { await observation.close(); store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("unchanged Background repair positions do not write the shared derived handle", async () => {
   const root = mkdtempSync(join(tmpdir(), "background-idle-writes-"));
   const store = openStore({ path: join(root, "operation-coordinator.sqlite") });

@@ -117,6 +117,10 @@ const OutcomeSchema = Type.Object({
   status: Type.Optional(StringEnum(["active", "paused", "complete", "cancelled"] as const)),
 });
 const UpdatePlanSchema = Type.Object({
+  completeDetached: Type.Optional(Type.Object({
+    goalId: Type.String({ minLength: 1 }),
+    step: Type.String({ minLength: 1 }),
+  }, { description: "Mark one exact open step of a detached Goal complete without changing the current Todo. Send alone." })),
   explanation: Type.Optional(Type.String()),
   newTask: Type.Optional(Type.Boolean({ description: "Start an unrelated task: replace the previous Goal and detach its Todo. Omit for a correction or refinement of the current task." })),
   todo: Type.Optional(Type.Array(PlanStepSchema, { maxItems: 50 })),
@@ -208,12 +212,12 @@ function taskContextExtension(pi: ExtensionAPI): void {
       const entry = entries[i]!;
       if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
       const data = entry.data as { version?: number; outcome?: Outcome; detached?: DetachedWork } | undefined;
-      if (data?.version !== 1 || !data.outcome) continue;
-      if (data.outcome.goalId === goalId) break;
+      if (data?.version !== 1) continue;
+      if (data.outcome?.goalId === goalId) break;
       const work = data.detached;
       if (work?.goalId === goalId && Array.isArray(work.openSteps) && work.openSteps.every(step => typeof step === "string")
         && (work.ledgerId === null || typeof work.ledgerId === "string")) return work;
-      boundary = i;
+      if (data.outcome) boundary = i;
     }
     // Older switches wrote the replacement plan and detach before the new outcome.
     const skip = (type: string, ...kinds: string[]) => {
@@ -693,11 +697,30 @@ function taskContextExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const owner = workflowPlanOwner(ctx);
       const raw = params as {
+        completeDetached?: { goalId: string; step: string };
         explanation?: string; newTask?: boolean; todo?: PlanStepInput[]; goal?: OutcomeInput; outcome?: OutcomeInput;
         workflow?: WorkflowPlanInput; ledger?: UpdateTodoLedgerInput;
       };
       if (raw.goal !== undefined && raw.outcome !== undefined) throw new Error("Send goal once. The outcome field is its legacy alias.");
       const input = { ...raw, goal: raw.goal ?? raw.outcome };
+      if (raw.completeDetached !== undefined) {
+        if (Object.keys(raw).some(key => key !== "completeDetached")) throw new Error("Send completeDetached alone.");
+        const { goalId, step } = raw.completeDetached;
+        const entries = ctx.sessionManager.getBranch();
+        const goal = reconstructGoalSnapshot(entries);
+        if (!goalId || !goal || goal.goalId !== goalId || goal.status === "complete" ||
+            outcome?.goalId === goalId || !restoreOutcome(entries, undefined, goalId)) {
+          throw new Error("No matching unfinished detached Goal on this branch.");
+        }
+        const work = restoreDetachedWork(entries, goalId);
+        const remaining = [...work.openSteps];
+        const index = remaining.indexOf(step);
+        if (index < 0) throw new Error("That step is not open on the detached Goal.");
+        remaining.splice(index, 1);
+        const detached = { goalId, openSteps: remaining, ledgerId: work.ledgerId };
+        pi.appendEntry(OUTCOME_ENTRY, { version: 1, detached });
+        return { content: [{ type: "text", text: `Completed detached Todo step: ${step}` }], details: detached };
+      }
       if (input.ledger !== undefined) {
         if (input.goal !== undefined || input.todo !== undefined || input.workflow !== undefined ||
             input.newTask !== undefined || input.explanation !== undefined) {
@@ -1101,6 +1124,9 @@ function taskContextExtension(pi: ExtensionAPI): void {
             request.ledgerBlocker = error instanceof Error ? error.message : String(error);
           }
           request.openSteps = work.openSteps;
+          if (!current && work.openSteps.length && !request.ledgerBlocker) {
+            request.ledgerBlocker = `After doing each detached step, call update_todo({completeDetached:{goalId:${JSON.stringify(request.goalId)},step:"exact step text"}}).`;
+          }
         }
       }
       const state = request.goalId && sessionContext && readDynamic(sessionContext.sessionManager.getBranch(), request.goalId);

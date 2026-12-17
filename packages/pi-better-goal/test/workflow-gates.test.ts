@@ -375,6 +375,23 @@ test("a second invocation of the same skill cannot complete the original Goal", 
   assert.match(h.text(result), /different workflow run/);
   assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
   assert.deepEqual(currentWorkflowOwner(h.entries), owner);
+  await h.commands.get("goal")!.handler("pause", h.ctx);
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.match(h.text(await h.run("update_goal", { status: "complete" })), /first run is unfinished/);
+  h.scheduler([FINISH]);
+  assert.equal(h.text(await h.run("update_goal", { status: "complete" })), "Goal marked complete.");
+});
+
+for (const via of ["tool", "command"]) test("paused Goal completion preserves the newer run via " + via, async t => {
+  const h = setup(t);
+  await h.startGoal();
+  await h.commands.get("goal")!.handler("pause", h.ctx);
+  const owner = currentWorkflowOwner(h.entries)!;
+  h.entries.push({ type: "custom", customType: "pi-better-workflow", data: { version: 1, kind: "set", owner } });
+  if (via === "tool") await h.run("update_goal", { status: "complete" });
+  else await h.commands.get("goal")!.handler("complete", h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "complete");
+  assert.deepEqual(currentWorkflowOwner(h.entries), owner);
 });
 
 test("update_goal complete is allowed once the scheduler reports finish", async (t) => {

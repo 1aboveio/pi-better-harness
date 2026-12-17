@@ -6,6 +6,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.81.2] - 2026-12-17
+
+- Finish a detached Goal's remaining Todo steps with `update_todo({completeDetached:{goalId,step}})` while keeping the newer task and its ledger intact.
+- Resume the original workflow run after invoking the same skill again.
+
+## [pi-better-goal@0.19.6] - 2026-12-17
+
+- Restore the original plan on explicit Goal resume. Completing a paused Goal leaves newer workflow runs in place.
+
+## [pi-better-server@0.18.6] - 2026-12-17
+
+- Reuse unchanged recent terminal tasks during running-task inventory checks.
+
+## [pi-better-background-tasks@0.25.2] - 2026-12-17
+
+- Use Server 0.18.6 for background task observation.
+
+## [pi-better-subagents@0.47.3] - 2026-12-17
+
+- Share Server 0.18.6 with Background Tasks 0.25.2.
+
 ## [pi-better-harness@0.81.1] - 2026-12-17
 
 - Keep an unfinished Goal active when a later run of the same skill finishes. Reduce repeated database reads when checking recent background tasks.
