@@ -1,4 +1,5 @@
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -568,6 +569,49 @@ test("pending callback backlog exceeding the wire allowance stays compact withou
     assert.ok(next.every((row: any) => !initial.some((old: any) => old.id === row.id)), "manager pruning advances visible pointers without requiring full backlog projection");
     assert.equal(observation.metrics.runnerSnapshots, 0);
   } finally { await observation.close(); writer.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const unrelated of [1, 16]) test(`one wait change skips supervision reads for ${unrelated} unrelated sessions`, async () => {
+  const root = mkdtempSync("/tmp/bg-grant-");
+  const path = join(root, "operation-coordinator.sqlite");
+  const store = openStore({ path });
+  const db = new DatabaseSync(path);
+  const reads: string[] = [];
+  const reader = { prepare(sql: string) {
+    const statement = db.prepare(sql);
+    if (sql !== "SELECT value FROM coordinator_state WHERE key = ?") return statement;
+    return { get(key: string) {
+      if (key.startsWith("result-supervision-v1:")) reads.push(key);
+      return statement.get(key);
+    } };
+  } };
+  const observation = new BackgroundObservation(root, root, undefined, undefined, () => reader);
+  const owner = { kind: "parent-session", sessionId: "parent-0", workspace: realpathSync(root) };
+  try {
+    for (let i = 0; i <= unrelated; i++) {
+      const operationId = "op-" + i, taskId = "bgs_" + String(i).padStart(20, "0");
+      const parent = { ...owner, sessionId: "parent-" + i };
+      store.registerOperation({ owner: parent, operationId, taskId, launchToken: operationId, observer: { kind: "local-supervisor", version: "1" } });
+      db.prepare("UPDATE operations SET supervision_host_id='server:fixture' WHERE operation_id=?").run(operationId);
+      db.prepare("INSERT INTO coordinator_state(key,value) VALUES(?,?)").run("result-supervision-v1:" + operationId,
+        JSON.stringify({ launchToken: operationId, directory: root }));
+      store.recordTerminalOutcome({ operationId, owner: parent, eventId: operationId, outcome: "succeeded",
+        evidence: [{ kind: "terminal-record", ref: operationId }] });
+      const scope = { cwd: owner.workspace, sessionId: parent.sessionId };
+      observation.retain(scope);
+      assert.equal(observation.read(scope).length, 1, observation.reason);
+    }
+    observation.refresh();
+    reads.length = 0;
+    store.registerWait({ waitId: "changed", owner, dependencies: [{ operationId: "op-0" }], continuationNote: "Read result" });
+    observation.refresh();
+    assert.equal(observation.status, "ready", observation.reason);
+    assert.deepEqual(reads, ["result-supervision-v1:op-0"]);
+    reads.length = 0;
+    observation.refresh();
+    assert.deepEqual(reads, []);
+    assert.equal(observation.read({ cwd: owner.workspace, sessionId: owner.sessionId })[0].waits[0].waitId, "changed");
+  } finally { await observation.close(); db.close(); store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test("recent terminal cache follows atomic sidecar changes without timed rereads or foreign-scope crowding", async () => {
