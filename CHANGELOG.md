@@ -6,6 +6,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.81.1] - 2026-12-17
+
+- Keep an unfinished Goal active when a later run of the same skill finishes. Reduce repeated database reads when checking recent background tasks.
+
+## [pi-better-goal@0.19.5] - 2026-12-17
+
+- Verify that the active workflow run belongs to the Goal before accepting scheduler completion.
+
+## [pi-better-server@0.18.5] - 2026-12-17
+
+- Reuse the captured supervision directory while a task's launch identity and dependency version are unchanged.
+
+## [pi-better-background-tasks@0.25.1] - 2026-12-17
+
+- Use Server 0.18.5 for background task observation.
+
+## [pi-better-subagents@0.47.2] - 2026-12-17
+
+- Share Server 0.18.5 with Background Tasks 0.25.1.
+
 ## [pi-better-harness@0.81.0] - 2026-12-16
 
 - Sign in once with `ssh_session open` and reuse the connection for background jobs and watches. After a disconnect, sign in again and use `bg_task` with `action: "rebind"` to resume observation without repeating the job.

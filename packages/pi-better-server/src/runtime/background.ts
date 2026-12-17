@@ -49,7 +49,7 @@ export class BackgroundObservation {
   private knownCoordinator = false;
   private rows: any[] = [];
   private runnerObservations = new WeakMap<object, { operation: any; inspection: any; reasons?: ReturnType<typeof runnerReasons> }>();
-  private terminalProjections = new Map<string, { version: string; authority: string; operation: any; inspection: any; row: any; dependencyVersion?: number }>();
+  private terminalProjections = new Map<string, { version: string; authority: string; directory: string; operation: any; inspection: any; row: any; dependencyVersion?: number }>();
   private hasInputVersions = false;
   private inbox: any;
   private indexDb: any;
@@ -504,16 +504,19 @@ export class BackgroundObservation {
   private project(operations: any[], useCache = true) {
       return operations.map((op: any) => {
         try {
-        const directory = this.directoryFor(op);
-        this.observeDirectory(directory);
         const saved = this.terminalProjections.get(op.operation_id);
         const cached = saved && { ...saved };
-        const authority = JSON.stringify([op, directory]);
         const work = !useCache ? this.metrics.sourceWork.history : this.repairIds.has(op.operation_id) && !this.dirtyOperations.has(op.operation_id)
           ? this.metrics.sourceWork.repair : this.metrics.sourceWork.active;
         const dependencyVersion = this.hasInputVersions
           ? Number(this.db.prepare("SELECT revision FROM background_input_versions WHERE operation_id=?").get(op.operation_id)?.revision ?? 0)
           : undefined;
+        // The coordinator versions supervision grants alongside waits and bindings.
+        const directory = cached && dependencyVersion !== undefined && cached.dependencyVersion === dependencyVersion
+          && cached.operation.launch_token === op.launch_token && cached.operation.supervision_host_id === op.supervision_host_id
+          ? cached.directory : this.directoryFor(op);
+        this.observeDirectory(directory);
+        const authority = JSON.stringify([op, directory]);
         const observedPath = join(directory, "observed", `${op.task_id}.json`);
         const paths = [observedPath,
           ...["launch.json", "claim.json", "command.json", "result.json", "lost.json", "stop.json", "cleanup.json"]
@@ -568,7 +571,7 @@ export class BackgroundObservation {
           dismissedAt: context.dismissedAt, exitCode: inspection?.result?.exitCode ?? null,
           signal: inspection?.result?.signal ?? null, logPaths: inspection?.logs ?? {} };
         this.terminalProjections.delete(op.operation_id);
-        this.terminalProjections.set(op.operation_id, { version, authority, operation: op, inspection, row, dependencyVersion });
+        this.terminalProjections.set(op.operation_id, { version, authority, directory, operation: op, inspection, row, dependencyVersion });
         if (this.terminalProjections.size > 4096) this.terminalProjections.delete(this.terminalProjections.keys().next().value!);
         return row;
         } catch (error) { this.dirtyOperations.add(op.operation_id); throw error; }

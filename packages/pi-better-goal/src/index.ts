@@ -45,7 +45,7 @@ import { createRenderScheduler } from "./shared-render-scheduler.js";
 import { initializeNavigatorPanels, setNavigatorPanel } from "./shared-navigator-panels.js";
 import { collectSubagentActivity } from "./subagents.js";
 import { currentWorkflowOwner, restoredWorkflowMatches, ISSUE_WORKFLOW_SKILLS, skillCommandName, workflowEntry, workflowOwnerFromSkill, WORKFLOW_ENTRY_TYPE } from "./workflow.js";
-import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, completionPlan, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
+import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, completionPlan, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
 import { canStartGoalFromOutcome, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
 import {
@@ -1368,6 +1368,10 @@ function installGoal(pi: ExtensionAPI): void {
       }
       const releaseOwner = boundWorkflow(current, ctx);
       const gated = current.status === "active" ? releaseOwner : null;
+      if (gated && !ownsCurrentRun(ctx.sessionManager.getBranch(), gated, current.goalId)) {
+        return { content: [{ type: "text", text: "Goal not marked complete. A different workflow run is active. Resume the original Goal's run." }],
+          details: { ok: false, goal: current } };
+      }
       const branch = ctx.sessionManager.getBranch();
       const checkedPlan = gated ? completionPlan(branch, gated) : undefined;
       const verdict = gated ? await completionGate(branch, gated) : null;
@@ -1382,7 +1386,8 @@ function installGoal(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: "Goal changed during the completion check. Read the current Goal." }], details: { ok: false, goal: latest } };
       }
       const activeOwner = boundWorkflow(latest, ctx);
-      if (releaseOwner?.name !== activeOwner?.name || releaseOwner?.path !== activeOwner?.path) {
+      if (releaseOwner?.name !== activeOwner?.name || releaseOwner?.path !== activeOwner?.path ||
+          (gated && !ownsCurrentRun(ctx.sessionManager.getBranch(), gated, current.goalId))) {
         return { content: [{ type: "text", text: "Workflow changed during the completion check. Read the current Goal." }], details: { ok: false, goal: latest } };
       }
       const activePlan = gated && activeOwner ? completionPlan(ctx.sessionManager.getBranch(), activeOwner) : undefined;

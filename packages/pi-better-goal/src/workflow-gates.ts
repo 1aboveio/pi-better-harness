@@ -70,6 +70,14 @@ export function findScheduler(owner: WorkflowOwner): string | undefined {
  * Invoking a workflow skill again starts a new run, so a later owner entry drops the old binding.
  */
 export function boundPlanEntry(entries: Iterable<EntryLike>, owner: WorkflowOwner, goalId?: string) {
+  return resolvePlanBinding(entries, owner, goalId).plan;
+}
+
+export function ownsCurrentRun(entries: Iterable<EntryLike>, owner: WorkflowOwner, goalId: string) {
+  return resolvePlanBinding(entries, owner, goalId).current;
+}
+
+function resolvePlanBinding(entries: Iterable<EntryLike>, owner: WorkflowOwner, goalId?: string) {
   let plan: { version: 1; kind: "set"; owner: string; path: string; runId?: string } | undefined;
   let ownsRun = false;
   let foundGoal = false;
@@ -105,7 +113,7 @@ export function boundPlanEntry(entries: Iterable<EntryLike>, owner: WorkflowOwne
         continue;
       }
       // A later invocation, even of the same skill, starts a different run.
-      if (foundGoal && ownsRun && (data.kind === "set" || data.kind === "clear")) break;
+      if (foundGoal && ownsRun && (data.kind === "set" || data.kind === "clear")) return { plan, current: false };
       if (data.kind === "clear") ownsRun = false;
       if (data.kind === "set") {
         ownsRun = isRecord(data.owner) && data.owner.name === owner.name && data.owner.path === owner.path;
@@ -121,7 +129,8 @@ export function boundPlanEntry(entries: Iterable<EntryLike>, owner: WorkflowOwne
         ...(typeof data.runId === "string" && { runId: data.runId }) };
     }
   }
-  return !goalId || (foundGoal && ownsRun) ? plan : undefined;
+  const current = !goalId || (foundGoal && ownsRun && !handback);
+  return { plan: !goalId || (foundGoal && ownsRun) ? plan : undefined, current };
 }
 
 export function boundPlanPath(entries: Iterable<EntryLike>, owner: WorkflowOwner): string | undefined {

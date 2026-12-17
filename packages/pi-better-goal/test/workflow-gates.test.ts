@@ -358,6 +358,25 @@ test("scheduler finish is refused after a revision change in the same bound run"
   assert.equal(h.text(await h.run("update_goal", { status: "complete" })), "Goal marked complete.");
 });
 
+test("a second invocation of the same skill cannot complete the original Goal", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  h.scheduler([{ action: "wait", unit: null, detail: "first run is unfinished" }]);
+  const owner = currentWorkflowOwner(h.entries)!;
+  h.entries.push({ type: "custom", customType: "pi-better-workflow", data: { version: 1, kind: "set", owner } });
+  const second = join(h.runDir, "..", "run-2");
+  mkdirSync(second);
+  const path = join(second, "task-plan.json");
+  writeFileSync(path, JSON.stringify({ runId: "run-2", units: [] }));
+  writeFileSync(join(second, "stub.json"), JSON.stringify({ exit: 1, stdout: { due: [FINISH], waiting: [], mode: "full" } }));
+  h.entries.push({ type: "custom", customType: "pi-better-workflow-plan",
+    data: { version: 1, kind: "set", owner: owner.name, path, runId: "run-2" } });
+  const result = await h.run("update_goal", { status: "complete" });
+  assert.match(h.text(result), /different workflow run/);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+  assert.deepEqual(currentWorkflowOwner(h.entries), owner);
+});
+
 test("update_goal complete is allowed once the scheduler reports finish", async (t) => {
   const h = setup(t);
   await h.startGoal();
