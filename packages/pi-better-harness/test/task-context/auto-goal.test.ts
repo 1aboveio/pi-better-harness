@@ -103,6 +103,43 @@ test("an enabled Harness must acknowledge the completion audit", async t => {
 
 const accepted = { objective: "Ship checkout", doneWhen: ["Checkout succeeds"], boundaries: ["No production writes"] };
 
+for (const state of ["active", "paused", "handback"] as const) test(`/goal clear detaches the rush-issues plan across reload (${state})`, async t => {
+  const h = await fixture(t, { workflow: "available" });
+  await h.emit("input", { text: "/skill:rush-issues #1", source: "interactive" });
+  const path = join(h.ctx.cwd, ".resolve-issues/rush/run-1/task-plan.json");
+  mkdirSync(join(path, ".."), { recursive: true });
+  const plan = JSON.stringify({ runId: "run-1", planRevision: 1, units: [] });
+  writeFileSync(path, plan);
+  await h.update({ workflow: { path, revision: 1 } });
+  assert.equal(h.goal()?.command?.name, "skill:rush-issues");
+  assert.equal((await h.getTodo()).workflowOwner, "rush-issues");
+  const goalId = h.goal()!.goalId;
+  if (state === "paused") await h.command("pause");
+  if (state === "handback") assert.equal((await h.releaseWorkflow()).goalPaused, true);
+  await h.command("clear");
+  assert.equal(h.goal(), null);
+  assert.equal(restoreOutcome(h.entries, undefined, goalId)?.status, "paused");
+  assert.equal((await h.getGoal()).hasGoal, false);
+  assert.equal(currentWorkflowOwner(h.entries), null);
+  assert.equal((await h.getTodo()).workflowOwner, undefined);
+  await h.emit("session_tree");
+  assert.equal((await h.getGoal()).hasGoal, false);
+  assert.equal((await h.getTodo()).hasPlan, false);
+  assert.equal(readFileSync(path, "utf8"), plan);
+  await h.update({ todo: [{ step: "Verify receipts", status: "pending" }] });
+  assert.equal(h.goal(), null);
+});
+
+test("/goal clear preserves a later invocation of the same workflow", async t => {
+  const h = await fixture(t, { workflow: "available" });
+  await h.emit("input", { text: "/skill:rush-issues #1", source: "interactive" });
+  await h.emit("input", { text: "/skill:rush-issues #2", source: "interactive" });
+  await h.command("clear");
+  assert.equal(h.goal(), null);
+  assert.equal((await h.getGoal()).hasGoal, false);
+  assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
+});
+
 for (const first of ["pause", "resume"] as const) {
   test(`/goal ${first} controls a restored Todo with no execution record or doneWhen`, async t => {
     const h = await fixture(t, { autoStart: false });

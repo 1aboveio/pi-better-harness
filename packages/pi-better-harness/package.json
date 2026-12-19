@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.81.2",
+  "version": "0.81.3",
   "description": "Make Pi a reliable coding agent. Run background tasks, delegate code reviews to subagents, and track work with Goals and Todo. Includes an opt-in write sandbox and SSH tools.",
   "license": "MIT",
   "type": "module",
@@ -97,7 +97,7 @@
     "marked": "18.0.5",
     "openai": "6.26.0",
     "pi-better-background-tasks": "0.25.2",
-    "pi-better-goal": "0.19.6",
+    "pi-better-goal": "0.19.7",
     "pi-better-sandbox": "0.16.2",
     "pi-better-server": "0.18.6",
     "pi-better-ssh": "0.6.0",

@@ -46,6 +46,8 @@ export function canStartGoalFromOutcome(value: unknown, reopenedGoal?: Pick<Goal
  */
 export interface TaskContextRequest {
   action: TaskContextAction;
+  clearWorkflowGoal?: boolean;
+  detachPlan?: boolean;
   auditHandled?: boolean;
   savedGoal?: { objective: string; status: string; goalId?: string; reopenedGoalId?: string };
   handoffOwner?: string;
@@ -80,7 +82,8 @@ export interface TaskContextRequest {
  */
 export function requestTaskContext(
   pi: Pick<ExtensionAPI, "events">,
-  action: TaskContextAction | { action: "audit"; workflowOwnsPlan: boolean },
+  action: TaskContextAction | { action: "audit"; workflowOwnsPlan: boolean }
+    | { action: "pause"; clearWorkflowGoal: true; detachPlan: boolean },
   goal?: GoalSnapshot | null,
   width?: number,
   manual = false,

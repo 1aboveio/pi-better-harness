@@ -1097,6 +1097,16 @@ function taskContextExtension(pi: ExtensionAPI): void {
     if (!event || typeof event !== "object") return;
     const request = event as TaskContextRequest;
     request.enabled = true;
+    if (request.action === "pause" && request.clearWorkflowGoal && request.goalId) {
+      if (outcome?.goalId === request.goalId) {
+        saveOutcome({ ...outcome, status: "paused" });
+        pi.appendEntry(OUTCOME_ENTRY, { version: 1, clearedGoalId: request.goalId });
+        outcome = null;
+      }
+      if (request.detachPlan) clearWorkflowPlan();
+      refresh(true);
+      return;
+    }
     if (request.action === "saved" || request.action === "adopt") {
       const saved = outcome ?? (currentPlan?.steps.some(step => step.status !== "completed")
         ? { objective: "Complete the current Todo.", status: "active" as const } : null);

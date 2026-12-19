@@ -480,10 +480,18 @@ function installGoal(pi: ExtensionAPI): void {
     lastAgentEvidence = null;
     const current = getGoal(ctx);
     const wasVisible = current !== null && isGoalClockVisible(current);
-    // Clearing pauses a Harness-bound outcome; it never deletes or completes it.
-    if (current) requestTaskContext(pi, "pause", current);
+    const owner = getWorkflow(ctx);
+    // Use persisted provenance even if the skill has since been removed.
+    const binding = current && (current.workflowBinding === undefined
+      ? currentWorkflowOwner(ctx.sessionManager.getBranch(), current.goalId) : current.workflowBinding);
+    const release = current && owner && binding?.name === owner.name && binding.path === owner.path &&
+      ownsCurrentRun(ctx.sessionManager.getBranch(), owner, current.goalId);
+    if (current) requestTaskContext(pi, binding ? {
+      action: "pause", clearWorkflowGoal: true,
+      detachPlan: !!release || (!owner && current.pauseReason === "handback"),
+    } : "pause", current);
     pi.appendEntry(EXTENSION_NAME, goalClearEntry(current?.goalId ?? null, source));
-    if (getWorkflow(ctx)) recordWorkflow(null);
+    if (release) recordWorkflow(null);
     continuationQueuedFor = null;
     backgroundDrainTracker = null;
     clearIdleContinuation();
@@ -1506,7 +1514,12 @@ function installGoal(pi: ExtensionAPI): void {
       if (!owner) return { content: [{ type: "text", text: "No workflow owns this session." }], details: { released: false } };
       const goal = getGoal(ctx);
       const gated = goal?.status === "active" ? boundWorkflow(goal, ctx) : null;
+      const execution = executionGeneration;
       const verdict = gated ? await pauseGate(ctx.sessionManager.getBranch(), gated) : null;
+      if (goal && gated && (execution !== executionGeneration || !ownsCurrentRun(ctx.sessionManager.getBranch(), gated, goal.goalId))) {
+        return { content: [{ type: "text", text: "Goal or workflow changed during the release check. Read the current Goal." }],
+          details: { released: false, goalPaused: false } };
+      }
       if (verdict && !verdict.allow) {
         return { content: [{ type: "text", text: verdict.message }], details: { released: false, goalPaused: false } };
       }

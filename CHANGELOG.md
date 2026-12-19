@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.81.3] - 2026-12-19
+
+- `/goal clear` removes the cleared workflow Goal and its plan from the current view, including after a reload. The plan file and Goal history remain available.
+
+## [pi-better-goal@0.19.7] - 2026-12-19
+
+- Clearing a workflow Goal prevents a pending handback from restoring it and leaves newer workflow runs alone.
+
 ## [pi-better-harness@0.81.2] - 2026-12-17
 
 - Finish a detached Goal's remaining Todo steps with `update_todo({completeDetached:{goalId,step}})` while keeping the newer task and its ledger intact.
