@@ -46,7 +46,8 @@ export function restoreOutcome(
   let outcome: Outcome | null = null;
   for (const [index, entry] of entries.entries()) {
     if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
-    const data = entry.data as { version?: number; outcome?: Outcome } | null;
+    const data = entry.data as { version?: number; outcome?: Outcome; clearedGoalId?: string } | null;
+    if (data?.version === 1 && !boundGoalId && outcome?.goalId && data.clearedGoalId === outcome.goalId) outcome = null;
     if (data?.version !== 1 || !data.outcome) continue;
     if (boundGoalId !== undefined && data.outcome.goalId !== boundGoalId) continue;
     try {

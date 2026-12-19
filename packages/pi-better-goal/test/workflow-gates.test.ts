@@ -145,6 +145,19 @@ function runFiles(runDir: string): Record<string, string> {
 
 const FINISH: Due = { action: "finish", unit: null, detail: "every unit is delivered: write the handoff" };
 
+test("/goal clear during release_workflow cannot resurrect a rush-issues Goal", async (t) => {
+  const h = setup(t);
+  await h.startGoal();
+  h.scheduler([]);
+  const release = h.run("release_workflow");
+  await h.commands.get("goal")!.handler("clear", h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx), null);
+  const result = await release;
+  assert.equal(currentGoalSnapshot(h.ctx), null);
+  assert.equal(currentWorkflowOwner(h.entries), null);
+  assert.equal((result.details as { released: boolean }).released, false);
+});
+
 test("real scheduler: live settlement snapshots review and result records without copying review checkouts", async (t) => {
   const h = setupRealScheduler(t);
   await h.startGoal();
