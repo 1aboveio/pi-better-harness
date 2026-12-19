@@ -47,9 +47,13 @@ are specific to Codex modes and are excluded. Pi's forced system prompt override
 still supplies the entire prompt when set.
 
 The daily synchronization workflow resolves the latest stable release of
-`openai/codex` to its commit and proposes a snapshot update. A repository can
-provide a scoped `CODEX_PROMPT_SYNC_TOKEN` with contents and pull requests write
-access when its default Actions token cannot open PRs. Run
+`openai/codex` to its commit. It skips version-only updates and model reordering.
+When templates or model membership change, it pushes a review branch and opens
+a GitHub issue with a summary, a downloadable per-model diff and a link to open
+a PR. The diff expires with the Actions artifact. The same changes against the
+same snapshot are reported once, even across releases. Set a repository-scoped
+`CODEX_PROMPT_SYNC_TOKEN` with contents and pull requests write access to open a
+PR directly instead. Run
 `node scripts/sync-codex-model-prompts.mjs` to reproduce the update.
 The separate opt-in `node scripts/codex-model-prompt.eval.mjs 2` uses the
 configured OpenAI provider for paired first-action probes with inert tools.

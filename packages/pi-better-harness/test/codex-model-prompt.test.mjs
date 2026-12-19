@@ -12,7 +12,7 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { deliverBackgroundTasksPrompt } from "../../pi-better-background-tasks/src/prompt.ts";
 import { reconstructNativeInstructions } from "../lib/native-instruction-evidence.mjs";
-import { installCatalog } from "../../../scripts/sync-codex-model-prompts.mjs";
+import { changeReport, installCatalog } from "../../../scripts/sync-codex-model-prompts.mjs";
 import register, { readCodexTemplate } from "../lib/codex-model-prompt.mjs";
 import { shareSession, startPromptWeb } from "../lib/prompt-web.mjs";
 
@@ -121,6 +121,37 @@ function useAgentDir(t, dir) {
     else process.env.PI_CODING_AGENT_DIR = previous;
   });
 }
+
+test("release-only changes and reordering leave the active snapshot untouched", t => {
+  const dir = temp(t);
+  const rows = ["one", "two"].map(slug => ({ slug, model_messages: { instructions_template: slug } }));
+  installCatalog(dir, "rust-v1.0.0", "a".repeat(40), { models: rows });
+  const index = () => readFileSync(join(dir, "catalog.json"), "utf8");
+  const original = index();
+  assert.equal(installCatalog(dir, "rust-v1.1.0", "b".repeat(40), { models: rows.reverse() }), undefined);
+  assert.equal(index(), original);
+  assert.throws(() => installCatalog(dir, "rust-v1.0.0", "c".repeat(40), { models: rows }), /pinned release changed/);
+  const removal = installCatalog(dir, "rust-v1.2.0", "d".repeat(40), { models: rows.slice(1) });
+  assert.deepEqual(removal.changes.map(c => c.slug), ["two"]);
+});
+
+test("notification groups identical updates across releases and shows per-model differences", t => {
+  const row = (slug, instructions_template) => ({ slug, model_messages: { instructions_template } });
+  function compare(version, word) {
+    const dir = temp(t);
+    installCatalog(dir, "rust-v1.0.0", "a".repeat(40), { models: [row("a", "# Tools\nold\n"), row("b", "same")] });
+    const update = installCatalog(dir, version, "b".repeat(40), { models: [row("c", "same"), row("a", `# Tools\n${word}\n`)] });
+    return { ...changeReport(dir, update), key: update.key };
+  }
+  const { key, summary, patch } = compare("rust-v1.1.0", "new");
+  assert.equal(key, compare("rust-v1.2.0", "new").key);
+  assert.notEqual(key, compare("rust-v1.2.0", "changed").key);
+  assert.match(summary, /`a` \| Updated \| 0 \| Tools/);
+  assert.match(summary, /`b` \| Removed \| -4/);
+  assert.match(summary, /`c` \| Added \| \+4/);
+  assert.match(patch, /Model: a\n[^]*-old\n\+new\n/);
+  assert.match(patch, /Model: b\n[^]*-same\n[^]*Model: c\n[^]*\+same\n/);
+});
 
 test("import is byte-exact, repeatable, retains history and does not publish a failed update", t => {
   const dir = temp(t);
