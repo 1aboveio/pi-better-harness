@@ -7,6 +7,7 @@ export const TASK_CONTEXT_EVENT = "pi-better-harness:task-context";
 export type TaskContextAction = "saved" | "adopt" | "inspect" | "audit" | "start" | "bind" | "pause" | "resume" | "complete";
 
 export const OUTCOME_ACCEPTED_EVENT = "pi-better-harness:outcome-accepted";
+export const DETACHED_STEP_COMPLETED_EVENT = "pi-better-harness:detached-step-completed";
 
 /** The Todo panel probes once on installation and requests a start only on a user click. */
 export const GOAL_PANEL_START_EVENT = "pi-better-goal:panel-start";
@@ -49,6 +50,7 @@ export interface TaskContextRequest {
   clearWorkflowGoal?: boolean;
   detachPlan?: boolean;
   auditHandled?: boolean;
+  detachedTodoOpen?: boolean;
   savedGoal?: { objective: string; status: string; goalId?: string; reopenedGoalId?: string };
   handoffOwner?: string;
   manual?: boolean;

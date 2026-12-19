@@ -18,7 +18,7 @@ import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, formatOutcome, type Outc
 import { changeLedgerPreference, parseOutcomeTodoPreferences } from "./preferences.js";
 import { canRenderTaskRuntime, renderCompactTaskHeader, type CompactTaskHeader } from "./compact-task-header.js";
 import type { GoalSnapshot } from "pi-better-goal/src/types.ts";
-import { GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
+import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
 
 import {
   completedPlanClearDelay,
@@ -719,6 +719,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
         remaining.splice(index, 1);
         const detached = { goalId, openSteps: remaining, ledgerId: work.ledgerId };
         pi.appendEntry(OUTCOME_ENTRY, { version: 1, detached });
+        pi.events.emit(DETACHED_STEP_COMPLETED_EVENT, { sessionId: ctx.sessionManager.getSessionId(), goalId, hasRemaining: remaining.length > 0 });
         return { content: [{ type: "text", text: `Completed detached Todo step: ${step}` }], details: detached };
       }
       if (input.ledger !== undefined) {
@@ -1135,6 +1136,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
           }
           request.openSteps = work.openSteps;
           if (!current && work.openSteps.length && !request.ledgerBlocker) {
+            request.detachedTodoOpen = true;
             request.ledgerBlocker = `After doing each detached step, call update_todo({completeDetached:{goalId:${JSON.stringify(request.goalId)},step:"exact step text"}}).`;
           }
         }

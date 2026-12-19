@@ -103,6 +103,7 @@ test("an enabled Harness must acknowledge the completion audit", async t => {
 
 const accepted = { objective: "Ship checkout", doneWhen: ["Checkout succeeds"], boundaries: ["No production writes"] };
 
+
 for (const state of ["active", "paused", "handback"] as const) test(`/goal clear detaches the rush-issues plan across reload (${state})`, async t => {
   const h = await fixture(t, { workflow: "available" });
   await h.emit("input", { text: "/skill:rush-issues #1", source: "interactive" });
@@ -700,6 +701,143 @@ test("agent completion consults bound dynamic work and reuses the recorded objec
   assert.equal((await h.complete()).details.ok, true);
   assert.equal(h.goal()?.status, "complete");
 });
+
+test("a rejected detached completion cannot loop through changing reports and inspections", async t => {
+  const h = await fixture(t);
+  await h.update({ outcome: accepted, todo: [{ step: "Verify checkout", status: "pending" }] });
+  const goalId = h.goal()!.goalId;
+  await h.update({ newTask: true, outcome: { objective: "Refunds" } });
+  const evidence = [{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }];
+  const turn = async (attempt: number) => {
+    h.setIdle(false);
+    await h.emit("agent_start");
+    const messages: unknown[] = [];
+    if (attempt === 0 || attempt === 5) {
+      const rejected = await h.complete(evidence);
+      assert.deepEqual(rejected.details.openSteps, ["Verify checkout"]);
+      messages.push({ role: "toolResult", toolName: "update_goal", ...rejected });
+    } else if (attempt % 2) {
+      messages.push({ role: "toolResult", toolName: "codemode", content: [{ type: "text", text: `Elapsed ${attempt}` }] });
+    }
+    messages.push({ role: "assistant", content: [{ type: "text", text: `Release verified, report ${attempt}` }] });
+    await h.emit("agent_end", { messages });
+    h.setIdle(true);
+    await h.emit("agent_settled");
+    t.mock.timers.tick(720_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  const before = h.messages.length;
+  for (let i = 0; i <= 10; i++) await turn(i);
+  assert.equal(h.messages.length - before, 10, "unchanged detached work exhausts the retry allowance");
+  assert.equal(h.goal()?.status, "active");
+  await h.update({ completeDetached: { goalId, step: "Verify checkout" } });
+  assert.equal((await h.getGoal()).continuation.blocked, true, "progress does not release an exhausted hold");
+  await h.command("resume");
+  assert.equal(h.messages.length - before, 11, "explicit resume queues exactly one turn");
+  assert.equal((await h.getGoal()).continuation.blocked, false);
+  assert.equal((await h.complete(evidence)).details.ok, true);
+  assert.equal(h.outcome()?.objective, "Refunds");
+});
+
+test("partial detached progress restarts the retry allowance until the last step closes", async t => {
+  const h = await fixture(t);
+  await h.update({ outcome: accepted, todo: [
+    { step: "Verify checkout", status: "pending" }, { step: "Save receipt", status: "pending" },
+  ] });
+  const goalId = h.goal()!.goalId;
+  await h.update({ newTask: true, outcome: { objective: "Refunds" } });
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await h.emit("agent_start");
+    if (attempt === 0) await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }]);
+    if (attempt === 2) await h.update({ completeDetached: { goalId, step: "Verify checkout" } });
+    if (attempt === 4) await h.update({ completeDetached: { goalId, step: "Save receipt" } });
+    await h.emit("agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: `Report ${attempt}` }] }] });
+    await h.emit("agent_settled");
+    assert.equal((await h.getGoal()).continuation.noProgressRetries, [0, 1, 0, 1, 0, 0][attempt], `turn ${attempt}`);
+  }
+  assert.equal(h.goal()?.status, "active", "closing the last step still requires explicit completion");
+  assert.equal((await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }])).details.ok, true);
+});
+
+for (const reset of ["partial step", "input", "background drain", "resume"] as const) {
+  test(`remaining detached work still bounds changing reports after ${reset}`, async t => {
+    const h = await fixture(t);
+    let active = false;
+    if (reset === "background drain") h.events.emit("pi-better-goal:register-provider", {
+      id: "fixture",
+      getActivity: () => ({ providerId: "fixture", items: active ? [{ id: "work", status: "running", active: true }] : [] }),
+    });
+    await h.update({ goal: accepted, todo: ["Verify checkout", "Save receipt"].map(step => ({ step, status: "pending" })) });
+    const goalId = h.goal()!.goalId;
+    await h.update({ newTask: true, goal: { objective: "Refunds" } });
+    await h.emit("agent_start");
+    const rejection = await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }]);
+    assert.deepEqual(rejection.details.openSteps, ["Verify checkout", "Save receipt"]);
+    await h.emit("agent_end", { messages: [{ role: "toolResult", toolName: "update_goal", ...rejection }] });
+    await h.emit("agent_settled");
+    if (reset === "partial step") await h.update({ completeDetached: { goalId, step: "Verify checkout" } });
+    if (reset === "input") await h.emit("input", { source: "interactive", text: "What remains?" });
+    if (reset === "resume") {
+      await h.command("pause");
+      assert.equal(h.goal()?.status, "paused");
+      await h.command("resume");
+      assert.equal(h.goal()?.status, "active");
+      assert.equal(h.goal()?.goalId, goalId);
+      assert.equal(h.outcome()?.objective, "Refunds");
+    }
+    if (reset === "background drain") {
+      active = true;
+      await h.emit("agent_start");
+      active = false;
+      await h.emit("tool_execution_start", { toolName: "ask_user_question", toolCallId: "ask" });
+    }
+    const before = h.messages.length;
+    for (let i = 0; i <= 10; i++) {
+      if (i || reset !== "background drain") await h.emit("agent_start");
+      await h.emit("agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: `Report ${i}` }] }] });
+      h.setIdle(true);
+      await h.emit("agent_settled");
+      t.mock.timers.tick(720_000);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(h.messages.length - before, Math.min(i + 1, 10), `turn ${i}`);
+      h.setIdle(false);
+    }
+    assert.equal((await h.getGoal()).continuation.blocked, true);
+  });
+}
+
+for (const state of ["paused", "held"] as const) {
+  test(`first detached audit while ${state} keeps the stop until explicit resume`, async t => {
+    const h = await fixture(t);
+    await h.update({ goal: accepted, todo: [{ step: "Verify checkout", status: "pending" }] });
+    const goalId = h.goal()!.goalId;
+    if (state === "paused") await h.command("pause");
+    await h.update({ newTask: true, goal: { objective: "Refunds" }, todo: [{ step: "Verify refunds", status: "pending" }] });
+    if (state === "held") {
+      for (let i = 0; i <= 10; i++) {
+        await h.emit("agent_start");
+        await h.emit("agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: "Waiting" }] }] });
+        await h.emit("agent_settled");
+      }
+    }
+    const before = h.messages.length;
+    const savedPlan = (await h.getTodo()).plan;
+    const audit = await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }]);
+    assert.deepEqual(audit.details.openSteps, ["Verify checkout"]);
+    await h.emit("session_start", { reason: "reload" });
+    if (state === "held") {
+      const { continuation } = await h.getGoal();
+      assert.equal(continuation.blocked, true);
+      assert.equal(continuation.noProgressRetries, 10);
+    } else assert.equal(h.goal()?.status, "paused");
+    assert.equal(h.messages.length, before);
+    await h.command("resume");
+    assert.equal(h.messages.length, before + 1);
+    assert.equal(h.goal()?.goalId, goalId);
+    assert.equal(h.goal()?.status, "active");
+    assert.deepEqual((await h.getTodo()).plan, savedPlan);
+  });
+}
 
 test("evidence cannot complete a detached Goal with a required Todo", async t => {
   const h = await fixture(t);
