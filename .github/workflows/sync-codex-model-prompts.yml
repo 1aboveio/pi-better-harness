@@ -5,7 +5,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-  pull-requests: write
+  issues: write
+  pull-requests: read
 concurrency: official-codex-model-prompts
 jobs:
   sync:
@@ -18,26 +19,64 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node scripts/sync-codex-model-prompts.mjs
+      - id: sync
+        run: node scripts/sync-codex-model-prompts.mjs
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Validate and propose the official snapshot
+      - name: Skip changes already reported in an issue or PR
+        if: steps.sync.outputs.key != ''
+        id: notice
         env:
-          GH_TOKEN: ${{ secrets.CODEX_PROMPT_SYNC_TOKEN || github.token }}
-          BASE: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.sync.outputs.key }}
         run: |
-          dir=packages/pi-better-harness/lib/codex-models
-          test -n "$(git status --porcelain -- "$dir")" || exit 0
+          for kind in issue pr; do
+            count=$(gh api -X GET search/issues -f q="repo:$GITHUB_REPOSITORY is:$kind in:body $KEY" --jq 'if .incomplete_results then error("Incomplete search") else .total_count end')
+            if [[ "$count" != 0 ]]; then exit 0; fi
+          done
+          echo 'new=true' >> "$GITHUB_OUTPUT"
+      - name: Validate the official snapshot
+        if: steps.notice.outputs.new == 'true'
+        run: |
           npm ci --ignore-scripts --no-audit --no-fund
           node --import tsx --test packages/pi-better-harness/test/codex-model-prompt.test.mjs
-          tag=$(jq -r .active "$dir/catalog.json")
-          branch="automation/codex-prompts-$tag"
-          if git ls-remote --exit-code --heads origin "$branch"; then
-            test -z "$(gh pr list --state all --head "$branch" --json number --jq '.[].number')" || exit 0
+      - uses: actions/upload-artifact@v4
+        if: steps.notice.outputs.new == 'true'
+        id: diff
+        with:
+          name: codex-instructions
+          path: ${{ runner.temp }}/codex-instructions.diff
+          if-no-files-found: error
+      - name: Publish the update branch and notify maintainers
+        if: steps.notice.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PROMPT_SYNC_TOKEN || github.token }}
+          AUTO_PR: ${{ secrets.CODEX_PROMPT_SYNC_TOKEN != '' }}
+          BASE: ${{ github.event.repository.default_branch }}
+          TAG: ${{ steps.sync.outputs.tag }}
+          KEY: ${{ steps.sync.outputs.key }}
+          DIFF_URL: ${{ steps.diff.outputs.artifact-url }}
+        run: |
+          dir=packages/pi-better-harness/lib/codex-models
+          branch="automation/codex-prompts-$TAG-${KEY:0:12}"
+          existing=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -n "$existing" ]]; then
+            git fetch origin "refs/heads/$branch"
+            git add -- "$dir"
+            git diff --cached --exit-code FETCH_HEAD -- "$dir"
           else
             git switch -c "$branch"
             git add -- "$dir"
-            git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "Sync official Codex templates from $tag"
+            git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "Sync official Codex templates from $TAG"
             git push origin "$branch"
           fi
-          gh pr create --base "$BASE" --head "$branch" --title "Sync official Codex templates from $tag" --body "Update the bundled base instructions from https://github.com/openai/codex/releases/tag/$tag. See #1012."
+          body="$RUNNER_TEMP/codex-summary.md"
+          printf '\n[Download the full per-model diff](%s) | [Compare files](%s)\n\nChange ID: %s\n' \
+            "$DIFF_URL" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE...$branch" "$KEY" >> "$body"
+          title="Review Codex model instructions from $TAG"
+          if [[ "$AUTO_PR" == true ]]; then
+            gh pr create --base "$BASE" --head "$branch" --title "$title" --body-file "$body"
+          else
+            printf '\n[Create a pull request](%s)\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE...$branch?expand=1" >> "$body"
+            gh issue create --title "$title" --body-file "$body"
+          fi
