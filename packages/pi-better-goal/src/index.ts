@@ -47,7 +47,7 @@ import { collectSubagentActivity } from "./subagents.js";
 import { currentWorkflowOwner, restoredWorkflowMatches, ISSUE_WORKFLOW_SKILLS, skillCommandName, workflowEntry, workflowOwnerFromSkill, WORKFLOW_ENTRY_TYPE } from "./workflow.js";
 import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, completionPlan, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
-import { canStartGoalFromOutcome, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
+import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
 import {
   EVENT_ACTIVITY,
   sessionIdleEvent,
@@ -421,8 +421,8 @@ function installGoal(pi: ExtensionAPI): void {
     pi.appendEntry(EXTENSION_NAME, continuationStateEntry(state));
   };
 
-  const resetContinuationState = (goal: GoalSnapshot): void => {
-    appendContinuationState(createContinuationState(goal.goalId));
+  const resetContinuationState = (goal: GoalSnapshot, awaitingDetachedStep = false): void => {
+    appendContinuationState({ ...createContinuationState(goal.goalId), ...(awaitingDetachedStep && { awaitingDetachedStep }) });
   };
 
   const isForegroundBusy = (ctx: ExtensionContext): boolean =>
@@ -574,12 +574,13 @@ function installGoal(pi: ExtensionAPI): void {
     source: GoalEntrySource,
   ): { ok: true; goal: GoalSnapshot } | { ok: false; message: string } => {
     const current = getGoal(ctx);
-    const held = current?.status === "active" && currentContinuationState(ctx, current.goalId)?.blocked === true;
     if (!current) return { ok: false, message: "No Goal is set." };
+    const continuation = currentContinuationState(ctx, current.goalId);
+    const held = current.status === "active" && continuation?.blocked === true;
     if (current.status !== "paused" && !held) {
       return { ok: false, message: current.status === "active" ? "This Goal is already running." : `This Goal is ${current.status}.` };
     }
-    if (source === "tool" && currentContinuationState(ctx, current.goalId)?.blocked) {
+    if (source === "tool" && continuation?.blocked) {
       return { ok: false, message: "Only /goal resume or alt+g can reopen a no-progress hold." };
     }
     const owner = resolveResumeOwner(current, ctx);
@@ -594,7 +595,7 @@ function installGoal(pi: ExtensionAPI): void {
       }
     }
     setGoal(goal, ctx, source);
-    queueGoalContinuation(goal, ctx);
+    queueGoalContinuation(goal, ctx, continuation?.awaitingDetachedStep);
     return { ok: true, goal };
   };
 
@@ -618,14 +619,14 @@ function installGoal(pi: ExtensionAPI): void {
     }
   };
 
-  const queueGoalContinuation = (goal: GoalSnapshot, ctx: ExtensionContext): void => {
+  const queueGoalContinuation = (goal: GoalSnapshot, ctx: ExtensionContext, awaitingDetachedStep = false): void => {
     if (!isPokeable(goal) || continuationQueuedFor === goal.goalId) {
       return;
     }
     if (!boundCommandReady(goal, ctx)) return;
     clearIdleContinuation();
     continuationQueuedFor = goal.goalId;
-    resetContinuationState(goal);
+    resetContinuationState(goal, awaitingDetachedStep);
     sendGoalContinuation(goal, continuationPrompt(goal, getWorkflow(ctx)), "continuation");
   };
 
@@ -814,11 +815,14 @@ function installGoal(pi: ExtensionAPI): void {
     const goal = currentGoalSnapshot(ctx);
     const wakePlan = planBackgroundDrainWake(backgroundDrainTracker, goal, snapshot);
     backgroundDrainTracker = wakePlan.nextTracker;
-    if (isPokeable(goal) && wakePlan.wakeSignature && !currentContinuationState(ctx, goal.goalId)?.blocked) {
-      // Persist external progress now: a foreground/callback turn may cancel its delayed wake.
-      resetContinuationState(goal);
-      lastAgentEvidence = null;
-      if (!snapshot.foregroundRunning) scheduleIdleContinuation(goal, ctx, { drainSnapshot: snapshot });
+    if (isPokeable(goal) && wakePlan.wakeSignature) {
+      const state = currentContinuationState(ctx, goal.goalId);
+      if (!state?.blocked) {
+        // Persist external progress now: a foreground/callback turn may cancel its delayed wake.
+        resetContinuationState(goal, state?.awaitingDetachedStep);
+        lastAgentEvidence = null;
+        if (!snapshot.foregroundRunning) scheduleIdleContinuation(goal, ctx, { drainSnapshot: snapshot });
+      }
     }
 
     updateSessionIdle(goal);
@@ -1138,6 +1142,21 @@ function installGoal(pi: ExtensionAPI): void {
     event.feedback = acceptOutcome(ctx, event);
   });
 
+  const unsubscribeDetachedStep = pi.events.on(DETACHED_STEP_COMPLETED_EVENT, (value: unknown) => {
+    const ctx = currentCtx;
+    const event = value as { sessionId?: string; goalId?: string; hasRemaining?: boolean } | null;
+    if (!ctx || !event?.goalId || event.sessionId !== ctx.sessionManager.getSessionId() || typeof event.hasRemaining !== "boolean") return;
+    const goal = getGoal(ctx);
+    if (!goal || goal.goalId !== event.goalId) return;
+    const state = currentContinuationState(ctx, goal.goalId);
+    if (!state?.awaitingDetachedStep) return;
+    if (state.blocked || !isPokeable(goal)) {
+      if (!event.hasRemaining) appendContinuationState({ ...state, awaitingDetachedStep: false });
+      return;
+    }
+    resetContinuationState(goal, event.hasRemaining);
+  });
+
   const inspectGoal = (ctx: ExtensionContext) => {
     const current = getGoal(ctx);
     const saved = requestTaskContext(pi, "saved").savedGoal;
@@ -1164,7 +1183,10 @@ function installGoal(pi: ExtensionAPI): void {
     if (expectedSavedObjective !== undefined &&
         (savedGoal?.objective !== expectedSavedObjective || savedGoal.status !== "active" || savedGoal.goalId)) return;
     const warn = (message: string) => ctx.ui.notify(message, "warning");
-    if (savedGoal && (!current || current.goalId !== savedGoal.goalId)) {
+    // The explicit controls advertised by the retry hold target its execution, never a panel's saved task.
+    const detachedControl = expectedSavedObjective === undefined && current && current.status !== "complete" &&
+      savedGoal && current.goalId !== savedGoal.goalId && currentContinuationState(ctx, current.goalId)?.awaitingDetachedStep !== undefined;
+    if (!detachedControl && savedGoal && (!current || current.goalId !== savedGoal.goalId)) {
       if (current && current.status !== "complete") {
         warn("A different Goal still owns execution. Inspect it with /goal. Use /goal clear to release it before switching tasks.");
         return;
@@ -1418,6 +1440,18 @@ function installGoal(pi: ExtensionAPI): void {
       const evidence = [...input.evidence ?? [], ...audit.evidence ?? []];
       const missing = criteria.filter(criterion => !evidence.some(item => item.criterion === criterion && item.result.trim()));
       if (audit.ledgerBlocker || audit.openSteps?.length || missing.length) {
+        // Once verification is supplied, varying inspection output cannot clear an old checklist.
+        if (audit.detachedTodoOpen && !missing.length && !releaseOwner && (current.status === "active" || current.status === "paused")) {
+          const state = currentContinuationState(ctx, current.goalId);
+          if (!state?.awaitingDetachedStep) {
+            // A first audit can arrive during a hold. Only explicit resume may release it.
+            if (state && (state.blocked || current.status === "paused")) {
+              appendContinuationState({ ...state, awaitingDetachedStep: true });
+            } else {
+              resetContinuationState(current, true);
+            }
+          }
+        }
         const message = [
           "Verify the requested outcome before completing the Goal.",
           ...(audit.ledgerBlocker ? [audit.ledgerBlocker] : []),
@@ -1697,11 +1731,13 @@ function installGoal(pi: ExtensionAPI): void {
     // A paused goal stays paused while the user talks: the message is ordinary
     // conversation. Only /goal resume, the hotkey, or goal_resume resume it.
     const goal = getGoal(ctx);
-    if (goal?.status === "active" && !currentContinuationState(ctx, goal.goalId)?.blocked) {
+    if (goal?.status === "active") {
+      const state = currentContinuationState(ctx, goal.goalId);
+      if (state?.blocked) return;
       executionGeneration += 1;
       clearIdleContinuation();
       lastAgentEvidence = null;
-      resetContinuationState(goal);
+      resetContinuationState(goal, state?.awaitingDetachedStep);
     }
   });
 
@@ -1910,13 +1946,16 @@ function installGoal(pi: ExtensionAPI): void {
         return;
       }
     }
-    const evidence = lastAgentEvidence;
-    if (!evidence) {
+    if (!lastAgentEvidence) {
       scheduleIdleContinuation(goal, ctx);
       return;
     }
     const previous = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
     if (previous.blocked) return;
+    const awaitingStep = previous.awaitingDetachedStep === true;
+    const evidence = awaitingStep
+      ? { signature: "detached-todo-open", summary: "unchanged detached Todo" }
+      : lastAgentEvidence;
     const repeated = previous.lastEvidenceSignature === evidence.signature;
     const noProgressRetries = repeated ? previous.noProgressRetries + 1 : 0;
     const blocked = repeated && noProgressRetries >= MAX_NO_PROGRESS_RETRIES;
@@ -1925,6 +1964,7 @@ function installGoal(pi: ExtensionAPI): void {
       goalId: goal.goalId,
       lastEvidenceSignature: evidence.signature,
       lastEvidenceSummary: evidence.summary,
+      ...(awaitingStep && { awaitingDetachedStep: true }),
       ...(repeated
         ? (previous.lastProgressAt !== undefined ? { lastProgressAt: previous.lastProgressAt } : {})
         : { lastProgressAt: now }),
@@ -1975,6 +2015,7 @@ function installGoal(pi: ExtensionAPI): void {
     if (typeof unsubscribeOperationAdmission === "function") unsubscribeOperationAdmission();
     if (typeof unsubscribePanelStart === "function") unsubscribePanelStart();
     if (typeof unsubscribeOutcomeAccepted === "function") unsubscribeOutcomeAccepted();
+    if (typeof unsubscribeDetachedStep === "function") unsubscribeDetachedStep();
 
     executionGeneration += 1;
     sessionGeneration += 1;

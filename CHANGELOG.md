@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.81.4] - 2026-12-19
+
+- When an earlier Goal has all its evidence but still has open Todo steps, repeated reports and status checks now stop after ten retries. `/goal pause` and `/goal resume` control that Goal without replacing the current Todo.
+
+## [pi-better-goal@0.19.8] - 2026-12-19
+
+- Keep the retry limit in effect for remaining detached Todo steps after partial progress, user input, background completion or explicit resume. A completion check during a pause or hold preserves that state until the user resumes the Goal.
+
 ## [pi-better-harness@0.81.3] - 2026-12-19
 
 - `/goal clear` removes the cleared workflow Goal and its plan from the current view, including after a reload. The plan file and Goal history remain available.

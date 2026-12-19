@@ -32,6 +32,8 @@ export type GoalEntrySource = "command" | "tool" | "runtime";
 export interface ContinuationState {
   goalId: string;
   lastEvidenceSignature: string | null;
+  /** False retains the detached control target when the last step closes during a pause or hold. */
+  awaitingDetachedStep?: boolean;
   lastEvidenceSummary: string;
   /** Millisecond timestamp of the last changed foreground or external evidence. */
   lastProgressAt?: number;
@@ -99,6 +101,7 @@ function isContinuationState(value: unknown): value is ContinuationState {
   return (
     typeof candidate.goalId === "string" &&
     (candidate.lastEvidenceSignature === null || typeof candidate.lastEvidenceSignature === "string") &&
+    (candidate.awaitingDetachedStep === undefined || typeof candidate.awaitingDetachedStep === "boolean") &&
     typeof candidate.lastEvidenceSummary === "string" &&
     (candidate.lastProgressAt === undefined || (typeof candidate.lastProgressAt === "number" && Number.isFinite(candidate.lastProgressAt))) &&
     typeof candidate.noProgressRetries === "number" &&
