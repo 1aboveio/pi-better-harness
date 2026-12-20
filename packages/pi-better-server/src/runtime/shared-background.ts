@@ -35,14 +35,15 @@ export function executionOwnerAbsent(owner: ExecutionOwner | undefined): boolean
   return executionOwnerStatus(owner) === "absent";
 }
 
-export function executionOwnerStatus(owner: ExecutionOwner | undefined): "verified" | "absent" | "unverified" {
+export function executionOwnerStatus(owner: ExecutionOwner | undefined,
+    normalizeStart: (token: string) => string = token => token): "verified" | "absent" | "unverified" {
   if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !owner.start) return "unverified";
   if (process.platform === "win32") return windowsExecutionOwnerStatus(owner.pid, owner.start);
   try { process.kill(owner.pid, 0); }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "absent" : "unverified"; }
   const current = readAdmissionStartToken(owner.pid);
   if (!current) return "unverified";
-  return current === owner.start ? "verified" : "absent";
+  return normalizeStart(current) === normalizeStart(owner.start) ? "verified" : "absent";
 }
 
 // Publish the one-second retry hint atomically for readers outside the fence.
