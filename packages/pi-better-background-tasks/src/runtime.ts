@@ -148,8 +148,23 @@ const watcherTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const remoteSessionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const processTimeoutTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const activeProcessTimeouts = new Set<string>();
-const activeRemoteTasks = new Map<string, ResolvedSshRemoteTask>();
+const activeRemoteTasks = new Map<string, ResolvedSshRemoteTask & { releaseConnection?: () => void }>();
 const rebinding = new Set<string>();
+
+// A managed job still needs its login between polls, without occupying a channel.
+function activateRemoteTask(meta: BackgroundTaskMeta, task: ResolvedSshRemoteTask & { retainConnection?: () => () => void }) {
+  // A connection can disappear during rebind verification. Preserve the offline
+  // record until we have acquired the login so the owner can retry.
+  const releaseConnection = task.retainConnection?.();
+  try { writeMeta(meta); }
+  catch (error) { releaseConnection?.(); throw error; }
+  activeRemoteTasks.set(meta.id, Object.assign(task, { releaseConnection }));
+}
+
+function forgetRemoteTask(id: string) {
+  activeRemoteTasks.get(id)?.releaseConnection?.();
+  activeRemoteTasks.delete(id);
+}
 
 function remoteForLaunch(pi: ExtensionAPI, id: string, operation: "spawn" | "watch", params: SpawnTaskParams | WatchTaskParams,
   cwd: string, origin: BackgroundTaskCallbackOrigin | undefined, dependencies: TaskRuntimeDependencies) {
@@ -255,7 +270,7 @@ function suspendScheduledWork(): void {
   handoffTimers.clear();
   watcherTimers.clear();
   for (const [id, task] of activeRemoteTasks) {
-    if (task.metadata.remote.managed) activeRemoteTasks.delete(id);
+    if (task.metadata.remote.managed) forgetRemoteTask(id);
   }
   remoteSessionTimers.clear();
   processTimeoutTimers.clear();
@@ -431,8 +446,10 @@ function spawnTask(
     const child = spawned.child;
     ownedProcesses.set(id, { child, closed: new Promise(resolve => child.once("close", resolve)) });
   }
-  try { writeMeta(meta); }
-  catch (error) {
+  try {
+    if (tmuxBacked && remoteTask) activateRemoteTask(meta, remoteTask);
+    else writeMeta(meta);
+  } catch (error) {
     if (owned && spawned) {
       try {
         if (remoteTask && spawned.child.pid) stopProcessGroup(spawned.child.pid, spawned.pgid);
@@ -443,8 +460,8 @@ function spawnTask(
   }
   scheduleLogRetention(pi, id, getActiveSession);
   if (tmuxBacked && remoteTask) {
-    activeRemoteTasks.set(id, remoteTask);
-    appendLine(logPath, `--- remote tmux bootstrap ${new Date(now).toISOString()} target=${remoteTask.metadata.ssh.target} session=${remoteTask.metadata.remote.sessionName} ---`);
+    try { appendLine(logPath, `--- remote tmux bootstrap ${new Date(now).toISOString()} target=${remoteTask.metadata.ssh.target} session=${remoteTask.metadata.remote.sessionName} ---`); }
+    catch (error) { forgetRemoteTask(id); throw error; }
     void launchRemoteTmux(pi, id, remoteTask, getActiveSession);
   } else if (spawned) {
     spawned.child.unref();
@@ -792,12 +809,12 @@ function startWatchTask(
   ensureTaskDir(id);
   appendLine(meta.logPath, `--- watch ${new Date(now).toISOString()} interval_ms=${meta.intervalMs} ---`);
   for (const line of sandboxNotices) appendLine(meta.logPath, `--- ${line} ---`);
-  writeMeta(meta);
+  if (remoteTask?.metadata.remote.managed) activateRemoteTask(meta, remoteTask);
+  else writeMeta(meta);
   scheduleLogRetention(pi, meta.id, getActiveSession);
   let resolveFirst!: (check: FirstWatchCheck | "suspended" | undefined) => void;
   const firstCheck = new Promise<FirstWatchCheck | "suspended" | undefined>((resolve) => { resolveFirst = resolve; });
   firstCheckWaiters.set(id, { promise: firstCheck, resolve: resolveFirst });
-  if (remoteTask?.metadata.remote.managed) activeRemoteTasks.set(id, remoteTask);
   scheduleWatch(pi, id, 0, getActiveSession, remoteTask
     ? (timeoutMs) => remoteTask.runOnce(undefined, timeoutMs)
     : dependencies.watchPollRunner);
@@ -1006,7 +1023,7 @@ function pauseManaged(pi: ExtensionAPI, getActiveSession: ActiveSessionProvider 
   if (!binding || meta.status !== "running") return;
   rollbackPendingLog(meta);
   const { id } = meta;
-  activeRemoteTasks.delete(id);
+  forgetRemoteTask(id);
   clearWatchTimer(id);
   clearRemoteSessionTimer(id);
   stopLogRetention(id);
@@ -1054,8 +1071,7 @@ async function rebindTask(pi: ExtensionAPI, id: string, sessionId: string, ctx: 
     delete latest.error;
     delete latest.stopError;
     if (operation === "spawn") latest.remote.sessionStarted = true;
-    writeMeta(latest);
-    activeRemoteTasks.set(id, task);
+    activateRemoteTask(latest, task);
     scheduleLogRetention(pi, id, getActiveSession);
     if (operation === "watch") {
       clearProcessTimeout(id);
@@ -1189,7 +1205,7 @@ async function stopTask(
   };
   writeMeta(meta);
   stopLogRetention(id);
-  activeRemoteTasks.delete(id);
+  forgetRemoteTask(id);
   void notifyTerminal(pi, meta, getActiveSession);
   return meta;
 }
@@ -1444,7 +1460,7 @@ function finalize(
   clearWatchTimer(meta.id);
   clearRemoteSessionTimer(meta.id);
   clearProcessTimeout(meta.id);
-  activeRemoteTasks.delete(meta.id);
+  forgetRemoteTask(meta.id);
   stopLogRetention(meta.id);
   void notifyTerminal(pi, meta, getActiveSession);
 }

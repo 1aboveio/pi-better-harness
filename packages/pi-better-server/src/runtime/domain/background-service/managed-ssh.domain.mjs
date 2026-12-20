@@ -51,5 +51,5 @@ export function managedPreset(pi, channel, intent, current, binding = { executio
         },
     });
     task.metadata.remote.managed = binding;
-    return task;
+    return Object.assign(task, { retainConnection: channel.retain });
 }

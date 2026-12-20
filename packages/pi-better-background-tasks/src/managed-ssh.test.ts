@@ -143,6 +143,8 @@ it.skipIf(!tmux || process.platform === "win32")("recovers the same remote job a
   const messages: string[] = [];
   let channelIdentity = identity;
   let timeoutNextRead = false;
+  let refuseRetention = false;
+  let retained = 0;
   function open(sessionId: string) {
     const tools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
     const events = new EventEmitter();
@@ -151,6 +153,11 @@ it.skipIf(!tmux || process.platform === "win32")("recovers the same remote job a
     events.on("pi-better-ssh:resolve-background-channel", request => {
       if (request.sessionId !== sessionId || request.ownerSessionId !== "original" || request.cwd !== home) return;
       request.reply({ target: "build", identity: async () => channelIdentity,
+        retain() {
+          if (refuseRetention) throw new Error("SSH disconnected after verification");
+          retained++;
+          return () => { retained--; };
+        },
         async run(expected: typeof identity, command: string, maxBuffer = 100 * 1024) {
           expect(expected).toEqual(identity);
           if (command.includes(" new-session -d")) starts++;
@@ -193,17 +200,24 @@ it.skipIf(!tmux || process.platform === "win32")("recovers the same remote job a
     const watch = await frontend.call("bg_task_watch", { ssh, command: "pwd", remote: { workdir: project }, callback: false,
       success_when: { type: "stdout_contains", value: project } });
     expect(frontend.meta((watch.details as {id: string}).id)?.status).toBe("succeeded");
+    expect(retained).toBe(1);
     frontend.interruptImport(id);
     await frontend.close();
+    expect(retained).toBe(0);
     frontend = open("second");
     expect(frontend.meta(id)?.remote?.managed?.disconnected).toBe(true);
     const rebind = { action: "rebind", id, ssh: { session_id: "second" } };
     channelIdentity = { ...identity, account: "different" };
     await expect(frontend.call("bg_task", rebind)).rejects.toThrow(/hostname or account changed/);
     channelIdentity = identity;
+    refuseRetention = true;
+    await expect(frontend.call("bg_task", rebind)).rejects.toThrow(/SSH disconnected after verification/);
+    expect(frontend.meta(id)?.remote?.managed?.disconnected).toBe(true);
+    refuseRetention = false;
     timeoutNextRead = true;
     await frontend.call("bg_task", rebind);
     await vi.waitFor(() => expect(frontend.meta(id)?.remote?.managed?.disconnected).toBe(true));
+    expect(retained).toBe(0);
     expect(frontend.meta(id)?.remote?.managed?.pendingStop).toBeUndefined();
     await exec(tmux, ["-S", socket, "wait-for", "-S", "done"]);
     await vi.waitFor(() => expect(readFileSync(join(home, ".pi-bg-tmux", executionKey(), "exit"), "utf8")).toMatch(/ 0\n$/));
@@ -212,6 +226,7 @@ it.skipIf(!tmux || process.platform === "win32")("recovers the same remote job a
     expect(frontend.meta(id)?.status).toBe("running");
     await frontend.call("bg_task", rebind);
     await vi.waitFor(() => expect(frontend.meta(id)?.status).toBe("succeeded"), { timeout: 5000 });
+    expect(retained).toBe(0);
     expect(starts).toBe(1);
     expect(frontend.meta(id)?.remote?.managed?.pendingStop).toBeUndefined();
     expect(frontend.meta(id)?.remote?.logOffset).toBe(Buffer.byteLength(home) + 1 + 303000 + 9);

@@ -48,7 +48,7 @@ export function registerMenuSession(pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: "ssh_menu_session", label: "Bastion diagnostics",
-    description: "Open an interactive bastion login, then read identity or root filesystem usage in that same session. Close after use. Local Pi terminal with tmux required.",
+    description: "Open an interactive bastion login, then read identity or root filesystem usage in that same session. Reuse it across steps and turns. Close a task-specific login without asking once all related work is complete or on user request. Local Pi terminal with tmux required.",
     parameters: Type.Object({ action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("close")]), host: Type.Optional(Type.String()), session_id: Type.Optional(Type.String()) }),
     async execute(_call, params, signal, _update, ctx) {
       if (ctx.mode !== "tui" || !process.stdin.isTTY || !process.stdout.isTTY) throw new Error("A local interactive Pi terminal is required.");

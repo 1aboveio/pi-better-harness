@@ -6,6 +6,32 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.82.1] - 2026-12-20
+
+- Reuse SSH logins across turns, background jobs and verification. The agent can disconnect a login it opened for a completed task without asking for confirmation. Jobs and watches keep the login open between checks.
+- Reuse Goal and Task Context display state across redraws and read Embedded Subagent activity incrementally.
+
+## [pi-better-ssh@0.7.1] - 2026-12-20
+
+- Remove the confirmation prompt for `ssh_session disconnect` and protect connections that background tasks still need. You can still disconnect manually in Work Navigator.
+- Clean up the private terminal when the SSH pane exits just before tmux reports that the server has stopped.
+
+## [pi-better-server@0.19.1] - 2026-12-20
+
+- Coordinate Embedded Subagent writer checks across foregrounds and deliver activity changes incrementally. Update the bundled background runtime to retain SSH connections across checks.
+
+## [pi-better-subagents@0.48.1] - 2026-12-20
+
+- Read Embedded Subagent activity and notifications incrementally and pin Server 0.19.1.
+
+## [pi-better-background-tasks@0.26.1] - 2026-12-20
+
+- Keep managed SSH connections in use throughout jobs and watches. If a new connection disappears during recovery, you can retry `rebind` without starting the job again. Pin Server 0.19.1.
+
+## [pi-better-goal@0.20.1] - 2026-12-20
+
+- Reuse unchanged Goal display state across panel redraws.
+
 ## [pi-better-harness@0.82.0] - 2026-12-20
 
 - Managed SSH now stays in Pi when a key connects without input. The private terminal opens for authentication prompts and returns to Pi after login.

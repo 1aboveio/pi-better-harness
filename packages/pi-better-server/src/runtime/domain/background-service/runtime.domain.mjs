@@ -64,6 +64,21 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     const activeProcessTimeouts = new Set();
     const activeRemoteTasks = new Map();
     const rebinding = new Set();
+    function activateRemoteTask(meta, task) {
+        const releaseConnection = task.retainConnection?.();
+        try {
+            writeMeta(meta);
+        }
+        catch (error) {
+            releaseConnection?.();
+            throw error;
+        }
+        activeRemoteTasks.set(meta.id, Object.assign(task, { releaseConnection }));
+    }
+    function forgetRemoteTask(id) {
+        activeRemoteTasks.get(id)?.releaseConnection?.();
+        activeRemoteTasks.delete(id);
+    }
     function remoteForLaunch(pi, id, operation, params, cwd, origin, dependencies) {
         const { ssh, command, env, remote } = params;
         if (!ssh)
@@ -141,7 +156,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         watcherTimers.clear();
         for (const [id, task] of activeRemoteTasks) {
             if (task.metadata.remote.managed)
-                activeRemoteTasks.delete(id);
+                forgetRemoteTask(id);
         }
         remoteSessionTimers.clear();
         processTimeoutTimers.clear();
@@ -279,7 +294,10 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             ownedProcesses.set(id, { child, closed: new Promise(resolve => child.once("close", resolve)) });
         }
         try {
-            writeMeta(meta);
+            if (tmuxBacked && remoteTask)
+                activateRemoteTask(meta, remoteTask);
+            else
+                writeMeta(meta);
         }
         catch (error) {
             if (owned && spawned) {
@@ -297,8 +315,13 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         }
         scheduleLogRetention(pi, id, getActiveSession);
         if (tmuxBacked && remoteTask) {
-            activeRemoteTasks.set(id, remoteTask);
-            appendLine(logPath, `--- remote tmux bootstrap ${new Date(now).toISOString()} target=${remoteTask.metadata.ssh.target} session=${remoteTask.metadata.remote.sessionName} ---`);
+            try {
+                appendLine(logPath, `--- remote tmux bootstrap ${new Date(now).toISOString()} target=${remoteTask.metadata.ssh.target} session=${remoteTask.metadata.remote.sessionName} ---`);
+            }
+            catch (error) {
+                forgetRemoteTask(id);
+                throw error;
+            }
             void launchRemoteTmux(pi, id, remoteTask, getActiveSession);
         }
         else if (spawned) {
@@ -645,13 +668,14 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         appendLine(meta.logPath, `--- watch ${new Date(now).toISOString()} interval_ms=${meta.intervalMs} ---`);
         for (const line of sandboxNotices)
             appendLine(meta.logPath, `--- ${line} ---`);
-        writeMeta(meta);
+        if (remoteTask?.metadata.remote.managed)
+            activateRemoteTask(meta, remoteTask);
+        else
+            writeMeta(meta);
         scheduleLogRetention(pi, meta.id, getActiveSession);
         let resolveFirst;
         const firstCheck = new Promise((resolve) => { resolveFirst = resolve; });
         firstCheckWaiters.set(id, { promise: firstCheck, resolve: resolveFirst });
-        if (remoteTask?.metadata.remote.managed)
-            activeRemoteTasks.set(id, remoteTask);
         scheduleWatch(pi, id, 0, getActiveSession, remoteTask
             ? (timeoutMs) => remoteTask.runOnce(undefined, timeoutMs)
             : dependencies.watchPollRunner);
@@ -840,7 +864,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             return;
         rollbackPendingLog(meta);
         const { id } = meta;
-        activeRemoteTasks.delete(id);
+        forgetRemoteTask(id);
         clearWatchTimer(id);
         clearRemoteSessionTimer(id);
         stopLogRetention(id);
@@ -892,8 +916,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             delete latest.stopError;
             if (operation === "spawn")
                 latest.remote.sessionStarted = true;
-            writeMeta(latest);
-            activeRemoteTasks.set(id, task);
+            activateRemoteTask(latest, task);
             scheduleLogRetention(pi, id, getActiveSession);
             if (operation === "watch") {
                 clearProcessTimeout(id);
@@ -1038,7 +1061,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         };
         writeMeta(meta);
         stopLogRetention(id);
-        activeRemoteTasks.delete(id);
+        forgetRemoteTask(id);
         void notifyTerminal(pi, meta, getActiveSession);
         return meta;
     }
@@ -1275,7 +1298,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         clearWatchTimer(meta.id);
         clearRemoteSessionTimer(meta.id);
         clearProcessTimeout(meta.id);
-        activeRemoteTasks.delete(meta.id);
+        forgetRemoteTask(meta.id);
         stopLogRetention(meta.id);
         void notifyTerminal(pi, meta, getActiveSession);
     }

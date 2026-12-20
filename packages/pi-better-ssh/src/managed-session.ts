@@ -33,6 +33,7 @@ type Connection = {
   busy: boolean;
   handingOff: boolean;
   backgroundChannels: number;
+  backgroundTasks: Set<symbol>;
   backgroundIdentity?: Promise<SshIdentity>;
   backgroundLifetime: AbortController;
   terminal?: ManagedTerminal;
@@ -40,6 +41,7 @@ type Connection = {
 
 export interface ManagedSshBackgroundChannel {
   readonly target: string;
+  retain(): () => void;
   identity(): Promise<SshIdentity>;
   run(expected: SshIdentity, command: string, maxBufferBytes?: number, timeoutMs?: number): Promise<CommandResult>;
 }
@@ -375,6 +377,12 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         catch { return; }
         return Object.freeze<ManagedSshBackgroundChannel>({
           target: connection.host,
+          retain() {
+            requireBackgroundConnection(connection);
+            const task = Symbol();
+            connection.backgroundTasks.add(task);
+            return () => { connection.backgroundTasks.delete(task); };
+          },
           identity: () => backgroundIdentity(connection),
           async run(expected, command, maxBufferBytes, timeoutMs) {
             admitBackground(connection);
@@ -412,7 +420,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         checkPermission();
         const connection: Connection = {
           id: randomUUID(), started: Date.now(), host, state: "waiting for login", busy: true, handingOff: false,
-          backgroundChannels: 0, backgroundLifetime: new AbortController(),
+          backgroundChannels: 0, backgroundTasks: new Set(), backgroundLifetime: new AbortController(),
         };
         connections.set(connection.id, connection);
         notify?.();
@@ -464,8 +472,12 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           return "SSH terminal handed back to Pi.";
         }
         if (action === "disconnect") {
-          if (!await approved(context, "Disconnect SSH", `Close the SSH connection to ${target(connection)}?`, signal)) throw new Error("SSH disconnect cancelled.");
-          await disconnect(connection);
+          await handoff(connection, () => {
+            if (connection.backgroundTasks.size) {
+              throw new Error("Background jobs or watches still need this SSH connection. Keep it open until they finish. To disconnect manually, press x twice in Work Navigator.");
+            }
+            return disconnect(connection);
+          });
           return "SSH connection closed.";
         }
         return use(connection, async () => {
@@ -521,8 +533,9 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     promptSnippet: "Keep an SSH connection open for ongoing work or interactive login",
     promptGuidelines: [
       "Prefer ssh_session for ongoing work on one host, even without a password. Use it for interactive authentication (password or MFA) or when asked to keep a connection open. Never request credentials in chat.",
-      "Reuse a matching session or open one and keep it open while related work continues. Pass its session_id to remote_bash for each requested command.",
-      "If the user only asks to connect, stop after connecting. Request identity or disk only when asked. Use terminal only for the user's own interactive input.",
+      "Reuse a matching ssh_session or open one and keep it open while related work continues across commands and turns, including waits, background jobs, watches and verification. Pass its session_id to remote_bash for each requested command.",
+      "Use ssh_session disconnect without asking when the user requests it or when all related work is complete and you opened the connection for that task. Leave pre-existing sessions and connections the user asked to keep open until the user requests disconnection.",
+      "If the user only asks to connect, stop after connecting and leave ssh_session open. Request identity or disk only when asked. Use terminal only for the user's own interactive input.",
     ],
     parameters: Parameters,
     async execute(_call, params, signal, _update, ctx) {
