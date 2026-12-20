@@ -25,7 +25,7 @@ type Check = { id: string; stage: string; status: Status; severity: "info" | "wa
 type Options = { harnessManifest: string; agentDir?: string; piManifest?: string; piModule?: string; probe?: boolean; signal?: AbortSignal;
   runtimeModes?: readonly RuntimeModeStatus[]; runtimeProfile?: RuntimeProfileStatus;
   embeddedUpgrade?: { installedBuild: string | null; servingBuild: string; serverVersion?: string; status: string;
-    required: readonly { id: string; status: "pass" | "fail" | "unknown" }[]; risks: readonly string[] } };
+    required: readonly { id: string; status: "pass" | "fail" | "unknown" }[]; risks: readonly string[]; handoffCause?: string } };
 type Operations = { executePolicyCommand?: ExecutePolicyCommand; runProbeProcess?: typeof probeProcess };
 const windows = process.platform === "win32";
 const mib = 1024 * 1024;
@@ -334,12 +334,24 @@ export async function collectDoctorReport(options: Options, operations: Operatio
     };
     const id = (value: string | null) => value && /^[a-f0-9]{64}$/.test(value) ? value : null;
     const status = Object.hasOwn(descriptions, upgrade.status) ? upgrade.status : "checking";
+    const handoffDetails: Record<string, string> = {
+      "serving-unavailable": "The serving Embedded host became unavailable before handoff.",
+      "replacement-start-failed": "The replacement Embedded host could not be staged.",
+      "replacement-incompatible": "The replacement Embedded host has incompatible scope or capabilities.",
+      "subscription-restore-failed": "The replacement Embedded host could not restore its verified subscriptions.",
+      "subscription-changed": "A subscription scope changed while the replacement Embedded host was staging.",
+      "recipient-changed": "The Subagent recipient changed while the replacement Embedded host was staging.",
+      "candidate-unverified": "The candidate could no longer be verified for activation.",
+      "activation-failed": "The Embedded host could not complete activation.",
+    };
+    const cause = status === "blocked" && upgrade.handoffCause && Object.hasOwn(handoffDetails, upgrade.handoffCause) ? upgrade.handoffCause : undefined;
     add("execution.embedded.upgrade", "embedded-upgrade", status === "blocked" ? "fail"
       : ["current", "ready", "switched"].includes(status) ? "pass" : "warn", status, descriptions[status]!, {
       installedBuild: id(upgrade.installedBuild), servingBuild: id(upgrade.servingBuild),
       installedServerVersion: version(upgrade.serverVersion), restartRequired: status === "restart-required",
       advisoryRisks: upgrade.risks.filter(risk => risk === "supervisor-recipient-unverified"),
     });
+    if (cause) add("execution.embedded.upgrade.handoff", "embedded-upgrade", "fail", cause, handoffDetails[cause]!);
     add("execution.embedded.upgrade.install", "embedded-upgrade", upgrade.installedBuild ? "pass" : "unknown",
       upgrade.installedBuild ? "commit-verified" : "commit-unverified", "Verification of the installed runtime package generation.", {},
       upgrade.installedBuild ? undefined : "Complete the Pi npm update or explicitly reinstall matching packages.");

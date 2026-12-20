@@ -9,8 +9,6 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
-import { startInstalledSsh } from "./support/installed-embedded-ssh.mjs";
-import { installedTui, shellQuote } from "./support/installed-embedded-tui.mjs";
 import { assertOwnedProcessesGone, attestInstalledPackages, embeddedFailureKind, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun, windowsProcessSampler, writeEmbeddedDiagnostic } from "./support/installed-embedded-stages.mjs";
 
 const [pi, root, mode] = process.argv.slice(2);
@@ -612,6 +610,7 @@ async function legacyResume(config, coordinatorPath) {
 }
 
 async function startManagedWatch(ssh, foreign) {
+  const { installedTui, shellQuote } = await import("./support/installed-embedded-tui.mjs");
   const terminal = installedTui(root, cwd, { ...env, ...ssh.managedEnvironment() },
     [pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe], until);
   const text = result => result.content.map(item => item.text).join("\n");
@@ -711,6 +710,7 @@ function livePackageCommand(label, args = ["update", "--extensions", "--no-appro
 }
 
 async function supersedeAcceptance() {
+  const { installedTui } = await import("./support/installed-embedded-tui.mjs");
   installed(artifacts.candidate);
   const terminal = installedTui(root, cwd, env, [pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe], until);
   try {
@@ -782,6 +782,55 @@ async function historicalLegacyAcceptance() {
   saveReport();
 }
 
+async function handoffFailureAcceptance() {
+  installed(artifacts.candidate);
+  const cases = new Map([
+    ["scope", "subscription-changed"], ["capability", "replacement-incompatible"],
+    ["stage-error", "replacement-start-failed"], ["activation-error", "activation-failed"],
+  ]);
+  const subjects = [];
+  for (const [fault, cause] of cases) {
+    const host = foreground(`handoff-${fault}`);
+    const original = await doctor(host, artifacts.candidate);
+    const after = host.events.length;
+    await host.rpc("prompt", { message: `/fixture-handoff-failure ${fault}` });
+    await host.find(event => event.method === "notify" && event.message === `Fixture failure armed: ${fault}`, after);
+    subjects.push({ host, cause, original });
+  }
+  setStage("installed-handoff-failures");
+  writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+  await livePackageCommand("embedded-update-faults").finish();
+  installed(artifacts.next);
+  const failures = await Promise.all(subjects.map(async ({ host, cause, original }) => {
+    const lines = await until(`Doctor did not report a blocked handoff for ${host.log}`, async () => {
+      const report = await doctorReport(host);
+      return report.some(line => line.includes("execution.embedded.upgrade (blocked)")) && report;
+    });
+    assert.ok(lines.some(line => line.includes(`execution.embedded.upgrade.handoff (${cause})`)), lines.join("\n"));
+    const checks = lines.filter(line => line.includes("(required-pass)") && line.includes("execution.embedded.upgrade."));
+    assert.equal(checks.length, 6, lines.join("\n"));
+    assert.doesNotMatch(lines.join("\n"), /private fixture (activation|staging) exception/);
+    assert.equal(lines.find(line => line.includes("execution.embedded (embedded-shared)")), original);
+    return { pid: host.child.pid, cause, original };
+  }));
+  report.handoffFailures = { failures };
+  saveReport();
+  setStage("installed-handoff-recovery");
+  writeFileSync(join(root, "latest"), artifacts.interrupted["pi-better-harness"]);
+  await livePackageCommand("embedded-update-recover-faults").finish();
+  installed(artifacts.interrupted);
+  report.handoffFailures.recovered = await Promise.all(subjects.map(async ({ host }) => {
+    await until(`Doctor did not report a switched handoff for ${host.log}`, async () => {
+      const lines = await doctorReport(host);
+      if (!lines.some(line => line.includes("execution.embedded.upgrade (switched)"))) return false;
+      assert.ok(lines.every(line => !line.includes("execution.embedded.upgrade.handoff")), lines.join("\n"));
+      return true;
+    });
+    return doctor(host, artifacts.interrupted);
+  }));
+  saveReport();
+}
+
 async function liveAcceptance() {
   const active = process.env.PI_TEST_LIVE_EMBEDDED_ACTIVE;
   installed(artifacts.candidate);
@@ -822,10 +871,12 @@ async function liveAcceptance() {
   try {
     if (process.env.PI_TEST_LIVE_EMBEDDED_SSH === "managed-watch") {
       setStage("live-managed-ssh-watch-start");
+      const { startInstalledSsh } = await import("./support/installed-embedded-ssh.mjs");
       liveSsh = await startInstalledSsh(root, env, until);
       watch = await startManagedWatch(liveSsh, b);
     } else if (process.env.PI_TEST_LIVE_EMBEDDED_SSH === "1") {
       setStage("live-original-ssh");
+      const { startInstalledSsh } = await import("./support/installed-embedded-ssh.mjs");
       liveSsh = await startInstalledSsh(root, env, until);
       sshConnection = await liveSsh.connection(a, false);
       assert.equal(liveSsh.authentications(), 1);
@@ -1005,6 +1056,7 @@ async function runAcceptance() {
   if (live) return liveAcceptance();
   if (supersede) return supersedeAcceptance();
   if (mode === "live-legacy") return historicalLegacyAcceptance();
+  if (mode === "live-handoff-failures") return handoffFailureAcceptance();
   const sdk = installedPiSdk(pi);
   report.sdk = sdk;
   installed(hostedCheck === "policy" ? artifacts.next : artifacts.candidate);

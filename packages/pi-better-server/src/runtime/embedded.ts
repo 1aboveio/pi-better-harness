@@ -448,6 +448,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     void request.then(settled, settled);
     return request;
     } });
+    // A staged host can close a connection before an observer awaits its hello.
+    void client.ready.catch(() => {});
     clients.add(client);
     return client;
   };

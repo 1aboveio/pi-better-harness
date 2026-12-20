@@ -63,7 +63,7 @@ test("Embedded replacement admits new work and restores scoped reads while the o
     let next!: Awaited<ReturnType<typeof stageSharedEmbeddedBackground>>;
     const stage = async () => next = await stageSharedEmbeddedBackground(agent);
     const failed = await profile.handoffEmbedded({ generation: "B", stage, revalidate: async () => false });
-    assert.deepEqual(failed, { status: "blocked", reason: "Error: Embedded candidate verification is no longer current" });
+    assert.deepEqual(failed, { status: "blocked", cause: "candidate-unverified", reason: "Error: Embedded candidate verification is no longer current" });
     assert.equal(next.client.closed, true);
     assert.equal(profile.servingEmbedded()?.instanceId, old.instanceId);
     assert.equal(observer.snapshot.instanceId, old.instanceId);

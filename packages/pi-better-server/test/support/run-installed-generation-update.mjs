@@ -7,9 +7,9 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const [parent, mode = "installed-entry"] = process.argv.slice(2);
-assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "live-embedded", "live-supersede", "live-legacy", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
+assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "live-embedded", "live-supersede", "live-legacy", "live-handoff-failures", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
 const supersede = mode === "live-supersede";
-const live = mode === "live-embedded" || supersede;
+const live = mode === "live-embedded" || mode === "live-handoff-failures" || supersede;
 const legacy = mode === "live-legacy";
 const legacyRevision = process.env.PI_TEST_LEGACY_REVISION;
 if (legacy) assert.match(legacyRevision ?? "", /^[0-9a-f]{40}$/, "Supply the historical pre-handoff commit as PI_TEST_LEGACY_REVISION");
