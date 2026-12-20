@@ -3,7 +3,7 @@ import { withHarnessCommands } from "./shared-harness-commands.domain.mjs";
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.domain.mjs";
-import { embeddedRecipientTranscript } from "./embedded-recipient.domain.mjs";
+import { embeddedRecipientTranscript, savedSubagentReceiptReader } from "./embedded-recipient.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.domain.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -4382,7 +4382,7 @@ function installSubagents(pi, managed, generationFd) {
                         if (!file)
                             return;
                         const saved = PiCodingAgent.SessionManager.open(file);
-                        return id => saved.getEntry(id);
+                        return savedSubagentReceiptReader(saved.getEntries());
                     }, () => {
                         const file = ctx.sessionManager.getSessionFile();
                         if (!file)

@@ -2,7 +2,7 @@ import { withHarnessCommands } from "./shared-harness-commands.ts";
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.ts";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.ts";
-import { embeddedRecipientTranscript } from "./embedded-recipient.ts";
+import { embeddedRecipientTranscript, savedSubagentReceiptReader } from "./embedded-recipient.ts";
 import { captureLaunchContext } from "./launch-context.ts";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -5138,7 +5138,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                             const file = ctx.sessionManager.getSessionFile();
                             if (!file) return;
                             const saved = PiCodingAgent.SessionManager.open(file);
-                            return id => saved.getEntry(id);
+                            return savedSubagentReceiptReader(saved.getEntries());
                         }, () => {
                             const file = ctx.sessionManager.getSessionFile();
                             if (!file) return;

@@ -8,7 +8,9 @@ import type { EmbeddedSubagentRecipient } from "../../harness-settings/runtime-p
 import { createContext } from "../../operation-coordinator/src/sqlite.ts";
 import { SharedSubagentLaunchJournal, installSharedSubagentJournal, sharedSubagentOwnerKey } from "../../operation-coordinator/src/shared-subagent-launch.ts";
 import { observeSubagentRecipient } from "../src/runtime/subagent-recipient.ts";
-import { embeddedRecipientTranscript } from "../../pi-better-subagents/embedded-recipient.ts";
+import { embeddedRecipientTranscript, savedSubagentReceiptReader } from "../../pi-better-subagents/embedded-recipient.ts";
+// @ts-expect-error Generated Embedded runtime module.
+import { embeddedRecipientTranscript as generatedTranscript, savedSubagentReceiptReader as generatedReader } from "../src/runtime/domain/subagents/embedded-recipient.domain.mjs";
 import { createCallbackBatcher } from "../../pi-better-subagents/shared-callback-batcher.ts";
 
 const origin = { workspace: "/workspace", sessionId: "parent" };
@@ -281,3 +283,49 @@ test("transcript receipts retry after handoff with an empty queue and reconcile 
   assert.equal(row()?.entry, "entry");
   assert.equal(opens, beforeReplacement + 1);
 });
+
+for (const [name, make, reader] of [["frontend", embeddedRecipientTranscript, savedSubagentReceiptReader],
+  ["fixed Server domain", generatedTranscript as typeof embeddedRecipientTranscript,
+    generatedReader as typeof savedSubagentReceiptReader]] as const) {
+  for (const fault of ["replacement", "refused update"]) {
+    test(`33 unresolved saved receipts conserve work and recover on ${name} after ${fault}`, t => {
+      const f = fixture(t);
+      type Session = Parameters<typeof make>[0];
+      type Entry = ReturnType<Session["getBranch"]>[number];
+      const entries = [{ id: "launch" }, ...Array.from({ length: 33 }, (_, i) => ({ id: `entry-${i}`,
+        type: "custom_message", customType: "background-completion-batch",
+        details: { completionEventIds: [`shared-subagent:notice-${i}`] } }))] as Entry[];
+      const manager = { getSessionId: () => origin.sessionId, getLeafId: () => "entry-32", getBranch: () => entries } as Session;
+      const saved = new Map(entries.map(entry => [entry.id, entry]));
+      let opens = 0, revision = "saved";
+      const state = make(manager, origin, () => true, () => { opens++; return reader(saved.values()); }, () => revision);
+      if (fault === "replacement") f.older.exec("UPDATE shared_subagent_change_source_v1 SET generation='replacement'");
+      else {
+        for (let i = 0; i < 33; i++) f.add(`notice-${i}`, "launch", 1);
+        f.older.exec(`CREATE TRIGGER refuse_receipt BEFORE UPDATE OF entry ON shared_subagent_notifications_v1 BEGIN SELECT RAISE(IGNORE); END`);
+      }
+      const attempts = t.mock.method(f.journal, "receiptNotification");
+      f.observer.attach({ ...state, enqueue() { assert.fail("claimed receipts must not be redelivered"); } });
+      for (let i = 0; i < 100; i++) f.observer.tick();
+      assert.equal(opens, 1, "unchanged unresolved receipt overflow must not reopen the transcript");
+      assert.ok(attempts.mock.callCount() <= 100 * 32, "retry work has a fixed budget per poll");
+      if (fault === "replacement") f.add("notice-32", "launch", 1);
+      else f.older.exec("DROP TRIGGER refuse_receipt");
+      for (let i = 0; i < 5; i++) f.observer.tick();
+      const read = f.db.prepare("SELECT entry FROM shared_subagent_notifications_v1 WHERE id=?");
+      assert.equal(read.get("notice-32")?.entry, "entry-32");
+      assert.equal(opens, 1, "database progress does not change the saved revision");
+
+      saved.delete("entry-31");
+      revision = "rewritten";
+      if (fault === "replacement") f.add("notice-31", "launch", 1);
+      else f.older.exec("UPDATE shared_subagent_notifications_v1 SET entry=NULL WHERE id='notice-31'; UPDATE shared_subagent_change_source_v1 SET generation='new-source'");
+      for (let i = 0; i < 5; i++) f.observer.tick();
+      assert.equal(read.get("notice-31")?.entry, null, "a rewritten file cannot certify removed evidence");
+      saved.set("entry-31", entries[32]!);
+      revision = "persisted again";
+      for (let i = 0; i < 5; i++) f.observer.tick();
+      assert.equal(read.get("notice-31")?.entry, "entry-31");
+    });
+  }
+}

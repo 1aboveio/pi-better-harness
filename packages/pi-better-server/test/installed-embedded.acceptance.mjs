@@ -243,7 +243,8 @@ function foreground(label, session, extraEnv = {}) {
   // Foregrounds can resume the same session with the same transcript length.
   const tool = async (name, params, key = `${label}-tool-${++toolSequence}`) => {
     const after = events.length;
-    await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}` }, name);
+    // A completion can start its own turn between the previous idle reply and this prompt.
+    await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}`, streamingBehavior: "followUp" }, name);
     const done = await find(event => event.type === "tool_execution_end" && event.toolName === name, after);
     if (windows) {
       // Pi emits this after the installed extension hooks finish the turn.
@@ -805,9 +806,9 @@ async function runAcceptance() {
       const own = await launch(b, marker, false);
       assert.equal(own.result.details?.executionMode, "embedded", JSON.stringify(own));
       await until("B Background payload did not run", () => existsSync(marker));
-      assert.equal(readFileSync(marker, "utf8"), "started\n");
       await until("B Background terminal result did not arrive", async () =>
         /succeeded/i.test((await b.tool("bg_task_status", { id: own.result.details.id, verbose: true })).result.content[0].text));
+      assert.equal(readFileSync(marker, "utf8"), "started\n");
       report.b.backgroundTask = own.result.details.id;
     }
     const sibling = foreground("embedded-subagent-sibling", siblingFile);
