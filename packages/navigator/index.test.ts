@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   CLOSE_CONFIRM_STATUS_KEY,
@@ -9,12 +10,15 @@ import {
   ensureBackgroundWorkNavigator,
   isNavigatorUiAvailable,
   refreshBackgroundWorkNavigator,
+  refreshNavigatorScope,
   registerBackgroundWorkProvider,
   renderRegisteredWorkDetail,
   getNavigatorView,
   setNavigatorView,
   wrapLogText,
   type BackgroundWorkProvider,
+  type NavigatorChange,
+  type NavigatorScope,
 } from "./index.ts";
 
 function provider(id: string, label: string, priority: number, startedAt: number, onClose: (id: string) => void): BackgroundWorkProvider {
@@ -628,6 +632,393 @@ describe("shared background work navigator", () => {
       unregister();
     }
   });
+
+  for (const unrelated of [1, 16]) it(`keeps scoped list and detail snapshots current with ${unrelated} unrelated sessions`, async t => {
+    const manager = SessionManager.inMemory("/fixture");
+    const root = manager.appendCustomEntry("fixture", "root");
+    const launch = manager.appendCustomEntry("fixture", "launch");
+    const session = manager.getSessionId();
+    const branchReads = t.mock.method(manager, "getBranch");
+    const entryReads = t.mock.method(manager, "getEntry");
+    let listVersion = 0, detailVersion = 0, registerRace = true;
+    const calls = { list: 0, detail: 0, other: 0, paints: 0 };
+    const change = (revision: number, id = "target-1"): NavigatorChange => ({
+      workspace: "/fixture", sessionId: session, branchId: launch, id, revision,
+    });
+    let publishList!: (value: NavigatorChange) => void;
+    let publishDetail!: (value: NavigatorChange) => void;
+    let stopList = 0, stopDetail = 0;
+    let widgetFactory: any, overlay: any;
+    const base = provider("target", "Target", 5, 100, () => {});
+    const unregister = registerBackgroundWorkProvider({ ...base,
+      listRows(now) {
+        calls.list++;
+        return base.listRows(now).map(row => ({ ...row, primary: `list revision ${listVersion}` }));
+      },
+      detail(id, now) {
+        calls.detail++;
+        return { ...base.detail(id, now)!, title: `detail revision ${detailVersion}` };
+      },
+      onVisibleChanged(notify, scope) {
+        assert.equal(scope.sessionId, session);
+        publishList = notify;
+        if (registerRace) { listVersion = 1; notify(change(1)); registerRace = false; }
+        return () => { stopList++; };
+      },
+      observeDetail(id, notify) {
+        assert.equal(id, "target-1");
+        publishDetail = notify;
+        detailVersion = 1;
+        notify({ ...change(1), view: "detail" });
+        return () => { stopDetail++; };
+      },
+    });
+    const other = provider("other", "Other", 10, 100, () => {});
+    const unregisterOther = registerBackgroundWorkProvider({ ...other, listRows(now) { calls.other++; return other.listRows(now); } });
+    const tui = { requestRender() { calls.paints++; } };
+    const ui = { editor: undefined as any, setStatus() {},
+      setWidget(_key: string, value: unknown) { if (typeof value === "function") widgetFactory = value; },
+      getEditorComponent() { return this.editor; }, setEditorComponent(value: any) { this.editor = value; },
+      custom(create: any) { return new Promise(resolve => { overlay = create(tui, {}, {}, resolve); }); } };
+    const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, ui, sessionManager: manager } as any;
+    const reset = () => Object.assign(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+    try {
+      ensureBackgroundWorkNavigator(ctx, { createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+        isOpenTrigger: key => key === "left", matchKey: (input, key) => input === key, truncate: text => text });
+      const widget = widgetFactory(tui, {});
+      assert.match(widget.render(120).join("\n"), /list revision 1/);
+      const editor = ui.editor({}, {}, {});
+      editor.handleInput("left");
+      editor.handleInput("enter");
+      const paint = () => overlay.render(120).join("\n");
+      assert.match(paint(), /detail revision 1/);
+
+      reset();
+      branchReads.mock.resetCalls();
+      for (let i = 0; i < unrelated; i++) publishList({ ...change(2), sessionId: `unrelated-${i}` });
+      publishList({ ...change(2), branchId: "sibling" });
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+      assert.equal(branchReads.mock.callCount(), 0);
+
+      reset();
+      manager.appendCustomEntry("fixture", "ordinary append");
+      const latest = manager.appendCustomEntry("fixture", "second ordinary append");
+      branchReads.mock.resetCalls();
+      entryReads.mock.resetCalls();
+      for (let revision = 2; revision <= 9; revision++) {
+        listVersion = detailVersion = revision;
+        publishList({ ...change(revision), branchIds: [latest] });
+        publishDetail({ ...change(revision), view: "detail" });
+      }
+      await Promise.resolve();
+      assert.equal(branchReads.mock.callCount(), 0);
+      assert.equal(entryReads.mock.callCount(), 0);
+      assert.deepEqual(calls, { list: 1, detail: 1, other: 0, paints: 1 });
+      listVersion = detailVersion = 10;
+      publishList(change(10));
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 2, detail: 2, other: 0, paints: 1 });
+      const screen = paint();
+      assert.match(screen, /list revision 10/);
+      assert.match(screen, /detail revision 10/);
+      reset();
+      for (let i = 0; i < 60; i++) assert.equal(paint(), screen);
+      assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+
+      listVersion = 11;
+      publishList(change(11, "another-task"));
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 1, detail: 0, other: 0, paints: 1 });
+      paint();
+      overlay.handleInput("escape");
+      assert.equal(stopDetail, 1);
+      reset();
+      publishDetail({ ...change(12), view: "detail" });
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+
+      const stale = publishList;
+      manager.branch(root);
+      const branch = manager.appendCustomEntry("fixture", "sibling");
+      refreshNavigatorScope(ctx);
+      assert.equal(stopList, 1);
+      reset();
+      stale({ ...change(13), branchId: branch });
+      publishList(change(13));
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+      disposeBackgroundWorkNavigator(ctx);
+      assert.equal(stopList, 2);
+    } finally {
+      disposeBackgroundWorkNavigator(ctx);
+      unregisterOther();
+      unregister();
+    }
+  });
+
+  it("observes mutations only while the list or detail is visible", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const manager = SessionManager.inMemory("/fixture");
+    const root = manager.appendCustomEntry("fixture", "root");
+    const launch = manager.appendCustomEntry("fixture", "launch");
+    const append = manager.appendCustomEntry;
+    const leaves = t.mock.method(manager, "getLeafEntry");
+    const leafIds = t.mock.method(manager, "getLeafId");
+    const sessions = t.mock.method(manager, "getSessionId");
+    const entries = t.mock.method(manager, "getEntry");
+    const branches = t.mock.method(manager, "getBranch");
+    const base = provider("task", "Task", 1, 1, () => {});
+    let scope: NavigatorScope, publish!: (change: NavigatorChange) => void;
+    let candidates: string[] = [], revision = 0, projections = 0;
+    let widget: any, overlay: any;
+    const tui = { requestRender() {} };
+    function renderList() {
+      assert.equal(typeof widget, "function");
+      return widget(tui, {}).render(100).join("\n");
+    }
+    const ui = { editor: undefined as any, setStatus() {},
+      getEditorComponent() { return this.editor; }, setEditorComponent(value: any) { this.editor = value; },
+      setWidget(key: string, value: unknown) { if (key === MAIN_LIST_WIDGET_KEY) widget = value; },
+      custom(create: any) { return new Promise(resolve => { overlay = create(tui, {}, {}, resolve); }); } };
+    const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, ui, sessionManager: manager } as any;
+    const unregister = registerBackgroundWorkProvider({ ...base,
+      listRows(now) {
+        projections++;
+        return candidates.filter(id => scope?.includesBranch(id)).map(id => ({ ...base.listRows(now)[0]!, primary: id }));
+      },
+      onVisibleChanged(notify, visible) { publish = notify; scope = visible; return () => {}; },
+    });
+    async function notice(branchId: string) {
+      publish({ workspace: ctx.cwd, sessionId: manager.getSessionId(), branchId, revision: ++revision });
+      await Promise.resolve();
+    }
+    async function appendWhileHidden() {
+      assert.equal(widget, undefined);
+      assert.equal(manager.appendCustomEntry, append);
+      for (const read of [leaves, leafIds, sessions, entries, branches]) read.mock.resetCalls();
+      const before = projections;
+      const id = manager.appendCustomEntry("fixture", "hidden append");
+      t.mock.timers.tick(3_000);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual([leaves, leafIds, sessions, entries, branches].map(read => read.mock.callCount()), [0, 0, 0, 0, 0]);
+      assert.equal(projections, before);
+      return id;
+    }
+    try {
+      ensureBackgroundWorkNavigator(ctx, { createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+        isOpenTrigger: key => key === "left", matchKey: (input, key) => input === key, truncate: text => text });
+      const first = await appendWhileHidden();
+      candidates = [first];
+      await notice(first);
+      assert.equal(typeof widget, "function");
+      const wrapped = manager.appendCustomEntry;
+      assert.notEqual(wrapped, append);
+
+      candidates = [];
+      await notice(first);
+      await appendWhileHidden();
+      manager.branch(root);
+      const sibling = await appendWhileHidden();
+      candidates = [launch, sibling];
+      await notice(launch);
+      assert.equal(widget, undefined);
+      await notice(sibling);
+      const screen = renderList();
+      assert.ok(screen.includes(sibling));
+      assert.ok(!screen.includes(launch));
+      const remounted = manager.appendCustomEntry;
+      leaves.mock.resetCalls();
+      manager.appendCustomEntry("fixture", "visible append");
+      assert.equal(leaves.mock.callCount(), 1);
+      await notice(sibling);
+      assert.equal(manager.appendCustomEntry, remounted);
+
+      const editor = ui.editor({}, {}, {});
+      editor.handleInput("left"); editor.handleInput("enter");
+      assert.ok(overlay);
+      candidates = [];
+      await notice(sibling);
+      assert.equal(widget, undefined);
+      assert.equal(manager.appendCustomEntry, remounted, "the detail still owns observation");
+      overlay.handleInput("escape");
+      await appendWhileHidden();
+    } finally {
+      disposeBackgroundWorkNavigator(ctx);
+      unregister();
+    }
+  });
+
+  it("keeps cumulative ancestry reads bounded through refresh and releases the manager on disposal", async t => {
+    const manager = SessionManager.inMemory("/fixture");
+    const root = manager.appendCustomEntry("fixture", "root");
+    const launch = manager.appendCustomEntry("fixture", "launch");
+    const entries = t.mock.method(manager, "getEntry");
+    const branches = t.mock.method(manager, "getBranch");
+    const leaves = t.mock.method(manager, "getLeafEntry");
+    const leafIds = t.mock.method(manager, "getLeafId");
+    const sessions = t.mock.method(manager, "getSessionId");
+    const originalAppend = manager.appendCustomEntry;
+    const originalReset = manager.resetLeaf;
+    let rows = 0;
+    let publish!: (change: NavigatorChange) => void;
+    const base = provider("probe", "Probe", 1, 1, () => {});
+    const unregister = registerBackgroundWorkProvider({ ...base,
+      listRows(now) { rows++; return base.listRows(now); },
+      onVisibleChanged(notify) { publish = notify; return () => {}; },
+    });
+    const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, sessionManager: manager,
+      ui: { setStatus() {}, setWidget() {}, setEditorComponent() {} } } as any;
+    let revision = 0;
+    function notice(branchId: string) {
+      publish({ workspace: ctx.cwd, sessionId: manager.getSessionId(), branchId, id: "task", revision: ++revision });
+    }
+    const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+    async function assertOneRefresh(before: number) {
+      await Promise.resolve();
+      for (let turn = 0; rows === before && turn < 40; turn++) {
+        await nextTurn();
+      }
+      assert.equal(rows, before + 1);
+      await nextTurn();
+    }
+    try {
+      ensureBackgroundWorkNavigator(ctx, {
+        createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+        isOpenTrigger: () => false, matchKey: () => false, truncate: text => text,
+      });
+      for (const gap of [1, 16, 64]) {
+        entries.mock.resetCalls();
+        branches.mock.resetCalls();
+        leaves.mock.resetCalls();
+        leafIds.mock.resetCalls();
+        sessions.mock.resetCalls();
+        for (let index = 0; index < gap; index++) manager.appendCustomEntry("fixture", "ordinary append");
+        assert.deepEqual([leafIds.mock.callCount(), leaves.mock.callCount(), sessions.mock.callCount()], [gap, gap, gap]);
+        const before = rows;
+        notice(launch);
+        await assertOneRefresh(before);
+        assert.deepEqual([entries.mock.callCount(), branches.mock.callCount(), leaves.mock.callCount()], [0, 0, gap]);
+      }
+
+      const before = rows;
+      manager.branch(root);
+      const sibling = manager.appendCustomEntry("fixture", "sibling");
+      for (let index = 0; index < 16; index++) manager.appendCustomEntry("fixture", "sibling append");
+      notice(launch);
+      for (let turn = 0; turn < 32; turn++) await nextTurn();
+      assert.equal(rows, before, "the previous branch must not receive a refresh");
+      notice(sibling);
+      await assertOneRefresh(before);
+      const beforeReset = rows;
+      manager.resetLeaf();
+      const newRoot = manager.appendCustomEntry("fixture", "reset root");
+      notice(sibling);
+      await nextTurn();
+      assert.equal(rows, beforeReset);
+      notice(newRoot);
+      await assertOneRefresh(beforeReset);
+
+      disposeBackgroundWorkNavigator(ctx);
+      assert.equal(manager.appendCustomEntry, originalAppend);
+      assert.equal(manager.resetLeaf, originalReset);
+      leaves.mock.resetCalls();
+      manager.appendCustomEntry("fixture", "detached");
+      assert.equal(leaves.mock.callCount(), 0);
+    } finally {
+      disposeBackgroundWorkNavigator(ctx);
+      unregister();
+    }
+  });
+
+  for (const mode of ["nested and failed", "replacement", "non-writable", "new manager"] as const) {
+    it(`keeps scope safe with ${mode} public session mutations`, async () => {
+      const manager = SessionManager.inMemory("/fixture");
+      const root = manager.appendCustomEntry("fixture", "root");
+      const launch = manager.appendCustomEntry("fixture", "launch");
+      const append = manager.appendCustomEntry;
+      const failure = new Error("persistence failed");
+      let rows = 0;
+      let publish!: (change: NavigatorChange) => void;
+      let revision = 0;
+      const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, sessionManager: manager,
+        ui: { setStatus() {}, setWidget() {}, setEditorComponent() {} } } as any;
+      const notice = (branchId: string) => publish({ workspace: ctx.cwd, sessionId: manager.getSessionId(), branchId, revision: ++revision });
+      function nested(this: SessionManager, kind: string, data?: unknown) {
+        if (kind === "nested") notice(this.appendThinkingLevelChange("off"));
+        const id = append.call(this, kind, data);
+        if (kind === "fail") throw failure;
+        return id;
+      }
+      if (mode === "nested and failed") manager.appendCustomEntry = nested;
+      if (mode === "non-writable") Object.defineProperty(manager, "appendCustomEntry", { value: append });
+      const base = provider("probe", "Probe", 1, 1, () => {});
+      const unregister = registerBackgroundWorkProvider({ ...base,
+        listRows(now) { rows++; return base.listRows(now); },
+        onVisibleChanged(notify) { publish = notify; return () => {}; },
+      });
+      try {
+        const deps = {
+          createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+          isOpenTrigger: () => false, matchKey: () => false, truncate: (text: string) => text,
+        };
+        ensureBackgroundWorkNavigator(ctx, deps);
+        const before = rows;
+        if (mode === "nested and failed") {
+          const child = manager.appendCustomEntry("nested");
+          assert.equal(manager.getLeafId(), child);
+          await Promise.resolve();
+          await Promise.resolve();
+          assert.equal(rows, before + 1);
+          assert.throws(() => manager.appendCustomEntry("fail"), error => error === failure);
+          notice(launch);
+          await Promise.resolve();
+          assert.equal(rows, before + 1, "a partial failed mutation must withhold scoped notices");
+          manager.branch(launch);
+          await Promise.resolve();
+          await Promise.resolve();
+          assert.equal(rows, before + 2, "an explicit branch operation resynchronizes deferred work");
+          disposeBackgroundWorkNavigator(ctx);
+          assert.equal(manager.appendCustomEntry, nested);
+        } else if (mode === "replacement") {
+          const replacement = append.bind(manager);
+          manager.appendCustomEntry = replacement;
+          notice(launch);
+          await Promise.resolve();
+          assert.equal(rows, before, "a revoked observer must withhold scoped notices");
+          disposeBackgroundWorkNavigator(ctx);
+          assert.equal(manager.appendCustomEntry, replacement);
+        } else if (mode === "non-writable") {
+          assert.equal(manager.appendCustomEntry, append);
+          assert.equal(manager.branch, SessionManager.prototype.branch);
+          manager.branch(root);
+          const sibling = manager.appendCustomEntry("fixture", "sibling");
+          notice(launch);
+          notice(sibling);
+          await Promise.resolve();
+          assert.equal(rows, before + 1, "read-only fallback can prove the sibling but not the old branch");
+        } else {
+          const replacement = SessionManager.inMemory(ctx.cwd, undefined, [manager.getHeader()!]);
+          const replacementRoot = replacement.appendCustomEntry("fixture", "replacement root");
+          const replacementAppend = replacement.appendCustomEntry;
+          assert.equal(replacement.getSessionId(), manager.getSessionId());
+          ctx.sessionManager = replacement;
+          ensureBackgroundWorkNavigator(ctx, deps);
+          assert.equal(manager.appendCustomEntry, append);
+          const afterSwitch = rows;
+          notice(launch);
+          notice(replacementRoot);
+          await Promise.resolve();
+          assert.equal(rows, afterSwitch + 1);
+          disposeBackgroundWorkNavigator(ctx);
+          assert.equal(replacement.appendCustomEntry, replacementAppend);
+        }
+      } finally {
+        disposeBackgroundWorkNavigator(ctx);
+        unregister();
+      }
+    });
+  }
 
   it("refreshes the main list without painting volatile-only provider changes", (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });

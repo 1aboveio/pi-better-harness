@@ -1,6 +1,6 @@
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,19 +98,28 @@ export function ensureTaskDir(id: string): void {
   mkdirSync(taskDir(id), { recursive: true });
 }
 
+function replaceMetaFile(meta: BackgroundTaskMeta): void {
+  const path = metaPathFor(meta.id);
+  const pending = `${path}.${randomUUID()}.tmp`;
+  // A foreground can read this record while the daemon persists a receipt.
+  try {
+    writeFileSync(pending, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
+    renameSync(pending, path);
+  } catch (error) {
+    try { rmSync(pending, { force: true }); } catch { /* Preserve the write or rename error. */ }
+    throw error;
+  }
+}
+
 // A killed foreground must leave either the rollback point or the committed remote offset intact.
 export function checkpointSshMeta(meta: BackgroundTaskMeta): void {
-  const path = metaPathFor(meta.id);
-  const pending = `${path}.${process.pid}.tmp`;
-  writeFileSync(pending, JSON.stringify(meta, null, 2), { mode: 0o600 });
-  renameSync(pending, path);
+  replaceMetaFile(meta);
   metaCache.delete(meta.id);
 }
 
 export function writeMeta(meta: BackgroundTaskMeta): void {
   ensureTaskDir(meta.id);
-  if (meta.remote?.managed) checkpointSshMeta(meta);
-  else writeFileSync(metaPathFor(meta.id), JSON.stringify(meta, null, 2));
+  replaceMetaFile(meta);
   metaCache.set(meta.id, meta);
   indexMeta(meta);
   const storage = meta.remote?.managed && directRegistry.getStore();

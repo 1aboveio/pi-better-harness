@@ -1,5 +1,6 @@
 import { rmSync, writeFileSync } from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { baseDir, ensureTaskDir, taskDir, getRegistryIoMetrics, listPendingCallbackMetasForOrigin, listActiveMetasForOrigin, inspectMeta, listMetas, listMetasForOrigin, listTaskRecords, logPathFor, metaPathFor, readMeta, resetRegistryIoMetrics, writeMeta } from "./registry.js";
 import type { BackgroundTaskMeta } from "./types.js";
 
@@ -125,6 +126,41 @@ describe("session-owned registry index", () => {
 });
 
 describe("metadata inspection", () => {
+  it("keeps the pending record readable during a legacy completion receipt write", () => {
+    const meta = fixtureMeta("succeeded", "direct SSH exit");
+    const origin = meta.callbackOrigin = { cwd: meta.cwd, sessionId: meta.id };
+    meta.callback = true;
+    writeMeta(meta);
+
+    const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+    const write = fs.writeFileSync;
+    let during: ReturnType<typeof inspectMeta> | undefined;
+    const overlap = vi.spyOn(fs, "writeFileSync").mockImplementation((path, data, options) => {
+      if (typeof path === "string" && typeof data === "string" && data.includes('"callbackSentAt"')) {
+        // Read the authoritative pathname after the writer has opened its target.
+        const open = options && typeof options === "object" ? options : {};
+        const fd = fs.openSync(path, open.flag ?? "w", open.mode);
+        try {
+          during = inspectMeta(meta.id);
+          write(fd, data, options);
+        }
+        finally { fs.closeSync(fd); }
+        return;
+      }
+      write(path, data, options);
+    });
+    syncBuiltinESMExports();
+    const received = meta.endedAt! + 1;
+    try { writeMeta({ ...meta, callbackSentAt: received }); }
+    finally { overlap.mockRestore(); syncBuiltinESMExports(); }
+
+    expect(during?.error).toBeUndefined();
+    expect(during).toMatchObject({ found: true, readable: true, meta: { id: meta.id, callbackOrigin: origin } });
+    expect(during?.meta?.callbackSentAt).toBeUndefined();
+    expect(readMeta(meta.id)?.callbackSentAt).toBe(received);
+    expect(listPendingCallbackMetasForOrigin(origin)).toEqual([]);
+  });
+
   it("does not treat invalid metadata as missing", () => {
     const meta = fixtureMeta("running", "broken");
     ensureTaskDir(meta.id);

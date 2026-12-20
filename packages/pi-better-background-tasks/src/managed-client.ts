@@ -7,7 +7,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil
 import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from './managed-authority.js';
 import { readAdmissionStartToken, readProcessStartTokenFresh } from './process-identity.js';
 import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from './sandbox.js';
-import { backgroundListNeedsHistory, backgroundObservation } from './work-observation.js';
+import { backgroundListNeedsHistory, backgroundObservation, subscribeBackgroundObservation } from './work-observation.js';
 import { supervisorConsultTool, supervisorOutcome } from './ci-observation.js';
 import type { RuntimeFailure } from './shared-runtime-mode.ts';
 import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from './shared-runtime-profile.ts';
@@ -87,6 +87,9 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         const projectedList = hostedRead && hello.capabilities?.includes('runtime-background-list-projection-v1');
         const implicitProjection = hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1');
         if (hostedRead && !projectedList && !implicitProjection) await backgroundObservation(pi, ctx);
+        // Register the existing scoped read subscription before taking the native
+        // poll snapshot. Its future publications wake delivery and view updates.
+        if (tool === '__background_poll') await subscribeBackgroundObservation(pi, ctx).catch(() => undefined);
         signal?.throwIfAborted();
         if (embedded && profile!.embeddedRoute('background', { taskId, admission: spawning }) !== embedded)
             throw new Error('not_accepted: Embedded route changed before submission');

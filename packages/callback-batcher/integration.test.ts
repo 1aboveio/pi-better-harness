@@ -15,12 +15,12 @@ import {
 } from "../pi-better-background-tasks/src/shared-callback-batcher.ts";
 
 test("#409 subagents and background tasks share one host availability gate and callback batch", async () => {
-  const messages: string[] = [];
+  const messages: { content: string; details?: unknown }[] = [];
   const delivered: string[] = [];
   const host: CallbackBatchHost = {
     events: {},
     sendMessage(message) {
-      messages.push(message.content);
+      messages.push(message);
     },
   };
 
@@ -37,6 +37,7 @@ test("#409 subagents and background tasks share one host availability gate and c
     id: "sa_shared",
     label: "reviewer",
     status: "completed",
+    receiptId: "subagent-receipt",
     detailTool: "subagent_result",
     onDelivered: () => delivered.push("sa_shared"),
   });
@@ -45,6 +46,7 @@ test("#409 subagents and background tasks share one host availability gate and c
     id: "bg_shared",
     label: "build",
     status: "succeeded",
+    receiptId: "background-receipt",
     detailTool: "bg_task_status",
     onDelivered: () => delivered.push("bg_shared"),
   });
@@ -56,8 +58,10 @@ test("#409 subagents and background tasks share one host availability gate and c
   setBackgroundTaskCallbackContext(backgroundHost, { isIdle: () => idle });
   assert.equal(await subagents.flush(), true);
   assert.equal(messages.length, 1);
-  assert.match(messages[0]!, /^2 background completions are ready:/);
-  assert.match(messages[0]!, /source=subagent.*id=sa_shared.*subagent_result/s);
-  assert.match(messages[0]!, /source=background-task.*id=bg_shared.*bg_task_status/s);
+  assert.match(messages[0]!.content, /^2 background completions are ready:/);
+  assert.match(messages[0]!.content, /source=subagent.*id=sa_shared.*subagent_result/s);
+  assert.match(messages[0]!.content, /source=background-task.*id=bg_shared.*bg_task_status/s);
+  assert.deepEqual((messages[0]!.details as { completionEventIds: string[] }).completionEventIds,
+    ["subagent-receipt", "background-receipt"]);
   assert.deepEqual(delivered, ["sa_shared", "bg_shared"]);
 });

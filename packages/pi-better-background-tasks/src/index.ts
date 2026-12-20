@@ -14,7 +14,7 @@ import { createDirectBackgroundFrontend } from "./direct-frontend.js";
 import { foregroundProfile, isHostedRuntime } from "./shared-runtime-profile.ts";
 import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { BackgroundWorkProvider } from "./shared-navigator.ts";
+import { refreshNavigatorScope, type BackgroundWorkProvider } from "./shared-navigator.ts";
 
 export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
   observeDirectTask?: Parameters<typeof createDirectBackgroundFrontend>[1];
@@ -110,5 +110,6 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
   pi.on("session_tree", async (_event, ctx) => {
     direct.noteParentContext(ctx);
     observedWaits.noteParentContext(ctx);
+    refreshNavigatorScope(ctx);
   });
 }

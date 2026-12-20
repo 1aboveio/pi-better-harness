@@ -14,6 +14,7 @@ import { readBackgroundReviewInterval, saveBackgroundReviewInterval } from "./re
 import { createDirectBackgroundFrontend } from "./direct-frontend.domain.mjs";
 import { foregroundProfile, isHostedRuntime } from "./shared-runtime-profile.domain.mjs";
 import { verifyManagedFallbackState } from "./shared-runtime-fallback-state.domain.mjs";
+import { refreshNavigatorScope } from "./shared-navigator.domain.mjs";
 export default function backgroundTasksExtension(pi, options) {
     if (typeof pi.registerCommand === "function")
         harnessMenu(pi);
@@ -97,5 +98,6 @@ export default function backgroundTasksExtension(pi, options) {
     pi.on("session_tree", async (_event, ctx) => {
         direct.noteParentContext(ctx);
         observedWaits.noteParentContext(ctx);
+        refreshNavigatorScope(ctx);
     });
 }

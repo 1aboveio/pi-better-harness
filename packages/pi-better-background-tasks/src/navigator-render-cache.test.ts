@@ -3,12 +3,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import type { DirectBackgroundFrontend } from "./direct-frontend.js";
 import { createBackgroundTasksNavigator } from "./navigator-provider.js";
 import { createObservedWaitHost, getObservedWaitHost } from "./observed-waits.js";
+import { taskDir, writeMeta } from "./registry.js";
 import { openStore } from "./shared-operation-coordinator/index.js";
-import type { BackgroundWorkRow } from "./shared-navigator.ts";
+import { refreshNavigatorScope, type BackgroundWorkRow } from "./shared-navigator.ts";
+import type { BackgroundTaskMeta } from "./types.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -19,6 +22,52 @@ afterEach(() => {
 const navigatorState = () => (globalThis as any)[Symbol.for("pi-better-harness.navigator.state")];
 
 describe("background-work navigator projection cache", () => {
+  it("uses the same ancestry for Direct and local legacy snapshots and terminal changes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "navigator-branches-"));
+    const manager = SessionManager.inMemory(root);
+    const common = manager.appendCustomEntry("fixture", "common ancestor");
+    const launch = manager.appendCustomEntry("fixture", "launch branch");
+    const descendant = manager.appendCustomEntry("fixture", "continuation");
+    manager.branch(common);
+    manager.appendCustomEntry("fixture", "sibling");
+    const ctx = { cwd: root, mode: "tui", hasUI: true, sessionManager: manager,
+      ui: { setStatus() {}, setWidget() {}, setEditorComponent() {} } } as unknown as ExtensionContext;
+    const meta: BackgroundTaskMeta = { id: `bg_${manager.getSessionId()}`, kind: "process", status: "running",
+      cwd: root, logPath: join(root, "log"), startedAt: Date.now(), spawnPid: 0, command: "echo ok",
+      callbackOrigin: { cwd: root, sessionId: manager.getSessionId(), branchId: launch } };
+    let directMeta = { ...meta, id: "bg_direct_1" };
+    let publishDirect: ((meta: BackgroundTaskMeta) => void) | undefined;
+    const direct = { records: () => [directMeta], owns: (id: string) => id === directMeta.id, decision: () => undefined,
+      onSshChange(notify: (meta: BackgroundTaskMeta) => void) { publishDirect = notify; return () => { publishDirect = undefined; }; },
+    } as unknown as DirectBackgroundFrontend;
+    const navigator = createBackgroundTasksNavigator(undefined, undefined, direct);
+    cleanups.push(() => {
+      navigator.clearBackgroundTasksNavigatorSession();
+      rmSync(taskDir(meta.id), { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    });
+    writeMeta(meta);
+    navigator.ensureBackgroundTasksNavigatorProvider({} as ExtensionAPI);
+    navigator.ensureBackgroundTasksNavigator(ctx);
+    const provider = navigatorState().providers.get("background-tasks");
+    const rows = () => provider.listRows(Date.now()) as BackgroundWorkRow[];
+    expect(rows()).toEqual([]);
+    const siblingSnapshot = navigatorState().mainListRows;
+
+    const terminal = { status: "succeeded", endedAt: Date.now() } as const;
+    writeMeta({ ...meta, ...terminal });
+    directMeta = { ...directMeta, ...terminal };
+    publishDirect!(directMeta);
+    await Promise.resolve();
+    expect(navigatorState().mainListRows).toBe(siblingSnapshot);
+
+    manager.branch(descendant);
+    refreshNavigatorScope(ctx);
+    expect(rows().map(row => [row.id, row.status])).toEqual([
+      [meta.id, "succeeded"], [directMeta.id, "succeeded"],
+    ]);
+  });
+
   it.each([1, 16])("updates and expires SSH rows only in their navigator with %i unrelated sessions", (unrelated) => {
     vi.useFakeTimers();
     cleanups.push(() => vi.useRealTimers());

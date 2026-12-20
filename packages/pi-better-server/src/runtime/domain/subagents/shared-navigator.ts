@@ -31,6 +31,7 @@ export type BackgroundWorkRow = {
   /** Stable worker conversation identity, independent of execution attempts. */
   agentId?: string;
   parentAgentId?: string;
+  branchId?: string | null;
   readOnly?: boolean;
   /** An explicit Enter can open a provider view instead of the generic detail. */
   enterAction?: string;
@@ -81,6 +82,34 @@ export type BackgroundWorkCloseOutcome = {
   status?: string;
 };
 
+export type NavigatorScope = {
+  workspace: string;
+  sessionId?: string;
+  includesBranch(id: string): boolean;
+};
+
+type VisibleScope = NavigatorScope & {
+  // Older bundled providers share the Navigator state in this process.
+  manager?: ExtensionContext["sessionManager"];
+  sessionMatches?(): boolean;
+  setMounted?(mounted: boolean): void;
+  currentOrDefer?(resume: () => void): boolean;
+  dispose?(): void;
+};
+
+export type NavigatorChange = {
+  workspace: string;
+  sessionId?: string;
+  branchId?: string | null;
+  /** A list snapshot may cover several of the recipient's branches. */
+  branchIds?: readonly string[];
+  revision: string | number;
+  id?: string;
+  view?: "list" | "detail";
+};
+
+type NavigatorNotify = (change?: NavigatorChange) => void;
+
 export type BackgroundWorkProvider = {
   id: string;
   label: string;
@@ -90,7 +119,7 @@ export type BackgroundWorkProvider = {
   parentRow?(now: number): BackgroundWorkRow | null;
   listRows(now: number): BackgroundWorkRow[];
   prepareDetail?(id: string, options?: {logTailLines?: number}): void;
-  observeDetail?(id: string, changed: () => void): (() => void) | undefined;
+  observeDetail?(id: string, changed: NavigatorNotify, scope: NavigatorScope): (() => void) | undefined;
   detail(id: string, now: number, options?: { logTailLines?: number }): BackgroundWorkDetail | null;
   armCloseLabel(row: BackgroundWorkRow): string;
   close(id: string): BackgroundWorkCloseOutcome;
@@ -98,7 +127,7 @@ export type BackgroundWorkProvider = {
   handleDetailInput?(id: string, data: string): boolean;
   /** An explicit navigator interaction may attach a deferred work subscription. */
   onOpen?(): void;
-  onVisibleChanged?(notify: () => void): () => void;
+  onVisibleChanged?(notify: NavigatorNotify, scope: NavigatorScope): () => void;
 };
 
 /** UI time is independent of worker time; repeated refreshes never renew it. */
@@ -171,6 +200,10 @@ type NavigatorState = {
   observationScope?: string;
   registrationTokens?: Map<string, symbol>;
   unsubscribers: Map<string, () => void>;
+  visibleScope?: VisibleScope;
+  providerRows?: Map<string, { rows: BackgroundWorkRow[]; showSection: boolean; parent: BackgroundWorkRow | null }>;
+  pendingChanges?: { lists: Set<string>; detail?: () => boolean };
+  scopedRenderPending?: boolean;
   uiCtx?: ExtensionContext;
   uiOwner?: symbol;
   deps?: HostDeps;
@@ -183,7 +216,7 @@ type NavigatorState = {
   toolStyle?: { ui: ExtensionContext["ui"]; enabled(): boolean; select(compact: boolean): void };
   mainListSelectedId?: string;
   mainListFocused?: boolean;
-  mainListCloseArm?: { id: string; armedAt: number };
+  mainListCloseArm?: { id: string; armedAt: number; hint: string | null };
   mainListCloseArmTimer?: ReturnType<typeof setTimeout>;
   mainListDeadlineScheduler?: RenderScheduler;
   editorComponent?: Component;
@@ -199,7 +232,7 @@ type NavigatorState = {
   detailOverlayRows?: number;
   dispose?: () => void;
   /** The mounted detail overlay, reused instead of stacking a second one. */
-  overlay?: { showDetail(navigatorId: string): void; refreshDetail(): void; focus(): void };
+  overlay?: { showDetail(navigatorId: string): void; refreshDetail(): void; notify(providerId: string, change: NavigatorChange): void; focus(): void };
 };
 
 const GLOBAL_KEY = Symbol.for("pi-better-harness.navigator.state");
@@ -231,20 +264,9 @@ export function registerBackgroundWorkProvider(provider: BackgroundWorkProvider)
   const s = state();
   const token = Symbol(provider.id);
   (s.registrationTokens ??= new Map()).set(provider.id, token);
-  const previousUnsub = s.unsubscribers.get(provider.id);
-  if (previousUnsub) {
-    try { previousUnsub(); } catch { /* ignore */ }
-  }
+  unsubscribeProvider(s, provider.id);
   s.providers.set(provider.id, provider);
-  if (typeof provider.onVisibleChanged === "function") {
-    try {
-      s.unsubscribers.set(provider.id, provider.onVisibleChanged(() => refreshBackgroundWorkNavigator()));
-    } catch {
-      s.unsubscribers.delete(provider.id);
-    }
-  } else {
-    s.unsubscribers.delete(provider.id);
-  }
+  subscribeProvider(s, provider);
   refreshBackgroundWorkNavigator();
   // A stale factory must not unregister its replacement from another cached module.
   return () => {
@@ -254,14 +276,345 @@ export function registerBackgroundWorkProvider(provider: BackgroundWorkProvider)
 
 export function unregisterBackgroundWorkProvider(id: string): void {
   const s = state();
-  const unsub = s.unsubscribers.get(id);
-  if (unsub) {
-    try { unsub(); } catch { /* ignore */ }
-  }
-  s.unsubscribers.delete(id);
+  unsubscribeProvider(s, id);
   s.providers.delete(id);
   s.registrationTokens?.delete(id);
   refreshBackgroundWorkNavigator();
+}
+
+function unsubscribeProvider(s: NavigatorState, id: string): void {
+  const stop = s.unsubscribers.get(id);
+  s.unsubscribers.delete(id);
+  s.providerRows?.delete(id);
+  s.pendingChanges?.lists.delete(id);
+  try { stop?.(); } catch { /* ignore */ }
+}
+
+function routeChange(scope: VisibleScope, change: NavigatorChange, apply: () => void): void {
+  if (scope.sessionMatches?.() === false || scope.workspace !== change.workspace
+      || change.sessionId !== undefined && scope.sessionId !== change.sessionId) return;
+  if (!change.branchId && !change.branchIds) { apply(); return; }
+  const match = () => {
+    if ((!change.branchId || scope.includesBranch(change.branchId))
+        && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id)))) apply();
+  };
+  if (scope.currentOrDefer?.(match) !== false) match();
+}
+
+function pendingChanges(s: NavigatorState) {
+  if (s.pendingChanges) return s.pendingChanges;
+  const batch: NonNullable<NavigatorState["pendingChanges"]> = { lists: new Set() };
+  s.pendingChanges = batch;
+  function flush() {
+    if (s.pendingChanges !== batch) return;
+    if (s.visibleScope?.currentOrDefer?.(flush) === false) return;
+    s.pendingChanges = undefined;
+    try {
+      const listChanged = batch.lists.size > 0 && refreshMainListWidget(batch.lists, false);
+      if (!batch.detail?.() && listChanged) requestScopedRender(s.mainListRequestRender);
+    } catch { /* the next explicit refresh can rebuild a failed presentation */ }
+  }
+  queueMicrotask(flush);
+  return batch;
+}
+
+function requestScopedRender(request?: () => void): void {
+  const s = state();
+  if (!request || s.scopedRenderPending) return;
+  s.scopedRenderPending = true;
+  request();
+}
+
+function subscribeProvider(s: NavigatorState, provider: BackgroundWorkProvider): void {
+  const scope = s.visibleScope;
+  if (!scope || !provider.onVisibleChanged) return;
+  let active = true;
+  let registering = true;
+  let listRevision: NavigatorChange["revision"] | undefined;
+  try {
+    const stop = provider.onVisibleChanged(change => {
+      if (!active || registering || s.visibleScope !== scope) return;
+      if (!change) { refreshBackgroundWorkNavigator(); return; }
+      if (!s.overlay && (change.view === "detail" || listRevision === change.revision)) return;
+      routeChange(scope, change, () => {
+        if (!active || s.visibleScope !== scope) return;
+        if (change.view !== "detail" && listRevision !== change.revision) {
+          listRevision = change.revision;
+          pendingChanges(s).lists.add(provider.id);
+        }
+        if (change.view !== "list") s.overlay?.notify(provider.id, change);
+      });
+    }, scope);
+    s.unsubscribers.set(provider.id, () => { active = false; stop(); });
+  } catch { active = false; }
+  finally { registering = false; }
+}
+
+function resetVisibleScope(s: NavigatorState): void {
+  s.visibleScope?.dispose?.();
+  s.visibleScope = undefined;
+  s.pendingChanges = undefined;
+  s.scopedRenderPending = false;
+  try { s.dispose?.(); } catch { /* ignore */ }
+  for (const id of s.unsubscribers.keys()) unsubscribeProvider(s, id);
+  s.providerRows?.clear();
+}
+
+type SessionMutation = { name: string; before?: string | null; result: unknown; succeeded: boolean };
+
+function observeSessionMutations(manager: ExtensionContext["sessionManager"], observe: (mutation: SessionMutation) => void) {
+  if (typeof manager?.getLeafEntry !== "function" || typeof manager.getLeafId !== "function" || typeof manager.getBranch !== "function") return;
+  const required = ["appendMessage", "appendCustomEntry", "branch", "resetLeaf", "branchWithSummary", "newSession", "setSessionFile"];
+  // Discover public append variants on the concrete manager. Read-only facades
+  // lack the mutation surface and retain their existing ancestry checks.
+  const methods = new Map<string, PropertyDescriptor>();
+  try {
+    for (let source = manager; source && source !== Object.prototype; source = Object.getPrototypeOf(source)) {
+      for (const name of Object.getOwnPropertyNames(source)) {
+        if ((/^append[A-Z]/.test(name) || required.includes(name) || name === "createBranchedSession") && !methods.has(name)) {
+          methods.set(name, Object.getOwnPropertyDescriptor(source, name)!);
+        }
+      }
+    }
+  } catch { return; }
+  if (!required.every(name => methods.has(name))) return;
+  const installed: Array<{ name: string; previous?: PropertyDescriptor; wrapper: (...args: unknown[]) => unknown }> = [];
+  let active = true;
+  let broken = false;
+  let depth = 0;
+  function dispose() {
+    active = false;
+    for (const { name, previous, wrapper } of installed) {
+      try {
+        if (Object.getOwnPropertyDescriptor(manager, name)?.value !== wrapper) continue;
+        if (previous) Object.defineProperty(manager, name, previous);
+        else Reflect.deleteProperty(manager, name);
+      } catch { /* A later owner may have made the property immutable. */ }
+    }
+  }
+  try {
+    for (const [name, descriptor] of methods) {
+      const previous = Object.getOwnPropertyDescriptor(manager, name);
+      if (typeof descriptor.value !== "function" || !descriptor.writable || (previous ? !previous.configurable : !Object.isExtensible(manager))) {
+        dispose();
+        return;
+      }
+      const original = descriptor.value;
+      const wrapper = function (this: unknown, ...args: unknown[]) {
+        if (!active || this !== manager) return Reflect.apply(original, this, args);
+        let before: string | null | undefined;
+        try { before = manager.getLeafId(); } catch { broken = true; }
+        let succeeded = false;
+        let result: unknown;
+        depth++;
+        try {
+          result = Reflect.apply(original, this, args);
+          succeeded = true;
+          return result;
+        } finally {
+          depth--;
+          if (active && !broken) {
+            try { observe({ name, before, result, succeeded }); } catch { broken = true; }
+          }
+        }
+      };
+      Object.defineProperty(manager, name, { configurable: true, writable: true, enumerable: previous?.enumerable ?? false, value: wrapper });
+      installed.push({ name, previous, wrapper });
+    }
+  } catch { dispose(); return; }
+  return {
+    mutating: () => depth > 0,
+    intact() {
+      try { return !broken && installed.every(({ name, wrapper }) => Object.getOwnPropertyDescriptor(manager, name)?.value === wrapper); }
+      catch { return false; }
+    },
+    dispose,
+  };
+}
+
+function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
+  const manager = ctx.sessionManager;
+  const sessionId = manager?.getSessionId?.();
+  const sessionMatches = () => manager?.getSessionId?.() === sessionId;
+  const getLeaf = () => manager?.getLeafId?.();
+  let leaf = getLeaf() ?? null;
+  let indexedLeaf = leaf;
+  const readBranch = () => new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+  let parents = readBranch();
+  let work: { target: string | null; cursor: string | null; suffix: string[]; phase: "walk" | "trim" | "append" } | undefined;
+  let scheduled: ReturnType<typeof setImmediate> | undefined;
+  const deferred = new Set<() => void>();
+  let overflowed = false;
+  const indexedManager = typeof manager?.getEntry === "function";
+  let verified = leaf === null || parents.has(leaf);
+  let disposed = false;
+  let mounted = false;
+  let resumeQueued = false;
+  let observation: ReturnType<typeof observeSessionMutations>;
+  function observeMutation({ name, before, result, succeeded }: SessionMutation) {
+    if (!sessionMatches()) { verified = false; return; }
+    if (!succeeded) {
+      if (getLeaf() !== before) verified = false;
+    } else if (!name.startsWith("append")) {
+      const next = getLeaf() ?? null;
+      if (next !== indexedLeaf || !verified || name === "setSessionFile" || name === "newSession") {
+        leaf = indexedLeaf = next;
+        parents = leaf === null ? new Map() : readBranch();
+        verified = leaf === null || parents.has(leaf);
+        s.pendingChanges = undefined;
+        s.providerRows?.clear();
+        s.terminalRows?.clear();
+        try { s.dispose?.(); } catch { /* The scope is already invalidated. */ }
+      }
+    } else {
+      const entry = manager.getLeafEntry();
+      if (entry?.id !== indexedLeaf) {
+        const returnedId = typeof result === "string" ? result : (result as { id?: unknown } | undefined)?.id;
+        if (verified && entry && entry.parentId === indexedLeaf && (returnedId === undefined || returnedId === entry.id)) {
+          parents.set(entry.id, entry.parentId);
+          leaf = indexedLeaf = entry.id;
+        } else if (entry || indexedLeaf !== null) verified = false;
+      }
+    }
+    if (verified && !resumeQueued && (deferred.size || overflowed)) {
+      resumeQueued = true;
+      queueMicrotask(() => {
+        resumeQueued = false;
+        if (!disposed && isCurrent()) resumeDeferred();
+      });
+    }
+  }
+
+  function isCurrent() {
+    if (observation) {
+      if (observation.mutating()) return false;
+      try {
+        if (getLeaf() !== indexedLeaf || !sessionMatches() || !observation.intact()) verified = false;
+      } catch { verified = false; }
+      return verified;
+    }
+    if (!sessionMatches()) return false;
+    const next = getLeaf() ?? null;
+    if (!mounted && indexedManager && (work || next !== indexedLeaf)) {
+      // The first candidate after a hidden gap needs a fresh scope. Hidden
+      // appends themselves do no work and never schedule a catch-up walk.
+      parents = next === null ? new Map() : readBranch();
+      leaf = indexedLeaf = next;
+      work = undefined;
+    }
+    if (!indexedManager && next !== indexedLeaf) {
+      // Without a parent link, only the new leaf is proven until an explicit resync.
+      const entry = manager?.getLeafEntry?.();
+      if (!entry || entry.id !== next || entry.parentId !== indexedLeaf) parents.clear();
+      if (next !== null) parents.set(next, entry?.parentId ?? null);
+      leaf = indexedLeaf = next;
+    }
+    return !work && next === indexedLeaf;
+  }
+
+  function advance() {
+    const next = getLeaf() ?? null;
+    if (!work && next === indexedLeaf) return;
+    const update = work ??= { target: next, cursor: next, suffix: [], phase: "walk" };
+    // Index a stable target in slices. A sibling transition also discards the
+    // old suffix before any deferred notice can use the new membership.
+    for (let budget = 8; budget > 0;) {
+      if (update.phase === "walk") {
+        if (!update.cursor || parents.has(update.cursor)) { update.phase = "trim"; continue; }
+        const entry = manager.getEntry(update.cursor);
+        if (!entry) { update.cursor = null; update.phase = "trim"; continue; }
+        update.suffix.push(update.cursor);
+        update.cursor = entry.parentId;
+      } else if (update.phase === "trim") {
+        if (!leaf || leaf === update.cursor) { update.phase = "append"; continue; }
+        const old = leaf;
+        leaf = parents.get(old) ?? null;
+        parents.delete(old);
+      } else {
+        const id = update.suffix.pop();
+        if (!id) { indexedLeaf = update.target; work = undefined; return; }
+        parents.set(id, leaf);
+        leaf = id;
+      }
+      budget--;
+    }
+  }
+
+  function resumeDeferred() {
+    const callbacks = [...deferred];
+    deferred.clear();
+    const resync = overflowed;
+    overflowed = false;
+    if (resync) refreshBackgroundWorkNavigator(ctx);
+    else for (const callback of callbacks) {
+      try { callback(); } catch { /* One provider cannot block other scoped refreshes. */ }
+    }
+  }
+
+  function schedule() {
+    scheduled = setImmediate(() => {
+      scheduled = undefined;
+      if (!sessionMatches()) return;
+      advance();
+      if (!isCurrent()) { schedule(); return; }
+      resumeDeferred();
+    });
+    scheduled.unref();
+  }
+
+  s.visibleScope = {
+    workspace: ctx.cwd, sessionId, manager, sessionMatches,
+    includesBranch: id => isCurrent() && parents.has(id),
+    currentOrDefer(resume) {
+      if (isCurrent()) return true;
+      if (!mounted) return !sessionMatches();
+      if (!observation && !scheduled) {
+        // Read-only hosts may update their unscoped status before rebinding.
+        if (!sessionMatches()) return true;
+        advance();
+        if (isCurrent()) return true;
+        schedule();
+      }
+      if (deferred.size < 256) deferred.add(resume);
+      else overflowed = true;
+      return false;
+    },
+    setMounted(next) {
+      if (disposed || mounted === next) return;
+      if (next) {
+        if (!isCurrent()) return;
+        verified = indexedLeaf === null || parents.has(indexedLeaf);
+        mounted = true;
+        observation = observeSessionMutations(manager, observeMutation);
+      } else {
+        mounted = false;
+        observation?.dispose();
+        observation = undefined;
+        if (scheduled) clearImmediate(scheduled);
+        scheduled = undefined;
+        if (deferred.size || overflowed) resumeDeferred();
+      }
+    },
+    dispose() {
+      disposed = true;
+      observation?.dispose();
+      if (scheduled) clearImmediate(scheduled);
+      deferred.clear();
+    },
+  };
+  // Subscribe first, then take the latest local snapshot, including any commits during registration.
+  for (const provider of s.providers.values()) subscribeProvider(s, provider);
+}
+
+export function refreshNavigatorScope(ctx: ExtensionContext): void {
+  const s = state();
+  if (!isNavigatorUiAvailable(ctx) || s.uiCtx?.ui !== ctx.ui) return;
+  resetVisibleScope(s);
+  s.terminalRows?.clear();
+  s.uiCtx = ctx;
+  s.observationScope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+  bindVisibleScope(s, ctx);
+  refreshMainListWidget();
 }
 
 export function isNavigatorUiAvailable(ctx: ExtensionContext | undefined): boolean {
@@ -311,6 +664,9 @@ export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostD
   const s = state();
   if (s.view === undefined) { try { loadNavigatorView(); } catch { s.view = "flatten"; } }
   const scope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+  const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui
+    || s.visibleScope.manager !== ctx.sessionManager;
+  if (scopeChanged) resetVisibleScope(s);
   if (s.observationScope !== scope) { s.terminalRows?.clear(); s.launchFailures?.clear(); }
   s.observationScope = scope;
   s.uiCtx = ctx;
@@ -326,9 +682,9 @@ export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostD
   s.mainListDeadlineScheduler?.dispose();
   s.mainListDeadlineScheduler = createRenderScheduler(() => refreshMainListWidget());
   installNavigatorEditor(ctx.ui as any, deps);
+  if (scopeChanged) bindVisibleScope(s, ctx);
   s.lastHint = undefined;
   refreshBackgroundWorkNavigator(ctx);
-  refreshMainListWidget();
 }
 
 export function disposeBackgroundWorkNavigator(ctx?: ExtensionContext, owner?: symbol): void {
@@ -344,7 +700,7 @@ export function disposeBackgroundWorkNavigator(ctx?: ExtensionContext, owner?: s
     // Unowned navigators stay releasable by a live, matching UI context.
     if (!isNavigatorUiAvailable(ctx) || (s.uiCtx && ctx.ui !== s.uiCtx.ui)) return;
   }
-  try { s.dispose?.(); } catch { /* ignore */ }
+  resetVisibleScope(s);
   s.dispose = undefined;
   s.overlay = undefined;
   stopMainListWidget();
@@ -403,13 +759,14 @@ function clearMainListCloseArm(): void {
   s.mainListCloseArm = undefined;
 }
 
-function refreshMainListWidget(): void {
+function refreshMainListWidget(invalidated?: ReadonlySet<string>, request = true): boolean {
   const s = state();
   const ctx = s.uiCtx;
   const deps = s.deps;
-  if (!ctx || !deps || !isNavigatorUiAvailable(ctx)) return;
+  if (!ctx || !deps || !isNavigatorUiAvailable(ctx)) return false;
+  if (s.visibleScope?.currentOrDefer?.(() => refreshMainListWidget(invalidated)) === false) return false;
   const now = Date.now();
-  const rows = listRows(now);
+  const rows = listRows(now, invalidated);
   s.mainListRows = rows;
   s.mainListDeadlineScheduler?.cancel();
   const nextExpiry = rows.reduce<number | undefined>((next, row) => {
@@ -425,7 +782,7 @@ function refreshMainListWidget(): void {
   const nextSignature = showList ? mainListSignature(rows, {
     selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
     focused: s.mainListFocused === true,
-    closeHint: closeHintFor(rows.find((row) => row.navigatorId === s.mainListCloseArm?.id)),
+    closeHint: rows.some(row => row.navigatorId === s.mainListCloseArm?.id) ? s.mainListCloseArm?.hint : undefined,
   }) : undefined;
   const changed = nextSignature !== s.lastMainListSignature;
   s.lastMainListSignature = nextSignature;
@@ -434,12 +791,15 @@ function refreshMainListWidget(): void {
     focused: s.mainListFocused === true,
   })] : undefined;
   if (!showList) {
-    if (!s.mainListWidgetInstalled) return;
-    try { setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined); } catch { /* ignore */ }
+    if (s.mainListWidgetInstalled) {
+      try { setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined); } catch { /* ignore */ }
+    }
     s.mainListWidgetInstalled = false;
     s.mainListRequestRender = undefined;
+    s.scopedRenderPending = false;
     s.lastMainListSignature = undefined;
-    return;
+    s.visibleScope?.setMounted?.(Boolean(s.overlay));
+    return false;
   }
   if (!s.mainListWidgetInstalled) {
     try {
@@ -447,9 +807,11 @@ function refreshMainListWidget(): void {
       s.mainListWidgetInstalled = true;
     } catch { /* ignore */ }
   }
-  if (changed) {
+  s.visibleScope?.setMounted?.(s.mainListWidgetInstalled || Boolean(s.overlay));
+  if (changed && request) {
     try { s.mainListRequestRender?.(); } catch { /* ignore */ }
   }
+  return changed;
 }
 
 function themeFg(ctx: ExtensionContext): (color: string, value: string) => string {
@@ -600,6 +962,7 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
   });
   return {
     render(width: number): string[] {
+      state().scopedRenderPending = false;
       const rows = state().mainListRows ?? [];
       const control = activeToolStyle();
       styleStart = undefined;
@@ -615,7 +978,7 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
         focused: state().mainListFocused === true,
       }) : { lines: [""], owners: [VIEW_TARGET] };
       const armedRow = rows.find((row) => row.navigatorId === state().mainListCloseArm?.id);
-      const hint = closeHintFor(armedRow);
+      const hint = armedRow && state().mainListCloseArm?.hint;
       if (hint) { layout.lines.push(deps.truncate(`   ${hint}`, renderWidth(width))); layout.owners.push(undefined); }
       lineWidth = renderWidth(width);
       layoutWidth = lineWidth;
@@ -696,21 +1059,29 @@ function splitRowKey(key: string): { providerId: string; id: string } {
   return { providerId: key.slice(0, idx), id: key.slice(idx + 1) };
 }
 
-function listRows(now = Date.now()): InternalRow[] {
+function listRows(now = Date.now(), invalidated?: ReadonlySet<string>): InternalRow[] {
   const rows: InternalRow[] = [];
+  const cache = state().providerRows ??= new Map();
   for (const provider of providers()) {
-    let providerRows: BackgroundWorkRow[] = [];
-    try { providerRows = provider.listRows(now) ?? []; } catch { providerRows = []; }
+    const cached = invalidated?.has(provider.id) === false ? cache.get(provider.id) : undefined;
+    let providerRows = cached?.rows ?? [];
+    if (!cached) try { providerRows = provider.listRows(now) ?? []; } catch { providerRows = []; }
+    const rawRows = providerRows;
     providerRows = [...providerRows, ...[...(state().launchFailures?.values() ?? [])].filter(row => row.providerId === provider.id)];
     const retention = state().terminalRows ??= new Map();
     if (!retention.has(provider.id)) retention.set(provider.id, createTerminalRowRetention());
     if (isNavigatorUiAvailable(state().uiCtx)) providerRows = retention.get(provider.id)!.merge(providerRows, now);
     const orderedProviderRows = [...providerRows].sort((a, b) => b.sortStartedAt - a.sortStartedAt || rowDisplayName(a).localeCompare(rowDisplayName(b)));
-    let showSection = orderedProviderRows.length > 0 || provider.parentRow !== undefined;
-    try { showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection; } catch { showSection = false; }
+    let showSection = cached?.showSection ?? (orderedProviderRows.length > 0 || provider.parentRow !== undefined);
+    let parentRow = cached?.parent ?? null;
+    if (!cached) {
+      try { showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection; } catch { showSection = false; }
+      if (showSection || (getNavigatorView() === "tree" && provider.parentRow)) {
+        try { parentRow = provider.parentRow?.(now) ?? null; } catch { parentRow = null; }
+      }
+      cache.set(provider.id, { rows: rawRows, showSection, parent: parentRow });
+    }
     if (!showSection && !(getNavigatorView() === "tree" && provider.parentRow)) continue;
-    let parentRow: BackgroundWorkRow | null = null;
-    try { parentRow = provider.parentRow?.(now) ?? null; } catch { parentRow = null; }
     if (parentRow) {
       rows.push({
         ...parentRow,
@@ -1234,7 +1605,7 @@ function handleMainListCloseKey(): void {
     return;
   }
   clearMainListCloseArm();
-  s.mainListCloseArm = { id: row.navigatorId, armedAt: now };
+  s.mainListCloseArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
   s.mainListCloseArmTimer = setTimeout(() => {
     clearMainListCloseArm();
     refreshMainListWidget();
@@ -1284,7 +1655,10 @@ function openNavigator(): void {
     let overlayRef: NavigatorState["overlay"];
     let handle: { focus?(): void; unfocus?(options?: { target: unknown }): void } | undefined;
     const release = () => {
-      if (overlayRef && s.overlay === overlayRef) s.overlay = undefined;
+      if (overlayRef && s.overlay === overlayRef) {
+        s.overlay = undefined;
+        s.visibleScope?.setMounted?.(s.mainListWidgetInstalled === true);
+      }
     };
     const opened = (ctx.ui as any).custom((tui: any, theme: any, _keybindings: any, done: (v: null) => void) => {
       const component = createOverlayComponent(rows, deps, tui, theme, (value) => {
@@ -1308,12 +1682,14 @@ function openNavigator(): void {
       overlayRef = {
         showDetail: (navigatorId) => component.showDetail(navigatorId),
         refreshDetail: () => component.refreshDetail(),
+        notify: (providerId, change) => component.notify(providerId, change),
         focus: () => {
         if (s.overlay !== overlayRef) return;
         try { handle?.focus?.(); } catch { /* ignore */ }
       },
       };
       s.overlay = overlayRef;
+      s.visibleScope?.setMounted?.(true);
       disposeToken = () => component.dismiss();
       s.dispose = disposeToken;
       return component;
@@ -1347,17 +1723,49 @@ function createOverlayComponent(
   let detailId: string = initialDetailId;
   const initialRow = initialRows.find((row) => row.navigatorId === detailId);
   let stopObservation: (() => void) | undefined;
+  let detailSubscription: { providerId: string; id: string; revision?: NavigatorChange["revision"]; provider?: BackgroundWorkProvider };
   function observeDetail() {
     stopObservation?.();
     const { providerId, id } = splitRowKey(detailId);
-    stopObservation = state().providers.get(providerId)?.observeDetail?.(id, refreshDetail);
+    const provider = state().providers.get(providerId);
+    const subscription = detailSubscription = { providerId, id, provider };
+    const scope = state().visibleScope;
+    let registering = true;
+    stopObservation = scope && provider?.observeDetail?.(id, change => {
+      if (registering || closed || detailSubscription !== subscription || state().visibleScope !== scope) return;
+      if (change) {
+        routeChange(scope, change, () => {
+          if (detailSubscription === subscription && state().visibleScope === scope) notifyDetail(providerId, change);
+        });
+      } else refreshDetail();
+    }, scope);
+    registering = false;
   }
-  function refreshDetail() {
-    if (closed) return;
-    prepareDetail(detailId,{logTailLines:logTailRows});
+  function notifyDetail(providerId: string, change: NavigatorChange) {
+    const subscription = detailSubscription;
+    if (closed || subscription.providerId !== providerId || (change.id && change.id !== subscription.id)
+      || subscription.revision === change.revision) return;
+    subscription.revision = change.revision;
+    pendingChanges(state()).detail = () => {
+      if (closed || detailSubscription !== subscription || state().providers.get(providerId) !== subscription.provider) return false;
+      updateDetail();
+      requestScopedRender(requestRender);
+      return true;
+    };
+  }
+  function updateDetail() {
     detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
     applyDefaultExpandedSections(detail, expandedSections, initializedSections);
     startDetailTimer();
+  }
+  function refreshDetail() {
+    if (closed) return;
+    const scope = state().visibleScope;
+    if (scope?.currentOrDefer?.(refreshDetail) === false) return;
+    const { providerId } = detailSubscription;
+    if (state().providers.get(providerId) !== detailSubscription.provider) observeDetail();
+    prepareDetail(detailId,{logTailLines:logTailRows});
+    updateDetail();
     requestRender();
   }
   let detail: BackgroundWorkDetail | null = initialRow ? fallbackDetail(initialRow) : null;
@@ -1365,7 +1773,7 @@ function createOverlayComponent(
     const idx = overlayState.rows.findIndex((row) => row.navigatorId === detailId);
     if (idx >= 0) overlayState.selected = idx;
   }
-  let closeArm: { id: string; armedAt: number } | undefined;
+  let closeArm: { id: string; armedAt: number; hint: string | null } | undefined;
   let closeArmTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   let transcriptDetail: BackgroundWorkDetail | null = null;
@@ -1473,6 +1881,7 @@ function createOverlayComponent(
   function close(): void {
     if (closed) return;
     closed = true;
+    state().scopedRenderPending = false;
     pointer.reset();
     stopObservation?.(); stopObservation = undefined;
     clearCloseArm();
@@ -1512,7 +1921,7 @@ function createOverlayComponent(
       return;
     }
     clearCloseArm();
-    closeArm = { id: row.navigatorId, armedAt: now };
+    closeArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
     closeArmTimer = setTimeout(() => {
       closeArmTimer = undefined;
       closeArm = undefined;
@@ -1550,6 +1959,7 @@ function createOverlayComponent(
 
   return {
     render(width: number) {
+      state().scopedRenderPending = false;
       closeIfEditorReplaced();
       // The main-list refresh owns provider I/O; streaming paints reuse its snapshot.
       refreshRows(state().mainListRows ?? []);
@@ -1558,7 +1968,7 @@ function createOverlayComponent(
         focused: true,
       });
       const armedRow = overlayState.rows.find((row) => row.navigatorId === closeArm?.id);
-      const hint = closeHintFor(armedRow);
+      const hint = armedRow && closeArm?.hint;
       if (hint) { rail.lines.push(deps.truncate(`   ${hint}`, renderWidth(width))); rail.owners.push(undefined); }
       const railLines = rail.lines;
       const editorLines = renderEditorLines(width);
@@ -1661,6 +2071,7 @@ function createOverlayComponent(
     },
     /** Observation arrival updates this row without resetting selection or folded sections. */
     refreshDetail,
+    notify: notifyDetail,
     /** Show another row's detail in this overlay (the main list moved while it was unfocused). */
     showDetail(navigatorId: string) {
       if (closed) return;
@@ -2016,7 +2427,7 @@ function splitVisiblePrefix(value: string, width: number): [string, string] {
 
 function cycleLogTailRows(current: number): number {
   const idx = LOG_TAIL_ROW_CHOICES.findIndex((value) => value === current);
-  return LOG_TAIL_ROW_CHOICES[(idx + 1) % LOG_TAIL_ROW_CHOICES.length];
+  return LOG_TAIL_ROW_CHOICES[(idx + 1) % LOG_TAIL_ROW_CHOICES.length]!;
 }
 
 function toneColor(tone: BackgroundWorkStatusTone | undefined, status: string): string {

@@ -113,25 +113,9 @@ export function registerBackgroundWorkProvider(provider) {
     const s = state();
     const token = Symbol(provider.id);
     (s.registrationTokens ??= new Map()).set(provider.id, token);
-    const previousUnsub = s.unsubscribers.get(provider.id);
-    if (previousUnsub) {
-        try {
-            previousUnsub();
-        }
-        catch { }
-    }
+    unsubscribeProvider(s, provider.id);
     s.providers.set(provider.id, provider);
-    if (typeof provider.onVisibleChanged === "function") {
-        try {
-            s.unsubscribers.set(provider.id, provider.onVisibleChanged(() => refreshBackgroundWorkNavigator()));
-        }
-        catch {
-            s.unsubscribers.delete(provider.id);
-        }
-    }
-    else {
-        s.unsubscribers.delete(provider.id);
-    }
+    subscribeProvider(s, provider);
     refreshBackgroundWorkNavigator();
     return () => {
         if (state().registrationTokens?.get(provider.id) === token)
@@ -140,17 +124,441 @@ export function registerBackgroundWorkProvider(provider) {
 }
 export function unregisterBackgroundWorkProvider(id) {
     const s = state();
-    const unsub = s.unsubscribers.get(id);
-    if (unsub) {
-        try {
-            unsub();
-        }
-        catch { }
-    }
-    s.unsubscribers.delete(id);
+    unsubscribeProvider(s, id);
     s.providers.delete(id);
     s.registrationTokens?.delete(id);
     refreshBackgroundWorkNavigator();
+}
+function unsubscribeProvider(s, id) {
+    const stop = s.unsubscribers.get(id);
+    s.unsubscribers.delete(id);
+    s.providerRows?.delete(id);
+    s.pendingChanges?.lists.delete(id);
+    try {
+        stop?.();
+    }
+    catch { }
+}
+function routeChange(scope, change, apply) {
+    if (scope.sessionMatches?.() === false || scope.workspace !== change.workspace
+        || change.sessionId !== undefined && scope.sessionId !== change.sessionId)
+        return;
+    if (!change.branchId && !change.branchIds) {
+        apply();
+        return;
+    }
+    const match = () => {
+        if ((!change.branchId || scope.includesBranch(change.branchId))
+            && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id))))
+            apply();
+    };
+    if (scope.currentOrDefer?.(match) !== false)
+        match();
+}
+function pendingChanges(s) {
+    if (s.pendingChanges)
+        return s.pendingChanges;
+    const batch = { lists: new Set() };
+    s.pendingChanges = batch;
+    function flush() {
+        if (s.pendingChanges !== batch)
+            return;
+        if (s.visibleScope?.currentOrDefer?.(flush) === false)
+            return;
+        s.pendingChanges = undefined;
+        try {
+            const listChanged = batch.lists.size > 0 && refreshMainListWidget(batch.lists, false);
+            if (!batch.detail?.() && listChanged)
+                requestScopedRender(s.mainListRequestRender);
+        }
+        catch { }
+    }
+    queueMicrotask(flush);
+    return batch;
+}
+function requestScopedRender(request) {
+    const s = state();
+    if (!request || s.scopedRenderPending)
+        return;
+    s.scopedRenderPending = true;
+    request();
+}
+function subscribeProvider(s, provider) {
+    const scope = s.visibleScope;
+    if (!scope || !provider.onVisibleChanged)
+        return;
+    let active = true;
+    let registering = true;
+    let listRevision;
+    try {
+        const stop = provider.onVisibleChanged(change => {
+            if (!active || registering || s.visibleScope !== scope)
+                return;
+            if (!change) {
+                refreshBackgroundWorkNavigator();
+                return;
+            }
+            if (!s.overlay && (change.view === "detail" || listRevision === change.revision))
+                return;
+            routeChange(scope, change, () => {
+                if (!active || s.visibleScope !== scope)
+                    return;
+                if (change.view !== "detail" && listRevision !== change.revision) {
+                    listRevision = change.revision;
+                    pendingChanges(s).lists.add(provider.id);
+                }
+                if (change.view !== "list")
+                    s.overlay?.notify(provider.id, change);
+            });
+        }, scope);
+        s.unsubscribers.set(provider.id, () => { active = false; stop(); });
+    }
+    catch {
+        active = false;
+    }
+    finally {
+        registering = false;
+    }
+}
+function resetVisibleScope(s) {
+    s.visibleScope?.dispose?.();
+    s.visibleScope = undefined;
+    s.pendingChanges = undefined;
+    s.scopedRenderPending = false;
+    try {
+        s.dispose?.();
+    }
+    catch { }
+    for (const id of s.unsubscribers.keys())
+        unsubscribeProvider(s, id);
+    s.providerRows?.clear();
+}
+function observeSessionMutations(manager, observe) {
+    if (typeof manager?.getLeafEntry !== "function" || typeof manager.getLeafId !== "function" || typeof manager.getBranch !== "function")
+        return;
+    const required = ["appendMessage", "appendCustomEntry", "branch", "resetLeaf", "branchWithSummary", "newSession", "setSessionFile"];
+    const methods = new Map();
+    try {
+        for (let source = manager; source && source !== Object.prototype; source = Object.getPrototypeOf(source)) {
+            for (const name of Object.getOwnPropertyNames(source)) {
+                if ((/^append[A-Z]/.test(name) || required.includes(name) || name === "createBranchedSession") && !methods.has(name)) {
+                    methods.set(name, Object.getOwnPropertyDescriptor(source, name));
+                }
+            }
+        }
+    }
+    catch {
+        return;
+    }
+    if (!required.every(name => methods.has(name)))
+        return;
+    const installed = [];
+    let active = true;
+    let broken = false;
+    let depth = 0;
+    function dispose() {
+        active = false;
+        for (const { name, previous, wrapper } of installed) {
+            try {
+                if (Object.getOwnPropertyDescriptor(manager, name)?.value !== wrapper)
+                    continue;
+                if (previous)
+                    Object.defineProperty(manager, name, previous);
+                else
+                    Reflect.deleteProperty(manager, name);
+            }
+            catch { }
+        }
+    }
+    try {
+        for (const [name, descriptor] of methods) {
+            const previous = Object.getOwnPropertyDescriptor(manager, name);
+            if (typeof descriptor.value !== "function" || !descriptor.writable || (previous ? !previous.configurable : !Object.isExtensible(manager))) {
+                dispose();
+                return;
+            }
+            const original = descriptor.value;
+            const wrapper = function (...args) {
+                if (!active || this !== manager)
+                    return Reflect.apply(original, this, args);
+                let before;
+                try {
+                    before = manager.getLeafId();
+                }
+                catch {
+                    broken = true;
+                }
+                let succeeded = false;
+                let result;
+                depth++;
+                try {
+                    result = Reflect.apply(original, this, args);
+                    succeeded = true;
+                    return result;
+                }
+                finally {
+                    depth--;
+                    if (active && !broken) {
+                        try {
+                            observe({ name, before, result, succeeded });
+                        }
+                        catch {
+                            broken = true;
+                        }
+                    }
+                }
+            };
+            Object.defineProperty(manager, name, { configurable: true, writable: true, enumerable: previous?.enumerable ?? false, value: wrapper });
+            installed.push({ name, previous, wrapper });
+        }
+    }
+    catch {
+        dispose();
+        return;
+    }
+    return {
+        mutating: () => depth > 0,
+        intact() {
+            try {
+                return !broken && installed.every(({ name, wrapper }) => Object.getOwnPropertyDescriptor(manager, name)?.value === wrapper);
+            }
+            catch {
+                return false;
+            }
+        },
+        dispose,
+    };
+}
+function bindVisibleScope(s, ctx) {
+    const manager = ctx.sessionManager;
+    const sessionId = manager?.getSessionId?.();
+    const sessionMatches = () => manager?.getSessionId?.() === sessionId;
+    const getLeaf = () => manager?.getLeafId?.();
+    let leaf = getLeaf() ?? null;
+    let indexedLeaf = leaf;
+    const readBranch = () => new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+    let parents = readBranch();
+    let work;
+    let scheduled;
+    const deferred = new Set();
+    let overflowed = false;
+    const indexedManager = typeof manager?.getEntry === "function";
+    let verified = leaf === null || parents.has(leaf);
+    let disposed = false;
+    let mounted = false;
+    let resumeQueued = false;
+    let observation;
+    function observeMutation({ name, before, result, succeeded }) {
+        if (!sessionMatches()) {
+            verified = false;
+            return;
+        }
+        if (!succeeded) {
+            if (getLeaf() !== before)
+                verified = false;
+        }
+        else if (!name.startsWith("append")) {
+            const next = getLeaf() ?? null;
+            if (next !== indexedLeaf || !verified || name === "setSessionFile" || name === "newSession") {
+                leaf = indexedLeaf = next;
+                parents = leaf === null ? new Map() : readBranch();
+                verified = leaf === null || parents.has(leaf);
+                s.pendingChanges = undefined;
+                s.providerRows?.clear();
+                s.terminalRows?.clear();
+                try {
+                    s.dispose?.();
+                }
+                catch { }
+            }
+        }
+        else {
+            const entry = manager.getLeafEntry();
+            if (entry?.id !== indexedLeaf) {
+                const returnedId = typeof result === "string" ? result : result?.id;
+                if (verified && entry && entry.parentId === indexedLeaf && (returnedId === undefined || returnedId === entry.id)) {
+                    parents.set(entry.id, entry.parentId);
+                    leaf = indexedLeaf = entry.id;
+                }
+                else if (entry || indexedLeaf !== null)
+                    verified = false;
+            }
+        }
+        if (verified && !resumeQueued && (deferred.size || overflowed)) {
+            resumeQueued = true;
+            queueMicrotask(() => {
+                resumeQueued = false;
+                if (!disposed && isCurrent())
+                    resumeDeferred();
+            });
+        }
+    }
+    function isCurrent() {
+        if (observation) {
+            if (observation.mutating())
+                return false;
+            try {
+                if (getLeaf() !== indexedLeaf || !sessionMatches() || !observation.intact())
+                    verified = false;
+            }
+            catch {
+                verified = false;
+            }
+            return verified;
+        }
+        if (!sessionMatches())
+            return false;
+        const next = getLeaf() ?? null;
+        if (!mounted && indexedManager && (work || next !== indexedLeaf)) {
+            parents = next === null ? new Map() : readBranch();
+            leaf = indexedLeaf = next;
+            work = undefined;
+        }
+        if (!indexedManager && next !== indexedLeaf) {
+            const entry = manager?.getLeafEntry?.();
+            if (!entry || entry.id !== next || entry.parentId !== indexedLeaf)
+                parents.clear();
+            if (next !== null)
+                parents.set(next, entry?.parentId ?? null);
+            leaf = indexedLeaf = next;
+        }
+        return !work && next === indexedLeaf;
+    }
+    function advance() {
+        const next = getLeaf() ?? null;
+        if (!work && next === indexedLeaf)
+            return;
+        const update = work ??= { target: next, cursor: next, suffix: [], phase: "walk" };
+        for (let budget = 8; budget > 0;) {
+            if (update.phase === "walk") {
+                if (!update.cursor || parents.has(update.cursor)) {
+                    update.phase = "trim";
+                    continue;
+                }
+                const entry = manager.getEntry(update.cursor);
+                if (!entry) {
+                    update.cursor = null;
+                    update.phase = "trim";
+                    continue;
+                }
+                update.suffix.push(update.cursor);
+                update.cursor = entry.parentId;
+            }
+            else if (update.phase === "trim") {
+                if (!leaf || leaf === update.cursor) {
+                    update.phase = "append";
+                    continue;
+                }
+                const old = leaf;
+                leaf = parents.get(old) ?? null;
+                parents.delete(old);
+            }
+            else {
+                const id = update.suffix.pop();
+                if (!id) {
+                    indexedLeaf = update.target;
+                    work = undefined;
+                    return;
+                }
+                parents.set(id, leaf);
+                leaf = id;
+            }
+            budget--;
+        }
+    }
+    function resumeDeferred() {
+        const callbacks = [...deferred];
+        deferred.clear();
+        const resync = overflowed;
+        overflowed = false;
+        if (resync)
+            refreshBackgroundWorkNavigator(ctx);
+        else
+            for (const callback of callbacks) {
+                try {
+                    callback();
+                }
+                catch { }
+            }
+    }
+    function schedule() {
+        scheduled = setImmediate(() => {
+            scheduled = undefined;
+            if (!sessionMatches())
+                return;
+            advance();
+            if (!isCurrent()) {
+                schedule();
+                return;
+            }
+            resumeDeferred();
+        });
+        scheduled.unref();
+    }
+    s.visibleScope = {
+        workspace: ctx.cwd, sessionId, manager, sessionMatches,
+        includesBranch: id => isCurrent() && parents.has(id),
+        currentOrDefer(resume) {
+            if (isCurrent())
+                return true;
+            if (!mounted)
+                return !sessionMatches();
+            if (!observation && !scheduled) {
+                if (!sessionMatches())
+                    return true;
+                advance();
+                if (isCurrent())
+                    return true;
+                schedule();
+            }
+            if (deferred.size < 256)
+                deferred.add(resume);
+            else
+                overflowed = true;
+            return false;
+        },
+        setMounted(next) {
+            if (disposed || mounted === next)
+                return;
+            if (next) {
+                if (!isCurrent())
+                    return;
+                verified = indexedLeaf === null || parents.has(indexedLeaf);
+                mounted = true;
+                observation = observeSessionMutations(manager, observeMutation);
+            }
+            else {
+                mounted = false;
+                observation?.dispose();
+                observation = undefined;
+                if (scheduled)
+                    clearImmediate(scheduled);
+                scheduled = undefined;
+                if (deferred.size || overflowed)
+                    resumeDeferred();
+            }
+        },
+        dispose() {
+            disposed = true;
+            observation?.dispose();
+            if (scheduled)
+                clearImmediate(scheduled);
+            deferred.clear();
+        },
+    };
+    for (const provider of s.providers.values())
+        subscribeProvider(s, provider);
+}
+export function refreshNavigatorScope(ctx) {
+    const s = state();
+    if (!isNavigatorUiAvailable(ctx) || s.uiCtx?.ui !== ctx.ui)
+        return;
+    resetVisibleScope(s);
+    s.terminalRows?.clear();
+    s.uiCtx = ctx;
+    s.observationScope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+    bindVisibleScope(s, ctx);
+    refreshMainListWidget();
 }
 export function isNavigatorUiAvailable(ctx) {
     if (!ctx)
@@ -206,6 +614,10 @@ export function ensureBackgroundWorkNavigator(ctx, deps, owner) {
         }
     }
     const scope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+    const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui
+        || s.visibleScope.manager !== ctx.sessionManager;
+    if (scopeChanged)
+        resetVisibleScope(s);
     if (s.observationScope !== scope) {
         s.terminalRows?.clear();
         s.launchFailures?.clear();
@@ -227,9 +639,10 @@ export function ensureBackgroundWorkNavigator(ctx, deps, owner) {
     s.mainListDeadlineScheduler?.dispose();
     s.mainListDeadlineScheduler = createRenderScheduler(() => refreshMainListWidget());
     installNavigatorEditor(ctx.ui, deps);
+    if (scopeChanged)
+        bindVisibleScope(s, ctx);
     s.lastHint = undefined;
     refreshBackgroundWorkNavigator(ctx);
-    refreshMainListWidget();
 }
 export function disposeBackgroundWorkNavigator(ctx, owner) {
     const s = state();
@@ -244,10 +657,7 @@ export function disposeBackgroundWorkNavigator(ctx, owner) {
         if (!isNavigatorUiAvailable(ctx) || (s.uiCtx && ctx.ui !== s.uiCtx.ui))
             return;
     }
-    try {
-        s.dispose?.();
-    }
-    catch { }
+    resetVisibleScope(s);
     s.dispose = undefined;
     s.overlay = undefined;
     stopMainListWidget();
@@ -312,14 +722,16 @@ function clearMainListCloseArm() {
         return;
     s.mainListCloseArm = undefined;
 }
-function refreshMainListWidget() {
+function refreshMainListWidget(invalidated, request = true) {
     const s = state();
     const ctx = s.uiCtx;
     const deps = s.deps;
     if (!ctx || !deps || !isNavigatorUiAvailable(ctx))
-        return;
+        return false;
+    if (s.visibleScope?.currentOrDefer?.(() => refreshMainListWidget(invalidated)) === false)
+        return false;
     const now = Date.now();
-    const rows = listRows(now);
+    const rows = listRows(now, invalidated);
     s.mainListRows = rows;
     s.mainListDeadlineScheduler?.cancel();
     const nextExpiry = rows.reduce((next, row) => {
@@ -335,7 +747,7 @@ function refreshMainListWidget() {
     const nextSignature = showList ? mainListSignature(rows, {
         selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
         focused: s.mainListFocused === true,
-        closeHint: closeHintFor(rows.find((row) => row.navigatorId === s.mainListCloseArm?.id)),
+        closeHint: rows.some(row => row.navigatorId === s.mainListCloseArm?.id) ? s.mainListCloseArm?.hint : undefined,
     }) : undefined;
     const changed = nextSignature !== s.lastMainListSignature;
     s.lastMainListSignature = nextSignature;
@@ -344,16 +756,18 @@ function refreshMainListWidget() {
             focused: s.mainListFocused === true,
         })] : undefined;
     if (!showList) {
-        if (!s.mainListWidgetInstalled)
-            return;
-        try {
-            setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined);
+        if (s.mainListWidgetInstalled) {
+            try {
+                setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined);
+            }
+            catch { }
         }
-        catch { }
         s.mainListWidgetInstalled = false;
         s.mainListRequestRender = undefined;
+        s.scopedRenderPending = false;
         s.lastMainListSignature = undefined;
-        return;
+        s.visibleScope?.setMounted?.(Boolean(s.overlay));
+        return false;
     }
     if (!s.mainListWidgetInstalled) {
         try {
@@ -362,12 +776,14 @@ function refreshMainListWidget() {
         }
         catch { }
     }
-    if (changed) {
+    s.visibleScope?.setMounted?.(s.mainListWidgetInstalled || Boolean(s.overlay));
+    if (changed && request) {
         try {
             s.mainListRequestRender?.();
         }
         catch { }
     }
+    return changed;
 }
 function themeFg(ctx) {
     return themeFgFromTheme(ctx.ui.theme);
@@ -497,6 +913,7 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
     });
     return {
         render(width) {
+            state().scopedRenderPending = false;
             const rows = state().mainListRows ?? [];
             const control = activeToolStyle();
             styleStart = undefined;
@@ -512,7 +929,7 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
                 focused: state().mainListFocused === true,
             }) : { lines: [""], owners: [VIEW_TARGET] };
             const armedRow = rows.find((row) => row.navigatorId === state().mainListCloseArm?.id);
-            const hint = closeHintFor(armedRow);
+            const hint = armedRow && state().mainListCloseArm?.hint;
             if (hint) {
                 layout.lines.push(deps.truncate(`   ${hint}`, renderWidth(width)));
                 layout.owners.push(undefined);
@@ -591,16 +1008,20 @@ function splitRowKey(key) {
         return { providerId: "", id: key };
     return { providerId: key.slice(0, idx), id: key.slice(idx + 1) };
 }
-function listRows(now = Date.now()) {
+function listRows(now = Date.now(), invalidated) {
     const rows = [];
+    const cache = state().providerRows ??= new Map();
     for (const provider of providers()) {
-        let providerRows = [];
-        try {
-            providerRows = provider.listRows(now) ?? [];
-        }
-        catch {
-            providerRows = [];
-        }
+        const cached = invalidated?.has(provider.id) === false ? cache.get(provider.id) : undefined;
+        let providerRows = cached?.rows ?? [];
+        if (!cached)
+            try {
+                providerRows = provider.listRows(now) ?? [];
+            }
+            catch {
+                providerRows = [];
+            }
+        const rawRows = providerRows;
         providerRows = [...providerRows, ...[...(state().launchFailures?.values() ?? [])].filter(row => row.providerId === provider.id)];
         const retention = state().terminalRows ??= new Map();
         if (!retention.has(provider.id))
@@ -608,22 +1029,27 @@ function listRows(now = Date.now()) {
         if (isNavigatorUiAvailable(state().uiCtx))
             providerRows = retention.get(provider.id).merge(providerRows, now);
         const orderedProviderRows = [...providerRows].sort((a, b) => b.sortStartedAt - a.sortStartedAt || rowDisplayName(a).localeCompare(rowDisplayName(b)));
-        let showSection = orderedProviderRows.length > 0 || provider.parentRow !== undefined;
-        try {
-            showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection;
-        }
-        catch {
-            showSection = false;
+        let showSection = cached?.showSection ?? (orderedProviderRows.length > 0 || provider.parentRow !== undefined);
+        let parentRow = cached?.parent ?? null;
+        if (!cached) {
+            try {
+                showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection;
+            }
+            catch {
+                showSection = false;
+            }
+            if (showSection || (getNavigatorView() === "tree" && provider.parentRow)) {
+                try {
+                    parentRow = provider.parentRow?.(now) ?? null;
+                }
+                catch {
+                    parentRow = null;
+                }
+            }
+            cache.set(provider.id, { rows: rawRows, showSection, parent: parentRow });
         }
         if (!showSection && !(getNavigatorView() === "tree" && provider.parentRow))
             continue;
-        let parentRow = null;
-        try {
-            parentRow = provider.parentRow?.(now) ?? null;
-        }
-        catch {
-            parentRow = null;
-        }
         if (parentRow) {
             rows.push({
                 ...parentRow,
@@ -1166,7 +1592,7 @@ function handleMainListCloseKey() {
         return;
     }
     clearMainListCloseArm();
-    s.mainListCloseArm = { id: row.navigatorId, armedAt: now };
+    s.mainListCloseArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
     s.mainListCloseArmTimer = setTimeout(() => {
         clearMainListCloseArm();
         refreshMainListWidget();
@@ -1213,8 +1639,10 @@ function openNavigator() {
         let overlayRef;
         let handle;
         const release = () => {
-            if (overlayRef && s.overlay === overlayRef)
+            if (overlayRef && s.overlay === overlayRef) {
                 s.overlay = undefined;
+                s.visibleScope?.setMounted?.(s.mainListWidgetInstalled === true);
+            }
         };
         const opened = ctx.ui.custom((tui, theme, _keybindings, done) => {
             const component = createOverlayComponent(rows, deps, tui, theme, (value) => {
@@ -1234,6 +1662,7 @@ function openNavigator() {
             overlayRef = {
                 showDetail: (navigatorId) => component.showDetail(navigatorId),
                 refreshDetail: () => component.refreshDetail(),
+                notify: (providerId, change) => component.notify(providerId, change),
                 focus: () => {
                     if (s.overlay !== overlayRef)
                         return;
@@ -1244,6 +1673,7 @@ function openNavigator() {
                 },
             };
             s.overlay = overlayRef;
+            s.visibleScope?.setMounted?.(true);
             disposeToken = () => component.dismiss();
             s.dispose = disposeToken;
             return component;
@@ -1267,18 +1697,58 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     let detailId = initialDetailId;
     const initialRow = initialRows.find((row) => row.navigatorId === detailId);
     let stopObservation;
+    let detailSubscription;
     function observeDetail() {
         stopObservation?.();
         const { providerId, id } = splitRowKey(detailId);
-        stopObservation = state().providers.get(providerId)?.observeDetail?.(id, refreshDetail);
+        const provider = state().providers.get(providerId);
+        const subscription = detailSubscription = { providerId, id, provider };
+        const scope = state().visibleScope;
+        let registering = true;
+        stopObservation = scope && provider?.observeDetail?.(id, change => {
+            if (registering || closed || detailSubscription !== subscription || state().visibleScope !== scope)
+                return;
+            if (change) {
+                routeChange(scope, change, () => {
+                    if (detailSubscription === subscription && state().visibleScope === scope)
+                        notifyDetail(providerId, change);
+                });
+            }
+            else
+                refreshDetail();
+        }, scope);
+        registering = false;
+    }
+    function notifyDetail(providerId, change) {
+        const subscription = detailSubscription;
+        if (closed || subscription.providerId !== providerId || (change.id && change.id !== subscription.id)
+            || subscription.revision === change.revision)
+            return;
+        subscription.revision = change.revision;
+        pendingChanges(state()).detail = () => {
+            if (closed || detailSubscription !== subscription || state().providers.get(providerId) !== subscription.provider)
+                return false;
+            updateDetail();
+            requestScopedRender(requestRender);
+            return true;
+        };
+    }
+    function updateDetail() {
+        detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
+        applyDefaultExpandedSections(detail, expandedSections, initializedSections);
+        startDetailTimer();
     }
     function refreshDetail() {
         if (closed)
             return;
+        const scope = state().visibleScope;
+        if (scope?.currentOrDefer?.(refreshDetail) === false)
+            return;
+        const { providerId } = detailSubscription;
+        if (state().providers.get(providerId) !== detailSubscription.provider)
+            observeDetail();
         prepareDetail(detailId, { logTailLines: logTailRows });
-        detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
-        applyDefaultExpandedSections(detail, expandedSections, initializedSections);
-        startDetailTimer();
+        updateDetail();
         requestRender();
     }
     let detail = initialRow ? fallbackDetail(initialRow) : null;
@@ -1396,6 +1866,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         if (closed)
             return;
         closed = true;
+        state().scopedRenderPending = false;
         pointer.reset();
         stopObservation?.();
         stopObservation = undefined;
@@ -1437,7 +1908,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             return;
         }
         clearCloseArm();
-        closeArm = { id: row.navigatorId, armedAt: now };
+        closeArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
         closeArmTimer = setTimeout(() => {
             closeArmTimer = undefined;
             closeArm = undefined;
@@ -1470,6 +1941,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     }
     return {
         render(width) {
+            state().scopedRenderPending = false;
             closeIfEditorReplaced();
             refreshRows(state().mainListRows ?? []);
             const rail = buildMainListLayout(overlayState.rows, width, deps.truncate, fg, {
@@ -1477,7 +1949,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
                 focused: true,
             });
             const armedRow = overlayState.rows.find((row) => row.navigatorId === closeArm?.id);
-            const hint = closeHintFor(armedRow);
+            const hint = armedRow && closeArm?.hint;
             if (hint) {
                 rail.lines.push(deps.truncate(`   ${hint}`, renderWidth(width)));
                 rail.owners.push(undefined);
@@ -1598,6 +2070,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             }
         },
         refreshDetail,
+        notify: notifyDetail,
         showDetail(navigatorId) {
             if (closed)
                 return;

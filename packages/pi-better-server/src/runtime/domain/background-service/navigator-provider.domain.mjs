@@ -5,7 +5,7 @@ import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { actionableFailures, failureLabel, readFailureState } from "./shared-failure-observations.domain.mjs";
 import { failurePath, failureView } from "./failures.domain.mjs";
 import { readLog } from "./logs.domain.mjs";
-import { isDirectTaskId, listMetasForOrigin, onMetaChanged, readMeta, writeMeta } from "./registry.domain.mjs";
+import { belongsToOrigin, isDirectTaskId, listMetasForOrigin, onMetaChanged, originOf, readMeta, writeMeta } from "./registry.domain.mjs";
 import { getObservedWaitHost } from "./observed-wait-client.domain.mjs";
 import { describeSupervisedProgress } from "./supervised-progress.domain.mjs";
 import { formatBackgroundTaskStall, observeBackgroundTaskStall } from "./stall.domain.mjs";
@@ -18,6 +18,8 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
     let navigatorContext;
     let piRef;
     let activeNavigatorOrigin;
+    let visibleScope;
+    let metaRevision = 0;
     const sessionProviders = new Set();
     function registerSessionProvider(ctx, provider) {
         if (!navigatorContext || ctx.ui !== navigatorContext.ui || ctx.cwd !== activeNavigatorOrigin?.cwd ||
@@ -87,12 +89,12 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
         onOpen: managed?.onOpen,
         visibleCount: () => {
             const now = Date.now();
-            return (managed ? managed.rows().filter(row => row.status === "running").length : visibleMetas(now).filter((meta) => meta.status === "running").length)
+            return (managed ? managed.rows().filter(row => row.status === "running" && includesBranch(row.branchId)).length : visibleMetas(now).filter((meta) => meta.status === "running").length)
                 + directMetas(now).filter(meta => meta.status === "running").length
                 + visibleDurableTasks(now).filter((task) => task.active).length;
         },
         listRows: (now) => [
-            ...(managed ? managed.rows() : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
+            ...(managed ? managed.rows().filter(row => includesBranch(row.branchId)) : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
             ...directMetas(now).map(meta => ({
                 ...rowFromMeta(meta, now, false),
                 secondary: meta.remote?.managed ? (meta.remote.managed.disconnected ? "SSH disconnected" : "SSH") : direct?.decision(meta.id)?.fallback ? "Direct (Auto fallback)" : "Direct",
@@ -101,11 +103,12 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
         ],
         prepareDetail: (id, options) => { if (!isDirectTaskId(id))
             managed?.prepareDetail(id, options); },
+        observeDetail: (id) => !isDirectTaskId(id) ? managed?.observeDetail?.(id) : undefined,
         detail: (id, now, options) => {
             if (direct && isDirectTaskId(id)) {
                 if (!direct.owns(id))
                     return null;
-                const detail = direct.read(() => detailFromMeta(readMeta(id), now, options), id);
+                const detail = direct.read(() => detailFromMeta(visibleMeta(id), now, options), id);
                 if (!detail)
                     return null;
                 detail.metadata?.push({ label: "backend", value: direct.ownsSsh(id) ? "Managed SSH" : "Direct (live foreground)" }, { label: "owner", value: activeNavigatorOrigin?.sessionId ?? "unknown" }, { label: "capabilities", value: "Live callbacks and local evidence" });
@@ -114,10 +117,10 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
                     detail.metadata?.push({ label: "Auto fallback", value: reason });
                 return detail;
             }
-            const durable = durableTask(id);
+            const durable = durableTask(id, true);
             if (durable)
                 return detailFromDurable(durable, options);
-            return managed ? managed.detail(id, now, options) : detailFromMeta(readMeta(id), now, options);
+            return managed ? managed.detail(id, now, options) : detailFromMeta(visibleMeta(id), now, options);
         },
         armCloseLabel: (row) => row.status === "running" || row.status === "starting" ? "x again to stop" : "x again to dismiss",
         close: (id) => {
@@ -169,16 +172,26 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
             writeMeta(meta);
             return { action: "dismissed", providerId: "background-tasks", id, status: meta.status };
         },
-        onVisibleChanged: (notify) => {
-            const offMeta = onMetaChanged(notify);
-            const offSsh = direct?.onSshChange(notify);
-            const offDurable = getObservedWaitHost(piRef)?.onDurableTaskChange((change) => {
-                const active = activeNavigatorOrigin;
-                if (!active || change.workspace !== active.cwd || change.sessionId !== active.sessionId)
+        onVisibleChanged: (notify, scope) => {
+            visibleScope = scope;
+            const publishMeta = (meta) => {
+                if (!meta) {
+                    notify();
                     return;
-                notify();
+                }
+                const { cwd: workspace, sessionId, branchId } = originOf(meta);
+                if (workspace)
+                    notify({ workspace, sessionId, branchId,
+                        id: meta.id, revision: `meta:${++metaRevision}` });
+            };
+            const offMeta = onMetaChanged(publishMeta);
+            const offSsh = direct?.onSshChange(publishMeta);
+            const offDurable = getObservedWaitHost(piRef)?.onDurableTaskChange((change) => {
+                notify({ ...change, revision: change.revision ?? `local:${++metaRevision}` });
             });
             return () => {
+                if (visibleScope === scope)
+                    visibleScope = undefined;
                 offMeta();
                 offSsh?.();
                 offDurable?.();
@@ -194,7 +207,12 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
         if (!active || !host)
             return [];
         const listed = host.listDurableTasks(active, { retentionMs: TERMINAL_NAVIGATOR_RETENTION_MS });
-        return listed;
+        const scope = visibleScope;
+        const visible = (task) => {
+            const branch = task.parentRecipient ? task.parentRecipient.branchId : managed && task.owner?.branchId;
+            return !branch || !scope || scope.includesBranch(branch);
+        };
+        return listed.every(visible) ? listed : listed.filter(visible);
     }
     function durableRows(tasks, now) {
         if (durableRowCache && durableRowCache.tasks === tasks
@@ -205,12 +223,14 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
         durableRowCache = { tasks, at: now, rows };
         return rows;
     }
-    function durableTask(id) {
+    function durableTask(id, display = false) {
         const active = activeNavigatorOrigin;
         const host = navigatorHost();
         if (!active || !host)
             return undefined;
-        return host.readDurableTask(active, id);
+        const task = display && managed?.cachedTask ? managed.cachedTask(active, id) : host.readDurableTask(active, id);
+        const branch = task?.parentRecipient ? task.parentRecipient.branchId : managed && task?.owner?.branchId;
+        return branch && visibleScope && !visibleScope.includesBranch(branch) ? undefined : task;
     }
     function rowFromDurable(task, now) {
         const command = durableCommandLabel(task);
@@ -347,19 +367,14 @@ export function createBackgroundTasksNavigator(runtime, managed, direct) {
     }
     function belongsToActiveNavigatorSession(meta) {
         const active = activeNavigatorOrigin;
-        if (!active)
-            return false;
-        const origin = meta.callbackOrigin;
-        if (origin) {
-            if (origin.cwd !== active.cwd)
-                return false;
-            if (origin.sessionId || active.sessionId)
-                return origin.sessionId === active.sessionId;
-            return true;
-        }
-        if (active.sessionId)
-            return false;
-        return meta.cwd === active.cwd;
+        return Boolean(active && belongsToOrigin(meta, active) && includesBranch(meta.callbackOrigin?.branchId));
+    }
+    function includesBranch(branch) {
+        return !branch || !visibleScope || visibleScope.includesBranch(branch);
+    }
+    function visibleMeta(id) {
+        const meta = readMeta(id);
+        return meta && belongsToActiveNavigatorSession(meta) ? meta : undefined;
     }
     return { ensureBackgroundTasksNavigatorProvider, ensureBackgroundTasksNavigator, clearBackgroundTasksNavigatorSession, refreshBackgroundTasksNavigator, registerSessionProvider };
 }

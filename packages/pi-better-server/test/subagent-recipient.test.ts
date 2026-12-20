@@ -164,7 +164,15 @@ test("activity repair surfaces the last original owner while appends keep arrivi
   insert.run("original-slot", owner("branch-299"), "original-key", "late");
   const checked = t.mock.method(f.journal, "visibleSlots");
   let activity: readonly { id: string; branchId: string }[] = [];
-  f.observer.attach({ ...f.recipient, activity(rows) { activity = rows; return true; } });
+  const revisions: string[] = [];
+  f.observer.attach({ ...f.recipient, activity(rows, _complete, observation) {
+    assert.ok(observation);
+    assert.equal(observation.workspace, origin.workspace);
+    assert.equal(observation.sessionId, origin.sessionId);
+    revisions.push(observation.revision);
+    activity = rows;
+    return true;
+  } });
   for (let i = 0; i < 100; i++) {
     const before = checked.mock.callCount();
     const next = `appended-${i}`;
@@ -179,6 +187,8 @@ test("activity repair surfaces the last original owner while appends keep arrivi
     else assert.ok(checked.mock.calls.slice(before).reduce((total, call) => total + call.arguments[0].length, 0) <= 128);
   }
   assert.ok(activity.some(row => row.id === "late" && row.branchId === "branch-299"));
+  assert.ok(revisions.length >= 2);
+  assert.equal(new Set(revisions).size, revisions.length);
 });
 
 test("overflow, rejected enqueue, navigation and a replaced source leave pending work recoverable", t => {

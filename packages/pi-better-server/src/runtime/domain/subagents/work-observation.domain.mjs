@@ -41,7 +41,7 @@ export function embeddedWorkObservation(embedded, read, changed) {
     const current = generation;
     const rows = new Map();
     snapshot = { status: "rebuilding", rows: [], reason: "Waiting for Embedded subagent activity." };
-    const activity = (runs, complete = true) => {
+    const activity = (runs, complete = true, observation) => {
         if (current !== generation)
             return true;
         const active = new Set(runs.map(run => run.id));
@@ -64,11 +64,13 @@ export function embeddedWorkObservation(embedded, read, changed) {
         const ready = complete && allMetadata;
         if (!ready && snapshot.status === "rebuilding" && !updated)
             return allMetadata;
-        snapshot = { status: ready ? "ready" : "rebuilding", rows: [...rows.values()], embedded,
+        const status = ready ? "ready" : "rebuilding";
+        snapshot = { status, rows: [...rows.values()], embedded,
             activity: { active: rows.size }, observedAtLocal: Date.now() };
-        changed();
+        if (!observation)
+            changed();
         for (const notify of observationListeners)
-            notify();
+            notify(observation && { ...observation, view: "list" });
         return allMetadata;
     };
     return activity;
@@ -164,7 +166,7 @@ async function collect(candidate, current) {
                     if (confirmed.instanceId !== anchor.instanceId || confirmed.scopeRevision !== anchor.scopeRevision)
                         throw new Error("resync_required: conversation changed during collection");
                     const allRows = [...new Map([...rows, ...historyRows, ...owed].map(row => [row.meta.id, row])).values()];
-                    snapshot = { ...first, seq: anchor.seq, observedRevisionVector: anchor.observedRevisionVector, rows: allRows, nextCursor: undefined,
+                    snapshot = { ...first, scopeRevision: anchor.scopeRevision, seq: anchor.seq, observedRevisionVector: anchor.observedRevisionVector, rows: allRows, nextCursor: undefined,
                         observedAtLocal: Date.now(),
                         totalMatching: first.totalMatching + history.totalMatching, activity: { active: rows.length } };
                     collectionFailures = 0;
@@ -296,11 +298,33 @@ async function connectObservation(current) {
 export function configureWorkObservation(agentDir, origin, changed, owner) {
     if (context)
         stopWorkObservation();
+    let published;
     context = { agentDir, origin, owner };
     refresh = () => {
         changed();
+        const previous = published;
+        published = snapshot;
+        const publication = { workspace: origin.cwd, sessionId: origin.sessionId, view: "list",
+            revision: JSON.stringify([snapshot?.instanceId, snapshot?.scopeRevision, snapshot?.status, snapshot?.reason]) };
+        if (previous?.instanceId === snapshot?.instanceId && previous?.status === snapshot?.status && previous?.reason === snapshot?.reason) {
+            const old = new Map(previous?.rows.map((row) => [row.meta.id, row]));
+            const affected = new Set();
+            for (const row of snapshot?.rows ?? []) {
+                const prior = old.get(row.meta.id);
+                old.delete(row.meta.id);
+                if (prior?.sourceRevision === row.sourceRevision && prior)
+                    continue;
+                if (prior)
+                    affected.add(prior.meta.callbackOrigin?.branchId ?? undefined);
+                affected.add(row.meta.callbackOrigin?.branchId ?? undefined);
+            }
+            for (const row of old.values())
+                affected.add(row.meta.callbackOrigin?.branchId ?? undefined);
+            if (!affected.has(undefined))
+                publication.branchIds = [...affected];
+        }
         for (const notify of observationListeners)
-            notify();
+            notify(publication);
     };
 }
 export async function activateWorkObservation() {
@@ -416,7 +440,7 @@ function detailRow(value) {
     const row = value.rows[0];
     return value.status === "degraded" ? { ...row, observationError: value.reason } : row;
 }
-export function observeWorkDetail(id, changed) {
+export function observeWorkDetail(id, changed, scope) {
     selectedDetail?.stop();
     if (!context)
         return () => { };
@@ -455,10 +479,15 @@ export function observeWorkDetail(id, changed) {
                 view.row = detailRow(value);
                 delay = 100;
                 reconnects = 0;
-                changed();
+                const branchId = view.row?.meta?.callbackOrigin?.branchId;
+                if (scope)
+                    changed({ workspace: scope.workspace, sessionId: scope.sessionId, id, branchId, view: "detail",
+                        revision: JSON.stringify([value.instanceId, value.scopeRevision, value.status, value.reason]) });
+                else
+                    changed();
             });
             try {
-                await candidate.subscribe({ id, detail: true, limit: 1 });
+                await candidate.subscribe({ ...context.origin, id, detail: true, limit: 1 });
             }
             catch (error) {
                 if (connection !== candidate || selectedDetail !== view)

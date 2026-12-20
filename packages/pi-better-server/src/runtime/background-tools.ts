@@ -11,6 +11,7 @@ import { CatalogSources } from './catalog-sources.ts';
 import { CiRecovery, diagnoseCiRecovery, readCiStage, recoveryFreshMs, runViewArgs, type RecoveryDependencies } from './ci-recovery.ts';
 import { captureDeliveryWatch } from './delivery-drift-intake.ts';
 import type { WorkClient } from './work-client.mjs';
+import type { WorkSnapshot } from './read-model.ts';
 import { executionOwnerAbsent, missingBackgroundReceipt, recoverSharedBackgroundReservations, type SharedBackground } from './shared-background.ts';
 import { ENTITY_BUDGET } from './work-budget.ts';
 // @ts-expect-error Generated canonical coordinator.
@@ -376,13 +377,17 @@ export async function createBackgroundTools(root: string, instance: string, drai
                         recoveryVersions.set(viewKey, recoveryVersion);
                     }
                     trace?.(slot, 'read-pending');
-                    const snapshot = await observe({ background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId });
+                    const snapshot: WorkSnapshot = await observe({ background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId });
                     trace?.(slot, 'read-returned');
                     if (snapshot.status !== 'ready')
                         throw new Error(snapshot.reason ?? 'Shared Background observation unverified');
                     // Callback pointers carry a delivery obligation but no navigator detail.
-                    const visibleRows = snapshot.rows.filter(({ meta }: any) => !meta.callbackPending
-                        && (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId)));
+                    const branches = new Set(record.branchIds);
+                    const visibleToBranch = (meta: any) => {
+                        const branch = meta.parentRecipient ? meta.parentRecipient.branchId : meta.owner?.branchId ?? meta.callbackOrigin?.branchId;
+                        return !branch || branches.has(branch);
+                    };
+                    const visibleRows = snapshot.rows.filter(({ meta }: any) => !meta.callbackPending && visibleToBranch(meta));
                     const revision = authority.backgroundDigest([snapshot.scopeRevision, record.branchIds]);
                     let projection = projections.get(viewKey);
                     if (projection?.revision !== revision) {
@@ -392,7 +397,9 @@ export async function createBackgroundTools(root: string, instance: string, drai
                         for (const meta of recovery.values())
                             if (meta.status === 'running' || meta.callback !== false && !meta.callbackSentAt && !meta.callbackSuppressedAt)
                                 runtime.resumeRunningTask(pi, meta, () => ({ cwd: record.owner.workspace, sessionId: record.owner.sessionId }));
-                        projection = { revision, tasks: visibleRows.filter((row: any) => row.meta.durable).map((row: any) => row.meta), legacyRows: legacy.filter((meta: any) => !meta.dismissedAt).map((meta: any) => navigator.rowFromMeta(meta, Date.now())) };
+                        projection = { revision, detailRevisions: Object.fromEntries(visibleRows.map(({ meta, sourceRevision }) => [meta.id, sourceRevision])),
+                            tasks: visibleRows.filter((row: any) => row.meta.durable).map((row: any) => row.meta), legacyRows: legacy.filter((meta: any) => !meta.dismissedAt)
+                            .map((meta: any) => ({ ...navigator.rowFromMeta(meta, Date.now()), branchId: meta.callbackOrigin?.branchId })) };
                         if (projections.size >= 128 && !projections.has(viewKey))
                             forgetView(projections.keys().next().value!);
                         projections.set(viewKey, projection);
@@ -410,7 +417,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                                 const exact = await observe({background: true, cwd: record.owner.workspace, sessionId: record.owner.sessionId, id});
                                 task = exact.rows.find((row: any) => row.meta.id === id && !row.meta.callbackPending)?.meta;
                             }
-                            if (task && task.dismissedAt === undefined && (!task.parentRecipient?.branchId || record.branchIds.includes(task.parentRecipient.branchId))) { tasks.push(task); present.add(id); }
+                            if (task && task.dismissedAt === undefined && visibleToBranch(task)) { tasks.push(task); present.add(id); }
                         }
                     }
                     const liveAlerts = new Map<string, any>();
