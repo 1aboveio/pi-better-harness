@@ -298,12 +298,14 @@ describe('managed native UI boundary', () => {
                     if (stop) frontend.ui.prepareDetail('b', { logTailLines: 40 });
                 }
 
+                fixture.request.mockClear();
                 revision = 'append';
                 output = 'latest tail';
                 await frontend.host.reconcileNow();
                 if (action === 'tail length') {
                     await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'a', 80)).toEqual({ stdout: 'latest tail' }));
                 } else {
+                    expect(fixture.request.mock.calls.some(call => call[3] === '__background_log' && call[4].id === 'a')).toBe(false);
                     stop?.();
                     stop = frontend.ui.observeDetail!('a');
                 }

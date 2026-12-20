@@ -365,18 +365,21 @@ function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
   let scheduled: ReturnType<typeof setImmediate> | undefined;
   const deferred = new Set<() => void>();
   let overflowed = false;
-  const isCurrent = () => !work && (getLeaf() ?? null) === indexedLeaf;
-
-  function advance() {
+  const indexedManager = typeof manager?.getEntry === "function";
+  function isCurrent() {
     const next = getLeaf() ?? null;
-    if (!work && next === indexedLeaf) return;
-    if (typeof manager?.getEntry !== "function") {
+    if (!indexedManager && next !== indexedLeaf) {
       // Lightweight hosts report branch switches through refreshNavigatorScope.
       if (next === null) parents.clear();
       else parents.set(next, leaf);
       leaf = indexedLeaf = next;
-      return;
     }
+    return !work && next === indexedLeaf;
+  }
+
+  function advance() {
+    const next = getLeaf() ?? null;
+    if (!work && next === indexedLeaf) return;
     const update = work ??= { target: next, cursor: next, suffix: [], phase: "walk" };
     // Index a stable target in slices. A sibling transition also discards the
     // old suffix before any deferred notice can use the new membership.

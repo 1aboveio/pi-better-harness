@@ -240,19 +240,22 @@ function bindVisibleScope(s, ctx) {
     let scheduled;
     const deferred = new Set();
     let overflowed = false;
-    const isCurrent = () => !work && (getLeaf() ?? null) === indexedLeaf;
-    function advance() {
+    const indexedManager = typeof manager?.getEntry === "function";
+    function isCurrent() {
         const next = getLeaf() ?? null;
-        if (!work && next === indexedLeaf)
-            return;
-        if (typeof manager?.getEntry !== "function") {
+        if (!indexedManager && next !== indexedLeaf) {
             if (next === null)
                 parents.clear();
             else
                 parents.set(next, leaf);
             leaf = indexedLeaf = next;
-            return;
         }
+        return !work && next === indexedLeaf;
+    }
+    function advance() {
+        const next = getLeaf() ?? null;
+        if (!work && next === indexedLeaf)
+            return;
         const update = work ??= { target: next, cursor: next, suffix: [], phase: "walk" };
         for (let budget = 8; budget > 0;) {
             if (update.phase === "walk") {

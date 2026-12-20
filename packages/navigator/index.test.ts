@@ -786,7 +786,10 @@ describe("shared background work navigator", () => {
       assert.equal(branches.mock.callCount(), 0);
     }
     try {
-      ensureBackgroundWorkNavigator(ctx, { truncate: text => text });
+      ensureBackgroundWorkNavigator(ctx, {
+        createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+        isOpenTrigger: () => false, matchKey: () => false, truncate: text => text,
+      });
       branches.mock.resetCalls();
       for (const gap of [1, 16, 64]) {
         for (let index = 0; index < gap; index++) manager.appendCustomEntry("fixture", "ordinary append");
