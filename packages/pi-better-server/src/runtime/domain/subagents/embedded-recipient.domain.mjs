@@ -2,6 +2,7 @@
 const prefix = "shared-subagent:";
 const PAGE = 128;
 const RETRIES = 32;
+const verified = Symbol("verified saved entry");
 function completionIds(entry) {
     const message = entry?.type === "custom_message" ? entry
         : entry?.type === "message" && entry.message.role === "custom" ? entry.message : undefined;
@@ -10,7 +11,7 @@ function completionIds(entry) {
     const ids = message.details?.completionEventIds;
     return Array.isArray(ids) ? ids : [];
 }
-export function embeddedRecipientTranscript(session, origin, current, savedEntryReader) {
+export function embeddedRecipientTranscript(session, origin, current, savedEntryReader, savedRevision) {
     let scope;
     let branch = [];
     const positions = new Map();
@@ -74,13 +75,27 @@ export function embeddedRecipientTranscript(session, origin, current, savedEntry
         }
         let saved;
         let opened = false;
-        const confirm = ({ event, entry, index }) => {
+        let revision;
+        let checkedRevision = false;
+        const confirm = (evidence) => {
+            const { event, entry, index } = evidence;
             try {
-                if (!opened) {
-                    saved = savedEntryReader();
-                    opened = true;
+                if (!checkedRevision) {
+                    revision = savedRevision ? savedRevision() : verified;
+                    checkedRevision = true;
                 }
-                if (!completionIds(saved?.(entry)).includes(event))
+                if (revision === undefined)
+                    return false;
+                if (evidence.saved?.revision !== revision) {
+                    if (!opened) {
+                        opened = true;
+                        saved = savedEntryReader();
+                    }
+                    const matches = completionIds(saved?.(entry)).includes(event);
+                    if (matches || (savedRevision && saved))
+                        evidence.saved = { revision, matches };
+                }
+                if (!evidence.saved?.matches || evidence.saved.revision !== revision)
                     return false;
                 const status = receipt(event.slice(prefix.length), entry, id => (positions.get(id) ?? Infinity) < index);
                 return status === "recorded" || status === "already-recorded";

@@ -4383,6 +4383,13 @@ function installSubagents(pi, managed, generationFd) {
                             return;
                         const saved = PiCodingAgent.SessionManager.open(file);
                         return id => saved.getEntry(id);
+                    }, () => {
+                        const file = ctx.sessionManager.getSessionFile();
+                        if (!file)
+                            return;
+                        const info = statSync(file, { bigint: true, throwIfNoEntry: false });
+                        if (info?.isFile())
+                            return JSON.stringify([file, ...[info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String)]);
                     });
                     invalidateEmbeddedBranch = transcript.invalidate;
                     detachEmbeddedRecipient = host.attachSubagentRecipient?.({

@@ -6,6 +6,9 @@ type Entry = ReturnType<Session["getBranch"]>[number];
 const prefix = "shared-subagent:";
 const PAGE = 128;
 const RETRIES = 32;
+const verified = Symbol("verified saved entry");
+type ReceiptEvidence = { index: number; entry: string; event: string;
+    saved?: { revision: string | typeof verified; matches: boolean } };
 
 function completionIds(entry: Entry | undefined): readonly unknown[] {
     const message = entry?.type === "custom_message" ? entry
@@ -16,14 +19,15 @@ function completionIds(entry: Entry | undefined): readonly unknown[] {
 }
 
 export function embeddedRecipientTranscript(session: Session, origin: { workspace: string; sessionId: string },
-    current: () => boolean, savedEntryReader: () => ((id: string) => Entry | undefined) | undefined) {
+    current: () => boolean, savedEntryReader: () => ((id: string) => Entry | undefined) | undefined,
+    savedRevision?: () => string | undefined) {
     let scope: (EmbeddedSubagentScope & { branchIds: string[] }) | undefined;
     let branch: Entry[] = [];
     const positions = new Map<string, number>();
     let generation: string | undefined;
     let scan = 0;
     let retryFrom = Infinity;
-    const pending = new Map<string, { index: number; entry: string; event: string }>();
+    const pending = new Map<string, ReceiptEvidence>();
 
     function resetScan() {
         scan = 0;
@@ -71,10 +75,24 @@ export function embeddedRecipientTranscript(session: Session, origin: { workspac
         if (source !== generation) { generation = source; resetScan(); }
         let saved: ReturnType<typeof savedEntryReader>;
         let opened = false;
-        const confirm = ({ event, entry, index }: { event: string; entry: string; index: number }) => {
+        let revision: string | typeof verified | undefined;
+        let checkedRevision = false;
+        const confirm = (evidence: ReceiptEvidence) => {
+            const { event, entry, index } = evidence;
             try {
-                if (!opened) { saved = savedEntryReader(); opened = true; }
-                if (!completionIds(saved?.(entry)).includes(event)) return false;
+                if (!checkedRevision) {
+                    revision = savedRevision ? savedRevision() : verified;
+                    checkedRevision = true;
+                }
+                if (revision === undefined) return false;
+                if (evidence.saved?.revision !== revision) {
+                    if (!opened) { opened = true; saved = savedEntryReader(); }
+                    const matches = completionIds(saved?.(entry)).includes(event);
+                    // A caller without a file revision can certify a durable hit.
+                    // A miss still needs to be checked when the writer persists it.
+                    if (matches || (savedRevision && saved)) evidence.saved = { revision, matches };
+                }
+                if (!evidence.saved?.matches || evidence.saved.revision !== revision) return false;
                 const status = receipt(event.slice(prefix.length), entry, id => (positions.get(id) ?? Infinity) < index);
                 return status === "recorded" || status === "already-recorded";
             } catch { return false; }

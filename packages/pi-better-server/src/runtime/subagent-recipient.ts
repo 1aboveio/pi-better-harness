@@ -92,10 +92,10 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
         else if (typeof accepted === "function") cancel = accepted;
       } catch (error) { invalidate(); throw error; }
     }
-    function repairActivity(pass: ActivityRepair) {
+    function repairActivity(pass: ActivityRepair, budget: number) {
       if (!recipient.activity) { pass.activity = pass.end; return; }
       if (pass.activity >= pass.end) return;
-      const keys = owners.slice(pass.activity, Math.min(pass.end, pass.activity + OWNER_PAGE));
+      const keys = owners.slice(pass.activity, Math.min(pass.end, pass.activity + budget));
       const rows = journal.visibleSlots(keys);
       const checked = new Set(keys);
       for (const [id, owner] of active) if (checked.has(owner)) active.delete(id);
@@ -154,8 +154,9 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
         }, entry, source);
       }, feed.generation);
       if (closed || scopeFence !== fence) return;
-      const activityPass = appended && appended.activity < appended.end ? appended : activityRepair;
-      if (activityPass) repairActivity(activityPass);
+      const appendedActivity = appended && appended.activity < appended.end ? appended : undefined;
+      if (activityRepair) repairActivity(activityRepair, appendedActivity ? OWNER_PAGE / 2 : OWNER_PAGE);
+      if (appendedActivity) repairActivity(appendedActivity, activityRepair ? OWNER_PAGE / 2 : OWNER_PAGE);
 
       // Repair and the feed both get a chance when callback capacity is scarce.
       let budget = delivery ? NOTIFICATION_LIMIT - queued.size : 0;

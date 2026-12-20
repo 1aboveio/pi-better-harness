@@ -9,7 +9,7 @@ import { createContext } from "../../operation-coordinator/src/sqlite.ts";
 import { SharedSubagentLaunchJournal, installSharedSubagentJournal, sharedSubagentOwnerKey } from "../../operation-coordinator/src/shared-subagent-launch.ts";
 import { observeSubagentRecipient } from "../src/runtime/subagent-recipient.ts";
 import { embeddedRecipientTranscript } from "../../pi-better-subagents/embedded-recipient.ts";
-import { createCallbackBatcher } from "../../callback-batcher/index.ts";
+import { createCallbackBatcher } from "../../pi-better-subagents/shared-callback-batcher.ts";
 
 const origin = { workspace: "/workspace", sessionId: "parent" };
 const owner = (branchId: string) => sharedSubagentOwnerKey({ ...origin, branchId });
@@ -106,6 +106,29 @@ test("two rollovers preserve a late repair page and recover an insert behind the
   assert.ok(repair.mock.calls.every(call => call.arguments[0].length <= 128 && call.arguments[2] <= 32));
 });
 
+test("activity repair surfaces the last original owner while appends keep arriving", t => {
+  const f = fixture(t, Array.from({ length: 300 }, (_, i) => `branch-${i}`));
+  const insert = f.older.prepare("INSERT INTO shared_subagent_slots_v1 VALUES (?,?,?,?)");
+  insert.run("original-slot", owner("branch-299"), "original-key", "late");
+  const checked = t.mock.method(f.journal, "visibleSlots");
+  let activity: readonly { id: string; branchId: string }[] = [];
+  f.observer.attach({ ...f.recipient, activity(rows) { activity = rows; return true; } });
+  for (let i = 0; i < 100; i++) {
+    const before = checked.mock.callCount();
+    const next = `appended-${i}`;
+    if (i === 0) {
+      // Capture the slot's change before its owner becomes visible.
+      insert.run("appended-slot", owner(next), "appended-key", "new");
+      f.observer.tick();
+    }
+    f.append(next);
+    f.observer.tick();
+    if (i === 0) assert.ok(activity.some(row => row.id === "new" && row.branchId === next));
+    else assert.ok(checked.mock.calls.slice(before).reduce((total, call) => total + call.arguments[0].length, 0) <= 128);
+  }
+  assert.ok(activity.some(row => row.id === "late" && row.branchId === "branch-299"));
+});
+
 test("overflow, rejected enqueue, navigation and a replaced source leave pending work recoverable", t => {
   const f = fixture(t);
   let reject = true;
@@ -188,9 +211,12 @@ test("transcript receipts retry after handoff with an empty queue and reconcile 
   let reads = 0;
   const entries = new Map(branch.map(entry => [entry.id, entry]));
   const saved = new Map<string, Entry>();
+  let savedRevision = "before-persistence";
+  let opens = 0;
   const manager = { getSessionId: () => origin.sessionId, getLeafId: () => branch.at(-1)!.id,
     getBranch: () => { reads++; return [...branch]; }, getEntry: (id: string) => entries.get(id) } as Session;
-  const transcript = () => embeddedRecipientTranscript(manager, origin, () => true, () => id => saved.get(id));
+  const transcript = () => embeddedRecipientTranscript(manager, origin, () => true,
+    () => { opens++; return id => saved.get(id); }, () => savedRevision);
   const batcher = createCallbackBatcher({ sendMessage(message) {
     const entry = { ...message, id: "entry", parentId: "launch", type: "custom_message" } as Entry;
     entries.set(entry.id, entry);
@@ -219,7 +245,11 @@ test("transcript receipts retry after handoff with an empty queue and reconcile 
   assert.equal(row()?.claimed, 1);
   assert.equal(row()?.entry, null);
   assert.equal(reads, 1, "appending the completion reads only its new entry");
+  assert.equal(opens, 1);
+  for (let i = 0; i < 100; i++) f.observer.tick();
+  assert.equal(opens, 1, "unchanged bytes cannot contain a newly persisted entry");
   saved.set("entry", branch[1]!);
+  savedRevision = "after-persistence";
   f.older.exec(`CREATE TRIGGER refuse_receipt BEFORE UPDATE OF entry ON shared_subagent_notifications_v1 BEGIN SELECT RAISE(IGNORE); END`);
   f.observer.tick();
   assert.equal(row()?.entry, null);
@@ -235,4 +265,19 @@ test("transcript receipts retry after handoff with an empty queue and reconcile 
   assert.equal(receipts.mock.calls[0]?.result, "already-recorded");
   assert.equal(branch.length, 2);
   assert.equal(batcher.pendingCount(), 0);
+
+  // Replacing the observation source can leave durable transcript entries
+  // without a matching notification. Keep retrying without reopening history.
+  f.older.exec(`DELETE FROM shared_subagent_notifications_v1 WHERE id='notification';
+    UPDATE shared_subagent_change_source_v1 SET generation='replacement'`);
+  const beforeReplacement = opens;
+  receipts.mock.resetCalls();
+  for (let i = 0; i < 100; i++) f.observer.tick();
+  assert.equal(opens, beforeReplacement + 1);
+  assert.equal(receipts.mock.callCount(), 100);
+  assert.ok(receipts.mock.calls.every(call => call.result === "unconfirmed"));
+  f.add("notification", "launch", 1);
+  f.observer.tick();
+  assert.equal(row()?.entry, "entry");
+  assert.equal(opens, beforeReplacement + 1);
 });
