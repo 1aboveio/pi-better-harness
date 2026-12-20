@@ -97,3 +97,26 @@ test("SQLite contention and ambiguous claims cannot grant observation authority"
         assert.throws(() => a.commit(holder, authorized, () => assert.fail("ambiguous commit ran")), { code: "store-corruption" });
     } finally { blocker.close(); }
 });
+
+test("a verified source's turn survives reopen, excludes competing sources and expires when abandoned", { skip: !supported }, t => {
+    const db = database(t);
+    const store = db.open();
+    const incumbent = store.sharedObservationLease();
+    const candidateStore = db.open();
+    const candidate = candidateStore.sharedObservationLease();
+    const authorized = () => true;
+    const active = incumbent.acquire("background", authorized, ["background"])!;
+
+    assert.equal(candidate.acquire("subagents", () => false, ["subagents"]), null);
+    assert.equal(incumbent.renew(active, authorized, ["background"])?.epoch, active.epoch);
+    assert.equal(candidate.acquire("subagents", authorized, ["subagents"]), null);
+    candidateStore.close();
+    assert.equal(incumbent.renew(active, authorized, ["background"]), null);
+    assert.equal(incumbent.release(active), true);
+    const reopened = db.open().sharedObservationLease();
+    assert.equal(reopened.acquire("another-background", authorized, ["background"]), null);
+
+    db.setTime(active.expiresAt * 3);
+    const next = reopened.acquire("another-background", authorized, ["background"])!;
+    assert.equal(next.epoch, active.epoch + 1);
+});

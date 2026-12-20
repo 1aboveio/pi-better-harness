@@ -13,6 +13,56 @@ import { createWorkBudget } from "../src/runtime/work-budget.ts";
 
 const supported = process.platform === "darwin" || process.platform === "linux";
 
+for (const { name, incumbentRounds, backgroundPeers } of [
+  { name: "startup", incumbentRounds: 0, backgroundPeers: 1 },
+  { name: "after renewal", incumbentRounds: 2, backgroundPeers: 1 },
+  { name: "with multiple partial peers", incumbentRounds: 0, backgroundPeers: 3 },
+]) {
+  test(`separate verified writer inventories both make progress ${name}`, { skip: !supported }, async t => {
+    const agent = mkdtempSync(join(realpathSync(tmpdir()), "embedded-observation-scoped-"));
+    const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+    delete process.env.PI_SUBAGENT_DURABLE_DIR;
+    const cleanup: Array<() => void> = [];
+    t.after(() => {
+      for (const close of cleanup) close();
+      if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+      rmSync(agent, { recursive: true, force: true });
+    });
+    const commits: ObservationSourceId[] = [];
+    const group = (id: ObservationSourceId, count: number) => {
+      const writers: ObservationWriter[] = [];
+      return Array.from({ length: count }, (_, index) => {
+        const buildId = `${id}-${index}`;
+        const shared = openSharedBackground(agent, buildId);
+        const store = openStore({ path: shared.database, sharedBackground: true });
+        const port = sharedObservationRuntime(shared, store, createWorkBudget(), buildId, assert.fail);
+        cleanup.push(() => { port.close(); store.close(); });
+        writers.push({ instanceId: shared.owner.instance, buildId, role: "serving", coordination: store.coordinationStatus(),
+          sources: { [id]: "fenced" }, schedules: [id], observationCapabilities: [SHARED_OBSERVATION_CAPABILITY] });
+        port.register({ id, coverage: () => ({ status: "verified", writers,
+          // Let every Background peer contend in the multiple-peer case.
+          verifiedTargetBuildId: backgroundPeers === 1 ? "background-0" : undefined }),
+          due: () => ({ revision: 1, items: [{ id }] }), revision: () => 1, observe: item => item.id,
+          commit: () => true, committed: () => { commits.push(id); },
+        });
+        return port;
+      });
+    };
+    const background = group("background", backgroundPeers);
+    for (let round = 0; round < incumbentRounds; round++) await background[0]!.run();
+    assert.equal(commits.length, incumbentRounds);
+    const subagents = group("subagents", 1);
+    const first = commits.length;
+    for (let round = 0; round < 5; round++) {
+      for (const port of [...background, ...subagents]) await port.run();
+    }
+    const scheduled = commits.slice(first);
+    for (const source of ["background", "subagents"]) {
+      assert.ok(scheduled.filter(id => id === source).length >= 2, `${source} did not get repeated turns: ${scheduled.join(", ")}`);
+    }
+  });
+}
+
 test("a preferred partial scheduler yields and both sources progress when registrations change", {
   skip: !supported,
 }, async t => {
@@ -49,10 +99,10 @@ test("a preferred partial scheduler yields and both sources progress when regist
       schedules: ["background", "subagents"] }];
     const unregisterBackground = register(peer, "background");
     register(peer, "subagents");
-    await target.port.run();
+    await peer.port.run();
     await target.port.run();
     await peer.port.run();
-    assert.deepEqual(committed, ["target:background", "target:background", "peer:background", "peer:subagents"]);
+    assert.deepEqual(committed, ["target:background", "peer:background", "peer:subagents"]);
 
     // The incumbent gives up its claim immediately when it drops one source.
     unregisterBackground();
@@ -60,7 +110,10 @@ test("a preferred partial scheduler yields and both sources progress when regist
     writers = [backgroundOnly, { ...peer.writer, sources: { background: "stopped", subagents: "fenced" }, schedules: ["subagents"] }];
     await peer.port.run();
     assert.equal(committed.at(-1), "peer:subagents");
-    assert.equal(target.store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY), null, "a disjoint Subagent scheduler also yields");
+    await target.port.run();
+    await peer.port.run();
+    await target.port.run();
+    assert.equal(committed.at(-1), "target:background", "a disjoint Subagent incumbent also gives Background a turn");
   } finally {
     for (const host of [target, peer]) { host.port.close(); host.store.close(); }
   }

@@ -1,5 +1,5 @@
 import type { CoordinationStatus } from "../../../operation-coordinator/src/compatibility.ts";
-import type { ObservationLease } from "../../../operation-coordinator/src/shared-observation.ts";
+import type { ObservationFence, ObservationSourceId } from "../../../operation-coordinator/src/shared-observation.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
 // @ts-expect-error Generated canonical coordinator.
 import { SHARED_OBSERVATION_CAPABILITY } from "./domain/coordinator/src/shared-observation.mjs";
@@ -7,7 +7,7 @@ import { executionOwnerStatus, type ExecutionOwner, type SharedBackground } from
 import { ENTITY_BUDGET, type createWorkBudget } from "./work-budget.ts";
 
 export { SHARED_OBSERVATION_CAPABILITY };
-export type ObservationSourceId = "background" | "subagents";
+export type { ObservationSourceId };
 export type ObservationWriter = {
   instanceId: string;
   buildId: string;
@@ -83,8 +83,7 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
   const sources = new Map<ObservationSourceId, Registered>();
   const activity = new Map<ObservationSourceId, Activity>();
   let lease: ReturnType<Store["sharedObservationLease"]> | undefined;
-  let fence: ObservationLease | null = null;
-  let yieldUntil = 0;
+  let fence: ObservationFence | null = null;
   let running: Promise<void> | undefined;
   let closed = false;
 
@@ -149,11 +148,10 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
     });
     if (!eligible.length) return;
     const partial = [...peerSources].some(id => !eligible.some(([local]) => local === id));
-    // Peer registrations affect who gets a turn. Each source still establishes
-    // its own authority before it can read due work or commit.
-    if (partial && performance.now() < yieldUntil) return;
+    // Prefer a verified target when it can cover all known eligible sources.
+    // Scope-local inventories may omit other schedulers. SQLite arbitrates turns.
     if (!partial && preferred?.size && !preferred.has(shared.owner.instance)) return;
-    return { eligible, partial };
+    return eligible;
   }
 
   async function runBatch() {
@@ -161,28 +159,30 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
     if (!releaseBudget) return;
     try {
       // An ineligible host never contends for the SQLite writer lock.
-      let selection = eligibleSources();
+      const selection = eligibleSources();
       if (!selection) {
         if (fence) release();
         return;
       }
       lease ??= store.sharedObservationLease();
-      const authorize = () => !!(selection = eligibleSources());
+      const scheduled = selection.map(([id]) => id);
+      const authorize = () => {
+        const current = eligibleSources();
+        return current?.length === scheduled.length && current.every(([id]) => scheduled.includes(id));
+      };
       if (fence) {
-        const renewed = lease.renew(fence, authorize);
+        const renewed = lease.renew(fence, authorize, scheduled);
         if (!renewed) {
           release();
           return;
         }
         fence = renewed;
-      } else fence = lease.acquire(shared.owner.instance, authorize);
-      if (!fence || !selection) return;
+      } else fence = lease.acquire(shared.owner.instance, authorize, scheduled);
+      if (!fence) return;
       const active = fence;
-      const { eligible, partial } = selection;
-      const leaseWindow = Math.max(1, active.expiresAt - Date.now());
       const batch = batchContext(identity => executionOwnerStatus({ ...identity, instance: "" }));
-      const limit = Math.floor(ENTITY_BUDGET / eligible.length);
-      for (const [id, source] of eligible) {
+      const limit = Math.floor(ENTITY_BUDGET / selection.length);
+      for (const [id, source] of selection) {
         if (fence !== active) break;
         if (sources.get(id) !== source) continue;
         activity.set(id, { state: "holder" });
@@ -196,11 +196,6 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
           activity.set(id, { state: "suspended", reason: String(error) });
           log(`Embedded ${id} observation suspended: ${String(error)}`);
         }
-      }
-      if (partial && fence === active) {
-        // Give peers a full lease window to acquire even when they tick later.
-        yieldUntil = performance.now() + leaseWindow;
-        relinquish();
       }
     } catch (error) {
       for (const id of sources.keys()) activity.set(id, { state: "suspended", reason: String(error) });
