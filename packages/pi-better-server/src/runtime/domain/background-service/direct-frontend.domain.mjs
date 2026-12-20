@@ -132,7 +132,7 @@ export function createDirectBackgroundFrontend(pi, observeTask, load) {
                 records.set(meta.id, meta);
                 for (const notify of sshObservers) {
                     try {
-                        notify();
+                        notify(meta);
                     }
                     catch { }
                 }

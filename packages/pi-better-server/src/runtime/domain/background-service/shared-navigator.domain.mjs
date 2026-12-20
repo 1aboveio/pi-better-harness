@@ -216,14 +216,37 @@ function resetVisibleScope(s) {
 }
 function bindVisibleScope(s, ctx) {
     const manager = ctx.sessionManager;
-    let leaf;
-    let branches;
+    let leaf = manager?.getLeafId?.();
+    const readBranch = () => new Set(manager?.getBranch?.().map(entry => entry.id));
+    let branches = readBranch();
     s.visibleScope = { workspace: ctx.cwd, sessionId: manager?.getSessionId?.(), includesBranch(id) {
             const next = manager?.getLeafId?.();
-            if (!branches || leaf !== next) {
-                branches = new Set(manager?.getBranch?.().map(entry => entry.id));
-                leaf = next;
+            if (leaf !== next && next !== undefined) {
+                if (next === null)
+                    branches.clear();
+                else if (typeof manager?.getEntry !== "function") {
+                    branches.add(next);
+                }
+                else {
+                    let cursor = next;
+                    const appended = [];
+                    while (cursor && !branches.has(cursor)) {
+                        const entry = manager.getEntry(cursor);
+                        if (!entry)
+                            break;
+                        appended.push(cursor);
+                        cursor = entry.parentId;
+                    }
+                    if (cursor === leaf) {
+                        for (const entry of appended)
+                            branches.add(entry);
+                    }
+                    else {
+                        branches = readBranch();
+                    }
+                }
             }
+            leaf = next;
             return branches.has(id);
         } };
     for (const provider of s.providers.values())

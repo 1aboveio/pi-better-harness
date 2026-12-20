@@ -342,14 +342,33 @@ function resetVisibleScope(s: NavigatorState): void {
 
 function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
   const manager = ctx.sessionManager;
-  let leaf: string | null | undefined;
-  let branches: Set<string> | undefined;
+  let leaf = manager?.getLeafId?.();
+  const readBranch = () => new Set(manager?.getBranch?.().map(entry => entry.id));
+  let branches = readBranch();
   s.visibleScope = { workspace: ctx.cwd, sessionId: manager?.getSessionId?.(), includesBranch(id) {
     const next = manager?.getLeafId?.();
-    if (!branches || leaf !== next) {
-      branches = new Set(manager?.getBranch?.().map(entry => entry.id));
-      leaf = next;
+    if (leaf !== next && next !== undefined) {
+      if (next === null) branches.clear();
+      else if (typeof manager?.getEntry !== "function") {
+        // Lightweight hosts report branch switches through refreshNavigatorScope.
+        branches.add(next);
+      } else {
+        let cursor: string | null | undefined = next;
+        const appended: string[] = [];
+        while (cursor && !branches.has(cursor)) {
+          const entry = manager.getEntry(cursor);
+          if (!entry) break;
+          appended.push(cursor);
+          cursor = entry.parentId;
+        }
+        if (cursor === leaf) {
+          for (const entry of appended) branches.add(entry);
+        } else {
+          branches = readBranch();
+        }
+      }
     }
+    leaf = next;
     return branches.has(id);
   } };
   // Subscribe first, then take the latest local snapshot, including any commits during registration.

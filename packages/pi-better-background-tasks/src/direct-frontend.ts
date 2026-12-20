@@ -38,7 +38,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
   let directory: string | undefined;
   let sshDirectory: string | undefined;
   let offSsh: (() => void) | undefined;
-  const sshObservers = new Set<() => void>();
+  const sshObservers = new Set<(meta: BackgroundTaskMeta) => void>();
   let sessionId: string | undefined;
   let workspace: string | undefined;
   let observationWorkspace: string | undefined;
@@ -125,7 +125,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
       offSsh = onSshMetaChanged(path, meta => {
         records.set(meta.id, meta);
         for (const notify of sshObservers) {
-          try { notify(); } catch { /* An observer must not interrupt a task write. */ }
+          try { notify(meta); } catch { /* An observer must not interrupt a task write. */ }
         }
       });
     }
@@ -140,7 +140,7 @@ export function createDirectBackgroundFrontend(pi: ExtensionAPI, observeTask?: (
 
   return {
     runtime,
-    onSshChange(notify: () => void) {
+    onSshChange(notify: (meta: BackgroundTaskMeta) => void) {
       sshObservers.add(notify);
       return () => { sshObservers.delete(notify); };
     },

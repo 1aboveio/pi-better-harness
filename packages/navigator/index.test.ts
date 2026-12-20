@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   CLOSE_CONFIRM_STATUS_KEY,
@@ -631,12 +632,17 @@ describe("shared background work navigator", () => {
     }
   });
 
-  for (const unrelated of [1, 16]) it(`keeps scoped list and detail snapshots current with ${unrelated} unrelated sessions`, async () => {
-    let branch = "launch", session = "owner";
+  for (const unrelated of [1, 16]) it(`keeps scoped list and detail snapshots current with ${unrelated} unrelated sessions`, async t => {
+    const manager = SessionManager.inMemory("/fixture");
+    const root = manager.appendCustomEntry("fixture", "root");
+    const launch = manager.appendCustomEntry("fixture", "launch");
+    const session = manager.getSessionId();
+    const branchReads = t.mock.method(manager, "getBranch");
+    const entryReads = t.mock.method(manager, "getEntry");
     let listVersion = 0, detailVersion = 0, registerRace = true;
     const calls = { list: 0, detail: 0, other: 0, paints: 0 };
     const change = (revision: number, id = "target-1"): NavigatorChange => ({
-      workspace: "/fixture", sessionId: "owner", branchId: "launch", id, revision,
+      workspace: "/fixture", sessionId: session, branchId: launch, id, revision,
     });
     let publishList!: (value: NavigatorChange) => void;
     let publishDetail!: (value: NavigatorChange) => void;
@@ -673,8 +679,7 @@ describe("shared background work navigator", () => {
       setWidget(_key: string, value: unknown) { if (typeof value === "function") widgetFactory = value; },
       getEditorComponent() { return this.editor; }, setEditorComponent(value: any) { this.editor = value; },
       custom(create: any) { return new Promise(resolve => { overlay = create(tui, {}, {}, resolve); }); } };
-    const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, ui,
-      sessionManager: { getSessionId: () => session, getLeafId: () => branch, getBranch: () => [{ id: branch }] } } as any;
+    const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, ui, sessionManager: manager } as any;
     const reset = () => Object.assign(calls, { list: 0, detail: 0, other: 0, paints: 0 });
     try {
       ensureBackgroundWorkNavigator(ctx, { createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
@@ -688,18 +693,26 @@ describe("shared background work navigator", () => {
       assert.match(paint(), /detail revision 1/);
 
       reset();
+      branchReads.mock.resetCalls();
       for (let i = 0; i < unrelated; i++) publishList({ ...change(2), sessionId: `unrelated-${i}` });
       publishList({ ...change(2), branchId: "sibling" });
       await Promise.resolve();
       assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+      assert.equal(branchReads.mock.callCount(), 0);
 
       reset();
+      manager.appendCustomEntry("fixture", "ordinary append");
+      const latest = manager.appendCustomEntry("fixture", "second ordinary append");
+      branchReads.mock.resetCalls();
+      entryReads.mock.resetCalls();
       for (let revision = 2; revision <= 9; revision++) {
         listVersion = detailVersion = revision;
-        publishList(change(revision));
+        publishList({ ...change(revision), branchIds: [latest] });
         publishDetail({ ...change(revision), view: "detail" });
       }
       await Promise.resolve();
+      assert.equal(branchReads.mock.callCount(), 0);
+      assert.equal(entryReads.mock.callCount(), 2);
       assert.deepEqual(calls, { list: 1, detail: 1, other: 0, paints: 1 });
       listVersion = detailVersion = 10;
       publishList(change(10));
@@ -725,7 +738,8 @@ describe("shared background work navigator", () => {
       assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
 
       const stale = publishList;
-      branch = "sibling";
+      manager.branch(root);
+      const branch = manager.appendCustomEntry("fixture", "sibling");
       refreshNavigatorScope(ctx);
       assert.equal(stopList, 1);
       reset();

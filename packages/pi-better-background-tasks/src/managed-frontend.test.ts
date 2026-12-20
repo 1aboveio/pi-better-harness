@@ -228,6 +228,16 @@ describe('managed native UI boundary', () => {
             expect(changes.slice(1).map(change => [change.id, change.view])).toEqual([['selected', undefined], ['selected', 'detail']]);
             expect(fixture.enqueue).not.toHaveBeenCalled();
 
+            changes.length = 0;
+            fixture.request.mockClear();
+            revision = 'output-only';
+            fixture.observe?.();
+            await frontend.host.reconcileNow();
+            await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'selected')).toEqual({ stdout: 'output-only' }));
+            expect(changes.map(change => [change.id, change.view])).toEqual([['selected', 'detail']]);
+            expect(fixture.request.mock.calls.filter(call => call[3] === '__background_log').map(call => call[4].id)).toEqual(['selected']);
+            expect(fixture.enqueue).not.toHaveBeenCalled();
+
             close(); off();
             fixture.request.mockClear();
             revision = 'terminal';

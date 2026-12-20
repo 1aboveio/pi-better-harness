@@ -16,7 +16,7 @@ import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { actionableFailures, failureLabel, readFailureState } from "./shared-failure-observations.js";
 import { failurePath, failureView } from "./failures.js";
 import { readLog } from "./logs.js";
-import { isDirectTaskId, listMetasForOrigin, onMetaChanged, readMeta, writeMeta } from "./registry.js";
+import { belongsToOrigin, isDirectTaskId, listMetasForOrigin, onMetaChanged, originOf, readMeta, writeMeta } from "./registry.js";
 import { getObservedWaitHost } from "./observed-wait-client.js";
 import { describeSupervisedProgress } from "./supervised-progress.js";
 import type { DurableTaskProjection } from "./observed-waits.js";
@@ -37,6 +37,7 @@ export interface ManagedBackgroundNavigator {
   onOpen?(): void;
   observeDetail?(id: string): () => void;
   rows(): BackgroundWorkRow[];
+  cachedTask?(origin: BackgroundTaskCallbackOrigin, id: string): DurableTaskProjection | undefined;
   prepareDetail(id:string,options?:{logTailLines?:number}): void;
   detail(id: string, now: number, options?: {logTailLines?: number}): BackgroundWorkDetail | null;
   close(id: string): {action:string;providerId:string;id:string;status?:string};
@@ -119,12 +120,12 @@ const provider: BackgroundWorkProvider = {
   onOpen: managed?.onOpen,
   visibleCount: () => {
     const now = Date.now();
-    return (managed ? managed.rows().filter(row => row.status === "running").length : visibleMetas(now).filter((meta) => meta.status === "running").length)
+    return (managed ? managed.rows().filter(row => row.status === "running" && includesBranch(row.branchId)).length : visibleMetas(now).filter((meta) => meta.status === "running").length)
       + directMetas(now).filter(meta => meta.status === "running").length
       + visibleDurableTasks(now).filter((task) => task.active).length;
   },
   listRows: (now) => [
-    ...(managed ? managed.rows().filter(row => !row.branchId || !visibleScope || visibleScope.includesBranch(row.branchId)) : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
+    ...(managed ? managed.rows().filter(row => includesBranch(row.branchId)) : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
     ...directMetas(now).map(meta => ({
       ...rowFromMeta(meta, now, false),
       secondary: meta.remote?.managed ? (meta.remote.managed.disconnected ? "SSH disconnected" : "SSH") : direct?.decision(meta.id)?.fallback ? "Direct (Auto fallback)" : "Direct",
@@ -136,7 +137,7 @@ const provider: BackgroundWorkProvider = {
   detail: (id, now, options) => {
     if (direct && isDirectTaskId(id)) {
       if (!direct.owns(id)) return null;
-      const detail = direct.read(() => detailFromMeta(readMeta(id), now, options), id);
+      const detail = direct.read(() => detailFromMeta(visibleMeta(id), now, options), id);
       if (!detail) return null;
       detail.metadata?.push(
         { label: "backend", value: direct.ownsSsh(id) ? "Managed SSH" : "Direct (live foreground)" },
@@ -147,9 +148,9 @@ const provider: BackgroundWorkProvider = {
       if (reason) detail.metadata?.push({ label: "Auto fallback", value: reason });
       return detail;
     }
-    const durable = durableTask(id);
+    const durable = durableTask(id, true);
     if (durable) return detailFromDurable(durable, options);
-    return managed ? managed.detail(id,now,options) : detailFromMeta(readMeta(id), now, options);
+    return managed ? managed.detail(id,now,options) : detailFromMeta(visibleMeta(id), now, options);
   },
   armCloseLabel: (row) => row.status === "running" || row.status === "starting" ? "x again to stop" : "x again to dismiss",
   close: (id) => {
@@ -195,14 +196,14 @@ const provider: BackgroundWorkProvider = {
   },
   onVisibleChanged: (notify, scope) => {
     visibleScope = scope;
-    const offMeta = onMetaChanged(meta => {
+    const publishMeta = (meta?: BackgroundTaskMeta) => {
       if (!meta) { notify(); return; }
-      const origin = meta.callbackOrigin;
-      const workspace = origin?.cwd ?? meta.cwd;
-      if (workspace) notify({ workspace, sessionId: origin?.sessionId, branchId: origin?.branchId,
+      const { cwd: workspace, sessionId, branchId } = originOf(meta);
+      if (workspace) notify({ workspace, sessionId, branchId,
         id: meta.id, revision: `meta:${++metaRevision}` });
-    });
-    const offSsh = direct?.onSshChange(() => notify());
+    };
+    const offMeta = onMetaChanged(publishMeta);
+    const offSsh = direct?.onSshChange(publishMeta);
     const offDurable = getObservedWaitHost(piRef)?.onDurableTaskChange((change) => {
       notify({ ...change, revision: change.revision ?? `local:${++metaRevision}` });
     });
@@ -244,11 +245,11 @@ function durableRows(tasks: readonly DurableTaskProjection[], now: number): Back
   return rows;
 }
 
-function durableTask(id: string): DurableTaskProjection | undefined {
+function durableTask(id: string, display = false): DurableTaskProjection | undefined {
   const active = activeNavigatorOrigin;
   const host = navigatorHost();
   if (!active || !host) return undefined;
-  const task = host.readDurableTask(active, id);
+  const task = display && managed?.cachedTask ? managed.cachedTask(active, id) : host.readDurableTask(active, id);
   const branch = task?.parentRecipient ? task.parentRecipient.branchId : managed && task?.owner?.branchId;
   return branch && visibleScope && !visibleScope.includesBranch(branch) ? undefined : task;
 }
@@ -386,15 +387,16 @@ function getNavigatorOrigin(ctx: ExtensionContext): BackgroundTaskCallbackOrigin
 
 function belongsToActiveNavigatorSession(meta: BackgroundTaskMeta): boolean {
   const active = activeNavigatorOrigin;
-  if (!active) return false;
-  const origin = meta.callbackOrigin;
-  if (origin) {
-    if (origin.cwd !== active.cwd) return false;
-    if (origin.sessionId || active.sessionId) return origin.sessionId === active.sessionId;
-    return true;
-  }
-  if (active.sessionId) return false;
-  return meta.cwd === active.cwd;
+  return Boolean(active && belongsToOrigin(meta, active) && includesBranch(meta.callbackOrigin?.branchId));
+}
+
+function includesBranch(branch?: string | null): boolean {
+  return !branch || !visibleScope || visibleScope.includesBranch(branch);
+}
+
+function visibleMeta(id: string): BackgroundTaskMeta | undefined {
+  const meta = readMeta(id);
+  return meta && belongsToActiveNavigatorSession(meta) ? meta : undefined;
 }
 
 return { ensureBackgroundTasksNavigatorProvider, ensureBackgroundTasksNavigator, clearBackgroundTasksNavigatorSession, refreshBackgroundTasksNavigator, registerSessionProvider };
