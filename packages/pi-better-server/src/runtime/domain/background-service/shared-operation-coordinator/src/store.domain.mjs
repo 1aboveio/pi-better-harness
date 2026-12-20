@@ -9,6 +9,7 @@ import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence, registerEvidenceP
 import { StoreError } from "./errors.domain.mjs";
 import { SubagentLaunchJournal } from "./subagent-launch.domain.mjs";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.domain.mjs";
+import { SHARED_OBSERVATION_SCOPE, sharedObservationLease } from "./shared-observation.domain.mjs";
 import { SupervisorReviews } from "./supervisor-reviews.domain.mjs";
 import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, activeResultSupervisionPage, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.domain.mjs";
 import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.domain.mjs";
@@ -172,6 +173,10 @@ export function openStore(options) {
         return verifyCoordination(ctx, protocol, options.sharedBackground);
     };
     let sharedSubagentJournal;
+    const assertDiscoveryScope = (scope) => {
+        if (scope === SHARED_OBSERVATION_SCOPE)
+            throw new StoreError("validation", "Shared observation requires its fenced lease interface.");
+    };
     const store = {
         enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx, installBackgroundRetentionFence); },
         previewBackgroundHistory(...args) { alive(); return previewBackgroundHistory(ctx, ...args); },
@@ -200,6 +205,12 @@ export function openStore(options) {
                 sharedSubagentJournal = new SharedSubagentLaunchJournal(ctx, alive);
             }
             return sharedSubagentJournal;
+        },
+        sharedObservationLease() {
+            if (!options.sharedBackground)
+                throw new StoreError("coordination-compatibility", "Shared observation requires the private Embedded namespace.");
+            coordinationStatus();
+            return sharedObservationLease(ctx, alive);
         },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive, path); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
@@ -348,10 +359,12 @@ export function openStore(options) {
         },
         tryClaimDiscovery(input) {
             alive();
+            assertDiscoveryScope(input.scope);
             return writeDiscoveryClaim(ctx, input);
         },
         releaseDiscoveryClaim(input) {
             alive();
+            assertDiscoveryScope(input.scope);
             return deleteDiscoveryClaim(ctx, input);
         },
         getChangeRevision() {

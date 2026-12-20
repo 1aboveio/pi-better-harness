@@ -375,8 +375,10 @@ export async function collectDoctorReport(options: Options, operations: Operatio
         });
       for (const [capability, { state, reason }] of Object.entries(embedded.activity ?? {})) {
         const failure = reason?.match(/\b(coordination-compatibility|permission-unavailable|store-busy|runtime-unhealthy|runtime-overloaded)\b/)?.[1];
+        const observation = capability.startsWith("observation-");
         add(`execution.embedded.${capability}`, "embedded", reason ? "warn" : "pass", failure ?? state,
-          `Embedded ${capability} activity in this Pi process.`, { capability, state });
+          observation && state === "restart-required" && reason ? reason : `Embedded ${capability} activity in this Pi process.`,
+          { capability, state, ...(observation && { restartRequired: state === "restart-required" }) });
       }
     }
   }

@@ -29,6 +29,7 @@ import { supervisorReviewControl } from "./supervisor-review-control.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { BACKGROUND_LIST_PROJECTION_CAPABILITY, sharedBackgroundRead } from "./shared-background-read.ts";
 import { prepareDarwinSourceWatch } from "./source-watch.ts";
+import { sharedObservationRuntime } from "./shared-observation.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -65,6 +66,8 @@ type SharedEmbeddedOptions = {
   onStage?: (stage: SharedBackgroundStage) => void;
   currentSupervisorReview?: CurrentSupervisorReview;
   generationLease?: number;
+  /** Build identity verified by the caller's retained-generation boundary. */
+  observationBuildId?: string;
   sharedSubagents?: boolean;
   ordinarySubagents?: boolean;
 };
@@ -128,13 +131,14 @@ async function openSharedEmbedded(agentDirectory: string, options: SharedEmbedde
     }
     prepareDarwinSourceWatch();
     return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease,
-      subagents, options.ordinarySubagents, sharedSubagentRefusal, staged);
+      subagents, options.ordinarySubagents, sharedSubagentRefusal, staged, options.observationBuildId);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
   lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number,
-  subagents?: ReturnType<typeof prepareSharedSubagentLaunch>, ordinarySubagents = false, sharedSubagentRefusal?: string, staged = false) {
+  subagents?: ReturnType<typeof prepareSharedSubagentLaunch>, ordinarySubagents = false, sharedSubagentRefusal?: string,
+  staged = false, observationBuildId?: string) {
   const ports: Map<string, ResultPort> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (!staged && ports.has(root)) {
     if (subagents) void subagents.close().finally(lease.release);
@@ -233,9 +237,13 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       throw error;
     }).finally(() => { openingSupervision = undefined; });
   };
+  const observation = shared && sharedObservationRuntime(shared, lease.store, lease.budget, observationBuildId, log,
+    () => phase === "serving" && !stopping);
   const resultPort = { instanceId: instance, get deliveryOwner() { return deliveryOwner; },
     readyToReplace: () => paused && !stopping && requests.size === 0, retain() {
     phase = "retained";
+    // The phase fences commits immediately. Release SQLite authority after routing switches.
+    if (observation) queueMicrotask(observation.close);
     try { detachRecipient?.(); } catch (error) {
       try { log(`Embedded recipient cleanup failed: ${String(error)}`); } catch { /* Logging cannot change the fence. */ }
     }
@@ -254,6 +262,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   const backgroundRequests = shared && lease.store.backgroundRequests();
   const recover = () => {
     if (!shared || stopping || phase === "staged") return;
+    void observation?.run();
     try {
       // Keep the one-second eligibility and recipient deadlines. While Background is
       // quiescent only the full maintenance pass backs off. A failed pass retries
@@ -465,6 +474,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return () => { detach(); if (detachRecipient === detach) detachRecipient = undefined; };
   }
   return { client, connect, root, instanceId: instance, pid: process.pid, threadId, sharedSubagentRefusal, supervisorAvailable,
+    observation,
     attachSubagentRecipient: ordinarySubagents && subagents ? (recipient: Parameters<typeof attachRecipient>[0]) => attachRecipient(recipient, false) : undefined,
     handoff: shared && {
       version: 1 as const,
@@ -526,6 +536,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         resultSupervision: state(supervision, supervision?.reason ?? (supervisionFailure && String(supervisionFailure.error))),
         supervisorRecipient: state(recipient),
         recovery: state(recoveryTimer, recoveryFailure),
+        ...observation?.activity(),
       };
     },
     activeExecutionOwners() {
@@ -540,6 +551,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     mutationMetrics: () => mutationStoreMetrics(root), stop(deferWatchCleanup?: (cleanup: () => void) => void) {
     return stopping ??= Promise.resolve().then(async () => {
       clearTimeout(recoveryTimer);
+      observation?.close();
       for (const current of clients) current.close();
       await (await supervisor?.catch(() => undefined))?.work.stop();
       await Promise.allSettled(requests);
