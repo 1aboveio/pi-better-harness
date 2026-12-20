@@ -267,9 +267,16 @@ export function goalWithStatus(
   };
 }
 
-export function reconstructGoalSnapshot(entries: Iterable<SessionEntryLike>): GoalSnapshot | null {
-  let goal: GoalSnapshot | null = null;
+// Older records can omit timestamps. Their inferred "now" fields must stay
+// live even when the display retains the restored Goal across frames.
+function liveDisplayDates(goal: GoalSnapshot, dates: { updatedAt: boolean; activeStartedAt: boolean; completedAt: boolean }): void {
+  Object.defineProperty(goal, "createdAt", { get: unixSeconds });
+  for (const [key, inferred] of Object.entries(dates)) {
+    if (inferred) Object.defineProperty(goal, key, { get: unixSeconds });
+  }
+}
 
+function replayGoal(entries: Iterable<SessionEntryLike>, goal: GoalSnapshot | null, display: boolean): GoalSnapshot | null {
   for (const entry of entries) {
     if (
       entry.type !== "custom" ||
@@ -286,10 +293,20 @@ export function reconstructGoalSnapshot(entries: Iterable<SessionEntryLike>): Go
       continue;
     }
     if (data.kind === "set" && isGoalLike(data.goal)) {
-      goal = normalizeGoal(data.goal);
+      const record = data.goal;
+      goal = normalizeGoal(record);
+      if (display && typeof record.createdAt !== "number") {
+        const updated = typeof record.updatedAt !== "number";
+        liveDisplayDates(goal, { updatedAt: updated,
+          activeStartedAt: updated && goal.status === "active" && typeof record.activeStartedAt !== "number",
+          completedAt: updated && goal.status === "complete" && typeof record.completedAt !== "number" });
+      }
       continue;
     }
     if (data.kind === "usage" && goal && isGoalStatus(data.status)) {
+      const created = display && !!Object.getOwnPropertyDescriptor(goal, "createdAt")?.get;
+      const updated = created && !!Object.getOwnPropertyDescriptor(goal, "updatedAt")?.get;
+      const active = updated && (goal.activeStartedAt === null || !!Object.getOwnPropertyDescriptor(goal, "activeStartedAt")?.get);
       goal = {
         ...goal,
         status: data.status,
@@ -297,10 +314,20 @@ export function reconstructGoalSnapshot(entries: Iterable<SessionEntryLike>): Go
           data.status === "active" ? (goal.activeStartedAt ?? goal.updatedAt) : null,
         completedAt: data.status === "complete" ? goal.updatedAt : null,
       };
+      if (created) liveDisplayDates(goal, { updatedAt: updated,
+        activeStartedAt: active && data.status === "active", completedAt: updated && data.status === "complete" });
     }
   }
 
   return goal;
+}
+
+export function reconstructGoalSnapshot(entries: Iterable<SessionEntryLike>): GoalSnapshot | null {
+  return replayGoal(entries, null, false);
+}
+
+export function reconstructDisplayGoal(entries: Iterable<SessionEntryLike>, goal: GoalSnapshot | null = null): GoalSnapshot | null {
+  return replayGoal(entries, goal, true);
 }
 
 export function currentGoalSnapshot(ctx: ExtensionContext): GoalSnapshot | null {
