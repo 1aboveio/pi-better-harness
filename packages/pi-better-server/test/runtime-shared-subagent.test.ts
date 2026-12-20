@@ -344,7 +344,12 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   writeFileSync(join(directory, `control-${contendedDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
   const contendedId = (await owner.call(launch(contended))).details?.runId;
   assert.ok(contendedId);
-  if (replacement) assert.equal(journal.lookup(contendedId)?.writer.instance, replacement);
+  if (replacement) {
+    const child = journal.lookup(contendedId)!;
+    assert.equal(child.writer.instance, replacement);
+    assert.deepEqual(read(child.attempt.preflightPath).tools, ["read"],
+      "the replacement's base-protocol Embedded child preflight only admits its requested read tool");
+  }
   await until("contention worker reached model", () => requests.includes(contended) ? true : undefined).catch(error => {
     const row = journal.lookup(contendedId);
     const log = join(a.root, "subagents", "runs", contendedId, "output.log");

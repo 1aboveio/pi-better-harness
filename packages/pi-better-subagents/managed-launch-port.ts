@@ -14,6 +14,7 @@ export interface ManagedLaunchPort {
     readonly identity: { root: string; instance: string; epoch: number };
     continuationContext?(): import("@earendil-works/pi-coding-agent").ExtensionContext | undefined;
     authorizeConversation?(meta: RunMeta): void;
+    /** Execution belongs to the shared Embedded host, regardless of the client's tool protocol. */
     readonly shared?: boolean;
     /** Set only by the in-process managed host for a runtime-owned invocation. */
     readonly supervisorScope?: SupervisorEvidenceScope;

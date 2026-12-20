@@ -465,7 +465,7 @@ export class ManagedSubagentHost {
         return this.initializing ??= (async () => {
             const host = this;
             const port = {
-                get shared() { return host.current.ordinary === true; },
+                shared: Boolean(host.shared),
                 get supervisorScope() { return host.current.supervisorScope; },
                 get supervisorBudget() { return host.current.supervisorBudget; },
                 ...(host.shared && { authorizeConversation(meta) {
