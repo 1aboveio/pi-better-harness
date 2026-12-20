@@ -5,10 +5,12 @@ import type { LaunchAttempt } from "./subagent-launch.ts";
 
 export type SharedSubagentOwner = { instance: string; pid: number; start: string };
 export const SHARED_EXECUTION_CAPACITY = 32;
+const INSPECTION_MS = 1000;
 
 type Intent = { owner: string; key: string; digest: string; writer: string; result: string | null };
 type Attempt = { id: string; slot: string; owner: string; key: string; data: string; outcome: string | null; stop: string | null };
-const sameWriter = (a: SharedSubagentOwner, b: SharedSubagentOwner) => a.instance === b.instance && a.pid === b.pid && a.start === b.start;
+type InspectionSlot = { slot: string; owner: string; key: string; digest: string; writer: SharedSubagentOwner; id: string | undefined };
+export const sameSharedSubagentWriter = (a: SharedSubagentOwner, b: SharedSubagentOwner) => a.instance === b.instance && a.pid === b.pid && a.start === b.start;
 // The base-36 timestamp has variable width. The suffix has fixed width.
 const attemptOrder = "printf('%04d', length(id)) || id";
 
@@ -21,6 +23,7 @@ export function installSharedSubagentJournal(context: StoreContext) {
             ('table', 'shared_subagent_attempts_v1', 'shared_subagent_attempts_v1'),
             ('table', 'shared_subagent_notifications_v1', 'shared_subagent_notifications_v1'),
             ('table', 'shared_subagent_slots_v1', 'shared_subagent_slots_v1'),
+            ('table', 'shared_subagent_inspection_v1', 'shared_subagent_inspection_v1'),
             ('index', 'shared_subagent_attempt_intent_v1', 'shared_subagent_attempts_v1'),
             ('index', 'shared_subagent_attempt_page_v1', 'shared_subagent_attempts_v1'),
             ('index', 'shared_subagent_unresolved_conversation_v1', 'shared_subagent_attempts_v1'),
@@ -54,6 +57,8 @@ export function installSharedSubagentJournal(context: StoreContext) {
         CREATE TABLE IF NOT EXISTS shared_subagent_slots_v1 (
             slot TEXT PRIMARY KEY, owner TEXT NOT NULL, key TEXT NOT NULL, id TEXT UNIQUE) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS shared_subagent_unbound_v1 ON shared_subagent_slots_v1(owner,key) WHERE id IS NULL;
+        CREATE TABLE IF NOT EXISTS shared_subagent_inspection_v1 (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), token TEXT NOT NULL, until_ms INTEGER NOT NULL);
     `));
 }
 
@@ -72,7 +77,7 @@ export class SharedSubagentLaunchJournal {
     }
     private assertWriter(owner: string, key: string, writer: SharedSubagentOwner) {
         const intent = this.intent(owner, key);
-        if (!intent || !sameWriter(JSON.parse(intent.writer), writer)) throw new Error("stale-execution-owner: Subagent writer fence changed");
+        if (!intent || !sameSharedSubagentWriter(JSON.parse(intent.writer), writer)) throw new Error("stale-execution-owner: Subagent writer fence changed");
         return intent;
     }
     read(owner: string, key: string) {
@@ -190,7 +195,7 @@ export class SharedSubagentLaunchJournal {
     settle(id: string, writer: SharedSubagentOwner, outcome: string, notificationLabel?: string) {
         return this.transaction(() => {
             const row = this.lookup(id);
-            if (!row || row.outcome !== null || !sameWriter(row.writer, writer)) return false;
+            if (!row || row.outcome !== null || !sameSharedSubagentWriter(row.writer, writer)) return false;
             this.db.prepare("UPDATE shared_subagent_attempts_v1 SET outcome=? WHERE id=?").run(outcome, id);
             if (notificationLabel !== undefined) this.db.prepare(`INSERT INTO shared_subagent_notifications_v1
                 (id,owner,label,outcome) VALUES (?,?,?,?)`).run(id, row.owner, notificationLabel, outcome);
@@ -223,32 +228,71 @@ export class SharedSubagentLaunchJournal {
     claimStop(id: string, writer: SharedSubagentOwner) {
         return this.transaction(() => {
             const row = this.lookup(id);
-            return Boolean(row && sameWriter(row.writer, writer) && row.outcome === null
+            return Boolean(row && sameSharedSubagentWriter(row.writer, writer) && row.outcome === null
                 && this.db.prepare("UPDATE shared_subagent_attempts_v1 SET stop='acting' WHERE id=? AND stop='requested'").run(id).changes);
         });
     }
-    active() {
-        return this.db.prepare(`SELECT i.owner,i.key,i.writer,a.id FROM shared_subagent_slots_v1 s
-            JOIN shared_subagent_intents_v1 i USING(owner,key) LEFT JOIN shared_subagent_attempts_v1 a ON a.id=s.id`).all()
-            .map(row => ({ owner: String(row.owner), key: String(row.key), writer: JSON.parse(String(row.writer)) as SharedSubagentOwner,
-                id: typeof row.id === "string" ? row.id : undefined }));
+    activeForOwners(owners: readonly string[]) {
+        return this.db.prepare(`SELECT owner,id FROM shared_subagent_slots_v1 WHERE id IS NOT NULL
+            AND owner IN (SELECT value FROM json_each(?))`).all(JSON.stringify(owners)) as { owner: string; id: string }[];
     }
-    recover(owner: string, key: string, id: string | undefined, absent: (owner: SharedSubagentOwner) => boolean) {
+    ownedSlots(writer: SharedSubagentOwner) {
+        return this.db.prepare(`SELECT s.id FROM shared_subagent_slots_v1 s JOIN shared_subagent_intents_v1 i USING(owner,key)
+            WHERE json_extract(i.writer, '$.instance')=? AND json_extract(i.writer, '$.pid')=?
+                AND json_extract(i.writer, '$.start')=?`).all(writer.instance, writer.pid, writer.start)
+            .map(row => row.id as string | null);
+    }
+    private currentInspection(now: number) {
+        // A backward wall-clock jump must not strand a claim in the future.
+        return this.db.prepare(`SELECT token FROM shared_subagent_inspection_v1 WHERE singleton=1
+            AND until_ms>? AND until_ms<=?`).get(now, now + INSPECTION_MS)?.token;
+    }
+    inspectionDue() {
+        return Boolean(this.db.prepare("SELECT 1 FROM shared_subagent_slots_v1 LIMIT 1").get())
+            && this.currentInspection(this.context.now()) === undefined;
+    }
+    claimInspection(verify: () => void) {
+        return this.transaction(() => {
+            if (!this.inspectionDue()) return;
+            verify();
+            const token = randomBytes(24).toString("hex");
+            this.db.prepare(`INSERT INTO shared_subagent_inspection_v1 VALUES (1,?,?)
+                ON CONFLICT(singleton) DO UPDATE SET token=excluded.token,until_ms=excluded.until_ms`)
+                .run(token, this.context.now() + INSPECTION_MS);
+            return token;
+        });
+    }
+    inspectionSlots(token: string): InspectionSlot[] | undefined {
+        const now = this.context.now();
+        if (this.currentInspection(now) !== token) return;
+        return this.db.prepare(`SELECT s.slot,s.owner,s.key,i.digest,i.writer,s.id FROM shared_subagent_slots_v1 s
+            JOIN shared_subagent_intents_v1 i USING(owner,key) WHERE EXISTS (
+                SELECT 1 FROM shared_subagent_inspection_v1 WHERE singleton=1 AND token=? AND until_ms>? AND until_ms<=?
+            ) LIMIT ?`).all(token, now, now + INSPECTION_MS, SHARED_EXECUTION_CAPACITY)
+            .map(row => ({ slot: String(row.slot), owner: String(row.owner), key: String(row.key), digest: String(row.digest),
+                writer: JSON.parse(String(row.writer)) as SharedSubagentOwner, id: typeof row.id === "string" ? row.id : undefined }));
+    }
+    recoverInspectionSlot(token: string, slot: InspectionSlot, verify: () => void, absent: (owner: SharedSubagentOwner) => boolean) {
         this.transaction(() => {
-            const intent = this.intent(owner, key);
-            if (!intent) return;
-            const writer: SharedSubagentOwner = JSON.parse(intent.writer);
-            if (!absent(writer)) return;
-            if (id === undefined) { this.release(owner, key, writer); return; }
-            const row = this.lookup(id);
-            if (!row || row.owner !== owner || row.key !== key || row.outcome !== null) return;
-            const child = row.attempt;
-            const pid = child.writerPid ?? child.pid;
-            const start = child.sharedWriterStart ?? child.sharedSpawnStart;
+            if (this.currentInspection(this.context.now()) !== token) return;
+            const saved = this.db.prepare(`SELECT id FROM shared_subagent_slots_v1 WHERE slot=? AND owner=? AND key=?`)
+                .get(slot.slot, slot.owner, slot.key);
+            if (!saved || saved.id !== (slot.id ?? null)) return;
+            const intent = this.intent(slot.owner, slot.key);
+            if (!intent || intent.digest !== slot.digest || !sameSharedSubagentWriter(JSON.parse(intent.writer), slot.writer)) return;
+            if (!absent(slot.writer)) return;
+            const row = slot.id === undefined ? undefined : this.row(slot.id);
+            if (slot.id !== undefined && (!row || row.slot !== slot.slot || row.owner !== slot.owner || row.key !== slot.key || row.outcome !== null)) return;
+            const child = row ? JSON.parse(row.data) as LaunchAttempt : undefined;
+            const pid = child?.writerPid ?? child?.pid;
+            const start = child?.sharedWriterStart ?? child?.sharedSpawnStart;
             // Bootstrap uses this same transaction lock and refuses a settled
             // attempt. A child that has yet to bootstrap cannot begin task code.
-            if (pid !== undefined && !absent({ ...writer, pid, start: start ?? "" })) return;
-            this.settle(id, writer, "outcome_unknown");
+            if (pid !== undefined && !absent({ ...slot.writer, pid, start: start ?? "" })) return;
+            verify();
+            if (this.currentInspection(this.context.now()) !== token) return;
+            if (row) this.settle(row.id, slot.writer, "outcome_unknown");
+            else this.free(slot.slot);
         });
     }
 }

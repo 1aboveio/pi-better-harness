@@ -6,9 +6,9 @@ import { acquireMutationStore } from "./mutation-store.ts";
 import { sharedDirectoryIdentity, type SharedBackground } from "./shared-background.ts";
 import { windowsExecutionOwnerStatus } from "./windows-native.ts";
 import type { EmbeddedSubagentRecipient } from "../../../harness-settings/runtime-profile.ts";
-import type { SharedSubagentLaunchJournal } from "../../../operation-coordinator/src/shared-subagent-launch.ts";
+import type { SharedSubagentLaunchJournal, SharedSubagentOwner } from "../../../operation-coordinator/src/shared-subagent-launch.ts";
 // @ts-expect-error Generated canonical coordinator implementation.
-import { sharedSubagentOwnerKey } from "./domain/coordinator/src/shared-subagent-launch.mjs";
+import { sameSharedSubagentWriter, sharedSubagentOwnerKey } from "./domain/coordinator/src/shared-subagent-launch.mjs";
 // @ts-expect-error Generated canonical Subagent process identity implementation.
 import { sharedProcessStartToken } from "./domain/subagents/process-identity.mjs";
 // @ts-expect-error Generated canonical Subagent storage paths.
@@ -18,7 +18,8 @@ import { sharedTaskWorkspaceRoot } from "./domain/session-store.mjs";
 export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease: number | undefined, sdkMain: string, ordinary: boolean) {
   const owner = { ...shared.owner, start: sharedProcessStartToken(process.pid) };
   if (!owner.start) throw new Error("coordination-compatibility: shared Subagent host identity unavailable");
-  const executionOwnerAbsent = (writer: typeof shared.owner) => {
+  const executionOwnerAbsent = (writer: SharedSubagentOwner) => {
+    if (!Number.isSafeInteger(writer.pid) || writer.pid <= 0) return false;
     if (process.platform === "win32") return windowsExecutionOwnerStatus(writer.pid, writer.start) === "absent";
     try { process.kill(writer.pid, 0); }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
@@ -71,7 +72,7 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
   };
   // Only the native recipient can see this branch. Never open general-purpose
   // snapshot access to the shared namespace for an Embedded client.
-  function publishActivity(current: EmbeddedSubagentRecipient, active: ReturnType<SharedSubagentLaunchJournal["active"]>) {
+  function publishActivity(current: EmbeddedSubagentRecipient, active: ReturnType<SharedSubagentLaunchJournal["activeForOwners"]>) {
     if (!current.activity) return;
     const visible = new Map<string, string>();
     for (const { owner, id } of active) {
@@ -87,54 +88,86 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
   function refreshActivity() {
     const current = recipient;
     if (!current?.activity) return;
-    publishActivity(current, recipientOwners(current).length ? journal.active() : []);
+    const owners = recipientOwners(current);
+    publishActivity(current, owners.length ? journal.activeForOwners(owners) : []);
   }
   let adapter: Promise<{ host: any; inScope<T>(fn: () => T): T }> | undefined;
   let closing: Promise<void> | undefined;
   let commands = 0;
   let retryAt = 0;
   let failure: unknown;
-  let maintenancePasses = 0;
-  let activeReads = 0;
-  const tick = () => {
-    const active = journal.active(); activeReads++;
-    if (active.length) {
-      verify(); maintenancePasses++;
-      const gone = new Map<string, boolean>();
-      const absent = (owner: typeof shared.owner) => {
-        const key = JSON.stringify(owner);
-        if (!gone.has(key)) gone.set(key, executionOwnerAbsent(owner));
-        return gone.get(key)!;
-      };
-      for (const { owner, key, writer, id } of active) {
-        if (writer.instance === shared.owner.instance && id && adapter) {
-          void adapter.then(({ host, inScope }) => inScope(() => host.maintainShared(id))).catch(() => {});
-        } else if (absent(writer)) journal.recover(owner, key, id, executionOwnerAbsent);
+  let localTimer: NodeJS.Timeout | undefined;
+  let closed = false;
+  const counters = { inspectionPolls: 0, claimAttempts: 0, claimWaitMs: 0, inspectionClaims: 0,
+    activeReads: 0, writerChecks: 0, safetyRechecks: 0, maintenancePasses: 0 };
+  const inspectShared = () => {
+    counters.inspectionPolls++;
+    if (!journal.inspectionDue()) return;
+    counters.claimAttempts++;
+    const started = performance.now();
+    let token;
+    try { token = journal.claimInspection(verify); }
+    finally { counters.claimWaitMs += performance.now() - started; }
+    if (!token) return;
+    counters.inspectionClaims++;
+    const active = journal.inspectionSlots(token);
+    if (!active) return;
+    counters.activeReads++;
+    const gone = new Map<string, boolean>();
+    for (const slot of active) {
+      const writer = slot.writer;
+      if (sameSharedSubagentWriter(writer, owner)) continue;
+      const key = JSON.stringify([writer.instance, writer.pid, writer.start]);
+      if (!gone.has(key)) {
+        counters.writerChecks++;
+        gone.set(key, executionOwnerAbsent(writer));
       }
+      if (gone.get(key)) journal.recoverInspectionSlot(token, slot, verify, candidate => {
+        counters.safetyRechecks++;
+        return executionOwnerAbsent(candidate);
+      });
     }
-    if (adapter && !commands && !active.some(entry => entry.writer.instance === shared.owner.instance)) {
-      const previous = adapter;
-      adapter = undefined;
-      closing = previous.then(({ host, inScope }) => inScope(() => host.close())).catch(error => { failure = error; })
-        .finally(() => { closing = undefined; });
-    }
-    const current = recipient;
-    if (current) {
-      const owners = recipientOwners(current);
-      publishActivity(current, active);
-      if (owners.length) {
-        current.reconcile((id, entry) => { verify(); journal.receiptNotification(id, owners, entry); });
-        for (const { id, label, outcome } of journal.pendingNotifications(owners)) {
-          current.enqueue({ id, label, status: outcome, claim() {
-            verify();
-            return journal.claimNotification(id, recipientOwners(current));
-          } });
-        }
-      }
-    }
-    return Boolean(active.length || commands);
   };
+  function scheduleLocal() {
+    if (!closed && !localTimer && (adapter || commands)) localTimer = setTimeout(maintainLocal, 500).unref();
+  }
+  function maintainLocal() {
+    localTimer = undefined;
+    counters.maintenancePasses++;
+    try {
+      const previous = adapter;
+      if (!previous) return;
+      verify();
+      const owned = journal.ownedSlots(owner);
+      if (!commands && !owned.length) {
+        adapter = undefined;
+        closing = previous.then(({ host, inScope }) => inScope(() => host.close())).catch(error => { failure = error; })
+          .finally(() => { closing = undefined; });
+        return;
+      }
+      for (const id of owned) if (id) {
+        void previous.then(({ host, inScope }) => inScope(() => host.maintainShared(id))).catch(() => {});
+      }
+    } catch { /* failed ownership reads leave the adapter available for retry */ }
+    finally { scheduleLocal(); }
+  }
+  function pollRecipient() {
+    const current = recipient;
+    if (!current) return;
+    const owners = recipientOwners(current);
+    if (current.activity) publishActivity(current, owners.length ? journal.activeForOwners(owners) : []);
+    if (owners.length) {
+      current.reconcile((id, entry) => { verify(); journal.receiptNotification(id, owners, entry); });
+      for (const { id, label, outcome } of journal.pendingNotifications(owners)) {
+        current.enqueue({ id, label, status: outcome, claim() {
+          verify();
+          return journal.claimNotification(id, recipientOwners(current));
+        } });
+      }
+    }
+  }
   async function openAdapter() {
+    scheduleLocal();
     if (closing) await closing;
     if (Date.now() < retryAt) throw failure;
     return adapter ??= (async () => {
@@ -158,7 +191,8 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
     });
   }
   return {
-    tick,
+    inspectShared,
+    pollRecipient,
     async supervision(): ReturnType<import("./supervisor-investigation.ts").InvestigationSources["launch"]> {
       commands++;
       const { host, inScope } = await openAdapter().catch(error => { commands--; throw error; });
@@ -196,8 +230,10 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
       } finally { commands--; }
     },
     status: () => failure === undefined ? { state: adapter ? "active" : "prepared" } : { state: "failed", reason: String(failure) },
-    metrics: () => ({ maintenancePasses, activeReads }),
+    metrics: () => ({ ...counters }),
     async close() {
+      closed = true;
+      clearTimeout(localTimer);
       recipient = undefined;
       await closing;
       const opened = await adapter?.catch(() => undefined);

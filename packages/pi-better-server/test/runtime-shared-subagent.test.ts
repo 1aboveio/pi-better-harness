@@ -72,24 +72,24 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const advancedFile = join(directory, "advanced.jsonl");
   copyFileSync(sessionFile, advancedFile);
   SessionManager.open(advancedFile).appendMessage({ role: "user", content: "Continue on the same branch", timestamp: Date.now() });
-  async function until<T>(label: string, lookup: () => T | undefined): Promise<T> {
+  async function until<T>(label: string, lookup: () => T | undefined | Promise<T | undefined>): Promise<T> {
     const deadline = Date.now() + 8500;
     while (Date.now() < deadline) {
-      const value = lookup();
+      const value = await lookup();
       if (value !== undefined) return value;
       await delay(25);
     }
     throw new Error(`${label}. See ${directory}`);
   }
-  function foreground(name: string, currentSession = sessionFile) {
+  function foreground(name: string, currentSession: string | null = sessionFile) {
     const log = openSync(join(directory, `${name}.log`), "w", 0o600);
     const file = (suffix: string) => join(directory, `${name}.${suffix}.json`);
     let sequence = 0;
-    const args = ["--mode", "rpc", "--session", currentSession, "--no-extensions"];
+    const args = ["--mode", "rpc", ...(currentSession ? ["--session", currentSession] : ["--no-session"]), "--no-extensions"];
     if (installedPi || sdkHost) args.push("-e", probe);
     const child = spawn(installedPi ?? process.execPath, installedPi ? args : ["--import", import.meta.resolve("tsx"), sourceCli, ...args], {
       cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory,
-        PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name,
+        PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name, SHARED_SUBAGENT_ORDINARY: "1",
         ...(alternatePi && { PI_PACKAGE_DIR: alternatePi }),
         ...(sdkHost && { SHARED_SUBAGENT_SDK_HOST: sdkHost }),
         ...(installedPi && { SHARED_SUBAGENT_INSTALLED: "1" }) },
@@ -115,6 +115,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
       throw new Error(`${error.message}\nLast startup phases: ${phase}\n${readFileSync(join(directory, `${name}.log`), "utf8").slice(-2000)}`, { cause: error });
     });
     return { process: child, exit, ready: result("ready"), send,
+      resume() { writeFileSync(file("resume"), ""); return result("resumed"); },
       async call(command: object) { return result(`reply-${send(command)}`); } };
   }
   const first = foreground("first"), second = foreground("second");
@@ -150,6 +151,8 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const control = (tool: string, id: string) => ({ tool, key: tool, params: { id } });
 
   const held = "held-shared-worker";
+  assert.deepEqual(await first.call({ tool: "attach" }), { attached: true });
+  assert.deepEqual(await second.call({ tool: "attach" }), { attached: true });
   const digest = createHash("sha256").update(held).digest("hex");
   writeFileSync(join(directory, `control-${digest}.json`), JSON.stringify({ holdForForegroundExit: true }));
   const raced = await Promise.all([first.call(launch("race", held)), second.call(launch("race", held))]);
@@ -159,7 +162,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   if (duplicate) assert.equal(duplicate.details?.status, "outcome_unknown", JSON.stringify(duplicate));
   for (const host of [first, second]) assert.equal((await host.call(launch("race", held))).details?.runId, id);
   const workerLog = join(a.root, "subagents", "runs", id, "output.log");
-  await until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined).catch(error => {
+  const workerReady = until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined).catch(error => {
     const row = operation(id);
     const attempt = row?.data ? JSON.parse(String(row.data)) : undefined;
     const status = { id, bootstrapped: attempt?.bootstrapped, writerPid: attempt?.writerPid, sdkMain: attempt?.sdkMain,
@@ -167,6 +170,9 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const log = existsSync(workerLog) ? readFileSync(workerLog, "utf8").slice(-3000) : "Worker log not created";
     throw new Error(`${error.message}\nWorker status: ${JSON.stringify(status)}\n${log}`, { cause: error });
   });
+  const unrelated = [foreground("unrelated-a", null), foreground("unrelated-b", null)];
+  children.push(...unrelated);
+  const [, unrelatedSessions] = await Promise.all([workerReady, Promise.all(unrelated.map(host => host.ready))]);
   const attempt = JSON.parse(String(operation(id)?.data));
   assert.equal(attempt.bootstrapped, true);
   workerPids.add(attempt.writerPid);
@@ -175,6 +181,52 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     { id, status: "running", outcome: null, verified: true });
   const observer = attempt.capacityOwner.pid === a.pid ? second : first;
   const owner = observer === second ? first : second;
+  const ownerName = owner === first ? "first" : "second";
+  assert.equal(read(join(directory, `${ownerName}.activity.json`))[0].id, id);
+  assert.deepEqual(await owner.call({ tool: "detach" }), { detached: true });
+  assert.equal(new Set([a.sessionId, ...unrelatedSessions.map(hello => hello.sessionId)]).size, 3);
+  for (const hello of unrelatedSessions) assert.equal(hello.root, a.root);
+  const writerPid = owner.process.pid!;
+  await Promise.all(unrelated.map(async host => {
+    assert.deepEqual(await host.call({ tool: "measure-writer", pid: writerPid }), { measuredPid: writerPid });
+  }));
+  // Include a second slot for the exact same live writer to exercise per-round deduplication.
+  const journal = coordinator.sharedSubagentLaunchJournal();
+  const sharedWriter = journal.lookup(id)!.writer;
+  const reservation = "probe-budget-reservation";
+  journal.accept(reservation, reservation, reservation, sharedWriter);
+  assert.equal(journal.reserve(reservation, reservation, sharedWriter, 1), true);
+  const sample = () => Promise.all(unrelated.map(host => host.call({ tool: "metrics", sessions: 0 })));
+  const suspended = [owner, observer];
+  try {
+    await Promise.all(suspended.map(async host => {
+      assert.deepEqual(await host.call({ tool: "suspend" }), { suspending: true });
+    }));
+    const before = await sample();
+    const rounds = await until("shared live inspection among polling peers", async () => {
+      const after = await sample();
+      if (after.some((current, index) => current.inspectionPolls <= before[index].inspectionPolls)
+          || !after.some((current, index) => current.activeReads > before[index].activeReads)) return;
+      return after.map((current, index) => Object.fromEntries(
+        ["activeReads", "writerChecks", "presenceChecks", "safetyRechecks"].map(name => [name, current[name] - before[index][name]])));
+    });
+    for (const round of rounds) {
+      assert.equal(round.writerChecks, round.activeReads, "one writer check per claimed inspection round");
+      assert.equal(round.presenceChecks, round.activeReads, "one real foreign PID probe per claimed inspection round");
+      assert.equal(round.safetyRechecks, 0, "a live writer requires no recovery safety rechecks");
+    }
+    assert.equal(operation(id)?.outcome, null);
+    assert.equal(count(), 2);
+    saveReport("live-writer-probe-budget", { normalInspections: rounds });
+    t.diagnostic(JSON.stringify({ unrelatedForegrounds: unrelatedSessions.length, normalInspections: rounds }));
+  } finally {
+    journal.release(reservation, reservation, sharedWriter);
+    await Promise.all(suspended.map(async host => {
+      assert.deepEqual(await host.resume(), { resumed: true });
+    }));
+  }
+  for (const host of unrelated) { host.send({ tool: "quit" }); host.process.stdin!.end(); }
+  assert.deepEqual(await Promise.all(unrelated.map(host => host.exit)), [{ code: 0, signal: null }, { code: 0, signal: null }]);
   const bgMarker = join(directory, "background-pids");
   const backgroundLaunch = (key: string) => ({ key, tool: "bg_task_spawn", params: {
     shell: false, callback: false, timeout_seconds: 40, argv: [process.execPath, "-e", `const fs=require('node:fs');
@@ -193,8 +245,9 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   saveReport("both-tasks-active", { subagent: { id, ownerPid: attempt.capacityOwner.pid, workerPid: attempt.writerPid, sdkMain: attempt.sdkMain },
     background: { id: backgroundId, operationId, ownerPid: writer.pid } });
   const advanced = foreground("advanced", advancedFile);
-  children.push(advanced);
-  const advancedHello = await advanced.ready;
+  const foreign = foreground("foreign", foreignFile);
+  children.push(advanced, foreign);
+  const [advancedHello, foreignHello] = await Promise.all([advanced.ready, foreign.ready]);
   assert.equal(advancedHello.sessionId, a.sessionId);
   assert.notEqual(advancedHello.branchId, a.branchId);
   const list = { tool: "subagent_list", key: "list", params: {} };
@@ -202,9 +255,6 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal((await advanced.call(control("subagent_result", id))).verified, true);
   advanced.send({ tool: "quit" }); advanced.process.stdin!.end();
   assert.deepEqual(await advanced.exit, { code: 0, signal: null });
-  const foreign = foreground("foreign", foreignFile);
-  children.push(foreign);
-  const foreignHello = await foreign.ready;
   assert.equal(foreignHello.sessionId, a.sessionId);
   assert.notEqual(foreignHello.branchId, a.branchId);
   assert.deepEqual(await foreign.call(list), []);
@@ -257,6 +307,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   for (let index = 0; index < 30; index++) bg.finish("capacity", String(index), { fixture: true }, writer);
   assert.equal(count(), 2);
   const controller = updated ?? observer;
+  // The remote stop must reach the writer after its native recipient detaches.
   assert.equal((await controller.call(control("subagent_stop", id))).status, "requested");
   await until("coordinator terminal stop", () => operation(id)?.outcome === "killed" ? true : undefined);
   workerPids.delete(attempt.writerPid);
@@ -285,7 +336,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const contendedSlot = slotForAttempt.get(contendedId)?.slot;
   assert.ok(contendedSlot);
   const ownerLog = join(directory, owner === first ? "first.log" : "second.log");
-  const lock = new DatabaseSync(path);
+  const lock = new DatabaseSync(path, { timeout: 1000 });
   try {
     lock.exec("BEGIN IMMEDIATE");
     writeFileSync(join(directory, `release-${contendedDigest}`), "");
@@ -315,6 +366,13 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   owner.process.kill("SIGKILL");
   assert.deepEqual(await owner.exit, { code: null, signal: "SIGKILL" });
   assert.equal(count(), 1);
+  const inspectors = [observer, ...(updated ? [updated] : [])];
+  const rechecks = async () => (await Promise.all(inspectors.map(host => host.call({ tool: "metrics", sessions: 0 }))))
+    .reduce((total, metrics) => total + metrics.safetyRechecks, 0);
+  const beforeOrphanInspection = await rechecks();
+  await until("orphan kept after checking its live child", async () => await rechecks() >= beforeOrphanInspection + 2 ? true : undefined);
+  assert.equal(operation(exitedId)?.outcome, null);
+  assert.equal(count(), 1);
   writeFileSync(join(directory, `release-${ownerExitDigest}`), "");
   await until("dead owner work settled without replay", () => operation(exitedId)?.outcome === "outcome_unknown" ? true : undefined);
   workerPids.delete(orphan.writerPid);
@@ -327,15 +385,20 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 3);
   assert.equal(existsSync(join(agent, "operation-coordinator.sqlite")), false);
   const metrics = async (sessions: number) => observer.call({ tool: "metrics", sessions });
+  await until("idle launch adapter released", async () =>
+    (await observer.call({ tool: "subagent-state" })).state === "prepared" ? true : undefined);
   const maintenanceReads = [];
   for (const sessions of [1, 16]) {
     const before = await metrics(sessions);
     await delay(1100);
     const after = await metrics(sessions);
-    const reads = after.activeReads - before.activeReads;
-    assert.ok(reads >= 1 && reads <= 2, JSON.stringify({ sessions, reads }));
-    maintenanceReads.push({ sessions, reads });
-    t.diagnostic(JSON.stringify({ sessions, reads }));
+    const polls = after.inspectionPolls - before.inspectionPolls;
+    assert.ok(polls >= 1 && polls <= 2, JSON.stringify({ sessions, polls }));
+    for (const metric of ["activeReads", "claimAttempts", "inspectionClaims", "writerChecks", "safetyRechecks", "maintenancePasses"]) {
+      assert.equal(after[metric], before[metric], `${metric} must stay idle with ${sessions} subscriptions`);
+    }
+    maintenanceReads.push({ sessions, polls, globalReads: 0, claims: 0 });
+    t.diagnostic(JSON.stringify(maintenanceReads.at(-1)));
   }
   observer.send({ tool: "quit" });
   observer.process.stdin!.end();
