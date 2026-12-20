@@ -81,11 +81,11 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     }
     throw new Error(`${label}. See ${directory}`);
   }
-  function foreground(name: string, currentSession = sessionFile) {
+  function foreground(name: string, currentSession: string | null = sessionFile) {
     const log = openSync(join(directory, `${name}.log`), "w", 0o600);
     const file = (suffix: string) => join(directory, `${name}.${suffix}.json`);
     let sequence = 0;
-    const args = ["--mode", "rpc", "--session", currentSession, "--no-extensions"];
+    const args = ["--mode", "rpc", ...(currentSession ? ["--session", currentSession] : ["--no-session"]), "--no-extensions"];
     if (installedPi || sdkHost) args.push("-e", probe);
     const child = spawn(installedPi ?? process.execPath, installedPi ? args : ["--import", import.meta.resolve("tsx"), sourceCli, ...args], {
       cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory,
@@ -180,6 +180,50 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const ownerName = owner === first ? "first" : "second";
   assert.equal(read(join(directory, `${ownerName}.activity.json`))[0].id, id);
   assert.deepEqual(await owner.call({ tool: "detach" }), { detached: true });
+  const unrelated = [foreground("unrelated-a", null), foreground("unrelated-b", null)];
+  children.push(...unrelated);
+  const unrelatedSessions = await Promise.all(unrelated.map(host => host.ready));
+  assert.equal(new Set([a.sessionId, ...unrelatedSessions.map(hello => hello.sessionId)]).size, 3);
+  for (const hello of unrelatedSessions) assert.equal(hello.root, a.root);
+  const writerPid = owner.process.pid!;
+  await Promise.all(unrelated.map(async host => {
+    assert.deepEqual(await host.call({ tool: "measure-writer", pid: writerPid }), { measuredPid: writerPid });
+  }));
+  // Include a second slot for the exact same live writer to exercise per-round deduplication.
+  const journal = coordinator.sharedSubagentLaunchJournal();
+  const sharedWriter = journal.lookup(id)!.writer;
+  const reservation = "probe-budget-reservation";
+  journal.accept(reservation, reservation, reservation, sharedWriter);
+  assert.equal(journal.reserve(reservation, reservation, sharedWriter, 1), true);
+  const sample = () => Promise.all(unrelated.map(host => host.call({ tool: "metrics", sessions: 0 })));
+  const suspended = [owner, observer];
+  try {
+    await Promise.all(suspended.map(async host => {
+      assert.deepEqual(await host.call({ tool: "suspend" }), { suspending: true });
+    }));
+    const before = await sample();
+    const rounds = await until("shared live inspection among polling peers", async () => {
+      const after = await sample();
+      if (after.some((current, index) => current.inspectionPolls <= before[index].inspectionPolls)
+          || !after.some((current, index) => current.activeReads > before[index].activeReads)) return;
+      return after.map((current, index) => Object.fromEntries(
+        ["activeReads", "writerChecks", "presenceChecks", "safetyRechecks"].map(name => [name, current[name] - before[index][name]])));
+    });
+    for (const round of rounds) {
+      assert.equal(round.writerChecks, round.activeReads, "one writer check per claimed inspection round");
+      assert.equal(round.presenceChecks, round.activeReads, "one real foreign PID probe per claimed inspection round");
+      assert.equal(round.safetyRechecks, 0, "a live writer requires no recovery safety rechecks");
+    }
+    assert.equal(operation(id)?.outcome, null);
+    assert.equal(count(), 2);
+    saveReport("live-writer-probe-budget", { normalInspections: rounds });
+    t.diagnostic(JSON.stringify({ unrelatedForegrounds: unrelatedSessions.length, normalInspections: rounds }));
+  } finally {
+    for (const host of suspended) host.process.kill("SIGCONT");
+    journal.release(reservation, reservation, sharedWriter);
+  }
+  for (const host of unrelated) { host.send({ tool: "quit" }); host.process.stdin!.end(); }
+  assert.deepEqual(await Promise.all(unrelated.map(host => host.exit)), [{ code: 0, signal: null }, { code: 0, signal: null }]);
   const bgMarker = join(directory, "background-pids");
   const backgroundLaunch = (key: string) => ({ key, tool: "bg_task_spawn", params: {
     shell: false, callback: false, timeout_seconds: 40, argv: [process.execPath, "-e", `const fs=require('node:fs');

@@ -25,6 +25,9 @@ export default function (pi: ExtensionAPI) {
     };
     const subscriptions: Array<ReturnType<NonNullable<typeof host>["connect"]>> = [];
     let detachRecipient: (() => void) | undefined;
+    const originalKill = process.kill;
+    let measuredPid: number | undefined;
+    let presenceChecks = 0;
     try {
       phase("sessionStart");
       const harness = process.env.SHARED_SUBAGENT_INSTALLED === "1"
@@ -64,14 +67,28 @@ export default function (pi: ExtensionAPI) {
         while (!existsSync(command)) await delay(10);
         const request = JSON.parse(readFileSync(command, "utf8"));
         if (request.tool === "quit") break;
+        if (request.tool === "suspend") {
+          publish(`reply-${sequence}`, JSON.stringify({ suspending: true }));
+          // Pause the writer between commands, outside any SQLite transaction.
+          process.kill(process.pid, "SIGSTOP");
+          continue;
+        }
         let result;
         try {
-          if (request.tool === "metrics") {
+          if (request.tool === "measure-writer") {
+            measuredPid = request.pid;
+            presenceChecks = 0;
+            process.kill = (pid, signal) => {
+              if (pid === measuredPid && signal === 0) presenceChecks++;
+              return originalKill(pid, signal);
+            };
+            result = { measuredPid };
+          } else if (request.tool === "metrics") {
             for (let index = subscriptions.length; index < request.sessions; index++) {
               const client = host!.connect(); subscriptions.push(client);
               await client.subscribe({ background: true, cwd: ctx.cwd, sessionId: `unrelated-${index}` });
             }
-            result = await host!.client.request("runtime_subagent_metrics");
+            result = { ...await host!.client.request("runtime_subagent_metrics"), ...(measuredPid !== undefined && { presenceChecks }) };
           } else if (request.tool === "subagent-state") result = host!.capabilityActivity().subagents;
           else if (request.tool === "attach") {
             detachRecipient?.();
@@ -99,6 +116,7 @@ export default function (pi: ExtensionAPI) {
       }
     } catch (error) { publish("failure", String((error as Error).stack)); }
     finally {
+      process.kill = originalKill;
       detachRecipient?.();
       subscriptions.forEach(client => client.close());
       await host?.stop();
