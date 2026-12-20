@@ -68,7 +68,10 @@ export async function openEmbeddedPreflight(options: Options) {
     lastRecord = key;
     if (selected?.commit !== candidate.commit) prompt?.abort();
     selected = candidate;
-    if (candidate.buildId === options.servingBuild()) return update("current", candidate);
+    if (candidate.buildId === options.servingBuild()) {
+      if (observation.status === "switched" && observation.installedBuild === candidate.buildId) return;
+      return update("current", candidate);
+    }
     const risks = risksFor(candidate);
     const required = !fresh && checked?.commit === candidate.commit ? checked.required : await local(candidate);
     checked = { commit: candidate.commit, required };
@@ -189,8 +192,9 @@ export async function openEmbeddedPreflight(options: Options) {
       } catch { /* Retain the serving generation if the target cannot be verified. */ }
     },
     candidate: () => selected,
-    reportOutcome(candidate: Candidate, status: "deferred" | "switched" | "blocked") {
-      if (selected?.commit === candidate.commit) update(status, selected, observation.required, observation.risks);
+    reportOutcome(candidate: Candidate, status: "deferred" | "switched" | "blocked" | "restart-required") {
+      if (selected?.commit === candidate.commit && observation.installedBuild === candidate.buildId)
+        update(status, selected, observation.required, observation.risks);
     },
     close() {
       if (closed) return;

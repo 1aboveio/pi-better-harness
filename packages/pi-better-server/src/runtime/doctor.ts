@@ -323,7 +323,7 @@ export async function collectDoctorReport(options: Options, operations: Operatio
       current: "This foreground is serving the installed build.",
       "install-unverified": "The installed candidate could not be verified. Complete the update or reinstall the matching packages.",
       checking: "This foreground is checking the installed build.",
-      blocked: "Required preflight evidence did not pass in this foreground.",
+      blocked: "This foreground could not verify or complete the handoff. The previous runtime remains serving.",
       "awaiting-answer": "The current runtime remains serving while the shared review awaits an answer.",
       declined: "The shared review declined this candidate. The current runtime remains serving.",
       unanswered: "The shared review closed without an answer. The current runtime remains serving.",

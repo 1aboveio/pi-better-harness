@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,9 +9,11 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
+import { startInstalledSsh } from "./support/installed-embedded-ssh.mjs";
 import { assertOwnedProcessesGone, attestInstalledPackages, embeddedFailureKind, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun, windowsProcessSampler, writeEmbeddedDiagnostic } from "./support/installed-embedded-stages.mjs";
 
 const [pi, root, mode] = process.argv.slice(2);
+const live = mode === "live-embedded";
 const windows = mode === "windows-embedded";
 const protectedPipe = windows && process.env.PI_EMBEDDED_PROTECTED_PIPE === "1";
 if (protectedPipe) writeEmbeddedDiagnostic("driver", "startup", "progress");
@@ -40,6 +42,7 @@ const startPi = (args, options) => windows
   : spawn(pi, args, options);
 const hosts = [];
 const posixWorkers = new Set();
+let liveSsh;
 const ownedProcesses = ownedProcessLedger();
 const processSampler = windows ? windowsProcessSampler() : undefined;
 let initialWindowsPipes;
@@ -257,13 +260,24 @@ function foreground(label, session, extraEnv = {}) {
   return host;
 }
 
-async function doctor(host, expectedPackage, executionOwnerPid) {
+async function doctorReport(host) {
   const after = host.events.length;
   await host.rpc("prompt", { message: "/harness-doctor" });
   const result = await host.find(event => event.type === "extension_ui_request" && event.method === "notify" &&
     event.message?.includes("Runtime Doctor"), after);
-  const row = result.message.split("\n").find(line => line.includes("execution.embedded (embedded-shared)"));
-  assert.ok(row, result.message);
+  return result.message.split("\n");
+}
+
+async function fixtureHandoff(host, action) {
+  const after = host.events.length;
+  await host.rpc("prompt", { message: `/fixture-handoff ${action}` });
+  await host.find(event => event.type === "extension_ui_request" && event.message === `Fixture handoff ${action}`, after);
+}
+
+async function doctor(host, expectedPackage, executionOwnerPid) {
+  const lines = await doctorReport(host);
+  const row = lines.find(line => line.includes("execution.embedded (embedded-shared)"));
+  assert.ok(row, lines.join("\n"));
   assert.match(row, new RegExp(`pid=${host.child.pid}\\b`));
   assert.match(row, /\bprotocol=2\b/);
   assert.match(row, /\bstorageSchema=4\b/);
@@ -273,7 +287,7 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
   assert.equal(row.match(/\bserverVersion=(\S+)/)?.[1], expectedVersion);
   assert.equal(row.match(/\bserverIdentity=(\S+)/)?.[1], expectedIdentity);
   if (executionOwnerPid) {
-    const owners = result.message.split("\n").find(line => line.includes("execution.embedded.owners"));
+    const owners = lines.find(line => line.includes("execution.embedded.owners"));
     assert.match(owners ?? "", new RegExp(`owners=${executionOwnerPid}/[a-f0-9-]{36}/verified`));
   }
   return row;
@@ -584,7 +598,233 @@ async function legacyResume(config, coordinatorPath) {
   }
 }
 
+async function liveAcceptance() {
+  const active = process.env.PI_TEST_LIVE_EMBEDDED_ACTIVE;
+  installed(artifacts.candidate);
+  const a = foreground("live-A1");
+  const b = foreground("live-A2");
+  const legacy = foreground("live-legacy");
+  const windows = [a, b];
+  const sessions = await Promise.all(windows.map(host => host.rpc("get_state")));
+  const initial = await Promise.all(windows.map(host => doctor(host, artifacts.candidate)));
+  await doctor(legacy, artifacts.candidate);
+  await fixtureHandoff(legacy, "legacy");
+  report.live = { initial, sessions: sessions.map(session => session.sessionFile), pids: windows.map(host => host.child.pid) };
+  const instance = row => row.match(/\binstanceId=([a-f0-9-]{36})\b/)[1];
+  const marker = join(root, "live-original.executions");
+  const coordinator = join(agent, "embedded-shared-background-v1", "shared-background.sqlite");
+  const db = new DatabaseSync(coordinator, { readOnly: true });
+  const attempt = id => db.prepare(`SELECT a.data, a.outcome, i.writer FROM shared_subagent_attempts_v1 a
+    JOIN shared_subagent_intents_v1 i USING(owner,key) WHERE a.id=?`).get(id);
+  const executionOwner = task => {
+    const row = db.prepare("SELECT value FROM coordinator_state WHERE key=?").get(`shared-background-operation-v1:${task.operationId}`);
+    return row && JSON.parse(row.value);
+  };
+  const contents = async (host, tool, params) => {
+    const result = await host.tool(tool, params);
+    assert.equal(result.isError, false, JSON.stringify(result));
+    return result.result.content[0].text;
+  };
+  const callbacks = (event, recipient = sessions[0]) => readFileSync(recipient.sessionFile, "utf8").trimEnd().split("\n").map(JSON.parse)
+    .filter(entry => entry.details?.completionEventIds?.includes(event));
+  const packageCommand = (label, args = ["update", "--extensions", "--no-approve"]) => {
+    const log = join(root, `${label}.log`);
+    const child = startPi(args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", bytes => appendFileSync(log, bytes));
+    const exit = opened(child);
+    const stop = () => {
+      try { process.kill(-child.pid, "SIGKILL"); }
+      catch (error) { if (error.code !== "ESRCH") throw error; }
+    };
+    const finish = async () => {
+      const timer = setTimeout(stop, 25000);
+      try { assert.deepEqual(await exit, { code: 0, signal: null }, log); }
+      finally { clearTimeout(timer); }
+    };
+    return { exit, stop, finish };
+  };
+  report.live.upgradeObserved = {};
+  const expectOutcome = (host, outcome) => until(`No ${outcome} Doctor outcome in ${host.log}`, async () => {
+    const lines = await doctorReport(host);
+    report.live.upgradeObserved[host.child.pid] = lines.filter(line => line.includes("execution.embedded.upgrade"));
+    return lines.find(line => line.includes(`execution.embedded.upgrade (${outcome})`));
+  });
+  let original, originalLog, run, originalWorker, sshConnection;
+  const workerPrompt = "Live handoff worker awaiting its original response";
+  try {
+    if (process.env.PI_TEST_LIVE_EMBEDDED_SSH === "1") {
+      setStage("live-original-ssh");
+      liveSsh = await startInstalledSsh(root, env, until);
+      sshConnection = await liveSsh.connection(a, false);
+      assert.equal(liveSsh.authentications(), 1);
+    }
+    if (active) {
+      setStage("live-original-background");
+      const launchResult = await launch(a, marker, true);
+      assert.equal(launchResult.isError, false, JSON.stringify(launchResult));
+      original = launchResult.result.details;
+      assert.equal(original.executionMode, "embedded");
+      assert.equal(executionOwner(original)?.instance, instance(initial[0]));
+      await until("Original Background payload did not start", () => existsSync(marker));
+      originalLog = await contents(a, "bg_task_log", { id: original.id });
+      assert.match(originalLog, /embedded-proof/);
+      report.live.originalBackground = { id: original.id, owner: executionOwner(original), log: originalLog };
+    }
+    if (active === "all") {
+      setStage("live-original-subagent");
+      const key = createHash("sha256").update(workerPrompt).digest("hex");
+      writeFileSync(join(root, `control-${key}.json`), JSON.stringify({ releaseFromFixture: true, answer: "original worker finished once" }));
+      const launched = await a.tool("subagent_spawn", { ...workerParams, prompt: workerPrompt });
+      assert.equal(launched.isError, false, JSON.stringify(launched));
+      run = launched.result.details.runId;
+      assert.equal(launched.result.details.executionMode, "embedded");
+      await until("Original Subagent did not reach the model", () => offline.gate(workerPrompt)?.state === "waiting");
+      originalWorker = await until("Original Subagent did not bootstrap", () => {
+        const worker = JSON.parse(attempt(run).data);
+        return worker.bootstrapped && worker;
+      });
+      posixWorkers.add(originalWorker.writerPid);
+      assert.equal(JSON.parse(attempt(run).writer).instance, instance(initial[0]));
+      report.live.originalSubagent = { id: run, workerPid: originalWorker.writerPid, workerStart: originalWorker.sharedWriterStart };
+      saveReport();
+    }    await fixtureHandoff(b, "hold");
+    setStage("live-installed-update");
+    writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+    await packageCommand("embedded-update").finish();
+    installed(artifacts.next);
+    setStage("live-adoption");
+    const [firstSwitch, deferred, restart] = await Promise.all([
+      expectOutcome(a, "switched"), expectOutcome(b, "deferred"), expectOutcome(legacy, "restart-required"),
+    ]);
+    assert.equal(await doctor(b, artifacts.candidate), initial[1]);
+    await doctor(legacy, artifacts.candidate);
+    await fixtureHandoff(b, "release");
+    const adoption = [firstSwitch, await expectOutcome(b, "switched")];
+    await close(legacy);
+    const restarted = foreground("live-restarted");
+    const afterRestart = await doctor(restarted, artifacts.next);
+    assert.notEqual(legacy.child.pid, restarted.child.pid);
+    report.live.deferred = deferred;
+    report.live.legacy = { restart, afterRestart };
+    await close(restarted);
+    const serving = await Promise.all(windows.map(host => doctor(host, artifacts.next)));
+    for (const [index, host] of windows.entries()) {
+      const row = adoption[index];
+      const installedBuild = row.match(/\binstalledBuild=([a-f0-9]{64})\b/)?.[1];
+      assert.ok(installedBuild, row);
+      assert.equal(row.match(/\bservingBuild=([a-f0-9]{64})\b/)?.[1], installedBuild);
+      assert.equal((await host.rpc("get_state")).sessionFile, sessions[index].sessionFile);
+      assert.equal(host.events.some(event => event.type === "extension_ui_request" && event.method === "confirm"), false);
+      const lifecycle = readFileSync(lifecyclePath, "utf8").trim().split("\n").map(JSON.parse).filter(event => event.pid === host.child.pid);
+      assert.deepEqual(lifecycle.map(event => event.phase), ["extension-loaded", "start"]);
+    }
+    report.live.adoption = adoption;
+    report.live.serving = serving;
+    if (liveSsh) {
+      setStage("live-ssh-continuity");
+      assert.equal(await liveSsh.connection(a, true), sshConnection);
+      assert.equal(liveSsh.authentications(), 1);
+      report.live.ssh = { sameConnection: true, authentications: 1 };
+    }
+    if (original) {
+      setStage("live-execution-and-delivery");
+      assert.equal(await contents(a, "bg_task_log", { id: original.id }), originalLog);
+      assert.equal(executionOwner(original)?.instance, instance(initial[0]));
+      const denied = await b.tool("bg_task_stop", { id: original.id });
+      assert.equal(denied.isError, true, JSON.stringify(denied));
+      assert.match(await contents(a, "bg_task_status", { id: original.id }), /running/);
+      const ownMarker = join(root, "live-new.executions");
+      const admitted = await launch(a, ownMarker, true);
+      assert.equal(admitted.isError, false, JSON.stringify(admitted));
+      const newTask = admitted.result.details;
+      assert.equal(executionOwner(newTask)?.instance, instance(serving[0]));
+      await until("Replacement Background payload did not start", () => existsSync(ownMarker));
+      await contents(a, "bg_task_stop", { id: original.id });
+      await contents(a, "bg_task_stop", { id: newTask.id });
+      for (const task of [original, newTask]) {
+        await until(`No completion delivered for ${task.id}`, () => callbacks(`background-terminal:${task.operationId}`).length);
+        assert.equal(callbacks(`background-terminal:${task.operationId}`).length, 1);
+        assert.equal(callbacks(`background-terminal:${task.operationId}`, sessions[1]).length, 0);
+      }
+      assert.equal(readFileSync(marker, "utf8"), "started\n");
+      assert.equal(readFileSync(ownMarker, "utf8"), "started\n");
+      report.live.backgroundAfter = { foreignStopDenied: true, originalStopped: original.id, replacementStopped: newTask.id, replacementOwner: instance(serving[0]) };
+    }
+    if (run) {
+      assert.equal(attempt(run).outcome, null);
+      assert.equal(JSON.parse(attempt(run).data).writerPid, originalWorker.writerPid);
+      const denied = await b.tool("subagent_stop", { id: run });
+      assert.equal(denied.isError, true, JSON.stringify(denied));
+      offline.release(workerPrompt);
+      await until("Original Subagent did not finish", () => attempt(run).outcome === "completed");
+      await until("Original Subagent completion was never delivered", () => callbacks(`shared-subagent:${run}`).length);
+      assert.equal(callbacks(`shared-subagent:${run}`).length, 1);
+      assert.equal(modelRequests.filter(request => request === workerPrompt).length, 1);
+      const nextPrompt = "New Subagent with the replacement host";
+      const admitted = await a.tool("subagent_spawn", { ...workerParams, prompt: nextPrompt, callback: false });
+      assert.equal(admitted.isError, false, JSON.stringify(admitted));
+      const newRun = admitted.result.details.runId;
+      await until("Replacement Subagent did not finish", () => attempt(newRun).outcome === "completed");
+      assert.equal(JSON.parse(attempt(newRun).writer).instance, instance(serving[0]));
+      report.live.subagentAfter = { original: run, originalPid: originalWorker.writerPid, foreignStopDenied: true, replacement: newRun, replacementOwner: instance(serving[0]) };
+    }
+    saveReport();
+    setStage("live-interrupted-update");
+    const hold = join(root, "hold-update-tarball");
+    const installedHarness = join(agent, "npm", "node_modules", "pi-better-harness", "package.json");
+    const lockedHarnessVersion = () => json(join(agent, "npm", "package-lock.json")).packages["node_modules/pi-better-harness"].version;
+    writeFileSync(join(root, "latest"), artifacts.interrupted["pi-better-harness"]);
+    writeFileSync(hold, "hold");
+    const interrupted = packageCommand("embedded-update-interrupted");
+    try {
+      await until("Interrupted Server dependency was never held", () => existsSync(join(root, "update-tarball-in-flight")));
+      await until("Interrupted Harness package never unpacked", () => {
+        try { return json(installedHarness).version === artifacts.interrupted["pi-better-harness"]; }
+        catch { return false; }
+      });
+      assert.equal(lockedHarnessVersion(), artifacts.next["pi-better-harness"]);
+      assert.equal(await doctor(a, artifacts.next), serving[0]);
+      const held = await launch(a, join(root, "live-during-interruption.executions"), false);
+      assert.equal(held.isError, false, JSON.stringify(held));
+      assert.equal(executionOwner(held.result.details)?.instance, instance(serving[0]));
+      report.live.interrupted = { unpacked: json(installedHarness).version, committed: lockedHarnessVersion(), admitted: held.result.details.id };
+    } finally {
+      interrupted.stop();
+      rmSync(hold, { force: true });
+      await interrupted.exit;
+    }
+    assert.equal((await interrupted.exit).signal, "SIGKILL");
+    setStage("live-update-retry");
+    const updateSettings = readFileSync(settings);
+    await packageCommand("embedded-reinstall", ["install", `npm:pi-better-harness@${artifacts.next["pi-better-harness"]}`, "--no-approve"]).finish();
+    installed(artifacts.next);
+    // An explicit pinned install changes Pi's saved source. Restore the fixture's
+    // unpinned source so the next ordinary update can discover the new version.
+    writeFileSync(settings, updateSettings);
+    for (const [index, host] of windows.entries()) assert.equal(await doctor(host, artifacts.next), serving[index]);
+    await packageCommand("embedded-update-retry").finish();
+    installed(artifacts.interrupted);
+    report.live.retry = await Promise.all(windows.map(host => until(`No retry adoption in ${host.log}`, async () => {
+      const lines = await doctorReport(host);
+      return lines.find(line => line.includes("execution.embedded (embedded-shared)") &&
+        line.includes(`serverVersion=${artifacts.interrupted["pi-better-server"]}`) && line.includes(`pid=${host.child.pid} `));
+    })));
+    saveReport();
+  } finally {
+    db.close();
+    try { await liveSsh?.stop(a); }
+    catch (error) {
+      report.cleanupFailure ??= { stage: "SSH client shutdown", error: String(error) };
+      process.exitCode = 1;
+    }
+    for (const file of [marker, join(root, "live-new.executions")]) {
+      if (existsSync(file)) writeFileSync(`${file}.release`, "");
+    }
+  }
+}
+
 async function runAcceptance() {
+  if (live) return liveAcceptance();
   const sdk = installedPiSdk(pi);
   report.sdk = sdk;
   installed(hostedCheck === "policy" ? artifacts.next : artifacts.candidate);
@@ -725,6 +965,9 @@ async function runAcceptance() {
   siblingSession.appendCustomEntry("fixture-subagent-sibling", {});
   // Advance the owner transcript across the anchor and let B load that branch.
   setStage("update-with-active-A");
+  // Keep this coexistence campaign's original shape. The live campaign exercises
+  // migration with both foregrounds already participating in handoff.
+  await fixtureHandoff(a, "legacy");
   if (!windows) {
     const beforeUpdate = await a.tool("bg_task_status", { id });
     assert.equal(beforeUpdate.isError, false, JSON.stringify(beforeUpdate));
@@ -1377,6 +1620,11 @@ async function cleanup() {
   await offline.close();
   report.exits = await Promise.all(hosts.map(host => host.exit));
   clearTimeout(timer);
+  try { await liveSsh?.close(); }
+  catch (error) {
+    report.cleanupFailure ??= { stage: "loopback SSH shutdown", error: String(error) };
+    process.exitCode = 1;
+  }
   if (windows && report.firstFailure && report.stage === "startup" && report.exits[0]) {
     writeSync(2, JSON.stringify({ check: "installed-embedded-startup", event: "exit", host: "embedded-A",
       pid: hosts[0].child.pid, code: report.exits[0].code, signal: report.exits[0].signal,

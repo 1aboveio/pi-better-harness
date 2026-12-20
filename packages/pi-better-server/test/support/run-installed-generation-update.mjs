@@ -7,7 +7,8 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const [parent, mode = "installed-entry"] = process.argv.slice(2);
-assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
+assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "live-embedded", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
+const live = mode === "live-embedded";
 const needsRollback = mode === "installed-entry" || mode === "all";
 const root = mkdtempSync(join(realpathSync(parent), "wave0-update-"));
 for (const name of ["agent", "home", "inputs", "pi", "project", "tmp"]) mkdirSync(join(root, name), { mode: 0o700 });
@@ -124,7 +125,7 @@ async function pack(stage, manifest) {
   await run("npm", ["pack", "--quiet", "--ignore-scripts", "--pack-destination", root], stage, { ...env, npm_config_cache: join(root, "pack-cache") });
   recordPackage(manifest, join(root, `${manifest.name}-${manifest.version}.tgz`));
 }
-const updatePlans = needsRollback ? [candidate, next, interrupted] : [candidate, next];
+const updatePlans = needsRollback || live ? [candidate, next, interrupted] : [candidate, next];
 function stagePackage(component, stage = join(root, `pack-${component}`)) {
   cpSync(packageDir(component), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
   return stage;
@@ -222,7 +223,9 @@ const registry = createServer((req, res) => {
 });
 await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
 try {
-  const updatesEnv = { ...env, COEXIST_REGISTRY: `http://127.0.0.1:${registry.address().port}` };
+  const updatesEnv = { ...env, COEXIST_REGISTRY: `http://127.0.0.1:${registry.address().port}`,
+    PI_TEST_LIVE_EMBEDDED_ACTIVE: process.env.PI_TEST_LIVE_EMBEDDED_ACTIVE,
+    PI_TEST_LIVE_EMBEDDED_SSH: process.env.PI_TEST_LIVE_EMBEDDED_SSH };
   async function install(directory, initial) {
     const npm = join(directory, "npm");
     mkdirSync(npm, { mode: 0o700 });
@@ -237,7 +240,7 @@ try {
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities, goalArchives }, null, 2));
   if (mode !== "shared-subagent") {
-    await install(agent, mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
+    await install(agent, live || mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
     writeFileSync(join(root, "latest"), candidate[name]);
   }
   if (needsRollback) {
@@ -245,10 +248,11 @@ try {
     await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
     assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
   }
-  if (mode === "embedded" || mode === "ordinary-subagent" || mode === "all") {
+  if (live || mode === "embedded" || mode === "ordinary-subagent" || mode === "all") {
     const driver = fileURLToPath(new URL("../installed-embedded.acceptance.mjs", import.meta.url));
     await run(process.execPath, [driver, pi, root, mode], workspace, updatesEnv, 180_000);
     assert.equal(json(join(root, "embedded.json")).stage, "done");
+    if (live) assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
   }
   if (mode === "shared-subagent" || mode === "all") {
     const sharedRoot = join(root, "shared-subagent");

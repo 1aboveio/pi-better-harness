@@ -5,6 +5,7 @@ import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
 import { embeddedEntry, isInstalledForegroundGeneration, resolveRetainedDependency, retainForegroundGeneration, type ForegroundGeneration } from "../runtime-generation/generation.ts";
 import { attachEmbeddedPreflight } from "../runtime-generation/foreground-preflight.ts";
+import { embeddedActivation } from "../runtime-generation/embedded-activation.ts";
 
 export default async function backgroundTasks(pi: ExtensionAPI) {
   const installed = fileURLToPath(new URL("../../", import.meta.url)).replace(/[/\\]$/, "");
@@ -12,6 +13,7 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
   const agent = getAgentDir();
   const profile = hosted ? undefined : foregroundProfile(agent);
   let generation: ForegroundGeneration | undefined;
+  const embeddedOptions = { sharedSubagents: profile?.modes.subagents.effectiveMode === "auto", ordinarySubagents: true };
   if (profile?.modes.backgroundTasks.effectiveMode === "auto" && isInstalledForegroundGeneration(agent, installed)) {
     let retentionFailure: unknown;
     try { generation = await retainForegroundGeneration(agent, installed); }
@@ -25,9 +27,8 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
           process.platform === "win32" ? {} : { code: "EMBEDDED_UNSUPPORTED" });
       }
       return module.startSharedEmbeddedBackground(profile.agentDir, {
+        ...embeddedOptions,
         generationLease: retained.leaseFd,
-        sharedSubagents: profile.modes.subagents.effectiveMode === "auto",
-        ordinarySubagents: true,
       });
     } });
     pi.on("session_shutdown", async (event, ctx) => {
@@ -37,5 +38,5 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
   const specifier = "pi-better-background-tasks/src/index.ts";
   const { default: activate } = await loadExtension(specifier, generation && resolveRetainedDependency(generation.root, specifier));
   activate(pi, { loadModule: (url: string) => import(url) });
-  if (profile && generation) attachEmbeddedPreflight(pi, profile, generation);
+  if (profile && generation) attachEmbeddedPreflight(pi, profile, generation, embeddedActivation(profile, generation, embeddedOptions));
 }
