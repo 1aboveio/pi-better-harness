@@ -11,6 +11,7 @@ import { foregroundProfile, type EmbeddedHandoffResult, type EmbeddedHost } from
 import { readAdmissionStartToken } from "../../pi-better-background-tasks/src/process-identity.ts";
 import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
 import { stageSharedEmbeddedBackground, startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
+import { SHARED_OBSERVATION_CAPABILITY, type ObservationWriter } from "../src/runtime/shared-observation.ts";
 import { requestHandoffBackground } from "./support/embedded-handoff-grant.ts";
 
 test("Embedded replacement admits new work and restores scoped reads while the old owner can still cancel", {
@@ -25,7 +26,7 @@ test("Embedded replacement admits new work and restores scoped reads while the o
   delete process.env.PI_SUBAGENT_DURABLE_DIR;
   const profile = foregroundProfile(agent, "backgroundTasks", { client: new URL(import.meta.url), async verifyState() {} });
   let busyHandoff: Promise<EmbeddedHandoffResult> | undefined;
-  const old = await startSharedEmbeddedBackground(agent, { onStage(stage) {
+  const old = await startSharedEmbeddedBackground(agent, { observationBuildId: "A", onStage(stage) {
     if (stage !== "accepted" || busyHandoff) return;
     busyHandoff = profile.handoffEmbedded({ generation: "B", async stage() {
       assert.fail("Busy handoff must defer before staging");
@@ -61,19 +62,52 @@ test("Embedded replacement admits new work and restores scoped reads while the o
     assert.match(JSON.stringify(before), /old runner/);
 
     let next!: Awaited<ReturnType<typeof stageSharedEmbeddedBackground>>;
-    const stage = async () => next = await stageSharedEmbeddedBackground(agent);
+    const stage = async () => next = await stageSharedEmbeddedBackground(agent, { observationBuildId: "B" });
     const failed = await profile.handoffEmbedded({ generation: "B", stage, revalidate: async () => false });
     assert.deepEqual(failed, { status: "blocked", cause: "candidate-unverified", reason: "Error: Embedded candidate verification is no longer current" });
     assert.equal(next.client.closed, true);
     assert.equal(profile.servingEmbedded()?.instanceId, old.instanceId);
     assert.equal(observer.snapshot.instanceId, old.instanceId);
 
+    type Host = Awaited<ReturnType<typeof startSharedEmbeddedBackground>>;
+    const writer = (host: Host, buildId: string): ObservationWriter => ({ instanceId: host.instanceId, buildId,
+      role: "serving", coordination: host.coordinationStatus()!, sources: { background: "fenced" },
+      schedules: ["background"], observationCapabilities: [SHARED_OBSERVATION_CAPABILITY] });
+    let writers = [writer(old, "A")];
+    const seen: string[] = [];
+    let observeStarted!: () => void;
+    let finishObservation!: () => void;
+    const observing = new Promise<void>(resolve => { observeStarted = resolve; });
+    const resume = new Promise<void>(resolve => { finishObservation = resolve; });
+    const register = (host: Host, block = false) => host.observation!.register({
+      id: "background", coverage: () => ({ status: "verified", writers }),
+      due: () => { seen.push(`due:${host.instanceId}`); return { revision: 1, items: [{ id: first.id }] }; },
+      revision: () => 1,
+      async observe() { if (block) { observeStarted(); await resume; } return first.id; },
+      commit: () => true,
+      committed: () => { seen.push(`commit:${host.instanceId}`); },
+    });
+    register(old, true);
+    const oldBatch = old.observation!.run();
+    await observing;
     const switched = await profile.handoffEmbedded({ generation: "B", stage, async revalidate() {
       assert.throws(() => profile.embeddedRoute("background", { admission: true }), /admission is paused/);
       await assert.rejects(spawn(next, "staged command"), /candidate is staged/);
+      register(next);
+      // Even a premature serving claim in the inventory cannot override staging.
+      writers = [writer(next, "B"), { ...writer(old, "A"), sources: { background: "stopped" } }];
+      await next.observation!.run();
+      assert.deepEqual(seen, [`due:${old.instanceId}`]);
       return true;
-    } });
+    } }).finally(finishObservation);
     assert.deepEqual(switched, { status: "switched", generation: "B", instanceId: next.instanceId });
+    assert.equal(old.handoff?.phase, "retained");
+    assert.equal(next.handoff?.phase, "serving");
+    await oldBatch;
+    await old.observation!.run();
+    await next.observation!.run();
+    assert.deepEqual(seen.slice(0, 3), [`due:${old.instanceId}`, `due:${next.instanceId}`, `commit:${next.instanceId}`]);
+    assert.equal(seen.includes(`commit:${old.instanceId}`), false);
     assert.equal(observer.snapshot.instanceId, next.instanceId);
     assert.ok(observer.snapshot.rows.some((row: any) => row.meta.id === first.id));
     await assert.rejects(spawn(old, "stale command"), /admissions are fenced/);
