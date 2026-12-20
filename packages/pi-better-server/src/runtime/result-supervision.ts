@@ -6,17 +6,47 @@ import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
 import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
-import { executionOwnerAbsent, RESULT_OBSERVATION_INTERVAL_MS as verificationIntervalMs, sharedRecoveryCheck, sharedResultSupervisionPage, type SharedBackground } from "./shared-background.ts";
+import type { ResultSupervision } from "../../../operation-coordinator/src/result-supervision.ts";
+import type { Store } from "../../../operation-coordinator/src/store.ts";
+import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
+import { executionOwnerAbsent, RESULT_OBSERVATION_INTERVAL_MS as verificationIntervalMs, sharedRecoveryCheck, sharedResultSupervisionPage, withSharedRecoveryFence, type ExecutionOwner, type SharedBackground } from "./shared-background.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
 // @ts-expect-error Generated canonical durable stop records.
-import { readStopRequest } from "./domain/background/supervisor/store.mjs";
+import { readLaunchRecord, readStopRequest } from "./domain/background/supervisor/store.mjs";
 // @ts-expect-error Generated canonical process identity checks.
 import { processGroupExitVerified, verifyProcessIdentity } from "./domain/background/supervisor/identity.mjs";
 // @ts-expect-error Generated canonical terminal evidence rules.
 import { supervisorTerminalPublication } from "./domain/background/terminal-publication.mjs";
 
 const taskStateFile = /^(launch|claim|command|stop|cleanup|result|lost)\.json$/;
+type DeliveryWatchCapture = Parameters<typeof consumeDeliveryWatchTerminal>[3];
+
+/** Runs inside the scheduling commit. The lease alone confers no result authority. */
+export function recoverSharedSupervisedResult(shared: SharedBackground, store: Store, expected: ResultSupervision, owner: ExecutionOwner,
+    report: (error: unknown) => void) {
+  const operation = store.getOperation(expected.operationId);
+  if (operation?.phase !== "running" || operation.launchToken !== expected.launchToken
+      || operation.supervision?.hostId !== expected.hostId || operation.authorityRef !== expected.authorityRef
+      || !isDeepStrictEqual(operation.owner, expected.owner) || !isDeepStrictEqual(store.resultSupervision(expected.operationId), expected)) return;
+  let inspection: SupervisorInspection | undefined;
+  try {
+    const absent = withSharedRecoveryFence(expected.directory, operation.taskId, () => executionOwnerAbsent(owner));
+    if (!absent) return;
+    if (readLaunchRecord(expected.directory, operation.taskId).value?.token !== expected.launchToken) return;
+    inspection = createLocalSupervisor({ directory: expected.directory }).inspect(operation.taskId, {
+      includeLiveness: false, fenceWaitMs: 1,
+    });
+  } catch (error) { report(error); return; }
+  if (!inspection?.terminal || inspection.token !== expected.launchToken) return;
+  const epoch = shared.owner.instance;
+  shared.onStage?.("before-result-commit");
+  const result = store.publishSupervisedResult({ operationId: operation.operationId, epoch,
+    recovery: { ...expected, hostId: `server:${epoch}`, epoch, expectedEpoch: expected.epoch },
+    publication: supervisorTerminalPublication(operation, inspection) });
+  const deliveryWatch = (expected.capability?.captured as { deliveryWatch?: DeliveryWatchCapture } | undefined)?.deliveryWatch;
+  if (result.recorded && deliveryWatch) return { operation, deliveryWatch, inspection };
+}
 
 export function hasResultSupervision(root: string): boolean {
   const path = join(root, "operation-coordinator.sqlite");
@@ -59,11 +89,14 @@ export class RuntimeResultSupervision {
   private deliveryDriftAdvice?: DeliveryDriftAdvice;
   private readonly shared?: SharedBackground;
   private readonly sharedJournal?: any;
+  private readonly discoverShared: () => boolean;
   private sharedRecoveryCursor = 0;
   private nextSharedRecovery = 0;
-  constructor(root: string, epoch: string, verificationMs = 30_000, shared?: SharedBackground) {
+  constructor(root: string, epoch: string, verificationMs = 30_000, shared?: SharedBackground,
+      discoverShared = () => true) {
     this.root = root;
     this.shared = shared;
+    this.discoverShared = discoverShared;
     this.verificationMs = verificationMs;
     this.epoch = epoch;
     this.hostId = `server:${epoch}`;
@@ -170,10 +203,11 @@ export class RuntimeResultSupervision {
         this.observationReason = String(error);
       }
       const now = Date.now();
-      if (this.shared && now >= this.nextSharedRecovery) {
+      const discoverShared = this.shared && this.discoverShared();
+      if (discoverShared && now >= this.nextSharedRecovery) {
         this.nextSharedRecovery = now + verificationIntervalMs;
         try {
-          const page = sharedResultSupervisionPage(this.shared, this.store, this.sharedJournal, this.sharedRecoveryCursor, id => this.active.has(id));
+          const page = sharedResultSupervisionPage(this.shared!, this.store, this.sharedJournal, this.sharedRecoveryCursor, id => this.active.has(id));
           this.sharedRecoveryCursor = page.next;
           for (const grant of page.eligible) this.retain(grant);
         } catch (error) { this.observationReason ??= String(error); }
@@ -195,6 +229,7 @@ export class RuntimeResultSupervision {
         this.dirty.delete(id);
         const entry = this.active.get(id)!;
         let grant = entry.grant;
+        if (this.shared && !discoverShared && grant.epoch !== this.epoch) { this.forget(id); continue; }
         this.metrics.deadlineLatenessMs = Math.max(this.metrics.deadlineLatenessMs, Math.max(0, now - entry.due));
         entry.due = now + verificationIntervalMs;
         const operation = this.store.getOperation(grant.operationId);
@@ -255,18 +290,7 @@ export class RuntimeResultSupervision {
         if (inspection.terminal) {
           const recovery = sharedRecovery
             ? { ...grant, hostId: this.hostId, epoch: this.epoch, expectedEpoch: grant.epoch } : undefined;
-          const deliveryWatch = grant.capability.captured.deliveryWatch;
-          if (deliveryWatch) {
-            try {
-              const reviews = this.store.supervisorReviews();
-              consumeDeliveryWatchTerminal(this.root, reviews, operation, deliveryWatch, inspection, undefined,
-                (record, review, sessionFile, current) => {
-                  this.deliveryDriftAdvice ??= new DeliveryDriftAdvice(this.root, reviews);
-                  this.deliveryDriftAdvice.enrich(record, review, sessionFile, current);
-                });
-            }
-            catch (error) { this.observationReason = `Delivery drift evidence unavailable: ${String(error)}`; }
-          }
+          this.intakeDeliveryWatch(operation, grant.capability.captured.deliveryWatch, inspection);
           this.shared?.onStage?.('before-result-commit');
           this.store.publishSupervisedResult({ operationId: operation.operationId,
             epoch: this.epoch, recovery, publication: supervisorTerminalPublication(operation, inspection) });
@@ -295,6 +319,17 @@ export class RuntimeResultSupervision {
       this.timer = setTimeout(() => this.reconcile(), Math.max(1, next - Date.now()));
       this.timer.unref();
     }
+  }
+  intakeDeliveryWatch(operation: Parameters<typeof consumeDeliveryWatchTerminal>[2], deliveryWatch: DeliveryWatchCapture | undefined, inspection: SupervisorInspection) {
+    if (!deliveryWatch || this.closed) return;
+    try {
+      const reviews = this.store.supervisorReviews();
+      consumeDeliveryWatchTerminal(this.root, reviews, operation, deliveryWatch, inspection, undefined,
+        (record, review, sessionFile, current) => {
+          this.deliveryDriftAdvice ??= new DeliveryDriftAdvice(this.root, reviews);
+          this.deliveryDriftAdvice.enrich(record, review, sessionFile, current);
+        });
+    } catch (error) { this.observationReason = `Delivery drift evidence unavailable: ${String(error)}`; }
   }
   private reconcileAssignmentCleanup() {
     if (this.assignmentCleanup) return;

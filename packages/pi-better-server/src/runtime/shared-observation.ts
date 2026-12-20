@@ -30,6 +30,7 @@ export type ObservationCoverage = { status: "unknown" } | {
   writers: readonly ObservationWriter[];
   verifiedTargetBuildId?: string;
 };
+export type ObservationCoverageProvider = (source: ObservationSourceId, instanceId: string) => ObservationCoverage;
 
 type ProcessIdentity = Pick<ExecutionOwner, "pid" | "start">;
 type ProcessSample = Readonly<{ status: ReturnType<typeof executionOwnerStatus>; sampledAt: number }>;
@@ -240,6 +241,11 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
     run() {
       if (!closed && isServing() && sources.size) running ??= Promise.resolve().then(runBatch).finally(() => { running = undefined; });
       return running;
+    },
+    /** Followers with verified source coverage leave discovery to the lease holder. */
+    participates(id: ObservationSourceId) {
+      const source = sources.get(id);
+      return !closed && !!source && !!check(id, source, store.coordinationStatus());
     },
     activity: () => Object.fromEntries([...activity].map(([id, state]) => [`observation-${id}`, state])),
     release: relinquish,

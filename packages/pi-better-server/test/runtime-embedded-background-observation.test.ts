@@ -1,0 +1,297 @@
+import assert from "node:assert/strict";
+import fs, { appendFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync, StatementSync } from "node:sqlite";
+import test, { mock } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import { openStore } from "../../operation-coordinator/index.ts";
+import { createLocalSupervisor, supervisorPaths } from "../../pi-better-background-tasks/src/supervisor/index.ts";
+import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
+import { openSharedBackground } from "../src/runtime/shared-background.ts";
+import { SHARED_OBSERVATION_CAPABILITY, type ObservationCoverageProvider, type ObservationWriter } from "../src/runtime/shared-observation.ts";
+
+const count = () => ({ grantPages: 0, ownerLookups: 0, deadlineReads: 0, processProbes: 0 });
+const build = "verified-background-build";
+
+function instrument(tracker: typeof mock, ownerPid: number) {
+  const counts = count();
+  const { all, get } = StatementSync.prototype;
+  tracker.method(StatementSync.prototype, "all", function (this: StatementSync, ...args: Parameters<typeof all>) {
+    if (this.sourceSQL.includes("WITH page AS MATERIALIZED") && this.sourceSQL.includes("operations_phase")) counts.grantPages++;
+    return all.apply(this, args);
+  });
+  tracker.method(StatementSync.prototype, "get", function (this: StatementSync, ...args: unknown[]) {
+    if (typeof args[0] === "string" && args[0].startsWith("shared-background-operation-v1:")) counts.ownerLookups++;
+    return Reflect.apply(get, this, args);
+  });
+  const read = fs.readFileSync;
+  tracker.method(fs, "readFileSync", (...args: Parameters<typeof readFileSync>) => {
+    if (String(args[0]).endsWith("/result-observation-v1")) counts.deadlineReads++;
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  const kill = process.kill;
+  tracker.method(process, "kill", (pid: number, signal: number | string) => {
+    if (pid === ownerPid && signal === 0) counts.processProbes++;
+    return kill(pid, signal);
+  });
+  return () => {
+    const result = { ...counts };
+    Object.assign(counts, count());
+    return result;
+  };
+}
+
+// This isolated fixture starts every Embedded writer through the same private
+// admission function. Each is enrolled before it can run its first recovery.
+function admission(agent: string, contract: ObservationWriter["coordination"]): ObservationCoverageProvider {
+  let enrolled = false;
+  const path = join(agent, "fixture-writer-inventory");
+  return (source, instanceId) => {
+    assert.equal(source, "background");
+    if (!enrolled) {
+      appendFileSync(path, `${instanceId}\n`, { mode: 0o600 });
+      enrolled = true;
+    }
+    const writers: ObservationWriter[] = readFileSync(path, "utf8").trim().split("\n").map(id => ({
+      instanceId: id, buildId: build, coordination: contract, role: "serving",
+      observationCapabilities: [SHARED_OBSERVATION_CAPABILITY], sources: { background: "fenced" }, schedules: ["background"],
+    }));
+    return { status: "verified", writers };
+  };
+}
+
+if (!isMainThread) {
+  const { agent, contract, now, ownerPid } = workerData;
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const report = instrument(mock, ownerPid);
+  const host = await startSharedEmbeddedBackground(agent, { observationBuildId: build, observationCoverage: admission(agent, contract) });
+  await host.client.ready;
+  await host.observation?.run();
+  parentPort!.postMessage(report());
+  parentPort!.on("message", async () => {
+    mock.timers.tick(1000);
+    await host.observation?.run();
+    parentPort!.postMessage(report());
+  });
+} else test("Embedded recovery discovery has the same cost with 1 and 16 unrelated foregrounds", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 30_000,
+}, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-embedded-discovery-")));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const report = instrument(t.mock, process.pid);
+  const workers: Worker[] = [];
+  const shared = openSharedBackground(agent, "fixture-admitting-host");
+  shared.activate();
+  const store = openStore({ path: shared.database, sharedBackground: true });
+  const contract = store.coordinationStatus();
+  const host = await startSharedEmbeddedBackground(agent, { observationBuildId: build, observationCoverage: admission(agent, contract) });
+  try {
+    await host.client.ready;
+    await host.observation!.run();
+    report();
+    const journal = store.backgroundRequests();
+    const owner = { kind: "parent-session", workspace: agent, sessionId: "running-task-owner" } as const;
+    const operationId = "running-task", taskId = "bgs_0123456789abcdefabcd", token = "running-token";
+    journal.accept(owner.sessionId, "request", "digest", shared.owner, { capacity: 4 });
+    journal.dispatch(owner.sessionId, "request", shared.owner);
+    journal.operation(owner.sessionId, "request", { operationId, taskId, token }, shared.owner);
+    store.registerOperation({ operationId, taskId, launchToken: token, owner,
+      observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "admitting" } });
+    store.handoffResultSupervision({ operationId, expectedHostId: "admitting", hostId: `server:${shared.owner.instance}`,
+      epoch: shared.owner.instance, directory: shared.supervisorDirectory,
+      capability: { adapter: "background-results-v1", captured: {}, current: {} } });
+    journal.finish(owner.sessionId, "request", { taskId }, shared.owner);
+
+    const addForeground = async () => {
+      const worker = new Worker(new URL(import.meta.url), { execArgv: ["--import", "tsx"],
+        workerData: { agent, contract, now, ownerPid: process.pid } });
+      workers.push(worker);
+      const [startup] = await once(worker, "message");
+      assert.deepEqual(startup, count());
+    };
+    const runPeers = () => Promise.all(workers.map(async worker => {
+      const result = once(worker, "message");
+      worker.postMessage("tick");
+      assert.deepEqual((await result)[0], count());
+    }));
+    await addForeground();
+    for (const peers of [1, 16]) {
+      while (workers.length < peers) await Promise.all(Array.from({ length: Math.min(4, peers - workers.length) }, addForeground));
+      t.mock.timers.tick(1000);
+      await Promise.all([host.observation!.run(), runPeers()]);
+      const observed = report();
+      t.diagnostic(`${peers} unrelated foregrounds ${JSON.stringify(observed)}`);
+      assert.deepEqual(observed, { grantPages: 1, ownerLookups: 1, deadlineReads: 0, processProbes: 1 });
+      await host.observation!.run();
+      assert.deepEqual(report(), count(), "no scan or probe before the next due deadline");
+    }
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0);
+
+    const absent = { ...shared.owner, start: "different-admitting-process" };
+    const interrupted = Array.from({ length: 36 }, (_, index) => `interrupted-${index}`);
+    for (const key of interrupted) journal.accept(owner.sessionId, key, "digest", absent, { capacity: 64 });
+    const recovered = () => interrupted.filter(key => journal.read(owner.sessionId, key)?.state === "returned").length;
+    for (const expected of [16, 32, 36]) {
+      await host.observation!.run();
+      assert.equal(recovered(), expected, "one batch can advance only one bounded reservation page");
+    }
+  } finally {
+    await Promise.all(workers.map(worker => worker.terminate()));
+    await host.stop();
+    store.close();
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+    rmSync(agent, { recursive: true, force: true });
+  }
+});
+
+if (isMainThread) test("Embedded takeover imports late exact Background evidence once and preserves owner delivery", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 20_000,
+}, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-embedded-result-takeover-")));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  const shared = openSharedBackground(agent, "fixture-admitting-host");
+  shared.activate();
+  const store = openStore({ path: shared.database, sharedBackground: true });
+  const supervisor = createLocalSupervisor({ directory: shared.supervisorDirectory });
+  const release = join(agent, "release-runner");
+  const operationId = "late-exact-result", token = "late-exact-token";
+  const owner = { kind: "parent-session", workspace: agent, sessionId: "original-owner" } as const;
+  let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+  let taskId: string | undefined;
+  const waitFor = async (path: string) => {
+    const deadline = performance.now() + 5000;
+    while (!existsSync(path) && performance.now() < deadline) await delay(20);
+    assert.ok(existsSync(path), `Expected ${path}`);
+  };
+  const register = (id: string, task: string, launchToken: string, writer = shared.owner) => {
+    const journal = store.backgroundRequests();
+    journal.accept(owner.sessionId, id, "digest", writer, { capacity: 4 });
+    journal.dispatch(owner.sessionId, id, writer);
+    journal.operation(owner.sessionId, id, { operationId: id, taskId: task, token: launchToken }, writer);
+    store.registerOperation({ operationId: id, taskId: task, launchToken, owner,
+      observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "admitting" } });
+    store.handoffResultSupervision({ operationId: id, expectedHostId: "admitting", hostId: `server:${writer.instance}`,
+      epoch: writer.instance, directory: shared.supervisorDirectory,
+      capability: { adapter: "background-results-v1", captured: {}, current: {} } });
+    journal.finish(owner.sessionId, id, { taskId: task }, writer);
+  };
+  const check = async () => {
+    t.mock.timers.tick(1000);
+    await host!.observation!.run();
+  };
+  let publicationAttempts = 0;
+  try {
+    ({ taskId } = await supervisor.start({ token, operationId, cwd: agent, timeoutSeconds: 15,
+      argv: [process.execPath, "-e", "const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(process.argv[1])) { process.stdout.write('exact late output'); clearInterval(timer); } }, 20)", release] }));
+    const paths = supervisorPaths(shared.supervisorDirectory, taskId!);
+    await waitFor(paths.command);
+    const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
+    delete claim.pidStartTime;
+    writeFileSync(paths.claim, JSON.stringify(claim));
+    register(operationId, taskId!, token);
+    const originalOwner = store.getOperation(operationId)?.owner;
+    assert.ok(originalOwner);
+    store.setParentCallbackPending(taskId!, true);
+
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const options = () => ({ observationBuildId: build, observationCoverage: admission(agent, store.coordinationStatus()) });
+    host = await startSharedEmbeddedBackground(agent, { ...options(), onStage(stage) {
+      if (stage === "before-result-commit") {
+        publicationAttempts++;
+        t.mock.timers.tick(6000);
+      }
+    } });
+    await host.client.ready;
+    await host.observation!.run();
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "live owner retains authority");
+
+    const replaced = { ...shared.owner, start: "different-admitting-process" };
+    const db = new DatabaseSync(shared.database);
+    try {
+      db.prepare("UPDATE coordinator_state SET value=? WHERE key=?").run(JSON.stringify(replaced), `shared-background-operation-v1:${operationId}`);
+    } finally { db.close(); }
+    const missing = "bgs_1123456789abcdefabcd";
+    register("missing-launch", missing, "missing-token", replaced);
+    const journal = store.backgroundRequests();
+    journal.accept(owner.sessionId, "accepted-only", "digest", replaced, { capacity: 4 });
+    journal.accept(owner.sessionId, "dispatch-unknown", "digest", replaced, { capacity: 4 });
+    journal.dispatch(owner.sessionId, "dispatch-unknown", replaced);
+
+    await check();
+    assert.equal(store.getOperation("missing-launch")?.terminalRevision, 0);
+    assert.equal(existsSync(supervisorPaths(shared.supervisorDirectory, missing).launch), false);
+    assert.deepEqual(journal.read(owner.sessionId, "accepted-only")?.result, {
+      content: [{ type: "text", text: "The original host exited before dispatch." }],
+      details: { status: "not_launched", operations: [] },
+    });
+    assert.equal((journal.read(owner.sessionId, "dispatch-unknown")?.result as { details: { status: string } }).details.status, "outcome_unknown");
+
+    t.mock.timers.tick(31_000);
+    await host.observation!.run();
+    await host.observation!.run();
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "ambiguous runner identity leaves the operation running");
+    assert.equal(store.claimSharedParentCallbacks(owner, [], host.instanceId).length, 0);
+
+    // The result arrives on disk without a coordinator write or a notification.
+    writeFileSync(release, "");
+    await waitFor(paths.result);
+    const fence = new DatabaseSync(paths.fenceDb);
+    try {
+      fence.exec("BEGIN IMMEDIATE");
+      await check();
+      assert.equal(publicationAttempts, 0);
+      assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "busy task fence defers even an exact terminal result");
+    } finally { fence.close(); }
+    await check();
+    assert.equal(publicationAttempts, 1);
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "lease expires inside the fenced commit");
+    assert.equal(store.claimSharedParentCallbacks(owner, [], host.instanceId).length, 0);
+    await host.stop();
+    host = await startSharedEmbeddedBackground(agent, options());
+    await host.client.ready;
+    await host.observation!.run();
+
+    const operation = store.getOperation(operationId);
+    assert.equal(operation?.terminalRevision, 1);
+    assert.equal(operation.terminalOutcome, "succeeded");
+    assert.deepEqual(operation.owner, originalOwner);
+    assert.equal(readFileSync(paths.stdout, "utf8"), "exact late output");
+    assert.equal(store.claimSharedParentCallbacks({ ...owner, sessionId: "unrelated" }, [], host.instanceId).length, 0);
+    const callbacks = store.claimSharedParentCallbacks(owner, [], host.instanceId);
+    assert.deepEqual(callbacks.map(record => [record.operationId, record.terminalRevision]), [[operationId, 1]]);
+    assert.ok(store.receiptSharedParentCallback(owner, operationId, host.instanceId));
+    await check();
+    assert.equal(store.getOperation(operationId)?.terminalEventId, operation.terminalEventId);
+    assert.equal(store.claimSharedParentCallbacks(owner, [], host.instanceId).length, 0);
+  } finally {
+    await host?.stop();
+    t.mock.timers.reset();
+    writeFileSync(release, "");
+    try { if (taskId) await supervisor.stop(taskId); }
+    finally {
+      store.close();
+      if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgent;
+      if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+      rmSync(agent, { recursive: true, force: true });
+    }
+  }
+});
