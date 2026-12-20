@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { chmodSync, closeSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { openEmbeddedPreflight, type RequiredCheck, type UpgradeObservation } from "../extensions/runtime-generation/embedded-preflight.ts";
 import { attachEmbeddedPreflight, foregroundEmbeddedPreflight } from "../extensions/runtime-generation/foreground-preflight.ts";
@@ -42,6 +43,79 @@ function fixture(agent: string) {
   } };
 }
 
+type ForegroundMessage = "prompt" | { state: UpgradeObservation; checks: number };
+
+function forkForeground(agent: string, buildId: string, signal: AbortSignal) {
+  const child = fork(fileURLToPath(import.meta.url), ["foreground", agent, buildId], { execArgv: ["--import", "tsx"] });
+  const messages: ForegroundMessage[] = [];
+  const closed = new Promise<void>(resolve => child.once("close", resolve));
+  let childError: Error | undefined;
+  child.on("error", error => { childError ??= error; });
+  child.on("message", (message: ForegroundMessage) => messages.push(message));
+
+  async function until<T extends ForegroundMessage>(predicate: (message: ForegroundMessage) => message is T): Promise<T> {
+    for (;;) {
+      const match = messages.find(predicate);
+      if (match !== undefined) return match;
+      const waiting = new AbortController();
+      try {
+        await Promise.race([once(child, "message", { signal: AbortSignal.any([signal, waiting.signal]) }), closed.then(() => {
+          throw childError ?? new Error(`Foreground closed before its expected message (exit ${child.exitCode ?? child.signalCode})`);
+        })]);
+      } finally { waiting.abort(); }
+    }
+  }
+
+  async function stop() {
+    if (child.connected) child.send("stop", () => {});
+    const force = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }, 1000);
+    const deadline = Promise.withResolvers<never>();
+    const timer = setTimeout(() => deadline.reject(new Error(`Foreground ${child.pid} did not close after shutdown`)), 4000);
+    try {
+      await Promise.race([closed, deadline.promise]);
+    } finally {
+      clearTimeout(force);
+      clearTimeout(timer);
+      if (child.connected) child.disconnect();
+    }
+  }
+
+  return { child, messages, until, stop,
+    state: (status: UpgradeObservation["status"]) => until((m): m is Exclude<ForegroundMessage, string> => m !== "prompt" && m.state.status === status) };
+}
+
+function foregroundFixture(t: TestContext) {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "embedded-preflight-ipc-")));
+  const panes: ReturnType<typeof forkForeground>[] = [];
+  let lease: number | undefined;
+  t.after(async () => {
+    try {
+      const stopped = await Promise.allSettled(panes.map(pane => pane.stop()));
+      if (lease !== undefined) closeSync(lease);
+      const failures = stopped.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+      if (failures.length) throw new AggregateError(failures, failures.map(String).join(", "));
+      rmSync(agent, { recursive: true, force: true });
+    } catch (error) {
+      t.diagnostic(`Embedded preflight foreground cleanup failed: ${String(error)}`);
+      throw error;
+    }
+  });
+  const install = fixture(agent);
+  install.unpack("1.0.0"); install.commit();
+  const serving = retainInstalledGeneration(agent, install.harness);
+  lease = serving.leaseFd;
+  // An established Embedded namespace is the starting point for upgrade delivery.
+  const shared = openSharedBackground(agent, "preflight-fixture-setup");
+  acquireMutationStore(shared.root, true).release();
+  return { agent, install, serving, start() {
+    const pane = forkForeground(agent, serving.buildId, t.signal);
+    panes.push(pane);
+    return pane;
+  } };
+}
+
 if (process.argv[2] === "foreground") {
   const [agent, buildId] = process.argv.slice(3) as [string, string];
   let answer: ((value: boolean) => void) | undefined;
@@ -49,35 +123,18 @@ if (process.argv[2] === "foreground") {
   const observer = await openEmbeddedPreflight({ agentDir: agent, servingBuild: () => buildId, checkLocal() { checks++; return pass(); },
     ask: () => new Promise(resolve => { answer = resolve; process.send!("prompt"); }),
     changed: state => process.send!({ state, checks }) });
+  process.once("disconnect", () => observer.close());
   process.on("message", (message: string) => {
     if (message === "approve") answer?.(true);
     if (message === "decline") answer?.(false);
-    if (message === "stop") { observer.close(); process.disconnect(); }
+    if (message === "stop") { observer.close(); if (process.connected) process.disconnect(); }
   });
-  await observer.resume();
+  if (process.connected) await observer.resume();
+  else observer.close();
 } else {
   test("two live foregrounds receive one committed candidate, share a prompt, and decline together", { skip: !supported, timeout: 12000 }, async t => {
-    const agent = realpathSync(mkdtempSync(join(tmpdir(), "embedded-preflight-ipc-")));
-    const install = fixture(agent);
-    install.unpack("1.0.0"); install.commit();
-    const serving = retainInstalledGeneration(agent, install.harness);
-    t.after(() => { closeSync(serving.leaseFd); rmSync(agent, { recursive: true, force: true }); });
-    const panes = Array.from({ length: 2 }, () => {
-      const child = fork(fileURLToPath(import.meta.url), ["foreground", agent, serving.buildId], { execArgv: ["--import", "tsx"] });
-      t.after(() => { if (child.connected) child.send("stop"); });
-      type Message = "prompt" | { state: UpgradeObservation; checks: number };
-      const messages: Message[] = [];
-      let changed: () => void;
-      child.on("message", (message: Message) => { messages.push(message); changed?.(); });
-      async function until<T extends Message>(predicate: (message: Message) => message is T): Promise<T> {
-        for (;;) {
-          const match = messages.find(predicate);
-          if (match) return match;
-          await new Promise<void>(resolve => { changed = resolve; });
-        }
-      }
-      return { child, messages, until, state: (state: UpgradeObservation["status"]) => until((m): m is Exclude<Message, string> => m !== "prompt" && m.state.status === state) };
-    });
+    const { agent, install, serving, start } = foregroundFixture(t);
+    const panes = [start(), start()];
     await Promise.all(panes.map(pane => pane.state("current")));
     install.unpack("2.0.0", true); install.commit();
     const published = await Promise.all(panes.map(pane => pane.state("awaiting-answer")));
@@ -98,6 +155,32 @@ if (process.argv[2] === "foreground") {
       assert.equal(record.decision.state, "declined");
     } finally { lease.release(); }
     t.diagnostic(JSON.stringify({ foregrounds: 2, committedCandidates: new Set(published.map(item => item.state.installedBuild)).size, localChecksAtFirstObservation: published.map(item => item.checks), prompts: 1 }));
+  });
+
+  test("failed foreground setup closes both IPC peers before removing their directory", { skip: !supported, timeout: 12000 }, async t => {
+    let agent: string | undefined;
+    const closed = new Map<ReturnType<typeof fork>, boolean>();
+    const setupFailure = new Error("foreground setup interrupted");
+    await t.test("partial setup with an unresponsive foreground", async setup => {
+      const fixture = foregroundFixture(setup);
+      agent = fixture.agent;
+      await assert.rejects(async () => {
+        const first = fixture.start();
+        const second = fixture.start();
+        await Promise.all([first.state("current"), second.state("current")]);
+        for (const { child } of [first, second]) child.once("close", () => closed.set(child, existsSync(fixture.agent)));
+        assert.ok(first.child.kill("SIGSTOP"));
+        throw setupFailure;
+      }, error => error === setupFailure);
+    });
+    assert.equal(closed.size, 2);
+    for (const [child, directoryExisted] of closed) {
+      assert.equal(directoryExisted, true);
+      assert.equal(child.connected, false);
+    }
+    assert.deepEqual([...closed.keys()].map(child => child.signalCode).sort(), ["SIGKILL", null]);
+    assert.ok(agent);
+    assert.equal(existsSync(agent), false);
   });
 
   test("the same foreground reconciles an update after a repaired directory admits preflight on resume", { skip: !supported, timeout: 5000 }, async t => {
