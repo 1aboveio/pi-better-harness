@@ -116,8 +116,10 @@ test("Embedded replacement admits new work and restores scoped reads while the o
     const descendant = await pollOnBranch(["original-branch", "descendant"]);
     assert.ok(descendant.tasks.some((task: any) => task.id === first.id));
     assert.equal(descendant.revision, observer.snapshot.scopeRevision);
+    assert.equal(descendant.detailRevisions[first.id], observer.snapshot.rows.find((row: any) => row.meta.id === first.id).sourceRevision);
     const sibling = await pollOnBranch(["sibling"]);
     assert.deepEqual(sibling.tasks, []);
+    assert.deepEqual(sibling.detailRevisions, {});
     assert.deepEqual(sibling.deliveries, []);
     const second = (await spawn(profile.embeddedRoute("background", { admission: true })!, "new runner")).details;
     assert.equal(store.backgroundRequests().executionOwner(second.operationId)?.instance, next.instanceId);

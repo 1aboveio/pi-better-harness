@@ -40,6 +40,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     let rows: any[] = [], legacyRows: any[] = [], details = new Map<string, any>(), logs = new Map<string, any>();
     let observationRevision = 0;
     let snapshotRevision: string | undefined;
+    let detailRevisions: Record<string, string> | undefined;
     let selectedDetail: { id: string; lines?: number } | undefined;
     const detailReads = new Map<string, object>();
     let pendingAttention = new Set<string>();
@@ -54,6 +55,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         if (adoptedScope !== undefined && adoptedScope !== scopeOf(context)) {
             ownership.clear(); rows = []; legacyRows = []; details.clear(); logs.clear(); detailReads.clear(); retainedTasks.clear(); generation++;
             snapshotRevision = undefined;
+            detailRevisions = undefined;
             pendingAttention.clear();
             resetAvailability();
         }
@@ -94,24 +96,27 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     const publishSnapshot = (snapshot: any) => {
         const revisionChanged = snapshot.revision !== undefined && snapshot.revision !== snapshotRevision;
         snapshotRevision = snapshot.revision;
+        const previousDetailRevisions = detailRevisions;
+        detailRevisions = snapshot.detailRevisions;
         const previous = new Map([...rows, ...legacyRows].map(row => [row.id, row]));
         const nextRows = (snapshot.tasks ?? []).filter((task: any) => !task.callbackPending);
         const nextLegacyRows = snapshot.legacyRows ?? [];
+        const next = [...nextRows, ...nextLegacyRows];
         const changed = new Map<string, any>();
-        for (const row of [...nextRows, ...nextLegacyRows]) {
+        for (const row of next) {
             if (JSON.stringify(previous.get(row.id)) !== JSON.stringify(row)) changed.set(row.id, row);
             previous.delete(row.id);
         }
         for (const [id, row] of previous) changed.set(id, row);
-        if (!changed.size && rows.every((row, index) => row.id === nextRows[index]?.id)
-            && legacyRows.every((row, index) => row.id === nextLegacyRows[index]?.id)) {
-            const view = selectedDetail;
-            if (revisionChanged && view?.lines !== undefined && [...rows, ...legacyRows].some(row => row.id === view.id)) {
-                // Output can change while the row's display state stays the same.
-                loadDetail(view.id, view.lines, true);
-            }
-            return;
+        const view = selectedDetail;
+        if (view?.lines !== undefined && !changed.has(view.id)) {
+            // Scope revisions from older hosts cannot say which task appended output.
+            const selectedRevision = detailRevisions?.[view.id];
+            const detailChanged = selectedRevision === undefined ? revisionChanged : selectedRevision !== previousDetailRevisions?.[view.id];
+            if (detailChanged && next.some(row => row.id === view.id)) loadDetail(view.id, view.lines, true);
         }
+        if (!changed.size && rows.every((row, index) => row.id === nextRows[index]?.id)
+            && legacyRows.every((row, index) => row.id === nextLegacyRows[index]?.id)) return;
         rows = nextRows;
         legacyRows = nextLegacyRows;
         const revision = `background:${snapshot.revision ?? ''}:${++observationRevision}`;
@@ -285,6 +290,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             logs.clear();
             detailReads.clear();
             snapshotRevision = undefined;
+            detailRevisions = undefined;
             retainedTasks.clear();
             queued.clear();
             ownership.clear();

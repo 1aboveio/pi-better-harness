@@ -83,10 +83,10 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
     }
     const snapshot = await observe(scope);
     const branches = new Set(record.branchIds);
-    const tasks = snapshot.rows.filter(({ meta }) => {
+    const visibleRows = snapshot.rows.filter(({ meta }) => {
       const branch = meta.parentRecipient ? meta.parentRecipient.branchId : meta.owner?.branchId;
       return meta.durable && !meta.callbackPending && (!branch || branches.has(branch));
-    }).map(({ meta }) => meta);
+    });
     const key = backgroundDigest([scope.cwd, scope.sessionId, record.branchIds]);
     const { operations, more } = await writeNotification(() => {
       const cursor = callbackCursors.get(key) ?? {};
@@ -99,7 +99,10 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
       }
       return { operations, more: Boolean(cursor.after) };
     });
-    return { status: snapshot.status, revision: snapshot.scopeRevision, tasks, ...(more && { retryAfterMs: 50 }), deliveries: operations.map(operation => ({
+    return { status: snapshot.status, revision: snapshot.scopeRevision,
+      tasks: visibleRows.map(({ meta }) => meta),
+      detailRevisions: Object.fromEntries(visibleRows.map(({ meta, sourceRevision }) => [meta.id, sourceRevision])),
+      ...(more && { retryAfterMs: 50 }), deliveries: operations.map(operation => ({
       token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
       notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,
         origin: { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId }, branchId: operation.owner.branchId,

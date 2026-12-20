@@ -199,10 +199,12 @@ describe('managed native UI boundary', () => {
     it('refreshes only the selected changed detail and still offers completion after the detail closes', async () => {
         const origin = { cwd: '/workspace', sessionId: 'native' };
         let revision = 'initial';
+        let output = 'initial';
         let tasks = [{ id: 'selected', active: true, status: 'running' }, { id: 'peer', active: true, status: 'running' }];
         let deliveries: any[] = [];
         fixture.request.mockImplementation(async (_pi, _ctx, _key, tool) => tool === '__background_poll'
-            ? { revision, tasks, deliveries } : { stdout: revision });
+            ? { revision, detailRevisions: { selected: output, peer: tasks[1]!.status }, tasks, deliveries }
+            : { stdout: output });
         const frontend = createManagedBackgroundFrontend({ registerTool() {} } as any);
         try {
             frontend.host.start(context(), false);
@@ -221,7 +223,7 @@ describe('managed native UI boundary', () => {
             expect(changes.map(change => [change.id, change.view])).toEqual([['peer', undefined]]);
             expect(fixture.request.mock.calls.map(call => call[3])).toEqual(['__background_poll']);
 
-            revision = 'selected-progress';
+            revision = output = 'selected-progress';
             tasks = [{ ...tasks[0]!, status: 'stopping' }, tasks[1]!];
             await frontend.host.reconcileNow();
             await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'selected')).toEqual({ stdout: 'selected-progress' }));
@@ -230,12 +232,32 @@ describe('managed native UI boundary', () => {
 
             changes.length = 0;
             fixture.request.mockClear();
-            revision = 'output-only';
+            revision = output = 'output-only';
             fixture.observe?.();
             await frontend.host.reconcileNow();
             await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'selected')).toEqual({ stdout: 'output-only' }));
             expect(changes.map(change => [change.id, change.view])).toEqual([['selected', 'detail']]);
             expect(fixture.request.mock.calls.filter(call => call[3] === '__background_log').map(call => call[4].id)).toEqual(['selected']);
+            expect(fixture.enqueue).not.toHaveBeenCalled();
+
+            changes.length = 0;
+            fixture.request.mockClear();
+            revision = 'mixed-progress';
+            output = 'append during peer status change';
+            tasks = [tasks[0]!, { ...tasks[1]!, status: 'stopping' }];
+            await frontend.host.reconcileNow();
+            await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'selected')).toEqual({ stdout: output }));
+            expect(changes.map(change => [change.id, change.view])).toEqual([['peer', undefined], ['selected', 'detail']]);
+            expect(frontend.host.listDurableTasks(origin).map(task => [task.id, task.status]))
+                .toEqual([['selected', 'stopping'], ['peer', 'stopping']]);
+            expect(fixture.request.mock.calls.filter(call => call[3] === '__background_log').map(call => call[4].id)).toEqual(['selected']);
+
+            changes.length = 0;
+            fixture.request.mockClear();
+            await frontend.host.reconcileNow();
+            expect(fixture.request.mock.calls.map(call => call[3])).toEqual(['__background_poll']);
+            expect(frontend.host.readDurableTaskLog(origin, 'selected')).toEqual({ stdout: output });
+            expect(changes).toEqual([]);
             expect(fixture.enqueue).not.toHaveBeenCalled();
 
             close(); off();

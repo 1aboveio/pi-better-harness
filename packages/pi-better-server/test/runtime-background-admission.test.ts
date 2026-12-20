@@ -45,11 +45,14 @@ test('fixed Background adapter fences new admissions, accepts exact replay and r
         const completed = { id: pointer.id, durable: true, terminal: true, status: 'failed', waits: [], name: 'finished while disconnected' };
         service = await createBackgroundTools(root, 'instance', () => draining, async scope => ({status:'ready',scopeRevision:'fixture',
           rows:scope.cwd===root && scope.sessionId==='native'
-            ? (scope.id === pointer.id ? [completed] : [child, pointer]).map(meta => ({meta})) : []}));
+            ? (scope.id === pointer.id ? [completed] : [child, pointer]).map(meta => ({meta, sourceRevision: `source:${meta.id}`})) : []}));
         await t.test('poll returns displayable tasks and resolves previously active terminals by ID', async () => {
             const onBranch = (record: any) => { record.branchIds = ['branch']; };
             const initial = await invoke('__background_poll', {}, 'initial-poll', onBranch);
             assert.deepEqual(initial.tasks, [child]);
+            assert.deepEqual(initial.detailRevisions, { [child.id]: `source:${child.id}` });
+            const sibling = await invoke('__background_poll', {}, 'sibling-poll', record => { record.branchIds = ['sibling']; });
+            assert.deepEqual(sibling.detailRevisions, {});
             const restored = await invoke('__background_poll', { knownActiveIds: [pointer.id] }, 'restore-poll', onBranch);
             assert.deepEqual(restored.tasks, [child, completed]);
         });

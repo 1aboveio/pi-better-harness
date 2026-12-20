@@ -38,6 +38,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
     let rows = [], legacyRows = [], details = new Map(), logs = new Map();
     let observationRevision = 0;
     let snapshotRevision;
+    let detailRevisions;
     let selectedDetail;
     const detailReads = new Map();
     let pendingAttention = new Set();
@@ -59,6 +60,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
             retainedTasks.clear();
             generation++;
             snapshotRevision = undefined;
+            detailRevisions = undefined;
             pendingAttention.clear();
             resetAvailability();
         }
@@ -112,25 +114,30 @@ export function createManagedBackgroundFrontend(pi, routing) {
     const publishSnapshot = (snapshot) => {
         const revisionChanged = snapshot.revision !== undefined && snapshot.revision !== snapshotRevision;
         snapshotRevision = snapshot.revision;
+        const previousDetailRevisions = detailRevisions;
+        detailRevisions = snapshot.detailRevisions;
         const previous = new Map([...rows, ...legacyRows].map(row => [row.id, row]));
         const nextRows = (snapshot.tasks ?? []).filter((task) => !task.callbackPending);
         const nextLegacyRows = snapshot.legacyRows ?? [];
+        const next = [...nextRows, ...nextLegacyRows];
         const changed = new Map();
-        for (const row of [...nextRows, ...nextLegacyRows]) {
+        for (const row of next) {
             if (JSON.stringify(previous.get(row.id)) !== JSON.stringify(row))
                 changed.set(row.id, row);
             previous.delete(row.id);
         }
         for (const [id, row] of previous)
             changed.set(id, row);
-        if (!changed.size && rows.every((row, index) => row.id === nextRows[index]?.id)
-            && legacyRows.every((row, index) => row.id === nextLegacyRows[index]?.id)) {
-            const view = selectedDetail;
-            if (revisionChanged && view?.lines !== undefined && [...rows, ...legacyRows].some(row => row.id === view.id)) {
+        const view = selectedDetail;
+        if (view?.lines !== undefined && !changed.has(view.id)) {
+            const selectedRevision = detailRevisions?.[view.id];
+            const detailChanged = selectedRevision === undefined ? revisionChanged : selectedRevision !== previousDetailRevisions?.[view.id];
+            if (detailChanged && next.some(row => row.id === view.id))
                 loadDetail(view.id, view.lines, true);
-            }
-            return;
         }
+        if (!changed.size && rows.every((row, index) => row.id === nextRows[index]?.id)
+            && legacyRows.every((row, index) => row.id === nextLegacyRows[index]?.id))
+            return;
         rows = nextRows;
         legacyRows = nextLegacyRows;
         const revision = `background:${snapshot.revision ?? ''}:${++observationRevision}`;
@@ -341,6 +348,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
             logs.clear();
             detailReads.clear();
             snapshotRevision = undefined;
+            detailRevisions = undefined;
             retainedTasks.clear();
             queued.clear();
             ownership.clear();
