@@ -1,7 +1,6 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 type SessionManager = ExtensionContext["sessionManager"];
-const MAX_APPEND_ENTRIES = 128;
 
 /** A display-only projection of Pi's append-only session branch. */
 export function createDisplayBranch<T>(project: (entries: readonly SessionEntry[], previous?: T) => T) {
@@ -20,14 +19,19 @@ export function createDisplayBranch<T>(project: (entries: readonly SessionEntry[
 
       if (cached?.manager === manager && cached.sessionId === sessionId) {
         if (leaf === cached.leaf) return cached.value;
-        // Require the same anchor object to rule out reused ids after reload.
+        // Replay only the appended suffix when it reaches the same anchor object.
         const tail: SessionEntry[] = [];
+        const visited = new Set<string>();
         let entry: SessionEntry | null | undefined = leaf;
-        while (entry && entry !== cached.leaf && tail.length < MAX_APPEND_ENTRIES) {
+        while (entry && entry.id !== cached.leaf?.id && !visited.has(entry.id)) {
+          visited.add(entry.id);
           tail.push(entry);
           const parentId: string | null = entry.parentId;
           entry = parentId === null ? null : manager.getEntry(parentId);
-          if (entry && entry.id !== parentId) break;
+          if (entry && entry.id !== parentId) {
+            entry = undefined;
+            break;
+          }
         }
         if (tail.length && entry === cached.leaf) {
           const value = project(tail.reverse(), cached.value);

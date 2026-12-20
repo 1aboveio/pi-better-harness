@@ -167,11 +167,12 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
 
   const history = t.mock.method(manager, "getBranch");
   const lookup = t.mock.method(manager, "getEntry");
-  for (let i = 0; i < 3; i++) manager.appendMessage({ role: "user", content: `Append ${i}`, timestamp: now });
+  const appendCount = 129;
+  for (let i = 0; i < appendCount; i++) manager.appendMessage({ role: "user", content: `Append ${i}`, timestamp: now });
   now += 11_000;
   assert.match(screen(), /goal active\s+0:11/);
-  assert.equal(history.mock.callCount(), 0);
-  assert.ok(lookup.mock.callCount() <= 6, "a frame inspects the appended suffix and the current leaf");
+  assert.equal(history.mock.callCount(), 0, "the shared panel and visual inspect reuse history after a burst");
+  assert.ok(lookup.mock.callCount() <= appendCount + 3, "a frame inspects the appended suffix and the current leaf");
   f.theme.fg = (color, value) => color === "muted" ? `\x1b[35m${value}\x1b[39m` : value;
   assert.match(screen(), /\x1b\[35m.*Ship checkout/);
 
@@ -244,9 +245,10 @@ test("standalone Goal falls back to fresh history when the leaf index is unavail
   const screen = () => f.render().join("\n");
   assert.match(screen(), /goal active 0:00 Standalone checkout/);
   const history = t.mock.method(manager, "getBranch");
+  for (let i = 0; i < 129; i++) manager.appendMessage({ role: "user", content: `Append ${i}`, timestamp: now });
   now += 9_000;
   assert.match(screen(), /goal active 0:09 Standalone checkout/);
-  assert.equal(history.mock.callCount(), 0);
+  assert.equal(history.mock.callCount(), 0, "the standalone panel reuses history after a burst");
 
   const lookup = t.mock.method(manager, "getEntry", () => undefined);
   manager.appendCustomEntry("pi-better-goal", goalSetEntry(goalWithStatus(goal, "paused"), "command"));
