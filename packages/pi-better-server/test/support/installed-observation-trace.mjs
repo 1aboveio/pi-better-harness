@@ -4,6 +4,8 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { join } from "node:path";
 import { StatementSync } from "node:sqlite";
 import { threadId } from "node:worker_threads";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 
 const directory = process.env.PI_TEST_OBSERVATION_TRACE;
 if (directory) {
@@ -15,6 +17,7 @@ if (directory) {
   };
   const kill = process.kill;
   process.kill = function (pid, signal) {
+    if (signal === 0 && new Error().stack.includes("shared-observation")) record("shared-process-probe", { owner: pid });
     try { return kill.call(this, pid, signal); }
     catch (error) {
       if (signal === 0 && error.code === "ESRCH" && String(pid) === control("pause-owner") &&
@@ -31,6 +34,14 @@ if (directory) {
       throw error;
     }
   };
+  for (const method of ["spawn", "spawnSync", "execFile", "execFileSync", "fork"]) {
+    const original = childProcess[method];
+    childProcess[method] = function (...args) {
+      record("process-launch", { method, command: String(args[0]), shared: new Error().stack.includes("shared-observation") });
+      return original.apply(this, args);
+    };
+  }
+  syncBuiltinESMExports();
 
   const { get, all, run } = StatementSync.prototype;
   StatementSync.prototype.get = function (...args) {
@@ -43,6 +54,7 @@ if (directory) {
   };
   StatementSync.prototype.all = function (...args) {
     if (this.sourceSQL.includes("WITH page AS MATERIALIZED") && this.sourceSQL.includes("operations_phase")) record("grant-page");
+    if (this.sourceSQL.includes("SELECT s.slot,s.owner,s.key,i.digest,i.writer,s.id")) record("subagent-page");
     return all.apply(this, args);
   };
   StatementSync.prototype.run = function (...args) {

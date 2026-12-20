@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -1205,6 +1205,145 @@ async function runObservationAcceptance(coordinatorPath) {
   }
 }
 
+async function runObservationBudget(coordinatorPath) {
+  // The full foreground matrix runs only in the hosted Linux lane. On a
+  // developer machine the exact same path runs with one unrelated session.
+  const sizes = process.env.GITHUB_ACTIONS === "true" ? [1, 16]
+    : process.env.PI_TEST_OBSERVATION_TWO_PEERS === "1" ? [1, 2] : [1];
+  const probe = fileURLToPath(new URL("./support/installed-observation-window.ts", import.meta.url));
+  const preload = new URL("./support/installed-observation-trace.mjs", import.meta.url).href;
+  const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const samples = report.observationBudget = [];
+  let baseline;
+  for (const count of sizes) {
+    report.stage = `observation-budget-${count}`;
+    const socket = `pi-observation-${randomUUID().slice(0, 8)}`;
+    const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8", cwd, env });
+    const windows = [];
+    const marker = join(root, `budget-${count}.executions`);
+    const label = `budget-result-${count}`;
+    const origin = foreground(`budget-origin-${count}`);
+    const launched = await origin.tool("bg_task_spawn", { name: label, shell: false, callback: false, timeout_seconds: 180,
+      argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');
+        const t=setInterval(()=>{if(fs.existsSync(process.argv[1]+'.release')){clearInterval(t);console.log('verified budget result')}},25)`, marker] });
+    assert.equal(launched.isError, false, JSON.stringify(launched));
+    const { id, operationId } = launched.result.details;
+    const session = (await origin.rpc("get_state")).sessionFile;
+    await until("budget command running", () => existsSync(marker));
+    await close(origin);
+    const launchWindow = (index) => {
+      const name = `window-${index}`;
+      const directory = join(root, `observation-budget-${count}-${index}`);
+      mkdirSync(directory, { mode: 0o700 });
+      const privateEnv = { ...env, TERM: "xterm-256color", PI_TEST_OBSERVATION_TRACE: directory, NODE_OPTIONS: `--import=${preload}` };
+      const command = ["env", "-i", ...Object.entries(privateEnv).filter(([, value]) => value !== undefined).map(([key,value]) => `${key}=${value}`),
+        pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", probe, ...(index === 0 ? ["--session", session] : [])].map(quote).join(" ");
+      tmux("new-session", "-d", "-s", name, "-x", "130", "-y", "55", "-c", cwd, command);
+      const window = { name, directory };
+      windows.push(window);
+      return window;
+    };
+    async function ready(window) {
+      window.ready = await until(`budget ${window.name} subscription`, () => {
+        const pane = tmux("capture-pane", "-p", "-t", window.name);
+        if (pane.includes("Trust project folder?") && !window.trusted) {
+          window.trusted = true;
+          tmux("send-keys", "-t", window.name, "Enter");
+        }
+        writeFileSync(join(window.directory, "screen.log"), pane);
+        const failure = join(window.directory, "failure.json");
+        if (existsSync(failure)) throw new Error(readFileSync(failure, "utf8"));
+        const path = join(window.directory, "ready.json");
+        return existsSync(path) && json(path);
+      }, 35000);
+    }
+    const screen = () => tmux("capture-pane", "-p", "-t", windows[0].name);
+    const readings = async stage => {
+      for (const window of windows) writeFileSync(join(window.directory, "sample"), stage);
+      return Promise.all(windows.map(window => until(`${window.name} ${stage}`, () => {
+        const failure = join(window.directory, "failure.json");
+        if (existsSync(failure)) throw new Error(readFileSync(failure, "utf8"));
+        const path = join(window.directory, `sample-${stage}.json`);
+        if (!existsSync(path)) return;
+        const value = json(path);
+        assert.equal(value.snapshot.status, "ready");
+        const trace = readFileSync(join(window.directory, "trace.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse);
+        const events = Object.fromEntries(["grant-page", "subagent-page", "owner-read", "shared-process-probe", "lease-read", "process-launch"].map(name => [name, trace.filter(row => row.event === name).length]));
+        events.sharedLaunches = trace.filter(row => row.event === "process-launch" && row.shared).length;
+        const wake = join(dirname(coordinatorPath), `subagent-${createHash("sha256").update(JSON.stringify([cwd, value.sessionId])).digest("hex")}.wake`);
+        const stat = statSync(wake, { bigint: true });
+        return { ...value, events, wake: { ino: String(stat.ino), mtime: String(stat.mtimeNs), ctime: String(stat.ctimeNs) } };
+      }, 15000)));
+    };
+    const delta = (before, after) => ({ ...Object.fromEntries(Object.keys(after.events).map(key => [key, after.events[key] - before.events[key]])),
+      exactOperationQueries: after.metrics.background.exactOperationQueries - before.metrics.background.exactOperationQueries,
+      inputStats: after.metrics.background.inputStats - before.metrics.background.inputStats,
+      notifications: after.notifications - before.notifications, redraws: after.redraws - before.redraws,
+      upgradeChecks: after.upgradeChecks - before.upgradeChecks });
+    try {
+      await ready(launchWindow(0));
+      for (let index = 1; index <= count; index += 4) {
+        await Promise.all(Array.from({ length: Math.min(4, count + 1 - index) }, (_, offset) => ready(launchWindow(index + offset))));
+      }
+      assert.equal(new Set(windows.map(window => window.ready.sessionId)).size, count + 1);
+      await until("target Navigator running result", () => screen().split("\n").some(line => line.includes(label) && /running/.test(line)));
+      const before = await readings("before");
+      writeFileSync(marker + ".release", "");
+      await until("target Navigator visible terminal result", () => {
+        const pane = screen();
+        writeFileSync(join(windows[0].directory, "terminal-screen.log"), pane);
+        return pane.split("\n").some(line => line.includes(label) && /completed|succeeded/.test(line));
+      });
+      writeFileSync(join(root, `observation-budget-${count}-screen.log`), screen());
+      const db = new DatabaseSync(coordinatorPath, { readOnly: true });
+      try {
+        const terminal = await until("shared observation committed the released result", () => {
+          const row = db.prepare("SELECT terminal_revision,terminal_outcome FROM operations WHERE operation_id=?").get(operationId);
+          return row?.terminal_revision === 1 && row;
+        });
+        assert.equal(terminal.terminal_outcome, "succeeded");
+      } finally { db.close(); }
+      // Read workers reconcile on their own bounded cadence. Measure after
+      // each has had a chance to receive the committed change, including the
+      // unrelated scopes which must stay visually unchanged.
+      await delay(1200);
+      const changed = await readings("changed");
+      const result = changed[0].snapshot.rows.find(row => row.meta.id === id);
+      assert.equal(result?.meta.status, "succeeded");
+      assert.ok(changed[0].notifications > before[0].notifications);
+      assert.ok(changed[0].redraws > before[0].redraws);
+      await delay(1200);
+      const idle = await readings("idle");
+      const work = changed.map((sample, index) => delta(before[index], sample));
+      const idleWork = idle.map((sample, index) => delta(changed[index], sample));
+      const sum = rows => Object.fromEntries(Object.keys(rows[0]).map(key => [key, rows.reduce((total, row) => total + row[key], 0)]));
+      const evidence = { unrelated: count, operationId, id, work, totals: sum(work), idle: idleWork,
+        idleTotals: sum(idleWork), target: result.meta.status, wakeMarkers: before.map((sample, index) => ({ sessionId: sample.sessionId, before: sample.wake, changed: changed[index].wake, idle: idle[index].wake })) };
+      samples.push(evidence);
+      saveReport();
+      for (let index = 1; index <= count; index++) {
+        assert.deepEqual(changed[index].wake, before[index].wake);
+        assert.deepEqual(idle[index].wake, before[index].wake);
+        assert.equal(work[index].notifications, 0);
+        assert.equal(work[index].redraws, 0);
+        assert.equal(idleWork[index].notifications, 0);
+        assert.equal(idleWork[index].redraws, 0);
+      }
+      assert.equal(evidence.totals.upgradeChecks, 0);
+      assert.equal(readFileSync(marker, "utf8"), "started\n");
+      if (baseline) {
+        const growth = ["grant-page", "subagent-page", "owner-read", "shared-process-probe", "sharedLaunches", "exactOperationQueries", "inputStats"]
+          .filter(key => evidence.totals[key] > baseline.totals[key])
+          .map(key => ({ key, before: baseline.totals[key], after: evidence.totals[key] }));
+        assert.deepEqual(growth, [], "Shared task work increased with unrelated foregrounds");
+      } else baseline = evidence;
+    } finally {
+      writeFileSync(marker + ".release", "");
+      try { tmux("kill-server"); } catch { /* Private server may have exited. */ }
+    }
+  }
+}
+
 async function runAcceptance() {
   if (live) return liveAcceptance();
   if (supersede) return supersedeAcceptance();
@@ -1225,6 +1364,10 @@ async function runAcceptance() {
   const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
   if (mode === "observation") {
     await runObservationAcceptance(coordinatorPath);
+    return;
+  }
+  if (mode === "observation-budget") {
+    await runObservationBudget(coordinatorPath);
     return;
   }
   if (hostedCheck === "policy") {
