@@ -54,6 +54,7 @@ describe("cached extension factory lifecycle", () => {
     try {
       await parent.session.bindExtensions({ mode: "tui", uiContext: {
         ...parent.session.extensionRunner!.getUIContext(), ...ui(),
+        theme: { fg: (_color: string, value: string) => value } as ExtensionContext["ui"]["theme"],
       } });
       const state = globalState(), parentCtx = state.uiCtx;
       const provider = state.providers.get("background-tasks");

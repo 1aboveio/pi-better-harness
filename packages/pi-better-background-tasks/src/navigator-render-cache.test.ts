@@ -33,7 +33,7 @@ describe("background-work navigator projection cache", () => {
     const ctx = { cwd: root, mode: "tui", hasUI: true, sessionManager: manager,
       ui: { setStatus() {}, setWidget() {}, setEditorComponent() {} } } as unknown as ExtensionContext;
     const meta: BackgroundTaskMeta = { id: `bg_${manager.getSessionId()}`, kind: "process", status: "running",
-      cwd: root, logPath: join(root, "log"), startedAt: Date.now(), command: "echo ok",
+      cwd: root, logPath: join(root, "log"), startedAt: Date.now(), spawnPid: 0, command: "echo ok",
       callbackOrigin: { cwd: root, sessionId: manager.getSessionId(), branchId: launch } };
     let directMeta = { ...meta, id: "bg_direct_1" };
     let publishDirect: ((meta: BackgroundTaskMeta) => void) | undefined;
