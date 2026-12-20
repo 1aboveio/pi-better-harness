@@ -1110,6 +1110,7 @@ async function runObservationAcceptance(coordinatorPath) {
     const directory = traceDir(label);
     mkdirSync(directory, { mode: 0o700 });
     return foreground(`observation-${label}`, session, { PI_TEST_OBSERVATION_TRACE: directory,
+      PI_BG_OBSERVED_WAITS_DEBUG: "1",
       NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
   };
   const trace = label => readFileSync(join(traceDir(label), "trace.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
@@ -1228,6 +1229,16 @@ async function runObservationAcceptance(coordinatorPath) {
     assert.deepEqual(await b.exit, b.expectedExit);
     assert.equal(receipt(operationId), "handoff-unknown");
     const accepted = completions(originalSession, operationId);
+    const completionId = `background-terminal:${operationId}`;
+    const interruptedTrace = trace("next");
+    const receiptIndex = interruptedTrace.findIndex(row => row.event === "before-receipt" && row.id === `shared-background-callback-v1:${operationId}`);
+    assert.ok(receiptIndex >= 0);
+    const matchesCompletion = row => row.event === "frontend-delivery" && row.receiptId === completionId
+      && row.taskId === id && row.sessionId === terminal.owner_session_id && row.pid === b.child.pid;
+    const queueIndex = interruptedTrace.findIndex(row => matchesCompletion(row) && row.stage === "queue" && row.recipientActive === true);
+    const acceptedIndex = interruptedTrace.findIndex(row => matchesCompletion(row) && row.stage === "handoff" && row.delivered === true);
+    assert.ok(queueIndex >= 0 && acceptedIndex > queueIndex && receiptIndex > acceptedIndex,
+      "native recipient must accept the named completion before the interrupted SQLite receipt");
     // Pi can accept the queued message before starting its completion turn.
     // The receipt is interrupted even if the transcript append has yet to run.
     assert.ok(accepted.length <= 1);
@@ -1243,7 +1254,8 @@ async function runObservationAcceptance(coordinatorPath) {
     const visible = await a.tool("bg_task_status", { id, verbose: true });
     assert.equal(visible.isError, false, JSON.stringify(visible));
     assert.match(visible.result.content[0].text, /succeeded/);
-    report.interruption = { completionId: `background-terminal:${operationId}`, acceptedEntries: accepted.length, entry: recovered[0].id,
+    report.interruption = { completionId, acceptance: [interruptedTrace[queueIndex], interruptedTrace[acceptedIndex], interruptedTrace[receiptIndex]],
+      acceptedEntries: accepted.length, entry: recovered[0].id,
       receipt: receipt(operationId), terminal, visible: visible.result.content[0].text };
     await close(a);
   } finally {
@@ -1315,6 +1327,9 @@ async function runObservationBudget(coordinatorPath) {
         if (!existsSync(path)) return;
         const value = json(path);
         assert.equal(value.snapshot.status, "ready");
+        assert.equal(value.renderHookActive, true, `${window.name}: Navigator redraw observer must be active`);
+        assert.equal(value.sessionId, window.ready.sessionId);
+        assert.equal(value.pid, window.ready.pid);
         const trace = readFileSync(join(window.directory, "trace.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse);
         const events = Object.fromEntries(["grant-page", "subagent-page", "owner-read", "shared-process-probe", "lease-read", "process-launch"].map(name => [name, trace.filter(row => row.event === name).length]));
         events.sharedLaunches = trace.filter(row => row.event === "process-launch" && row.shared).length;
@@ -1336,6 +1351,7 @@ async function runObservationBudget(coordinatorPath) {
       assert.equal(new Set(windows.map(window => window.ready.sessionId)).size, count + 1);
       await until("target Navigator running result", () => screen().split("\n").some(line => line.includes(label) && /running/.test(line)));
       const before = await readings("before");
+      assert.equal(before[0].snapshot.rows.find(row => row.meta.id === id)?.meta.status, "running");
       writeFileSync(marker + ".release", "");
       await until("target Navigator visible terminal result", () => {
         const pane = screen();
@@ -1378,11 +1394,14 @@ async function runObservationBudget(coordinatorPath) {
         assert.equal(work[index].inputStats, 0);
         assert.equal(idleWork[index].notifications, 0);
         assert.equal(idleWork[index].redraws, 0);
+        assert.equal(idleWork[index].exactOperationQueries, 0);
+        assert.equal(idleWork[index].inputStats, 0);
+        assert.equal(changed[index].snapshot.rows.some(row => row.meta.id === id), false);
       }
       assert.equal(evidence.totals.upgradeChecks, 0);
       assert.equal(readFileSync(marker, "utf8"), "started\n");
       if (baseline) {
-        const growth = ["grant-page", "subagent-page", "owner-read", "shared-process-probe", "sharedLaunches", "exactOperationQueries", "inputStats"]
+        const growth = ["grant-page", "subagent-page", "owner-read", "shared-process-probe", "process-launch", "sharedLaunches", "exactOperationQueries", "inputStats"]
           .filter(key => evidence.totals[key] > baseline.totals[key])
           .map(key => ({ key, before: baseline.totals[key], after: evidence.totals[key] }));
         assert.deepEqual(growth, [], "Shared task work increased with unrelated foregrounds");

@@ -15,6 +15,17 @@ if (directory) {
     try { return readFileSync(path(name), "utf8"); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
   };
+  const logError = console.error;
+  console.error = function (...args) {
+    // The native frontend emits handoff only after its callback batcher's
+    // awaited sendMessage has returned (or it finds prior transcript proof).
+    // Persist this witness synchronously before SIGKILL can lose stderr.
+    if (args[0] === "[background-handoff-frontend]" && typeof args[1] === "string") {
+      const fields = JSON.parse(args[1]);
+      if (fields.stage === "queue" || fields.stage === "handoff") record("frontend-delivery", fields);
+    }
+    return logError.apply(this, args);
+  };
   const kill = process.kill;
   process.kill = function (pid, signal) {
     if (signal === 0 && new Error().stack.includes("shared-observation")) record("shared-process-probe", { owner: pid });

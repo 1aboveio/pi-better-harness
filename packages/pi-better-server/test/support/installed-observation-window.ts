@@ -50,6 +50,7 @@ export default function (pi: ExtensionAPI) {
         if (next === sequence) return;
         const metrics = await host.client.request("runtime_get_metrics");
         publish(`sample-${next}.json`, { pid: process.pid, sessionId, notifications, redraws,
+          renderHookActive: typeof wrapped === "function" && state.mainListRequestRender === wrapped,
           upgradeChecks: preflight.metrics().reconciliations, rows: state.mainListRows ?? [],
           snapshot: client.snapshot, metrics });
         sequence = next;
