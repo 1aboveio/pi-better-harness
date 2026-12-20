@@ -19,6 +19,10 @@ export default function (pi: ExtensionAPI) {
   const trace = process.env.PI_TEST_EMBEDDED_TUI_TRACE;
   if (trace) {
     const write = (event: unknown) => appendFileSync(trace, JSON.stringify(event) + "\n");
+    pi.on("session_start", async () => {
+      await observedProfile(getAgentDir())?.start();
+      write({ type: "fixture-tui-ready", pid: process.pid });
+    });
     pi.on("tool_result", write);
     pi.on("agent_settled", () => { appendFileSync(trace, '{"type":"fixture-settled"}\n'); });
     pi.registerCommand("fixture-serving", {

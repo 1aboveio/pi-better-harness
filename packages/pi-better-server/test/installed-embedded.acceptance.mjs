@@ -612,11 +612,7 @@ async function startManagedWatch(ssh, foreign) {
     return result;
   };
   try {
-    const ready = await terminal.screen(/Trust project folder\?|fake-1/);
-    if (ready.includes("Trust project folder?")) {
-      terminal.key("Enter");
-      await terminal.screen(/fake-1/);
-    }
+    await terminal.ready();
     const before = await terminal.serving();
     assert.ok(before.instanceId && before.sessionId);
     const opened = await tool("ssh_session", { action: "open", host: "embedded-fixture" });
@@ -709,11 +705,7 @@ async function supersedeAcceptance() {
   installed(artifacts.candidate);
   const terminal = installedTui(root, cwd, env, [pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe], until);
   try {
-    const ready = await terminal.screen(/Trust project folder\?|fake-1/);
-    if (ready.includes("Trust project folder?")) {
-      terminal.key("Enter");
-      await terminal.screen(/fake-1/);
-    }
+    await terminal.ready();
     const original = await terminal.serving();
     assert.equal(original.serverIdentity, artifacts.serverIdentities[artifacts.candidate["pi-better-server"]]);
     terminal.prompt("/fixture-stage-gate");
