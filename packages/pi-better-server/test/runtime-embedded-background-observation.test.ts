@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs, { appendFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,9 +16,11 @@ import { DEFAULT_CLAIM_GRACE_MS, SUPERVISOR_RECORD_VERSION } from "../../pi-bett
 import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
 import { openSharedBackground } from "../src/runtime/shared-background.ts";
 import { SHARED_OBSERVATION_CAPABILITY, type ObservationCoverageProvider, type ObservationWriter } from "../src/runtime/shared-observation.ts";
+import { withFixtureCleanup } from "./support/fixture-outcome.ts";
 
 const count = () => ({ grantPages: 0, ownerLookups: 0, deadlineReads: 0, processProbes: 0 });
 const build = "verified-background-build";
+type ForegroundStartup = { counts: ReturnType<typeof count>; instanceId: string; mutations: { active: number; leases: number } };
 
 function instrument(tracker: typeof mock, ownerPid: number) {
   const counts = count();
@@ -84,16 +86,24 @@ function registerBackground(store: ReturnType<typeof openStore>, shared: ReturnT
 
 if (!isMainThread) {
   const { agent, contract, now, ownerPid } = workerData;
-  mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  // Leave startup retry timers live while independent SQLite handles open.
+  mock.timers.enable({ apis: ["Date"], now });
   const report = instrument(mock, ownerPid);
   const host = await startSharedEmbeddedBackground(agent, { observationBuildId: build, observationCoverage: admission(agent, contract) });
   await host.client.ready;
   await host.observation?.run();
-  parentPort!.postMessage(report());
-  parentPort!.on("message", async () => {
+  const port = parentPort!;
+  port.postMessage({ counts: report(), instanceId: host.instanceId, mutations: host.mutationMetrics() } satisfies ForegroundStartup);
+  port.on("message", async (command: string) => {
+    if (command === "stop") {
+      await host.stop();
+      assert.deepEqual(host.mutationMetrics(), { active: 0, leases: 0 });
+      port.close();
+      return;
+    }
     mock.timers.tick(1000);
     await host.observation?.run();
-    parentPort!.postMessage(report());
+    port.postMessage(report());
   });
 } else test("Embedded recovery discovery has the same cost with 1 and 16 unrelated foregrounds", {
   skip: !["darwin", "linux"].includes(process.platform), timeout: 30_000,
@@ -106,13 +116,16 @@ if (!isMainThread) {
   const now = Date.now();
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
   const report = instrument(t.mock, process.pid);
-  const workers: Worker[] = [];
-  const shared = openSharedBackground(agent, "fixture-admitting-host");
-  shared.activate();
-  const store = openStore({ path: shared.database, sharedBackground: true });
-  const contract = store.coordinationStatus();
-  const host = await startSharedEmbeddedBackground(agent, { observationBuildId: build, observationCoverage: admission(agent, contract) });
-  try {
+  const workers: { worker: Worker; nextMessage: () => Promise<unknown> }[] = [];
+  const instances = new Set<string>();
+  let hostToStop: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+  let storeToClose: ReturnType<typeof openStore> | undefined;
+  await withFixtureCleanup(async () => {
+    const shared = openSharedBackground(agent, "fixture-admitting-host");
+    shared.activate();
+    const store = storeToClose = openStore({ path: shared.database, sharedBackground: true });
+    const contract = store.coordinationStatus();
+    const host = hostToStop = await startSharedEmbeddedBackground(agent, { observationBuildId: build, observationCoverage: admission(agent, contract) });
     await host.client.ready;
     await host.observation!.run();
     report();
@@ -130,16 +143,27 @@ if (!isMainThread) {
     journal.finish(owner.sessionId, "request", { taskId }, shared.owner);
 
     const addForeground = async () => {
-      const worker = new Worker(new URL(import.meta.url), { execArgv: ["--import", "tsx"],
+      // The source graph is erasable TypeScript. Each worker owns a real host and
+      // SQLite handle without initializing another tsx loader and transform graph.
+      const worker = new Worker(new URL(import.meta.url), { execArgv: [],
         workerData: { agent, contract, now, ownerPid: process.pid } });
-      workers.push(worker);
-      const [startup] = await once(worker, "message");
-      assert.deepEqual(startup, count());
+      const messages = on(worker, "message", { close: ["exit"], signal: t.signal });
+      const nextMessage = async () => {
+        const message = await messages.next();
+        assert.ok(!message.done, "Embedded foreground exited before replying");
+        return message.value[0];
+      };
+      workers.push({ worker, nextMessage });
+      const startup = await nextMessage() as ForegroundStartup;
+      assert.deepEqual(startup.counts, count());
+      assert.deepEqual(startup.mutations, { active: 1, leases: 1 });
+      assert.notEqual(startup.instanceId, host.instanceId);
+      assert.ok(!instances.has(startup.instanceId), "each worker owns a distinct Embedded foreground");
+      instances.add(startup.instanceId);
     };
-    const runPeers = () => Promise.all(workers.map(async worker => {
-      const result = once(worker, "message");
+    const runPeers = () => Promise.all(workers.map(async ({ worker, nextMessage }) => {
       worker.postMessage("tick");
-      assert.deepEqual((await result)[0], count());
+      assert.deepEqual(await nextMessage(), count());
     }));
     await addForeground();
     for (const peers of [1, 16]) {
@@ -162,18 +186,28 @@ if (!isMainThread) {
       await host.observation!.run();
       assert.equal(recovered(), expected, "one batch can advance only one bounded reservation page");
     }
-  } finally {
-    await Promise.all(workers.map(worker => worker.terminate()));
-    await host.stop();
-    store.close();
+    await Promise.all(workers.map(async ({ worker }) => {
+      const exited = once(worker, "exit", { signal: t.signal });
+      worker.postMessage("stop");
+      assert.deepEqual(await exited, [0]);
+    }));
+  }, async () => {
     t.mock.timers.reset();
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgent;
-    if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
-    rmSync(agent, { recursive: true, force: true });
-  }
+    try {
+      await Promise.all(workers.map(({ worker }) => worker.terminate()));
+    } finally {
+      try { await hostToStop?.stop(); }
+      finally {
+        storeToClose?.close();
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+        if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = previousAgent;
+        if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+        rmSync(agent, { recursive: true, force: true });
+      }
+    }
+  });
 });
 
 if (isMainThread) test("Embedded takeover imports late exact Background evidence once and preserves owner delivery", {
