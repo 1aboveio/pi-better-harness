@@ -3,11 +3,15 @@ import assert from "node:assert/strict";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createServer, connect, type Socket } from "node:net";
 import { on, once } from "node:events";
-import { mkdirSync, writeFileSync, readFileSync, rmSync, renameSync, appendFileSync, statSync, openSync, closeSync, writeSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, renameSync, appendFileSync, statSync, openSync, closeSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { PassThrough } from "node:stream";
 import { MessageChannel, receiveMessageOnPort, type Worker } from "node:worker_threads";
+import { querySourceReady } from "./support/query-bootstrap.ts";
 import { fixture } from "./support/query-fixture.ts";
+import { WorkQueryExecutor, type QueryExecutorOptions } from "../src/runtime/query-executor.ts";
 import { HostSourceWatches, nativeWatch } from "../src/runtime/source-watch.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
 const { commitMetadata } = await import(String("../scripts/event-publication/commit.mjs"));
@@ -1352,6 +1356,78 @@ test("diagnostic liveness does not wait behind SQLite while fresh idle checks st
     await finished;
     await fresh;
   } finally { await f.close(); }
+});
+
+for (const embedded of [true, false]) test(embedded
+  ? "Embedded revisions skip process start checks and retain notifications and fresh explicit checks"
+  : "default daemon revisions publish verified hold reasons and notify subscribers",
+{ timeout: 10000, skip: process.platform === "win32" ? "Windows does not use ps for process start checks" : false }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "query-liveness-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const id = "sa_running", name = "running worker", start = "Mon Jan  5 12:00:00 2026";
+  const identity = join(root, "ps-start");
+  writeFileSync(identity, start);
+  const dir = join(root, "runs", id);
+  mkdirSync(dir, { recursive: true });
+  const queryWorker = new URL("../src/runtime/query-worker.mjs", import.meta.url).href;
+  const workerUrl = new URL(`data:text/javascript,${encodeURIComponent(`
+    import childProcess from "node:child_process";
+    import { readFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { parentPort } from "node:worker_threads";
+    const { execFileSync } = childProcess;
+    childProcess.execFileSync = (file, args, options) => {
+      if (file !== "ps" || !args?.includes("lstart=") || !args.includes(String(process.pid))) {
+        return execFileSync(file, args, options);
+      }
+      parentPort.postMessage({ type: "test-process-start-check" });
+      return readFileSync(${JSON.stringify(identity)}, "utf8");
+    };
+    syncBuiltinESMExports();
+    await import(${JSON.stringify(queryWorker)});
+  `)}`);
+  const options: QueryExecutorOptions = embedded ? { publishRevisionLiveness: false, compiledReadModel: true } : {};
+  const executor = new WorkQueryExecutor(root, "query-liveness", {
+    ...options, workerUrl, modelOptions: { baseDir: root, durableDir: join(root, "durable"), intervalMs: 60000 },
+  });
+  const worker = (executor as unknown as { worker: Worker }).worker;
+  const stream = new PassThrough();
+  const connection = executor.connect(stream);
+  let checks = 0;
+  worker.on("message", message => { if (message.type === "test-process-start-check") checks++; });
+  try {
+    await querySourceReady(worker, () => executor.observation());
+    const initial = JSON.parse((await connection.handle({ type: "runtime_subscribe", scope: { cwd: root } })).json);
+    assert.equal(initial.rows.length, 0);
+    const events = on(stream, "data", { close: ["close"], signal: AbortSignal.timeout(5000) });
+    const path = join(dir, "meta.json");
+    writeFileSync(path + ".tmp", JSON.stringify({ id, name, cwd: root, status: "running", pid: process.pid, pidStartTime: start, startedAt: 1 }));
+    renameSync(path + ".tmp", path);
+    let notified = false;
+    for await (const [chunk] of events) {
+      const snapshot = JSON.parse(String(chunk)).event?.snapshot;
+      if (snapshot?.rows.some((row: any) => row.meta.id === id && row.meta.name === name)) {
+        notified = true;
+        break;
+      }
+    }
+    assert.ok(notified, "the subscriber should receive the committed worker row");
+    assert.equal(executor.observation().status, "ready");
+    const holdsWorker = (reasons: Array<{ kind?: string; id?: string }>) => reasons.some(reason => reason.kind === "worker" && reason.id === id);
+    if (!embedded) {
+      assert.ok(checks > 0, "the daemon should verify a worker's process start before publishing its hold");
+      assert.ok(holdsWorker(executor.observation().reasons));
+      return;
+    }
+    assert.equal(checks, 0, "Embedded publication should skip process start checks for the running worker");
+    assert.deepEqual(executor.observation().reasons, []);
+    assert.ok(holdsWorker(await executor.livenessReasons()));
+    assert.ok(holdsWorker(await executor.upgradeObligations()));
+    writeFileSync(identity, "a different process start");
+    assert.ok(!holdsWorker(await executor.livenessReasons()), "explicit liveness must recheck the current process identity");
+    assert.ok((await executor.upgradeObligations()).some(reason => reason.kind === "unresolved-writer" && reason.id === id),
+      "explicit upgrade checks must still report an unverified writer");
+  } finally { stream.destroy(); await executor.close(); }
 });
 
 test("ordinary replies and publications do not resample inbox diagnostics", { timeout: 10000 }, async () => {
