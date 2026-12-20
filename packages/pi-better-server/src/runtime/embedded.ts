@@ -29,7 +29,7 @@ import { supervisorReviewControl } from "./supervisor-review-control.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { BACKGROUND_LIST_PROJECTION_CAPABILITY, sharedBackgroundRead } from "./shared-background-read.ts";
 import { prepareDarwinSourceWatch } from "./source-watch.ts";
-import { sharedObservationRuntime } from "./shared-observation.ts";
+import { sharedObservationRuntime, type ObservationCoverageProvider } from "./shared-observation.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -68,6 +68,8 @@ type SharedEmbeddedOptions = {
   generationLease?: number;
   /** Build identity verified by the caller's retained-generation boundary. */
   observationBuildId?: string;
+  /** Private writer-admission proof, covering both existing and newly admitted writers of the source. */
+  observationCoverage?: ObservationCoverageProvider;
   sharedSubagents?: boolean;
   ordinarySubagents?: boolean;
 };
@@ -131,14 +133,14 @@ async function openSharedEmbedded(agentDirectory: string, options: SharedEmbedde
     }
     prepareDarwinSourceWatch();
     return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease,
-      subagents, options.ordinarySubagents, sharedSubagentRefusal, staged, options.observationBuildId);
+      subagents, options.ordinarySubagents, sharedSubagentRefusal, staged, options.observationBuildId, options.observationCoverage);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
   lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number,
   subagents?: ReturnType<typeof prepareSharedSubagentLaunch>, ordinarySubagents = false, sharedSubagentRefusal?: string,
-  staged = false, observationBuildId?: string) {
+  staged = false, observationBuildId?: string, observationCoverage?: ObservationCoverageProvider) {
   const ports: Map<string, ResultPort> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (!staged && ports.has(root)) {
     if (subagents) void subagents.close().finally(lease.release);
@@ -279,7 +281,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       }
       idleChecks = idle ? (idleChecks + 1) % 5 : 0;
       if (phase === "serving") {
-        try { subagents?.inspectShared(); }
+        try { if (subagents && !observation?.participates("subagents")) subagents.inspectShared(); }
         finally { subagents?.pollRecipient(); }
       }
       recoveryFailure = undefined;
@@ -317,6 +319,9 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
   }
   if (!staged) ports.set(root, resultPort);
+  if (subagents && observationBuildId && observationCoverage) {
+    observation?.register(subagents.inspectionSource(() => observationCoverage("subagents", instance)));
+  }
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", BACKGROUND_LIST_PROJECTION_CAPABILITY) : capabilities;
   if (subagents) localCapabilities.push("runtime-shared-subagent-v1");
   if (subagents && ordinarySubagents) localCapabilities.push("runtime-shared-subagent-tools-v1");
