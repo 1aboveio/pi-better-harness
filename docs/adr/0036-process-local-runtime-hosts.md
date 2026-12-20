@@ -1,14 +1,38 @@
 # Process-local runtime hosts and generation retention
 
-**Status** Accepted direction in #1107. Wave 0 (#1111) verifies installed generation retention and isolated foreground Background execution. The remaining release gates are below.
+**Status** Accepted. The handoff decision below revises the process-lifetime pin in [#1107](https://github.com/1aboveio/pi-better-harness/issues/1107). Live handoff is pending implementation. The installed coexistence evidence below describes the existing behavior.
 
 ## Decision
 
 Each foreground Pi process hosts matching runtime code for task execution and live control. Compatible hosts will coordinate through durable task records, atomic claims and fenced ownership. Remote control and unattended operation still need their own host and transport. Direct execution remains available. Startup defaults stay in force. This direction supersedes private Node distribution research for Embedded (#1066). [Daemon ownership and activation](0023-unified-server-runtime.md)
 
-Installation publishes code for new processes. A running process, including its child workers, keeps its original code, transitive dependencies, lazy imports and file-backed resources. Installation, runtime activation and durable data migration are separate operations.
+Installation, runtime activation and durable data migration remain separate operations. Pin each admitted execution to its immutable generation, including dependencies, lazy imports and file-backed resources. A compatible foreground can change which generation observes existing work and admits new tasks. This lets one `pi update` reach running Pi windows without restarting tasks or closing SSH logins.
 
-## Installed coexistence
+## Doctor checks before Embedded handoff
+
+After a complete install, publish the candidate build identity once per canonical agent directory. The npm hook may prepare files but cannot authorize activation or prompt. A stable manager in each participating Pi process receives the update through shared coordination and checks the current candidate when it resumes. Keep Embedded process-local. Reuse the coordinator and existing notifications without electing a global host or adding a polling timer per session.
+
+Extend [Runtime Doctor](../../packages/pi-better-harness/docs/runtime-doctor.md) to check the candidate against the serving generation. Share package and integrity checks for identical inputs. Each foreground verifies its own Node ABI, SDK, permissions, active owners, required capabilities and coordination protocol, schema and record compatibility. Check the structured results. Doctor's exit code alone only indicates whether it produced a report.
+
+| Upgrade finding | Action |
+| --- | --- |
+| All required checks pass | Switch automatically without prompting. |
+| A known operation temporarily prevents handoff | Keep serving and retry when the operation settles. |
+| An advisory risk or incomplete optional check affects the upgrade | Explain the impact and ask once across windows whether to proceed. Keep the current generation on decline or in the absence of an answer. |
+| Required compatibility, integrity, policy or ownership cannot be verified | Block the affected switch and report the remedy. Approval cannot bypass these checks. |
+
+One interactive foreground records the decision for the agent directory, candidate and reviewed risks. Recheck the target and relevant evidence before switching. A superseding install invalidates pending activation of the older candidate. Unrelated Doctor warnings do not trigger an upgrade prompt.
+
+## Switching a live foreground
+
+1. Load a separate candidate host without admitting work or delivering events. Keep the old host available. Processes that predate this capability keep their generation until a one-time restart.
+2. Pause new admissions locally. Restore the original session and branch subscriptions from durable records, refresh snapshots and reconcile pending requests and notifications under [ADR 0029](0029-notification-delivery.md). Fence the old delivery path before enabling the new one. Never replay a launch whose outcome is unknown.
+3. Route new work to the verified candidate. Existing Background Tasks and Subagents retain their IDs, runners, execution authority, permissions and cancellation rights. Retain any original control path they still need. Keep SSH connections and watch schedules with their owners, including deadlines and log offsets. Avoid a Pi session reload or shutdown. Direct and Managed work stays on its original backend.
+4. On failure, restore a single verified serving path and report the cause. If ownership is uncertain, suspend affected actions until reconciled. Retire the old host and its files only after the last verified reference is released. Never reverse a durable migration to recover a foreground.
+
+Doctor reports the installed and serving builds and the outcome for each participating foreground, including deferred, blocked and restart-required cases. A successful installation alone cannot establish that every foreground switched.
+
+## Installed coexistence evidence
 
 The published-package baseline (`b2883c14`) used `pi update --extensions` with a live Direct Background Task. A continued running, then resolved B's Server module and resource and started a Subagent using B's code. The explicit `extensions/runtime-generation/index.ts` entry uses the offline build selection and loads Background Tasks and Subagents from that path. Enable it only in a disposable macOS or Linux agent directory with both components set to Direct and ordinary Harness extensions disabled. Selection is process-local and survives a session reload.
 
@@ -47,6 +71,13 @@ Daemon and Embedded share the [Supervisor subject, investigation and follow-up c
 Reuse scoped notifications, bounded recovery and the installed performance workload in [#1159](https://github.com/1aboveio/pi-better-harness/issues/1159). Measure whether one subject change causes extra queries, scans or model wakes as unrelated sessions increase. Count all host and worker costs, including frontend latency. Adding Supervisor does not authorize a dedicated daemon or a change in startup defaults.
 
 ## Remaining gates
+
+Exercise a real `pi update` with two running Pi windows, a Background Task, a Subagent and an open SSH login.
+
+- A clean candidate switches without prompting. An advisory finding prompts once across both windows. Decline or silence keeps the serving build. Approval cannot override a required check in either window or authorize a newer candidate. A busy window retries at a safe point without delaying the other.
+- New admissions use the candidate. The original owner can still cancel its task and an unauthorized session cannot. SSH needs no second login. An interrupted install or failed handoff leaves the previous generation usable and a later retry succeeds.
+- During uninterrupted handoff, each eligible recipient receives one completion. If the recipient crashes after acceptance but before persisting its receipt, redelivery may occur under [ADR 0029](0029-notification-delivery.md). Preserve event identity, one execution, one durable completion and at most one consumption of each wait.
+- Under [ADR 0032](0032-runtime-performance-design.md), compare one task change with 1 and 16 unrelated sessions. Neither case should trigger upgrade checks or wake unrelated sessions. During an upgrade, share identical checks and verify each participating host locally.
 
 1. Keep product version, build identity, coordination protocol, storage schema and record capabilities distinct. Before shared writers, prove at least adjacent generations can preserve new semantics and reject unknown capabilities without acting. Current transport version 1, coordinator schema 4 and Wave 0 record version 1 convey no mixed-writer guarantee.
 2. Use the existing coordinator and test cross-process admission, atomic claims, fencing, global budgets, durable event/result and Supervisor deduplication. Handle an ambiguous launch by reconciling an exact receipt and verified process identity. Test concurrent and crashed owners, including legacy Direct and Daemon users before sharing writer state.
