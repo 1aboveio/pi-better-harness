@@ -1,7 +1,9 @@
 // Generated from packages/operation-coordinator/src/shared-subagent-launch.ts. Do not edit directly.
 import { createHash, randomBytes } from "node:crypto";
-import type { StoreContext } from "./sqlite.ts";
+import type { StatementLike, StoreContext } from "./sqlite.ts";
 import type { LaunchAttempt } from "./subagent-launch.ts";
+import { installSharedSubagentChanges, SHARED_SUBAGENT_CHANGE_PAGE, SHARED_SUBAGENT_NOTIFICATION_PAGE,
+    type SharedSubagentChange, type SharedSubagentNotification, type SharedSubagentReceipt } from "./shared-subagent-changes.ts";
 
 export type SharedSubagentOwner = { instance: string; pid: number; start: string };
 export const SHARED_EXECUTION_CAPACITY = 32;
@@ -29,13 +31,24 @@ export function installSharedSubagentJournal(context: StoreContext) {
             ('index', 'shared_subagent_unresolved_conversation_v1', 'shared_subagent_attempts_v1'),
             ('index', 'shared_subagent_intent_key_v1', 'shared_subagent_intents_v1'),
             ('index', 'shared_subagent_pending_notifications_v1', 'shared_subagent_notifications_v1'),
-            ('index', 'shared_subagent_unbound_v1', 'shared_subagent_slots_v1'))
+            ('index', 'shared_subagent_unbound_v1', 'shared_subagent_slots_v1'),
+            ('index', 'shared_subagent_bound_owner_v1', 'shared_subagent_slots_v1'),
+            ('table', 'shared_subagent_change_source_v1', 'shared_subagent_change_source_v1'),
+            ('table', 'shared_subagent_changes_v1', 'shared_subagent_changes_v1'),
+            ('trigger', 'shared_subagent_changes_retention_v1', 'shared_subagent_changes_v1'),
+            ('trigger', 'shared_subagent_slot_added_v1', 'shared_subagent_slots_v1'),
+            ('trigger', 'shared_subagent_slot_removed_v1', 'shared_subagent_slots_v1'),
+            ('trigger', 'shared_subagent_slot_changed_v1', 'shared_subagent_slots_v1'),
+            ('trigger', 'shared_subagent_notification_added_v1', 'shared_subagent_notifications_v1'),
+            ('trigger', 'shared_subagent_notification_removed_v1', 'shared_subagent_notifications_v1'),
+            ('trigger', 'shared_subagent_notification_changed_v1', 'shared_subagent_notifications_v1'))
         SELECT 1 FROM required WHERE NOT EXISTS (
             SELECT 1 FROM main.sqlite_schema AS actual
             WHERE actual.type=required.type AND actual.name=required.name AND actual.tbl_name=required.tbl_name
         ) LIMIT 1`).get();
     if (!missing) return;
-    context.transaction(() => context.db.exec(`
+    context.transaction(() => {
+        context.db.exec(`
         CREATE TABLE IF NOT EXISTS shared_subagent_intents_v1 (
             owner TEXT NOT NULL, key TEXT NOT NULL, digest TEXT NOT NULL, writer TEXT NOT NULL, result TEXT,
             PRIMARY KEY(owner,key)) WITHOUT ROWID;
@@ -59,13 +72,16 @@ export function installSharedSubagentJournal(context: StoreContext) {
         CREATE INDEX IF NOT EXISTS shared_subagent_unbound_v1 ON shared_subagent_slots_v1(owner,key) WHERE id IS NULL;
         CREATE TABLE IF NOT EXISTS shared_subagent_inspection_v1 (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), token TEXT NOT NULL, until_ms INTEGER NOT NULL);
-    `));
+        `);
+        installSharedSubagentChanges(context);
+    });
 }
 
 /** The Background reservation table counts both kinds, including from earlier Background-only writers. */
 export class SharedSubagentLaunchJournal {
     private readonly context: StoreContext;
     private readonly alive: () => void;
+    private changeStatement?: StatementLike;
     constructor(context: StoreContext, alive: () => void) {
         this.context = context;
         this.alive = alive;
@@ -203,18 +219,65 @@ export class SharedSubagentLaunchJournal {
             return true;
         });
     }
-    pendingNotifications(owners: readonly string[]) {
-        return this.db.prepare(`SELECT id,label,outcome FROM shared_subagent_notifications_v1
-            WHERE claimed=0 AND owner IN (SELECT value FROM json_each(?)) ORDER BY id LIMIT 32`)
-            .all(JSON.stringify(owners)) as { id: string; label: string; outcome: string }[];
+    changePage(after: number | null) {
+        // Read the watermark, retention boundary, and page in one snapshot.
+        const db = this.db;
+        const statement = this.changeStatement ??= db.prepare(`SELECT generation, latest, earliest, page.seq, page.kind, page.owner, page.id
+            FROM shared_subagent_change_source_v1
+            CROSS JOIN (SELECT (SELECT seq FROM shared_subagent_changes_v1 ORDER BY seq DESC LIMIT 1) AS latest,
+                               (SELECT seq FROM shared_subagent_changes_v1 ORDER BY seq LIMIT 1) AS earliest)
+            LEFT JOIN (SELECT seq,kind,owner,id FROM shared_subagent_changes_v1 WHERE seq>? ORDER BY seq LIMIT ?) AS page ON 1
+            WHERE singleton=1 ORDER BY page.seq`);
+        const rows = statement.all(after, SHARED_SUBAGENT_CHANGE_PAGE);
+        const source = rows[0];
+        if (typeof source?.generation !== "string") throw new Error("Shared Subagent change source unavailable");
+        return { generation: source.generation, latest: Number(source.latest ?? 0), earliest: Number(source.earliest ?? 0),
+            changes: rows.filter(row => row.seq !== null) as SharedSubagentChange[] };
     }
-    claimNotification(id: string, owners: readonly string[]) {
+    visibleSlots(owners: readonly string[]) {
+        return this.db.prepare(`SELECT s.owner,s.id FROM json_each(?) AS o CROSS JOIN shared_subagent_slots_v1 AS s
+            INDEXED BY shared_subagent_bound_owner_v1 WHERE s.owner=o.value AND s.id IS NOT NULL`)
+            .all(JSON.stringify(owners)) as { owner: string; id: string }[];
+    }
+    visibleSlot(owner: string, id: string) {
+        return Boolean(this.db.prepare("SELECT 1 FROM shared_subagent_slots_v1 WHERE id=? AND owner=?").get(id, owner));
+    }
+    pendingNotification(owner: string, id: string) {
+        return this.db.prepare(`SELECT owner,id,label,outcome FROM shared_subagent_notifications_v1
+            WHERE id=? AND owner=? AND claimed=0`).get(id, owner) as SharedSubagentNotification | undefined;
+    }
+    pendingNotificationPage(owners: readonly string[], firstAfter: string, limit: number) {
+        const seek = this.db.prepare(`SELECT owner,id,label,outcome FROM shared_subagent_notifications_v1
+            WHERE claimed=0 AND owner=? AND id>? ORDER BY id LIMIT ?`);
+        const capacity = Math.min(limit, SHARED_SUBAGENT_NOTIFICATION_PAGE);
+        const rows: SharedSubagentNotification[] = [];
+        for (const [index, owner] of owners.entries()) {
+            rows.push(...seek.all(owner, index === 0 ? firstAfter : "", capacity - rows.length) as SharedSubagentNotification[]);
+            if (rows.length === capacity) return { rows, ownersDone: index, after: rows.at(-1)!.id };
+        }
+        return { rows, ownersDone: owners.length, after: "" };
+    }
+    claimNotification(id: string, owner: string, generation: string) {
         return this.transaction(() => Boolean(this.db.prepare(`UPDATE shared_subagent_notifications_v1 SET claimed=1
-            WHERE id=? AND claimed=0 AND owner IN (SELECT value FROM json_each(?))`).run(id, JSON.stringify(owners)).changes));
+            WHERE id=? AND claimed=0 AND owner=? AND
+            EXISTS (SELECT 1 FROM shared_subagent_change_source_v1 WHERE singleton=1 AND generation=?)`).run(id, owner, generation).changes));
     }
-    receiptNotification(id: string, owners: readonly string[], entry: string) {
-        this.transaction(() => this.db.prepare(`UPDATE shared_subagent_notifications_v1 SET entry=?
-            WHERE id=? AND claimed=1 AND entry IS NULL AND owner IN (SELECT value FROM json_each(?))`).run(entry, id, JSON.stringify(owners)));
+    receiptNotification(id: string, owns: (owner: string) => boolean, entry: string, generation: string): SharedSubagentReceipt {
+        const read = () => this.db.prepare(`SELECT owner,entry FROM shared_subagent_notifications_v1
+            WHERE id=? AND claimed=1 AND
+            EXISTS (SELECT 1 FROM shared_subagent_change_source_v1 WHERE singleton=1 AND generation=?)`).get(id, generation);
+        const row = read();
+        if (typeof row?.owner !== "string" || !owns(row.owner)) return "unconfirmed";
+        const owner = row.owner;
+        if (row.entry !== null) return row.entry === entry ? "already-recorded" : "unconfirmed";
+        return this.transaction(() => {
+            if (this.db.prepare(`UPDATE shared_subagent_notifications_v1 SET entry=?
+                WHERE id=? AND claimed=1 AND entry IS NULL AND owner=? AND
+                EXISTS (SELECT 1 FROM shared_subagent_change_source_v1 WHERE singleton=1 AND generation=?)`)
+                .run(entry, id, owner, generation).changes) return "recorded";
+            const existing = read();
+            return existing?.owner === owner && existing.entry === entry ? "already-recorded" : "unconfirmed";
+        });
     }
     stop(id: string, owner: string) {
         return this.transaction(() => {
@@ -231,10 +294,6 @@ export class SharedSubagentLaunchJournal {
             return Boolean(row && sameSharedSubagentWriter(row.writer, writer) && row.outcome === null
                 && this.db.prepare("UPDATE shared_subagent_attempts_v1 SET stop='acting' WHERE id=? AND stop='requested'").run(id).changes);
         });
-    }
-    activeForOwners(owners: readonly string[]) {
-        return this.db.prepare(`SELECT owner,id FROM shared_subagent_slots_v1 WHERE id IS NOT NULL
-            AND owner IN (SELECT value FROM json_each(?))`).all(JSON.stringify(owners)) as { owner: string; id: string }[];
     }
     ownedSlots(writer: SharedSubagentOwner) {
         return this.db.prepare(`SELECT s.id FROM shared_subagent_slots_v1 s JOIN shared_subagent_intents_v1 i USING(owner,key)

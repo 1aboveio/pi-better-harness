@@ -46,7 +46,7 @@ export function embeddedWorkObservation<Row>(embedded: { root: string; stop(id: 
     const current = generation;
     const rows = new Map<string, Row>();
     snapshot = { status: "rebuilding", rows: [], reason: "Waiting for Embedded subagent activity." };
-    const activity: NonNullable<EmbeddedSubagentRecipient["activity"]> = runs => {
+    const activity: NonNullable<EmbeddedSubagentRecipient["activity"]> = (runs, complete = true) => {
         if (current !== generation) return true;
         const active = new Set(runs.map(run => run.id));
         let updated = false;
@@ -56,13 +56,14 @@ export function embeddedWorkObservation<Row>(embedded: { root: string; stop(id: 
             const row = read(id, branchId);
             if (row) { rows.set(id, row); updated = true; }
         }
-        const ready = rows.size === runs.length;
-        if (!ready && snapshot.status === "rebuilding" && !updated) return false;
+        const allMetadata = rows.size === runs.length;
+        const ready = complete && allMetadata;
+        if (!ready && snapshot.status === "rebuilding" && !updated) return allMetadata;
         snapshot = { status: ready ? "ready" : "rebuilding", rows: [...rows.values()], embedded,
             activity: { active: rows.size }, observedAtLocal: Date.now() };
         changed();
         for (const notify of observationListeners) notify();
-        return ready;
+        return allMetadata;
     };
     return activity;
 }

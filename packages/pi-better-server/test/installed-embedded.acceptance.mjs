@@ -243,7 +243,8 @@ function foreground(label, session, extraEnv = {}) {
   // Foregrounds can resume the same session with the same transcript length.
   const tool = async (name, params, key = `${label}-tool-${++toolSequence}`) => {
     const after = events.length;
-    await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}` }, name);
+    // A completion can start its own turn between the previous idle reply and this prompt.
+    await rpc("prompt", { message: `background fixture ${JSON.stringify({ name, params, key })}`, streamingBehavior: "followUp" }, name);
     const done = await find(event => event.type === "tool_execution_end" && event.toolName === name, after);
     if (windows) {
       // Pi emits this after the installed extension hooks finish the turn.
@@ -805,9 +806,9 @@ async function runAcceptance() {
       const own = await launch(b, marker, false);
       assert.equal(own.result.details?.executionMode, "embedded", JSON.stringify(own));
       await until("B Background payload did not run", () => existsSync(marker));
-      assert.equal(readFileSync(marker, "utf8"), "started\n");
       await until("B Background terminal result did not arrive", async () =>
         /succeeded/i.test((await b.tool("bg_task_status", { id: own.result.details.id, verbose: true })).result.content[0].text));
+      assert.equal(readFileSync(marker, "utf8"), "started\n");
       report.b.backgroundTask = own.result.details.id;
     }
     const sibling = foreground("embedded-subagent-sibling", siblingFile);
@@ -856,13 +857,20 @@ async function runAcceptance() {
     await a.rpc("new_session");
     heldOriginal();
     stages?.assertLiveOwner(offline.gate(prompt));
+    const deliveryStartedAt = Date.now();
     offline.release(prompt);
     report.originalModelGate.releasedElapsedMs = performance.now() - requestedAt;
     const receipt = await until("Ordinary owner completion was not persisted and receipted", () => notification(subagentId)?.entry);
+    const receiptObservedAt = Date.now();
     posixWorkers.delete(originalWorker.writerPid);
     const transcriptCallbacks = () => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
       entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
-    assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
+    const completedCallbacks = transcriptCallbacks();
+    assert.deepEqual(completedCallbacks.map(entry => entry.id), [receipt]);
+    const transcriptAt = Date.parse(completedCallbacks[0].timestamp);
+    report.ordinaryDeliveryTiming = { releaseToTranscriptMs: Number.isFinite(transcriptAt) ? transcriptAt - deliveryStartedAt : null,
+      releaseToReceiptObservedMs: receiptObservedAt - deliveryStartedAt,
+      transcriptToReceiptObservedMs: Number.isFinite(transcriptAt) ? receiptObservedAt - transcriptAt : null };
     const completed = await b.tool("subagent_result", { id: subagentId, max_bytes: 8192 });
     assert.equal(completed.isError, false, JSON.stringify(completed));
     assert.ok(completed.result.content[0].text.includes(answer), JSON.stringify(completed));

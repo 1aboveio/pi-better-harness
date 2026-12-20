@@ -2,6 +2,7 @@ import { withHarnessCommands } from "./shared-harness-commands.ts";
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.ts";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.ts";
+import { embeddedRecipientTranscript, savedSubagentReceiptReader } from "./embedded-recipient.ts";
 import { captureLaunchContext } from "./launch-context.ts";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -9,7 +10,7 @@ import { directStorage, sharedSubagentStorage } from "./session-store.ts";
 import { subagentRuntimeMode, writeExecutionMode } from "./config.ts";
 import { RUNTIME_MODE_STATUS_REQUEST, canFallbackToDirect, isExecutionOverride, type RuntimeAvailability,
     type RuntimeBackend, type RuntimeFailure, type RuntimeModeStatusRequest } from "./shared-runtime-mode.ts";
-import { foregroundProfile, isHostedRuntime, waitForProfile, type EmbeddedSubagentRecipient } from "./shared-runtime-profile.ts";
+import { foregroundProfile, isHostedRuntime, waitForProfile } from "./shared-runtime-profile.ts";
 import { FOREGROUND_EXECUTION_POLICY_TEXT } from "./shared-execution-policy.ts";
 import { verifyManagedFallbackState } from "./managed-launch-client.ts";
 /**
@@ -5015,6 +5016,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     });
 
     pi.on("session_tree", async (_event, ctx) => {
+        invalidateEmbeddedBranch?.();
         setCallbackBatchContext(pi, ctx);
         agentSessionSettings.restore(ctx);
         try { noteCatalogHost(catalogHostFrom(ctx)); } catch { /* catalog inspection stays undecided */ }
@@ -5027,11 +5029,13 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     // "no background resources at load" rule.
     let restoreObservation: NodeJS.Immediate | undefined;
     let detachEmbeddedRecipient: (() => void) | undefined;
+    let invalidateEmbeddedBranch: (() => void) | undefined;
     let offFirstAssignment: (() => void) | undefined;
     const cancelDeferredObservation = () => {
         if (restoreObservation) clearImmediate(restoreObservation);
         detachEmbeddedRecipient?.();
         detachEmbeddedRecipient = undefined;
+        invalidateEmbeddedBranch = undefined;
         offFirstAssignment?.();
         offFirstAssignment = undefined;
     };
@@ -5126,68 +5130,49 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 });
             }
             if (!sessionTornDown && foreground === sessionOwner && profile?.snapshot().backends.subagents === "embedded") {
-                let branch: ReturnType<typeof ctx.sessionManager.getBranch> = [];
-                let leaf: string | null | undefined;
-                let scope: ReturnType<EmbeddedSubagentRecipient["scope"]>;
-                let reconciledLeaf: string | undefined;
-                const receipted = new Set<string>();
                 const origin = verifiedOriginFromContext(ctx);
                 const host = profile.embedded();
-                if (origin?.sessionId && host) detachEmbeddedRecipient = host.attachSubagentRecipient?.({
-                    activity: embeddedWorkObservation({
-                        root: host.root,
-                        stop(id) {
-                            void embeddedRequest(randomUUID(), "subagent_stop", { id }, ctx).then(result => {
-                                if (result.isError) throw new Error(result.content[0]?.text ?? "Stop request failed");
-                            }).catch(error => {
-                                if (!sessionTornDown && foreground === sessionOwner) ctx.ui.notify(`Cannot stop ${id}: ${String(error)}`, "warning");
-                            });
+                if (origin?.sessionId && host) {
+                    const transcript = embeddedRecipientTranscript(ctx.sessionManager, { workspace: origin.cwd, sessionId: origin.sessionId },
+                        () => !sessionTornDown && foreground === sessionOwner, () => {
+                            const file = ctx.sessionManager.getSessionFile();
+                            if (!file) return;
+                            const saved = PiCodingAgent.SessionManager.open(file);
+                            return savedSubagentReceiptReader(saved.getEntries());
+                        }, () => {
+                            const file = ctx.sessionManager.getSessionFile();
+                            if (!file) return;
+                            const info = statSync(file, { bigint: true, throwIfNoEntry: false });
+                            if (info?.isFile()) return JSON.stringify([file, ...[info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String)]);
+                        });
+                    invalidateEmbeddedBranch = transcript.invalidate;
+                    detachEmbeddedRecipient = host.attachSubagentRecipient?.({
+                        activity: embeddedWorkObservation({
+                            root: host.root,
+                            stop(id) {
+                                void embeddedRequest(randomUUID(), "subagent_stop", { id }, ctx).then(result => {
+                                    if (result.isError) throw new Error(result.content[0]?.text ?? "Stop request failed");
+                                }).catch(error => {
+                                    if (!sessionTornDown && foreground === sessionOwner) ctx.ui.notify(`Cannot stop ${id}: ${String(error)}`, "warning");
+                                });
+                            },
+                        }, (id, branchId) => {
+                            if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id)) return;
+                            const meta = sharedSubagentStorage.run(host.root, () => readMeta(id));
+                            if (!meta || meta.id !== id || !belongsToOrigin(meta, origin) || meta.callbackOrigin?.branchId !== branchId) return;
+                            return { meta, assignment: projectAssignment(meta, meta.status) };
+                        }, () => refreshBackgroundWorkNavigator(ctx)),
+                        scope: transcript.scope,
+                        reconcile: transcript.reconcile,
+                        enqueue(event) {
+                            const batcher = getCallbackBatcher(pi);
+                            const callback = { ...event, source: "subagents" as const, detailTool: "subagent_result" as const,
+                                receiptId: `shared-subagent:${event.id}`, claimDelivery: event.claim };
+                            if (!batcher.enqueue(callback)) return false;
+                            return () => batcher.withdraw?.(callback);
                         },
-                    }, (id, branchId) => {
-                        if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id)) return;
-                        const meta = sharedSubagentStorage.run(host.root, () => readMeta(id));
-                        if (!meta || meta.id !== id || !belongsToOrigin(meta, origin) || meta.callbackOrigin?.branchId !== branchId) return;
-                        return { meta, assignment: projectAssignment(meta, meta.status) };
-                    }, () => refreshBackgroundWorkNavigator(ctx)),
-                    scope() {
-                        if (sessionTornDown || foreground !== sessionOwner || ctx.sessionManager.getSessionId() !== origin.sessionId) return;
-                        const next = ctx.sessionManager.getLeafId();
-                        if (leaf !== next) {
-                            leaf = next;
-                            branch = ctx.sessionManager.getBranch();
-                            scope = { workspace: origin.cwd, sessionId: origin.sessionId!, branchIds: branch.map(entry => entry.id) };
-                        }
-                        return scope;
-                    },
-                    reconcile(receipt) {
-                        if (reconciledLeaf === leaf) return;
-                        const file = ctx.sessionManager.getSessionFile();
-                        let saved: ReturnType<typeof ctx.sessionManager.getBranch> | undefined;
-                        let awaitingPersistence = false;
-                        for (let index = branch.length - 1; index >= 0; index--) {
-                            const entry = branch[index]!;
-                            if (entry.id === reconciledLeaf) break;
-                            const message = entry.type === "custom_message" ? entry : entry.type === "message" && entry.message.role === "custom" ? entry.message : undefined;
-                            if (message?.customType !== "background-completion-batch") continue;
-                            const ids = (message.details as { completionEventIds?: string[] } | undefined)?.completionEventIds;
-                            for (const id of ids ?? []) {
-                                if (typeof id !== "string" || !id.startsWith("shared-subagent:") || receipted.has(id) || !file) continue;
-                                saved ??= PiCodingAgent.SessionManager.open(file).getEntries();
-                                if (outcomeTranscriptReceipt(saved, id) !== entry.id) {
-                                    awaitingPersistence = true;
-                                    continue;
-                                }
-                                receipt(id.slice("shared-subagent:".length), entry.id);
-                                receipted.add(id);
-                            }
-                        }
-                        if (!awaitingPersistence) reconciledLeaf = branch.at(-1)?.id;
-                    },
-                    enqueue(event) {
-                        getCallbackBatcher(pi).enqueue({ ...event, source: "subagents", detailTool: "subagent_result",
-                            receiptId: `shared-subagent:${event.id}`, claimDelivery: event.claim });
-                    },
-                });
+                    });
+                }
             }
             if (!sessionTornDown && foreground === sessionOwner && ctx.hasUI && typeof ctx.ui.notify === "function") {
                 const notice = profile?.startupNotice("subagents");

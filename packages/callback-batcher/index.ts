@@ -7,7 +7,8 @@ import {
   type HarnessSettingsSeams,
 } from "./shared-harness-settings.ts";
 
-export type CallbackSource = "subagent" | "background-task";
+// Embedded completion batches already use the plural source in text and keys.
+export type CallbackSource = "subagent" | "subagents" | "background-task";
 export type CallbackDetailTool = "subagent_result" | "bg_task_status";
 export type CallbackDeliveryMode = "hold" | "steer";
 
@@ -196,6 +197,7 @@ export interface CallbackBatcherOptions {
 
 export interface CallbackBatcher {
   enqueue(event: CallbackBatchEvent): boolean;
+  withdraw?(event: CallbackBatchEvent): void;
   flush(): Promise<boolean>;
   /** Refresh the API wrapper after reload without losing handoff receipts. */
   setHost(host: CallbackBatchHost): void;
@@ -799,6 +801,12 @@ export function createCallbackBatcher(
 
   const api: CallbackBatcher = {
     enqueue,
+    withdraw(event) {
+      const key = completionKey(event);
+      if (pending.get(key)?.event !== event) return;
+      pending.delete(key);
+      if (pending.size === 0) cancelTimer();
+    },
     flush,
     setHost(next) { host = next; },
     setAvailability(check) {

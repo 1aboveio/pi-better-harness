@@ -41,7 +41,7 @@ export function embeddedWorkObservation(embedded, read, changed) {
     const current = generation;
     const rows = new Map();
     snapshot = { status: "rebuilding", rows: [], reason: "Waiting for Embedded subagent activity." };
-    const activity = runs => {
+    const activity = (runs, complete = true) => {
         if (current !== generation)
             return true;
         const active = new Set(runs.map(run => run.id));
@@ -60,15 +60,16 @@ export function embeddedWorkObservation(embedded, read, changed) {
                 updated = true;
             }
         }
-        const ready = rows.size === runs.length;
+        const allMetadata = rows.size === runs.length;
+        const ready = complete && allMetadata;
         if (!ready && snapshot.status === "rebuilding" && !updated)
-            return false;
+            return allMetadata;
         snapshot = { status: ready ? "ready" : "rebuilding", rows: [...rows.values()], embedded,
             activity: { active: rows.size }, observedAtLocal: Date.now() };
         changed();
         for (const notify of observationListeners)
             notify();
-        return ready;
+        return allMetadata;
     };
     return activity;
 }

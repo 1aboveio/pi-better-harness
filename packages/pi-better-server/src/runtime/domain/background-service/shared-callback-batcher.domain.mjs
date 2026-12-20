@@ -601,6 +601,14 @@ export function createCallbackBatcher(host, options = {}) {
     };
     const api = {
         enqueue,
+        withdraw(event) {
+            const key = completionKey(event);
+            if (pending.get(key)?.event !== event)
+                return;
+            pending.delete(key);
+            if (pending.size === 0)
+                cancelTimer();
+        },
         flush,
         setHost(next) { host = next; },
         setAvailability(check) {

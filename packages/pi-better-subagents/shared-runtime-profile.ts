@@ -25,12 +25,16 @@ export type EmbeddedHost = {
     supervisorAvailable?: boolean;
     attachSubagentRecipient?(recipient: EmbeddedSubagentRecipient): () => void;
 };
+export type EmbeddedSubagentScope = { workspace: string; sessionId: string; branchIds: readonly string[];
+    /** Stable only while this scope grows by appending entries. */
+    branchEpoch?: object };
 export type EmbeddedSubagentRecipient = {
-    scope(): { workspace: string; sessionId: string; branchIds: readonly string[] } | undefined;
+    scope(): EmbeddedSubagentScope | undefined;
     /** Return false while a reserved attempt is still publishing its metadata. */
-    activity?(runs: readonly { id: string; branchId: string }[]): boolean;
-    reconcile(receipt: (id: string, entryId: string) => void): void;
-    enqueue(event: { id: string; label: string; status: string; claim(): boolean }): void;
+    activity?(runs: readonly { id: string; branchId: string }[], complete?: boolean): boolean;
+    reconcile(receipt: (id: string, entryId: string, includesBranch?: (branchId: string) => boolean) =>
+        "recorded" | "already-recorded" | "unconfirmed", generation?: string): void;
+    enqueue(event: { id: string; label: string; status: string; claim(): boolean }): void | false | (() => void);
 };
 export interface EmbeddedConnection {
     ready: Promise<{ instanceId: string; capabilities?: string[]; build?: { contentId?: string } }>;
