@@ -16,14 +16,19 @@ export function resultSupervisionChanges(ctx, after) {
     return { generation, seq, reset, more: seq < last,
         operationIds: [...new Set(rows.filter(row => row.entity === "background:operation").map(row => String(row.entity_id)))] };
 }
+const activePages = new WeakMap();
 export function activeResultSupervisionPage(ctx, limit, after = 0) {
     const pageSize = Math.min(128, requireCounter("limit", limit));
-    const rows = ctx.db.prepare(`WITH page AS MATERIALIZED (
-        SELECT rowid, operation_id, task_id FROM operations INDEXED BY operations_phase
-        WHERE phase = 'running' AND rowid > ? ORDER BY rowid LIMIT ?
-    ) SELECT p.rowid, p.task_id, s.value FROM page p
-      LEFT JOIN coordinator_state s ON s.key = ? || p.operation_id ORDER BY p.rowid`)
-        .all(requireCounter("after", after), pageSize, PREFIX);
+    let statement = activePages.get(ctx);
+    if (!statement) {
+        statement = ctx.db.prepare(`WITH page AS MATERIALIZED (
+            SELECT rowid, operation_id, task_id FROM operations INDEXED BY operations_phase
+            WHERE phase = 'running' AND rowid > ? ORDER BY rowid LIMIT ?
+        ) SELECT p.rowid, p.task_id, s.value FROM page p
+          LEFT JOIN coordinator_state s ON s.key = ? || p.operation_id ORDER BY p.rowid`);
+        activePages.set(ctx, statement);
+    }
+    const rows = statement.all(requireCounter("after", after), pageSize, PREFIX);
     return {
         grants: rows.flatMap(row => row.value === null ? [] : [{ taskId: String(row.task_id), grant: JSON.parse(String(row.value)) }]),
         next: rows.length === pageSize ? Number(rows.at(-1)?.rowid ?? 0) : 0,

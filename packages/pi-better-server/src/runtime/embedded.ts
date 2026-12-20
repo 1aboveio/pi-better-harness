@@ -220,30 +220,21 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   } };
   let recoveryTimer: NodeJS.Timeout | undefined;
   let resultRecoveryCursor = 0;
+  let idleChecks = 0;
   const backgroundRequests = shared && lease.store.backgroundRequests();
   const recover = () => {
     if (!shared || stopping) return;
     try {
-      shared.verify();
-      if (supervision?.idle) {
-        void supervision.close();
-        supervision = undefined;
+      // Keep the one-second eligibility and recipient deadlines. While Background is
+      // quiescent only the full maintenance pass backs off. A failed pass retries
+      // immediately on the next tick. Subagent claims and receipts verify independently.
+      const idle = !supervision && !openingSupervision && !openedBackground && !resultRecoveryCursor
+        && !recoveryFailure && !backgroundRequests.hasSharedRecoveryWork();
+      if (!idle || idleChecks === 0) {
+        shared.verify();
+        recoverBackground(shared);
       }
-      if (!supervision && !openingSupervision) {
-        const page = sharedResultSupervisionPage(shared, lease.store, backgroundRequests, resultRecoveryCursor);
-        resultRecoveryCursor = page.next;
-        if (page.eligible.length) void openSupervision().catch(() => {});
-        else if (openedBackground?.idleForSharedRelease && (!work || work.idleForRelease)
-            && Date.now() - backgroundUsedAt >= 5000) {
-          const idle = openedBackground;
-          openedBackground = background = undefined;
-          retiringBackground = idle.close().catch(error => {
-            backgroundFailure = String(error);
-            backgroundRetryAt = Infinity;
-          }).finally(() => { retiringBackground = undefined; });
-        }
-      }
-      recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
+      idleChecks = idle ? (idleChecks + 1) % 5 : 0;
       try { subagents?.inspectShared(); }
       finally { subagents?.pollRecipient(); }
       recoveryFailure = undefined;
@@ -259,6 +250,27 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     recoveryTimer = setTimeout(recover, 1000);
     recoveryTimer.unref();
   };
+  function recoverBackground(namespace: SharedBackground) {
+    if (supervision?.idle) {
+      void supervision.close();
+      supervision = undefined;
+    }
+    if (!supervision && !openingSupervision) {
+      const page = sharedResultSupervisionPage(namespace, lease.store, backgroundRequests, resultRecoveryCursor);
+      resultRecoveryCursor = page.next;
+      if (page.eligible.length) void openSupervision().catch(() => {});
+      else if (openedBackground?.idleForSharedRelease && (!work || work.idleForRelease)
+          && Date.now() - backgroundUsedAt >= 5000) {
+        const idle = openedBackground;
+        openedBackground = background = undefined;
+        retiringBackground = idle.close().catch(error => {
+          backgroundFailure = String(error);
+          backgroundRetryAt = Infinity;
+        }).finally(() => { retiringBackground = undefined; });
+      }
+    }
+    recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
+  }
   ports.set(root, resultPort);
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", BACKGROUND_LIST_PROJECTION_CAPABILITY) : capabilities;
   if (subagents) localCapabilities.push("runtime-shared-subagent-v1");

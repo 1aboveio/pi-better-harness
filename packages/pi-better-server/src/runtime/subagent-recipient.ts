@@ -12,7 +12,8 @@ type ActivityRepair = { activity: number; end: number };
 type Repair = { owner: number; after: string; end: number };
 
 /** Native recipient observation. Execution, recovery and adapter lifetime are independent. */
-export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, verify: () => void) {
+export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, verify: () => void,
+    listen?: (scope: EmbeddedSubagentScope, wake: () => void) => (() => void) | undefined) {
   let attachment: ReturnType<typeof attach> | undefined;
 
   function attach(recipient: EmbeddedSubagentRecipient) {
@@ -33,6 +34,8 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
     let published: { complete: boolean; rows: Map<string, string> } | undefined;
     let scopeFence = {};
     let closed = false;
+    let wake: NodeJS.Immediate | undefined;
+    let stopListening: (() => void) | undefined;
 
     const range = (start: number): Repair & ActivityRepair => ({ activity: start, owner: start, after: "", end: owners.length });
     function withdraw() {
@@ -54,6 +57,10 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       if (scope === next && owners.length === (next?.branchIds.length ?? 0)) return;
       const append = next?.branchEpoch && scope?.branchEpoch === next.branchEpoch && scope.workspace === next.workspace
         && scope.sessionId === next.sessionId && next.branchIds.length >= owners.length;
+      if (scope?.workspace !== next?.workspace || scope?.sessionId !== next?.sessionId) {
+        stopListening?.();
+        stopListening = next && listen?.(next, scheduleWake);
+      }
       scope = next;
       if (!append) {
         reset();
@@ -207,7 +214,24 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       const complete = !activityRepair && (!appended || appended.activity === appended.end) && observed === feed.latest;
       publish(complete);
     }
-    return { poll, close() { closed = true; reset(); } };
+    function cancelWake() {
+      if (wake) clearImmediate(wake);
+      wake = undefined;
+    }
+    function scheduleWake() {
+      if (wake || closed) return;
+      // A commit is only a hint. Recheck scope and claims through the normal delivery path.
+      wake = setImmediate(() => {
+        wake = undefined;
+        try { poll(true); } catch { /* the ordinary tick retries failed observation */ }
+      });
+    }
+    return {
+      poll,
+      wake: scheduleWake,
+      tick() { cancelWake(); poll(true); },
+      close() { closed = true; cancelWake(); stopListening?.(); stopListening = undefined; reset(); },
+    };
   }
   return {
     attach(recipient: EmbeddedSubagentRecipient) {
@@ -221,7 +245,8 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       };
     },
     refresh() { attachment?.poll(false); },
-    tick() { attachment?.poll(true); },
+    wake() { attachment?.wake(); },
+    tick() { attachment?.tick(); },
     close() { attachment?.close(); attachment = undefined; },
   };
 }

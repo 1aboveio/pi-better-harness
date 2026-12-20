@@ -54,6 +54,8 @@ test("an idle Embedded host leaves a live foreign result grant with its admittin
       capability: { adapter: "background-results-v1", captured: {}, current: {} } });
     journal.finish(owner.sessionId, "request", { taskId }, admitting.owner);
 
+    assert.equal(journal.hasPending(), false);
+    assert.equal(journal.hasSharedRecoveryWork(), true, "a running grant still needs recovery after admission returns");
     const observed = join(supervisorPaths(admitting.supervisorDirectory, taskId).dir, "result-observation-v1");
     const deadline = performance.now() + 5000;
     while (!existsSync(observed) && performance.now() < deadline) await delay(20);

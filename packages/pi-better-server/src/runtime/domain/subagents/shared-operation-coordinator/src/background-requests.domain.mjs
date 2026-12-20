@@ -7,6 +7,8 @@ export function backgroundRequestStorageKey(owner, key) { return prefix + create
 const executionKey = (id) => `shared-background-operation-v1:${id}`;
 const sameWriter = (a, b) => !!a && !!b && a.instance === b.instance && a.pid === b.pid && a.start === b.start;
 export class BackgroundRequests {
+    pendingCheck;
+    recoveryCheck;
     context;
     alive;
     constructor(context, alive) {
@@ -136,9 +138,17 @@ export class BackgroundRequests {
             operations: record.operations.map(({ operationId, taskId }) => ({ operationId, taskId })),
             recovery: 'drain-accepted-background-request-until-journal-return-or-authoritative-handoff' }));
     }
+    hasSharedRecoveryWork() {
+        this.alive();
+        const check = this.recoveryCheck ??= this.context.db.prepare(`SELECT 1 WHERE
+            EXISTS (SELECT 1 FROM operations INDEXED BY operations_phase WHERE phase='running')
+            OR EXISTS (SELECT 1 FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate})`);
+        return Boolean(check.get());
+    }
     hasPending() {
         this.alive();
-        return Boolean(this.context.db.prepare(`SELECT 1 FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} LIMIT 1`).get());
+        const check = this.pendingCheck ??= this.context.db.prepare(`SELECT 1 FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} LIMIT 1`);
+        return Boolean(check.get());
     }
     pending(limit = 128) {
         this.alive();

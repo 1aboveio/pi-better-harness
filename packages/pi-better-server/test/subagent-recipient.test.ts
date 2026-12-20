@@ -47,6 +47,56 @@ function fixture(t: TestContext, branchIds = ["launch"]) {
     append(id: string) { scope.branchIds.push(id); } };
 }
 
+test("local completion wakes coalesce before the next periodic poll and keep claims atomic", async t => {
+  const f = fixture(t);
+  f.observer.attach(f.recipient);
+  const feed = t.mock.method(f.journal, "changePage");
+  for (const id of ["first", "second"]) {
+    f.add(id, "launch");
+    f.observer.wake();
+  }
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(feed.mock.callCount(), 1);
+  assert.deepEqual([...f.events.keys()], ["first", "second"]);
+  for (const event of f.events.values()) {
+    assert.equal(event.claim(), true);
+    assert.equal(event.claim(), false);
+  }
+  f.observer.tick();
+  assert.equal(f.events.size, 0);
+});
+
+test("a failed wake leaves the notification available for periodic recovery", async t => {
+  const f = fixture(t);
+  f.observer.attach(f.recipient);
+  f.add("retry", "launch");
+  const feed = t.mock.method(f.journal, "changePage", () => { throw new Error("store-busy"); }, { times: 1 });
+  f.observer.wake();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(feed.mock.callCount(), 1);
+  assert.equal(f.events.size, 0);
+  f.observer.tick();
+  assert.equal(f.events.get("retry")?.claim(), true);
+});
+
+test("a queued wake respects branch changes and does not follow a detached recipient", async t => {
+  const f = fixture(t);
+  const detach = f.observer.attach(f.recipient);
+  f.add("completed", "launch");
+  f.observer.wake();
+  f.navigate(["sibling"]);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(f.events.size, 0);
+  f.observer.wake();
+  detach();
+  f.navigate(["launch"]);
+  f.observer.attach(f.recipient);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(f.events.size, 0);
+  f.observer.tick();
+  assert.equal(f.events.get("completed")?.claim(), true);
+});
+
 test("ordinary recipient polls ignore unrelated changes and discover a concurrent insert on the next tick", t => {
   const branches = Array.from({ length: 10000 }, (_, i) => `branch-${i}`);
   const f = fixture(t, branches);
