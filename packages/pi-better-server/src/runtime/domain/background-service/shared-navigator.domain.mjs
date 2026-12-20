@@ -113,25 +113,9 @@ export function registerBackgroundWorkProvider(provider) {
     const s = state();
     const token = Symbol(provider.id);
     (s.registrationTokens ??= new Map()).set(provider.id, token);
-    const previousUnsub = s.unsubscribers.get(provider.id);
-    if (previousUnsub) {
-        try {
-            previousUnsub();
-        }
-        catch { }
-    }
+    unsubscribeProvider(s, provider.id);
     s.providers.set(provider.id, provider);
-    if (typeof provider.onVisibleChanged === "function") {
-        try {
-            s.unsubscribers.set(provider.id, provider.onVisibleChanged(() => refreshBackgroundWorkNavigator()));
-        }
-        catch {
-            s.unsubscribers.delete(provider.id);
-        }
-    }
-    else {
-        s.unsubscribers.delete(provider.id);
-    }
+    subscribeProvider(s, provider);
     refreshBackgroundWorkNavigator();
     return () => {
         if (state().registrationTokens?.get(provider.id) === token)
@@ -140,17 +124,121 @@ export function registerBackgroundWorkProvider(provider) {
 }
 export function unregisterBackgroundWorkProvider(id) {
     const s = state();
-    const unsub = s.unsubscribers.get(id);
-    if (unsub) {
-        try {
-            unsub();
-        }
-        catch { }
-    }
-    s.unsubscribers.delete(id);
+    unsubscribeProvider(s, id);
     s.providers.delete(id);
     s.registrationTokens?.delete(id);
     refreshBackgroundWorkNavigator();
+}
+function unsubscribeProvider(s, id) {
+    const stop = s.unsubscribers.get(id);
+    s.unsubscribers.delete(id);
+    s.providerRows?.delete(id);
+    s.pendingChanges?.lists.delete(id);
+    try {
+        stop?.();
+    }
+    catch { }
+}
+function matchesChange(scope, change) {
+    return scope.workspace === change.workspace && (change.sessionId === undefined || scope.sessionId === change.sessionId)
+        && (!change.branchId || scope.includesBranch(change.branchId))
+        && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id)));
+}
+function pendingChanges(s) {
+    if (s.pendingChanges)
+        return s.pendingChanges;
+    const batch = { lists: new Set() };
+    s.pendingChanges = batch;
+    queueMicrotask(() => {
+        if (s.pendingChanges !== batch)
+            return;
+        s.pendingChanges = undefined;
+        try {
+            const listChanged = batch.lists.size > 0 && refreshMainListWidget(batch.lists, false);
+            if (!batch.detail?.() && listChanged)
+                requestScopedRender(s.mainListRequestRender);
+        }
+        catch { }
+    });
+    return batch;
+}
+function requestScopedRender(request) {
+    const s = state();
+    if (!request || s.scopedRenderPending)
+        return;
+    s.scopedRenderPending = true;
+    request();
+}
+function subscribeProvider(s, provider) {
+    const scope = s.visibleScope;
+    if (!scope || !provider.onVisibleChanged)
+        return;
+    let active = true;
+    let registering = true;
+    let listRevision;
+    try {
+        const stop = provider.onVisibleChanged(change => {
+            if (!active || registering || s.visibleScope !== scope)
+                return;
+            if (!change) {
+                refreshBackgroundWorkNavigator();
+                return;
+            }
+            if (!matchesChange(scope, change))
+                return;
+            if (change.view !== "detail" && listRevision !== change.revision) {
+                listRevision = change.revision;
+                pendingChanges(s).lists.add(provider.id);
+            }
+            if (change.view !== "list")
+                s.overlay?.notify(provider.id, change);
+        }, scope);
+        s.unsubscribers.set(provider.id, () => { active = false; stop(); });
+    }
+    catch {
+        active = false;
+    }
+    finally {
+        registering = false;
+    }
+}
+function resetVisibleScope(s) {
+    s.visibleScope = undefined;
+    s.pendingChanges = undefined;
+    s.scopedRenderPending = false;
+    try {
+        s.dispose?.();
+    }
+    catch { }
+    for (const id of s.unsubscribers.keys())
+        unsubscribeProvider(s, id);
+    s.providerRows?.clear();
+}
+function bindVisibleScope(s, ctx) {
+    const manager = ctx.sessionManager;
+    let leaf;
+    let branches;
+    s.visibleScope = { workspace: ctx.cwd, sessionId: manager?.getSessionId?.(), includesBranch(id) {
+            const next = manager?.getLeafId?.();
+            if (!branches || leaf !== next) {
+                branches = new Set(manager?.getBranch?.().map(entry => entry.id));
+                leaf = next;
+            }
+            return branches.has(id);
+        } };
+    for (const provider of s.providers.values())
+        subscribeProvider(s, provider);
+}
+export function refreshNavigatorScope(ctx) {
+    const s = state();
+    if (!isNavigatorUiAvailable(ctx) || s.uiCtx?.ui !== ctx.ui)
+        return;
+    resetVisibleScope(s);
+    s.terminalRows?.clear();
+    s.uiCtx = ctx;
+    s.observationScope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+    bindVisibleScope(s, ctx);
+    refreshMainListWidget();
 }
 export function isNavigatorUiAvailable(ctx) {
     if (!ctx)
@@ -206,6 +294,9 @@ export function ensureBackgroundWorkNavigator(ctx, deps, owner) {
         }
     }
     const scope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+    const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui;
+    if (scopeChanged)
+        resetVisibleScope(s);
     if (s.observationScope !== scope) {
         s.terminalRows?.clear();
         s.launchFailures?.clear();
@@ -227,9 +318,10 @@ export function ensureBackgroundWorkNavigator(ctx, deps, owner) {
     s.mainListDeadlineScheduler?.dispose();
     s.mainListDeadlineScheduler = createRenderScheduler(() => refreshMainListWidget());
     installNavigatorEditor(ctx.ui, deps);
+    if (scopeChanged)
+        bindVisibleScope(s, ctx);
     s.lastHint = undefined;
     refreshBackgroundWorkNavigator(ctx);
-    refreshMainListWidget();
 }
 export function disposeBackgroundWorkNavigator(ctx, owner) {
     const s = state();
@@ -244,10 +336,7 @@ export function disposeBackgroundWorkNavigator(ctx, owner) {
         if (!isNavigatorUiAvailable(ctx) || (s.uiCtx && ctx.ui !== s.uiCtx.ui))
             return;
     }
-    try {
-        s.dispose?.();
-    }
-    catch { }
+    resetVisibleScope(s);
     s.dispose = undefined;
     s.overlay = undefined;
     stopMainListWidget();
@@ -312,14 +401,14 @@ function clearMainListCloseArm() {
         return;
     s.mainListCloseArm = undefined;
 }
-function refreshMainListWidget() {
+function refreshMainListWidget(invalidated, request = true) {
     const s = state();
     const ctx = s.uiCtx;
     const deps = s.deps;
     if (!ctx || !deps || !isNavigatorUiAvailable(ctx))
-        return;
+        return false;
     const now = Date.now();
-    const rows = listRows(now);
+    const rows = listRows(now, invalidated);
     s.mainListRows = rows;
     s.mainListDeadlineScheduler?.cancel();
     const nextExpiry = rows.reduce((next, row) => {
@@ -335,7 +424,7 @@ function refreshMainListWidget() {
     const nextSignature = showList ? mainListSignature(rows, {
         selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
         focused: s.mainListFocused === true,
-        closeHint: closeHintFor(rows.find((row) => row.navigatorId === s.mainListCloseArm?.id)),
+        closeHint: rows.some(row => row.navigatorId === s.mainListCloseArm?.id) ? s.mainListCloseArm?.hint : undefined,
     }) : undefined;
     const changed = nextSignature !== s.lastMainListSignature;
     s.lastMainListSignature = nextSignature;
@@ -345,15 +434,16 @@ function refreshMainListWidget() {
         })] : undefined;
     if (!showList) {
         if (!s.mainListWidgetInstalled)
-            return;
+            return false;
         try {
             setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined);
         }
         catch { }
         s.mainListWidgetInstalled = false;
         s.mainListRequestRender = undefined;
+        s.scopedRenderPending = false;
         s.lastMainListSignature = undefined;
-        return;
+        return false;
     }
     if (!s.mainListWidgetInstalled) {
         try {
@@ -362,12 +452,13 @@ function refreshMainListWidget() {
         }
         catch { }
     }
-    if (changed) {
+    if (changed && request) {
         try {
             s.mainListRequestRender?.();
         }
         catch { }
     }
+    return changed;
 }
 function themeFg(ctx) {
     return themeFgFromTheme(ctx.ui.theme);
@@ -497,6 +588,7 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
     });
     return {
         render(width) {
+            state().scopedRenderPending = false;
             const rows = state().mainListRows ?? [];
             const control = activeToolStyle();
             styleStart = undefined;
@@ -512,7 +604,7 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
                 focused: state().mainListFocused === true,
             }) : { lines: [""], owners: [VIEW_TARGET] };
             const armedRow = rows.find((row) => row.navigatorId === state().mainListCloseArm?.id);
-            const hint = closeHintFor(armedRow);
+            const hint = armedRow && state().mainListCloseArm?.hint;
             if (hint) {
                 layout.lines.push(deps.truncate(`   ${hint}`, renderWidth(width)));
                 layout.owners.push(undefined);
@@ -591,16 +683,20 @@ function splitRowKey(key) {
         return { providerId: "", id: key };
     return { providerId: key.slice(0, idx), id: key.slice(idx + 1) };
 }
-function listRows(now = Date.now()) {
+function listRows(now = Date.now(), invalidated) {
     const rows = [];
+    const cache = state().providerRows ??= new Map();
     for (const provider of providers()) {
-        let providerRows = [];
-        try {
-            providerRows = provider.listRows(now) ?? [];
-        }
-        catch {
-            providerRows = [];
-        }
+        const cached = invalidated?.has(provider.id) === false ? cache.get(provider.id) : undefined;
+        let providerRows = cached?.rows ?? [];
+        if (!cached)
+            try {
+                providerRows = provider.listRows(now) ?? [];
+            }
+            catch {
+                providerRows = [];
+            }
+        const rawRows = providerRows;
         providerRows = [...providerRows, ...[...(state().launchFailures?.values() ?? [])].filter(row => row.providerId === provider.id)];
         const retention = state().terminalRows ??= new Map();
         if (!retention.has(provider.id))
@@ -608,22 +704,27 @@ function listRows(now = Date.now()) {
         if (isNavigatorUiAvailable(state().uiCtx))
             providerRows = retention.get(provider.id).merge(providerRows, now);
         const orderedProviderRows = [...providerRows].sort((a, b) => b.sortStartedAt - a.sortStartedAt || rowDisplayName(a).localeCompare(rowDisplayName(b)));
-        let showSection = orderedProviderRows.length > 0 || provider.parentRow !== undefined;
-        try {
-            showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection;
-        }
-        catch {
-            showSection = false;
+        let showSection = cached?.showSection ?? (orderedProviderRows.length > 0 || provider.parentRow !== undefined);
+        let parentRow = cached?.parent ?? null;
+        if (!cached) {
+            try {
+                showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection;
+            }
+            catch {
+                showSection = false;
+            }
+            if (showSection || (getNavigatorView() === "tree" && provider.parentRow)) {
+                try {
+                    parentRow = provider.parentRow?.(now) ?? null;
+                }
+                catch {
+                    parentRow = null;
+                }
+            }
+            cache.set(provider.id, { rows: rawRows, showSection, parent: parentRow });
         }
         if (!showSection && !(getNavigatorView() === "tree" && provider.parentRow))
             continue;
-        let parentRow = null;
-        try {
-            parentRow = provider.parentRow?.(now) ?? null;
-        }
-        catch {
-            parentRow = null;
-        }
         if (parentRow) {
             rows.push({
                 ...parentRow,
@@ -1166,7 +1267,7 @@ function handleMainListCloseKey() {
         return;
     }
     clearMainListCloseArm();
-    s.mainListCloseArm = { id: row.navigatorId, armedAt: now };
+    s.mainListCloseArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
     s.mainListCloseArmTimer = setTimeout(() => {
         clearMainListCloseArm();
         refreshMainListWidget();
@@ -1234,6 +1335,7 @@ function openNavigator() {
             overlayRef = {
                 showDetail: (navigatorId) => component.showDetail(navigatorId),
                 refreshDetail: () => component.refreshDetail(),
+                notify: (providerId, change) => component.notify(providerId, change),
                 focus: () => {
                     if (s.overlay !== overlayRef)
                         return;
@@ -1267,18 +1369,53 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     let detailId = initialDetailId;
     const initialRow = initialRows.find((row) => row.navigatorId === detailId);
     let stopObservation;
+    let detailSubscription;
     function observeDetail() {
         stopObservation?.();
         const { providerId, id } = splitRowKey(detailId);
-        stopObservation = state().providers.get(providerId)?.observeDetail?.(id, refreshDetail);
+        const provider = state().providers.get(providerId);
+        const subscription = detailSubscription = { providerId, id, provider };
+        const scope = state().visibleScope;
+        let registering = true;
+        stopObservation = scope && provider?.observeDetail?.(id, change => {
+            if (registering || closed || detailSubscription !== subscription || state().visibleScope !== scope)
+                return;
+            if (change) {
+                if (matchesChange(scope, change))
+                    notifyDetail(providerId, change);
+            }
+            else
+                refreshDetail();
+        }, scope);
+        registering = false;
+    }
+    function notifyDetail(providerId, change) {
+        const subscription = detailSubscription;
+        if (closed || subscription.providerId !== providerId || (change.id && change.id !== subscription.id)
+            || subscription.revision === change.revision)
+            return;
+        subscription.revision = change.revision;
+        pendingChanges(state()).detail = () => {
+            if (closed || detailSubscription !== subscription || state().providers.get(providerId) !== subscription.provider)
+                return false;
+            updateDetail();
+            requestScopedRender(requestRender);
+            return true;
+        };
+    }
+    function updateDetail() {
+        detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
+        applyDefaultExpandedSections(detail, expandedSections, initializedSections);
+        startDetailTimer();
     }
     function refreshDetail() {
         if (closed)
             return;
+        const { providerId } = detailSubscription;
+        if (state().providers.get(providerId) !== detailSubscription.provider)
+            observeDetail();
         prepareDetail(detailId, { logTailLines: logTailRows });
-        detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
-        applyDefaultExpandedSections(detail, expandedSections, initializedSections);
-        startDetailTimer();
+        updateDetail();
         requestRender();
     }
     let detail = initialRow ? fallbackDetail(initialRow) : null;
@@ -1396,6 +1533,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         if (closed)
             return;
         closed = true;
+        state().scopedRenderPending = false;
         pointer.reset();
         stopObservation?.();
         stopObservation = undefined;
@@ -1437,7 +1575,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             return;
         }
         clearCloseArm();
-        closeArm = { id: row.navigatorId, armedAt: now };
+        closeArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
         closeArmTimer = setTimeout(() => {
             closeArmTimer = undefined;
             closeArm = undefined;
@@ -1470,6 +1608,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     }
     return {
         render(width) {
+            state().scopedRenderPending = false;
             closeIfEditorReplaced();
             refreshRows(state().mainListRows ?? []);
             const rail = buildMainListLayout(overlayState.rows, width, deps.truncate, fg, {
@@ -1477,7 +1616,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
                 focused: true,
             });
             const armedRow = overlayState.rows.find((row) => row.navigatorId === closeArm?.id);
-            const hint = closeHintFor(armedRow);
+            const hint = armedRow && closeArm?.hint;
             if (hint) {
                 rail.lines.push(deps.truncate(`   ${hint}`, renderWidth(width)));
                 rail.owners.push(undefined);
@@ -1598,6 +1737,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             }
         },
         refreshDetail,
+        notify: notifyDetail,
         showDetail(navigatorId) {
             if (closed)
                 return;

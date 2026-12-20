@@ -31,6 +31,7 @@ export type BackgroundWorkRow = {
   /** Stable worker conversation identity, independent of execution attempts. */
   agentId?: string;
   parentAgentId?: string;
+  branchId?: string | null;
   readOnly?: boolean;
   /** An explicit Enter can open a provider view instead of the generic detail. */
   enterAction?: string;
@@ -81,6 +82,25 @@ export type BackgroundWorkCloseOutcome = {
   status?: string;
 };
 
+export type NavigatorScope = {
+  workspace: string;
+  sessionId?: string;
+  includesBranch(id: string): boolean;
+};
+
+export type NavigatorChange = {
+  workspace: string;
+  sessionId?: string;
+  branchId?: string | null;
+  /** A list snapshot may cover several of the recipient's branches. */
+  branchIds?: readonly string[];
+  revision: string | number;
+  id?: string;
+  view?: "list" | "detail";
+};
+
+type NavigatorNotify = (change?: NavigatorChange) => void;
+
 export type BackgroundWorkProvider = {
   id: string;
   label: string;
@@ -90,7 +110,7 @@ export type BackgroundWorkProvider = {
   parentRow?(now: number): BackgroundWorkRow | null;
   listRows(now: number): BackgroundWorkRow[];
   prepareDetail?(id: string, options?: {logTailLines?: number}): void;
-  observeDetail?(id: string, changed: () => void): (() => void) | undefined;
+  observeDetail?(id: string, changed: NavigatorNotify, scope: NavigatorScope): (() => void) | undefined;
   detail(id: string, now: number, options?: { logTailLines?: number }): BackgroundWorkDetail | null;
   armCloseLabel(row: BackgroundWorkRow): string;
   close(id: string): BackgroundWorkCloseOutcome;
@@ -98,7 +118,7 @@ export type BackgroundWorkProvider = {
   handleDetailInput?(id: string, data: string): boolean;
   /** An explicit navigator interaction may attach a deferred work subscription. */
   onOpen?(): void;
-  onVisibleChanged?(notify: () => void): () => void;
+  onVisibleChanged?(notify: NavigatorNotify, scope: NavigatorScope): () => void;
 };
 
 /** UI time is independent of worker time; repeated refreshes never renew it. */
@@ -171,6 +191,10 @@ type NavigatorState = {
   observationScope?: string;
   registrationTokens?: Map<string, symbol>;
   unsubscribers: Map<string, () => void>;
+  visibleScope?: NavigatorScope;
+  providerRows?: Map<string, { rows: BackgroundWorkRow[]; showSection: boolean; parent: BackgroundWorkRow | null }>;
+  pendingChanges?: { lists: Set<string>; detail?: () => boolean };
+  scopedRenderPending?: boolean;
   uiCtx?: ExtensionContext;
   uiOwner?: symbol;
   deps?: HostDeps;
@@ -183,7 +207,7 @@ type NavigatorState = {
   toolStyle?: { ui: ExtensionContext["ui"]; enabled(): boolean; select(compact: boolean): void };
   mainListSelectedId?: string;
   mainListFocused?: boolean;
-  mainListCloseArm?: { id: string; armedAt: number };
+  mainListCloseArm?: { id: string; armedAt: number; hint: string | null };
   mainListCloseArmTimer?: ReturnType<typeof setTimeout>;
   mainListDeadlineScheduler?: RenderScheduler;
   editorComponent?: Component;
@@ -199,7 +223,7 @@ type NavigatorState = {
   detailOverlayRows?: number;
   dispose?: () => void;
   /** The mounted detail overlay, reused instead of stacking a second one. */
-  overlay?: { showDetail(navigatorId: string): void; refreshDetail(): void; focus(): void };
+  overlay?: { showDetail(navigatorId: string): void; refreshDetail(): void; notify(providerId: string, change: NavigatorChange): void; focus(): void };
 };
 
 const GLOBAL_KEY = Symbol.for("pi-better-harness.navigator.state");
@@ -231,20 +255,9 @@ export function registerBackgroundWorkProvider(provider: BackgroundWorkProvider)
   const s = state();
   const token = Symbol(provider.id);
   (s.registrationTokens ??= new Map()).set(provider.id, token);
-  const previousUnsub = s.unsubscribers.get(provider.id);
-  if (previousUnsub) {
-    try { previousUnsub(); } catch { /* ignore */ }
-  }
+  unsubscribeProvider(s, provider.id);
   s.providers.set(provider.id, provider);
-  if (typeof provider.onVisibleChanged === "function") {
-    try {
-      s.unsubscribers.set(provider.id, provider.onVisibleChanged(() => refreshBackgroundWorkNavigator()));
-    } catch {
-      s.unsubscribers.delete(provider.id);
-    }
-  } else {
-    s.unsubscribers.delete(provider.id);
-  }
+  subscribeProvider(s, provider);
   refreshBackgroundWorkNavigator();
   // A stale factory must not unregister its replacement from another cached module.
   return () => {
@@ -254,14 +267,104 @@ export function registerBackgroundWorkProvider(provider: BackgroundWorkProvider)
 
 export function unregisterBackgroundWorkProvider(id: string): void {
   const s = state();
-  const unsub = s.unsubscribers.get(id);
-  if (unsub) {
-    try { unsub(); } catch { /* ignore */ }
-  }
-  s.unsubscribers.delete(id);
+  unsubscribeProvider(s, id);
   s.providers.delete(id);
   s.registrationTokens?.delete(id);
   refreshBackgroundWorkNavigator();
+}
+
+function unsubscribeProvider(s: NavigatorState, id: string): void {
+  const stop = s.unsubscribers.get(id);
+  s.unsubscribers.delete(id);
+  s.providerRows?.delete(id);
+  s.pendingChanges?.lists.delete(id);
+  try { stop?.(); } catch { /* ignore */ }
+}
+
+function matchesChange(scope: NavigatorScope, change: NavigatorChange): boolean {
+  return scope.workspace === change.workspace && (change.sessionId === undefined || scope.sessionId === change.sessionId)
+    && (!change.branchId || scope.includesBranch(change.branchId))
+    && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id)));
+}
+
+function pendingChanges(s: NavigatorState) {
+  if (s.pendingChanges) return s.pendingChanges;
+  const batch: NonNullable<NavigatorState["pendingChanges"]> = { lists: new Set() };
+  s.pendingChanges = batch;
+  queueMicrotask(() => {
+    if (s.pendingChanges !== batch) return;
+    s.pendingChanges = undefined;
+    try {
+      const listChanged = batch.lists.size > 0 && refreshMainListWidget(batch.lists, false);
+      if (!batch.detail?.() && listChanged) requestScopedRender(s.mainListRequestRender);
+    } catch { /* the next explicit refresh can rebuild a failed presentation */ }
+  });
+  return batch;
+}
+
+function requestScopedRender(request?: () => void): void {
+  const s = state();
+  if (!request || s.scopedRenderPending) return;
+  s.scopedRenderPending = true;
+  request();
+}
+
+function subscribeProvider(s: NavigatorState, provider: BackgroundWorkProvider): void {
+  const scope = s.visibleScope;
+  if (!scope || !provider.onVisibleChanged) return;
+  let active = true;
+  let registering = true;
+  let listRevision: NavigatorChange["revision"] | undefined;
+  try {
+    const stop = provider.onVisibleChanged(change => {
+      if (!active || registering || s.visibleScope !== scope) return;
+      if (!change) { refreshBackgroundWorkNavigator(); return; }
+      if (!matchesChange(scope, change)) return;
+      if (change.view !== "detail" && listRevision !== change.revision) {
+        listRevision = change.revision;
+        pendingChanges(s).lists.add(provider.id);
+      }
+      if (change.view !== "list") s.overlay?.notify(provider.id, change);
+    }, scope);
+    s.unsubscribers.set(provider.id, () => { active = false; stop(); });
+  } catch { active = false; }
+  finally { registering = false; }
+}
+
+function resetVisibleScope(s: NavigatorState): void {
+  s.visibleScope = undefined;
+  s.pendingChanges = undefined;
+  s.scopedRenderPending = false;
+  try { s.dispose?.(); } catch { /* ignore */ }
+  for (const id of s.unsubscribers.keys()) unsubscribeProvider(s, id);
+  s.providerRows?.clear();
+}
+
+function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
+  const manager = ctx.sessionManager;
+  let leaf: string | null | undefined;
+  let branches: Set<string> | undefined;
+  s.visibleScope = { workspace: ctx.cwd, sessionId: manager?.getSessionId?.(), includesBranch(id) {
+    const next = manager?.getLeafId?.();
+    if (!branches || leaf !== next) {
+      branches = new Set(manager?.getBranch?.().map(entry => entry.id));
+      leaf = next;
+    }
+    return branches.has(id);
+  } };
+  // Subscribe first, then take the latest local snapshot, including any commits during registration.
+  for (const provider of s.providers.values()) subscribeProvider(s, provider);
+}
+
+export function refreshNavigatorScope(ctx: ExtensionContext): void {
+  const s = state();
+  if (!isNavigatorUiAvailable(ctx) || s.uiCtx?.ui !== ctx.ui) return;
+  resetVisibleScope(s);
+  s.terminalRows?.clear();
+  s.uiCtx = ctx;
+  s.observationScope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+  bindVisibleScope(s, ctx);
+  refreshMainListWidget();
 }
 
 export function isNavigatorUiAvailable(ctx: ExtensionContext | undefined): boolean {
@@ -311,6 +414,8 @@ export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostD
   const s = state();
   if (s.view === undefined) { try { loadNavigatorView(); } catch { s.view = "flatten"; } }
   const scope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
+  const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui;
+  if (scopeChanged) resetVisibleScope(s);
   if (s.observationScope !== scope) { s.terminalRows?.clear(); s.launchFailures?.clear(); }
   s.observationScope = scope;
   s.uiCtx = ctx;
@@ -326,9 +431,9 @@ export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostD
   s.mainListDeadlineScheduler?.dispose();
   s.mainListDeadlineScheduler = createRenderScheduler(() => refreshMainListWidget());
   installNavigatorEditor(ctx.ui as any, deps);
+  if (scopeChanged) bindVisibleScope(s, ctx);
   s.lastHint = undefined;
   refreshBackgroundWorkNavigator(ctx);
-  refreshMainListWidget();
 }
 
 export function disposeBackgroundWorkNavigator(ctx?: ExtensionContext, owner?: symbol): void {
@@ -344,7 +449,7 @@ export function disposeBackgroundWorkNavigator(ctx?: ExtensionContext, owner?: s
     // Unowned navigators stay releasable by a live, matching UI context.
     if (!isNavigatorUiAvailable(ctx) || (s.uiCtx && ctx.ui !== s.uiCtx.ui)) return;
   }
-  try { s.dispose?.(); } catch { /* ignore */ }
+  resetVisibleScope(s);
   s.dispose = undefined;
   s.overlay = undefined;
   stopMainListWidget();
@@ -403,13 +508,13 @@ function clearMainListCloseArm(): void {
   s.mainListCloseArm = undefined;
 }
 
-function refreshMainListWidget(): void {
+function refreshMainListWidget(invalidated?: ReadonlySet<string>, request = true): boolean {
   const s = state();
   const ctx = s.uiCtx;
   const deps = s.deps;
-  if (!ctx || !deps || !isNavigatorUiAvailable(ctx)) return;
+  if (!ctx || !deps || !isNavigatorUiAvailable(ctx)) return false;
   const now = Date.now();
-  const rows = listRows(now);
+  const rows = listRows(now, invalidated);
   s.mainListRows = rows;
   s.mainListDeadlineScheduler?.cancel();
   const nextExpiry = rows.reduce<number | undefined>((next, row) => {
@@ -425,7 +530,7 @@ function refreshMainListWidget(): void {
   const nextSignature = showList ? mainListSignature(rows, {
     selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
     focused: s.mainListFocused === true,
-    closeHint: closeHintFor(rows.find((row) => row.navigatorId === s.mainListCloseArm?.id)),
+    closeHint: rows.some(row => row.navigatorId === s.mainListCloseArm?.id) ? s.mainListCloseArm?.hint : undefined,
   }) : undefined;
   const changed = nextSignature !== s.lastMainListSignature;
   s.lastMainListSignature = nextSignature;
@@ -434,12 +539,13 @@ function refreshMainListWidget(): void {
     focused: s.mainListFocused === true,
   })] : undefined;
   if (!showList) {
-    if (!s.mainListWidgetInstalled) return;
+    if (!s.mainListWidgetInstalled) return false;
     try { setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined); } catch { /* ignore */ }
     s.mainListWidgetInstalled = false;
     s.mainListRequestRender = undefined;
+    s.scopedRenderPending = false;
     s.lastMainListSignature = undefined;
-    return;
+    return false;
   }
   if (!s.mainListWidgetInstalled) {
     try {
@@ -447,9 +553,10 @@ function refreshMainListWidget(): void {
       s.mainListWidgetInstalled = true;
     } catch { /* ignore */ }
   }
-  if (changed) {
+  if (changed && request) {
     try { s.mainListRequestRender?.(); } catch { /* ignore */ }
   }
+  return changed;
 }
 
 function themeFg(ctx: ExtensionContext): (color: string, value: string) => string {
@@ -600,6 +707,7 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
   });
   return {
     render(width: number): string[] {
+      state().scopedRenderPending = false;
       const rows = state().mainListRows ?? [];
       const control = activeToolStyle();
       styleStart = undefined;
@@ -615,7 +723,7 @@ function createMainListWidget(tui: { requestRender?(): void }, theme: unknown, d
         focused: state().mainListFocused === true,
       }) : { lines: [""], owners: [VIEW_TARGET] };
       const armedRow = rows.find((row) => row.navigatorId === state().mainListCloseArm?.id);
-      const hint = closeHintFor(armedRow);
+      const hint = armedRow && state().mainListCloseArm?.hint;
       if (hint) { layout.lines.push(deps.truncate(`   ${hint}`, renderWidth(width))); layout.owners.push(undefined); }
       lineWidth = renderWidth(width);
       layoutWidth = lineWidth;
@@ -696,21 +804,29 @@ function splitRowKey(key: string): { providerId: string; id: string } {
   return { providerId: key.slice(0, idx), id: key.slice(idx + 1) };
 }
 
-function listRows(now = Date.now()): InternalRow[] {
+function listRows(now = Date.now(), invalidated?: ReadonlySet<string>): InternalRow[] {
   const rows: InternalRow[] = [];
+  const cache = state().providerRows ??= new Map();
   for (const provider of providers()) {
-    let providerRows: BackgroundWorkRow[] = [];
-    try { providerRows = provider.listRows(now) ?? []; } catch { providerRows = []; }
+    const cached = invalidated?.has(provider.id) === false ? cache.get(provider.id) : undefined;
+    let providerRows = cached?.rows ?? [];
+    if (!cached) try { providerRows = provider.listRows(now) ?? []; } catch { providerRows = []; }
+    const rawRows = providerRows;
     providerRows = [...providerRows, ...[...(state().launchFailures?.values() ?? [])].filter(row => row.providerId === provider.id)];
     const retention = state().terminalRows ??= new Map();
     if (!retention.has(provider.id)) retention.set(provider.id, createTerminalRowRetention());
     if (isNavigatorUiAvailable(state().uiCtx)) providerRows = retention.get(provider.id)!.merge(providerRows, now);
     const orderedProviderRows = [...providerRows].sort((a, b) => b.sortStartedAt - a.sortStartedAt || rowDisplayName(a).localeCompare(rowDisplayName(b)));
-    let showSection = orderedProviderRows.length > 0 || provider.parentRow !== undefined;
-    try { showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection; } catch { showSection = false; }
+    let showSection = cached?.showSection ?? (orderedProviderRows.length > 0 || provider.parentRow !== undefined);
+    let parentRow = cached?.parent ?? null;
+    if (!cached) {
+      try { showSection = provider.showSection?.(orderedProviderRows, now) ?? showSection; } catch { showSection = false; }
+      if (showSection || (getNavigatorView() === "tree" && provider.parentRow)) {
+        try { parentRow = provider.parentRow?.(now) ?? null; } catch { parentRow = null; }
+      }
+      cache.set(provider.id, { rows: rawRows, showSection, parent: parentRow });
+    }
     if (!showSection && !(getNavigatorView() === "tree" && provider.parentRow)) continue;
-    let parentRow: BackgroundWorkRow | null = null;
-    try { parentRow = provider.parentRow?.(now) ?? null; } catch { parentRow = null; }
     if (parentRow) {
       rows.push({
         ...parentRow,
@@ -1234,7 +1350,7 @@ function handleMainListCloseKey(): void {
     return;
   }
   clearMainListCloseArm();
-  s.mainListCloseArm = { id: row.navigatorId, armedAt: now };
+  s.mainListCloseArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
   s.mainListCloseArmTimer = setTimeout(() => {
     clearMainListCloseArm();
     refreshMainListWidget();
@@ -1308,6 +1424,7 @@ function openNavigator(): void {
       overlayRef = {
         showDetail: (navigatorId) => component.showDetail(navigatorId),
         refreshDetail: () => component.refreshDetail(),
+        notify: (providerId, change) => component.notify(providerId, change),
         focus: () => {
         if (s.overlay !== overlayRef) return;
         try { handle?.focus?.(); } catch { /* ignore */ }
@@ -1347,17 +1464,45 @@ function createOverlayComponent(
   let detailId: string = initialDetailId;
   const initialRow = initialRows.find((row) => row.navigatorId === detailId);
   let stopObservation: (() => void) | undefined;
+  let detailSubscription: { providerId: string; id: string; revision?: NavigatorChange["revision"]; provider?: BackgroundWorkProvider };
   function observeDetail() {
     stopObservation?.();
     const { providerId, id } = splitRowKey(detailId);
-    stopObservation = state().providers.get(providerId)?.observeDetail?.(id, refreshDetail);
+    const provider = state().providers.get(providerId);
+    const subscription = detailSubscription = { providerId, id, provider };
+    const scope = state().visibleScope;
+    let registering = true;
+    stopObservation = scope && provider?.observeDetail?.(id, change => {
+      if (registering || closed || detailSubscription !== subscription || state().visibleScope !== scope) return;
+      if (change) {
+        if (matchesChange(scope, change)) notifyDetail(providerId, change);
+      } else refreshDetail();
+    }, scope);
+    registering = false;
   }
-  function refreshDetail() {
-    if (closed) return;
-    prepareDetail(detailId,{logTailLines:logTailRows});
+  function notifyDetail(providerId: string, change: NavigatorChange) {
+    const subscription = detailSubscription;
+    if (closed || subscription.providerId !== providerId || (change.id && change.id !== subscription.id)
+      || subscription.revision === change.revision) return;
+    subscription.revision = change.revision;
+    pendingChanges(state()).detail = () => {
+      if (closed || detailSubscription !== subscription || state().providers.get(providerId) !== subscription.provider) return false;
+      updateDetail();
+      requestScopedRender(requestRender);
+      return true;
+    };
+  }
+  function updateDetail() {
     detail = detailFor(detailId, Date.now(), { logTailLines: logTailRows }) ?? detail;
     applyDefaultExpandedSections(detail, expandedSections, initializedSections);
     startDetailTimer();
+  }
+  function refreshDetail() {
+    if (closed) return;
+    const { providerId } = detailSubscription;
+    if (state().providers.get(providerId) !== detailSubscription.provider) observeDetail();
+    prepareDetail(detailId,{logTailLines:logTailRows});
+    updateDetail();
     requestRender();
   }
   let detail: BackgroundWorkDetail | null = initialRow ? fallbackDetail(initialRow) : null;
@@ -1365,7 +1510,7 @@ function createOverlayComponent(
     const idx = overlayState.rows.findIndex((row) => row.navigatorId === detailId);
     if (idx >= 0) overlayState.selected = idx;
   }
-  let closeArm: { id: string; armedAt: number } | undefined;
+  let closeArm: { id: string; armedAt: number; hint: string | null } | undefined;
   let closeArmTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   let transcriptDetail: BackgroundWorkDetail | null = null;
@@ -1473,6 +1618,7 @@ function createOverlayComponent(
   function close(): void {
     if (closed) return;
     closed = true;
+    state().scopedRenderPending = false;
     pointer.reset();
     stopObservation?.(); stopObservation = undefined;
     clearCloseArm();
@@ -1512,7 +1658,7 @@ function createOverlayComponent(
       return;
     }
     clearCloseArm();
-    closeArm = { id: row.navigatorId, armedAt: now };
+    closeArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
     closeArmTimer = setTimeout(() => {
       closeArmTimer = undefined;
       closeArm = undefined;
@@ -1550,6 +1696,7 @@ function createOverlayComponent(
 
   return {
     render(width: number) {
+      state().scopedRenderPending = false;
       closeIfEditorReplaced();
       // The main-list refresh owns provider I/O; streaming paints reuse its snapshot.
       refreshRows(state().mainListRows ?? []);
@@ -1558,7 +1705,7 @@ function createOverlayComponent(
         focused: true,
       });
       const armedRow = overlayState.rows.find((row) => row.navigatorId === closeArm?.id);
-      const hint = closeHintFor(armedRow);
+      const hint = armedRow && closeArm?.hint;
       if (hint) { rail.lines.push(deps.truncate(`   ${hint}`, renderWidth(width))); rail.owners.push(undefined); }
       const railLines = rail.lines;
       const editorLines = renderEditorLines(width);
@@ -1661,6 +1808,7 @@ function createOverlayComponent(
     },
     /** Observation arrival updates this row without resetting selection or folded sections. */
     refreshDetail,
+    notify: notifyDetail,
     /** Show another row's detail in this overlay (the main list moved while it was unfocused). */
     showDetail(navigatorId: string) {
       if (closed) return;
@@ -2016,7 +2164,7 @@ function splitVisiblePrefix(value: string, width: number): [string, string] {
 
 function cycleLogTailRows(current: number): number {
   const idx = LOG_TAIL_ROW_CHOICES.findIndex((value) => value === current);
-  return LOG_TAIL_ROW_CHOICES[(idx + 1) % LOG_TAIL_ROW_CHOICES.length];
+  return LOG_TAIL_ROW_CHOICES[(idx + 1) % LOG_TAIL_ROW_CHOICES.length]!;
 }
 
 function toneColor(tone: BackgroundWorkStatusTone | undefined, status: string): string {

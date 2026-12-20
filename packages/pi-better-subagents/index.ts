@@ -39,7 +39,7 @@ import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.ts";
-import { workObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, configureDirectObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.ts";
+import { workObservation, onWorkObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, configureDirectObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.ts";
 import { withAssignmentObservations } from "./assignment-projection.mjs";
 import { formatNavigatorHealthFacts } from "./health-surface.mjs";
 import { matchesKey, Key, truncateToWidth, type AutocompleteItem } from "@earendil-works/pi-tui";
@@ -49,12 +49,14 @@ import {
     ensureBackgroundWorkNavigator,
     isNavigatorUiAvailable,
     refreshBackgroundWorkNavigator,
+    refreshNavigatorScope,
     registerBackgroundWorkProvider,
     observeNavigatorLaunch,
     renderRegisteredWorkDetail,
     type BackgroundWorkDetail,
     type BackgroundWorkProvider,
     type BackgroundWorkRow,
+    type NavigatorScope,
 } from "./shared-navigator.ts";
 import { childRuntimeCommand, spawnDetached, killProcessTree, type SpawnResult } from "./spawn.ts";
 import { parseRun, parseRunForLifecycle, readRunTranscript, resetParseRunCursor, type Usage } from "./parse.ts";
@@ -1765,6 +1767,7 @@ function statusTone(status: string): BackgroundWorkRow["statusTone"] {
     }
 }
 
+let navigatorScope: NavigatorScope | undefined;
 function subagentWorkRows(now: number): BackgroundWorkRow[] {
     const snapshot = workObservation();
     const sourceRows = snapshot?.rows ?? [];
@@ -1773,7 +1776,8 @@ function subagentWorkRows(now: number): BackgroundWorkRow[] {
         const undismissed = new Set(sourceRows.filter((row: any) => !row.meta.dismissedAt).map((row: any) => row.meta.id));
         for (const id of pendingNavigatorDismissals) if (!undismissed.has(id)) pendingNavigatorDismissals.delete(id);
     }
-    const rows: BackgroundWorkRow[] = sourceRows.filter((row: any) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt).map((row: any) => {
+    const rows: BackgroundWorkRow[] = sourceRows.filter((row: any) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt
+        && (!row.meta.callbackOrigin?.branchId || !navigatorScope || navigatorScope.includesBranch(row.meta.callbackOrigin.branchId))).map((row: any) => {
         const meta = row.meta;
         const health = row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? meta.status : row.assignment.processStatus, now, startedAt: meta.startedAt }) : undefined;
         const terminal = !["running", "waiting"].includes(row.assignment.state);
@@ -2010,6 +2014,7 @@ function createSubagentTranscriptComponent(detail: BackgroundWorkDetail, theme: 
 function ensureSubagentProvider(onOpen = () => { void activateWorkObservation(); }): void {
     // The headless launch host can share the foreground's global Navigator registry.
     if (managementPort?.shared || unregisterSubagentProvider) return;
+    let metaRevision = 0;
     const provider: BackgroundWorkProvider = {
         id: "subagents",
         label: "Subagents",
@@ -2021,8 +2026,8 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
         parentRow: (now) => mainAgentWorkRow(now),
         listRows: (now) => subagentWorkRows(now),
         detail: (id, now, options) => subagentWorkDetail(id, now, options),
-        observeDetail: (id, changed) => id === "main" || id === "runtime-observation" || directNavigatorOwner?.runs.has(id)
-            ? undefined : observeWorkDetail(id, changed),
+        observeDetail: (id, changed, scope) => id === "main" || id === "runtime-observation" || directNavigatorOwner?.runs.has(id)
+            ? undefined : observeWorkDetail(id, changed, scope),
         handleDetailInput: (id, data) => {
             if (id !== "main") return false;
             if (data === "m") {
@@ -2046,7 +2051,21 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
             const outcome = (owner?.runs.has(id) ? owner.run(() => navigatorCloseRun(id)) : navigatorCloseRun(id)) as { action: string; id: string; status?: string };
             return { ...outcome, providerId: "subagents" };
         },
-        onVisibleChanged: onMetaChanged,
+        onVisibleChanged(notify, scope) {
+            navigatorScope = scope;
+            const offMeta = onMetaChanged(meta => {
+                if (!meta) { notify(); return; }
+                const origin = meta.callbackOrigin;
+                notify({ workspace: origin?.cwd ?? meta.cwd, sessionId: origin?.sessionId, branchId: origin?.branchId,
+                    id: meta.id, revision: `subagent-meta:${++metaRevision}` });
+            });
+            const offObservation = onWorkObservation(notify);
+            return () => {
+                if (navigatorScope === scope) navigatorScope = undefined;
+                offMeta();
+                offObservation();
+            };
+        },
     };
     acceptanceProviderRef = provider;
     unregisterSubagentProvider = registerBackgroundWorkProvider(provider);
@@ -5053,6 +5072,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
 
     pi.on("session_tree", async (_event, ctx) => {
         invalidateEmbeddedBranch?.();
+        refreshNavigatorScope(ctx);
         setCallbackBatchContext(pi, ctx);
         agentSessionSettings.restore(ctx);
         try { noteCatalogHost(catalogHostFrom(ctx)); } catch { /* catalog inspection stays undecided */ }
@@ -5080,7 +5100,6 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         if ((!hosted && (startup?.backends.subagents !== "managed" || startup.managed.status !== "available"))
             || hasWorkObservationContext() || !activeCallbackOrigin) return;
         configureWorkObservation(PiCodingAgent.getAgentDir(), activeCallbackOrigin, () => {
-            refreshBackgroundWorkNavigator(ctx);
             observeRecipientNotifications(pi);
         }, startup?.managed.status === "available" ? startup.managed.owner : undefined);
         outcomeTicker ??= setInterval(() => recoverAssignmentOutcomes(pi), 1000);

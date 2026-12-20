@@ -7,7 +7,7 @@ import { onBackgroundObservation } from './work-observation.js';
 import { getCallbackBatcher } from './shared-callback-batcher.js';
 import { registerObservedWaitClient } from "./observed-wait-client.js";
 import type { ObservedWaitHost } from "./observed-waits.js";
-import { observeNavigatorLaunch } from './shared-navigator.ts';
+import { observeNavigatorLaunch, type NavigatorChange } from './shared-navigator.ts';
 import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, supervisorOutcome, supervisorRecoveryType } from './ci-observation.js';
 import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure, type DirectBackgroundFrontend } from './direct-frontend.js';
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST, type RuntimeAvailability,
@@ -38,6 +38,9 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     const managedRegistrations: Array<() => void> = [];
     let ctx: ExtensionContext | undefined, generation = 0, refresh: Promise<void> | undefined, dirty=false;
     let rows: any[] = [], legacyRows: any[] = [], details = new Map<string, any>(), logs = new Map<string, any>();
+    let observationRevision = 0;
+    let selectedDetail: { id: string; lines?: number } | undefined;
+    const pendingDetail = Symbol('pending detail');
     let pendingAttention = new Set<string>();
     const retainedTasks = new Map<string, any>();
     const cachedTask = (id: string) => rows.find(row => row.id === id) ?? retainedTasks.get(id);
@@ -61,7 +64,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         ownership.delete(proof.id); ownership.set(proof.id, proof);
         if (ownership.size > 256) ownership.delete(ownership.keys().next().value!);
     };
-    const queued = new Set<string>(), listeners = new Set<(change: any) => void>();
+    const queued = new Set<string>(), listeners = new Set<(change: NavigatorChange) => void>();
     const traceSeen = new Set<string>();
     const trace = (stage: string, facts: Record<string, unknown> = {}) => {
         if (process.env.PI_BG_OBSERVED_WAITS_DEBUG !== '1') return;
@@ -79,8 +82,39 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             throw new Error('Native Background session unavailable');
         return requestBackgroundTool(pi, ctx, randomUUID(), tool, params);
     };
-    const notify = () => { for (const listener of listeners)
-        listener({ workspace: ctx?.cwd, sessionId: ctx?.sessionManager.getSessionId() }); };
+    const notify = (change: Omit<NavigatorChange, 'workspace' | 'sessionId'>) => {
+        if (!ctx) return;
+        const scoped = { ...change, workspace: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() };
+        for (const listener of listeners) {
+            try { listener(scoped); } catch { /* view publication cannot interrupt delivery */ }
+        }
+    };
+    const publishSnapshot = (snapshot: any) => {
+        const previous = new Map([...rows, ...legacyRows].map(row => [row.id, row]));
+        const nextRows = (snapshot.tasks ?? []).filter((task: any) => !task.callbackPending);
+        const nextLegacyRows = snapshot.legacyRows ?? [];
+        const changed = new Map<string, any>();
+        for (const row of [...nextRows, ...nextLegacyRows]) {
+            if (JSON.stringify(previous.get(row.id)) !== JSON.stringify(row)) changed.set(row.id, row);
+            previous.delete(row.id);
+        }
+        for (const [id, row] of previous) changed.set(id, row);
+        if (!changed.size && rows.every((row, index) => row.id === nextRows[index]?.id)
+            && legacyRows.every((row, index) => row.id === nextLegacyRows[index]?.id)) return;
+        rows = nextRows;
+        legacyRows = nextLegacyRows;
+        const revision = `background:${snapshot.revision ?? ''}:${++observationRevision}`;
+        for (const [id, row] of changed) {
+            for (const cache of [details, logs]) for (const key of cache.keys()) {
+                if (key.startsWith(`${id}:`)) cache.delete(key);
+            }
+            const branchId = row.parentRecipient ? row.parentRecipient.branchId : row.owner?.branchId ?? row.branchId;
+            notify({ id, revision, branchId });
+            if (selectedDetail?.id === id && selectedDetail.lines !== undefined && !previous.has(id)) {
+                ui.prepareDetail(id, { logTailLines: selectedDetail.lines });
+            }
+        }
+    };
     let handoffRetry: ReturnType<typeof setTimeout> | undefined;
     let attentionRetry: ReturnType<typeof setTimeout> | undefined;
     let retryAt = Infinity;
@@ -116,22 +150,20 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             trace('poll-start');
             const snapshot = await request('__background_poll', { knownActiveIds: rows.filter(row => row.active).map(row => row.id).slice(0, 200) });
             trace('poll-received', { stale: version !== generation, total: snapshot.deliveries?.length ?? 0, deliveries: (snapshot.deliveries ?? []).slice(0, 8).map((item: any) => ({ taskId: item.notification.taskId, receiptId: item.receiptId })) });
-            if (version !== generation)
+            if (version !== generation || adoptedScope !== scopeOf(captured))
                 return;
             if (Number.isFinite(snapshot.retryAfterMs)) scheduleHandoffPoll(snapshot.retryAfterMs);
             if (snapshot.recoveryPending === true) dirty = true;
             // A rebuilding snapshot is not evidence that visible tasks vanished.
             if (snapshot.status !== 'rebuilding' && snapshot.status !== 'degraded') {
                 // Older servers include compact callback pointers in the task list.
-                rows = (snapshot.tasks ?? []).filter((task: any) => !task.callbackPending);
+                publishSnapshot(snapshot);
                 // Detail remains inspectable while Navigator retains a terminal row.
                 for (const task of rows) {
                     retainedTasks.delete(task.id); retainedTasks.set(task.id, task);
                     if (retainedTasks.size > 256) retainedTasks.delete(retainedTasks.keys().next().value!);
                 }
-                legacyRows = snapshot.legacyRows ?? [];
             }
-            notify();
             const deferredAttention = new Set<string>();
             for (const item of snapshot.deliveries ?? []) {
                 if (queued.has(item.token))
@@ -248,7 +280,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             if (typeof stopStatus === 'function') stopStatus();
         },
         isParentOriginActive: active,
-        onDurableTaskChange(listener: (change: any) => void) { listeners.add(listener); return () => listeners.delete(listener); },
+        onDurableTaskChange(listener: (change: NavigatorChange) => void) { listeners.add(listener); return () => listeners.delete(listener); },
         listDurableTasks(origin: any, _options: any = {}) { return active(origin) ? rows : []; },
         readDurableTask(origin: any, id: string) { const task = cachedTask(id); return active(origin, task?.parentRecipient?.branchId) ? task : undefined; },
         ownsDurableTask(id: string) { if (!ctx || adoptedScope !== scopeOf(ctx)) return false; return ownership.has(id) || rows.some(row => row.id === id && !row.readOnly); },
@@ -283,7 +315,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     if (profile) managedRegistrations.push(registerConsult);
     else registerConsult();
     pi.events?.on?.('pi-better-background-tasks:managed-capability',(request:any)=>{if(ctx&&managedSelected()&&!embeddedSelected()&&typeof request?.accept==='function')request.accept({version:1,assignmentContinuation:1});});
-    onBackgroundObservation(pi, () => { details.clear(); logs.clear(); void reconcile().catch(() => undefined); });
+    onBackgroundObservation(pi, () => { void reconcile().catch(() => undefined); });
     const proxy = new Proxy(pi, { get(target, key) {
             if (key === 'registerTool')
                 return (definition: any) => {
@@ -406,22 +438,33 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             else if (ctx && profile?.snapshot().managed.status === 'pending') requestedNavigatorObservation = true;
         },
         rows: () => legacyRows,
+        observeDetail(id) {
+            const view = selectedDetail = { id };
+            return () => { if (selectedDetail === view) selectedDetail = undefined; };
+        },
         prepareDetail(id, options) {
             const lines = options?.logTailLines ?? 40, key = `${id}:${lines}`;
+            if (selectedDetail?.id === id) selectedDetail.lines = lines;
             const durable = Boolean(cachedTask(id)), cache = durable ? logs : details;
             const version=generation;
             if (cache.has(key))
                 return;
-            cache.set(key, null);
+            const pending = { [pendingDetail]: true };
+            cache.set(key, pending);
             void request(durable ? '__background_log' : '__background_detail', { id, lines }).then(value => {
-                if (version === generation) { cache.set(key, value); notify(); }
+                if (version !== generation || cache.get(key) !== pending) return;
+                cache.set(key, value);
+                notify({ id, view: 'detail', revision: `background-detail:${++observationRevision}` });
             }, error => {
-                if (version !== generation) return;
+                if (version !== generation || cache.get(key) !== pending) return;
                 cache.delete(key);
                 if (embeddedSelected() && ctx?.hasUI) ctx.ui.notify(`Background log unavailable for ${id}: ${String(error)}`, 'error');
             });
         },
-        detail(id, now, options) { return details.get(`${id}:${options?.logTailLines ?? 40}`) ?? null; },
+        detail(id, now, options) {
+            const value = details.get(`${id}:${options?.logTailLines ?? 40}`);
+            return value?.[pendingDetail] ? null : value ?? null;
+        },
         close(id) {
             const row = cachedTask(id), providerId = 'background-tasks';
             if (row?.readOnly) return { action: 'not-closable', providerId, id };

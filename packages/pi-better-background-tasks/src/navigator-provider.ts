@@ -9,6 +9,7 @@ import {
   type BackgroundWorkDetail,
   type BackgroundWorkProvider,
   type BackgroundWorkRow,
+  type NavigatorScope,
 } from "./shared-navigator.ts";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
@@ -34,6 +35,7 @@ let durableRowCache: {
 
 export interface ManagedBackgroundNavigator {
   onOpen?(): void;
+  observeDetail?(id: string): () => void;
   rows(): BackgroundWorkRow[];
   prepareDetail(id:string,options?:{logTailLines?:number}): void;
   detail(id: string, now: number, options?: {logTailLines?: number}): BackgroundWorkDetail | null;
@@ -45,6 +47,8 @@ let unregister: (() => void) | undefined;
 let navigatorContext: ExtensionContext | undefined;
 let piRef: ExtensionAPI | undefined;
 let activeNavigatorOrigin: BackgroundTaskCallbackOrigin | undefined;
+let visibleScope: NavigatorScope | undefined;
+let metaRevision = 0;
 const sessionProviders = new Set<() => void>();
 
 function registerSessionProvider(ctx: ExtensionContext, provider: BackgroundWorkProvider): (() => void) | undefined {
@@ -120,7 +124,7 @@ const provider: BackgroundWorkProvider = {
       + visibleDurableTasks(now).filter((task) => task.active).length;
   },
   listRows: (now) => [
-    ...(managed ? managed.rows() : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
+    ...(managed ? managed.rows().filter(row => !row.branchId || !visibleScope || visibleScope.includesBranch(row.branchId)) : visibleMetas(now).map((meta) => rowFromMeta(meta, now))),
     ...directMetas(now).map(meta => ({
       ...rowFromMeta(meta, now, false),
       secondary: meta.remote?.managed ? (meta.remote.managed.disconnected ? "SSH disconnected" : "SSH") : direct?.decision(meta.id)?.fallback ? "Direct (Auto fallback)" : "Direct",
@@ -128,6 +132,7 @@ const provider: BackgroundWorkProvider = {
     ...durableRows(visibleDurableTasks(now), now),
   ],
   prepareDetail: (id, options) => { if (!isDirectTaskId(id)) managed?.prepareDetail(id, options); },
+  observeDetail: (id) => !isDirectTaskId(id) ? managed?.observeDetail?.(id) : undefined,
   detail: (id, now, options) => {
     if (direct && isDirectTaskId(id)) {
       if (!direct.owns(id)) return null;
@@ -188,15 +193,21 @@ const provider: BackgroundWorkProvider = {
     writeMeta(meta);
     return { action: "dismissed", providerId: "background-tasks", id, status: meta.status };
   },
-  onVisibleChanged: (notify) => {
-    const offMeta = onMetaChanged(notify);
-    const offSsh = direct?.onSshChange(notify);
+  onVisibleChanged: (notify, scope) => {
+    visibleScope = scope;
+    const offMeta = onMetaChanged(meta => {
+      if (!meta) { notify(); return; }
+      const origin = meta.callbackOrigin;
+      const workspace = origin?.cwd ?? meta.cwd;
+      if (workspace) notify({ workspace, sessionId: origin?.sessionId, branchId: origin?.branchId,
+        id: meta.id, revision: `meta:${++metaRevision}` });
+    });
+    const offSsh = direct?.onSshChange(() => notify());
     const offDurable = getObservedWaitHost(piRef)?.onDurableTaskChange((change) => {
-      const active = activeNavigatorOrigin;
-      if (!active || change.workspace !== active.cwd || change.sessionId !== active.sessionId) return;
-      notify();
+      notify({ ...change, revision: change.revision ?? `local:${++metaRevision}` });
     });
     return () => {
+      if (visibleScope === scope) visibleScope = undefined;
       offMeta();
       offSsh?.();
       offDurable?.();
@@ -215,7 +226,12 @@ function visibleDurableTasks(now = Date.now()): DurableTaskProjection[] {
   // ObservedWaitHost caches unchanged projections and invalidates them on every
   // durable notification, so a host redraw no longer re-queries per panel.
   const listed = host.listDurableTasks(active, { retentionMs: TERMINAL_NAVIGATOR_RETENTION_MS });
-  return listed;
+  const scope = visibleScope;
+  const visible = (task: DurableTaskProjection) => {
+    const branch = task.parentRecipient ? task.parentRecipient.branchId : managed && task.owner?.branchId;
+    return !branch || !scope || scope.includesBranch(branch);
+  };
+  return listed.every(visible) ? listed : listed.filter(visible);
 }
 
 function durableRows(tasks: readonly DurableTaskProjection[], now: number): BackgroundWorkRow[] {
@@ -232,7 +248,9 @@ function durableTask(id: string): DurableTaskProjection | undefined {
   const active = activeNavigatorOrigin;
   const host = navigatorHost();
   if (!active || !host) return undefined;
-  return host.readDurableTask(active, id);
+  const task = host.readDurableTask(active, id);
+  const branch = task?.parentRecipient ? task.parentRecipient.branchId : managed && task?.owner?.branchId;
+  return branch && visibleScope && !visibleScope.includesBranch(branch) ? undefined : task;
 }
 
 function rowFromDurable(task: DurableTaskProjection, now: number): BackgroundWorkRow {

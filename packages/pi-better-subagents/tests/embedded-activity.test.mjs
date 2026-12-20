@@ -111,6 +111,7 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     branchId = "sibling";
     runtime.pollRecipient();
     assert.deepEqual(hooks.listRows().map(row => row.name), ["worker-4"]);
+    await Promise.resolve(); // Navigator applies the queued publication before the next paint.
     const sibling = mountNavigator();
     assert.match(sibling.render(140).join("\n"), /worker-4/);
     assert.deepEqual((await activity()).map(row => row.label), ["worker-4"]);

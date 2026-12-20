@@ -975,7 +975,7 @@ export class ObservedWaitHost {
             token, taskId, kind: input.kind, params: input.params, prepared, operationId,
         });
         this.launches.set(taskId, launchContext);
-        this.emitDurableTaskChange(owner);
+        this.emitDurableTaskChange(owner, taskId);
         const launch = {
             id: taskId,
             operationId,
@@ -1411,18 +1411,18 @@ export class ObservedWaitHost {
         context.dismissedAt = Date.now();
         this.launches.set(taskId, context);
         this.writeLaunchContext(taskId, context);
-        this.emitDurableTaskChange(operation.owner);
+        this.emitDurableTaskChange(operation.owner, taskId);
         return true;
     }
     onDurableTaskChange(listener) {
         this.durableChangeListeners.add(listener);
         return () => { this.durableChangeListeners.delete(listener); };
     }
-    emitDurableTaskChange(owner) {
+    emitDurableTaskChange(owner, id) {
         if (owner.kind !== "parent-session" || this.activeOwnerRelation(owner) !== "match")
             return;
         this.invalidateDurableProjection(owner);
-        const change = { sessionId: owner.sessionId, workspace: owner.workspace, branchId: owner.branchId ?? null };
+        const change = { sessionId: owner.sessionId, workspace: owner.workspace, branchId: owner.branchId ?? null, ...(id && { id }) };
         for (const listener of [...this.durableChangeListeners]) {
             try {
                 listener(change);
@@ -1877,7 +1877,7 @@ export class ObservedWaitHost {
             token, taskId, kind: input.kind, params: input.params, prepared, operationId, assertDispatch: assertWorkerPolicy,
         });
         this.launches.set(taskId, launchContext);
-        this.emitDurableTaskChange(owner);
+        this.emitDurableTaskChange(owner, taskId);
         return {
             id: taskId,
             operationId,
@@ -2931,12 +2931,12 @@ export class ObservedWaitHost {
         }
         if (!recorded.recorded) {
             this.attemptTerminalCallback(recorded.operation, status, outcome, refs, { pendingWithoutContext: true });
-            this.emitDurableTaskChange(recorded.operation.owner);
+            this.emitDurableTaskChange(recorded.operation.owner, operation.taskId);
             return;
         }
         this.options.logger?.(`observed waits: ${operation.taskId} ${status} (revision ${recorded.operation.terminalRevision})`);
         this.attemptTerminalCallback(recorded.operation, status, outcome, refs, { pendingWithoutContext: true });
-        this.emitDurableTaskChange(operation.owner);
+        this.emitDurableTaskChange(operation.owner, operation.taskId);
         void this.dispatchOutbox();
     }
     attemptTerminalCallback(operation, status, outcome, refs, options = {}) {
@@ -3109,7 +3109,7 @@ export class ObservedWaitHost {
         this.writeLaunchContext(taskId, context);
         const operation = this.operationForTask(taskId);
         if (operation)
-            this.emitDurableTaskChange(operation.owner);
+            this.emitDurableTaskChange(operation.owner, taskId);
     }
     deferTerminalCallback(taskId, reason, retry = true, claimToken) {
         const context = this.currentLaunchContext(taskId);

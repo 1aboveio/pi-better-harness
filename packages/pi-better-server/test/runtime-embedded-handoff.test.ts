@@ -78,6 +78,13 @@ test("Embedded replacement admits new work and restores scoped reads while the o
     assert.ok(observer.snapshot.rows.some((row: any) => row.meta.id === first.id));
     await assert.rejects(spawn(old, "stale command"), /admissions are fenced/);
     await assert.rejects(request(old, "__background_poll", {}), /delivery is fenced/);
+    const pollOnBranch = (branchIds: string[]) => request(next, "__background_poll", {}, undefined, "owner", undefined, branchIds);
+    const descendant = await pollOnBranch(["original-branch", "descendant"]);
+    assert.ok(descendant.tasks.some((task: any) => task.id === first.id));
+    assert.equal(descendant.revision, observer.snapshot.scopeRevision);
+    const sibling = await pollOnBranch(["sibling"]);
+    assert.deepEqual(sibling.tasks, []);
+    assert.deepEqual(sibling.deliveries, []);
     const second = (await spawn(profile.embeddedRoute("background", { admission: true })!, "new runner")).details;
     assert.equal(store.backgroundRequests().executionOwner(second.operationId)?.instance, next.instanceId);
     const oldControl = profile.embeddedRoute("background", { taskId: first.id });
@@ -101,6 +108,8 @@ test("Embedded replacement admits new work and restores scoped reads while the o
     assert.equal(offered.receiptId, `background-terminal:${first.operationId}`);
     const third = await profile.handoffEmbedded({ generation: "C", stage, revalidate: async () => true });
     assert.equal(third.status, "switched");
+    assert.deepEqual(await request(next, "__background_receipt", { token: offered.token, delivered: true },
+      undefined, "owner", undefined, ["sibling"]), { receipted: false });
     assert.deepEqual(await request(next, "__background_receipt", { token: offered.token, delivered: true }), { receipted: true });
     assert.ok((await poll()).deliveries.every((item: any) => item.receiptId !== offered.receiptId));
   } finally {

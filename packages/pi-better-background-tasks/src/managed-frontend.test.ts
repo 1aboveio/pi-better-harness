@@ -196,6 +196,50 @@ describe('managed native UI boundary', () => {
         expect(output.mock.calls.every(call => String(call[1]).length <= 4096)).toBe(true);
       } finally { frontend.host.close(); output.mockRestore(); vi.unstubAllEnvs(); }
     });
+    it('refreshes only the selected changed detail and still offers completion after the detail closes', async () => {
+        const origin = { cwd: '/workspace', sessionId: 'native' };
+        let revision = 'initial';
+        let tasks = [{ id: 'selected', active: true, status: 'running' }, { id: 'peer', active: true, status: 'running' }];
+        let deliveries: any[] = [];
+        fixture.request.mockImplementation(async (_pi, _ctx, _key, tool) => tool === '__background_poll'
+            ? { revision, tasks, deliveries } : { stdout: revision });
+        const frontend = createManagedBackgroundFrontend({ registerTool() {} } as any);
+        try {
+            frontend.host.start(context(), false);
+            await frontend.host.reconcileNow();
+            const changes: Array<{ id?: string; view?: string }> = [];
+            const off = frontend.host.onDurableTaskChange(change => changes.push(change));
+            const close = frontend.ui.observeDetail!('selected');
+            frontend.ui.prepareDetail('selected');
+            await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'selected')).toEqual({ stdout: 'initial' }));
+            changes.length = 0;
+            fixture.request.mockClear();
+
+            revision = 'peer-progress';
+            tasks = [tasks[0]!, { ...tasks[1]!, status: 'waiting' }];
+            await frontend.host.reconcileNow();
+            expect(changes.map(change => [change.id, change.view])).toEqual([['peer', undefined]]);
+            expect(fixture.request.mock.calls.map(call => call[3])).toEqual(['__background_poll']);
+
+            revision = 'selected-progress';
+            tasks = [{ ...tasks[0]!, status: 'stopping' }, tasks[1]!];
+            await frontend.host.reconcileNow();
+            await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'selected')).toEqual({ stdout: 'selected-progress' }));
+            expect(changes.slice(1).map(change => [change.id, change.view])).toEqual([['selected', undefined], ['selected', 'detail']]);
+            expect(fixture.enqueue).not.toHaveBeenCalled();
+
+            close(); off();
+            fixture.request.mockClear();
+            revision = 'terminal';
+            tasks = [{ id: 'selected', active: false, status: 'succeeded' }, tasks[1]!];
+            deliveries = [{ token: 'selected-token', receiptId: 'selected-completion',
+                notification: { origin, taskId: 'selected', status: 'succeeded', event: {} } }];
+            await frontend.host.reconcileNow();
+            expect(fixture.request.mock.calls.map(call => call[3])).toEqual(['__background_poll']);
+            expect(fixture.enqueue).toHaveBeenCalledTimes(1);
+            expect(fixture.enqueue.mock.calls[0]![0]).toMatchObject({ receiptId: 'selected-completion', id: 'selected' });
+        } finally { frontend.host.close(); }
+    });
     it('keeps 60 render reads free of provider requests and fetches evidence only on explicit selection', async () => {
         fixture.request.mockImplementation(async (_pi, _ctx, _key, tool) => tool === '__background_poll' ? { tasks: [{ id: 'durable', active: true }], legacyRows: [{ id: 'legacy', status: 'running' }], deliveries: [] } : tool === '__background_log' ? { stdout: 'evidence' } : { id: 'legacy' });
         const frontend = createManagedBackgroundFrontend({ registerTool() { } } as any), ctx = context();

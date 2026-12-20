@@ -159,6 +159,8 @@ export interface DurableTaskChange {
   readonly sessionId: string;
   readonly workspace: string;
   readonly branchId?: string | null;
+  readonly id?: string;
+  readonly revision?: string | number;
 }
 
 /** A parent launch is always local; remote launches stay on the legacy task route. */
@@ -1600,7 +1602,7 @@ export class ObservedWaitHost {
       token, taskId, kind: input.kind, params: input.params, prepared, operationId,
     });
     this.launches.set(taskId, launchContext);
-    this.emitDurableTaskChange(owner);
+    this.emitDurableTaskChange(owner, taskId);
     const launch: DurableLaunch = {
       id: taskId,
       operationId,
@@ -2032,7 +2034,7 @@ export class ObservedWaitHost {
     context.dismissedAt = Date.now();
     this.launches.set(taskId, context);
     this.writeLaunchContext(taskId, context);
-    this.emitDurableTaskChange(operation.owner);
+    this.emitDurableTaskChange(operation.owner, taskId);
     return true;
   }
 
@@ -2041,13 +2043,13 @@ export class ObservedWaitHost {
     return () => { this.durableChangeListeners.delete(listener); };
   }
 
-  private emitDurableTaskChange(owner: OwnerIdentity): void {
+  private emitDurableTaskChange(owner: OwnerIdentity, id?: string): void {
     // Navigators and Goal activity only show the active parent session. A
     // worker, another session, or another workspace must not evict its cache or
     // request a repaint.
     if (owner.kind !== "parent-session" || this.activeOwnerRelation(owner) !== "match") return;
     this.invalidateDurableProjection(owner);
-    const change = { sessionId: owner.sessionId, workspace: owner.workspace, branchId: owner.branchId ?? null };
+    const change = { sessionId: owner.sessionId, workspace: owner.workspace, branchId: owner.branchId ?? null, ...(id && { id }) };
     for (const listener of [...this.durableChangeListeners]) {
       try { listener(change); } catch { /* a projection listener cannot break supervision */ }
     }
@@ -2503,7 +2505,7 @@ export class ObservedWaitHost {
       token, taskId, kind: input.kind, params: input.params, prepared, operationId, assertDispatch: assertWorkerPolicy,
     });
     this.launches.set(taskId, launchContext);
-    this.emitDurableTaskChange(owner);
+    this.emitDurableTaskChange(owner, taskId);
     return {
       id: taskId,
       operationId,
@@ -3636,12 +3638,12 @@ export class ObservedWaitHost {
       // The local projection cache may still show this operation as running even
       // though another process committed its terminal revision. Invalidate and
       // notify so the navigator repaints on this reconcile pass.
-      this.emitDurableTaskChange(recorded.operation.owner);
+      this.emitDurableTaskChange(recorded.operation.owner, operation.taskId);
       return;
     }
     this.options.logger?.(`observed waits: ${operation.taskId} ${status} (revision ${recorded.operation.terminalRevision})`);
     this.attemptTerminalCallback(recorded.operation, status, outcome, refs, { pendingWithoutContext: true });
-    this.emitDurableTaskChange(operation.owner);
+    this.emitDurableTaskChange(operation.owner, operation.taskId);
     // The parent callback is independent from the worker's wait: a worker may be
     // parked, while the parent session still learns that the supervised task ended.
     void this.dispatchOutbox();
@@ -3830,7 +3832,7 @@ export class ObservedWaitHost {
     this.launches.set(taskId, context);
     this.writeLaunchContext(taskId, context);
     const operation = this.operationForTask(taskId);
-    if (operation) this.emitDurableTaskChange(operation.owner);
+    if (operation) this.emitDurableTaskChange(operation.owner, taskId);
   }
 
   private deferTerminalCallback(taskId: string, reason: string, retry = true, claimToken?: string): void {

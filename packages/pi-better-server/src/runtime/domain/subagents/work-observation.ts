@@ -5,6 +5,7 @@ import { socketPathFor, WorkClient, connectWorkClient } from "./shared-work-clie
 import { observedProfile, verifyRuntimeOwner, type RuntimeOwner } from "./shared-runtime-profile.ts";
 import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.ts";
 import type { EmbeddedSubagentRecipient } from "./shared-runtime-profile.ts";
+import type { NavigatorChange, NavigatorScope } from "./shared-navigator.ts";
 export const TERMINAL_NAVIGATOR_RETENTION_MS = 30_000;
 
 let client: WorkClient | undefined;
@@ -27,8 +28,8 @@ const details = new Map<string, any>();
 const pendingDetails = new Set<string>();
 let selectedDetail: { id: string; row?: any; stop: () => void } | undefined;
 let refresh = () => {};
-const observationListeners = new Set<() => void>();
-export function onWorkObservation(notify: () => void) {
+const observationListeners = new Set<(change?: NavigatorChange) => void>();
+export function onWorkObservation(notify: (change?: NavigatorChange) => void) {
     observationListeners.add(notify);
     return () => { observationListeners.delete(notify); };
 }
@@ -46,7 +47,7 @@ export function embeddedWorkObservation<Row>(embedded: { root: string; stop(id: 
     const current = generation;
     const rows = new Map<string, Row>();
     snapshot = { status: "rebuilding", rows: [], reason: "Waiting for Embedded subagent activity." };
-    const activity: NonNullable<EmbeddedSubagentRecipient["activity"]> = (runs, complete = true) => {
+    const activity: NonNullable<EmbeddedSubagentRecipient["activity"]> = (runs, complete = true, observation) => {
         if (current !== generation) return true;
         const active = new Set(runs.map(run => run.id));
         let updated = false;
@@ -59,10 +60,11 @@ export function embeddedWorkObservation<Row>(embedded: { root: string; stop(id: 
         const allMetadata = rows.size === runs.length;
         const ready = complete && allMetadata;
         if (!ready && snapshot.status === "rebuilding" && !updated) return allMetadata;
-        snapshot = { status: ready ? "ready" : "rebuilding", rows: [...rows.values()], embedded,
+        const status = ready ? "ready" : "rebuilding";
+        snapshot = { status, rows: [...rows.values()], embedded,
             activity: { active: rows.size }, observedAtLocal: Date.now() };
-        changed();
-        for (const notify of observationListeners) notify();
+        if (!observation) changed();
+        for (const notify of observationListeners) notify(observation && { ...observation, view: "list" });
         return allMetadata;
     };
     return activity;
@@ -147,7 +149,7 @@ async function collect(candidate: WorkClient, current: number) {
                     if (current !== generation || candidate !== client) return;
                     if (confirmed.instanceId !== anchor.instanceId || confirmed.scopeRevision !== anchor.scopeRevision) throw new Error("resync_required: conversation changed during collection");
                     const allRows = [...new Map([...rows, ...historyRows, ...owed].map(row => [row.meta.id, row])).values()];
-                    snapshot = { ...first, seq: anchor.seq, observedRevisionVector: anchor.observedRevisionVector, rows: allRows, nextCursor: undefined,
+                    snapshot = { ...first, scopeRevision: anchor.scopeRevision, seq: anchor.seq, observedRevisionVector: anchor.observedRevisionVector, rows: allRows, nextCursor: undefined,
                         observedAtLocal: Date.now(),
                         totalMatching: first.totalMatching + history.totalMatching, activity: { active: rows.length } };
                     collectionFailures = 0;
@@ -251,9 +253,27 @@ export function configureWorkObservation(agentDir: string, origin: { cwd: string
     // The session already cleared its previous observation at startup. The
     // first bind must keep queries that are waiting for this startup alive.
     if (context) stopWorkObservation();
+    let published: typeof snapshot;
     context = { agentDir, origin, owner }; refresh = () => {
         changed();
-        for (const notify of observationListeners) notify();
+        const previous = published;
+        published = snapshot;
+        const publication: NavigatorChange = { workspace: origin.cwd, sessionId: origin.sessionId, view: "list",
+            revision: JSON.stringify([snapshot?.instanceId, snapshot?.scopeRevision, snapshot?.status, snapshot?.reason]) };
+        if (previous?.instanceId === snapshot?.instanceId && previous?.status === snapshot?.status && previous?.reason === snapshot?.reason) {
+            const old = new Map<string, any>(previous?.rows.map((row: any) => [row.meta.id, row]));
+            const affected = new Set<string | undefined>();
+            for (const row of snapshot?.rows ?? []) {
+                const prior = old.get(row.meta.id);
+                old.delete(row.meta.id);
+                if (prior?.sourceRevision === row.sourceRevision && prior) continue;
+                if (prior) affected.add(prior.meta.callbackOrigin?.branchId ?? undefined);
+                affected.add(row.meta.callbackOrigin?.branchId ?? undefined);
+            }
+            for (const row of old.values()) affected.add(row.meta.callbackOrigin?.branchId ?? undefined);
+            if (!affected.has(undefined)) publication.branchIds = [...affected] as string[];
+        }
+        for (const notify of observationListeners) notify(publication);
     };
 }
 
@@ -340,7 +360,7 @@ function detailRow(value: any) {
 }
 
 /** The runtime allows one subscription per socket. Only the open detail uses a second socket. */
-export function observeWorkDetail(id: string, changed: () => void) {
+export function observeWorkDetail(id: string, changed: (change?: NavigatorChange) => void, scope?: NavigatorScope) {
     selectedDetail?.stop();
     if (!context) return () => {};
     const controller = new AbortController();
@@ -369,10 +389,13 @@ export function observeWorkDetail(id: string, changed: () => void) {
                 view.row = detailRow(value);
                 delay = 100;
                 reconnects = 0;
-                changed();
+                const branchId = view.row?.meta?.callbackOrigin?.branchId;
+                if (scope) changed({ workspace: scope.workspace, sessionId: scope.sessionId, id, branchId, view: "detail",
+                    revision: JSON.stringify([value.instanceId, value.scopeRevision, value.status, value.reason]) });
+                else changed();
             });
             try {
-                await candidate.subscribe({ id, detail: true, limit: 1 });
+                await candidate.subscribe({ ...context.origin, id, detail: true, limit: 1 });
             } catch (error) {
                 if (connection !== candidate || selectedDetail !== view) return;
                 if (candidate.closed || /runtime-(?:unavailable|timeout|overloaded|unhealthy)/.test(String(error))) throw error;

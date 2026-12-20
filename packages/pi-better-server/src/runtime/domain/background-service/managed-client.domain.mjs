@@ -8,7 +8,7 @@ import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from "./managed-authority.domain.mjs";
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "./process-identity.domain.mjs";
 import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from "./sandbox.domain.mjs";
-import { backgroundListNeedsHistory, backgroundObservation } from "./work-observation.domain.mjs";
+import { backgroundListNeedsHistory, backgroundObservation, subscribeBackgroundObservation } from "./work-observation.domain.mjs";
 import { supervisorConsultTool, supervisorOutcome } from "./ci-observation.domain.mjs";
 import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.domain.mjs";
@@ -86,6 +86,8 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
         const implicitProjection = hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1');
         if (hostedRead && !projectedList && !implicitProjection)
             await backgroundObservation(pi, ctx);
+        if (tool === '__background_poll')
+            await subscribeBackgroundObservation(pi, ctx).catch(() => undefined);
         signal?.throwIfAborted();
         if (embedded && profile.embeddedRoute('background', { taskId, admission: spawning }) !== embedded)
             throw new Error('not_accepted: Embedded route changed before submission');

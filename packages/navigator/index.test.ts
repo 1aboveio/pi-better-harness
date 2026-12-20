@@ -9,12 +9,14 @@ import {
   ensureBackgroundWorkNavigator,
   isNavigatorUiAvailable,
   refreshBackgroundWorkNavigator,
+  refreshNavigatorScope,
   registerBackgroundWorkProvider,
   renderRegisteredWorkDetail,
   getNavigatorView,
   setNavigatorView,
   wrapLogText,
   type BackgroundWorkProvider,
+  type NavigatorChange,
 } from "./index.ts";
 
 function provider(id: string, label: string, priority: number, startedAt: number, onClose: (id: string) => void): BackgroundWorkProvider {
@@ -625,6 +627,117 @@ describe("shared background work navigator", () => {
       assert.equal(calls, disposedCalls, "disposal must stop the refresh loop");
     } finally {
       disposeBackgroundWorkNavigator(ctx);
+      unregister();
+    }
+  });
+
+  for (const unrelated of [1, 16]) it(`keeps scoped list and detail snapshots current with ${unrelated} unrelated sessions`, async () => {
+    let branch = "launch", session = "owner";
+    let listVersion = 0, detailVersion = 0, registerRace = true;
+    const calls = { list: 0, detail: 0, other: 0, paints: 0 };
+    const change = (revision: number, id = "target-1"): NavigatorChange => ({
+      workspace: "/fixture", sessionId: "owner", branchId: "launch", id, revision,
+    });
+    let publishList!: (value: NavigatorChange) => void;
+    let publishDetail!: (value: NavigatorChange) => void;
+    let stopList = 0, stopDetail = 0;
+    let widgetFactory: any, overlay: any;
+    const base = provider("target", "Target", 5, 100, () => {});
+    const unregister = registerBackgroundWorkProvider({ ...base,
+      listRows(now) {
+        calls.list++;
+        return base.listRows(now).map(row => ({ ...row, primary: `list revision ${listVersion}` }));
+      },
+      detail(id, now) {
+        calls.detail++;
+        return { ...base.detail(id, now)!, title: `detail revision ${detailVersion}` };
+      },
+      onVisibleChanged(notify, scope) {
+        assert.equal(scope.sessionId, session);
+        publishList = notify;
+        if (registerRace) { listVersion = 1; notify(change(1)); registerRace = false; }
+        return () => { stopList++; };
+      },
+      observeDetail(id, notify) {
+        assert.equal(id, "target-1");
+        publishDetail = notify;
+        detailVersion = 1;
+        notify({ ...change(1), view: "detail" });
+        return () => { stopDetail++; };
+      },
+    });
+    const other = provider("other", "Other", 10, 100, () => {});
+    const unregisterOther = registerBackgroundWorkProvider({ ...other, listRows(now) { calls.other++; return other.listRows(now); } });
+    const tui = { requestRender() { calls.paints++; } };
+    const ui = { editor: undefined as any, setStatus() {},
+      setWidget(_key: string, value: unknown) { if (typeof value === "function") widgetFactory = value; },
+      getEditorComponent() { return this.editor; }, setEditorComponent(value: any) { this.editor = value; },
+      custom(create: any) { return new Promise(resolve => { overlay = create(tui, {}, {}, resolve); }); } };
+    const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, ui,
+      sessionManager: { getSessionId: () => session, getLeafId: () => branch, getBranch: () => [{ id: branch }] } } as any;
+    const reset = () => Object.assign(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+    try {
+      ensureBackgroundWorkNavigator(ctx, { createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+        isOpenTrigger: key => key === "left", matchKey: (input, key) => input === key, truncate: text => text });
+      const widget = widgetFactory(tui, {});
+      assert.match(widget.render(120).join("\n"), /list revision 1/);
+      const editor = ui.editor({}, {}, {});
+      editor.handleInput("left");
+      editor.handleInput("enter");
+      const paint = () => overlay.render(120).join("\n");
+      assert.match(paint(), /detail revision 1/);
+
+      reset();
+      for (let i = 0; i < unrelated; i++) publishList({ ...change(2), sessionId: `unrelated-${i}` });
+      publishList({ ...change(2), branchId: "sibling" });
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+
+      reset();
+      for (let revision = 2; revision <= 9; revision++) {
+        listVersion = detailVersion = revision;
+        publishList(change(revision));
+        publishDetail({ ...change(revision), view: "detail" });
+      }
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 1, detail: 1, other: 0, paints: 1 });
+      listVersion = detailVersion = 10;
+      publishList(change(10));
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 2, detail: 2, other: 0, paints: 1 });
+      const screen = paint();
+      assert.match(screen, /list revision 10/);
+      assert.match(screen, /detail revision 10/);
+      reset();
+      for (let i = 0; i < 60; i++) assert.equal(paint(), screen);
+      assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+
+      listVersion = 11;
+      publishList(change(11, "another-task"));
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 1, detail: 0, other: 0, paints: 1 });
+      paint();
+      overlay.handleInput("escape");
+      assert.equal(stopDetail, 1);
+      reset();
+      publishDetail({ ...change(12), view: "detail" });
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+
+      const stale = publishList;
+      branch = "sibling";
+      refreshNavigatorScope(ctx);
+      assert.equal(stopList, 1);
+      reset();
+      stale({ ...change(13), branchId: branch });
+      publishList(change(13));
+      await Promise.resolve();
+      assert.deepEqual(calls, { list: 0, detail: 0, other: 0, paints: 0 });
+      disposeBackgroundWorkNavigator(ctx);
+      assert.equal(stopList, 2);
+    } finally {
+      disposeBackgroundWorkNavigator(ctx);
+      unregisterOther();
       unregister();
     }
   });

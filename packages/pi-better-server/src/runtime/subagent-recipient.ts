@@ -32,6 +32,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
     let appendTurn = false;
     let repairFirst = true;
     let published: { complete: boolean; rows: Map<string, string> } | undefined;
+    let activityPublication = 0;
     let scopeFence = {};
     let closed = false;
     let wake: NodeJS.Immediate | undefined;
@@ -118,14 +119,17 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       pass.after = page.after;
       return page.rows.length;
     }
-    function publish(complete: boolean) {
+    function publish(complete: boolean, revision?: string) {
       if (!recipient.activity || !enabled()) return;
       const visible = new Map<string, string>();
       for (const [id, owner] of active) visible.set(id, branches.get(owner)!);
       if (published?.complete === complete && published.rows.size === visible.size
         && [...visible].every(([id, branch]) => published?.rows.get(id) === branch)) return;
       if (visible.size) verify();
-      if (recipient.activity(Array.from(visible, ([id, branchId]) => ({ id, branchId })), complete)) published = { complete, rows: visible };
+      // Repair pages can publish several different snapshots at one feed position.
+      const observation = scope && revision !== undefined ? { workspace: scope.workspace, sessionId: scope.sessionId,
+        revision: JSON.stringify([revision, ++activityPublication]) } : undefined;
+      if (recipient.activity(Array.from(visible, ([id, branchId]) => ({ id, branchId })), complete, observation)) published = { complete, rows: visible };
       else published = undefined;
     }
     function poll(delivery: boolean) {
@@ -213,7 +217,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
         repeat = false;
       }
       const complete = !activityRepair && (!appended || appended.activity === appended.end) && observed === feed.latest;
-      publish(complete);
+      publish(complete, JSON.stringify([feed.generation, observed]));
     }
     function cancelWake() {
       if (wake) clearImmediate(wake);

@@ -82,8 +82,11 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
         store.receiptSharedParentCallback(record.owner, token, deliveryOwner.instance, record.branchIds, record.params?.delivered === true)) };
     }
     const snapshot = await observe(scope);
-    const tasks = snapshot.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
-      (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }) => meta);
+    const branches = new Set(record.branchIds);
+    const tasks = snapshot.rows.filter(({ meta }) => {
+      const branch = meta.parentRecipient ? meta.parentRecipient.branchId : meta.owner?.branchId;
+      return meta.durable && !meta.callbackPending && (!branch || branches.has(branch));
+    }).map(({ meta }) => meta);
     const key = backgroundDigest([scope.cwd, scope.sessionId, record.branchIds]);
     const { operations, more } = await writeNotification(() => {
       const cursor = callbackCursors.get(key) ?? {};
@@ -96,7 +99,7 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
       }
       return { operations, more: Boolean(cursor.after) };
     });
-    return { status: snapshot.status, tasks, ...(more && { retryAfterMs: 50 }), deliveries: operations.map(operation => ({
+    return { status: snapshot.status, revision: snapshot.scopeRevision, tasks, ...(more && { retryAfterMs: 50 }), deliveries: operations.map(operation => ({
       token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
       notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,
         origin: { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId }, branchId: operation.owner.branchId,

@@ -20,12 +20,17 @@ export async function backgroundGoalObservation(pi, ctx, cachedOnly = false) {
         const client = subscribedClients.get(pi);
         return client && !client.closed && activityScopes.get(client) === key ? client.snapshot : undefined;
     }
+    return (await subscribeBackgroundObservation(pi, ctx)).snapshot;
+}
+export async function subscribeBackgroundObservation(pi, ctx) {
+    const scope = { background: true, cwd: ctx.cwd, sessionId: ctx.sessionManager?.getSessionId(), processId: process.pid };
+    const key = JSON.stringify(scope);
     const client = await observationClient(pi, scope);
     if (activityScopes.get(client) !== key) {
         await client.subscribe(scope);
         activityScopes.set(client, key);
     }
-    return client.snapshot;
+    return client;
 }
 export function onBackgroundObservation(pi, notify) {
     let set = listeners.get(pi);

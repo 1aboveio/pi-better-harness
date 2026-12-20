@@ -25,12 +25,12 @@ import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import { initializeNavigatorPanels } from "./shared-navigator-panels.domain.mjs";
-import { workObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, configureDirectObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.domain.mjs";
+import { workObservation, onWorkObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, configureDirectObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.domain.mjs";
 import { withAssignmentObservations } from "./assignment-projection.mjs";
 import { formatNavigatorHealthFacts } from "./health-surface.mjs";
 import { matchesKey, Key, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { disposeBackgroundWorkNavigator, ensureBackgroundWorkNavigator, isNavigatorUiAvailable, refreshBackgroundWorkNavigator, registerBackgroundWorkProvider, observeNavigatorLaunch, renderRegisteredWorkDetail, } from "./shared-navigator.domain.mjs";
+import { disposeBackgroundWorkNavigator, ensureBackgroundWorkNavigator, isNavigatorUiAvailable, refreshBackgroundWorkNavigator, refreshNavigatorScope, registerBackgroundWorkProvider, observeNavigatorLaunch, renderRegisteredWorkDetail, } from "./shared-navigator.domain.mjs";
 import { childRuntimeCommand, spawnDetached } from "./spawn.domain.mjs";
 import { parseRun, parseRunForLifecycle, resetParseRunCursor } from "./parse.domain.mjs";
 import { finalizeRun as finalizeRunCore, reconcileInterruptedRun } from "./finalization.domain.mjs";
@@ -1411,6 +1411,7 @@ function statusTone(status) {
         default: return "muted";
     }
 }
+let navigatorScope;
 function subagentWorkRows(now) {
     const snapshot = workObservation();
     const sourceRows = snapshot?.rows ?? [];
@@ -1420,7 +1421,8 @@ function subagentWorkRows(now) {
             if (!undismissed.has(id))
                 pendingNavigatorDismissals.delete(id);
     }
-    const rows = sourceRows.filter((row) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt).map((row) => {
+    const rows = sourceRows.filter((row) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt
+        && (!row.meta.callbackOrigin?.branchId || !navigatorScope || navigatorScope.includesBranch(row.meta.callbackOrigin.branchId))).map((row) => {
         const meta = row.meta;
         const health = row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? meta.status : row.assignment.processStatus, now, startedAt: meta.startedAt }) : undefined;
         const terminal = !["running", "waiting"].includes(row.assignment.state);
@@ -1646,6 +1648,7 @@ function createSubagentTranscriptComponent(detail, theme) {
 function ensureSubagentProvider(onOpen = () => { void activateWorkObservation(); }) {
     if (managementPort?.shared || unregisterSubagentProvider)
         return;
+    let metaRevision = 0;
     const provider = {
         id: "subagents",
         label: "Subagents",
@@ -1656,8 +1659,8 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
         parentRow: (now) => mainAgentWorkRow(now),
         listRows: (now) => subagentWorkRows(now),
         detail: (id, now, options) => subagentWorkDetail(id, now, options),
-        observeDetail: (id, changed) => id === "main" || id === "runtime-observation" || directNavigatorOwner?.runs.has(id)
-            ? undefined : observeWorkDetail(id, changed),
+        observeDetail: (id, changed, scope) => id === "main" || id === "runtime-observation" || directNavigatorOwner?.runs.has(id)
+            ? undefined : observeWorkDetail(id, changed, scope),
         handleDetailInput: (id, data) => {
             if (id !== "main")
                 return false;
@@ -1685,7 +1688,25 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
             const outcome = (owner?.runs.has(id) ? owner.run(() => navigatorCloseRun(id)) : navigatorCloseRun(id));
             return { ...outcome, providerId: "subagents" };
         },
-        onVisibleChanged: onMetaChanged,
+        onVisibleChanged(notify, scope) {
+            navigatorScope = scope;
+            const offMeta = onMetaChanged(meta => {
+                if (!meta) {
+                    notify();
+                    return;
+                }
+                const origin = meta.callbackOrigin;
+                notify({ workspace: origin?.cwd ?? meta.cwd, sessionId: origin?.sessionId, branchId: origin?.branchId,
+                    id: meta.id, revision: `subagent-meta:${++metaRevision}` });
+            });
+            const offObservation = onWorkObservation(notify);
+            return () => {
+                if (navigatorScope === scope)
+                    navigatorScope = undefined;
+                offMeta();
+                offObservation();
+            };
+        },
     };
     acceptanceProviderRef = provider;
     unregisterSubagentProvider = registerBackgroundWorkProvider(provider);
@@ -4272,6 +4293,7 @@ function installSubagents(pi, managed, generationFd) {
     });
     pi.on("session_tree", async (_event, ctx) => {
         invalidateEmbeddedBranch?.();
+        refreshNavigatorScope(ctx);
         setCallbackBatchContext(pi, ctx);
         agentSessionSettings.restore(ctx);
         try {
@@ -4300,7 +4322,6 @@ function installSubagents(pi, managed, generationFd) {
             || hasWorkObservationContext() || !activeCallbackOrigin)
             return;
         configureWorkObservation(PiCodingAgent.getAgentDir(), activeCallbackOrigin, () => {
-            refreshBackgroundWorkNavigator(ctx);
             observeRecipientNotifications(pi);
         }, startup?.managed.status === "available" ? startup.managed.owner : undefined);
         outcomeTicker ??= setInterval(() => recoverAssignmentOutcomes(pi), 1000);
