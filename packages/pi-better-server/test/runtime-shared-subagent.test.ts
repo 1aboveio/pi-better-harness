@@ -306,8 +306,23 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(requests.length, 1);
   for (let index = 0; index < 30; index++) bg.finish("capacity", String(index), { fixture: true }, writer);
   assert.equal(count(), 2);
-  const controller = updated ?? observer;
-  // The remote stop must reach the writer after its native recipient detaches.
+  let replacement: string | undefined;
+  if (!installedRoot) {
+    assert.deepEqual(await owner.call({ tool: "attach" }), { attached: true });
+    const switched = await owner.call({ tool: "handoff", params: { id } });
+    assert.equal(switched.status, "switched", JSON.stringify(switched));
+    assert.equal(switched.control, sharedWriter.instance);
+    assert.notEqual(switched.instanceId, sharedWriter.instance);
+    replacement = switched.instanceId;
+    assert.equal(journal.lookup(id)?.attempt.writerPid, attempt.writerPid);
+    assert.deepEqual(await owner.call(control("subagent_result", id)), { id, status: "running", outcome: null, verified: true });
+    await until("replacement Subagent activity covers the original branch", () => {
+      if (read(join(directory, `${ownerName}.activity-host.json`)) === replacement)
+        return read(join(directory, `${ownerName}.activity.json`)).some((run: { id: string }) => run.id === id) ? true : undefined;
+    });
+  }
+  const controller = updated ?? (replacement ? owner : observer);
+  // The stop must reach the original writer after its native recipient detaches.
   assert.equal((await controller.call(control("subagent_stop", id))).status, "requested");
   await until("coordinator terminal stop", () => operation(id)?.outcome === "killed" ? true : undefined);
   workerPids.delete(attempt.writerPid);
@@ -328,6 +343,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   writeFileSync(join(directory, `control-${contendedDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
   const contendedId = (await owner.call(launch(contended))).details?.runId;
   assert.ok(contendedId);
+  if (replacement) assert.equal(journal.lookup(contendedId)?.writer.instance, replacement);
   await until("contention worker reached model", () => requests.includes(contended) ? true : undefined);
   const contendedAttempt = JSON.parse(String(operation(contendedId)?.data));
   workerPids.add(contendedAttempt.writerPid);

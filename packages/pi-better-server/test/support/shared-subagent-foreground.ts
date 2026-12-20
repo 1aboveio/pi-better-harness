@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
+import { foregroundProfile } from "../../../harness-settings/runtime-profile.ts";
 // @ts-expect-error Generated canonical Background admission identity implementation.
 import { readAdmissionStartToken } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
 
@@ -18,6 +19,7 @@ export default function (pi: ExtensionAPI) {
       renameSync(`${path}.tmp`, path);
     };
     let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+    const profile = foregroundProfile(getAgentDir(), "backgroundTasks", { client: new URL(import.meta.url), async verifyState() {} });
     const phases: Record<string, number> = { sessionStart: Math.round(process.uptime() * 1000) };
     const phase = (name: string) => {
       phases[name] = Math.round(process.uptime() * 1000);
@@ -34,15 +36,18 @@ export default function (pi: ExtensionAPI) {
         ? join(getAgentDir(), "npm/node_modules/pi-better-harness") : undefined;
       const generationApi = harness && await import(pathToFileURL(join(harness, "extensions/runtime-generation/generation.ts")).href);
       const generation = generationApi && generationApi.retainInstalledGeneration(getAgentDir(), harness);
-      const { startSharedEmbeddedBackground } = await import(generation
+      const { startSharedEmbeddedBackground, stageSharedEmbeddedBackground } = await import(generation
         ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-server/src/runtime/embedded.ts")).href
         : "../../src/runtime/embedded.ts");
       phase("embeddedModule");
       const launchClient = generation
         ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-subagents/managed-launch-client.ts")).href
         : "../../../pi-better-subagents/managed-launch-client.ts";
-      host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true,
-        ordinarySubagents: process.env.SHARED_SUBAGENT_ORDINARY === "1", generationLease: generation?.leaseFd });
+      const options = { sharedSubagents: true,
+        ordinarySubagents: process.env.SHARED_SUBAGENT_ORDINARY === "1", generationLease: generation?.leaseFd };
+      host = await startSharedEmbeddedBackground(getAgentDir(), options);
+      profile.offerEmbedded({ generation: "fixture-A", start: async () => host! });
+      await profile.start();
       const hello = await host!.client.ready;
       phase("hello");
       const workspace = ctx.cwd, sessionId = ctx.sessionManager.getSessionId();
@@ -82,7 +87,12 @@ export default function (pi: ExtensionAPI) {
         }
         let result;
         try {
-          if (request.tool === "measure-writer") {
+          if (request.tool === "handoff") {
+            const switched = await profile.handoffEmbedded({ generation: "fixture-B",
+              stage: () => stageSharedEmbeddedBackground(getAgentDir(), options), revalidate: async () => true });
+            if (switched.status !== "switched") throw new Error(JSON.stringify(switched));
+            result = { ...switched, control: profile.embeddedRoute("subagent", { taskId: request.params.id })?.instanceId };
+          } else if (request.tool === "measure-writer") {
             measuredPid = request.pid;
             presenceChecks = 0;
             process.kill = (pid, signal) => {
@@ -99,9 +109,13 @@ export default function (pi: ExtensionAPI) {
           } else if (request.tool === "subagent-state") result = host!.capabilityActivity().subagents;
           else if (request.tool === "attach") {
             detachRecipient?.();
-            detachRecipient = host!.attachSubagentRecipient!({
+            detachRecipient = profile.attachEmbeddedSubagentRecipient({
               scope: () => ({ workspace, sessionId, branchIds: ctx.sessionManager.getBranch().map(entry => entry.id) }),
-              activity(runs) { publish("activity", JSON.stringify(runs)); return true; },
+              activity(runs, complete) {
+                publish("activity", JSON.stringify(runs));
+                if (complete) publish("activity-host", JSON.stringify(profile.servingEmbedded()?.instanceId));
+                return true;
+              },
               reconcile() {},
               enqueue(event) { if (event.claim()) publish("notification", JSON.stringify({ ...event, at: Date.now() })); },
             });
@@ -116,7 +130,9 @@ export default function (pi: ExtensionAPI) {
             result = rows.find(row => row.meta.id === request.params.id)?.meta ?? null;
           } else {
             const { submitManagedLaunch } = await import(launchClient);
-            result = await submitManagedLaunch(pi, ctx, request.key, request.tool, request.params, undefined, undefined, host!, request.ordinary === true);
+            const admission = request.tool.startsWith("subagent_spawn");
+            const route = profile.embeddedRoute("subagent", { admission, taskId: admission ? undefined : request.params?.id });
+            result = await submitManagedLaunch(pi, ctx, request.key, request.tool, request.params, undefined, undefined, route, request.ordinary === true);
           }
         } catch (error) { result = { error: String(error) }; }
         publish(`reply-${sequence}`, JSON.stringify(result));
@@ -126,6 +142,7 @@ export default function (pi: ExtensionAPI) {
       process.kill = originalKill;
       detachRecipient?.();
       subscriptions.forEach(client => client.close());
+      await profile.stopEmbedded();
       await host?.stop();
       ctx.shutdown();
     }
