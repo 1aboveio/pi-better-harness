@@ -384,10 +384,9 @@ class Supervisor implements LocalSupervisor {
     // matters to the one caller that may still act on a surviving command group
     // (`stop`). Every other reader would pay for an answer it does not use, once
     // per task per panel frame. Probe only when that authority is actually needed.
-    const needsLiveness = result === undefined && lostRecord === undefined
-      ? true
-      : result !== undefined && result.groupCleanup === "unproven"
-        || lostRecord !== undefined;
+    const needsLiveness = options.includeLiveness !== false && (
+      (result === undefined && lostRecord === undefined) || result?.groupCleanup === "unproven" || lostRecord !== undefined
+    );
     // One identity source per instance: liveness and signalling agree.
     const claimAlive = needsLiveness && claim
       ? identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, this.readToken)

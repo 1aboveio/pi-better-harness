@@ -339,6 +339,10 @@ export interface SupervisorStartResult {
 }
 
 export interface SupervisorInspectOptions {
+  /** Result-only readers can skip the diagnostic claim/command probes. The
+   * returned `alive` flags then default to false as in snapshot(). The fenced
+   * runner check that decides whether to attest loss is always performed. */
+  includeLiveness?: boolean;
   /** How long an unclaimed launch may live before it is reported lost. */
   claimGraceMs?: number;
   /** Set false to observe without recording a lost result. */

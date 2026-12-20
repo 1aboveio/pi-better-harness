@@ -28,6 +28,8 @@ export interface QueryExecutorOptions {
   capacity?: number; timeoutMs?: number; maxConnections?: number; watchdogMs?: number;
   workerUrl?: URL;
   compiledReadModel?: boolean;
+  /** Include hold reasons in automatic revision observations. Defaults to true. */
+  publishRevisionLiveness?: boolean;
   logWatchdog?: (line: string) => void;
   budgetBuffer?: SharedArrayBuffer;
   onTerminalLogsChanged?: (ids: string[]) => Promise<void>;
@@ -156,6 +158,7 @@ export class WorkQueryExecutor {
     const worker = new Worker(this.options.workerUrl ?? new URL("./query-worker.mjs", import.meta.url), {
       execArgv: [], workerData: { agentDir: this.agentDir, instanceId, modelOptions: { ...this.options.modelOptions, budgetBuffer: this.options.budgetBuffer },
         compiledReadModel: this.options.compiledReadModel,
+        publishRevisionLiveness: this.options.publishRevisionLiveness,
         queryCacheDiagnostics: this.options.queryCacheDiagnostics === true, probe: this.probe, heartbeat: this.heartbeat },
     });
     worker.on("message", message => {

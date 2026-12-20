@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { RuntimeResultSupervision } from "../src/runtime/result-supervision.ts";
 import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
-import { executionOwnerAbsent, openSharedBackground } from "../src/runtime/shared-background.ts";
+import { executionOwnerAbsent, openSharedBackground, sharedRecoveryCheck, RESULT_OBSERVATION_INTERVAL_MS } from "../src/runtime/shared-background.ts";
 import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
 import { createLocalSupervisor, supervisorPaths } from "../../pi-better-background-tasks/src/supervisor/index.ts";
 // @ts-expect-error Generated admission identity implementation.
@@ -26,6 +28,39 @@ test("shared ownership distinguishes a replaced PID from a live or ambiguous ide
   assert.equal(executionOwnerAbsent({ ...current, start: "different-start-token" }), true);
   assert.equal(executionOwnerAbsent({ ...current, start: "" }), false);
   assert.equal(executionOwnerAbsent(undefined), false);
+});
+
+for (const peers of [1, 16]) test(`one live Background owner check for ${peers} peers without flushing the retry hint`, t => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-recovery-hint-"));
+  const taskId = "bgs_0123456789abcdefabcd";
+  const path = join(supervisorPaths(directory, taskId).dir, "result-observation-v1");
+  t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
+  const flush = t.mock.method(fs, "fsyncSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  let checks = 0;
+  const live = () => { checks++; return false; };
+  for (let i = 0; i < peers; i++) {
+    assert.deepEqual(sharedRecoveryCheck(directory, taskId, live, true),
+      { due: Date.now() + RESULT_OBSERVATION_INTERVAL_MS, absent: false });
+  }
+  assert.equal(checks, 1);
+  assert.equal(Number(readFileSync(path, "utf8")), Date.now() + RESULT_OBSERVATION_INTERVAL_MS);
+  assert.equal(flush.mock.callCount(), 0);
+  // Missing, corrupt and stale hints require fresh evidence. None grants ownership.
+  rmSync(path);
+  sharedRecoveryCheck(directory, taskId, live, true);
+  writeFileSync(path, "partial");
+  sharedRecoveryCheck(directory, taskId, live, true);
+  assert.equal(checks, 3);
+  t.mock.timers.tick(RESULT_OBSERVATION_INTERVAL_MS);
+  assert.equal(sharedRecoveryCheck(directory, taskId, () => true, true).absent, true);
+  assert.equal(sharedRecoveryCheck(directory, taskId, live).absent, false);
+  assert.equal(checks, 4, "discovery must leave the supervisor's independent check due");
 });
 
 test("an idle Embedded host leaves a live foreign result grant with its admitting owner", {

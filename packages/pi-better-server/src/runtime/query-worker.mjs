@@ -147,7 +147,8 @@ model.snapshot = (scope, published = false) => observeExecution("snapshot", () =
 });
 function revision() {
   revisionPending = true;
-  observeExecution("publish", () => parentPort.postMessage({ type: "revision", metrics: metrics(), observation: model.observation() }));
+  observeExecution("publish", () => parentPort.postMessage({ type: "revision", metrics: metrics(),
+    observation: model.observation(workerData.publishRevisionLiveness === false ? [] : undefined) }));
 }
 model.onChange(() => {
   if (revisionPending) revisionDirty = true;

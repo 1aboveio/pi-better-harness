@@ -285,10 +285,7 @@ class Supervisor {
         const command = readCommandRecord(this.directory, taskId).value;
         const stop = readStopRequest(this.directory, taskId);
         const cleanup = readCleanupRecord(this.directory, taskId);
-        const needsLiveness = result === undefined && lostRecord === undefined
-            ? true
-            : result !== undefined && result.groupCleanup === "unproven"
-                || lostRecord !== undefined;
+        const needsLiveness = options.includeLiveness !== false && ((result === undefined && lostRecord === undefined) || result?.groupCleanup === "unproven" || lostRecord !== undefined);
         const claimAlive = needsLiveness && claim
             ? identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, this.readToken)
             : false;
