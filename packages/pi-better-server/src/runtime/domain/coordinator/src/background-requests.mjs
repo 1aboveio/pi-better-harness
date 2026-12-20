@@ -1,6 +1,7 @@
 // Generated canonical coordinator. Do not edit directly.
 import { createHash } from 'node:crypto';
 const prefix = 'background-request-v1:';
+const recoveryRevisionKey = 'shared-background-recovery-revision-v1';
 // A partial index excludes returned history. CASE protects other coordinator
 // records and makes corrupt request rows visible to recovery rather than hiding them.
 const pendingPredicate = "key GLOB 'background-request-v1:*' AND CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.state'), '') != 'returned' ELSE 1 END";
@@ -14,6 +15,7 @@ const sameWriter = (a, b) => !!a && !!b && a.instance === b.instance && a.pid ==
 export class BackgroundRequests {
     pendingCheck;
     recoveryCheck;
+    recoveryRevision;
     context;
     alive;
     constructor(context, alive, indexReady = false) {
@@ -106,14 +108,41 @@ export class BackgroundRequests {
             return current;
         });
     }
-    sharedUnfinishedReservations(limit) {
+    sharedUnfinishedReservations(limit, after = '') {
         this.alive();
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 128)
             throw new Error('Shared Background recovery limit must be 1..128');
         return this.context.db.prepare(`SELECT s.value FROM shared_background_active a
             CROSS JOIN coordinator_state s ON s.key=a.request_key
-            WHERE NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=a.operation_id)
-            ORDER BY a.request_key LIMIT ?`).all(limit).map(row => JSON.parse(String(row.value)));
+            WHERE a.request_key > ? AND NOT EXISTS (SELECT 1 FROM operations WHERE operation_id=a.operation_id)
+            ORDER BY a.request_key LIMIT ?`).all(after, limit).map(row => JSON.parse(String(row.value)));
+    }
+    /** Durable invalidation for the Background discovery schedule, including writes from another connection. */
+    sharedRecoveryRevision() {
+        this.alive();
+        if (!this.recoveryRevision) {
+            if (!this.context.db.prepare('SELECT 1 FROM coordinator_state WHERE key=?').get(recoveryRevisionKey)) {
+                this.context.transaction(() => {
+                    const advance = `UPDATE coordinator_state SET value=CAST(value AS INTEGER)+1 WHERE key='${recoveryRevisionKey}';`;
+                    this.context.db.exec(`INSERT OR IGNORE INTO coordinator_state VALUES ('${recoveryRevisionKey}', '0');
+                        CREATE TRIGGER IF NOT EXISTS shared_background_recovery_phase AFTER UPDATE OF phase ON operations
+                        WHEN NEW.observer_kind='local-supervisor' AND OLD.phase IS NOT NEW.phase BEGIN ${advance} END;
+                        CREATE TRIGGER IF NOT EXISTS shared_background_recovery_operation AFTER INSERT ON operations
+                        WHEN NEW.observer_kind='local-supervisor' BEGIN ${advance} END;`);
+                    for (const [event, row] of [['INSERT', 'NEW'], ['UPDATE', 'NEW'], ['DELETE', 'OLD']]) {
+                        this.context.db.exec(`CREATE TRIGGER IF NOT EXISTS shared_background_recovery_${event}
+                            AFTER ${event} ON coordinator_state WHEN ${row}.key GLOB 'result-supervision-v1:*'
+                                OR ${row}.key GLOB 'shared-background-operation-v1:*'
+                                OR ${row}.key GLOB 'background-request-v1:*' BEGIN ${advance} END;`);
+                    }
+                });
+            }
+            this.recoveryRevision = this.context.db.prepare('SELECT value FROM coordinator_state WHERE key=?');
+        }
+        const revision = Number(this.recoveryRevision.get(recoveryRevisionKey)?.value);
+        if (!Number.isSafeInteger(revision) || revision < 0)
+            throw new Error('Invalid shared Background recovery revision');
+        return revision;
     }
     sharedExecutionOwners(limit) {
         this.alive();

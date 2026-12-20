@@ -25,7 +25,7 @@ export type ObservationWriter = {
  * stopped writer from starting an unfenced write, including during commit.
  * A process list, a matching schema or an empty task page cannot prove this.
  */
-export type ObservationCoverage = { status: "unknown" } | {
+export type ObservationCoverage = { status: "unknown"; reason?: string } | {
   status: "verified";
   writers: readonly ObservationWriter[];
   verifiedTargetBuildId?: string;
@@ -99,7 +99,8 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
   function check(id: ObservationSourceId, source: Registered, contract: CoordinationStatus) {
     const coverage = source.coverage();
     if (coverage.status !== "verified" || !buildId) {
-      activity.set(id, { state: "compatible", reason: "Shared observation writer coverage is unverified. Compatible supervision continues." });
+      const reason = coverage.status === "unknown" && coverage.reason || "Shared observation writer coverage is unverified.";
+      activity.set(id, { state: "compatible", reason: `${reason} Compatible supervision continues.` });
       return;
     }
     const compatible = (writer: ObservationWriter) => writer.role === "serving"

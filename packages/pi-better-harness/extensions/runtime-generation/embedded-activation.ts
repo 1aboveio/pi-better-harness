@@ -4,9 +4,10 @@ import type { EmbeddedHandoffCause, EmbeddedHost, foregroundProfile } from "../s
 import type { Candidate, EmbeddedPreflight, UpgradeObservation } from "./embedded-preflight.ts";
 import { foregroundEmbeddedPreflight } from "./foreground-preflight.ts";
 import { embeddedEntry, type ForegroundGeneration, type Generation } from "./generation.ts";
+import type { ObservationCoverageProvider } from "pi-better-server/src/runtime/shared-observation.ts";
 
 export function embeddedActivation(profile: ReturnType<typeof foregroundProfile>, initial: ForegroundGeneration,
-    options: { sharedSubagents: boolean; ordinarySubagents: boolean }) {
+    options: { sharedSubagents: boolean; ordinarySubagents: boolean; observationCoverage?: ObservationCoverageProvider }) {
   let serving = initial;
   let running: Candidate | undefined;
 
@@ -18,7 +19,9 @@ export function embeddedActivation(profile: ReturnType<typeof foregroundProfile>
         generation: generation.root,
         async stage() {
           const module = await import(pathToFileURL(embeddedEntry(generation)).href);
-          const host: EmbeddedHost = await module.stageSharedEmbeddedBackground(profile.agentDir, { ...options, generationLease: generation.leaseFd });
+          const host: EmbeddedHost = await module.stageSharedEmbeddedBackground(profile.agentDir, {
+            ...options, generationLease: generation.leaseFd, observationBuildId: generation.buildId,
+          });
           const stop = host.stop.bind(host);
           let stopping: ReturnType<typeof stop> | undefined;
           // Keep retained code available through host retirement and let admitted
@@ -52,8 +55,10 @@ export function embeddedActivation(profile: ReturnType<typeof foregroundProfile>
       }
       if (result.status === "restart-required") return preflight.reportOutcome(candidate, "restart-required");
       if (result.status === "blocked") return reportBlocked(preflight, candidate, result.cause);
-      preflight.reportOutcome(candidate, "deferred");
-      await result.ready;
+      if (result.status === "deferred") {
+        preflight.reportOutcome(candidate, "deferred");
+        await result.ready;
+      }
     }
   }
 

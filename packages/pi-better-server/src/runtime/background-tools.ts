@@ -20,12 +20,13 @@ import { SHARED_EXECUTION_CAPACITY } from './domain/coordinator/src/shared-subag
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
     catalog = new CatalogSources(), recoveryDependencies?: Partial<RecoveryDependencies>,
-    { openCancellationClient, openObservationClient, shared, generationLease, admitting = () => true }: {
+    { openCancellationClient, openObservationClient, shared, generationLease, admitting = () => true, discoverSharedBackground = () => true }: {
         openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>;
         openObservationClient?: () => WorkClient;
         shared?: SharedBackground;
         generationLease?: number;
         admitting?: () => boolean;
+        discoverSharedBackground?: () => boolean;
     } = {}) {
     shared?.verify();
     const load = (file: string) => import(`./domain/background-service/${file}.domain.mjs`);
@@ -145,7 +146,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
     };
     try {
         journal = lease.store.backgroundRequests();
-        if (shared) recoverSharedBackgroundReservations(journal, ENTITY_BUDGET);
+        if (shared && discoverSharedBackground()) recoverSharedBackgroundReservations(journal, ENTITY_BUDGET);
         // Durable exact identities survive an interrupted RPC. Recover only
         // pending indexed batches and yield between them; never redispatch.
         while (!shared) {
