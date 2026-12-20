@@ -182,6 +182,7 @@ test("shared result recovery respects a live owner and the task fence, then reco
       const epoch = randomUUID();
       observers.push(new RuntimeResultSupervision(admitting.root, epoch, undefined, openSharedBackground(agent, epoch)));
     }
+    observers[0]!.reconcile(operationId);
     assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "a live admitting owner retains publication authority");
 
     const db = new DatabaseSync(admitting.database);
@@ -192,14 +193,15 @@ test("shared result recovery respects a live owner and the task fence, then reco
     const fence = new DatabaseSync(paths.fenceDb);
     try {
       fence.exec("BEGIN IMMEDIATE");
-      t.mock.timers.tick(2000);
-      for (const observer of observers) observer.reconcile();
+      for (const observer of observers) observer.reconcile(operationId);
       assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "peers defer while the per-task fence is held");
       assert.ok(observers.every(observer => observer.metrics.inspections === 0));
     } finally { fence.close(); }
 
-    t.mock.timers.tick(2000);
+    assert.ok(Number(readFileSync(join(paths.dir, "result-observation-v1"), "utf8")) > Date.now());
     for (const observer of observers) observer.reconcile();
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "maintenance respects the unexpired observation hint");
+    for (const observer of observers) observer.reconcile(operationId);
     const operation = store.getOperation(operationId);
     assert.equal(operation?.terminalRevision, 1);
     assert.equal(operation.terminalOutcome, "succeeded");
