@@ -57,9 +57,13 @@ export function attachEmbeddedPreflight(pi: ExtensionAPI, profile: ReturnType<ty
         });
         window = { participant };
         foregrounds.set(agentDir, window);
+        void participant.catch(() => {
+          if (foregrounds.get(agentDir)?.participant === participant) foregrounds.delete(agentDir);
+        });
       }
       window.context = ctx;
-      await (await window.participant).resume();
+      const participant = await window.participant;
+      if (session === ctx && window.context === ctx && foregrounds.get(agentDir) === window) await participant.resume();
     }).catch(() => { /* An unavailable preflight store must leave the serving host in place. */ });
   });
   pi.on("session_shutdown", async (event, ctx) => {

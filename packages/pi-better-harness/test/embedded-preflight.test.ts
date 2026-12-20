@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { closeSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { openEmbeddedPreflight, type RequiredCheck, type UpgradeObservation } from "../extensions/runtime-generation/embedded-preflight.ts";
+import { attachEmbeddedPreflight, foregroundEmbeddedPreflight } from "../extensions/runtime-generation/foreground-preflight.ts";
 import { retainInstalledGeneration } from "../extensions/runtime-generation/generation.ts";
 import { acquireMutationStore } from "../../pi-better-server/src/runtime/mutation-store.ts";
 import { checkEmbeddedCandidate } from "../../pi-better-server/src/runtime/embedded-preflight.ts";
+import { startSharedEmbeddedBackground } from "../../pi-better-server/src/runtime/embedded.ts";
 import { openSharedBackground } from "../../pi-better-server/src/runtime/shared-background.ts";
 
 delete process.env.PI_SUBAGENT_DURABLE_DIR;
@@ -95,6 +98,67 @@ if (process.argv[2] === "foreground") {
       assert.equal(record.decision.state, "declined");
     } finally { lease.release(); }
     t.diagnostic(JSON.stringify({ foregrounds: 2, committedCandidates: new Set(published.map(item => item.state.installedBuild)).size, localChecksAtFirstObservation: published.map(item => item.checks), prompts: 1 }));
+  });
+
+  test("the same foreground reconciles an update after a repaired directory admits preflight on resume", { skip: !supported, timeout: 5000 }, async t => {
+    const agent = realpathSync(mkdtempSync(join(tmpdir(), "embedded-preflight-repaired-")));
+    const previousAgent = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agent;
+    t.after(() => {
+      if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgent;
+      rmSync(agent, { recursive: true, force: true });
+    });
+    const install = fixture(agent);
+    install.unpack("1.0.0"); install.commit();
+    const serving = retainInstalledGeneration(agent, install.harness);
+    const host = await startSharedEmbeddedBackground(agent);
+    type Context = { isProjectTrusted(): boolean };
+    const hooks = new Map<string, (event: { reason?: string }, ctx: Context) => void | Promise<void>>();
+    const pi = { on: (event: string, handler: NonNullable<ReturnType<typeof hooks.get>>) => hooks.set(event, handler) };
+    const profile = { agentDir: agent, async start() {}, embedded: () => host };
+    const release = fileURLToPath(new URL("../../pi-better-server", import.meta.url));
+    const generation = { root: serving.root, buildId: serving.buildId, release };
+    const ready = Promise.withResolvers<UpgradeObservation>();
+    attachEmbeddedPreflight(pi as unknown as Parameters<typeof attachEmbeddedPreflight>[0],
+      profile as unknown as Parameters<typeof attachEmbeddedPreflight>[1], generation,
+      { serving: () => generation, changed: state => { if (state.status === "ready") ready.resolve(state); } });
+    const start = hooks.get("session_start")!;
+    const shutdown = hooks.get("session_shutdown")!;
+    const first = { isProjectTrusted: () => true };
+    const resumed = { isProjectTrusted: () => true };
+    try {
+      await host.client.ready;
+      const before = host.mutationMetrics();
+      chmodSync(agent, 0o777);
+      start({}, first);
+      await setImmediate();
+      assert.equal(await foregroundEmbeddedPreflight(agent), undefined);
+      assert.deepEqual(host.mutationMetrics(), before);
+      await shutdown({ reason: "resume" }, first);
+
+      install.unpack("2.0.0"); install.commit();
+      chmodSync(agent, 0o700);
+      start({}, resumed);
+      await setImmediate();
+      const participant = await foregroundEmbeddedPreflight(agent);
+      assert.ok(participant, "the repaired directory should admit preflight in the existing foreground");
+      const observation = await ready.promise;
+      assert.equal(observation.servingBuild, serving.buildId);
+      assert.equal(observation.serverVersion, "2.0.0");
+      assert.deepEqual(participant.observation(), observation);
+
+      start({}, { isProjectTrusted: () => true });
+      start({}, resumed);
+      await setImmediate();
+      assert.equal(await foregroundEmbeddedPreflight(agent), participant);
+      assert.deepEqual(host.mutationMetrics(), { active: before.active, leases: before.leases + 1 });
+    } finally {
+      chmodSync(agent, 0o700);
+      await shutdown({ reason: "quit" }, resumed);
+      await host.stop();
+      closeSync(serving.leaseFd);
+    }
   });
 
   test("initial review and revalidation verify durable owners for both execution kinds", { skip: !supported }, async t => {
