@@ -79,6 +79,42 @@ test('shared notification claims preserve live owners and advance past a full re
     for (const id of main) assert.equal(store.receiptSharedParentCallback(scope, id, 'live', ['main']), true);
 });
 
+for (const freshCount of [1, 15, 16]) test(`shared callbacks recover a departed claim alongside ${freshCount} fresh completions`, () => {
+    const h = createHarness();
+    const root = join(dirname(h.path), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const store = h.reopen({ path, sharedBackground: true });
+    const db = new DatabaseSync(path);
+    try {
+        const finish = (id: string) => {
+            operation(store, id, { ...parentOwner, branchId: 'main' });
+            db.prepare("UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal' WHERE operation_id=?").run(id);
+        };
+        const claim = (instance: string) => store.claimSharedParentCallbacks(scope, ['main'], instance, {
+            owner: { instance, pid: process.pid, start: instance }, absent: owner => owner.instance === 'departed',
+        }).map(record => record.operationId);
+        finish('a-crashed');
+        assert.deepEqual(claim('departed'), ['a-crashed']);
+        finish('a-live');
+        assert.deepEqual(claimLive(), ['a-live']);
+        function claimLive() {
+            return store.claimSharedParentCallbacks(scope, ['main'], 'live', {
+                owner: { instance: 'live', pid: process.pid, start: 'live' }, absent: () => false,
+            }).map(record => record.operationId);
+        }
+
+        const fresh = Array.from({ length: freshCount }, (_, index) => `fresh-${String(index).padStart(2, '0')}`);
+        for (const id of fresh) finish(id);
+        const offered = claim('replacement');
+        assert.equal(offered.length, Math.min(16, freshCount + 1));
+        assert.ok(offered.includes('a-crashed'), 'recovery receives a slot while fresh work is available');
+        assert.ok(offered.some(id => fresh.includes(id)));
+        assert.equal(store.receiptSharedParentCallback(scope, 'a-live', 'live', ['main']), true);
+        assert.deepEqual([...offered, ...claim('replacement')].sort(), ['a-crashed', ...fresh]);
+    } finally { db.close(); }
+});
+
 test('pending and recent queries decode only bounded relevant rows among 10000 historical completions',()=>{
     const h=createHarness();
     for(const id of ['recent-a','recent-b','recent-c']) operation(h.store,id);

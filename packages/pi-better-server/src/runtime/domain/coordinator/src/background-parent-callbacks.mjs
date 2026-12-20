@@ -6,6 +6,8 @@ import { getRow, getRows, run } from './sqlite.mjs';
 import { requireBoolean, requireCounter, requireId, requirePath } from './validate.mjs';
 const pageSize = (limit = 256) => Math.max(1, Math.min(256, requireCounter('limit', limit)));
 const scopeValues = (scope) => [requirePath('workspace', scope.workspace), requireId('sessionId', scope.sessionId)];
+const sharedClaimLimit = 16;
+const recoveryScanLimit = 128;
 export function parentRecoveryRevision(ctx, scope) {
     const row = getRow(ctx, 'SELECT revision FROM background_recovery_scopes WHERE workspace=? AND session_id=?', ...scopeValues(scope));
     return Number(row?.revision ?? 0);
@@ -42,28 +44,40 @@ export function claimSharedParentCallbacks(ctx, scope, branchIds, instance, reco
         AND (o.owner_branch_id IS NULL OR EXISTS (SELECT 1 FROM json_each(?) WHERE value=o.owner_branch_id))
         AND `;
     const branches = JSON.stringify(branchIds);
-    const freshSql = pageSql + 'c.key IS NULL ORDER BY p.operation_id LIMIT 16';
+    const freshSql = pageSql + `c.key IS NULL ORDER BY p.operation_id LIMIT ${sharedClaimLimit}`;
     const recoverySql = pageSql + `json_type(c.value,'$.owner.pid')='integer' AND json_extract(c.value,'$.writer')<>?
-        ORDER BY p.operation_id LIMIT 129`;
+        ORDER BY p.operation_id LIMIT ${recoveryScanLimit + 1}`;
     const after = recovery?.cursor?.after ?? '';
+    // Positive proof of departure is checked again under the write lock. A
+    // writer we couldn't prove absent can safely wait for the next scan.
+    const unverifiedDepartures = new Set();
     const page = () => {
         const fresh = getRows(ctx, freshSql, workspace, sessionId, '', branches).map(mapOperation);
-        if (fresh.length || !recovery)
-            return { records: fresh, next: after || undefined };
-        const checked = new Map();
-        const records = [];
+        if (!recovery)
+            return { records: fresh, next: undefined };
+        // Reserve a recovery slot even on full fresh pages. If recovery also
+        // has work, leave at least one slot for fresh completions.
+        const recoveryLimit = Math.max(1, sharedClaimLimit - fresh.length);
+        const absent = new Set();
+        const recovered = [];
         const claimed = getRows(ctx, recoverySql, workspace, sessionId, after, branches, writer);
-        for (const [index, row] of claimed.slice(0, 128).entries()) {
+        let inspected = 0;
+        for (const row of claimed) {
+            if (inspected === recoveryScanLimit || recovered.length === recoveryLimit)
+                break;
             const owner = JSON.parse(String(row.callback_claim)).owner;
             const key = JSON.stringify(owner);
-            if (!checked.has(key))
-                checked.set(key, recovery.absent(owner));
-            if (checked.get(key))
-                records.push(mapOperation(row));
-            if (records.length === 16 || index === 127)
-                return { records, next: claimed.length > index + 1 ? String(row.operation_id) : undefined };
+            if (!absent.has(key) && !unverifiedDepartures.has(key)) {
+                (recovery.absent(owner) ? absent : unverifiedDepartures).add(key);
+            }
+            if (absent.has(key))
+                recovered.push(mapOperation(row));
+            inspected++;
         }
-        return { records, next: undefined };
+        return {
+            records: fresh.slice(0, sharedClaimLimit - recovered.length).concat(recovered),
+            next: inspected < claimed.length ? String(claimed[inspected - 1].operation_id) : undefined,
+        };
     };
     const available = page();
     const result = available.records.length ? ctx.transaction(() => {

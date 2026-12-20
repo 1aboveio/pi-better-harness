@@ -147,14 +147,18 @@ test("Embedded recovers the same completion after acceptance followed by process
     const owner = operation.owner;
     const start = readAdmissionStartToken(process.pid);
     assert.ok(start);
-    for (let index = 0; index < 128; index++) {
-      const id = `a-held-${String(index).padStart(3, "0")}`;
+    const register = (id: string) => {
       store.registerOperation({ operationId: id, taskId: `task-${id}`, launchToken: `token-${id}`, owner,
         observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "live-peer" } });
-    }
-    const fixture = new DatabaseSync(database);
-    try { fixture.exec("UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal' WHERE operation_id GLOB 'a-held-*'"); }
-    finally { fixture.close(); }
+    };
+    const finish = (ids: string[]) => {
+      for (const id of ids) register(id);
+      const fixture = new DatabaseSync(database);
+      try { fixture.prepare(`UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal'
+        WHERE operation_id IN (SELECT value FROM json_each(?))`).run(JSON.stringify(ids)); }
+      finally { fixture.close(); }
+    };
+    finish(Array.from({ length: 128 }, (_, index) => `a-held-${String(index).padStart(3, "0")}`));
     const peer = { instance: "live-peer", pid: process.pid, start };
     for (let page = 0; page < 8; page++) {
       assert.equal(store.claimSharedParentCallbacks(owner, ["original-branch"], peer.instance, { owner: peer, absent: () => false }).length, 16);
@@ -163,11 +167,17 @@ test("Embedded recovers the same completion after acceptance followed by process
     const ref = { waitId: wait.waitId, generation: wait.generation };
     const foreign = await request(replacement, "__background_poll", {}, undefined, "other-session");
     assert.deepEqual(foreign.deliveries, []);
+    const fullPage = (batch: number) => Array.from({ length: 16 }, (_, index) => `z-fresh-${batch}-${String(index).padStart(2, "0")}`);
+    const firstFresh = fullPage(1);
+    finish(firstFresh);
     const firstPage = await request(replacement, "__background_poll", {});
-    assert.deepEqual(firstPage.deliveries, []);
+    assert.deepEqual(firstPage.deliveries.map((item: any) => item.token), firstFresh);
     assert.ok(Number.isFinite(firstPage.retryAfterMs));
+    const secondFresh = fullPage(2);
+    finish(secondFresh);
     const nextPage = await request(replacement, "__background_poll", {});
-    assert.deepEqual(nextPage.deliveries, [accepted]);
+    assert.equal(nextPage.deliveries.length, 16);
+    assert.deepEqual(nextPage.deliveries.find((item: any) => item.token === accepted.token), accepted);
     assert.equal(nextPage.retryAfterMs, undefined);
     assert.equal(store.getWait(ref)?.phase, "ready");
     const receipt = () => request(replacement, "__background_receipt", { token: accepted.token, delivered: true });
@@ -175,6 +185,8 @@ test("Embedded recovers the same completion after acceptance followed by process
     store.recordEvidenceRead({ ...ref, owner, operationId: operation.operationId, terminalRevision: 1 });
     store.acknowledgeResult({ ...ref, owner, disposition: "continue", note: "Read result.", terminalRevisions: [{ operationId: operation.operationId, revision: 1 }] });
     assert.equal(store.getWait(ref)?.phase, "consumed");
+    const remainder = (await request(replacement, "__background_poll", {})).deliveries;
+    assert.deepEqual([...nextPage.deliveries, ...remainder].map(item => item.token).sort(), [accepted.token, ...secondFresh].sort());
     assert.deepEqual((await request(replacement, "__background_poll", {})).deliveries, []);
     assert.equal(store.getWait(ref)?.phase, "consumed");
     assert.equal(store.getOperation(operation.operationId)?.terminalRevision, 1);
