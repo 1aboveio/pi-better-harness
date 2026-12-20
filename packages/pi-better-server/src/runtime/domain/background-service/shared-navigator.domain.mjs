@@ -140,7 +140,8 @@ function unsubscribeProvider(s, id) {
     catch { }
 }
 function routeChange(scope, change, apply) {
-    if (scope.workspace !== change.workspace || change.sessionId !== undefined && scope.sessionId !== change.sessionId)
+    if (scope.sessionMatches?.() === false || scope.workspace !== change.workspace
+        || change.sessionId !== undefined && scope.sessionId !== change.sessionId)
         return;
     if (!change.branchId && !change.branchIds) {
         apply();
@@ -230,24 +231,186 @@ function resetVisibleScope(s) {
         unsubscribeProvider(s, id);
     s.providerRows?.clear();
 }
+function observeSessionMutations(manager, observe) {
+    if (typeof manager?.getLeafEntry !== "function" || typeof manager.getLeafId !== "function" || typeof manager.getBranch !== "function")
+        return;
+    const required = ["appendMessage", "appendCustomEntry", "branch", "resetLeaf", "branchWithSummary", "newSession", "setSessionFile"];
+    const methods = new Map();
+    try {
+        for (let source = manager; source && source !== Object.prototype; source = Object.getPrototypeOf(source)) {
+            for (const name of Object.getOwnPropertyNames(source)) {
+                if ((/^append[A-Z]/.test(name) || required.includes(name) || name === "createBranchedSession") && !methods.has(name)) {
+                    methods.set(name, Object.getOwnPropertyDescriptor(source, name));
+                }
+            }
+        }
+    }
+    catch {
+        return;
+    }
+    if (!required.every(name => methods.has(name)))
+        return;
+    const installed = [];
+    let active = true;
+    let broken = false;
+    let depth = 0;
+    function dispose() {
+        active = false;
+        for (const { name, previous, wrapper } of installed) {
+            try {
+                if (Object.getOwnPropertyDescriptor(manager, name)?.value !== wrapper)
+                    continue;
+                if (previous)
+                    Object.defineProperty(manager, name, previous);
+                else
+                    Reflect.deleteProperty(manager, name);
+            }
+            catch { }
+        }
+    }
+    try {
+        for (const [name, descriptor] of methods) {
+            const previous = Object.getOwnPropertyDescriptor(manager, name);
+            if (typeof descriptor.value !== "function" || !descriptor.writable || (previous ? !previous.configurable : !Object.isExtensible(manager))) {
+                dispose();
+                return;
+            }
+            const original = descriptor.value;
+            const wrapper = function (...args) {
+                if (!active || this !== manager)
+                    return Reflect.apply(original, this, args);
+                let before;
+                try {
+                    before = manager.getLeafId();
+                }
+                catch {
+                    broken = true;
+                }
+                let succeeded = false;
+                let result;
+                depth++;
+                try {
+                    result = Reflect.apply(original, this, args);
+                    succeeded = true;
+                    return result;
+                }
+                finally {
+                    depth--;
+                    if (active && !broken) {
+                        try {
+                            observe({ name, before, result, succeeded });
+                        }
+                        catch {
+                            broken = true;
+                        }
+                    }
+                }
+            };
+            Object.defineProperty(manager, name, { configurable: true, writable: true, enumerable: previous?.enumerable ?? false, value: wrapper });
+            installed.push({ name, previous, wrapper });
+        }
+    }
+    catch {
+        dispose();
+        return;
+    }
+    return {
+        mutating: () => depth > 0,
+        intact() {
+            try {
+                return !broken && installed.every(({ name, wrapper }) => Object.getOwnPropertyDescriptor(manager, name)?.value === wrapper);
+            }
+            catch {
+                return false;
+            }
+        },
+        dispose,
+    };
+}
 function bindVisibleScope(s, ctx) {
     const manager = ctx.sessionManager;
+    const sessionId = manager?.getSessionId?.();
+    const sessionMatches = () => manager?.getSessionId?.() === sessionId;
     const getLeaf = () => manager?.getLeafId?.();
     let leaf = getLeaf() ?? null;
     let indexedLeaf = leaf;
-    const parents = new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+    const readBranch = () => new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+    let parents = readBranch();
     let work;
     let scheduled;
     const deferred = new Set();
     let overflowed = false;
     const indexedManager = typeof manager?.getEntry === "function";
+    let verified = leaf === null || parents.has(leaf);
+    let disposed = false;
+    let resumeQueued = false;
+    const observation = observeSessionMutations(manager, ({ name, before, result, succeeded }) => {
+        if (!sessionMatches()) {
+            verified = false;
+            return;
+        }
+        if (!succeeded) {
+            if (getLeaf() !== before)
+                verified = false;
+        }
+        else if (!name.startsWith("append")) {
+            const next = getLeaf() ?? null;
+            if (next !== indexedLeaf || !verified || name === "setSessionFile" || name === "newSession") {
+                leaf = indexedLeaf = next;
+                parents = leaf === null ? new Map() : readBranch();
+                verified = leaf === null || parents.has(leaf);
+                s.pendingChanges = undefined;
+                s.providerRows?.clear();
+                s.terminalRows?.clear();
+                try {
+                    s.dispose?.();
+                }
+                catch { }
+            }
+        }
+        else {
+            const entry = manager.getLeafEntry();
+            if (entry?.id !== indexedLeaf) {
+                const returnedId = typeof result === "string" ? result : result?.id;
+                if (verified && entry && entry.parentId === indexedLeaf && (returnedId === undefined || returnedId === entry.id)) {
+                    parents.set(entry.id, entry.parentId);
+                    leaf = indexedLeaf = entry.id;
+                }
+                else if (entry || indexedLeaf !== null)
+                    verified = false;
+            }
+        }
+        if (verified && !resumeQueued && (deferred.size || overflowed)) {
+            resumeQueued = true;
+            queueMicrotask(() => {
+                resumeQueued = false;
+                if (!disposed && isCurrent())
+                    resumeDeferred();
+            });
+        }
+    });
     function isCurrent() {
+        if (observation) {
+            if (observation.mutating())
+                return false;
+            try {
+                if (getLeaf() !== indexedLeaf || !sessionMatches() || !observation.intact())
+                    verified = false;
+            }
+            catch {
+                verified = false;
+            }
+            return verified;
+        }
+        if (!sessionMatches())
+            return false;
         const next = getLeaf() ?? null;
         if (!indexedManager && next !== indexedLeaf) {
-            if (next === null)
+            const entry = manager?.getLeafEntry?.();
+            if (!entry || entry.id !== next || entry.parentId !== indexedLeaf)
                 parents.clear();
-            else
-                parents.set(next, leaf);
+            if (next !== null)
+                parents.set(next, entry?.parentId ?? null);
             leaf = indexedLeaf = next;
         }
         return !work && next === indexedLeaf;
@@ -294,37 +457,44 @@ function bindVisibleScope(s, ctx) {
             budget--;
         }
     }
+    function resumeDeferred() {
+        const callbacks = [...deferred];
+        deferred.clear();
+        const resync = overflowed;
+        overflowed = false;
+        if (resync)
+            refreshBackgroundWorkNavigator(ctx);
+        else
+            for (const callback of callbacks) {
+                try {
+                    callback();
+                }
+                catch { }
+            }
+    }
     function schedule() {
         scheduled = setImmediate(() => {
             scheduled = undefined;
+            if (!sessionMatches())
+                return;
             advance();
             if (!isCurrent()) {
                 schedule();
                 return;
             }
-            const callbacks = [...deferred];
-            deferred.clear();
-            const resync = overflowed;
-            overflowed = false;
-            if (resync)
-                refreshBackgroundWorkNavigator(ctx);
-            else
-                for (const callback of callbacks) {
-                    try {
-                        callback();
-                    }
-                    catch { }
-                }
+            resumeDeferred();
         });
         scheduled.unref();
     }
     s.visibleScope = {
-        workspace: ctx.cwd, sessionId: manager?.getSessionId?.(),
+        workspace: ctx.cwd, sessionId, manager, sessionMatches,
         includesBranch: id => isCurrent() && parents.has(id),
         currentOrDefer(resume) {
             if (isCurrent())
                 return true;
-            if (!scheduled) {
+            if (!observation && !scheduled) {
+                if (!sessionMatches())
+                    return true;
                 advance();
                 if (isCurrent())
                     return true;
@@ -337,6 +507,8 @@ function bindVisibleScope(s, ctx) {
             return false;
         },
         dispose() {
+            disposed = true;
+            observation?.dispose();
             if (scheduled)
                 clearImmediate(scheduled);
             deferred.clear();
@@ -410,7 +582,8 @@ export function ensureBackgroundWorkNavigator(ctx, deps, owner) {
         }
     }
     const scope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
-    const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui;
+    const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui
+        || s.visibleScope.manager !== ctx.sessionManager;
     if (scopeChanged)
         resetVisibleScope(s);
     if (s.observationScope !== scope) {

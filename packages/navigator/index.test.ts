@@ -712,7 +712,7 @@ describe("shared background work navigator", () => {
       }
       await Promise.resolve();
       assert.equal(branchReads.mock.callCount(), 0);
-      assert.equal(entryReads.mock.callCount(), 2);
+      assert.equal(entryReads.mock.callCount(), 0);
       assert.deepEqual(calls, { list: 1, detail: 1, other: 0, paints: 1 });
       listVersion = detailVersion = 10;
       publishList(change(10));
@@ -756,12 +756,17 @@ describe("shared background work navigator", () => {
     }
   });
 
-  it("bounds branch work per turn and refreshes only the current branch after a gap", async t => {
+  it("keeps cumulative ancestry reads bounded through refresh and releases the manager on disposal", async t => {
     const manager = SessionManager.inMemory("/fixture");
     const root = manager.appendCustomEntry("fixture", "root");
     const launch = manager.appendCustomEntry("fixture", "launch");
     const entries = t.mock.method(manager, "getEntry");
     const branches = t.mock.method(manager, "getBranch");
+    const leaves = t.mock.method(manager, "getLeafEntry");
+    const leafIds = t.mock.method(manager, "getLeafId");
+    const sessions = t.mock.method(manager, "getSessionId");
+    const originalAppend = manager.appendCustomEntry;
+    const originalReset = manager.resetLeaf;
     let rows = 0;
     let publish!: (change: NavigatorChange) => void;
     const unregister = registerBackgroundWorkProvider({ ...provider("probe", "Probe", 1, 1, () => {}),
@@ -778,26 +783,28 @@ describe("shared background work navigator", () => {
     async function assertOneRefresh(before: number) {
       await Promise.resolve();
       for (let turn = 0; rows === before && turn < 40; turn++) {
-        entries.mock.resetCalls();
         await nextTurn();
-        assert.ok(entries.mock.callCount() <= 8, "deferred branch work is also bounded per turn");
       }
       assert.equal(rows, before + 1);
-      assert.equal(branches.mock.callCount(), 0);
+      await nextTurn();
     }
     try {
       ensureBackgroundWorkNavigator(ctx, {
         createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
         isOpenTrigger: () => false, matchKey: () => false, truncate: text => text,
       });
-      branches.mock.resetCalls();
       for (const gap of [1, 16, 64]) {
-        for (let index = 0; index < gap; index++) manager.appendCustomEntry("fixture", "ordinary append");
-        const before = rows;
         entries.mock.resetCalls();
+        branches.mock.resetCalls();
+        leaves.mock.resetCalls();
+        leafIds.mock.resetCalls();
+        sessions.mock.resetCalls();
+        for (let index = 0; index < gap; index++) manager.appendCustomEntry("fixture", "ordinary append");
+        assert.deepEqual([leafIds.mock.callCount(), leaves.mock.callCount(), sessions.mock.callCount()], [gap, gap, gap]);
+        const before = rows;
         notice(launch);
-        assert.ok(entries.mock.callCount() <= 8, `a ${gap}-entry gap exceeds the per-notice work bound`);
         await assertOneRefresh(before);
+        assert.deepEqual([entries.mock.callCount(), branches.mock.callCount(), leaves.mock.callCount()], [0, 0, gap]);
       }
 
       const before = rows;
@@ -809,11 +816,114 @@ describe("shared background work navigator", () => {
       assert.equal(rows, before, "the previous branch must not receive a refresh");
       notice(sibling);
       await assertOneRefresh(before);
+      const beforeReset = rows;
+      manager.resetLeaf();
+      const newRoot = manager.appendCustomEntry("fixture", "reset root");
+      notice(sibling);
+      await nextTurn();
+      assert.equal(rows, beforeReset);
+      notice(newRoot);
+      await assertOneRefresh(beforeReset);
+
+      disposeBackgroundWorkNavigator(ctx);
+      assert.equal(manager.appendCustomEntry, originalAppend);
+      assert.equal(manager.resetLeaf, originalReset);
+      leaves.mock.resetCalls();
+      manager.appendCustomEntry("fixture", "detached");
+      assert.equal(leaves.mock.callCount(), 0);
     } finally {
       disposeBackgroundWorkNavigator(ctx);
       unregister();
     }
   });
+
+  for (const mode of ["nested and failed", "replacement", "non-writable", "new manager"] as const) {
+    it(`keeps scope safe with ${mode} public session mutations`, async () => {
+      const manager = SessionManager.inMemory("/fixture");
+      const root = manager.appendCustomEntry("fixture", "root");
+      const launch = manager.appendCustomEntry("fixture", "launch");
+      const append = manager.appendCustomEntry;
+      const failure = new Error("persistence failed");
+      let rows = 0;
+      let publish!: (change: NavigatorChange) => void;
+      let revision = 0;
+      const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, sessionManager: manager,
+        ui: { setStatus() {}, setWidget() {}, setEditorComponent() {} } } as any;
+      const notice = (branchId: string) => publish({ workspace: ctx.cwd, sessionId: manager.getSessionId(), branchId, revision: ++revision });
+      function nested(this: SessionManager, kind: string, data?: unknown) {
+        if (kind === "nested") notice(this.appendThinkingLevelChange("off"));
+        const id = append.call(this, kind, data);
+        if (kind === "fail") throw failure;
+        return id;
+      }
+      if (mode === "nested and failed") manager.appendCustomEntry = nested;
+      if (mode === "non-writable") Object.defineProperty(manager, "appendCustomEntry", { value: append });
+      const unregister = registerBackgroundWorkProvider({ ...provider("probe", "Probe", 1, 1, () => {}),
+        listRows() { rows++; return []; },
+        onVisibleChanged(notify) { publish = notify; return () => {}; },
+      });
+      try {
+        const deps = {
+          createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+          isOpenTrigger: () => false, matchKey: () => false, truncate: (text: string) => text,
+        };
+        ensureBackgroundWorkNavigator(ctx, deps);
+        const before = rows;
+        if (mode === "nested and failed") {
+          const child = manager.appendCustomEntry("nested");
+          assert.equal(manager.getLeafId(), child);
+          await Promise.resolve();
+          await Promise.resolve();
+          assert.equal(rows, before + 1);
+          assert.throws(() => manager.appendCustomEntry("fail"), error => error === failure);
+          notice(launch);
+          await Promise.resolve();
+          assert.equal(rows, before + 1, "a partial failed mutation must withhold scoped notices");
+          manager.branch(launch);
+          await Promise.resolve();
+          await Promise.resolve();
+          assert.equal(rows, before + 2, "an explicit branch operation resynchronizes deferred work");
+          disposeBackgroundWorkNavigator(ctx);
+          assert.equal(manager.appendCustomEntry, nested);
+        } else if (mode === "replacement") {
+          const replacement = append.bind(manager);
+          manager.appendCustomEntry = replacement;
+          notice(launch);
+          await Promise.resolve();
+          assert.equal(rows, before, "a revoked observer must withhold scoped notices");
+          disposeBackgroundWorkNavigator(ctx);
+          assert.equal(manager.appendCustomEntry, replacement);
+        } else if (mode === "non-writable") {
+          assert.equal(manager.appendCustomEntry, append);
+          assert.equal(manager.branch, SessionManager.prototype.branch);
+          manager.branch(root);
+          const sibling = manager.appendCustomEntry("fixture", "sibling");
+          notice(launch);
+          notice(sibling);
+          await Promise.resolve();
+          assert.equal(rows, before + 1, "read-only fallback can prove the sibling but not the old branch");
+        } else {
+          const replacement = SessionManager.inMemory(ctx.cwd, undefined, [manager.getHeader()!]);
+          const replacementRoot = replacement.appendCustomEntry("fixture", "replacement root");
+          const replacementAppend = replacement.appendCustomEntry;
+          assert.equal(replacement.getSessionId(), manager.getSessionId());
+          ctx.sessionManager = replacement;
+          ensureBackgroundWorkNavigator(ctx, deps);
+          assert.equal(manager.appendCustomEntry, append);
+          const afterSwitch = rows;
+          notice(launch);
+          notice(replacementRoot);
+          await Promise.resolve();
+          assert.equal(rows, afterSwitch + 1);
+          disposeBackgroundWorkNavigator(ctx);
+          assert.equal(replacement.appendCustomEntry, replacementAppend);
+        }
+      } finally {
+        disposeBackgroundWorkNavigator(ctx);
+        unregister();
+      }
+    });
+  }
 
   it("refreshes the main list without painting volatile-only provider changes", (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });

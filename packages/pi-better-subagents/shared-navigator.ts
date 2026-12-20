@@ -90,6 +90,8 @@ export type NavigatorScope = {
 
 type VisibleScope = NavigatorScope & {
   // Older bundled providers share the Navigator state in this process.
+  manager?: ExtensionContext["sessionManager"];
+  sessionMatches?(): boolean;
   currentOrDefer?(resume: () => void): boolean;
   dispose?(): void;
 };
@@ -288,7 +290,8 @@ function unsubscribeProvider(s: NavigatorState, id: string): void {
 }
 
 function routeChange(scope: VisibleScope, change: NavigatorChange, apply: () => void): void {
-  if (scope.workspace !== change.workspace || change.sessionId !== undefined && scope.sessionId !== change.sessionId) return;
+  if (scope.sessionMatches?.() === false || scope.workspace !== change.workspace
+      || change.sessionId !== undefined && scope.sessionId !== change.sessionId) return;
   if (!change.branchId && !change.branchIds) { apply(); return; }
   const match = () => {
     if ((!change.branchId || scope.includesBranch(change.branchId))
@@ -355,23 +358,144 @@ function resetVisibleScope(s: NavigatorState): void {
   s.providerRows?.clear();
 }
 
+type SessionMutation = { name: string; before?: string | null; result: unknown; succeeded: boolean };
+
+function observeSessionMutations(manager: ExtensionContext["sessionManager"], observe: (mutation: SessionMutation) => void) {
+  if (typeof manager?.getLeafEntry !== "function" || typeof manager.getLeafId !== "function" || typeof manager.getBranch !== "function") return;
+  const required = ["appendMessage", "appendCustomEntry", "branch", "resetLeaf", "branchWithSummary", "newSession", "setSessionFile"];
+  // Discover public append variants on the concrete manager. Read-only facades
+  // lack the mutation surface and retain their existing ancestry checks.
+  const methods = new Map<string, PropertyDescriptor>();
+  try {
+    for (let source = manager; source && source !== Object.prototype; source = Object.getPrototypeOf(source)) {
+      for (const name of Object.getOwnPropertyNames(source)) {
+        if ((/^append[A-Z]/.test(name) || required.includes(name) || name === "createBranchedSession") && !methods.has(name)) {
+          methods.set(name, Object.getOwnPropertyDescriptor(source, name)!);
+        }
+      }
+    }
+  } catch { return; }
+  if (!required.every(name => methods.has(name))) return;
+  const installed: Array<{ name: string; previous?: PropertyDescriptor; wrapper: (...args: unknown[]) => unknown }> = [];
+  let active = true;
+  let broken = false;
+  let depth = 0;
+  function dispose() {
+    active = false;
+    for (const { name, previous, wrapper } of installed) {
+      try {
+        if (Object.getOwnPropertyDescriptor(manager, name)?.value !== wrapper) continue;
+        if (previous) Object.defineProperty(manager, name, previous);
+        else Reflect.deleteProperty(manager, name);
+      } catch { /* A later owner may have made the property immutable. */ }
+    }
+  }
+  try {
+    for (const [name, descriptor] of methods) {
+      const previous = Object.getOwnPropertyDescriptor(manager, name);
+      if (typeof descriptor.value !== "function" || !descriptor.writable || (previous ? !previous.configurable : !Object.isExtensible(manager))) {
+        dispose();
+        return;
+      }
+      const original = descriptor.value;
+      const wrapper = function (this: unknown, ...args: unknown[]) {
+        if (!active || this !== manager) return Reflect.apply(original, this, args);
+        let before: string | null | undefined;
+        try { before = manager.getLeafId(); } catch { broken = true; }
+        let succeeded = false;
+        let result: unknown;
+        depth++;
+        try {
+          result = Reflect.apply(original, this, args);
+          succeeded = true;
+          return result;
+        } finally {
+          depth--;
+          if (active && !broken) {
+            try { observe({ name, before, result, succeeded }); } catch { broken = true; }
+          }
+        }
+      };
+      Object.defineProperty(manager, name, { configurable: true, writable: true, enumerable: previous?.enumerable ?? false, value: wrapper });
+      installed.push({ name, previous, wrapper });
+    }
+  } catch { dispose(); return; }
+  return {
+    mutating: () => depth > 0,
+    intact() {
+      try { return !broken && installed.every(({ name, wrapper }) => Object.getOwnPropertyDescriptor(manager, name)?.value === wrapper); }
+      catch { return false; }
+    },
+    dispose,
+  };
+}
+
 function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
   const manager = ctx.sessionManager;
+  const sessionId = manager?.getSessionId?.();
+  const sessionMatches = () => manager?.getSessionId?.() === sessionId;
   const getLeaf = () => manager?.getLeafId?.();
   let leaf = getLeaf() ?? null;
   let indexedLeaf = leaf;
-  const parents = new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+  const readBranch = () => new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+  let parents = readBranch();
   let work: { target: string | null; cursor: string | null; suffix: string[]; phase: "walk" | "trim" | "append" } | undefined;
   let scheduled: ReturnType<typeof setImmediate> | undefined;
   const deferred = new Set<() => void>();
   let overflowed = false;
   const indexedManager = typeof manager?.getEntry === "function";
+  let verified = leaf === null || parents.has(leaf);
+  let disposed = false;
+  let resumeQueued = false;
+  const observation = observeSessionMutations(manager, ({ name, before, result, succeeded }) => {
+    if (!sessionMatches()) { verified = false; return; }
+    if (!succeeded) {
+      if (getLeaf() !== before) verified = false;
+    } else if (!name.startsWith("append")) {
+      const next = getLeaf() ?? null;
+      if (next !== indexedLeaf || !verified || name === "setSessionFile" || name === "newSession") {
+        leaf = indexedLeaf = next;
+        parents = leaf === null ? new Map() : readBranch();
+        verified = leaf === null || parents.has(leaf);
+        s.pendingChanges = undefined;
+        s.providerRows?.clear();
+        s.terminalRows?.clear();
+        try { s.dispose?.(); } catch { /* The scope is already invalidated. */ }
+      }
+    } else {
+      const entry = manager.getLeafEntry();
+      if (entry?.id !== indexedLeaf) {
+        const returnedId = typeof result === "string" ? result : (result as { id?: unknown } | undefined)?.id;
+        if (verified && entry && entry.parentId === indexedLeaf && (returnedId === undefined || returnedId === entry.id)) {
+          parents.set(entry.id, entry.parentId);
+          leaf = indexedLeaf = entry.id;
+        } else if (entry || indexedLeaf !== null) verified = false;
+      }
+    }
+    if (verified && !resumeQueued && (deferred.size || overflowed)) {
+      resumeQueued = true;
+      queueMicrotask(() => {
+        resumeQueued = false;
+        if (!disposed && isCurrent()) resumeDeferred();
+      });
+    }
+  });
+
   function isCurrent() {
+    if (observation) {
+      if (observation.mutating()) return false;
+      try {
+        if (getLeaf() !== indexedLeaf || !sessionMatches() || !observation.intact()) verified = false;
+      } catch { verified = false; }
+      return verified;
+    }
+    if (!sessionMatches()) return false;
     const next = getLeaf() ?? null;
     if (!indexedManager && next !== indexedLeaf) {
-      // Lightweight hosts report branch switches through refreshNavigatorScope.
-      if (next === null) parents.clear();
-      else parents.set(next, leaf);
+      // Without a parent link, only the new leaf is proven until an explicit resync.
+      const entry = manager?.getLeafEntry?.();
+      if (!entry || entry.id !== next || entry.parentId !== indexedLeaf) parents.clear();
+      if (next !== null) parents.set(next, entry?.parentId ?? null);
       leaf = indexedLeaf = next;
     }
     return !work && next === indexedLeaf;
@@ -405,29 +529,36 @@ function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
     }
   }
 
+  function resumeDeferred() {
+    const callbacks = [...deferred];
+    deferred.clear();
+    const resync = overflowed;
+    overflowed = false;
+    if (resync) refreshBackgroundWorkNavigator(ctx);
+    else for (const callback of callbacks) {
+      try { callback(); } catch { /* One provider cannot block other scoped refreshes. */ }
+    }
+  }
+
   function schedule() {
     scheduled = setImmediate(() => {
       scheduled = undefined;
+      if (!sessionMatches()) return;
       advance();
       if (!isCurrent()) { schedule(); return; }
-      const callbacks = [...deferred];
-      deferred.clear();
-      const resync = overflowed;
-      overflowed = false;
-      if (resync) refreshBackgroundWorkNavigator(ctx);
-      else for (const callback of callbacks) {
-        try { callback(); } catch { /* One provider cannot block other scoped refreshes. */ }
-      }
+      resumeDeferred();
     });
     scheduled.unref();
   }
 
   s.visibleScope = {
-    workspace: ctx.cwd, sessionId: manager?.getSessionId?.(),
+    workspace: ctx.cwd, sessionId, manager, sessionMatches,
     includesBranch: id => isCurrent() && parents.has(id),
     currentOrDefer(resume) {
       if (isCurrent()) return true;
-      if (!scheduled) {
+      if (!observation && !scheduled) {
+        // Read-only hosts may update their unscoped status before rebinding.
+        if (!sessionMatches()) return true;
         advance();
         if (isCurrent()) return true;
         schedule();
@@ -437,6 +568,8 @@ function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
       return false;
     },
     dispose() {
+      disposed = true;
+      observation?.dispose();
       if (scheduled) clearImmediate(scheduled);
       deferred.clear();
     },
@@ -503,7 +636,8 @@ export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostD
   const s = state();
   if (s.view === undefined) { try { loadNavigatorView(); } catch { s.view = "flatten"; } }
   const scope = JSON.stringify([ctx.cwd, ctx.sessionManager?.getSessionId?.()]);
-  const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui;
+  const scopeChanged = !s.visibleScope || s.observationScope !== scope || s.uiCtx?.ui !== ctx.ui
+    || s.visibleScope.manager !== ctx.sessionManager;
   if (scopeChanged) resetVisibleScope(s);
   if (s.observationScope !== scope) { s.terminalRows?.clear(); s.launchFailures?.clear(); }
   s.observationScope = scope;
