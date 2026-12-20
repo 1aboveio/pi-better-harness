@@ -1,4 +1,5 @@
 import { closeSync, lstatSync, watch, type FSWatcher } from "node:fs";
+import type { EmbeddedHandoffCause } from "../shared-runtime-profile.ts";
 import { hiddenLock, openCandidateJournal, publicLock, type Candidate, type CandidateRecord, type Risk, type UpgradeCoordination } from "./candidate-journal.ts";
 
 export type { Candidate } from "./candidate-journal.ts";
@@ -8,7 +9,7 @@ export type UpgradeStatus = "current" | "install-unverified" | "checking" | "blo
   "unanswered" | "ready" | "restart-required" | "deferred" | "switched";
 export type UpgradeObservation = {
   installedBuild: string | null; servingBuild: string; serverVersion?: string; status: UpgradeStatus;
-  required: RequiredCheck[]; risks: Risk[];
+  required: RequiredCheck[]; risks: Risk[]; handoffCause?: EmbeddedHandoffCause;
 };
 type Options = {
   agentDir: string;
@@ -46,9 +47,11 @@ export async function openEmbeddedPreflight(options: Options) {
   let reconciliations = 0;
   let checked: { commit: string; required: RequiredCheck[] } | undefined;
 
-  function update(status: UpgradeStatus, candidate?: Candidate, required: RequiredCheck[] = [], risks: Risk[] = [], installedBuild = candidate?.buildId ?? null) {
+  function update(status: UpgradeStatus, candidate?: Candidate, required: RequiredCheck[] = [], risks: Risk[] = [], installedBuild = candidate?.buildId ?? null,
+      handoffCause?: EmbeddedHandoffCause) {
     if (closed) return;
-    const next = { installedBuild, servingBuild: options.servingBuild(), serverVersion: candidate?.serverVersion, status, required, risks };
+    const next = { installedBuild, servingBuild: options.servingBuild(), serverVersion: candidate?.serverVersion, status, required, risks,
+      ...(status === "blocked" && handoffCause && { handoffCause }) };
     if (JSON.stringify(next) === JSON.stringify(observation)) return;
     observation = next;
     options.changed?.(next);
@@ -68,7 +71,10 @@ export async function openEmbeddedPreflight(options: Options) {
     lastRecord = key;
     if (selected?.commit !== candidate.commit) prompt?.abort();
     selected = candidate;
-    if (candidate.buildId === options.servingBuild()) return update("current", candidate);
+    if (candidate.buildId === options.servingBuild()) {
+      if (observation.status === "switched" && observation.installedBuild === candidate.buildId) return;
+      return update("current", candidate);
+    }
     const risks = risksFor(candidate);
     const required = !fresh && checked?.commit === candidate.commit ? checked.required : await local(candidate);
     checked = { commit: candidate.commit, required };
@@ -189,8 +195,9 @@ export async function openEmbeddedPreflight(options: Options) {
       } catch { /* Retain the serving generation if the target cannot be verified. */ }
     },
     candidate: () => selected,
-    reportOutcome(candidate: Candidate, status: "deferred" | "switched" | "blocked") {
-      if (selected?.commit === candidate.commit) update(status, selected, observation.required, observation.risks);
+    reportOutcome(candidate: Candidate, status: "deferred" | "switched" | "blocked" | "restart-required", cause?: EmbeddedHandoffCause) {
+      if (selected?.commit === candidate.commit && observation.installedBuild === candidate.buildId)
+        update(status, selected, observation.required, observation.risks, candidate.buildId, cause);
     },
     close() {
       if (closed) return;
