@@ -3,6 +3,9 @@ import { createHash } from 'node:crypto';
 const prefix = 'background-request-v1:';
 const pendingPredicate = "key GLOB 'background-request-v1:*' AND CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.state'), '') != 'returned' ELSE 1 END";
 export const BACKGROUND_PENDING_QUERY = `SELECT value FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} ORDER BY key LIMIT ?`;
+export function ensureBackgroundRequestIndex(ctx) {
+    ctx.db.exec(`CREATE INDEX IF NOT EXISTS background_requests_pending ON coordinator_state(key) WHERE ${pendingPredicate}`);
+}
 export function backgroundRequestStorageKey(owner, key) { return prefix + createHash('sha256').update(JSON.stringify([owner, key])).digest('hex'); }
 const executionKey = (id) => `shared-background-operation-v1:${id}`;
 const sameWriter = (a, b) => !!a && !!b && a.instance === b.instance && a.pid === b.pid && a.start === b.start;
@@ -11,11 +14,12 @@ export class BackgroundRequests {
     recoveryCheck;
     context;
     alive;
-    constructor(context, alive) {
+    constructor(context, alive, indexReady = false) {
         this.context = context;
         this.alive = alive;
         alive();
-        context.db.exec(`CREATE INDEX IF NOT EXISTS background_requests_pending ON coordinator_state(key) WHERE ${pendingPredicate}`);
+        if (!indexReady)
+            ensureBackgroundRequestIndex(context);
     }
     read(owner, key) {
         this.alive();

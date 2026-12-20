@@ -248,12 +248,12 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       try { log(`Embedded recipient cleanup failed: ${String(error)}`); } catch { /* Logging cannot change the fence. */ }
     }
     detachRecipient = undefined;
-  }, async status() {
+  }, async status(exactOperationId?: string) {
     if (stopping) throw new Error("Embedded runtime is stopping");
     shared?.verify();
     const current = supervision;
     const opened = current ?? await openSupervision();
-    if (current) current.reconcile();
+    if (current || exactOperationId) opened.reconcile(exactOperationId);
     return { hostId: opened.hostId, epoch: opened.epoch, reason: opened.reason };
   } };
   let recoveryTimer: NodeJS.Timeout | undefined;

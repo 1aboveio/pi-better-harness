@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, lutimesSync, openSync, unlinkSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, lstatSync, lutimesSync, openSync, unlinkSync, utimesSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import type { SharedBackground } from "./shared-background.ts";
+import { checkWindowsPrivateChild } from "./windows-directory.ts";
 
 type Scope = { workspace: string; sessionId: string };
 type Namespace = Pick<SharedBackground, "root" | "verify">;
@@ -13,31 +14,46 @@ function marker(root: string, scope: Scope) {
 
 function privateFile(path: string) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  return stat?.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && !(stat.mode & 0o077) ? stat : undefined;
+  if (!stat?.isFile() || stat.nlink !== 1) return;
+  if (process.platform === "win32") checkWindowsPrivateChild(path, false);
+  else if (stat.uid !== process.getuid?.() || (stat.mode & 0o077)) return;
+  return stat;
 }
 
 /** Only a hint. The recipient checks branch membership and claims from SQLite. */
 export function hintSubagentRecipient(shared: Namespace, scope: Scope) {
   if (process.platform === "win32") return;
+  hintRecipient(shared, marker(shared.root, scope));
+}
+
+function hintRecipient(shared: Namespace, path: string) {
   try {
     shared.verify();
-    const path = marker(shared.root, scope);
     if (!privateFile(path)) return;
     const now = new Date();
-    lutimesSync(path, now, now);
+    (process.platform === "win32" ? utimesSync : lutimesSync)(path, now, now);
   } catch { /* Lost hints and older senders are covered by recovery. */ }
 }
 
 export function watchSubagentRecipient(shared: Namespace, scope: Scope, wake: () => void) {
   if (process.platform === "win32") return;
-  const path = marker(shared.root, scope);
+  return watchRecipient(shared, marker(shared.root, scope), wake);
+}
+
+/** Cross-window hint for the coordinator's Embedded upgrade record. */
+export function embeddedUpgradeNotifications(shared: Namespace) {
+  const path = join(shared.root, "embedded-upgrade-v1.wake");
+  return { hint: () => hintRecipient(shared, path), watch: (wake: () => void) => watchRecipient(shared, path, wake, true) };
+}
+
+function watchRecipient(shared: Namespace, path: string, wake: () => void, keepMarker = false) {
   let watcher: FSWatcher | undefined;
   let closed = false;
   let created: ReturnType<typeof privateFile>;
   function stop() {
     watcher?.close();
     watcher = undefined;
-    if (!created) return;
+    if (!created || keepMarker) return;
     try {
       shared.verify();
       const current = privateFile(path);

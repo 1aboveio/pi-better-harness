@@ -30,6 +30,39 @@ test("shared ownership distinguishes a replaced PID from a live or ambiguous ide
   assert.equal(executionOwnerAbsent(undefined), false);
 });
 
+test("a second Embedded host starts while an initialized coordinator has a live writer", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 5000,
+}, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-embedded-startup-writer-")));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  t.after(() => {
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+  });
+
+  const first = await startSharedEmbeddedBackground(agent);
+  await first.client.ready;
+  await first.stop();
+  const writer = new DatabaseSync(join(first.root, SHARED_BACKGROUND_DATABASE));
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    const second = await startSharedEmbeddedBackground(agent);
+    try {
+      const hello = await second.client.ready;
+      assert.notEqual(hello.instanceId, first.instanceId);
+      assert.equal(second.root, first.root);
+    } finally { await second.stop(); }
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+});
+
 for (const peers of [1, 16]) test(`one live Background owner check for ${peers} peers without flushing the retry hint`, t => {
   const directory = mkdtempSync(join(tmpdir(), "pi-recovery-hint-"));
   const taskId = "bgs_0123456789abcdefabcd";
@@ -149,6 +182,7 @@ test("shared result recovery respects a live owner and the task fence, then reco
       const epoch = randomUUID();
       observers.push(new RuntimeResultSupervision(admitting.root, epoch, undefined, openSharedBackground(agent, epoch)));
     }
+    observers[0]!.reconcile(operationId);
     assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "a live admitting owner retains publication authority");
 
     const db = new DatabaseSync(admitting.database);
@@ -159,14 +193,15 @@ test("shared result recovery respects a live owner and the task fence, then reco
     const fence = new DatabaseSync(paths.fenceDb);
     try {
       fence.exec("BEGIN IMMEDIATE");
-      t.mock.timers.tick(2000);
-      for (const observer of observers) observer.reconcile();
+      for (const observer of observers) observer.reconcile(operationId);
       assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "peers defer while the per-task fence is held");
       assert.ok(observers.every(observer => observer.metrics.inspections === 0));
     } finally { fence.close(); }
 
-    t.mock.timers.tick(2000);
+    assert.ok(Number(readFileSync(join(paths.dir, "result-observation-v1"), "utf8")) > Date.now());
     for (const observer of observers) observer.reconcile();
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "maintenance respects the unexpired observation hint");
+    for (const observer of observers) observer.reconcile(operationId);
     const operation = store.getOperation(operationId);
     assert.equal(operation?.terminalRevision, 1);
     assert.equal(operation.terminalOutcome, "succeeded");

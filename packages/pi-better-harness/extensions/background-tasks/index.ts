@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { foregroundProfile, isHostedRuntime } from "../shared-runtime-profile.ts";
 import { embeddedEntry, isInstalledForegroundGeneration, resolveRetainedDependency, retainForegroundGeneration, type ForegroundGeneration } from "../runtime-generation/generation.ts";
+import { attachEmbeddedPreflight } from "../runtime-generation/foreground-preflight.ts";
 
 export default async function backgroundTasks(pi: ExtensionAPI) {
   const installed = fileURLToPath(new URL("../../", import.meta.url)).replace(/[/\\]$/, "");
@@ -36,4 +37,5 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
   const specifier = "pi-better-background-tasks/src/index.ts";
   const { default: activate } = await loadExtension(specifier, generation && resolveRetainedDependency(generation.root, specifier));
   activate(pi, { loadModule: (url: string) => import(url) });
+  if (profile && generation) attachEmbeddedPreflight(pi, profile, generation);
 }
