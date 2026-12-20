@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { GoalSnapshot } from "./types.js";
 
 /** Synchronous request bus shared with an installed `pi-better-harness` runtime. */
@@ -65,6 +65,10 @@ export interface TaskContextRequest {
   goalId?: string;
   /** Current widget width on a visual ownership inspection. */
   width?: number;
+  /** Optional visual read of the calling panel's session. */
+  displaySession?: ExtensionContext["sessionManager"];
+  /** Display-only Goal. Null is a known absence. Undefined keeps the local fallback. */
+  displayGoal?: GoalSnapshot | null;
   /** The raw original goal trigger; returned as the refined objective on audit. */
   objective?: string;
   /** Hooks authority: a present Harness runtime sets this even when Outcome & Todo is off. */
@@ -98,6 +102,12 @@ export function requestTaskContext(
     if (action === "adopt") request.status = goal.status;
     if (action === "start" || action === "bind" || action === "adopt") request.objective = goal.objective;
   }
+  pi.events.emit(TASK_CONTEXT_EVENT, request);
+  return request;
+}
+
+export function inspectTaskContextDisplay(pi: Pick<ExtensionAPI, "events">, ctx: ExtensionContext, width: number): TaskContextRequest {
+  const request: TaskContextRequest = { action: "inspect", displaySession: ctx.sessionManager, width };
   pi.events.emit(TASK_CONTEXT_EVENT, request);
   return request;
 }
