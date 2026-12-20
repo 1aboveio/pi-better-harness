@@ -182,7 +182,7 @@ export class WorkReadModel {
     this.db = new DatabaseSync(":memory:");
     this.checkpoints = new LogCheckpoints(this.processLocalIndexes ? ":memory:" : join(agentDir, "runtime-log-checkpoints.sqlite"), this.db, { defer: true });
     this.background = new BackgroundObservation(agentDir, options.supervisorDirectory, this.db, () => this.publish(true), refresh => this.reader?.connection(refresh), {
-      defer: true, coordinatorPath: this.coordinatorPath, inboxPath: this.processLocalIndexes ? ":memory:" : undefined,
+      defer: true, coordinatorPath: this.coordinatorPath, inboxPath: this.processLocalIndexes ? ":memory:" : undefined, scoped: this.processLocalIndexes,
     });
     this.db.exec(`CREATE TABLE rows (id TEXT PRIMARY KEY, cwd TEXT, origin_cwd TEXT, origin_session TEXT,
       started REAL, state TEXT, active INTEGER, ended REAL, recipient_pending INTEGER, payload TEXT);

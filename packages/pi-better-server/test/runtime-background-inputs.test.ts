@@ -7,6 +7,61 @@ import { BackgroundObservation } from "../src/runtime/background.ts";
 import { WorkReadModel } from "../src/runtime/read-model.ts";
 const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
 
+test("independent scoped read workers do no foreign task work on journal, file and repair changes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "background-scoped-workers-"));
+  const directory = join(root, "supervisor");
+  const path = join(root, "shared.sqlite");
+  const store = openStore({ path });
+  const models = ["owner", "other", "third"].map(sessionId => {
+    const model = new WorkReadModel(root, sessionId, { coordinatorPath: path, processLocalIndexes: true,
+      baseDir: join(root, "runs"), durableDir: join(root, "archive"), supervisorDirectory: directory, intervalMs: 60000 });
+    const scope = { background: true, cwd: root, sessionId };
+    return { model, scope };
+  });
+  const owner = { kind: "parent-session" as const, workspace: root, sessionId: "owner" };
+  const taskId = "bgs_00000000000000000001";
+  const operationId = "scoped-operation";
+  const releases: (() => void)[] = [];
+  const metrics = () => models.map(({ model }) => ({ ...model.backgroundCounters }));
+  const assertForeignIdle = (before: ReturnType<typeof metrics>) => {
+    for (const [i, after] of metrics().entries()) if (i) {
+      for (const key of ["exactOperationQueries", "inputStats", "runnerSnapshots", "dependencyQueries", "repairEntries"] as const)
+        assert.equal(after[key], before[i]![key], `${models[i]!.scope.sessionId} ${key}`);
+    }
+  };
+  try {
+    mkdirSync(join(directory, "observed"), { recursive: true });
+    store.registerOperation({ operationId, taskId, launchToken: operationId, owner, observer: { kind: "local-supervisor", version: "1" } });
+    for (const { model, scope } of models) {
+      await model.reconcile();
+      model.snapshot(scope);
+      releases.push(model.onChange(() => {}, scope));
+      await model.reconcile();
+    }
+    assert.equal(models[0]!.model.snapshot(models[0]!.scope).rows[0]?.meta.id, taskId);
+    const before = metrics();
+    const sidecar = join(directory, "observed", `${taskId}.json`);
+    writeFileSync(sidecar, JSON.stringify({ name: "updated task" }));
+    store.recordTerminalOutcome({ operationId, eventId: "terminal", owner, outcome: "succeeded", evidence: [{ kind: "terminal-record", ref: taskId }] });
+    for (const { model } of models) await model.reconcile();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    for (const { model } of models) await model.reconcile();
+    assertForeignIdle(before);
+    const visible = models[0]!.model.snapshot(models[0]!.scope).rows[0]?.meta;
+    assert.equal(visible?.terminalOutcome, "succeeded");
+    assert.equal(visible?.name, "updated task");
+    for (const { model, scope } of models.slice(1)) assert.deepEqual(model.snapshot(scope).rows, []);
+    // A new demand must independently catch up even after discarded foreign hints.
+    const third = models[2]!;
+    assert.equal(third.model.snapshot({ ...third.scope, sessionId: owner.sessionId }).rows[0]?.meta.terminalOutcome, "succeeded");
+    assert.equal(third.model.snapshot({ ...third.scope, backgroundAll: true }).rows[0]?.meta.id, taskId);
+  } finally {
+    releases.forEach(release => release());
+    await Promise.all(models.map(({ model }) => model.close()));
+    store.close(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("shared Background projection retains committed authority without deriving it from display state", async () => {
   const root = mkdtempSync(join(tmpdir(), "background-terminal-authority-"));
   const store = openStore({ path: join(root, "operation-coordinator.sqlite") });
