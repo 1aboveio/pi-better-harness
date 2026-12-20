@@ -259,12 +259,21 @@ function foreground(label, session, extraEnv = {}) {
     } else await until(`${label}: turn did not finish`, async () => !(await rpc("get_state")).isStreaming);
     return done;
   };
-  const host = { child, exit, events, find, rpc, tool, log, start };
+  let runtimeStartup;
+  async function waitForRuntimeStartup() {
+    const after = events.length;
+    await rpc("prompt", { message: "/fixture-runtime-settled" });
+    await find(event => event.type === "extension_ui_request" && event.method === "notify" &&
+      event.message === "Fixture runtime startup settled", after);
+  }
+  const host = { child, exit, events, find, rpc, tool, log, start, runtimeSettled: () => runtimeStartup ??= waitForRuntimeStartup() };
   hosts.push(host);
   return host;
 }
 
 async function doctorReport(host) {
+  // RPC responsiveness precedes the asynchronous runtime startup decision.
+  await host.runtimeSettled();
   const after = host.events.length;
   await host.rpc("prompt", { message: "/harness-doctor" });
   const result = await host.find(event => event.type === "extension_ui_request" && event.method === "notify" &&

@@ -65,6 +65,13 @@ export default function (pi: ExtensionAPI) {
     description: "Invoke the installed Pi extension reload",
     async handler(_args, ctx) { await ctx.reload(); },
   });
+  pi.registerCommand("fixture-runtime-settled", {
+    description: "Wait for the installed foreground startup decision",
+    async handler(_args, ctx) {
+      await observedProfile(getAgentDir())?.start();
+      ctx.ui.notify("Fixture runtime startup settled", "info");
+    },
+  });
   let releaseBusy: (() => void) | undefined;
   pi.registerCommand("fixture-handoff", {
     description: "Hold, release or remove the fixture host's handoff capability",
