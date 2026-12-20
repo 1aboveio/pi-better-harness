@@ -89,7 +89,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     if (installedPi || sdkHost) args.push("-e", probe);
     const child = spawn(installedPi ?? process.execPath, installedPi ? args : ["--import", import.meta.resolve("tsx"), sourceCli, ...args], {
       cwd: workspace, stdio: ["pipe", log, log], env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory,
-        PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name,
+        PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", SHARED_SUBAGENT_FIXTURE: directory, SHARED_SUBAGENT_HOST: name, SHARED_SUBAGENT_ORDINARY: "1",
         ...(alternatePi && { PI_PACKAGE_DIR: alternatePi }),
         ...(sdkHost && { SHARED_SUBAGENT_SDK_HOST: sdkHost }),
         ...(installedPi && { SHARED_SUBAGENT_INSTALLED: "1" }) },

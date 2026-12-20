@@ -41,7 +41,8 @@ export default function (pi: ExtensionAPI) {
       const launchClient = generation
         ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-subagents/managed-launch-client.ts")).href
         : "../../../pi-better-subagents/managed-launch-client.ts";
-      host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, ordinarySubagents: true, generationLease: generation?.leaseFd });
+      host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true,
+        ordinarySubagents: process.env.SHARED_SUBAGENT_ORDINARY === "1", generationLease: generation?.leaseFd });
       const hello = await host!.client.ready;
       phase("hello");
       const workspace = ctx.cwd, sessionId = ctx.sessionManager.getSessionId();
