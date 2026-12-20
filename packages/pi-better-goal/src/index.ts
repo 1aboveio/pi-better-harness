@@ -7,6 +7,7 @@ import { Type } from "typebox";
 import { commandAvailable, commandInvocation, resolveGoalCommand } from "./command-binding.js";
 import { goalPreferencesPath, readGoalPreferences, writeGoalPreference, type GoalPreferences } from "./preferences.js";
 import { createGoalSettingsPage } from "./settings-page.js";
+import { createDisplayBranch } from "./display-branch.js";
 import { OPERATION_RESUME_ADMISSION, operationOwnerMatches, type OperationResumeRequest } from "./operation-admission.js";
 
 import {
@@ -26,6 +27,7 @@ import {
   goalClearEntry,
   goalSetEntry,
   goalWithStatus,
+  reconstructDisplayGoal,
   validateObjective,
   validateTokenBudget,
   type GoalEntrySource,
@@ -47,7 +49,7 @@ import { collectSubagentActivity } from "./subagents.js";
 import { currentWorkflowOwner, restoredWorkflowMatches, ISSUE_WORKFLOW_SKILLS, skillCommandName, workflowEntry, workflowOwnerFromSkill, WORKFLOW_ENTRY_TYPE } from "./workflow.js";
 import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, completionPlan, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
-import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
+import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, inspectTaskContextDisplay, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
 import {
   EVENT_ACTIVITY,
   sessionIdleEvent,
@@ -397,6 +399,7 @@ function installGoal(pi: ExtensionAPI): void {
   const pendingQuestions = new Map<string, Map<string, BackgroundWorkItem>>();
 
   const getGoal = (ctx: ExtensionContext): GoalSnapshot | null => currentGoalSnapshot(ctx);
+  const displayBranch = createDisplayBranch<GoalSnapshot | null>(reconstructDisplayGoal);
   const getWorkflow = (ctx: ExtensionContext) => currentWorkflowOwner(ctx.sessionManager.getBranch());
   const registeredSkillPath = (name: string): string | undefined =>
     pi.getCommands?.().find((item) => item.name === `skill:${name}` && item.source === "skill")?.sourceInfo.path;
@@ -988,7 +991,9 @@ function installGoal(pi: ExtensionAPI): void {
           },
           invalidate() {},
           render(width: number): string[] {
-            const goal = getGoal(ctx);
+            const inspection = inspectTaskContextDisplay(pi, ctx, width);
+            const goal = inspection.displayGoal === undefined
+              ? displayBranch.read(ctx.sessionManager) : inspection.displayGoal;
             scheduler.cancel();
             if (!goal || !isGoalClockVisible(goal)) {
               return [];
@@ -997,7 +1002,9 @@ function installGoal(pi: ExtensionAPI): void {
             if (nextRenderDelay !== null) scheduler.schedule(nextRenderDelay);
             // Schedule before handing visual ownership to Harness so its header
             // keeps ticking. An absent display response preserves standalone Goal.
-            if (requestTaskContext(pi, "inspect", goal, width).display === true) {
+            const inTodo = inspection.displayGoal === undefined
+              ? requestTaskContext(pi, "inspect", goal, width).display : inspection.display;
+            if (inTodo === true) {
               return [];
             }
             const fg = typeof theme?.fg === "function"
@@ -1594,6 +1601,7 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    displayBranch.reset();
     terminalInputUnsubscribe?.();
     terminalInputUnsubscribe = undefined;
     terminalInputIsEditor = undefined;
@@ -1685,6 +1693,7 @@ function installGoal(pi: ExtensionAPI): void {
 
   pi.on("ui_prompt_start", () => { uiPromptDepth += 1; });
   pi.on("session_tree", async (_event, ctx) => {
+    displayBranch.reset();
     executionGeneration += 1;
     clearIdleContinuation();
     backgroundDrainTracker = null;
@@ -1990,6 +1999,7 @@ function installGoal(pi: ExtensionAPI): void {
   // A compaction summary keeps run state but drops the coordinator skill's rules. Re-inject them
   // (or the skill's own rehydrate script output) so the model sees them before its next step.
   pi.on("session_compact", async (event, ctx) => {
+    displayBranch.reset();
     const owner = getWorkflow(ctx);
     if (!owner) return;
     const content = await workflowRehydrateMessage(owner, ctx.cwd);
@@ -2011,6 +2021,7 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    displayBranch.reset();
     if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();
     if (typeof unsubscribeOperationAdmission === "function") unsubscribeOperationAdmission();
     if (typeof unsubscribePanelStart === "function") unsubscribePanelStart();

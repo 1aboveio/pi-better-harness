@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import extension from "../../extensions/task-context/index.js";
 import { readRushPlan, workflowBinding } from "../../extensions/task-context/workflow-plan.js";
 
@@ -141,7 +142,7 @@ interface WorkflowSessionEntry {
   data?: unknown;
 }
 
-function workflowHarness(cwd: string, initialEntries: WorkflowSessionEntry[] = []) {
+function workflowHarness(cwd: string, initialEntries: WorkflowSessionEntry[] = [], manager?: SessionManager) {
   let entries = initialEntries;
   const tools = new Map<string, ToolDefinition>();
   const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> | void }>();
@@ -153,15 +154,19 @@ function workflowHarness(cwd: string, initialEntries: WorkflowSessionEntry[] = [
   let notification = "";
   const ctx = {
     cwd, mode: "tui", hasUI: true,
-    sessionManager: { getBranch: () => entries },
+    sessionManager: manager ?? { getBranch: () => entries },
     ui: {
       setStatus() {}, setWidget(_name: string, factory: unknown) { widgetFactory = factory; },
       notify(message: string) { notification = message; },
     },
   } as unknown as ExtensionContext;
+  const appendEntry = (customType: string, data: unknown) => {
+    if (manager) manager.appendCustomEntry(customType, data);
+    else entries.push({ type: "custom", customType, data });
+  };
   extension({
     events,
-    appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
+    appendEntry,
     registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
     registerCommand(name: string, command: any) { commands.set(name, command); },
     on(event: string, handler: (event: any, ctx: ExtensionContext) => unknown) { handlers.set(event, handler); },
@@ -178,10 +183,11 @@ function workflowHarness(cwd: string, initialEntries: WorkflowSessionEntry[] = [
       entries = branch;
       await handlers.get("session_tree")!({}, ctx);
     },
+    restoreBranch: () => handlers.get("session_tree")!({}, ctx),
     owner: (name: string | null) => {
-      entries.push({ type: "custom", customType: "pi-better-workflow", data: name === null
+      appendEntry("pi-better-workflow", name === null
         ? { version: 1, kind: "clear" }
-        : { version: 1, kind: "set", owner: { name, planOwner: "workflow" } } });
+        : { version: 1, kind: "set", owner: { name, planOwner: "workflow" } });
       events.emit("pi-better-workflow:changed", name === null ? null : { name });
     },
     update: (params: unknown) => tools.get("update_todo")!.execute("update", params, undefined, undefined, ctx),
@@ -210,13 +216,12 @@ function writeLifecyclePlan(cwd: string, runId: string, revision = 1) {
 test("drag previews reuse the rendered branch until the session leaf changes", async t => {
   const cwd = mkdtempSync(join(tmpdir(), "workflow-divider-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const h = workflowHarness(cwd);
+  const session = SessionManager.inMemory(cwd);
+  const h = workflowHarness(cwd, [], session);
   t.after(() => h.shutdown());
   await h.start();
   h.owner("fixture-workflow");
   await h.update({ workflow: { path: writeLifecyclePlan(cwd, "drag"), revision: 1 } });
-  const session = h.ctx.sessionManager;
-  Object.assign(session, { getLeafId: () => String(h.entries().length) });
   const history = t.mock.method(session, "getBranch");
   const panel = h.mount();
   const width = 100;
@@ -233,11 +238,13 @@ test("drag previews reuse the rendered branch until the session leaf changes", a
   }
   assert.equal(history.mock.callCount(), initialReads);
   mouse("release", start + 16);
-  h.entries().push({ type: "custom", customType: "pi-better-workflow", data: { version: 1, kind: "clear" } });
+  const boundLeaf = session.getLeafId()!;
+  session.appendCustomEntry("pi-better-workflow", { version: 1, kind: "clear" });
   assert.deepEqual(panel.render(width), []);
-  assert.equal(history.mock.callCount(), initialReads + 1);
+  assert.equal(history.mock.callCount(), initialReads, "the ownership change is read from the appended suffix");
 
-  await h.navigate(h.entries().slice(0, -1));
+  session.branch(boundLeaf);
+  await h.restoreBranch();
   const restored = panel.render(width);
   const divider = restored[y].indexOf(" │ ") + 1;
   const press = { type: "press", button: "left", x: divider, y, screenX: divider, screenY: y, width };
@@ -245,10 +252,11 @@ test("drag previews reuse the rendered branch until the session leaf changes", a
   assert.ok(target, "fullscreen mouse capture targets the mounted workflow widget");
   const pointer = { ...press, x: divider - 5, y: y - target.originY };
   target.component.handleMouse({ ...pointer, type: "drag" });
-  await h.navigate([]);
+  session.resetLeaf();
+  await h.restoreBranch();
   assert.deepEqual(panel.render(width), []);
   target.component.handleMouse({ ...pointer, type: "release" });
-  assert.deepEqual(h.entries(), [], "a drag started on the old branch cannot persist in the new one");
+  assert.equal(session.getLeafId(), null, "a drag started on the old branch cannot persist in the new one");
 });
 
 function workflowText(result: Awaited<ReturnType<ReturnType<typeof workflowHarness>["get"]>>) {
