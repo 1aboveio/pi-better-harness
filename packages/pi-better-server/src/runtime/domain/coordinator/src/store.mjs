@@ -10,7 +10,7 @@
 import { expireWaits, overdueOperations } from "./expiry.mjs";
 import { setUpgradeFence } from "./upgrade.mjs";
 import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from './background-parent-callbacks.mjs';
-import { BackgroundRequests } from "./background-requests.mjs";
+import { BackgroundRequests, ensureBackgroundRequestIndex } from "./background-requests.mjs";
 import { installBackgroundRetentionFence, previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.mjs";
 import { backgroundRetentionEnabled, enableBackgroundRetention } from "./background-retention-transition.mjs";
 import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence, registerEvidencePathKeys } from "./background-retention-evidence.mjs";
@@ -30,7 +30,7 @@ import { assertSharedBackgroundSupervisorState, prepareEnrolledPath, prepareShar
 import { SupervisorEvents } from "./supervisor-events.mjs";
 import { SupervisorWork } from "./supervisor-work.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.mjs";
-import { columnNumber, createContext, getRow, openDatabase, run } from "./sqlite.mjs";
+import { columnNumber, createContext, getRow, getRows, openDatabase, run } from "./sqlite.mjs";
 import { getOperation as readOperationRecord, listAssignmentCleanupOperations as readAssignmentCleanupOperations, listOperations as readOperationRecords, listRunningSupervisedBy as readRunningSupervisedBy, releaseSupervision as writeSupervisionRelease, recordSupervision as writeSupervision, recordTerminalOutcome as writeTerminalOutcome, registerOperation as writeOperation, } from "./operations.mjs";
 import { getChangeRevision as readChangeRevision, readDiscoveryClaim as readClaim, readDiscoveryState, releaseDiscoveryClaim as deleteDiscoveryClaim, tryClaimDiscovery as writeDiscoveryClaim, } from "./discovery.mjs";
 import { acknowledgeResult as writeAcknowledgement, cancelWait as writeCancellation, claimResume as writeClaim, findPendingWaitForOwner, getWait as readWait, listDependencies as readDependencies, listEvidencePins as readPins, listEvidenceReads as readReads, listResumeClaims as readClaims, listUnreconciledClaims, listWaits as readWaits, publishResumeAttempt as writeAttemptPublication, recordEvidencePin as writePin, recordEvidenceRead as writeRead, registerWait as writeWait, releaseEvidencePins as writePinRelease, holdFailedResume as writeHoldFailedResume, releaseResumeClaim as writeClaimRelease, transitionWaitPhase as writePhase, } from "./waits.mjs";
@@ -45,6 +45,18 @@ function recordedSchema(db) {
         return undefined;
     }
     return db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get()?.value ?? null;
+}
+// Bump when a new startup migration requires replay even on an unchanged catalog.
+const SHARED_BACKGROUND_STARTUP = "shared_background_startup_v1";
+function sharedBackgroundStartupStamp(ctx) {
+    // SQLite changes the catalog version on DDL. Metadata can change independently,
+    // including the protocol floor and the versions of installed guards.
+    return JSON.stringify([process.platform === "win32", getRow(ctx, "PRAGMA schema_version")?.schema_version,
+        getRows(ctx, "SELECT key,value FROM schema_meta WHERE key<>? ORDER BY key", SHARED_BACKGROUND_STARTUP)]);
+}
+function sharedBackgroundStartupCurrent(ctx) {
+    const recorded = getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", SHARED_BACKGROUND_STARTUP)?.value;
+    return typeof recorded === "string" && recorded === sharedBackgroundStartupStamp(ctx);
 }
 export function openStore(options) {
     const path = requirePath("path", options.path);
@@ -97,7 +109,20 @@ export function openStore(options) {
         }
         return SCHEMA_VERSION;
     };
-    const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000, validate });
+    let sharedBackgroundReady = false;
+    const db = openDatabase(path, { busyTimeoutMs: options.busyTimeoutMs ?? 5_000, validate(db) {
+            if (!options.sharedBackground)
+                return validate(db);
+            // Read the layout and its startup stamp from one committed snapshot.
+            db.exec("BEGIN");
+            try {
+                validate(db);
+                sharedBackgroundReady = recordedSchema(db) !== undefined && sharedBackgroundStartupCurrent(createContext(db));
+            }
+            finally {
+                db.exec("ROLLBACK");
+            }
+        } });
     let admitted = false;
     let managedLaunchOwnerVerified = false;
     const ctx = createContext(db, { now: options.now, admitMutation: () => {
@@ -106,31 +131,38 @@ export function openStore(options) {
         } });
     try {
         registerEvidencePathKeys(db);
-        ctx.transaction(() => {
-            const schema = validate(db);
-            const fresh = recordedSchema(db) === undefined;
-            if (schema === SCHEMA_VERSION || fresh) {
-                ensureSchema(ctx, schema);
-                ensureAssignmentChanges(ctx);
-            }
-            if (backgroundRetentionEnabled(ctx)) {
-                installBackgroundRetentionFence(ctx);
-            }
-            else if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) {
-                installEvidencePathFence(ctx);
-            }
-            installCoordination(ctx, schema, protocol);
-            if (options.sharedBackground && fresh) {
-                db.exec(`INSERT INTO schema_meta VALUES ('shared_background_layout', '1');
+        if (!sharedBackgroundReady)
+            ctx.transaction(() => {
+                const schema = validate(db);
+                const fresh = recordedSchema(db) === undefined;
+                if (options.sharedBackground && !fresh && sharedBackgroundStartupCurrent(ctx))
+                    return;
+                if (schema === SCHEMA_VERSION || fresh) {
+                    ensureSchema(ctx, schema);
+                    ensureAssignmentChanges(ctx);
+                }
+                if (backgroundRetentionEnabled(ctx)) {
+                    installBackgroundRetentionFence(ctx);
+                }
+                else if (getRow(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", BACKGROUND_RETENTION_TABLE)) {
+                    installEvidencePathFence(ctx);
+                }
+                installCoordination(ctx, schema, protocol);
+                if (options.sharedBackground && fresh) {
+                    db.exec(`INSERT INTO schema_meta VALUES ('shared_background_layout', '1');
                     CREATE TABLE shared_background_active (request_key TEXT PRIMARY KEY, operation_id TEXT UNIQUE) WITHOUT ROWID;
                     CREATE TRIGGER shared_background_release AFTER UPDATE OF phase ON operations WHEN NEW.phase = 'terminal'
                     BEGIN DELETE FROM shared_background_active WHERE operation_id=NEW.operation_id; END;`);
-            }
-            if (!options.sharedBackground && schema === SCHEMA_VERSION)
-                installManagedLaunchAuthority(ctx, path);
-            if (enrolled && consumerId)
-                run(ctx, "INSERT INTO coordination_consumers VALUES (?, ?, ?, ?, ?)", consumerId, process.pid, enrolled.role, enrolled.buildId, protocol);
-        });
+                }
+                if (options.sharedBackground) {
+                    ensureBackgroundRequestIndex(ctx);
+                    run(ctx, "INSERT OR REPLACE INTO schema_meta(key,value) VALUES (?,?)", SHARED_BACKGROUND_STARTUP, sharedBackgroundStartupStamp(ctx));
+                }
+                if (!options.sharedBackground && schema === SCHEMA_VERSION)
+                    installManagedLaunchAuthority(ctx, path);
+                if (enrolled && consumerId)
+                    run(ctx, "INSERT INTO coordination_consumers VALUES (?, ?, ?, ?, ?)", consumerId, process.pid, enrolled.role, enrolled.buildId, protocol);
+            });
         admitted = true;
     }
     catch (error) {
@@ -257,7 +289,7 @@ export function openStore(options) {
         },
         listRecentBackgroundTerminals(options) { alive(); return listRecentBackgroundTerminals(ctx, options); },
         seedPendingParentCallbacks(options) { alive(); return seedPendingParentCallbacks(ctx, options); },
-        backgroundRequests() { alive(); return new BackgroundRequests(ctx, alive); },
+        backgroundRequests() { alive(); return new BackgroundRequests(ctx, alive, options.sharedBackground); },
         readEmbeddedUpgrade() {
             coordinationStatus();
             if (!options.sharedBackground)

@@ -21,6 +21,9 @@ const prefix = 'background-request-v1:';
 // records and makes corrupt request rows visible to recovery rather than hiding them.
 const pendingPredicate = "key GLOB 'background-request-v1:*' AND CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.state'), '') != 'returned' ELSE 1 END";
 export const BACKGROUND_PENDING_QUERY = `SELECT value FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} ORDER BY key LIMIT ?`;
+export function ensureBackgroundRequestIndex(ctx: StoreContext) {
+    ctx.db.exec(`CREATE INDEX IF NOT EXISTS background_requests_pending ON coordinator_state(key) WHERE ${pendingPredicate}`);
+}
 export function backgroundRequestStorageKey(owner: string, key: string) { return prefix + createHash('sha256').update(JSON.stringify([owner, key])).digest('hex'); }
 const executionKey = (id: string) => `shared-background-operation-v1:${id}`;
 const sameWriter = (a: BackgroundRequest['writerFence'], b: BackgroundRequest['writerFence']) =>
@@ -31,11 +34,11 @@ export class BackgroundRequests {
     private recoveryCheck?: StatementLike;
     private context: StoreContext;
     private alive: () => void;
-    constructor(context: StoreContext, alive: () => void) {
+    constructor(context: StoreContext, alive: () => void, indexReady = false) {
         this.context = context;
         this.alive = alive;
         alive();
-        context.db.exec(`CREATE INDEX IF NOT EXISTS background_requests_pending ON coordinator_state(key) WHERE ${pendingPredicate}`);
+        if (!indexReady) ensureBackgroundRequestIndex(context);
     }
     read(owner: string, key: string): BackgroundRequest | undefined {
         this.alive();

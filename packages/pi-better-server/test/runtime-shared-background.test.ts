@@ -30,6 +30,39 @@ test("shared ownership distinguishes a replaced PID from a live or ambiguous ide
   assert.equal(executionOwnerAbsent(undefined), false);
 });
 
+test("a second Embedded host starts while an initialized coordinator has a live writer", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 5000,
+}, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-embedded-startup-writer-")));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  t.after(() => {
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+  });
+
+  const first = await startSharedEmbeddedBackground(agent);
+  await first.client.ready;
+  await first.stop();
+  const writer = new DatabaseSync(join(first.root, SHARED_BACKGROUND_DATABASE));
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    const second = await startSharedEmbeddedBackground(agent);
+    try {
+      const hello = await second.client.ready;
+      assert.notEqual(hello.instanceId, first.instanceId);
+      assert.equal(second.root, first.root);
+    } finally { await second.stop(); }
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+});
+
 for (const peers of [1, 16]) test(`one live Background owner check for ${peers} peers without flushing the retry hint`, t => {
   const directory = mkdtempSync(join(tmpdir(), "pi-recovery-hint-"));
   const taskId = "bgs_0123456789abcdefabcd";

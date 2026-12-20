@@ -80,6 +80,24 @@ test('shared reservations are atomic across handles and an ambiguous writer reta
   assert.equal(receiver.accept('b', 'request', 'digest', other, budget).prior, false);
 });
 
+test('shared Background startup repairs a changed catalog under the writer lock', posixOnly, t => {
+  const path = join(makeSharedDirectory(createHarness().path), SHARED_BACKGROUND_DATABASE);
+  const options = { path, sharedBackground: true, busyTimeoutMs: 0 } as const;
+  openStore(options).close();
+  const peer = new DatabaseSync(path);
+  t.after(() => peer.close());
+  peer.exec('DROP INDEX background_requests_pending; BEGIN IMMEDIATE');
+  try {
+    assert.throws(() => openStore(options).close(), { code: 'store-busy' });
+  } finally { peer.exec('ROLLBACK'); }
+  const repaired = openStore(options);
+  try {
+    const journal = repaired.backgroundRequests();
+    journal.accept('a', 'request', 'digest', { instance: 'host', pid: process.pid, start: 'fixture' }, { capacity: 1 });
+    assert.equal(journal.pending()[0]?.key, 'request');
+  } finally { repaired.close(); }
+});
+
 test('shared Background refuses a coordinator with legacy history before any mutation', posixOnly, () => {
   const h = createHarness();
   const journal = h.store.backgroundRequests();
