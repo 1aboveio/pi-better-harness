@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { collectDoctorReport, formatDoctorReport } from "../src/runtime/doctor.ts";
-import { observeWindowsPolicy, probePrivateStorage, probeProcess } from "../src/runtime/doctor-probe.ts";
+import { observeWindowsPolicy, probePrivateStorage, probeProcess, type ExecutePolicyCommand } from "../src/runtime/doctor-probe.ts";
 import { ensureWindowsDirectory } from "../src/runtime/windows-directory.ts";
 import { windowsApi } from "../src/runtime/windows-native.ts";
 import type { RuntimeModeStatus } from "../src/runtime/domain/subagents/shared-runtime-mode.ts";
@@ -99,6 +99,8 @@ test("probe bounds a real child, handles refusal and cancellation, and cleans it
 });
 
 test("Windows policy targets stay literal and a denied launch is not retried", async () => {
+  const temp = mkdtempSync(join(windows ? userInfo().homedir : realpathSync(tmpdir()), "doctor-policy-storage-"));
+  if (windows) ensureWindowsDirectory(temp, false);
   const existingRoot = process.env.SystemRoot;
   process.env.SystemRoot ??= "C:\\Windows";
   try {
@@ -106,23 +108,36 @@ test("Windows policy targets stay literal and a denied launch is not retried", a
     const second = "C:\\O'Brien & $cache\\node.exe";
     const third = "C:\\Pi\\pi.exe";
     const commands: string[][] = [];
+    const policyCommand = (options: Parameters<ExecutePolicyCommand>[2]) => {
+      const scratch = options.env?.TEMP;
+      assert.ok(scratch);
+      assert.equal(dirname(scratch), temp);
+      assert.equal(options.env?.TMP, scratch);
+      assert.equal(options.env?.TMPDIR, scratch);
+      writeFileSync(join(scratch, "policy-probe.ps1"), "");
+    };
     const observed = await observeWindowsPolicy([first, second, third], undefined, async (_file, command, options) => {
       commands.push(command);
+      policyCommand(options);
       assert.deepEqual([options.env?.PI_DOCTOR_EXECUTABLE_1, options.env?.PI_DOCTOR_EXECUTABLE_2, options.env?.PI_DOCTOR_EXECUTABLE_3],
         [first, second, third]);
       return { stdout: "unavailable\r\nno-match\r\n" };
-    });
+    }, temp);
     assert.deepEqual(observed, ["unavailable", "no-match"]);
-    const denied = await observeWindowsPolicy([third], undefined, async (_file, command) => {
+    assert.deepEqual(readdirSync(temp), []);
+    const denied = await observeWindowsPolicy([third], undefined, async (_file, command, options) => {
       commands.push(command);
+      policyCommand(options);
       throw Object.assign(new Error("Policy query denied"), { code: "EACCES" });
-    });
+    }, temp);
     assert.deepEqual(denied, ["unavailable", "unavailable"]);
+    assert.deepEqual(readdirSync(temp), []);
     assert.equal(commands.length, 2);
     assert.deepEqual(commands[0], commands[1]);
   } finally {
     if (existingRoot === undefined) delete process.env.SystemRoot;
     else process.env.SystemRoot = existingRoot;
+    rmSync(temp, { recursive: true, force: true });
   }
 });
 

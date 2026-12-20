@@ -516,7 +516,7 @@ export async function collectDoctorReport(options: Options, operations: Operatio
     add("policy.applocker", "execution-policy", "not-tested", executionStop, "Skipped launching the policy reader after an execution refusal.");
     add("policy.code-integrity", "execution-policy", "not-tested", executionStop, "Skipped launching the policy reader after an execution refusal.");
   } else if (windows) {
-    const policy = await observeWindowsPolicy(observedExecutables, options.signal, operations.executePolicyCommand);
+    const policy = await observeWindowsPolicy(observedExecutables, options.signal, operations.executePolicyCommand, temp);
     for (const [index, name] of ["applocker", "code-integrity"].entries()) {
       const result = policy[index];
       add(`policy.${name}`, "execution-policy", result === "denial" || result === "audit" ? "warn" : "unknown", `policy-${result}`,
