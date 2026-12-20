@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import type { BackgroundRequest, BackgroundRequests } from "../../../operation-coordinator/src/background-requests.ts";
 import type { ResultSupervision } from "../../../operation-coordinator/src/result-supervision.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
@@ -8,9 +7,10 @@ import { executionOwnerAbsent, missingBackgroundReceipt, RESULT_OBSERVATION_INTE
 import type { ObservationCoverage, SharedObservationSource } from "./shared-observation.ts";
 
 type ResultModule = typeof import("./result-supervision.ts");
-type RecoveredDelivery = NonNullable<ReturnType<ResultModule["recoverSharedSupervisedResult"]>>;
+type Recovery = ReturnType<ResultModule["recoverSharedSupervisedResult"]>;
+type RecoveredDelivery = NonNullable<NonNullable<Recovery>["delivery"]>;
 type Item = { id: string; owner: ExecutionOwner } & ({ grant: ResultSupervision } | { request: BackgroundRequest });
-type Observation = { absent: boolean; recoverResult?: ResultModule["recoverSharedSupervisedResult"]; delivery?: RecoveredDelivery };
+type Observation = { absent: boolean; recoverResult?: ResultModule["recoverSharedSupervisedResult"]; recovery?: Recovery };
 
 function usableOwner(owner: ExecutionOwner | undefined): owner is ExecutionOwner {
   return !!owner && Number.isSafeInteger(owner.pid) && owner.pid > 0 && typeof owner.start === "string" && owner.start.length > 0;
@@ -79,8 +79,8 @@ export function backgroundObservationSource(shared: SharedBackground, store: Sto
         if (!observation.absent) continue;
         if ("request" in item) {
           journal.recoverShared(item.request, missingBackgroundReceipt(item.request, true), executionOwnerAbsent);
-        } else if (isDeepStrictEqual(journal.executionOwner(item.id), item.owner)) {
-          observation.delivery = observation.recoverResult!(shared, store, item.grant, item.owner,
+        } else {
+          observation.recovery = observation.recoverResult!(shared, store, journal, item.grant, item.owner,
             error => log(`Embedded Background result ${item.id} deferred: ${String(error)}`));
         }
       }
@@ -90,7 +90,10 @@ export function backgroundObservationSource(shared: SharedBackground, store: Sto
       advance();
       // The coordinator's terminal write feeds the existing scoped Background
       // change journal and callback queue atomically. Other effects follow commit.
-      for (const { observation } of results) if (observation.delivery) deliver(observation.delivery);
+      for (const { observation } of results) {
+        observation.recovery?.recordLoss?.();
+        if (observation.recovery?.delivery) deliver(observation.recovery.delivery);
+      }
     },
   };
 }

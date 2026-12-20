@@ -6,14 +6,15 @@ import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
 import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
+import type { BackgroundRequests } from "../../../operation-coordinator/src/background-requests.ts";
 import type { ResultSupervision } from "../../../operation-coordinator/src/result-supervision.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
 import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
 import { executionOwnerAbsent, RESULT_OBSERVATION_INTERVAL_MS as verificationIntervalMs, sharedRecoveryCheck, sharedResultSupervisionPage, withSharedRecoveryFence, type ExecutionOwner, type SharedBackground } from "./shared-background.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
-// @ts-expect-error Generated canonical durable stop records.
-import { readLaunchRecord, readStopRequest } from "./domain/background/supervisor/store.mjs";
+// @ts-expect-error Generated canonical durable task records.
+import { readLaunchRecord, readLostRecord, readStopRequest } from "./domain/background/supervisor/store.mjs";
 // @ts-expect-error Generated canonical process identity checks.
 import { processGroupExitVerified, verifyProcessIdentity } from "./domain/background/supervisor/identity.mjs";
 // @ts-expect-error Generated canonical terminal evidence rules.
@@ -22,30 +23,49 @@ import { supervisorTerminalPublication } from "./domain/background/terminal-publ
 const taskStateFile = /^(launch|claim|command|stop|cleanup|result|lost)\.json$/;
 type DeliveryWatchCapture = Parameters<typeof consumeDeliveryWatchTerminal>[3];
 
-/** Runs inside the scheduling commit. The lease alone confers no result authority. */
-export function recoverSharedSupervisedResult(shared: SharedBackground, store: Store, expected: ResultSupervision, owner: ExecutionOwner,
-    report: (error: unknown) => void) {
+function inspectSharedSupervisedResult(store: Store, journal: BackgroundRequests, expected: ResultSupervision, owner: ExecutionOwner,
+    recordLost: boolean, report: (error: unknown) => void) {
   const operation = store.getOperation(expected.operationId);
   if (operation?.phase !== "running" || operation.launchToken !== expected.launchToken
       || operation.supervision?.hostId !== expected.hostId || operation.authorityRef !== expected.authorityRef
-      || !isDeepStrictEqual(operation.owner, expected.owner) || !isDeepStrictEqual(store.resultSupervision(expected.operationId), expected)) return;
-  let inspection: SupervisorInspection | undefined;
+      || !isDeepStrictEqual(operation.owner, expected.owner) || !isDeepStrictEqual(store.resultSupervision(expected.operationId), expected)
+      || !isDeepStrictEqual(journal.executionOwner(expected.operationId), owner)) return;
   try {
+    if (readLaunchRecord(expected.directory, operation.taskId).value?.token !== expected.launchToken) return;
     const absent = withSharedRecoveryFence(expected.directory, operation.taskId, () => executionOwnerAbsent(owner));
     if (!absent) return;
-    if (readLaunchRecord(expected.directory, operation.taskId).value?.token !== expected.launchToken) return;
-    inspection = createLocalSupervisor({ directory: expected.directory }).inspect(operation.taskId, {
-      includeLiveness: false, fenceWaitMs: 1,
+    const inspection: SupervisorInspection | undefined = createLocalSupervisor({ directory: expected.directory }).inspect(operation.taskId, {
+      includeLiveness: false, fenceWaitMs: 1, recordLost,
     });
+    if (inspection?.terminal && inspection.token === expected.launchToken) return { operation, inspection };
   } catch (error) { report(error); return; }
-  if (!inspection?.terminal || inspection.token !== expected.launchToken) return;
+}
+
+/** Runs inside the scheduling commit. The lease alone confers no result authority. */
+export function recoverSharedSupervisedResult(shared: SharedBackground, store: Store, journal: BackgroundRequests,
+    expected: ResultSupervision, owner: ExecutionOwner, report: (error: unknown) => void) {
+  const observed = inspectSharedSupervisedResult(store, journal, expected, owner, false, report);
+  if (!observed) return;
+  const { operation, inspection } = observed;
+  const proposedLoss = !inspection.result && inspection.lost
+    && !isDeepStrictEqual(readLostRecord(expected.directory, operation.taskId).value, inspection.lost);
   const epoch = shared.owner.instance;
   shared.onStage?.("before-result-commit");
+  if (proposedLoss) {
+    // A proposed loss cannot settle the operation. Once this batch is accepted,
+    // recheck the runner under its state fence, then let a later batch import the
+    // durable verdict. A runner can still claim or finish before that recheck.
+    return { recordLoss: () => {
+      try { shared.verify(); }
+      catch (error) { report(error); return; }
+      inspectSharedSupervisedResult(store, journal, expected, owner, true, report);
+    } };
+  }
   const result = store.publishSupervisedResult({ operationId: operation.operationId, epoch,
     recovery: { ...expected, hostId: `server:${epoch}`, epoch, expectedEpoch: expected.epoch },
     publication: supervisorTerminalPublication(operation, inspection) });
   const deliveryWatch = (expected.capability?.captured as { deliveryWatch?: DeliveryWatchCapture } | undefined)?.deliveryWatch;
-  if (result.recorded && deliveryWatch) return { operation, deliveryWatch, inspection };
+  if (result.recorded && deliveryWatch) return { delivery: { operation, deliveryWatch, inspection } };
 }
 
 export function hasResultSupervision(root: string): boolean {

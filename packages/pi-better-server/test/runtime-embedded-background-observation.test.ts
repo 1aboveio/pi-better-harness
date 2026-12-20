@@ -9,7 +9,10 @@ import test, { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { openStore } from "../../operation-coordinator/index.ts";
-import { createLocalSupervisor, supervisorPaths } from "../../pi-better-background-tasks/src/supervisor/index.ts";
+import { createLocalSupervisor, supervisorPaths, supervisorTaskIdForToken } from "../../pi-better-background-tasks/src/supervisor/index.ts";
+import { readStartToken } from "../../pi-better-background-tasks/src/supervisor/identity.ts";
+import { claimLaunch, readLaunchRecord, writeLaunchRecord } from "../../pi-better-background-tasks/src/supervisor/store.ts";
+import { DEFAULT_CLAIM_GRACE_MS, SUPERVISOR_RECORD_VERSION } from "../../pi-better-background-tasks/src/supervisor/types.ts";
 import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
 import { openSharedBackground } from "../src/runtime/shared-background.ts";
 import { SHARED_OBSERVATION_CAPABILITY, type ObservationCoverageProvider, type ObservationWriter } from "../src/runtime/shared-observation.ts";
@@ -63,6 +66,20 @@ function admission(agent: string, contract: ObservationWriter["coordination"]): 
     }));
     return { status: "verified", writers };
   };
+}
+
+function registerBackground(store: ReturnType<typeof openStore>, shared: ReturnType<typeof openSharedBackground>,
+    owner: { kind: "parent-session"; workspace: string; sessionId: string }, operationId: string, taskId: string, token: string, writer = shared.owner) {
+  const journal = store.backgroundRequests();
+  journal.accept(owner.sessionId, operationId, "digest", writer, { capacity: 4 });
+  journal.dispatch(owner.sessionId, operationId, writer);
+  journal.operation(owner.sessionId, operationId, { operationId, taskId, token }, writer);
+  store.registerOperation({ operationId, taskId, launchToken: token, owner,
+    observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "admitting" } });
+  store.handoffResultSupervision({ operationId, expectedHostId: "admitting", hostId: `server:${writer.instance}`,
+    epoch: writer.instance, directory: shared.supervisorDirectory,
+    capability: { adapter: "background-results-v1", captured: {}, current: {} } });
+  journal.finish(owner.sessionId, operationId, { taskId }, writer);
 }
 
 if (!isMainThread) {
@@ -181,18 +198,6 @@ if (isMainThread) test("Embedded takeover imports late exact Background evidence
     while (!existsSync(path) && performance.now() < deadline) await delay(20);
     assert.ok(existsSync(path), `Expected ${path}`);
   };
-  const register = (id: string, task: string, launchToken: string, writer = shared.owner) => {
-    const journal = store.backgroundRequests();
-    journal.accept(owner.sessionId, id, "digest", writer, { capacity: 4 });
-    journal.dispatch(owner.sessionId, id, writer);
-    journal.operation(owner.sessionId, id, { operationId: id, taskId: task, token: launchToken }, writer);
-    store.registerOperation({ operationId: id, taskId: task, launchToken, owner,
-      observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "admitting" } });
-    store.handoffResultSupervision({ operationId: id, expectedHostId: "admitting", hostId: `server:${writer.instance}`,
-      epoch: writer.instance, directory: shared.supervisorDirectory,
-      capability: { adapter: "background-results-v1", captured: {}, current: {} } });
-    journal.finish(owner.sessionId, id, { taskId: task }, writer);
-  };
   const check = async () => {
     t.mock.timers.tick(1000);
     await host!.observation!.run();
@@ -206,7 +211,7 @@ if (isMainThread) test("Embedded takeover imports late exact Background evidence
     const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
     delete claim.pidStartTime;
     writeFileSync(paths.claim, JSON.stringify(claim));
-    register(operationId, taskId!, token);
+    registerBackground(store, shared, owner, operationId, taskId!, token);
     const originalOwner = store.getOperation(operationId)?.owner;
     assert.ok(originalOwner);
     store.setParentCallbackPending(taskId!, true);
@@ -229,7 +234,7 @@ if (isMainThread) test("Embedded takeover imports late exact Background evidence
       db.prepare("UPDATE coordinator_state SET value=? WHERE key=?").run(JSON.stringify(replaced), `shared-background-operation-v1:${operationId}`);
     } finally { db.close(); }
     const missing = "bgs_1123456789abcdefabcd";
-    register("missing-launch", missing, "missing-token", replaced);
+    registerBackground(store, shared, owner, "missing-launch", missing, "missing-token", replaced);
     const journal = store.backgroundRequests();
     journal.accept(owner.sessionId, "accepted-only", "digest", replaced, { capacity: 4 });
     journal.accept(owner.sessionId, "dispatch-unknown", "digest", replaced, { capacity: 4 });
@@ -293,5 +298,120 @@ if (isMainThread) test("Embedded takeover imports late exact Background evidence
       if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
       rmSync(agent, { recursive: true, force: true });
     }
+  }
+});
+
+if (isMainThread) test("a rejected Embedded batch exposes no proposed loss and the successor imports only durable loss", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 15_000,
+}, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-embedded-loss-rollback-")));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  t.after(() => {
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+    rmSync(agent, { recursive: true, force: true });
+  });
+  const shared = openSharedBackground(agent, "fixture-admitting-host");
+  shared.activate();
+  const store = openStore({ path: shared.database, sharedBackground: true });
+  const directory = shared.supervisorDirectory;
+  const supervisor = createLocalSupervisor({ directory });
+  const owner = { kind: "parent-session", workspace: agent, sessionId: "loss-owner" } as const;
+  const absent = { instance: shared.owner.instance, pid: 2147483647, start: "exited-owner" };
+  const tasks = [
+    { operationId: "dead-runner", claimed: true },
+    { operationId: "unclaimed", claimed: false },
+    { operationId: "late-claim", claimed: false },
+  ].map(task => ({ ...task, taskId: supervisorTaskIdForToken(task.operationId) }));
+  const lateClaim = tasks.find(task => task.operationId === "late-claim")!;
+  const lostTasks = tasks.filter(task => task !== lateClaim);
+  const runnerStart = readStartToken(process.pid);
+  assert.ok(runnerStart);
+  const claimAsLive = ({ operationId, taskId }: typeof lateClaim) => claimLaunch(directory, taskId, {
+    version: SUPERVISOR_RECORD_VERSION, taskId, token: operationId,
+    pid: process.pid, pidStartTime: runnerStart, claimedAt: Date.now(),
+  });
+  const paths = (taskId: string) => supervisorPaths(directory, taskId);
+  const options = () => ({ observationBuildId: build, observationCoverage: admission(agent, store.coordinationStatus()) });
+  let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  try {
+    for (const { operationId, taskId, claimed } of tasks) {
+      const launch = { version: SUPERVISOR_RECORD_VERSION, taskId, token: operationId, operationId,
+        kind: "process" as const, command: { argv: [process.execPath, "-e", "void 0"], cwd: agent },
+        requestHash: operationId, createdAt: now - DEFAULT_CLAIM_GRACE_MS - 1, maxLogBytes: 1024, environment: "inherited" as const };
+      assert.ok(writeLaunchRecord(directory, launch));
+      const admitted = readLaunchRecord(directory, taskId);
+      assert.ok(admitted.value, admitted.error);
+      if (claimed) {
+        const claim = claimLaunch(directory, taskId, { version: SUPERVISOR_RECORD_VERSION, taskId, token: operationId,
+          pid: absent.pid, pidStartTime: "exited-runner", claimedAt: launch.createdAt });
+        assert.equal(claim.status, "claimed");
+      }
+      registerBackground(store, shared, owner, operationId, taskId, operationId, absent);
+      store.setParentCallbackPending(taskId, true);
+    }
+    const before = store.resultSupervisionChanges();
+    let proposed = 0;
+    host = await startSharedEmbeddedBackground(agent, { ...options(), onStage(stage) {
+      if (stage === "before-result-commit" && ++proposed === 1) t.mock.timers.tick(6000);
+    } });
+    await host.client.ready;
+    await host.observation!.run();
+    assert.equal(proposed, tasks.length);
+    for (const { operationId, taskId } of tasks) {
+      assert.equal(existsSync(paths(taskId).lost), false);
+      assert.equal(supervisor.snapshot(taskId)?.terminal, false);
+      assert.equal(store.getOperation(operationId)?.terminalRevision, 0);
+      assert.deepEqual(store.listOperationEvidence(operationId), []);
+    }
+    assert.deepEqual(store.resultSupervisionChanges(before).operationIds, []);
+    assert.deepEqual(store.claimSharedParentCallbacks(owner, [], host.instanceId), []);
+
+    await host.stop();
+    let accepted = 0;
+    host = await startSharedEmbeddedBackground(agent, { ...options(), onStage(stage) {
+      // All three losses have been proposed by the time the last proposal reaches this hook.
+      if (stage === "before-result-commit" && ++accepted === tasks.length) assert.equal(claimAsLive(lateClaim).status, "claimed");
+    } });
+    await host.client.ready;
+    await host.observation!.run();
+    assert.equal(accepted, tasks.length);
+    assert.equal(supervisor.snapshot(lateClaim.taskId)?.status, "running", "fresh claim defeats the proposed loss");
+    for (const { operationId, taskId, claimed } of lostTasks) {
+      assert.equal(supervisor.snapshot(taskId)?.lost?.token, operationId);
+      assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "the successor has yet to import the durable loss");
+      assert.equal(existsSync(paths(taskId).claim), claimed);
+      assert.equal(existsSync(paths(taskId).stop), false);
+    }
+    assert.deepEqual(store.resultSupervisionChanges(before).operationIds, []);
+    assert.deepEqual(store.claimSharedParentCallbacks(owner, [], host.instanceId), []);
+
+    t.mock.timers.tick(1000);
+    await host.observation!.run();
+    assert.equal(store.getOperation(lateClaim.operationId)?.terminalRevision, 0);
+    for (const { operationId, taskId } of lostTasks) {
+      const operation = store.getOperation(operationId);
+      assert.equal(operation?.terminalOutcome, "lost");
+      assert.equal(operation.terminalRevision, 1);
+      assert.ok(store.listOperationEvidence(operationId, 1).some(entry => entry.ref === "lost.json"));
+      assert.deepEqual(store.backgroundRequests().executionOwner(operationId), absent);
+      const claim = claimAsLive({ operationId, taskId, claimed: false });
+      assert.equal(claim.status, "lost", "the state fence refuses execution after durable loss");
+    }
+    const callbacks = store.claimSharedParentCallbacks(owner, [], host.instanceId);
+    assert.deepEqual(callbacks.map(row => [row.operationId, row.terminalRevision]).sort(), lostTasks.map(task => [task.operationId, 1]));
+    for (const row of callbacks) assert.ok(store.receiptSharedParentCallback(owner, row.operationId, host.instanceId));
+    t.mock.timers.tick(1000);
+    await host.observation!.run();
+    assert.deepEqual(store.claimSharedParentCallbacks(owner, [], host.instanceId), []);
+  } finally {
+    await host?.stop();
+    store.close();
   }
 });
