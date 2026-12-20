@@ -33,7 +33,7 @@ export function attachEmbeddedPreflight(pi: ExtensionAPI, profile: ReturnType<ty
       if (!window) {
         const retainedVerifier = () => import(pathToFileURL(join(dirname(embeddedEntry(handoff?.serving() ?? serving)), "embedded-preflight.ts")).href);
         const participant = openEmbeddedPreflight({ agentDir, servingBuild: () => (handoff?.serving() ?? serving).buildId,
-          handoffSupported: Boolean(handoff), changed: handoff?.changed,
+          handoffSupported: Boolean(handoff) && host.handoff?.version === 1, changed: handoff?.changed,
           async openCoordination() {
             const { openEmbeddedUpgradeCoordination } = await retainedVerifier();
             return openEmbeddedUpgradeCoordination(agentDir, host.instanceId, host.root);
@@ -43,8 +43,9 @@ export function attachEmbeddedPreflight(pi: ExtensionAPI, profile: ReturnType<ty
             const currentHost = profile.embedded();
             if (!context || !currentHost) return [];
             const { checkEmbeddedCandidate } = await retainedVerifier();
-            return checkEmbeddedCandidate(candidate, { agentDir, root: currentHost.root, instanceId: currentHost.instanceId, sdkDirectory,
+            const required = await checkEmbeddedCandidate(candidate, { agentDir, root: currentHost.root, instanceId: currentHost.instanceId, sdkDirectory,
               projectTrusted: () => context.isProjectTrusted(), sharedSubagents: Boolean(currentHost.attachSubagentRecipient) });
+            return window?.context === context ? required : [];
           },
           canAsk: () => window?.context?.mode === "tui" && window.context.hasUI,
           async ask(candidate, explanation, signal) {

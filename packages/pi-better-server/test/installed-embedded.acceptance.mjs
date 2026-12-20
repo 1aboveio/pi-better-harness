@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -12,6 +12,8 @@ import { continuationModels, startContinuationModel } from "./support/subagent-o
 import { assertOwnedProcessesGone, attestInstalledPackages, embeddedFailureKind, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun, windowsProcessSampler, writeEmbeddedDiagnostic } from "./support/installed-embedded-stages.mjs";
 
 const [pi, root, mode] = process.argv.slice(2);
+const live = mode === "live-embedded";
+const supersede = mode === "live-supersede";
 const windows = mode === "windows-embedded";
 const protectedPipe = windows && process.env.PI_EMBEDDED_PROTECTED_PIPE === "1";
 if (protectedPipe) writeEmbeddedDiagnostic("driver", "startup", "progress");
@@ -32,6 +34,8 @@ const env = { ...(windows ? process.env : { HOME: join(root, "home"), LC_ALL: "C
   PI_CODING_AGENT_DIR: agent, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   PI_TEST_EMBEDDED_LIFECYCLE: lifecyclePath,
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true",
+  npm_config_proxy: process.env.npm_config_proxy, npm_config_https_proxy: process.env.npm_config_https_proxy,
+  npm_config_noproxy: process.env.npm_config_noproxy,
   npm_config_prefer_offline: process.env.npm_config_prefer_offline ?? "true",
   npm_config_fetch_retries: process.env.npm_config_fetch_retries ?? "0",
   npm_config_fetch_timeout: process.env.npm_config_fetch_timeout ?? "8000" };
@@ -40,6 +44,7 @@ const startPi = (args, options) => windows
   : spawn(pi, args, options);
 const hosts = [];
 const posixWorkers = new Set();
+let liveSsh;
 const ownedProcesses = ownedProcessLedger();
 const processSampler = windows ? windowsProcessSampler() : undefined;
 let initialWindowsPipes;
@@ -252,18 +257,38 @@ function foreground(label, session, extraEnv = {}) {
     } else await until(`${label}: turn did not finish`, async () => !(await rpc("get_state")).isStreaming);
     return done;
   };
-  const host = { child, exit, events, find, rpc, tool, log, start };
+  let runtimeStartup;
+  async function waitForRuntimeStartup() {
+    const after = events.length;
+    await rpc("prompt", { message: "/fixture-runtime-settled" });
+    await find(event => event.type === "extension_ui_request" && event.method === "notify" &&
+      event.message === "Fixture runtime startup settled", after);
+  }
+  const host = { child, exit, events, find, rpc, tool, log, start, runtimeSettled: () => runtimeStartup ??= waitForRuntimeStartup() };
   hosts.push(host);
   return host;
 }
 
-async function doctor(host, expectedPackage, executionOwnerPid) {
+async function doctorReport(host) {
+  // RPC responsiveness precedes the asynchronous runtime startup decision.
+  await host.runtimeSettled();
   const after = host.events.length;
   await host.rpc("prompt", { message: "/harness-doctor" });
   const result = await host.find(event => event.type === "extension_ui_request" && event.method === "notify" &&
     event.message?.includes("Runtime Doctor"), after);
-  const row = result.message.split("\n").find(line => line.includes("execution.embedded (embedded-shared)"));
-  assert.ok(row, result.message);
+  return result.message.split("\n");
+}
+
+async function fixtureHandoff(host, action) {
+  const after = host.events.length;
+  await host.rpc("prompt", { message: `/fixture-handoff ${action}` });
+  await host.find(event => event.type === "extension_ui_request" && event.message === `Fixture handoff ${action}`, after);
+}
+
+async function doctor(host, expectedPackage, executionOwnerPid) {
+  const lines = await doctorReport(host);
+  const row = lines.find(line => line.includes("execution.embedded (embedded-shared)"));
+  assert.ok(row, lines.join("\n"));
   assert.match(row, new RegExp(`pid=${host.child.pid}\\b`));
   assert.match(row, /\bprotocol=2\b/);
   assert.match(row, /\bstorageSchema=4\b/);
@@ -273,7 +298,7 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
   assert.equal(row.match(/\bserverVersion=(\S+)/)?.[1], expectedVersion);
   assert.equal(row.match(/\bserverIdentity=(\S+)/)?.[1], expectedIdentity);
   if (executionOwnerPid) {
-    const owners = result.message.split("\n").find(line => line.includes("execution.embedded.owners"));
+    const owners = lines.find(line => line.includes("execution.embedded.owners"));
     assert.match(owners ?? "", new RegExp(`owners=${executionOwnerPid}/[a-f0-9-]{36}/verified`));
   }
   return row;
@@ -584,7 +609,454 @@ async function legacyResume(config, coordinatorPath) {
   }
 }
 
+async function startManagedWatch(ssh, foreign) {
+  const { installedTui, shellQuote } = await import("./support/installed-embedded-tui.mjs");
+  const terminal = installedTui(root, cwd, { ...env, ...ssh.managedEnvironment() },
+    [pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe], until);
+  const text = result => result.content.map(item => item.text).join("\n");
+  const tool = async (name, params) => {
+    const result = await terminal.tool(name, params);
+    assert.equal(result.isError, false, JSON.stringify(result));
+    return result;
+  };
+  try {
+    await terminal.ready();
+    const before = await terminal.serving();
+    assert.ok(before.instanceId && before.sessionId);
+    const opened = await tool("ssh_session", { action: "open", host: "embedded-fixture" });
+    const session = opened.details.session_id;
+    assert.ok(session);
+    assert.equal(ssh.authentications(), 1);
+    const remote = { session_id: session };
+    const done = join(root, "live-watch-release"), polls = join(root, "live-watch-polls.jsonl");
+    const payload = `const fs = require('node:fs');
+      const [polls, done] = process.argv.slice(1);
+      fs.appendFileSync(polls, JSON.stringify({ at: Date.now(), connection: process.env.SSH_CONNECTION }) + '\\n');
+      console.log(fs.existsSync(done) ? 'watch-finished' : 'watch-pending:' + '0123456789'.repeat(120));`;
+    const command = [process.execPath, "-e", payload, polls, done].map(shellQuote).join(" ");
+    const params = { name: "installed-ssh-watch", command, ssh: remote, interval_seconds: 2, timeout_seconds: 60,
+      success_when: { type: "stdout_contains", value: "watch-finished" } };
+    const started = await tool("bg_task_watch", params);
+    const { id } = started.details;
+    assert.match(id, /^bg_direct_/);
+    const rows = () => existsSync(polls) ? readFileSync(polls, "utf8").trimEnd().split("\n").filter(Boolean).map(JSON.parse) : [];
+    const status = async () => JSON.parse(text(await tool("bg_task_status", { id, verbose: true })));
+    const log = (params = {}) => tool("bg_task_log", { id, lines: 0, max_bytes: 256, ...params }).then(text);
+    const page = output => output.split("\n---\n")[0];
+    await until("Managed SSH watch did not poll twice", () => rows().length >= 2);
+    const initial = await status();
+    assert.equal(initial.status, "running");
+    assert.ok(initial.deadlineAt > initial.startedAt && initial.lastCheckedAt >= initial.startedAt);
+    const firstLog = await log();
+    const cursor = firstLog.match(/\bnextCursor=(\S+)/)?.[1];
+    assert.ok(cursor, firstLog);
+    const cursorPage = page(await log({ cursor }));
+    assert.ok(cursorPage);
+    return { close: terminal.close, async verify(plan) {
+      const switched = await until("Managed SSH owner did not switch Embedded hosts", async () => {
+        const now = await terminal.serving();
+        return now.instanceId !== before.instanceId && now;
+      });
+      assert.equal(switched.pid, before.pid);
+      assert.equal(switched.sessionId, before.sessionId);
+      assert.equal(switched.serverIdentity, artifacts.serverIdentities[plan["pi-better-server"]]);
+      const switchedAt = Date.now();
+      const denied = await foreign.tool("bg_task_watch", params);
+      assert.equal(denied.isError, true, JSON.stringify(denied));
+      assert.match(text(denied.result), /No live managed SSH connection/);
+      const deniedStop = await terminal.tool("ssh_session", { action: "disconnect", session_id: session });
+      assert.equal(deniedStop.isError, true, JSON.stringify(deniedStop));
+      assert.match(text(deniedStop), /watches still need|busy with background operations/);
+      await until("Managed watch never polled after handoff", () => rows().some(row => row.at >= switchedAt));
+      const resumed = await status();
+      for (const key of ["id", "startedAt", "deadlineAt", "intervalMs", "callbackOrigin"]) assert.deepEqual(resumed[key], initial[key]);
+      assert.ok(initial.remote.managed.executionId);
+      assert.equal(resumed.remote.managed.executionId, initial.remote.managed.executionId);
+      assert.equal(resumed.status, "running");
+      assert.ok(resumed.lastCheckedAt > initial.lastCheckedAt);
+      assert.equal(page(await log({ cursor })), cursorPage);
+      const command = await tool("remote_bash", { session_id: session, command: 'printf "%s" "$SSH_CONNECTION"' });
+      assert.equal(command.details.output.trim(), rows()[0].connection);
+      writeFileSync(done, "release");
+      await until("Managed SSH watch did not reach its success condition", async () => (await status()).status === "succeeded");
+      await tool("ssh_session", { action: "disconnect", session_id: session });
+      const observed = rows();
+      const gaps = observed.slice(1).map((row, index) => row.at - observed[index].at);
+      assert.ok(gaps.every(ms => ms >= 1900), JSON.stringify(observed));
+      assert.deepEqual([...new Set(observed.map(row => row.connection))], [command.details.output.trim()]);
+      assert.equal(ssh.authentications(), 1);
+      return { before, switched, session, id, deadlineAt: initial.deadlineAt, intervalMs: initial.intervalMs,
+        executionId: initial.remote.managed.executionId, switchedAt, postSwitchPolls: observed.filter(row => row.at >= switchedAt).length,
+        cursorRetained: true, foreignDenied: true, disconnectHeldForWatch: true, authentications: 1, polls: observed.length, gaps };
+    } };
+  } catch (error) { terminal.close(); throw error; }
+}
+
+function livePackageCommand(label, args = ["update", "--extensions", "--no-approve"]) {
+  const log = join(root, `${label}.log`);
+  const child = startPi(args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", bytes => appendFileSync(log, bytes));
+  const exit = opened(child);
+  const stop = () => {
+    try { process.kill(-child.pid, "SIGKILL"); }
+    catch (error) { if (error.code !== "ESRCH") throw error; }
+  };
+  const finish = async () => {
+    const timer = setTimeout(stop, 25000);
+    try { assert.deepEqual(await exit, { code: 0, signal: null }, log); }
+    finally { clearTimeout(timer); }
+  };
+  return { exit, stop, finish };
+}
+
+async function supersedeAcceptance() {
+  const { installedTui } = await import("./support/installed-embedded-tui.mjs");
+  installed(artifacts.candidate);
+  const terminal = installedTui(root, cwd, env, [pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe], until);
+  try {
+    await terminal.ready();
+    const original = await terminal.serving();
+    assert.equal(original.serverIdentity, artifacts.serverIdentities[artifacts.candidate["pi-better-server"]]);
+    terminal.prompt("/fixture-stage-gate");
+    await terminal.find("Staged candidate barrier was not armed", event => event.type === "fixture-stage-gate-armed");
+    setStage("review-advisory-install");
+    writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+    await livePackageCommand("embedded-update-advisory").finish();
+    installed(artifacts.next);
+    const prompt = await terminal.screen(/Allow Embedded build.*after review\?/);
+    assert.match(prompt, /no verified Supervisor review recipient/);
+    terminal.key("Enter");
+    const staged = await terminal.find("Approved candidate did not reach the switch boundary", event => event.type === "fixture-staged");
+    assert.equal(staged.serverVersion, artifacts.next["pi-better-server"]);
+    assert.deepEqual(await terminal.serving(), original);
+    report.supersede = { original, staged };
+    saveReport();
+    setStage("supersede-approved-stage");
+    writeFileSync(join(root, "latest"), artifacts.interrupted["pi-better-harness"]);
+    await livePackageCommand("embedded-update-superseding").finish();
+    installed(artifacts.interrupted);
+    writeFileSync(join(root, "release-staged-candidate"), "release");
+    const check = await terminal.find("Final verification did not complete", event => event.type === "fixture-revalidated");
+    assert.deepEqual(check, { type: "fixture-revalidated", generation: staged.generation, passed: false });
+    const staleOutcome = await terminal.find("Stale handoff did not finish", event => event.type === "fixture-handoff-result");
+    assert.equal(staleOutcome.status, "blocked");
+    assert.equal(staleOutcome.serving.instanceId, original.instanceId);
+    const final = await until("Superseding build did not begin serving", async () => {
+      const serving = await terminal.serving();
+      return serving.serverIdentity === artifacts.serverIdentities[artifacts.interrupted["pi-better-server"]] && serving;
+    });
+    assert.equal(final.pid, original.pid);
+    assert.equal(final.sessionId, original.sessionId);
+    assert.notEqual(final.generation, staged.generation);
+    report.supersede = { ...report.supersede, finalVerification: check, staleOutcome, final };
+    saveReport();
+  } finally { terminal.close(); }
+}
+
+async function historicalLegacyAcceptance() {
+  installed(artifacts.candidate);
+  const old = foreground("live-historical-legacy");
+  const { sessionFile } = await old.rpc("get_state");
+  const original = await doctor(old, artifacts.candidate);
+  setStage("historical-legacy-update");
+  writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+  await livePackageCommand("embedded-update-historical-legacy").finish();
+  installed(artifacts.next);
+  const restartRequired = await until("Historical client did not report restart-required", async () => {
+    const rows = await doctorReport(old);
+    return rows.find(line => line.includes("execution.embedded.upgrade (restart-required)"));
+  });
+  assert.equal(await doctor(old, artifacts.candidate), original);
+  assert.equal((await old.rpc("get_state")).sessionFile, sessionFile);
+  const marker = join(root, "historical-legacy.executions");
+  const originalWork = await launch(old, marker, false);
+  assert.equal(originalWork.isError, false, JSON.stringify(originalWork));
+  await until("Historical client did not serve its Background launch", () => existsSync(marker));
+  assert.equal(readFileSync(marker, "utf8"), "started\n");
+  await close(old);
+  const replacement = foreground("live-historical-restart", sessionFile);
+  const afterRestart = await doctor(replacement, artifacts.next);
+  assert.notEqual(replacement.child.pid, old.child.pid);
+  assert.equal((await replacement.rpc("get_state")).sessionFile, sessionFile);
+  report.historicalLegacy = { revision: artifacts.legacyRevision, original, restartRequired, afterRestart, sessionFile };
+  saveReport();
+}
+
+async function handoffFailureAcceptance() {
+  installed(artifacts.candidate);
+  const cases = new Map([
+    ["scope", "subscription-changed"], ["capability", "replacement-incompatible"],
+    ["stage-error", "replacement-start-failed"], ["activation-error", "activation-failed"],
+  ]);
+  const subjects = [];
+  for (const [fault, cause] of cases) {
+    const host = foreground(`handoff-${fault}`);
+    const original = await doctor(host, artifacts.candidate);
+    const after = host.events.length;
+    await host.rpc("prompt", { message: `/fixture-handoff-failure ${fault}` });
+    await host.find(event => event.method === "notify" && event.message === `Fixture failure armed: ${fault}`, after);
+    subjects.push({ host, cause, original });
+  }
+  setStage("installed-handoff-failures");
+  writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+  await livePackageCommand("embedded-update-faults").finish();
+  installed(artifacts.next);
+  const failures = await Promise.all(subjects.map(async ({ host, cause, original }) => {
+    const lines = await until(`Doctor did not report a blocked handoff for ${host.log}`, async () => {
+      const report = await doctorReport(host);
+      return report.some(line => line.includes("execution.embedded.upgrade (blocked)")) && report;
+    });
+    assert.ok(lines.some(line => line.includes(`execution.embedded.upgrade.handoff (${cause})`)), lines.join("\n"));
+    const checks = lines.filter(line => line.includes("(required-pass)") && line.includes("execution.embedded.upgrade."));
+    assert.equal(checks.length, 6, lines.join("\n"));
+    assert.doesNotMatch(lines.join("\n"), /private fixture (activation|staging) exception/);
+    assert.equal(lines.find(line => line.includes("execution.embedded (embedded-shared)")), original);
+    return { pid: host.child.pid, cause, original };
+  }));
+  report.handoffFailures = { failures };
+  saveReport();
+  setStage("installed-handoff-recovery");
+  writeFileSync(join(root, "latest"), artifacts.interrupted["pi-better-harness"]);
+  await livePackageCommand("embedded-update-recover-faults").finish();
+  installed(artifacts.interrupted);
+  report.handoffFailures.recovered = await Promise.all(subjects.map(async ({ host }) => {
+    await until(`Doctor did not report a switched handoff for ${host.log}`, async () => {
+      const lines = await doctorReport(host);
+      if (!lines.some(line => line.includes("execution.embedded.upgrade (switched)"))) return false;
+      assert.ok(lines.every(line => !line.includes("execution.embedded.upgrade.handoff")), lines.join("\n"));
+      return true;
+    });
+    return doctor(host, artifacts.interrupted);
+  }));
+  saveReport();
+}
+
+async function liveAcceptance() {
+  const active = process.env.PI_TEST_LIVE_EMBEDDED_ACTIVE;
+  installed(artifacts.candidate);
+  const a = foreground("live-A1");
+  const b = foreground("live-A2");
+  const legacy = foreground("live-legacy");
+  const windows = [a, b];
+  const sessions = await Promise.all(windows.map(host => host.rpc("get_state")));
+  const initial = await Promise.all(windows.map(host => doctor(host, artifacts.candidate)));
+  await doctor(legacy, artifacts.candidate);
+  await fixtureHandoff(legacy, "legacy");
+  report.live = { initial, sessions: sessions.map(session => session.sessionFile), pids: windows.map(host => host.child.pid) };
+  const instance = row => row.match(/\binstanceId=([a-f0-9-]{36})\b/)[1];
+  const marker = join(root, "live-original.executions");
+  const coordinator = join(agent, "embedded-shared-background-v1", "shared-background.sqlite");
+  const db = new DatabaseSync(coordinator, { readOnly: true });
+  const attempt = id => db.prepare(`SELECT a.data, a.outcome, i.writer FROM shared_subagent_attempts_v1 a
+    JOIN shared_subagent_intents_v1 i USING(owner,key) WHERE a.id=?`).get(id);
+  const executionOwner = task => {
+    const row = db.prepare("SELECT value FROM coordinator_state WHERE key=?").get(`shared-background-operation-v1:${task.operationId}`);
+    return row && JSON.parse(row.value);
+  };
+  const contents = async (host, tool, params) => {
+    const result = await host.tool(tool, params);
+    assert.equal(result.isError, false, JSON.stringify(result));
+    return result.result.content[0].text;
+  };
+  const callbacks = (event, recipient = sessions[0]) => readFileSync(recipient.sessionFile, "utf8").trimEnd().split("\n").map(JSON.parse)
+    .filter(entry => entry.details?.completionEventIds?.includes(event));
+  report.live.upgradeObserved = {};
+  const expectOutcome = (host, outcome) => until(`No ${outcome} Doctor outcome in ${host.log}`, async () => {
+    const lines = await doctorReport(host);
+    report.live.upgradeObserved[host.child.pid] = lines.filter(line => line.includes("execution.embedded.upgrade"));
+    return lines.find(line => line.includes(`execution.embedded.upgrade (${outcome})`));
+  });
+  let original, originalLog, run, originalWorker, sshConnection, watch;
+  const workerPrompt = "Live handoff worker awaiting its original response";
+  try {
+    if (process.env.PI_TEST_LIVE_EMBEDDED_SSH === "managed-watch") {
+      setStage("live-managed-ssh-watch-start");
+      const { startInstalledSsh } = await import("./support/installed-embedded-ssh.mjs");
+      liveSsh = await startInstalledSsh(root, env, until);
+      watch = await startManagedWatch(liveSsh, b);
+    } else if (process.env.PI_TEST_LIVE_EMBEDDED_SSH === "1") {
+      setStage("live-original-ssh");
+      const { startInstalledSsh } = await import("./support/installed-embedded-ssh.mjs");
+      liveSsh = await startInstalledSsh(root, env, until);
+      sshConnection = await liveSsh.connection(a, false);
+      assert.equal(liveSsh.authentications(), 1);
+    }
+    if (active) {
+      setStage("live-original-background");
+      const launchResult = await launch(a, marker, true);
+      assert.equal(launchResult.isError, false, JSON.stringify(launchResult));
+      original = launchResult.result.details;
+      assert.equal(original.executionMode, "embedded");
+      assert.equal(executionOwner(original)?.instance, instance(initial[0]));
+      await until("Original Background payload did not start", () => existsSync(marker));
+      originalLog = await contents(a, "bg_task_log", { id: original.id });
+      assert.match(originalLog, /embedded-proof/);
+      report.live.originalBackground = { id: original.id, owner: executionOwner(original), log: originalLog };
+    }
+    if (active === "all") {
+      setStage("live-original-subagent");
+      const key = createHash("sha256").update(workerPrompt).digest("hex");
+      writeFileSync(join(root, `control-${key}.json`), JSON.stringify({ releaseFromFixture: true, answer: "original worker finished once" }));
+      const launched = await a.tool("subagent_spawn", { ...workerParams, prompt: workerPrompt });
+      assert.equal(launched.isError, false, JSON.stringify(launched));
+      run = launched.result.details.runId;
+      assert.equal(launched.result.details.executionMode, "embedded");
+      await until("Original Subagent did not reach the model", () => offline.gate(workerPrompt)?.state === "waiting");
+      originalWorker = await until("Original Subagent did not bootstrap", () => {
+        const worker = JSON.parse(attempt(run).data);
+        return worker.bootstrapped && worker;
+      });
+      posixWorkers.add(originalWorker.writerPid);
+      assert.equal(JSON.parse(attempt(run).writer).instance, instance(initial[0]));
+      report.live.originalSubagent = { id: run, workerPid: originalWorker.writerPid, workerStart: originalWorker.sharedWriterStart };
+      saveReport();
+    }    await fixtureHandoff(b, "hold");
+    setStage("live-installed-update");
+    writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+    await livePackageCommand("embedded-update").finish();
+    installed(artifacts.next);
+    setStage("live-adoption");
+    const [firstSwitch, deferred, restart] = await Promise.all([
+      expectOutcome(a, "switched"), expectOutcome(b, "deferred"), expectOutcome(legacy, "restart-required"),
+    ]);
+    assert.equal(await doctor(b, artifacts.candidate), initial[1]);
+    await doctor(legacy, artifacts.candidate);
+    await fixtureHandoff(b, "release");
+    const adoption = [firstSwitch, await expectOutcome(b, "switched")];
+    await close(legacy);
+    const restarted = foreground("live-restarted");
+    const afterRestart = await doctor(restarted, artifacts.next);
+    assert.notEqual(legacy.child.pid, restarted.child.pid);
+    report.live.deferred = deferred;
+    report.live.legacy = { restart, afterRestart };
+    await close(restarted);
+    const serving = await Promise.all(windows.map(host => doctor(host, artifacts.next)));
+    for (const [index, host] of windows.entries()) {
+      const row = adoption[index];
+      const installedBuild = row.match(/\binstalledBuild=([a-f0-9]{64})\b/)?.[1];
+      assert.ok(installedBuild, row);
+      assert.equal(row.match(/\bservingBuild=([a-f0-9]{64})\b/)?.[1], installedBuild);
+      assert.equal((await host.rpc("get_state")).sessionFile, sessions[index].sessionFile);
+      assert.equal(host.events.some(event => event.type === "extension_ui_request" && event.method === "confirm"), false);
+      const lifecycle = readFileSync(lifecyclePath, "utf8").trim().split("\n").map(JSON.parse).filter(event => event.pid === host.child.pid);
+      assert.deepEqual(lifecycle.map(event => event.phase), ["extension-loaded", "start"]);
+    }
+    report.live.adoption = adoption;
+    report.live.serving = serving;
+    if (watch) {
+      setStage("live-managed-ssh-watch-continuity");
+      report.live.managedWatch = await watch.verify(artifacts.next);
+    } else if (sshConnection) {
+      setStage("live-ssh-continuity");
+      assert.equal(await liveSsh.connection(a, true), sshConnection);
+      assert.equal(liveSsh.authentications(), 1);
+      report.live.ssh = { sameConnection: true, authentications: 1 };
+    }
+    if (original) {
+      setStage("live-execution-and-delivery");
+      assert.equal(await contents(a, "bg_task_log", { id: original.id }), originalLog);
+      assert.equal(executionOwner(original)?.instance, instance(initial[0]));
+      const denied = await b.tool("bg_task_stop", { id: original.id });
+      assert.equal(denied.isError, true, JSON.stringify(denied));
+      assert.match(await contents(a, "bg_task_status", { id: original.id }), /running/);
+      const ownMarker = join(root, "live-new.executions");
+      const admitted = await launch(a, ownMarker, true);
+      assert.equal(admitted.isError, false, JSON.stringify(admitted));
+      const newTask = admitted.result.details;
+      assert.equal(executionOwner(newTask)?.instance, instance(serving[0]));
+      await until("Replacement Background payload did not start", () => existsSync(ownMarker));
+      await contents(a, "bg_task_stop", { id: original.id });
+      await contents(a, "bg_task_stop", { id: newTask.id });
+      for (const task of [original, newTask]) {
+        await until(`No completion delivered for ${task.id}`, () => callbacks(`background-terminal:${task.operationId}`).length);
+        assert.equal(callbacks(`background-terminal:${task.operationId}`).length, 1);
+        assert.equal(callbacks(`background-terminal:${task.operationId}`, sessions[1]).length, 0);
+      }
+      assert.equal(readFileSync(marker, "utf8"), "started\n");
+      assert.equal(readFileSync(ownMarker, "utf8"), "started\n");
+      report.live.backgroundAfter = { foreignStopDenied: true, originalStopped: original.id, replacementStopped: newTask.id, replacementOwner: instance(serving[0]) };
+    }
+    if (run) {
+      assert.equal(attempt(run).outcome, null);
+      assert.equal(JSON.parse(attempt(run).data).writerPid, originalWorker.writerPid);
+      const denied = await b.tool("subagent_stop", { id: run });
+      assert.equal(denied.isError, true, JSON.stringify(denied));
+      offline.release(workerPrompt);
+      await until("Original Subagent did not finish", () => attempt(run).outcome === "completed");
+      await until("Original Subagent completion was never delivered", () => callbacks(`shared-subagent:${run}`).length);
+      assert.equal(callbacks(`shared-subagent:${run}`).length, 1);
+      assert.equal(modelRequests.filter(request => request === workerPrompt).length, 1);
+      const nextPrompt = "New Subagent with the replacement host";
+      const admitted = await a.tool("subagent_spawn", { ...workerParams, prompt: nextPrompt, callback: false });
+      assert.equal(admitted.isError, false, JSON.stringify(admitted));
+      const newRun = admitted.result.details.runId;
+      await until("Replacement Subagent did not finish", () => attempt(newRun).outcome === "completed");
+      assert.equal(JSON.parse(attempt(newRun).writer).instance, instance(serving[0]));
+      report.live.subagentAfter = { original: run, originalPid: originalWorker.writerPid, foreignStopDenied: true, replacement: newRun, replacementOwner: instance(serving[0]) };
+    }
+    saveReport();
+    setStage("live-interrupted-update");
+    const hold = join(root, "hold-update-tarball");
+    const installedHarness = join(agent, "npm", "node_modules", "pi-better-harness", "package.json");
+    const lockedHarnessVersion = () => json(join(agent, "npm", "package-lock.json")).packages["node_modules/pi-better-harness"].version;
+    writeFileSync(join(root, "latest"), artifacts.interrupted["pi-better-harness"]);
+    writeFileSync(hold, "hold");
+    const interrupted = livePackageCommand("embedded-update-interrupted");
+    try {
+      await until("Interrupted Server dependency was never held", () => existsSync(join(root, "update-tarball-in-flight")));
+      await until("Interrupted Harness package never unpacked", () => {
+        try { return json(installedHarness).version === artifacts.interrupted["pi-better-harness"]; }
+        catch { return false; }
+      });
+      assert.equal(lockedHarnessVersion(), artifacts.next["pi-better-harness"]);
+      assert.equal(await doctor(a, artifacts.next), serving[0]);
+      const held = await launch(a, join(root, "live-during-interruption.executions"), false);
+      assert.equal(held.isError, false, JSON.stringify(held));
+      assert.equal(executionOwner(held.result.details)?.instance, instance(serving[0]));
+      report.live.interrupted = { unpacked: json(installedHarness).version, committed: lockedHarnessVersion(), admitted: held.result.details.id };
+    } finally {
+      interrupted.stop();
+      rmSync(hold, { force: true });
+      await interrupted.exit;
+    }
+    assert.equal((await interrupted.exit).signal, "SIGKILL");
+    setStage("live-update-retry");
+    const updateSettings = readFileSync(settings);
+    await livePackageCommand("embedded-reinstall", ["install", `npm:pi-better-harness@${artifacts.next["pi-better-harness"]}`, "--no-approve"]).finish();
+    installed(artifacts.next);
+    // An explicit pinned install changes Pi's saved source. Restore the fixture's
+    // unpinned source so the next ordinary update can discover the new version.
+    writeFileSync(settings, updateSettings);
+    for (const [index, host] of windows.entries()) assert.equal(await doctor(host, artifacts.next), serving[index]);
+    await livePackageCommand("embedded-update-retry").finish();
+    installed(artifacts.interrupted);
+    report.live.retry = await Promise.all(windows.map(host => until(`No retry adoption in ${host.log}`, async () => {
+      const lines = await doctorReport(host);
+      return lines.find(line => line.includes("execution.embedded (embedded-shared)") &&
+        line.includes(`serverVersion=${artifacts.interrupted["pi-better-server"]}`) && line.includes(`pid=${host.child.pid} `));
+    })));
+    saveReport();
+  } finally {
+    db.close();
+    try {
+      if (watch) watch.close();
+      else if (sshConnection) await liveSsh.stop(a);
+    }
+    catch (error) {
+      report.cleanupFailure ??= { stage: "SSH client shutdown", error: String(error) };
+      process.exitCode = 1;
+    }
+    for (const file of [marker, join(root, "live-new.executions")]) {
+      if (existsSync(file)) writeFileSync(`${file}.release`, "");
+    }
+  }
+}
+
 async function runAcceptance() {
+  if (live) return liveAcceptance();
+  if (supersede) return supersedeAcceptance();
+  if (mode === "live-legacy") return historicalLegacyAcceptance();
+  if (mode === "live-handoff-failures") return handoffFailureAcceptance();
   const sdk = installedPiSdk(pi);
   report.sdk = sdk;
   installed(hostedCheck === "policy" ? artifacts.next : artifacts.candidate);
@@ -725,6 +1197,9 @@ async function runAcceptance() {
   siblingSession.appendCustomEntry("fixture-subagent-sibling", {});
   // Advance the owner transcript across the anchor and let B load that branch.
   setStage("update-with-active-A");
+  // Keep this coexistence campaign's original shape. The live campaign exercises
+  // migration with both foregrounds already participating in handoff.
+  await fixtureHandoff(a, "legacy");
   if (!windows) {
     const beforeUpdate = await a.tool("bg_task_status", { id });
     assert.equal(beforeUpdate.isError, false, JSON.stringify(beforeUpdate));
@@ -1377,6 +1852,11 @@ async function cleanup() {
   await offline.close();
   report.exits = await Promise.all(hosts.map(host => host.exit));
   clearTimeout(timer);
+  try { await liveSsh?.close(); }
+  catch (error) {
+    report.cleanupFailure ??= { stage: "loopback SSH shutdown", error: String(error) };
+    process.exitCode = 1;
+  }
   if (windows && report.firstFailure && report.stage === "startup" && report.exits[0]) {
     writeSync(2, JSON.stringify({ check: "installed-embedded-startup", event: "exit", host: "embedded-A",
       pid: hosts[0].child.pid, code: report.exits[0].code, signal: report.exits[0].signal,
