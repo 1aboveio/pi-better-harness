@@ -25,6 +25,18 @@ export function prepareEnrolledPath(path: string): void {
 export const SHARED_BACKGROUND_DIRECTORY = "embedded-shared-background-v1";
 export const SHARED_BACKGROUND_DATABASE = "shared-background.sqlite";
 
+/** Only called while initializing the SQLite schema under its writer lock. */
+export function freshSharedObservationNamespace(path: string): boolean {
+    const databaseFiles = ["", "-wal", "-shm", "-journal"].map(suffix => basename(path) + suffix);
+    const directory = opendirSync(dirname(path));
+    try {
+        for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+            if (!databaseFiles.includes(entry.name)) return false;
+        }
+        return true;
+    } finally { directory.closeSync(); }
+}
+
 export function assertSharedBackgroundSupervisorState(path: string, initializing: boolean): void {
     const supervisor = join(dirname(path), "supervisor");
     const stat = lstatSync(supervisor, { throwIfNoEntry: false });

@@ -87,7 +87,10 @@ export class SharedSubagentLaunchJournal {
     private slotCheck?: StatementLike;
     private inspectionCheck?: StatementLike;
     private inspectionRevisionCheck?: StatementLike;
-    constructor(context: StoreContext, alive: () => void) {
+    private readonly legacyInspectionAllowed: () => boolean;
+
+    constructor(context: StoreContext, alive: () => void, legacyInspectionAllowed: () => boolean) {
+        this.legacyInspectionAllowed = legacyInspectionAllowed;
         this.context = context;
         this.alive = alive;
     }
@@ -332,7 +335,7 @@ export class SharedSubagentLaunchJournal {
     }
     claimInspection(verify: () => void) {
         return this.transaction(() => {
-            if (!this.inspectionDue()) return;
+            if (!this.legacyInspectionAllowed() || !this.inspectionDue()) return;
             verify();
             const token = randomBytes(24).toString("hex");
             this.deferInspection(token);

@@ -298,8 +298,13 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
   assert.equal(row.match(/\bserverVersion=(\S+)/)?.[1], expectedVersion);
   assert.equal(row.match(/\bserverIdentity=(\S+)/)?.[1], expectedIdentity);
   if (!artifacts.legacyRevision || expectedPackage !== artifacts.candidate) {
-    const observation = lines.find(line => line.includes("execution.embedded.observation-background"));
-    assert.match(observation ?? "", /\(compatible\).*cannot verify and exclude unfenced writers/);
+    const expected = artifacts.legacyRevision
+      ? /\(compatible\).*Shared scheduling is deferred.*Compatible supervision continues/
+      : /\((holder|standby)\)/;
+    for (const source of ["background", "subagents"]) {
+      const observation = lines.find(line => line.includes(`execution.embedded.observation-${source}`));
+      assert.match(observation ?? "", expected, lines.join("\n"));
+    }
   }
   if (executionOwnerPid) {
     const owners = lines.find(line => line.includes("execution.embedded.owners"));

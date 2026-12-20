@@ -7,6 +7,8 @@ import { SCHEMA_VERSION } from "./types.mjs";
 export const COORDINATION_PROTOCOL = 2;
 export const OPERATION_RECORD_VERSION = 1;
 export const OPERATION_REVISIONS = "operation-revisions-v1";
+export const SHARED_OBSERVATION_ADMISSION = "shared-observation-writer-admission-v1";
+export const OBSERVATION_SHARED_LAYOUT = "2";
 export const ENROLLED_SCHEMA = 5;
 export const CONTRACTED_SCHEMA = 6;
 const LAYOUT = "coordination_layout";
@@ -33,20 +35,24 @@ export function verifyCoordination(ctx, protocol, sharedBackground) {
     const row = getRow(ctx, `SELECT value AS schema,
         (SELECT value FROM schema_meta WHERE key=?) AS layout,
         (SELECT value FROM schema_meta WHERE key=?) AS floor,
-        (SELECT value FROM schema_meta WHERE key=?) AS record_version
-        FROM schema_meta WHERE key='schema_version'${sharedBackground
-        ? " AND EXISTS (SELECT 1 FROM schema_meta WHERE key='shared_background_layout' AND value='1')" : ""}`, LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION);
+        (SELECT value FROM schema_meta WHERE key=?) AS record_version${sharedBackground
+        ? ", (SELECT value FROM schema_meta WHERE key='shared_background_layout') AS shared_layout" : ""}
+        FROM schema_meta WHERE key='schema_version'`, LAYOUT, PROTOCOL_FLOOR, RECORD_VERSION);
     const schema = Number(row?.schema);
     const floor = schema === CONTRACTED_SCHEMA ? 2 : 1;
     if (![SCHEMA_VERSION, ENROLLED_SCHEMA, CONTRACTED_SCHEMA].includes(schema) || row?.schema !== String(schema)
         || row.layout !== (schema === CONTRACTED_SCHEMA ? "2" : "1")
-        || row.floor !== String(floor) || row.record_version !== String(OPERATION_RECORD_VERSION)) {
+        || row.floor !== String(floor) || row.record_version !== String(OPERATION_RECORD_VERSION)
+        || (sharedBackground && (schema !== SCHEMA_VERSION || (row.shared_layout !== "1" && row.shared_layout !== OBSERVATION_SHARED_LAYOUT)))) {
         throw new StoreError("coordination-compatibility", "Unknown or missing coordinator layout, protocol floor or operation record version. Reopen with a compatible build. Records are left in place.");
     }
     if (protocol < floor) {
         throw new StoreError("coordination-compatibility", `Coordination protocol ${protocol} is below this store's minimum ${floor}. Start a compatible build.`);
     }
-    return { storageSchema: schema, minimumProtocol: floor, protocol, operationRecordVersion: OPERATION_RECORD_VERSION, capabilities: [OPERATION_REVISIONS] };
+    const capabilities = [OPERATION_REVISIONS];
+    if (sharedBackground && row.shared_layout === OBSERVATION_SHARED_LAYOUT)
+        capabilities.push(SHARED_OBSERVATION_ADMISSION);
+    return { storageSchema: schema, minimumProtocol: floor, protocol, operationRecordVersion: OPERATION_RECORD_VERSION, capabilities };
 }
 export function revisionTable(schema) {
     return schema === CONTRACTED_SCHEMA ? "operation_record_revisions" : "operation_record_revisions_v1";

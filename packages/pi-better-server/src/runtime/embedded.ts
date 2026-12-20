@@ -30,7 +30,7 @@ import { supervisorReviewControl } from "./supervisor-review-control.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { BACKGROUND_LIST_PROJECTION_CAPABILITY, sharedBackgroundRead } from "./shared-background-read.ts";
 import { prepareDarwinSourceWatch } from "./source-watch.ts";
-import { sharedObservationRuntime, type ObservationCoverageProvider } from "./shared-observation.ts";
+import { embeddedObservationCoverage, sharedObservationRuntime, type ObservationCoverageProvider } from "./shared-observation.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -67,7 +67,9 @@ type SharedEmbeddedOptions = {
   onStage?: (stage: SharedBackgroundStage) => void;
   currentSupervisorReview?: CurrentSupervisorReview;
   generationLease?: number;
-  /** Build identity verified by the caller's retained-generation boundary. */
+  /** Only set by installed startup after verifying and retaining the selected generation. */
+  installedObservationBuildId?: string;
+  /** Build identity for callers supplying their own private writer coverage. */
   observationBuildId?: string;
   /** Private writer-admission proof, covering both existing and newly admitted writers of the source. */
   observationCoverage?: ObservationCoverageProvider;
@@ -110,7 +112,7 @@ async function openSharedEmbedded(agentDirectory: string, options: SharedEmbedde
   for (;;) {
     shared.verify();
     let lease: ReturnType<typeof acquireMutationStore>;
-    try { lease = acquireMutationStore(shared.root, true); }
+    try { lease = acquireMutationStore(shared.root, true, !staged && options.installedObservationBuildId ? true : undefined); }
     catch (error) {
       if (!startupBusy(error) || performance.now() >= deadline) throw error;
       await delay(20);
@@ -133,15 +135,18 @@ async function openSharedEmbedded(agentDirectory: string, options: SharedEmbedde
       sharedSubagentRefusal = String(error);
     }
     prepareDarwinSourceWatch();
+    const buildId = options.installedObservationBuildId ?? options.observationBuildId;
+    const admission = embeddedObservationCoverage(lease.store, instance, buildId, subagents !== undefined);
+    const coverage = admission.required || options.installedObservationBuildId ? admission.coverage : options.observationCoverage;
     return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease,
-      subagents, options.ordinarySubagents, sharedSubagentRefusal, staged, options.observationBuildId, options.observationCoverage);
+      subagents, options.ordinarySubagents, sharedSubagentRefusal, staged, buildId, coverage, admission.required);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
   lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number,
   subagents?: ReturnType<typeof prepareSharedSubagentLaunch>, ordinarySubagents = false, sharedSubagentRefusal?: string,
-  staged = false, observationBuildId?: string, observationCoverage?: ObservationCoverageProvider) {
+  staged = false, observationBuildId?: string, observationCoverage?: ObservationCoverageProvider, observationRequired = false) {
   const ports: Map<string, ResultPort> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (!staged && ports.has(root)) {
     if (subagents) void subagents.close().finally(lease.release);
@@ -264,7 +269,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let idleChecks = 0;
   const backgroundRequests = shared && lease.store.backgroundRequests();
   function discoverSharedBackground() {
-    return phase === "serving" && !stopping && (!observationCoverage || !observation?.participates("background"));
+    return phase === "serving" && !stopping && !observationRequired && (!observationCoverage || !observation?.participates("background"));
   }
   const recover = () => {
     if (!shared || stopping || phase === "staged") return;
@@ -286,7 +291,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       }
       idleChecks = idle ? (idleChecks + 1) % 5 : 0;
       if (phase === "serving") {
-        try { if (subagents && !observation?.participates("subagents")) subagents.inspectShared(); }
+        try { if (subagents && !observationRequired && !observation?.participates("subagents")) subagents.inspectShared(); }
         finally { subagents?.pollRecipient(); }
       }
       recoveryFailure = undefined;
