@@ -38,7 +38,8 @@ import { readSupervisionDecision } from "./supervision-decision.mjs";
 import { loadConfig, normalizeConcurrencyCap } from "./config.ts";
 
 type SharedLaunch = { journal: SharedSubagentLaunchJournal; owner: SharedSubagentOwner; path: string; agentDir?: string;
-    verify(): void; generationLease?: number; sdkMain?: string; ordinary?: boolean };
+    verify(): void; generationLease?: number; sdkMain?: string; ordinary?: boolean;
+    wakeRecipient?(scope?: { workspace: string; sessionId: string }): void };
 
 export type SupervisionRequest = {
     subject: { workspace: string; sessionId: string; branchId: string };
@@ -883,11 +884,15 @@ export class ManagedSubagentHost {
             const shared = this.shared!;
             shared.verify();
             const meta = readMeta(id);
-            const attempt = shared.journal.lookup(id)?.attempt;
+            const row = shared.journal.lookup(id);
+            const attempt = row?.attempt;
             if (meta && attempt && meta.sessionId === attempt.sessionId && meta.management?.instance === shared.owner.instance
                 && ["completed", "failed", "killed", "lost"].includes(meta.status)) {
-                shared.journal.settle(id, shared.owner, meta.status,
-                    shared.ordinary && meta.purpose !== "supervision" && meta.callback !== false ? meta.name ?? id : undefined);
+                const label = shared.ordinary && meta.purpose !== "supervision" && meta.callback !== false ? meta.name ?? id : undefined;
+                if (shared.journal.settle(id, shared.owner, meta.status, label) && label !== undefined) {
+                    const origin = (attempt.launchAuthority as { owner?: { workspace: string; sessionId: string; branchId: string } } | undefined)?.owner;
+                    shared.wakeRecipient?.(origin && sharedSubagentOwnerKey(origin) === row?.owner ? origin : undefined);
+                }
             }
         } catch (error) {
             if ((error as { code?: string }).code === "store-busy") {

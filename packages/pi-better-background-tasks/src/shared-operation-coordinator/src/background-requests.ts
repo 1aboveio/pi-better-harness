@@ -1,6 +1,6 @@
 // Generated from packages/operation-coordinator/src/background-requests.ts. Do not edit directly.
 import { createHash } from 'node:crypto';
-import type { StoreContext } from './sqlite.ts';
+import type { StatementLike, StoreContext } from './sqlite.ts';
 export interface BackgroundRequest {
     owner: string;
     key: string;
@@ -28,6 +28,8 @@ const sameWriter = (a: BackgroundRequest['writerFence'], b: BackgroundRequest['w
     !!a && !!b && a.instance === b.instance && a.pid === b.pid && a.start === b.start;
 
 export class BackgroundRequests {
+    private pendingCheck?: StatementLike;
+    private recoveryCheck?: StatementLike;
     private context: StoreContext;
     private alive: () => void;
     constructor(context: StoreContext, alive: () => void) {
@@ -140,9 +142,18 @@ export class BackgroundRequests {
             operations: record.operations.map(({ operationId, taskId }) => ({ operationId, taskId })),
             recovery: 'drain-accepted-background-request-until-journal-return-or-authoritative-handoff' }));
     }
+    /** A read-only eligibility probe on the open connection, including pre-handoff grants. */
+    hasSharedRecoveryWork(): boolean {
+        this.alive();
+        const check = this.recoveryCheck ??= this.context.db.prepare(`SELECT 1 WHERE
+            EXISTS (SELECT 1 FROM operations INDEXED BY operations_phase WHERE phase='running')
+            OR EXISTS (SELECT 1 FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate})`);
+        return Boolean(check.get());
+    }
     hasPending(): boolean {
         this.alive();
-        return Boolean(this.context.db.prepare(`SELECT 1 FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} LIMIT 1`).get());
+        const check = this.pendingCheck ??= this.context.db.prepare(`SELECT 1 FROM coordinator_state INDEXED BY background_requests_pending WHERE ${pendingPredicate} LIMIT 1`);
+        return Boolean(check.get());
     }
     pending(limit = 128): BackgroundRequest[] {
         this.alive();

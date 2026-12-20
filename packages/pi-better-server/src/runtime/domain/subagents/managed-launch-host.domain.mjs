@@ -970,10 +970,15 @@ export class ManagedSubagentHost {
             const shared = this.shared;
             shared.verify();
             const meta = readMeta(id);
-            const attempt = shared.journal.lookup(id)?.attempt;
+            const row = shared.journal.lookup(id);
+            const attempt = row?.attempt;
             if (meta && attempt && meta.sessionId === attempt.sessionId && meta.management?.instance === shared.owner.instance
                 && ["completed", "failed", "killed", "lost"].includes(meta.status)) {
-                shared.journal.settle(id, shared.owner, meta.status, shared.ordinary && meta.purpose !== "supervision" && meta.callback !== false ? meta.name ?? id : undefined);
+                const label = shared.ordinary && meta.purpose !== "supervision" && meta.callback !== false ? meta.name ?? id : undefined;
+                if (shared.journal.settle(id, shared.owner, meta.status, label) && label !== undefined) {
+                    const origin = attempt.launchAuthority?.owner;
+                    shared.wakeRecipient?.(origin && sharedSubagentOwnerKey(origin) === row?.owner ? origin : undefined);
+                }
             }
         }
         catch (error) {
