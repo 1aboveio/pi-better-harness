@@ -296,7 +296,7 @@ export class BackgroundObservation {
       let identity;
       try { const info = statSync(path, { bigint: true }); identity = `${info.dev}:${info.ino}`; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-      if (identity !== this.identity) { this.repairAfter = ""; this.repairComplete = false; this.scopeVersions.clear(); this.terminalProjections.clear(); this.recentRevision = undefined; this.recent = []; for (const [key, entry] of this.legacy) { saveScope(key, entry); entry.pendingRevision = undefined; entry.recentRevision = undefined; entry.recent = []; entry.recentDeadline = undefined; } this.history?.invalidate(); this.ownDb?.close(); this.ownDb = undefined; this.identity = identity; }
+      if (identity !== this.identity) { this.repairAfter = ""; this.repairComplete = false; this.scopeVersions.clear(); this.terminalProjections.clear(); this.taskOperations.clear(); this.recentRevision = undefined; this.recent = []; for (const [key, entry] of this.legacy) { saveScope(key, entry); entry.pendingRevision = undefined; entry.recentRevision = undefined; entry.recent = []; entry.recentDeadline = undefined; } this.history?.invalidate(); this.ownDb?.close(); this.ownDb = undefined; this.identity = identity; }
       if (!identity && this.knownCoordinator) throw new Error("Coordinator source disappeared; retaining the previous observation");
       if (identity) {
         if (this.readConnection) {
@@ -328,8 +328,10 @@ export class BackgroundObservation {
         for (const [scope, seq] of batch) if (scope !== "*") {
           const [session, workspace, operationId] = JSON.parse(scope);
           const key = JSON.stringify([workspace, session]);
-          if (!owners || owners.keys.has(key) || this.terminalProjections.has(operationId)) this.dirtyOperations.add(operationId);
-          this.scopeVersions.set(key, Number(seq));
+          if (!owners || owners.keys.has(key) || this.terminalProjections.has(operationId)) {
+            this.dirtyOperations.add(operationId);
+            this.scopeVersions.set(key, Number(seq));
+          }
           this.metrics.journalEntities++;
         }
         if (batch.has("*")) { this.repairComplete = false; this.repairAfter = ""; this.terminalProjections.clear(); this.recentRevision = undefined; for (const [key, entry] of this.legacy) { saveScope(key, entry); entry.recentRevision = undefined; entry.pendingRevision = undefined; } this.history?.invalidate(); }
@@ -356,7 +358,7 @@ export class BackgroundObservation {
       }
       const inventory = demandChanged || checkRunning || pollLegacy || !this.hasInputVersions || this.status !== "ready" || batch?.has("*") || identity !== previousIdentity;
       const operations = inventory && this.db
-        ? this.db.prepare("SELECT * FROM operations WHERE phase = 'running' AND observer_kind = 'local-supervisor'" + (owners?.sql ?? "")).all(...(owners?.args ?? []))
+        ? this.db.prepare(`SELECT * FROM operations${owners ? " INDEXED BY operations_owner" : ""} WHERE phase = 'running' AND observer_kind = 'local-supervisor'` + (owners?.sql ?? "")).all(...(owners?.args ?? []))
         : [...this.changedOperations.values()].filter(op => op?.phase === "running" && op.observer_kind === "local-supervisor");
       this.metrics.activeRows += operations.length;
       // Active snapshots retain a bounded recent window. Complete history is
@@ -836,6 +838,7 @@ export class BackgroundObservation {
       if (scope.backgroundHistory) this.historySubscriptions--;
       if (this.scoped && !this.legacy.get(key)!.references) {
         this.legacy.delete(key);
+        this.retainedParentKeys = undefined;
         this.scopeDirty = true;
         this.schedule();
       }

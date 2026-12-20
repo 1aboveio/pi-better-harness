@@ -51,10 +51,26 @@ test("independent scoped read workers do no foreign task work on journal, file a
     assert.equal(visible?.terminalOutcome, "succeeded");
     assert.equal(visible?.name, "updated task");
     for (const { model, scope } of models.slice(1)) assert.deepEqual(model.snapshot(scope).rows, []);
+    const beforeRepair = metrics();
+    writeFileSync(sidecar + ".tmp", JSON.stringify({ name: "repair without journal" }));
+    renameSync(sidecar + ".tmp", sidecar);
+    for (const { model } of models) await model.reconcile();
+    assertForeignIdle(beforeRepair);
+    assert.equal(models[0]!.model.snapshot(models[0]!.scope).rows[0]?.meta.name, "repair without journal");
     // A new demand must independently catch up even after discarded foreign hints.
     const third = models[2]!;
     assert.equal(third.model.snapshot({ ...third.scope, sessionId: owner.sessionId }).rows[0]?.meta.terminalOutcome, "succeeded");
     assert.equal(third.model.snapshot({ ...third.scope, backgroundAll: true }).rows[0]?.meta.id, taskId);
+    await models[0]!.model.reconcile();
+    releases[0]!();
+    await models[0]!.model.reconcile();
+    const released = metrics()[0]!;
+    const nextId = "bgs_00000000000000000002";
+    store.registerOperation({ operationId: "next", taskId: nextId, launchToken: "next", owner, observer: { kind: "local-supervisor", version: "1" } });
+    await models[0]!.model.reconcile();
+    assert.equal(metrics()[0]!.exactOperationQueries, released.exactOperationQueries);
+    assert.equal(metrics()[0]!.inputStats, released.inputStats);
+    assert.ok(models[0]!.model.snapshot(models[0]!.scope).rows.some(row => row.meta.id === nextId), "an explicit new read restores running inventory");
   } finally {
     releases.forEach(release => release());
     await Promise.all(models.map(({ model }) => model.close()));

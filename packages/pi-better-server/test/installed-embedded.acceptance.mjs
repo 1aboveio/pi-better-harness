@@ -856,6 +856,8 @@ async function liveAcceptance() {
   const marker = join(root, "live-original.executions");
   const coordinator = join(agent, "embedded-shared-background-v1", "shared-background.sqlite");
   const db = new DatabaseSync(coordinator, { readOnly: true });
+  const observedLease = () => db.prepare("SELECT host_id,token,updated_at FROM discovery_claims WHERE scope='embedded-shared-observation-v1'").get();
+  const initialLease = active === "all" ? await until("live observation lease", observedLease) : undefined;
   const attempt = id => db.prepare(`SELECT a.data, a.outcome, i.writer FROM shared_subagent_attempts_v1 a
     JOIN shared_subagent_intents_v1 i USING(owner,key) WHERE a.id=?`).get(id);
   const executionOwner = task => {
@@ -919,17 +921,56 @@ async function liveAcceptance() {
       assert.equal(JSON.parse(attempt(run).writer).instance, instance(initial[0]));
       report.live.originalSubagent = { id: run, workerPid: originalWorker.writerPid, workerStart: originalWorker.sharedWriterStart };
       saveReport();
-    }    await fixtureHandoff(b, "hold");
+    }
+    await fixtureHandoff(b, "hold");
+    if (initialLease) {
+      const after = a.events.length;
+      await a.rpc("prompt", { message: "/fixture-observation-stage" });
+      await a.find(event => event.type === "extension_ui_request" && event.message === "Fixture observation stage armed", after);
+    }
     setStage("live-installed-update");
     writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
     await livePackageCommand("embedded-update").finish();
     installed(artifacts.next);
+    if (initialLease) {
+      const stage = await until("actual staged observation host", () => existsSync(join(root, "observation-staged.json")) && json(join(root, "observation-staged.json")));
+      assert.equal(stage.phase, "staged");
+      assert.deepEqual(stage.activity, {});
+      assert.notEqual(stage.staged, observedLease().host_id);
+      const beforeRenewal = observedLease();
+      const renewed = await until("serving lease renewed while candidate staged", () => {
+        const row = observedLease();
+        return row?.updated_at > beforeRenewal.updated_at && row;
+      });
+      assert.equal(renewed.host_id, beforeRenewal.host_id);
+      assert.equal(renewed.token, beforeRenewal.token);
+      assert.equal(db.prepare("SELECT terminal_revision FROM operations WHERE operation_id=?").get(original.operationId).terminal_revision, 0);
+      assert.equal(attempt(run).outcome, null);
+      assert.ok(existsSync(join(agent, "runtime-generations-wave0", initial[0].match(/\bretainedGeneration=(\S+)/)[1])));
+      report.live.observationStage = { stage, beforeRenewal, renewed };
+      writeFileSync(join(root, "release-observation-stage"), "");
+      saveReport();
+    }
     setStage("live-adoption");
     const [firstSwitch, deferred, restart] = await Promise.all([
       expectOutcome(a, "switched"), expectOutcome(b, "deferred"), expectOutcome(legacy, "restart-required"),
     ]);
     assert.equal(await doctor(b, artifacts.candidate), initial[1]);
     await doctor(legacy, artifacts.candidate);
+    if (initialLease) {
+      const switched = await doctor(a, artifacts.next);
+      const allowed = new Set([instance(switched), instance(initial[1]), instance(await doctor(legacy, artifacts.candidate))]);
+      const lease = await until("serving observation after switch while peer defers", () => {
+        const row = observedLease();
+        return row && allowed.has(row.host_id) && row;
+      });
+      const scheduled = JSON.parse(db.prepare("SELECT value FROM coordinator_state WHERE key='embedded-shared-observation-v1:scheduling'").get().value);
+      assert.deepEqual([...scheduled.sources].sort(), ["background", "subagents"]);
+      assert.ok(existsSync(retainedGeneration(initial[0], artifacts.candidate)));
+      assert.ok(existsSync(retainedGeneration(switched, artifacts.next)));
+      report.live.observationSwitch = { lease, scheduled, switched, deferred };
+      saveReport();
+    }
     await fixtureHandoff(b, "release");
     const adoption = [firstSwitch, await expectOutcome(b, "switched")];
     await close(legacy);
@@ -1046,6 +1087,7 @@ async function liveAcceptance() {
     })));
     saveReport();
   } finally {
+    if (initialLease) writeFileSync(join(root, "release-observation-stage"), "");
     db.close();
     try {
       if (watch) watch.close();
@@ -1091,6 +1133,7 @@ async function runObservationAcceptance(coordinatorPath) {
     const scope = "embedded-shared-observation-v1";
     const lease = () => db.prepare("SELECT host_id,token,updated_at FROM discovery_claims WHERE scope=?").get(scope);
     const before = await until("first installed observation lease", lease);
+    await fixtureHandoff(a, "hold");
     const operation = id => db.prepare("SELECT terminal_revision,terminal_outcome,terminal_event_id,owner_session_id FROM operations WHERE operation_id=?").get(id);
     const receipt = id => db.prepare("SELECT json_extract(value,'$.state') AS state FROM coordinator_state WHERE key=?").get(`shared-background-callback-v1:${id}`)?.state;
     writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
@@ -1105,6 +1148,11 @@ async function runObservationAcceptance(coordinatorPath) {
     const bDoctor = await doctor(b, artifacts.next);
     const generationB = retainedGeneration(bDoctor, artifacts.next);
     assert.notEqual(generationA, generationB);
+    const afterTools = b.events.length;
+    await b.rpc("prompt", { message: "/fixture-wait-tools" });
+    const waitTools = await b.find(event => event.type === "extension_ui_request" && event.message?.startsWith("Fixture wait tools "), afterTools);
+    assert.deepEqual(JSON.parse(waitTools.message.slice("Fixture wait tools ".length)), []);
+    report.waitRegistration = { backend: "embedded", registered: [] };
     assert.equal(lease().host_id, before.host_id);
     const live = await launch(b, marker("control"), true);
     assert.equal(live.isError, false, JSON.stringify(live));
@@ -1326,6 +1374,8 @@ async function runObservationBudget(coordinatorPath) {
         assert.deepEqual(idle[index].wake, before[index].wake);
         assert.equal(work[index].notifications, 0);
         assert.equal(work[index].redraws, 0);
+        assert.equal(work[index].exactOperationQueries, 0);
+        assert.equal(work[index].inputStats, 0);
         assert.equal(idleWork[index].notifications, 0);
         assert.equal(idleWork[index].redraws, 0);
       }
