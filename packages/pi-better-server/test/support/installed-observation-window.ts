@@ -1,11 +1,28 @@
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Runs alongside the ordinary installed extensions in a private TUI. The
 // extra subscription uses the same native connection and scope as Navigator.
 export default function (pi: ExtensionAPI) {
   const directory = process.env.PI_TEST_OBSERVATION_TRACE!;
+  const navigator = () => (globalThis as any)[Symbol.for("pi-better-harness.navigator.state")];
+  pi.on("tool_result", event => {
+    if (event.toolCallId.startsWith("observation-remount-")) {
+      appendFileSync(join(directory, "remount-tools.jsonl"), JSON.stringify(event) + "\n");
+    }
+  });
+  pi.registerCommand("fixture-observation-task-rail", {
+    description: "Remove the decorative tool-style control from the fixture task rail",
+    async handler() { navigator().toolStyle = undefined; },
+  });
+  pi.registerCommand("fixture-observation-hidden-append", {
+    description: "Append an entry while the fixture task rail is hidden",
+    async handler() {
+      pi.appendEntry("observation-hidden-append", {});
+      writeFileSync(join(directory, "hidden-append"), "done");
+    },
+  });
   let stop: (() => void) | undefined;
   pi.on("session_start", (_event, ctx) => {
     const globals = globalThis as any;
@@ -13,8 +30,8 @@ export default function (pi: ExtensionAPI) {
     const sessionId = ctx.sessionManager.getSessionId();
     const profile = () => globals[Symbol.for("pi-better-harness.foreground-profile.v1")]?.get(agent);
     const window = () => globals[Symbol.for("pi-better-harness:embedded-preflight-windows-v1")]?.get(agent);
-    const navigator = () => globals[Symbol.for("pi-better-harness.navigator.state")];
     let client: any, notifications = 0, redraws = 0, sequence = "", running = false;
+    let renderMounts = 0;
     let render: (() => void) | undefined, wrapped: (() => void) | undefined;
     const publish = (name: string, value: unknown) => {
       const path = join(directory, name);
@@ -34,6 +51,7 @@ export default function (pi: ExtensionAPI) {
         }
         if (state.mainListRequestRender !== wrapped) {
           render = state.mainListRequestRender;
+          if (render) renderMounts++;
           wrapped = render && (() => { redraws++; render!(); });
           state.mainListRequestRender = wrapped;
         }
@@ -51,6 +69,8 @@ export default function (pi: ExtensionAPI) {
         const metrics = await host.client.request("runtime_get_metrics");
         publish(`sample-${next}.json`, { pid: process.pid, sessionId, notifications, redraws,
           renderHookActive: typeof wrapped === "function" && state.mainListRequestRender === wrapped,
+          renderMounts, mounted: state.mainListWidgetInstalled === true,
+          observesMutations: Object.hasOwn(ctx.sessionManager, "appendCustomEntry"),
           upgradeChecks: preflight.metrics().reconciliations, rows: state.mainListRows ?? [],
           snapshot: client.snapshot, metrics });
         sequence = next;

@@ -1317,17 +1317,20 @@ async function runObservationBudget(coordinatorPath) {
         return existsSync(path) && json(path);
       }, 35000);
     }
-    const screen = () => tmux("capture-pane", "-p", "-t", windows[0].name);
-    const readings = async stage => {
-      for (const window of windows) writeFileSync(join(window.directory, "sample"), stage);
-      return Promise.all(windows.map(window => until(`${window.name} ${stage}`, () => {
+    const screen = (window = windows[0]) => tmux("capture-pane", "-p", "-t", window.name);
+    const prompt = text => {
+      tmux("send-keys", "-t", windows[0].name, "-l", text);
+      tmux("send-keys", "-t", windows[0].name, "Enter");
+    };
+    const readings = async (stage, participants = windows) => {
+      for (const window of participants) writeFileSync(join(window.directory, "sample"), stage);
+      return Promise.all(participants.map(window => until(`${window.name} ${stage}`, () => {
         const failure = join(window.directory, "failure.json");
         if (existsSync(failure)) throw new Error(readFileSync(failure, "utf8"));
         const path = join(window.directory, `sample-${stage}.json`);
         if (!existsSync(path)) return;
         const value = json(path);
         assert.equal(value.snapshot.status, "ready");
-        assert.equal(value.renderHookActive, true, `${window.name}: Navigator redraw observer must be active`);
         assert.equal(value.sessionId, window.ready.sessionId);
         assert.equal(value.pid, window.ready.pid);
         const trace = readFileSync(join(window.directory, "trace.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse);
@@ -1378,6 +1381,9 @@ async function runObservationBudget(coordinatorPath) {
       assert.ok(changed[0].redraws > before[0].redraws);
       await delay(1200);
       const idle = await readings("idle");
+      for (const sample of [...before, ...changed, ...idle]) {
+        assert.equal(sample.renderHookActive, true, `Navigator redraw observer missing for ${sample.sessionId}`);
+      }
       const work = changed.map((sample, index) => delta(before[index], sample));
       const idleWork = idle.map((sample, index) => delta(changed[index], sample));
       const sum = rows => Object.fromEntries(Object.keys(rows[0]).map(key => [key, rows.reduce((total, row) => total + row[key], 0)]));
@@ -1400,6 +1406,62 @@ async function runObservationBudget(coordinatorPath) {
       }
       assert.equal(evidence.totals.upgradeChecks, 0);
       assert.equal(readFileSync(marker, "utf8"), "started\n");
+      if (count === 1) {
+        const [target, foreign] = windows;
+        const toolResult = async (action, name, params) => {
+          const key = `observation-remount-${action}`;
+          prompt(`background fixture ${JSON.stringify({ name, params, key })}`);
+          const path = join(target.directory, "remount-tools.jsonl");
+          const result = await until(`Navigator ${action} tool result`, () => existsSync(path) &&
+            readFileSync(path, "utf8").trim().split("\n").map(JSON.parse).find(row => row.toolCallId === key));
+          assert.equal(result.isError, false, JSON.stringify(result));
+          return result;
+        };
+        const rowVisible = (pane, name, state) => pane.split("\n").some(line => line.includes(name) && state.test(line));
+        assert.equal(idle[0].mounted, true);
+        assert.equal(idle[0].observesMutations, true);
+        prompt("/fixture-observation-task-rail");
+        await until("target task rail hidden after terminal retention expires", () => !rowVisible(screen(), label, /completed|succeeded/), 40000);
+        const [hidden] = await readings("hidden", [target]);
+        assert.equal(hidden.mounted, false);
+        assert.equal(hidden.renderHookActive, false);
+        assert.equal(hidden.observesMutations, false);
+        prompt("/fixture-observation-hidden-append");
+        await until("session appended while the task rail was hidden", () => existsSync(join(target.directory, "hidden-append")));
+        const [appended, foreignBefore] = await readings("hidden-append");
+        assert.equal(appended.mounted, false);
+        assert.equal(appended.observesMutations, false);
+        assert.equal(appended.redraws, hidden.redraws);
+
+        const remountLabel = "eligible-remount-task";
+        const remountedTool = await toolResult("spawn", "bg_task_spawn", { name: remountLabel, shell: false, callback: false,
+          timeout_seconds: 25, argv: [process.execPath, "-e", "setTimeout(() => console.log('remount finished'), 12_000)"] });
+        const remountId = remountedTool.details.id;
+        assert.ok(remountId);
+        const pane = await until("first eligible result remounted target Navigator", () => {
+          const value = screen();
+          return rowVisible(value, remountLabel, /running/) && value;
+        });
+        const [remounted, foreignAfter] = await readings("remounted");
+        const foreignPane = screen(foreign);
+        assert.equal(remounted.snapshot.rows.find(row => row.meta.id === remountId)?.meta.status, "running");
+        assert.equal(remounted.mounted, true);
+        assert.equal(remounted.renderHookActive, true);
+        assert.equal(remounted.observesMutations, true);
+        assert.equal(remounted.renderMounts, hidden.renderMounts + 1);
+        assert.equal(foreignAfter.snapshot.rows.some(row => row.meta.id === remountId), false);
+        assert.ok(!foreignPane.includes(remountLabel));
+        assert.deepEqual(foreignAfter.wake, foreignBefore.wake);
+        assert.equal(foreignAfter.redraws, foreignBefore.redraws);
+        assert.equal(foreignAfter.notifications, foreignBefore.notifications);
+        writeFileSync(join(target.directory, "remounted-screen.log"), pane);
+        writeFileSync(join(foreign.directory, "remounted-screen.log"), foreignPane);
+        evidence.remount = { hidden: { mounted: hidden.mounted, observesMutations: hidden.observesMutations },
+          hiddenAppendRedraws: appended.redraws - hidden.redraws, remountId, renderMounts: remounted.renderMounts - hidden.renderMounts,
+          foreignNotifications: foreignAfter.notifications - foreignBefore.notifications, foreignRedraws: foreignAfter.redraws - foreignBefore.redraws };
+        saveReport();
+        await toolResult("stop", "bg_task_stop", { id: remountId });
+      }
       if (baseline) {
         const growth = ["grant-page", "subagent-page", "owner-read", "shared-process-probe", "process-launch", "sharedLaunches", "exactOperationQueries", "inputStats"]
           .filter(key => evidence.totals[key] > baseline.totals[key])
