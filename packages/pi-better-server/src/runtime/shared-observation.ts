@@ -32,6 +32,8 @@ export type ObservationCoverage = { status: "unknown"; reason?: string } | {
 };
 export type ObservationCoverageProvider = (source: ObservationSourceId, instanceId: string) => ObservationCoverage;
 
+// The batch accepts shared admission tokens only. Local display tokens can be
+// timezone-dependent and use a different Linux representation.
 type ProcessIdentity = Pick<ExecutionOwner, "pid" | "start">;
 type ProcessSample = Readonly<{ status: ReturnType<typeof executionOwnerStatus>; sampledAt: number }>;
 type BatchContext = {
@@ -61,7 +63,7 @@ function batchContext(probe: (owner: ProcessIdentity) => ProcessSample["status"]
     if (!Number.isSafeInteger(identity.pid) || identity.pid < 1 || !identity.start
         || !Number.isFinite(maxAgeMs) || maxAgeMs < 0) throw new Error("Invalid shared observation identity or freshness");
     const now = Date.now();
-    const key = JSON.stringify([identity.pid, identity.start]);
+    const key = JSON.stringify([identity.pid, normalizeStart(identity.start)]);
     const existing = samples.get(key);
     if (existing && maxAgeMs > 0 && now >= existing.sampledAt && now - existing.sampledAt <= maxAgeMs) return existing;
     if (remaining === 0) throw new Error("runtime-overloaded: shared observation process budget exhausted");
@@ -70,6 +72,12 @@ function batchContext(probe: (owner: ProcessIdentity) => ProcessSample["status"]
     samples.set(key, sample);
     return sample;
   } };
+}
+
+// Both admission readers use UTC with the C locale on macOS. Subagent's
+// stored form collapses the spaces that Background preserves.
+function normalizeStart(token: string) {
+  return process.platform === "darwin" ? token.replace(/\s+/g, " ") : token;
 }
 
 type Registered = {
@@ -182,7 +190,7 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
       } else fence = lease.acquire(shared.owner.instance, authorize, scheduled);
       if (!fence) return;
       const active = fence;
-      const batch = batchContext(identity => executionOwnerStatus({ ...identity, instance: "" }));
+      const batch = batchContext(identity => executionOwnerStatus({ ...identity, instance: "" }, normalizeStart));
       const limit = Math.floor(ENTITY_BUDGET / selection.length);
       for (const [id, source] of selection) {
         if (fence !== active) break;

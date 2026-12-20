@@ -71,6 +71,7 @@ export class SharedSubagentLaunchJournal {
     unchangedStatement;
     slotCheck;
     inspectionCheck;
+    inspectionRevisionCheck;
     constructor(context, alive) {
         this.context = context;
         this.alive = alive;
@@ -334,52 +335,95 @@ export class SharedSubagentLaunchJournal {
                 return;
             verify();
             const token = randomBytes(24).toString("hex");
-            this.db.prepare(`INSERT INTO shared_subagent_inspection_v1 VALUES (1,?,?)
-                ON CONFLICT(singleton) DO UPDATE SET token=excluded.token,until_ms=excluded.until_ms`)
-                .run(token, this.context.now() + INSPECTION_MS);
+            this.deferInspection(token);
             return token;
         });
     }
+    deferInspection(token) {
+        this.db.prepare(`INSERT INTO shared_subagent_inspection_v1 VALUES (1,?,?)
+            ON CONFLICT(singleton) DO UPDATE SET token=excluded.token,until_ms=excluded.until_ms`)
+            .run(token, this.context.now() + INSPECTION_MS);
+    }
     inspectionSlots(token) {
-        const now = this.context.now();
-        if (this.currentInspection(now) !== token)
+        if (this.currentInspection(this.context.now()) !== token)
             return;
+        return this.inspectionPage("", SHARED_EXECUTION_CAPACITY, token);
+    }
+    inspectionPage(after, limit, token) {
+        const now = this.context.now();
         return this.db.prepare(`SELECT s.slot,s.owner,s.key,i.digest,i.writer,s.id FROM shared_subagent_slots_v1 s
-            JOIN shared_subagent_intents_v1 i USING(owner,key) WHERE EXISTS (
+            JOIN shared_subagent_intents_v1 i USING(owner,key) WHERE s.slot>? AND (? IS NULL OR EXISTS (
                 SELECT 1 FROM shared_subagent_inspection_v1 WHERE singleton=1 AND token=? AND until_ms>? AND until_ms<=?
-            ) LIMIT ?`).all(token, now, now + INSPECTION_MS, SHARED_EXECUTION_CAPACITY)
+            )) ORDER BY s.slot LIMIT ?`).all(after, token ?? null, token ?? null, now, now + INSPECTION_MS, limit)
             .map(row => ({ slot: String(row.slot), owner: String(row.owner), key: String(row.key), digest: String(row.digest),
             writer: JSON.parse(String(row.writer)), id: typeof row.id === "string" ? row.id : undefined }));
     }
+    inspectionRevision() {
+        const db = this.db;
+        const query = this.inspectionRevisionCheck ??= db.prepare("SELECT COALESCE(MAX(seq),0) AS revision FROM shared_subagent_changes_v1");
+        return Number(query.get()?.revision);
+    }
+    scheduledInspection(limit, after) {
+        if (!this.inspectionDue())
+            return { revision: 0, items: [] };
+        const revision = this.inspectionRevision();
+        const count = Math.min(limit, SHARED_EXECUTION_CAPACITY);
+        const tail = this.inspectionPage(after, count);
+        return { revision, items: tail.length || !after ? tail : this.inspectionPage("", count) };
+    }
+    commitScheduledInspection(candidates, verify, absent) {
+        if (!this.context.transactionDepth)
+            throw new Error("Scheduled Subagent inspection requires an observation transaction");
+        if (!this.inspectionDue())
+            return;
+        verify();
+        const scopes = [];
+        for (const slot of candidates) {
+            const scope = this.recoverSlot(slot, verify, absent);
+            if (scope)
+                scopes.push(scope);
+        }
+        this.deferInspection(randomBytes(24).toString("hex"));
+        return scopes;
+    }
     recoverInspectionSlot(token, slot, verify, absent) {
         this.transaction(() => {
-            if (this.currentInspection(this.context.now()) !== token)
-                return;
-            const saved = this.db.prepare(`SELECT id FROM shared_subagent_slots_v1 WHERE slot=? AND owner=? AND key=?`)
-                .get(slot.slot, slot.owner, slot.key);
-            if (!saved || saved.id !== (slot.id ?? null))
-                return;
-            const intent = this.intent(slot.owner, slot.key);
-            if (!intent || intent.digest !== slot.digest || !sameSharedSubagentWriter(JSON.parse(intent.writer), slot.writer))
-                return;
-            if (!absent(slot.writer))
-                return;
-            const row = slot.id === undefined ? undefined : this.row(slot.id);
-            if (slot.id !== undefined && (!row || row.slot !== slot.slot || row.owner !== slot.owner || row.key !== slot.key || row.outcome !== null))
-                return;
-            const child = row ? JSON.parse(row.data) : undefined;
-            const pid = child?.writerPid ?? child?.pid;
-            const start = child?.sharedWriterStart ?? child?.sharedSpawnStart;
-            if (pid !== undefined && !absent({ ...slot.writer, pid, start: start ?? "" }))
-                return;
-            verify();
-            if (this.currentInspection(this.context.now()) !== token)
-                return;
-            if (row)
-                this.settle(row.id, slot.writer, "outcome_unknown");
-            else
-                this.free(slot.slot);
+            const current = () => this.currentInspection(this.context.now()) === token;
+            if (current())
+                this.recoverSlot(slot, verify, absent, current);
         });
+    }
+    recoverSlot(slot, verify, absent, current) {
+        const saved = this.db.prepare(`SELECT id FROM shared_subagent_slots_v1 WHERE slot=? AND owner=? AND key=?`)
+            .get(slot.slot, slot.owner, slot.key);
+        if (!saved || saved.id !== (slot.id ?? null))
+            return;
+        const intent = this.intent(slot.owner, slot.key);
+        if (!intent || intent.digest !== slot.digest || !sameSharedSubagentWriter(JSON.parse(intent.writer), slot.writer))
+            return;
+        if (!absent(slot.writer))
+            return;
+        const row = slot.id === undefined ? undefined : this.row(slot.id);
+        if (slot.id !== undefined && (!row || row.slot !== slot.slot || row.owner !== slot.owner || row.key !== slot.key || row.outcome !== null))
+            return;
+        const child = row ? JSON.parse(row.data) : undefined;
+        const pid = child?.writerPid ?? child?.pid;
+        const start = child?.sharedWriterStart ?? child?.sharedSpawnStart;
+        if (pid !== undefined && !absent({ ...slot.writer, pid, start: start ?? "" }))
+            return;
+        verify();
+        if (current && !current())
+            return;
+        if (!row) {
+            this.free(slot.slot);
+            return;
+        }
+        if (!this.settle(row.id, slot.writer, "outcome_unknown"))
+            return;
+        const origin = child?.launchAuthority?.owner;
+        if (typeof origin?.workspace === "string" && typeof origin.sessionId === "string" && typeof origin.branchId === "string"
+            && sharedSubagentOwnerKey(origin) === slot.owner)
+            return { workspace: origin.workspace, sessionId: origin.sessionId };
     }
 }
 export const sharedSubagentOwnerKey = (owner) => createHash("sha256").update(JSON.stringify([owner.workspace, owner.sessionId, owner.branchId])).digest("hex");

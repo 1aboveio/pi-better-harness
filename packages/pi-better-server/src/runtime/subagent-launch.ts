@@ -7,6 +7,7 @@ import { sharedDirectoryIdentity, type SharedBackground } from "./shared-backgro
 import { windowsExecutionOwnerStatus } from "./windows-native.ts";
 import { observeSubagentRecipient } from "./subagent-recipient.ts";
 import { hintSubagentRecipient, watchSubagentRecipient } from "./subagent-wake.ts";
+import type { ObservationCoverage, SharedObservationSource } from "./shared-observation.ts";
 import type { SharedSubagentLaunchJournal, SharedSubagentOwner } from "../../../operation-coordinator/src/shared-subagent-launch.ts";
 // @ts-expect-error Generated canonical coordinator implementation.
 import { sameSharedSubagentWriter } from "./domain/coordinator/src/shared-subagent-launch.mjs";
@@ -19,13 +20,16 @@ import { sharedTaskWorkspaceRoot } from "./domain/session-store.mjs";
 export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any, generationLease: number | undefined, sdkMain: string, ordinary: boolean) {
   const owner = { ...shared.owner, start: sharedProcessStartToken(process.pid) };
   if (!owner.start) throw new Error("coordination-compatibility: shared Subagent host identity unavailable");
+  const comparableStart = (start: string) => typeof start === "string" && start.length > 0
+    && (process.platform !== "linux" || /^\d+$/.test(start));
   const executionOwnerAbsent = (writer: SharedSubagentOwner) => {
     if (!Number.isSafeInteger(writer.pid) || writer.pid <= 0) return false;
     if (process.platform === "win32") return windowsExecutionOwnerStatus(writer.pid, writer.start) === "absent";
     try { process.kill(writer.pid, 0); }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+    if (!comparableStart(writer.start)) return false;
     const start = sharedProcessStartToken(writer.pid);
-    return Boolean(writer.start && start && start !== writer.start);
+    return Boolean(start && comparableStart(start) && start !== writer.start);
   };
   // Check the fixed write roots as well as the namespace itself. A private
   // parent alone does not make an existing alias into legacy state private.
@@ -61,6 +65,10 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
   let closed = false;
   const counters = { inspectionPolls: 0, claimAttempts: 0, claimWaitMs: 0, inspectionClaims: 0,
     activeReads: 0, writerChecks: 0, safetyRechecks: 0, maintenancePasses: 0 };
+  const recheckAbsent = (candidate: SharedSubagentOwner) => {
+    counters.safetyRechecks++;
+    return executionOwnerAbsent(candidate);
+  };
   const inspectShared = () => {
     counters.inspectionPolls++;
     if (!journal.inspectionDue()) return;
@@ -83,12 +91,61 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
         counters.writerChecks++;
         gone.set(key, executionOwnerAbsent(writer));
       }
-      if (gone.get(key)) journal.recoverInspectionSlot(token, slot, verify, candidate => {
-        counters.safetyRechecks++;
-        return executionOwnerAbsent(candidate);
-      });
+      if (gone.get(key)) journal.recoverInspectionSlot(token, slot, verify, recheckAbsent);
     }
   };
+  function inspectionSource(coverage: () => ObservationCoverage) {
+    type Slot = ReturnType<SharedSubagentLaunchJournal["scheduledInspection"]>["items"][number];
+    let after = "";
+    let scopes: ReturnType<SharedSubagentLaunchJournal["commitScheduledInspection"]>;
+    const presenceOnly = new Map<number, boolean>();
+    const samples = new Set<object>();
+    return {
+      id: "subagents", coverage,
+      due(_now, limit) {
+        counters.inspectionPolls++;
+        presenceOnly.clear();
+        samples.clear();
+        verify();
+        const { revision, items } = journal.scheduledInspection(limit, after);
+        if (items.length) counters.activeReads++;
+        return { revision, items: items.map(slot => ({ id: slot.slot, slot })) };
+      },
+      revision: () => journal.inspectionRevision(),
+      observe({ slot: { writer } }, batch) {
+        if (sameSharedSubagentWriter(writer, owner) || !Number.isSafeInteger(writer.pid) || writer.pid <= 0) return false;
+        if (comparableStart(writer.start)) {
+          const sample = batch.observeProcess(writer, 1_000);
+          if (!samples.has(sample)) counters.writerChecks++;
+          samples.add(sample);
+          return sample.status === "absent";
+        }
+        // An older Linux ps token cannot be compared with /proc start ticks.
+        // A missing or incomparable token can still have an absent PID on POSIX.
+        if (!presenceOnly.has(writer.pid)) {
+          counters.writerChecks++;
+          presenceOnly.set(writer.pid, executionOwnerAbsent({ ...writer, start: "" }));
+        }
+        return presenceOnly.get(writer.pid)!;
+      },
+      commit(results) {
+        scopes = journal.commitScheduledInspection(results.filter(result => result.observation)
+          .map(({ item }) => item.slot), verify, recheckAbsent);
+        return true;
+      },
+      committed(results) {
+        if (!scopes) return;
+        after = results.at(-1)!.item.id;
+        const hinted = new Set<string>();
+        for (const scope of scopes) {
+          const key = JSON.stringify([scope.workspace, scope.sessionId]);
+          if (!hinted.has(key)) hintSubagentRecipient(shared, scope);
+          hinted.add(key);
+        }
+        scopes = undefined;
+      },
+    } satisfies SharedObservationSource<{ id: string; slot: Slot }, boolean>;
+  }
   function scheduleLocal() {
     if (!closed && !localTimer && (adapter || commands)) localTimer = setTimeout(maintainLocal, 500).unref();
   }
@@ -142,6 +199,7 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
   }
   return {
     inspectShared,
+    inspectionSource,
     pollRecipient: observation.tick,
     async supervision(): ReturnType<import("./supervisor-investigation.ts").InvestigationSources["launch"]> {
       commands++;

@@ -286,7 +286,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       }
       idleChecks = idle ? (idleChecks + 1) % 5 : 0;
       if (phase === "serving") {
-        try { subagents?.inspectShared(); }
+        try { if (subagents && !observation?.participates("subagents")) subagents.inspectShared(); }
         finally { subagents?.pollRecipient(); }
       }
       recoveryFailure = undefined;
@@ -326,6 +326,9 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     if (discover) recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
   }
   if (!staged) ports.set(root, resultPort);
+  if (subagents && observationBuildId && observationCoverage) {
+    observation?.register(subagents.inspectionSource(() => observationCoverage("subagents", instance)));
+  }
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", BACKGROUND_LIST_PROJECTION_CAPABILITY) : capabilities;
   if (subagents) localCapabilities.push("runtime-shared-subagent-v1");
   if (subagents && ordinarySubagents) localCapabilities.push("runtime-shared-subagent-tools-v1");
