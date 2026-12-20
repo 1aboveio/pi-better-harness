@@ -82,6 +82,9 @@ export class SharedSubagentLaunchJournal {
     private readonly context: StoreContext;
     private readonly alive: () => void;
     private changeStatement?: StatementLike;
+    private unchangedStatement?: StatementLike;
+    private slotCheck?: StatementLike;
+    private inspectionCheck?: StatementLike;
     constructor(context: StoreContext, alive: () => void) {
         this.context = context;
         this.alive = alive;
@@ -220,8 +223,20 @@ export class SharedSubagentLaunchJournal {
         });
     }
     changePage(after: number | null) {
-        // Read the watermark, retention boundary, and page in one snapshot.
         const db = this.db;
+        // Avoid materializing the change page on unchanged ticks. A concurrent
+        // insert after this snapshot is visible to the next poll.
+        if (after !== null) {
+            const unchanged = this.unchangedStatement ??= db.prepare(`SELECT generation,
+                (SELECT seq FROM shared_subagent_changes_v1 ORDER BY seq LIMIT 1) AS earliest
+                FROM shared_subagent_change_source_v1 WHERE singleton=1
+                AND COALESCE((SELECT seq FROM shared_subagent_changes_v1 ORDER BY seq DESC LIMIT 1),0)=?`);
+            const source = unchanged.get(after);
+            if (typeof source?.generation === "string") {
+                return { generation: source.generation, latest: after, earliest: Number(source.earliest ?? 0), changes: [] };
+            }
+        }
+        // Read the watermark, retention boundary, and page in one snapshot.
         const statement = this.changeStatement ??= db.prepare(`SELECT generation, latest, earliest, page.seq, page.kind, page.owner, page.id
             FROM shared_subagent_change_source_v1
             CROSS JOIN (SELECT (SELECT seq FROM shared_subagent_changes_v1 ORDER BY seq DESC LIMIT 1) AS latest,
@@ -303,12 +318,15 @@ export class SharedSubagentLaunchJournal {
     }
     private currentInspection(now: number) {
         // A backward wall-clock jump must not strand a claim in the future.
-        return this.db.prepare(`SELECT token FROM shared_subagent_inspection_v1 WHERE singleton=1
-            AND until_ms>? AND until_ms<=?`).get(now, now + INSPECTION_MS)?.token;
+        const db = this.db;
+        const check = this.inspectionCheck ??= db.prepare(`SELECT token FROM shared_subagent_inspection_v1 WHERE singleton=1
+            AND until_ms>? AND until_ms<=?`);
+        return check.get(now, now + INSPECTION_MS)?.token;
     }
     inspectionDue() {
-        return Boolean(this.db.prepare("SELECT 1 FROM shared_subagent_slots_v1 LIMIT 1").get())
-            && this.currentInspection(this.context.now()) === undefined;
+        const db = this.db;
+        const slots = this.slotCheck ??= db.prepare("SELECT 1 FROM shared_subagent_slots_v1 LIMIT 1");
+        return Boolean(slots.get()) && this.currentInspection(this.context.now()) === undefined;
     }
     claimInspection(verify: () => void) {
         return this.transaction(() => {

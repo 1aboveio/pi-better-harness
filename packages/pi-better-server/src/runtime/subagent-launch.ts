@@ -6,6 +6,7 @@ import { acquireMutationStore } from "./mutation-store.ts";
 import { sharedDirectoryIdentity, type SharedBackground } from "./shared-background.ts";
 import { windowsExecutionOwnerStatus } from "./windows-native.ts";
 import { observeSubagentRecipient } from "./subagent-recipient.ts";
+import { hintSubagentRecipient, watchSubagentRecipient } from "./subagent-wake.ts";
 import type { SharedSubagentLaunchJournal, SharedSubagentOwner } from "../../../operation-coordinator/src/shared-subagent-launch.ts";
 // @ts-expect-error Generated canonical coordinator implementation.
 import { sameSharedSubagentWriter } from "./domain/coordinator/src/shared-subagent-launch.mjs";
@@ -50,7 +51,7 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
     }
   };
   const journal: SharedSubagentLaunchJournal = store.sharedSubagentLaunchJournal();
-  const observation = observeSubagentRecipient(journal, verify);
+  const observation = observeSubagentRecipient(journal, verify, (scope, wake) => watchSubagentRecipient(shared, scope, wake));
   let adapter: Promise<{ host: any; inScope<T>(fn: () => T): T }> | undefined;
   let closing: Promise<void> | undefined;
   let commands = 0;
@@ -125,7 +126,11 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
       const inScope = <T>(fn: () => T): T => sharedSubagentStorage.run(shared.root, fn);
       const host = inScope(() => new ManagedSubagentHost(shared.root, shared.owner.instance, undefined, store,
         undefined, () => readPermissionSettings({ agentDir: () => shared.agentDir }), undefined, undefined,
-        { journal, owner, path: shared.database, agentDir: shared.agentDir, verify: () => verify(), generationLease, sdkMain, ordinary }));
+        { journal, owner, path: shared.database, agentDir: shared.agentDir, verify: () => verify(), generationLease, sdkMain, ordinary,
+          wakeRecipient: (scope?: { workspace: string; sessionId: string }) => {
+            sharedSubagentStorage.exit(observation.wake);
+            if (scope) hintSubagentRecipient(shared, scope);
+          } }));
       failure = undefined;
       return { host, inScope };
     })().catch(error => {
