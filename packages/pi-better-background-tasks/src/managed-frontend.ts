@@ -37,12 +37,15 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     const managedOnly = new Set(['wait_for_operations', 'acknowledge_operation_result', 'bg_task_wait_cancel', 'bg_task_wait_list', 'watch_delivery']);
     const managedRegistrations: Array<() => void> = [];
     let ctx: ExtensionContext | undefined, generation = 0, refresh: Promise<void> | undefined, dirty=false;
-    let rows: any[] = [], legacyRows: any[] = [], details = new Map<string, any>(), logs = new Map<string, any>();
+    type DetailVersion = { revision: string | undefined; generation: number };
+    type CachedDetail = { revision: string | undefined; value: any };
+    let rows: any[] = [], legacyRows: any[] = [];
+    const details = new Map<string, CachedDetail>(), logs = new Map<string, CachedDetail>();
     let observationRevision = 0;
     let snapshotRevision: string | undefined;
     let detailRevisions: Record<string, string> | undefined;
     let selectedDetail: { id: string; lines?: number } | undefined;
-    const detailReads = new Map<string, object>();
+    const detailReads = new Map<string, DetailVersion>();
     let pendingAttention = new Set<string>();
     const retainedTasks = new Map<string, any>();
     const cachedTask = (id: string) => rows.find(row => row.id === id) ?? retainedTasks.get(id);
@@ -113,7 +116,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             // Scope revisions from older hosts cannot say which task appended output.
             const selectedRevision = detailRevisions?.[view.id];
             const detailChanged = selectedRevision === undefined ? revisionChanged : selectedRevision !== previousDetailRevisions?.[view.id];
-            if (detailChanged && next.some(row => row.id === view.id)) loadDetail(view.id, view.lines, true);
+            if (detailChanged && next.some(row => row.id === view.id)) loadDetail(view.id, view.lines);
         }
         if (!changed.size && rows.every((row, index) => row.id === nextRows[index]?.id)
             && legacyRows.every((row, index) => row.id === nextLegacyRows[index]?.id)) return;
@@ -307,7 +310,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             if (!active(origin))
                 return;
             const key = `${id}:${lines}`;
-            return logs.get(key);
+            return logs.get(key)?.value;
         },
         async stopDurableTask(origin: any, id: string) {
             if (!active(origin)) return;
@@ -451,22 +454,26 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             return typeof value === 'function' ? value.bind(target) : value;
         } });
     registerObservedWaitClient(proxy, host as unknown as ObservedWaitHost);
-    function loadDetail(id: string, lines: number, refreshLog = false) {
+    const detailRevision = (id: string) => detailRevisions?.[id] ?? snapshotRevision;
+    function loadDetail(id: string, lines: number) {
         const key = `${id}:${lines}`;
         const task = cachedTask(id);
         const cache = task ? logs : details;
-        const version = generation;
+        const revision = detailRevision(id);
         const prior = cache.get(key);
-        if (!refreshLog && (cache.has(key) || detailReads.has(key))) return;
-        const view = selectedDetail;
-        const pending = {};
+        const current = detailReads.get(key);
+        if (prior && prior.revision === revision) return;
+        if (current?.generation === generation && current.revision === revision) return;
+        const requestedForSelection = selectedDetail?.id === id;
+        const pending = { revision, generation };
         detailReads.set(key, pending);
         void request(task ? '__background_log' : '__background_detail', { id, lines }).then(value => {
             if (detailReads.get(key) !== pending) return;
             detailReads.delete(key);
-            if (version !== generation) return;
-            cache.set(key, value);
-            if ((!view || view === selectedDetail) && JSON.stringify(value) !== JSON.stringify(prior)) {
+            if (pending.generation !== generation || detailRevision(id) !== revision) return;
+            cache.set(key, { revision, value });
+            const visible = selectedDetail ? selectedDetail.id === id && selectedDetail.lines === lines : !requestedForSelection;
+            if (visible && JSON.stringify(value) !== JSON.stringify(prior?.value)) {
                 const branchId = task?.parentRecipient ? task.parentRecipient.branchId : task?.owner?.branchId
                     ?? legacyRows.find(row => row.id === id)?.branchId;
                 notify({ id, branchId, view: 'detail', revision: `background-detail:${++observationRevision}` });
@@ -474,7 +481,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         }, error => {
             if (detailReads.get(key) !== pending) return;
             detailReads.delete(key);
-            if (version !== generation) return;
+            if (pending.generation !== generation || detailRevision(id) !== revision) return;
             if (embeddedSelected() && ctx?.hasUI) ctx.ui.notify(`Background log unavailable for ${id}: ${String(error)}`, 'error');
         });
     }
@@ -495,7 +502,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             loadDetail(id, lines);
         },
         detail(id, now, options) {
-            return details.get(`${id}:${options?.logTailLines ?? 40}`) ?? null;
+            return details.get(`${id}:${options?.logTailLines ?? 40}`)?.value ?? null;
         },
         close(id) {
             const row = cachedTask(id), providerId = 'background-tasks';

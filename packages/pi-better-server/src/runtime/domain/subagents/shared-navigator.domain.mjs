@@ -139,18 +139,30 @@ function unsubscribeProvider(s, id) {
     }
     catch { }
 }
-function matchesChange(scope, change) {
-    return scope.workspace === change.workspace && (change.sessionId === undefined || scope.sessionId === change.sessionId)
-        && (!change.branchId || scope.includesBranch(change.branchId))
-        && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id)));
+function routeChange(scope, change, apply) {
+    if (scope.workspace !== change.workspace || change.sessionId !== undefined && scope.sessionId !== change.sessionId)
+        return;
+    if (!change.branchId && !change.branchIds) {
+        apply();
+        return;
+    }
+    const match = () => {
+        if ((!change.branchId || scope.includesBranch(change.branchId))
+            && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id))))
+            apply();
+    };
+    if (scope.currentOrDefer?.(match) !== false)
+        match();
 }
 function pendingChanges(s) {
     if (s.pendingChanges)
         return s.pendingChanges;
     const batch = { lists: new Set() };
     s.pendingChanges = batch;
-    queueMicrotask(() => {
+    function flush() {
         if (s.pendingChanges !== batch)
+            return;
+        if (s.visibleScope?.currentOrDefer?.(flush) === false)
             return;
         s.pendingChanges = undefined;
         try {
@@ -159,7 +171,8 @@ function pendingChanges(s) {
                 requestScopedRender(s.mainListRequestRender);
         }
         catch { }
-    });
+    }
+    queueMicrotask(flush);
     return batch;
 }
 function requestScopedRender(request) {
@@ -184,14 +197,16 @@ function subscribeProvider(s, provider) {
                 refreshBackgroundWorkNavigator();
                 return;
             }
-            if (!matchesChange(scope, change))
-                return;
-            if (change.view !== "detail" && listRevision !== change.revision) {
-                listRevision = change.revision;
-                pendingChanges(s).lists.add(provider.id);
-            }
-            if (change.view !== "list")
-                s.overlay?.notify(provider.id, change);
+            routeChange(scope, change, () => {
+                if (!active || s.visibleScope !== scope)
+                    return;
+                if (change.view !== "detail" && listRevision !== change.revision) {
+                    listRevision = change.revision;
+                    pendingChanges(s).lists.add(provider.id);
+                }
+                if (change.view !== "list")
+                    s.overlay?.notify(provider.id, change);
+            });
         }, scope);
         s.unsubscribers.set(provider.id, () => { active = false; stop(); });
     }
@@ -203,6 +218,7 @@ function subscribeProvider(s, provider) {
     }
 }
 function resetVisibleScope(s) {
+    s.visibleScope?.dispose?.();
     s.visibleScope = undefined;
     s.pendingChanges = undefined;
     s.scopedRenderPending = false;
@@ -216,39 +232,113 @@ function resetVisibleScope(s) {
 }
 function bindVisibleScope(s, ctx) {
     const manager = ctx.sessionManager;
-    let leaf = manager?.getLeafId?.();
-    const readBranch = () => new Set(manager?.getBranch?.().map(entry => entry.id));
-    let branches = readBranch();
-    s.visibleScope = { workspace: ctx.cwd, sessionId: manager?.getSessionId?.(), includesBranch(id) {
-            const next = manager?.getLeafId?.();
-            if (leaf !== next && next !== undefined) {
-                if (next === null)
-                    branches.clear();
-                else if (typeof manager?.getEntry !== "function") {
-                    branches.add(next);
+    const getLeaf = () => manager?.getLeafId?.();
+    let leaf = getLeaf() ?? null;
+    let indexedLeaf = leaf;
+    const parents = new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+    let work;
+    let scheduled;
+    const deferred = new Set();
+    let overflowed = false;
+    const isCurrent = () => !work && (getLeaf() ?? null) === indexedLeaf;
+    function advance() {
+        const next = getLeaf() ?? null;
+        if (!work && next === indexedLeaf)
+            return;
+        if (typeof manager?.getEntry !== "function") {
+            if (next === null)
+                parents.clear();
+            else
+                parents.set(next, leaf);
+            leaf = indexedLeaf = next;
+            return;
+        }
+        const update = work ??= { target: next, cursor: next, suffix: [], phase: "walk" };
+        for (let budget = 8; budget > 0;) {
+            if (update.phase === "walk") {
+                if (!update.cursor || parents.has(update.cursor)) {
+                    update.phase = "trim";
+                    continue;
                 }
-                else {
-                    let cursor = next;
-                    const appended = [];
-                    while (cursor && !branches.has(cursor)) {
-                        const entry = manager.getEntry(cursor);
-                        if (!entry)
-                            break;
-                        appended.push(cursor);
-                        cursor = entry.parentId;
-                    }
-                    if (cursor === leaf) {
-                        for (const entry of appended)
-                            branches.add(entry);
-                    }
-                    else {
-                        branches = readBranch();
-                    }
+                const entry = manager.getEntry(update.cursor);
+                if (!entry) {
+                    update.cursor = null;
+                    update.phase = "trim";
+                    continue;
                 }
+                update.suffix.push(update.cursor);
+                update.cursor = entry.parentId;
             }
-            leaf = next;
-            return branches.has(id);
-        } };
+            else if (update.phase === "trim") {
+                if (!leaf || leaf === update.cursor) {
+                    update.phase = "append";
+                    continue;
+                }
+                const old = leaf;
+                leaf = parents.get(old) ?? null;
+                parents.delete(old);
+            }
+            else {
+                const id = update.suffix.pop();
+                if (!id) {
+                    indexedLeaf = update.target;
+                    work = undefined;
+                    return;
+                }
+                parents.set(id, leaf);
+                leaf = id;
+            }
+            budget--;
+        }
+    }
+    function schedule() {
+        scheduled = setImmediate(() => {
+            scheduled = undefined;
+            advance();
+            if (!isCurrent()) {
+                schedule();
+                return;
+            }
+            const callbacks = [...deferred];
+            deferred.clear();
+            const resync = overflowed;
+            overflowed = false;
+            if (resync)
+                refreshBackgroundWorkNavigator(ctx);
+            else
+                for (const callback of callbacks) {
+                    try {
+                        callback();
+                    }
+                    catch { }
+                }
+        });
+        scheduled.unref();
+    }
+    s.visibleScope = {
+        workspace: ctx.cwd, sessionId: manager?.getSessionId?.(),
+        includesBranch: id => isCurrent() && parents.has(id),
+        currentOrDefer(resume) {
+            if (isCurrent())
+                return true;
+            if (!scheduled) {
+                advance();
+                if (isCurrent())
+                    return true;
+                schedule();
+            }
+            if (deferred.size < 256)
+                deferred.add(resume);
+            else
+                overflowed = true;
+            return false;
+        },
+        dispose() {
+            if (scheduled)
+                clearImmediate(scheduled);
+            deferred.clear();
+        },
+    };
     for (const provider of s.providers.values())
         subscribeProvider(s, provider);
 }
@@ -429,6 +519,8 @@ function refreshMainListWidget(invalidated, request = true) {
     const ctx = s.uiCtx;
     const deps = s.deps;
     if (!ctx || !deps || !isNavigatorUiAvailable(ctx))
+        return false;
+    if (s.visibleScope?.currentOrDefer?.(() => refreshMainListWidget(invalidated)) === false)
         return false;
     const now = Date.now();
     const rows = listRows(now, invalidated);
@@ -1404,8 +1496,10 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             if (registering || closed || detailSubscription !== subscription || state().visibleScope !== scope)
                 return;
             if (change) {
-                if (matchesChange(scope, change))
-                    notifyDetail(providerId, change);
+                routeChange(scope, change, () => {
+                    if (detailSubscription === subscription && state().visibleScope === scope)
+                        notifyDetail(providerId, change);
+                });
             }
             else
                 refreshDetail();
@@ -1433,6 +1527,9 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
     }
     function refreshDetail() {
         if (closed)
+            return;
+        const scope = state().visibleScope;
+        if (scope?.currentOrDefer?.(refreshDetail) === false)
             return;
         const { providerId } = detailSubscription;
         if (state().providers.get(providerId) !== detailSubscription.provider)

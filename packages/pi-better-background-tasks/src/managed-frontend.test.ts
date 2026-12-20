@@ -272,6 +272,49 @@ describe('managed native UI boundary', () => {
             expect(fixture.enqueue.mock.calls[0]![0]).toMatchObject({ receiptId: 'selected-completion', id: 'selected' });
         } finally { frontend.host.close(); }
     });
+    it.each([false, true].flatMap(scoped => ['reopen', 'task switch', 'tail length'].map(action => ({ scoped, action }))))(
+        'loads the latest cached tail after $action (per-task revisions: $scoped)', async ({ scoped, action }) => {
+            const origin = { cwd: '/workspace', sessionId: 'native' };
+            const tasks = [{ id: 'a', active: true }, { id: 'b', active: true }];
+            let revision = 'first', output = 'first tail';
+            fixture.request.mockImplementation(async (_pi, _ctx, _key, tool, params) => tool === '__background_poll'
+                ? { revision, tasks, ...(scoped ? { detailRevisions: { a: revision, b: 'unchanged' } } : {}) }
+                : { stdout: params.id === 'a' ? output : 'other task' });
+            const frontend = createManagedBackgroundFrontend({ registerTool() {} } as any);
+            let stop: (() => void) | undefined;
+            try {
+                frontend.host.start(context(), false);
+                await frontend.host.reconcileNow();
+                stop = frontend.ui.observeDetail!('a');
+                frontend.ui.prepareDetail('a', { logTailLines: 40 });
+                await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'a', 40)).toEqual({ stdout: 'first tail' }));
+
+                if (action === 'tail length') {
+                    frontend.ui.prepareDetail('a', { logTailLines: 80 });
+                    await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'a', 80)).toEqual({ stdout: 'first tail' }));
+                } else {
+                    stop();
+                    stop = action === 'task switch' ? frontend.ui.observeDetail!('b') : undefined;
+                    if (stop) frontend.ui.prepareDetail('b', { logTailLines: 40 });
+                }
+
+                revision = 'append';
+                output = 'latest tail';
+                await frontend.host.reconcileNow();
+                if (action === 'tail length') {
+                    await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'a', 80)).toEqual({ stdout: 'latest tail' }));
+                } else {
+                    stop?.();
+                    stop = frontend.ui.observeDetail!('a');
+                }
+                fixture.request.mockClear();
+                frontend.ui.prepareDetail('a', { logTailLines: 40 });
+                await vi.waitFor(() => expect(frontend.host.readDurableTaskLog(origin, 'a', 40)).toEqual({ stdout: 'latest tail' }));
+                expect(fixture.request.mock.calls.filter(call => call[3] === '__background_log').map(call => call[4]))
+                    .toEqual([{ id: 'a', lines: 40 }]);
+            } finally { stop?.(); frontend.host.close(); }
+        });
+
     it('keeps 60 render reads free of provider requests and fetches evidence only on explicit selection', async () => {
         fixture.request.mockImplementation(async (_pi, _ctx, _key, tool) => tool === '__background_poll' ? { tasks: [{ id: 'durable', active: true }], legacyRows: [{ id: 'legacy', status: 'running' }], deliveries: [] } : tool === '__background_log' ? { stdout: 'evidence' } : { id: 'legacy' });
         const frontend = createManagedBackgroundFrontend({ registerTool() { } } as any), ctx = context();

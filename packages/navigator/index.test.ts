@@ -756,6 +756,62 @@ describe("shared background work navigator", () => {
     }
   });
 
+  it("bounds branch work per turn and refreshes only the current branch after a gap", async t => {
+    const manager = SessionManager.inMemory("/fixture");
+    const root = manager.appendCustomEntry("fixture", "root");
+    const launch = manager.appendCustomEntry("fixture", "launch");
+    const entries = t.mock.method(manager, "getEntry");
+    const branches = t.mock.method(manager, "getBranch");
+    let rows = 0;
+    let publish!: (change: NavigatorChange) => void;
+    const unregister = registerBackgroundWorkProvider({ ...provider("probe", "Probe", 1, 1, () => {}),
+      listRows() { rows++; return []; },
+      onVisibleChanged(notify) { publish = notify; return () => {}; },
+    });
+    const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, sessionManager: manager,
+      ui: { setStatus() {}, setWidget() {}, setEditorComponent() {} } } as any;
+    let revision = 0;
+    function notice(branchId: string) {
+      publish({ workspace: ctx.cwd, sessionId: manager.getSessionId(), branchId, id: "task", revision: ++revision });
+    }
+    const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+    async function assertOneRefresh(before: number) {
+      await Promise.resolve();
+      for (let turn = 0; rows === before && turn < 40; turn++) {
+        entries.mock.resetCalls();
+        await nextTurn();
+        assert.ok(entries.mock.callCount() <= 8, "deferred branch work is also bounded per turn");
+      }
+      assert.equal(rows, before + 1);
+      assert.equal(branches.mock.callCount(), 0);
+    }
+    try {
+      ensureBackgroundWorkNavigator(ctx, { truncate: text => text });
+      branches.mock.resetCalls();
+      for (const gap of [1, 16, 64]) {
+        for (let index = 0; index < gap; index++) manager.appendCustomEntry("fixture", "ordinary append");
+        const before = rows;
+        entries.mock.resetCalls();
+        notice(launch);
+        assert.ok(entries.mock.callCount() <= 8, `a ${gap}-entry gap exceeds the per-notice work bound`);
+        await assertOneRefresh(before);
+      }
+
+      const before = rows;
+      manager.branch(root);
+      const sibling = manager.appendCustomEntry("fixture", "sibling");
+      for (let index = 0; index < 16; index++) manager.appendCustomEntry("fixture", "sibling append");
+      notice(launch);
+      for (let turn = 0; turn < 32; turn++) await nextTurn();
+      assert.equal(rows, before, "the previous branch must not receive a refresh");
+      notice(sibling);
+      await assertOneRefresh(before);
+    } finally {
+      disposeBackgroundWorkNavigator(ctx);
+      unregister();
+    }
+  });
+
   it("refreshes the main list without painting volatile-only provider changes", (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     let notifyVisibleChanged: (() => void) | undefined;

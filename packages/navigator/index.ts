@@ -88,6 +88,12 @@ export type NavigatorScope = {
   includesBranch(id: string): boolean;
 };
 
+type VisibleScope = NavigatorScope & {
+  // Older bundled providers share the Navigator state in this process.
+  currentOrDefer?(resume: () => void): boolean;
+  dispose?(): void;
+};
+
 export type NavigatorChange = {
   workspace: string;
   sessionId?: string;
@@ -191,7 +197,7 @@ type NavigatorState = {
   observationScope?: string;
   registrationTokens?: Map<string, symbol>;
   unsubscribers: Map<string, () => void>;
-  visibleScope?: NavigatorScope;
+  visibleScope?: VisibleScope;
   providerRows?: Map<string, { rows: BackgroundWorkRow[]; showSection: boolean; parent: BackgroundWorkRow | null }>;
   pendingChanges?: { lists: Set<string>; detail?: () => boolean };
   scopedRenderPending?: boolean;
@@ -281,24 +287,30 @@ function unsubscribeProvider(s: NavigatorState, id: string): void {
   try { stop?.(); } catch { /* ignore */ }
 }
 
-function matchesChange(scope: NavigatorScope, change: NavigatorChange): boolean {
-  return scope.workspace === change.workspace && (change.sessionId === undefined || scope.sessionId === change.sessionId)
-    && (!change.branchId || scope.includesBranch(change.branchId))
-    && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id)));
+function routeChange(scope: VisibleScope, change: NavigatorChange, apply: () => void): void {
+  if (scope.workspace !== change.workspace || change.sessionId !== undefined && scope.sessionId !== change.sessionId) return;
+  if (!change.branchId && !change.branchIds) { apply(); return; }
+  const match = () => {
+    if ((!change.branchId || scope.includesBranch(change.branchId))
+        && (!change.branchIds || change.branchIds.some(id => scope.includesBranch(id)))) apply();
+  };
+  if (scope.currentOrDefer?.(match) !== false) match();
 }
 
 function pendingChanges(s: NavigatorState) {
   if (s.pendingChanges) return s.pendingChanges;
   const batch: NonNullable<NavigatorState["pendingChanges"]> = { lists: new Set() };
   s.pendingChanges = batch;
-  queueMicrotask(() => {
+  function flush() {
     if (s.pendingChanges !== batch) return;
+    if (s.visibleScope?.currentOrDefer?.(flush) === false) return;
     s.pendingChanges = undefined;
     try {
       const listChanged = batch.lists.size > 0 && refreshMainListWidget(batch.lists, false);
       if (!batch.detail?.() && listChanged) requestScopedRender(s.mainListRequestRender);
     } catch { /* the next explicit refresh can rebuild a failed presentation */ }
-  });
+  }
+  queueMicrotask(flush);
   return batch;
 }
 
@@ -319,12 +331,14 @@ function subscribeProvider(s: NavigatorState, provider: BackgroundWorkProvider):
     const stop = provider.onVisibleChanged(change => {
       if (!active || registering || s.visibleScope !== scope) return;
       if (!change) { refreshBackgroundWorkNavigator(); return; }
-      if (!matchesChange(scope, change)) return;
-      if (change.view !== "detail" && listRevision !== change.revision) {
-        listRevision = change.revision;
-        pendingChanges(s).lists.add(provider.id);
-      }
-      if (change.view !== "list") s.overlay?.notify(provider.id, change);
+      routeChange(scope, change, () => {
+        if (!active || s.visibleScope !== scope) return;
+        if (change.view !== "detail" && listRevision !== change.revision) {
+          listRevision = change.revision;
+          pendingChanges(s).lists.add(provider.id);
+        }
+        if (change.view !== "list") s.overlay?.notify(provider.id, change);
+      });
     }, scope);
     s.unsubscribers.set(provider.id, () => { active = false; stop(); });
   } catch { active = false; }
@@ -332,6 +346,7 @@ function subscribeProvider(s: NavigatorState, provider: BackgroundWorkProvider):
 }
 
 function resetVisibleScope(s: NavigatorState): void {
+  s.visibleScope?.dispose?.();
   s.visibleScope = undefined;
   s.pendingChanges = undefined;
   s.scopedRenderPending = false;
@@ -342,35 +357,87 @@ function resetVisibleScope(s: NavigatorState): void {
 
 function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
   const manager = ctx.sessionManager;
-  let leaf = manager?.getLeafId?.();
-  const readBranch = () => new Set(manager?.getBranch?.().map(entry => entry.id));
-  let branches = readBranch();
-  s.visibleScope = { workspace: ctx.cwd, sessionId: manager?.getSessionId?.(), includesBranch(id) {
-    const next = manager?.getLeafId?.();
-    if (leaf !== next && next !== undefined) {
-      if (next === null) branches.clear();
-      else if (typeof manager?.getEntry !== "function") {
-        // Lightweight hosts report branch switches through refreshNavigatorScope.
-        branches.add(next);
-      } else {
-        let cursor: string | null | undefined = next;
-        const appended: string[] = [];
-        while (cursor && !branches.has(cursor)) {
-          const entry = manager.getEntry(cursor);
-          if (!entry) break;
-          appended.push(cursor);
-          cursor = entry.parentId;
-        }
-        if (cursor === leaf) {
-          for (const entry of appended) branches.add(entry);
-        } else {
-          branches = readBranch();
-        }
-      }
+  const getLeaf = () => manager?.getLeafId?.();
+  let leaf = getLeaf() ?? null;
+  let indexedLeaf = leaf;
+  const parents = new Map(manager?.getBranch?.().map(entry => [entry.id, entry.parentId ?? null]));
+  let work: { target: string | null; cursor: string | null; suffix: string[]; phase: "walk" | "trim" | "append" } | undefined;
+  let scheduled: ReturnType<typeof setImmediate> | undefined;
+  const deferred = new Set<() => void>();
+  let overflowed = false;
+  const isCurrent = () => !work && (getLeaf() ?? null) === indexedLeaf;
+
+  function advance() {
+    const next = getLeaf() ?? null;
+    if (!work && next === indexedLeaf) return;
+    if (typeof manager?.getEntry !== "function") {
+      // Lightweight hosts report branch switches through refreshNavigatorScope.
+      if (next === null) parents.clear();
+      else parents.set(next, leaf);
+      leaf = indexedLeaf = next;
+      return;
     }
-    leaf = next;
-    return branches.has(id);
-  } };
+    const update = work ??= { target: next, cursor: next, suffix: [], phase: "walk" };
+    // Index a stable target in slices. A sibling transition also discards the
+    // old suffix before any deferred notice can use the new membership.
+    for (let budget = 8; budget > 0;) {
+      if (update.phase === "walk") {
+        if (!update.cursor || parents.has(update.cursor)) { update.phase = "trim"; continue; }
+        const entry = manager.getEntry(update.cursor);
+        if (!entry) { update.cursor = null; update.phase = "trim"; continue; }
+        update.suffix.push(update.cursor);
+        update.cursor = entry.parentId;
+      } else if (update.phase === "trim") {
+        if (!leaf || leaf === update.cursor) { update.phase = "append"; continue; }
+        const old = leaf;
+        leaf = parents.get(old) ?? null;
+        parents.delete(old);
+      } else {
+        const id = update.suffix.pop();
+        if (!id) { indexedLeaf = update.target; work = undefined; return; }
+        parents.set(id, leaf);
+        leaf = id;
+      }
+      budget--;
+    }
+  }
+
+  function schedule() {
+    scheduled = setImmediate(() => {
+      scheduled = undefined;
+      advance();
+      if (!isCurrent()) { schedule(); return; }
+      const callbacks = [...deferred];
+      deferred.clear();
+      const resync = overflowed;
+      overflowed = false;
+      if (resync) refreshBackgroundWorkNavigator(ctx);
+      else for (const callback of callbacks) {
+        try { callback(); } catch { /* One provider cannot block other scoped refreshes. */ }
+      }
+    });
+    scheduled.unref();
+  }
+
+  s.visibleScope = {
+    workspace: ctx.cwd, sessionId: manager?.getSessionId?.(),
+    includesBranch: id => isCurrent() && parents.has(id),
+    currentOrDefer(resume) {
+      if (isCurrent()) return true;
+      if (!scheduled) {
+        advance();
+        if (isCurrent()) return true;
+        schedule();
+      }
+      if (deferred.size < 256) deferred.add(resume);
+      else overflowed = true;
+      return false;
+    },
+    dispose() {
+      if (scheduled) clearImmediate(scheduled);
+      deferred.clear();
+    },
+  };
   // Subscribe first, then take the latest local snapshot, including any commits during registration.
   for (const provider of s.providers.values()) subscribeProvider(s, provider);
 }
@@ -532,6 +599,7 @@ function refreshMainListWidget(invalidated?: ReadonlySet<string>, request = true
   const ctx = s.uiCtx;
   const deps = s.deps;
   if (!ctx || !deps || !isNavigatorUiAvailable(ctx)) return false;
+  if (s.visibleScope?.currentOrDefer?.(() => refreshMainListWidget(invalidated)) === false) return false;
   const now = Date.now();
   const rows = listRows(now, invalidated);
   s.mainListRows = rows;
@@ -1494,7 +1562,9 @@ function createOverlayComponent(
     stopObservation = scope && provider?.observeDetail?.(id, change => {
       if (registering || closed || detailSubscription !== subscription || state().visibleScope !== scope) return;
       if (change) {
-        if (matchesChange(scope, change)) notifyDetail(providerId, change);
+        routeChange(scope, change, () => {
+          if (detailSubscription === subscription && state().visibleScope === scope) notifyDetail(providerId, change);
+        });
       } else refreshDetail();
     }, scope);
     registering = false;
@@ -1518,6 +1588,8 @@ function createOverlayComponent(
   }
   function refreshDetail() {
     if (closed) return;
+    const scope = state().visibleScope;
+    if (scope?.currentOrDefer?.(refreshDetail) === false) return;
     const { providerId } = detailSubscription;
     if (state().providers.get(providerId) !== detailSubscription.provider) observeDetail();
     prepareDetail(detailId,{logTailLines:logTailRows});
