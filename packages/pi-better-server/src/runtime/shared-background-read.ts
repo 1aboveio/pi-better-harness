@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
 import type { WorkScope, WorkSnapshot } from "./read-model.ts";
-import type { SharedBackground } from "./shared-background.ts";
+import { executionOwnerAbsent, type ExecutionOwner, type SharedBackground } from "./shared-background.ts";
 import { effectiveBackgroundPolicy } from "./background-policy.ts";
 // @ts-expect-error Generated policy reader. Loading it does not acquire a settings lock.
 import { readPermissionSettings } from "./domain/sandbox-policy/permission-settings.domain.mjs";
@@ -14,7 +14,8 @@ const listDigests = new Set([backgroundParametersDigest(ListParams), backgroundD
 export const BACKGROUND_LIST_PROJECTION_CAPABILITY = "runtime-background-list-projection-v1";
 
 export function sharedBackgroundRead(shared: SharedBackground, store: Store, command: Record<string, unknown>,
-    observe: (scope: WorkScope) => Promise<WorkSnapshot>, stopping: () => boolean): Promise<unknown> | undefined {
+    observe: (scope: WorkScope) => Promise<WorkSnapshot>, stopping: () => boolean, delivering: () => boolean,
+    deliveryOwner: ExecutionOwner | undefined, callbackCursors: Map<string, { after?: string }>): Promise<unknown> | undefined {
   if (Object.keys(command).some(key => key !== "id" && key !== "type" && key !== "authority" && key !== "projection")) throw new Error("unsupported Background request field");
   shared.verify();
   const record = readBackgroundAuthority(shared.root, shared.owner.instance, command.authority);
@@ -63,6 +64,7 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
     const deadline = performance.now() + 1000;
     for (;;) {
       verify();
+      if (!delivering()) throw new Error("not_accepted: Embedded delivery is fenced");
       try { return write(); }
       catch (error) {
         // Only a failed BEGIN IMMEDIATE leaves the claim safe to retry.
@@ -73,16 +75,28 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
     }
   }
   return (async () => {
+    if (!deliveryOwner || !delivering()) throw new Error("not_accepted: Embedded delivery is fenced");
     if (record.tool === "__background_receipt") {
       const token = record.params?.token;
-      return { receipted: record.params?.delivered === true && typeof token === "string"
-        && await writeNotification(() => store.receiptSharedParentCallback(record.owner, token, shared.owner.instance)) };
+      return { receipted: typeof token === "string" && await writeNotification(() =>
+        store.receiptSharedParentCallback(record.owner, token, deliveryOwner.instance, record.branchIds, record.params?.delivered === true)) };
     }
     const snapshot = await observe(scope);
     const tasks = snapshot.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
       (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }) => meta);
-    const operations = await writeNotification(() => store.claimSharedParentCallbacks(record.owner, record.branchIds, shared.owner.instance));
-    return { status: snapshot.status, tasks, deliveries: operations.map(operation => ({
+    const key = backgroundDigest([scope.cwd, scope.sessionId, record.branchIds]);
+    const { operations, more } = await writeNotification(() => {
+      const cursor = callbackCursors.get(key) ?? {};
+      const operations = store.claimSharedParentCallbacks(record.owner, record.branchIds, deliveryOwner.instance,
+        { owner: deliveryOwner, absent: executionOwnerAbsent, cursor });
+      callbackCursors.delete(key);
+      if (cursor.after) {
+        if (callbackCursors.size >= 128) callbackCursors.delete(callbackCursors.keys().next().value!);
+        callbackCursors.set(key, cursor);
+      }
+      return { operations, more: Boolean(cursor.after) };
+    });
+    return { status: snapshot.status, tasks, ...(more && { retryAfterMs: 50 }), deliveries: operations.map(operation => ({
       token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
       notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,
         origin: { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId }, branchId: operation.owner.branchId,

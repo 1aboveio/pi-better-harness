@@ -107,7 +107,7 @@ function observationClient(pi: ExtensionAPI, scope: { background: boolean; cwd: 
       const { connectWorkClient } = await import(module);
       const connect = async () => {
         checkOpen();
-        const client = embedded?.connect() ?? await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-background-state-v1"], {
+        const client = embedded ? profile!.connectEmbeddedObservation() : await connectWorkClient(socketPathFor(registration.serverDir), root, ["runtime-background-state-v1"], {
           signal: controller.signal, timeoutMs: 2500,
         });
         let subscribed = false;

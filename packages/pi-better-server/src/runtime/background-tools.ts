@@ -19,11 +19,12 @@ import { SHARED_EXECUTION_CAPACITY } from './domain/coordinator/src/shared-subag
 export async function createBackgroundTools(root: string, instance: string, draining: () => boolean = () => false, observe?: (scope: Record<string, unknown>) => Promise<any>, verificationMs = 30000,
     trace?: (slot: number, phase: 'queued' | 'executing' | 'recovery' | 'read-pending' | 'read-returned' | 'tool-pending' | 'tool-returned' | 'settled') => void,
     catalog = new CatalogSources(), recoveryDependencies?: Partial<RecoveryDependencies>,
-    { openCancellationClient, openObservationClient, shared, generationLease }: {
+    { openCancellationClient, openObservationClient, shared, generationLease, admitting = () => true }: {
         openCancellationClient?: () => Pick<WorkClient, 'ready' | 'request' | 'close'>;
         openObservationClient?: () => WorkClient;
         shared?: SharedBackground;
         generationLease?: number;
+        admitting?: () => boolean;
     } = {}) {
     shared?.verify();
     const load = (file: string) => import(`./domain/background-service/${file}.domain.mjs`);
@@ -284,6 +285,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                 const sharedLog = shared && record.tool === '__background_log';
                 const sharedRead = shared && ['list', 'status', 'log'].includes(action);
                 const sharedSpawn = action === 'spawn' && ['bg_task', 'bg_task_spawn'].includes(record.tool) && !record.params?.ssh;
+                if (shared && sharedSpawn && !admitting()) throw new Error('not_accepted: Embedded admissions are fenced');
                 if (shared && (record.version !== 2 || record.owner.kind !== 'parent-session'
                     || record.pid !== shared.owner.pid || record.start !== shared.owner.start || !sharedStop && !sharedLog && !sharedRead && !sharedSpawn)) {
                     throw new Error('not_accepted: Embedded Background supports local spawn, list, status, log and exact cancellation. Choose Managed and restart Pi for other operations.');

@@ -1,5 +1,5 @@
 import type { CoordinationStatus } from "../../../operation-coordinator/src/compatibility.ts";
-import type { ObservationFence } from "../../../operation-coordinator/src/shared-observation.ts";
+import type { ObservationLease } from "../../../operation-coordinator/src/shared-observation.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
 // @ts-expect-error Generated canonical coordinator.
 import { SHARED_OBSERVATION_CAPABILITY } from "./domain/coordinator/src/shared-observation.mjs";
@@ -12,7 +12,7 @@ export type ObservationWriter = {
   instanceId: string;
   buildId: string;
   coordination: CoordinationStatus;
-  role: "serving" | "staged";
+  role: "serving" | "staged" | "retained";
   observationCapabilities: readonly string[];
   sources: Readonly<Partial<Record<ObservationSourceId, "fenced" | "stopped" | "legacy">>>;
   /** Sources currently registered for scheduling by this host. */
@@ -79,11 +79,12 @@ type Activity = { state: string; reason?: string };
 
 /** A private host port. Client requests and the generation manager do not use this lease. */
 export function sharedObservationRuntime(shared: SharedBackground, store: Store, budget: ReturnType<typeof createWorkBudget>,
-    buildId: string | undefined, log: (message: string) => void) {
+    buildId: string | undefined, log: (message: string) => void, isServing = () => true) {
   const sources = new Map<ObservationSourceId, Registered>();
   const activity = new Map<ObservationSourceId, Activity>();
   let lease: ReturnType<Store["sharedObservationLease"]> | undefined;
-  let fence: ObservationFence | null = null;
+  let fence: ObservationLease | null = null;
+  let yieldUntil = 0;
   let running: Promise<void> | undefined;
   let closed = false;
 
@@ -101,6 +102,7 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
       && contract.capabilities.every(capability => writer.coordination.capabilities.includes(capability));
     let self = false;
     const preferred = new Set<string>();
+    const peerSources = new Set<ObservationSourceId>();
     const seen = new Set<string>();
     for (const writer of coverage.writers) {
       if (seen.has(writer.instanceId)) {
@@ -108,8 +110,14 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
         return;
       }
       seen.add(writer.instanceId);
+      const supported = compatible(writer);
+      if (supported && writer.instanceId !== shared.owner.instance) {
+        for (const scheduled of writer.schedules) {
+          if (writer.sources[scheduled] === "fenced") peerSources.add(scheduled);
+        }
+      }
       if (writer.sources[id] === "stopped") continue;
-      if (writer.sources[id] !== "fenced" || !compatible(writer)) {
+      if (writer.sources[id] !== "fenced" || !supported) {
         activity.set(id, { state: "restart-required", reason: `Restart the incompatible Embedded writer for ${id} before enabling shared observation. Compatible supervision continues.` });
         return;
       }
@@ -122,24 +130,30 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
       activity.set(id, { state: "standby" });
       return;
     }
-    return preferred;
+    return { preferred, peerSources };
   }
 
   function eligibleSources() {
-    if (closed) return [];
+    if (closed || !isServing()) return;
     shared.verify();
     const contract = store.coordinationStatus();
     let preferred: Set<string> | undefined;
+    const peerSources = new Set<ObservationSourceId>();
     const eligible = [...sources].filter(([id, source]) => {
       const result = check(id, source, contract);
       if (!result) return false;
       activity.set(id, { state: "standby" });
-      preferred = preferred ? new Set([...preferred].filter(writer => result.has(writer))) : result;
+      preferred = preferred ? new Set([...preferred].filter(writer => result.preferred.has(writer))) : result.preferred;
+      for (const offered of result.peerSources) peerSources.add(offered);
       return true;
     });
-    // Preference must cover the full eligible batch. A target which only
-    // understands one source cannot reserve the lease for that source alone.
-    return preferred?.size && !preferred.has(shared.owner.instance) ? [] : eligible;
+    if (!eligible.length) return;
+    const partial = [...peerSources].some(id => !eligible.some(([local]) => local === id));
+    // Peer registrations affect who gets a turn. Each source still establishes
+    // its own authority before it can read due work or commit.
+    if (partial && performance.now() < yieldUntil) return;
+    if (!partial && preferred?.size && !preferred.has(shared.owner.instance)) return;
+    return { eligible, partial };
   }
 
   async function runBatch() {
@@ -147,13 +161,13 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
     if (!releaseBudget) return;
     try {
       // An ineligible host never contends for the SQLite writer lock.
-      let eligible = eligibleSources();
-      if (eligible.length === 0) {
+      let selection = eligibleSources();
+      if (!selection) {
         if (fence) release();
         return;
       }
       lease ??= store.sharedObservationLease();
-      const authorize = () => (eligible = eligibleSources()).length > 0;
+      const authorize = () => !!(selection = eligibleSources());
       if (fence) {
         const renewed = lease.renew(fence, authorize);
         if (!renewed) {
@@ -162,8 +176,10 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
         }
         fence = renewed;
       } else fence = lease.acquire(shared.owner.instance, authorize);
-      if (!fence) return;
+      if (!fence || !selection) return;
       const active = fence;
+      const { eligible, partial } = selection;
+      const leaseWindow = Math.max(1, active.expiresAt - Date.now());
       const batch = batchContext(identity => executionOwnerStatus({ ...identity, instance: "" }));
       const limit = Math.floor(ENTITY_BUDGET / eligible.length);
       for (const [id, source] of eligible) {
@@ -171,7 +187,7 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
         if (sources.get(id) !== source) continue;
         activity.set(id, { state: "holder" });
         const commit = (write: () => true) => lease!.commit(active, () => {
-          if (fence !== active || sources.get(id) !== source) return false;
+          if (fence !== active || !isServing() || sources.get(id) !== source) return false;
           shared.verify();
           return !!check(id, source, store.coordinationStatus());
         }, write);
@@ -180,6 +196,11 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
           activity.set(id, { state: "suspended", reason: String(error) });
           log(`Embedded ${id} observation suspended: ${String(error)}`);
         }
+      }
+      if (partial && fence === active) {
+        // Give peers a full lease window to acquire even when they tick later.
+        yieldUntil = performance.now() + leaseWindow;
+        relinquish();
       }
     } catch (error) {
       for (const id of sources.keys()) activity.set(id, { state: "suspended", reason: String(error) });
@@ -218,11 +239,11 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
         if (sources.get(source.id) !== registered) return;
         sources.delete(source.id);
         activity.delete(source.id);
-        if (!sources.size) relinquish();
+        relinquish();
       };
     },
     run() {
-      if (!closed && sources.size) running ??= Promise.resolve().then(runBatch).finally(() => { running = undefined; });
+      if (!closed && isServing() && sources.size) running ??= Promise.resolve().then(runBatch).finally(() => { running = undefined; });
       return running;
     },
     activity: () => Object.fromEntries([...activity].map(([id, state]) => [`observation-${id}`, state])),
@@ -235,6 +256,9 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
 
   function relinquish() {
     try { release(); }
-    catch (error) { log(`Embedded shared observation release deferred until expiry: ${String(error)}`); }
+    catch (error) {
+      try { log(`Embedded shared observation release deferred until expiry: ${String(error)}`); }
+      catch { /* Diagnostics cannot affect handoff or expiry. */ }
+    }
   }
 }

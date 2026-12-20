@@ -107,10 +107,11 @@ function scenarios(label: string, make: () => Promise<Backend>) {
       let seen = "";
       tail.stdout!.on("data", (c: Buffer) => (seen += c));
       const exited = new Promise<number | null>((resolve) => tail.on("close", (code) => resolve(code)));
-      await waitFor("tail to attach", async () => {
+      await waitFor("tail to stream a complete turn", async () => {
         // Keep nudging until the tail has attached and relays a reply; attach is asynchronous.
-        await runCli(backend, ["steer", "alpha", "tail-me"]);
-        return seen.includes("echo:tail-me");
+        if (!seen.includes("echo:tail-me")) await runCli(backend, ["steer", "alpha", "tail-me"]);
+        const echo = seen.indexOf("echo:tail-me");
+        return echo >= 0 && seen.includes("-- turn ended --", echo);
       });
       assert.match(seen, /-- turn started --/);
       assert.match(seen, /-- turn ended --/);

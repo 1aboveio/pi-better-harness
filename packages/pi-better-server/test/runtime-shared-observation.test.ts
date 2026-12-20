@@ -13,6 +13,59 @@ import { createWorkBudget } from "../src/runtime/work-budget.ts";
 
 const supported = process.platform === "darwin" || process.platform === "linux";
 
+test("a preferred partial scheduler yields and both sources progress when registrations change", {
+  skip: !supported,
+}, async t => {
+  const agent = mkdtempSync(join(realpathSync(tmpdir()), "embedded-observation-coverage-"));
+  const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  t.after(() => {
+    if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+    rmSync(agent, { recursive: true, force: true });
+  });
+  const create = (instanceId: string) => {
+    const shared = openSharedBackground(agent, instanceId);
+    const store = openStore({ path: shared.database, sharedBackground: true });
+    const port = sharedObservationRuntime(shared, store, createWorkBudget(), instanceId, assert.fail);
+    return { store, port, writer: { instanceId, buildId: instanceId, role: "serving" as const,
+      coordination: store.coordinationStatus(), observationCapabilities: [SHARED_OBSERVATION_CAPABILITY] } };
+  };
+  const target = create("target"), peer = create("peer");
+  try {
+    const backgroundOnly: ObservationWriter = { ...target.writer,
+      sources: { background: "fenced", subagents: "stopped" }, schedules: ["background"] };
+    let writers = [backgroundOnly];
+    const committed: string[] = [];
+    const register = (host: typeof target, id: ObservationSourceId) => host.port.register({
+      id, coverage: () => ({ status: "verified", writers, verifiedTargetBuildId: "target" }),
+      due: () => ({ revision: 1, items: [{ id }] }), revision: () => 1,
+      observe: item => item.id, commit: () => true,
+      committed: () => { committed.push(`${host.writer.instanceId}:${id}`); },
+    });
+    register(target, "background");
+    await target.port.run();
+    assert.equal(target.store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY)?.hostId, "target");
+    writers = [backgroundOnly, { ...peer.writer, sources: { background: "fenced", subagents: "fenced" },
+      schedules: ["background", "subagents"] }];
+    const unregisterBackground = register(peer, "background");
+    register(peer, "subagents");
+    await target.port.run();
+    await target.port.run();
+    await peer.port.run();
+    assert.deepEqual(committed, ["target:background", "target:background", "peer:background", "peer:subagents"]);
+
+    // The incumbent gives up its claim immediately when it drops one source.
+    unregisterBackground();
+    assert.equal(target.store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY), null);
+    writers = [backgroundOnly, { ...peer.writer, sources: { background: "stopped", subagents: "fenced" }, schedules: ["subagents"] }];
+    await peer.port.run();
+    assert.equal(committed.at(-1), "peer:subagents");
+    assert.equal(target.store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY), null, "a disjoint Subagent scheduler also yields");
+  } finally {
+    for (const host of [target, peer]) { host.port.close(); host.store.close(); }
+  }
+});
+
 test("Embedded transfers a batch to the verified serving build and reports incompatible writers in Doctor", {
   skip: !supported,
 }, async t => {

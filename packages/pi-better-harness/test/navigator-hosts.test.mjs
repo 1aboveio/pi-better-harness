@@ -61,12 +61,13 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for bo
         }),
     };
     const profile = foregroundProfile(cwd);
-    if (!daemon) {
+    if (mode === "embedded") {
+        profile.offerEmbedded({ async start() { return host; } });
+    } else if (direct) {
         const decision = { backends: { subagents: mode, backgroundTasks: mode }, managed: { status: "unrequested" } };
         profile.start = async () => decision;
         profile.snapshot = () => decision;
         profile.status = () => ({});
-        profile.embedded = () => direct ? undefined : host;
     }
     const saved = createGoalSnapshot("Deliver the change", null);
     const entries = [

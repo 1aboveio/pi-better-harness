@@ -128,6 +128,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(a.sessionId, session.getSessionId());
   assert.equal(a.sessionId, b.sessionId);
   assert.equal(a.branchId, b.branchId);
+  for (const host of [a, b]) assert.equal(host.sharedSubagentAuthority, true, JSON.stringify(host));
   if (alternatePi) {
     assert.equal(a.piPackageDir, alternatePi, "the SDK still honors its package-directory override");
     const alternateMain = realpathSync(join(alternatePi, "dist/main.js"));
@@ -306,8 +307,23 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(requests.length, 1);
   for (let index = 0; index < 30; index++) bg.finish("capacity", String(index), { fixture: true }, writer);
   assert.equal(count(), 2);
-  const controller = updated ?? observer;
-  // The remote stop must reach the writer after its native recipient detaches.
+  let replacement: string | undefined;
+  if (!installedRoot) {
+    assert.deepEqual(await owner.call({ tool: "attach" }), { attached: true });
+    const switched = await owner.call({ tool: "handoff", params: { id } });
+    assert.equal(switched.status, "switched", JSON.stringify(switched));
+    assert.equal(switched.control, sharedWriter.instance);
+    assert.notEqual(switched.instanceId, sharedWriter.instance);
+    replacement = switched.instanceId;
+    assert.equal(journal.lookup(id)?.attempt.writerPid, attempt.writerPid);
+    assert.deepEqual(await owner.call(control("subagent_result", id)), { id, status: "running", outcome: null, verified: true });
+    await until("replacement Subagent activity covers the original branch", () => {
+      if (read(join(directory, `${ownerName}.activity-host.json`)) === replacement)
+        return read(join(directory, `${ownerName}.activity.json`)).some((run: { id: string }) => run.id === id) ? true : undefined;
+    });
+  }
+  const controller = updated ?? (replacement ? owner : observer);
+  // The stop must reach the original writer after its native recipient detaches.
   assert.equal((await controller.call(control("subagent_stop", id))).status, "requested");
   await until("coordinator terminal stop", () => operation(id)?.outcome === "killed" ? true : undefined);
   workerPids.delete(attempt.writerPid);
@@ -328,7 +344,19 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   writeFileSync(join(directory, `control-${contendedDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
   const contendedId = (await owner.call(launch(contended))).details?.runId;
   assert.ok(contendedId);
-  await until("contention worker reached model", () => requests.includes(contended) ? true : undefined);
+  if (replacement) {
+    const child = journal.lookup(contendedId)!;
+    assert.equal(child.writer.instance, replacement);
+    assert.deepEqual(read(child.attempt.preflightPath).tools, ["read"],
+      "the replacement's base-protocol Embedded child preflight only admits its requested read tool");
+  }
+  await until("contention worker reached model", () => requests.includes(contended) ? true : undefined).catch(error => {
+    const row = journal.lookup(contendedId);
+    const log = join(a.root, "subagents", "runs", contendedId, "output.log");
+    const state = { id: contendedId, writerInstance: row?.writer.instance, workerPid: row?.attempt.writerPid,
+      bootstrapped: row?.attempt.bootstrapped, outcome: row?.outcome };
+    throw new Error(`${error.message}\nContention worker: ${JSON.stringify(state)}\n${existsSync(log) ? readFileSync(log, "utf8").slice(-3000) : "Worker log not created"}`, { cause: error });
+  });
   const contendedAttempt = JSON.parse(String(operation(contendedId)?.data));
   workerPids.add(contendedAttempt.writerPid);
   if (installedRoot) assert.equal(contendedAttempt.sdkMain, attempt.sdkMain);

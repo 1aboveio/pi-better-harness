@@ -2088,10 +2088,12 @@ function installSubagents(pi, managed, generationFd) {
         && (profile.snapshot().backends.subagents === "direct" || runtimeMode().effectiveMode === "direct");
     const legacyRun = (id) => typeof id === "string" && /^sa_[a-z0-9]+_\d+$/i.test(id) && Boolean(readMeta(id)?.management);
     const embeddedRequest = async (key, tool, params, ctx, signal) => {
-        const host = profile?.embedded();
+        const { submitManagedLaunch } = await import("./managed-launch-client.domain.mjs");
+        const id = params?.id;
+        const admission = tool.startsWith("subagent_spawn");
+        const host = profile?.embeddedRoute("subagent", { admission, taskId: !admission && typeof id === "string" ? id : undefined });
         if (!host?.attachSubagentRecipient)
             throw profile?.componentUnavailable("subagents") ?? new Error("Shared Subagent authority is unavailable.");
-        const { submitManagedLaunch } = await import("./managed-launch-client.domain.mjs");
         return submitManagedLaunch(pi, ctx, key, tool, params, signal, undefined, host, true);
     };
     pi.on("before_agent_start", (event) => {
@@ -4415,7 +4417,7 @@ function installSubagents(pi, managed, generationFd) {
                             return JSON.stringify([file, ...[info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String)]);
                     });
                     invalidateEmbeddedBranch = transcript.invalidate;
-                    detachEmbeddedRecipient = host.attachSubagentRecipient?.({
+                    detachEmbeddedRecipient = profile.attachEmbeddedSubagentRecipient({
                         activity: embeddedWorkObservation({
                             root: host.root,
                             stop(id) {
