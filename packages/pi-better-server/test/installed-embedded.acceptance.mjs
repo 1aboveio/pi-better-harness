@@ -857,13 +857,20 @@ async function runAcceptance() {
     await a.rpc("new_session");
     heldOriginal();
     stages?.assertLiveOwner(offline.gate(prompt));
+    const deliveryStartedAt = Date.now();
     offline.release(prompt);
     report.originalModelGate.releasedElapsedMs = performance.now() - requestedAt;
     const receipt = await until("Ordinary owner completion was not persisted and receipted", () => notification(subagentId)?.entry);
+    const receiptObservedAt = Date.now();
     posixWorkers.delete(originalWorker.writerPid);
     const transcriptCallbacks = () => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry =>
       entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(`shared-subagent:${subagentId}`));
-    assert.deepEqual(transcriptCallbacks().map(entry => entry.id), [receipt]);
+    const completedCallbacks = transcriptCallbacks();
+    assert.deepEqual(completedCallbacks.map(entry => entry.id), [receipt]);
+    const transcriptAt = Date.parse(completedCallbacks[0].timestamp);
+    report.ordinaryDeliveryTiming = { releaseToTranscriptMs: Number.isFinite(transcriptAt) ? transcriptAt - deliveryStartedAt : null,
+      releaseToReceiptObservedMs: receiptObservedAt - deliveryStartedAt,
+      transcriptToReceiptObservedMs: Number.isFinite(transcriptAt) ? receiptObservedAt - transcriptAt : null };
     const completed = await b.tool("subagent_result", { id: subagentId, max_bytes: 8192 });
     assert.equal(completed.isError, false, JSON.stringify(completed));
     assert.ok(completed.result.content[0].text.includes(answer), JSON.stringify(completed));

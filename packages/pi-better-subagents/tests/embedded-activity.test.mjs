@@ -17,14 +17,12 @@ const { prepareSharedSubagentLaunch } = await import("../../pi-better-server/src
 const { sharedSubagentOwnerKey, SharedSubagentLaunchJournal, installSharedSubagentJournal } = await import("../../operation-coordinator/src/shared-subagent-launch.ts");
 const { createContext } = await import("../../operation-coordinator/src/sqlite.ts");
 
-function recipientJournal(t, active) {
+function recipientJournal(t) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     const domain = createContext(db);
     installSharedSubagentJournal(domain);
     const journal = new SharedSubagentLaunchJournal(domain, () => {});
-    // Stand in for the writer-maintenance path. Recipient reads use real SQLite.
-    journal.active = active;
     return { journal, add: ({ owner, id }) => db.prepare("INSERT INTO shared_subagent_slots_v1 VALUES (?,?,?,?)").run(id, owner, id, id),
         remove: id => db.prepare("DELETE FROM shared_subagent_slots_v1 WHERE id=?").run(id) };
 }
@@ -35,9 +33,8 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const sessionId = "parent";
     let branchId = "launch";
-    const active = [];
-    let reads = 0;
-    const { journal, add, remove } = recipientJournal(t, () => { reads++; return active; });
+    const { journal, add, remove } = recipientJournal(t);
+    const feed = t.mock.method(journal, "changePage");
     const runtime = prepareSharedSubagentLaunch({ root, owner: { instance: "host" }, verify() {} },
         { sharedSubagentLaunchJournal: () => journal }, undefined, "", true);
     t.after(() => runtime.close());
@@ -61,7 +58,6 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     function launch(index, branch = "launch") {
         const id = "sa_test_" + index;
         const owner = sharedSubagentOwnerKey({ workspace: cwd, sessionId, branchId: branch });
-        active.push({ id, owner, writer: { instance: "host", pid: process.pid } });
         add({ id, owner });
         const dir = join(root, "subagents/runs", id);
         mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -87,7 +83,7 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     t.after(provider.onActivityChanged(() => changes++, ctx));
     for (let i = 0; i < 4; i++) launch(i);
     launch(4, "sibling");
-    runtime.tick();
+    runtime.pollRecipient();
     assert.equal(hooks.listRows().length, 4);
     assert.equal((await activity()).length, 4);
     assert.equal(changes, 1);
@@ -105,42 +101,42 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     assert.doesNotMatch(lines, /worker-4/);
     setNavigatorView("flatten");
     assert.match(mounted.render(140).join("\n"), /worker-0/);
-    const before = reads;
+    const before = feed.mock.callCount();
     for (let frame = 0; frame < 60; frame++) mounted.render(140);
-    assert.equal(reads, before);
-    runtime.tick();
-    assert.equal(reads, before + 1);
+    assert.equal(feed.mock.callCount(), before);
+    runtime.pollRecipient();
+    assert.equal(feed.mock.callCount(), before + 1);
     assert.equal(changes, 1);
     branchId = null;
-    runtime.tick();
+    runtime.pollRecipient();
     assert.deepEqual(hooks.listRows(), []);
     branchId = "sibling";
-    runtime.tick();
+    runtime.pollRecipient();
     assert.deepEqual(hooks.listRows().map(row => row.name), ["worker-4"]);
     const sibling = mountNavigator();
     assert.match(sibling.render(140).join("\n"), /worker-4/);
     assert.deepEqual((await activity()).map(row => row.label), ["worker-4"]);
-    remove(active.pop().id);
-    runtime.tick();
+    remove("sa_test_4");
+    runtime.pollRecipient();
     assert.equal((await activity()).length, 0);
     assert.equal(widgets.get(MAIN_LIST_WIDGET_KEY), undefined);
     assert.equal(changes, 4);
-    active.push({ id: "sa_test_5", owner: sharedSubagentOwnerKey({ workspace: cwd, sessionId, branchId }),
-        writer: { instance: "host", pid: process.pid } });
-    add(active.at(-1));
-    runtime.tick();
+    add({ id: "sa_test_5", owner: sharedSubagentOwnerKey({ workspace: cwd, sessionId, branchId }) });
+    runtime.pollRecipient();
     await assert.rejects(activity, /unverified/);
-    remove(active.pop().id);
+    remove("sa_test_5");
     launch(5, "sibling");
-    runtime.tick();
+    runtime.pollRecipient();
     assert.equal((await activity()).length, 1);
     assert.equal(changes, 6);
 });
 
 for (const unrelated of [1, 16]) test(`one changed task, ${unrelated} unrelated Embedded sessions`, async t => {
     const root = process.env.TMPDIR;
-    let active = [], reads = 0;
-    const { journal, add } = recipientJournal(t, () => { reads++; return active; });
+    const { journal, add } = recipientJournal(t);
+    const feed = t.mock.method(journal, "changePage");
+    const repair = t.mock.method(journal, "visibleSlots");
+    const inspection = t.mock.method(journal, "inspectionDue");
     const details = t.mock.method(journal, "visibleSlot");
     const published = [];
     const hosts = Array.from({ length: unrelated + 1 }, (_, i) => {
@@ -155,12 +151,14 @@ for (const unrelated of [1, 16]) test(`one changed task, ${unrelated} unrelated 
         });
         return runtime;
     });
-    published.length = reads = 0;
-    active = [{ id: "sa_test_1", owner: sharedSubagentOwnerKey({ workspace: root, sessionId: "0", branchId: "launch" }),
-        writer: { instance: "host", pid: process.pid } }];
-    add(active[0]);
-    for (const host of hosts) host.tick();
+    published.length = 0;
+    feed.mock.resetCalls();
+    repair.mock.resetCalls();
+    add({ id: "sa_test_1", owner: sharedSubagentOwnerKey({ workspace: root, sessionId: "0", branchId: "launch" }) });
+    for (const host of hosts) host.pollRecipient();
     assert.deepEqual(published, [[0, 1]]);
-    assert.equal(reads, hosts.length, "each host still runs its independent maintenance read");
+    assert.equal(feed.mock.callCount(), hosts.length, "one change-page read per recipient poll");
+    assert.equal(repair.mock.callCount(), 0, "warmed recipients need no scoped repair");
+    assert.equal(inspection.mock.callCount(), 0, "recipient polling does not inspect writers");
     assert.equal(details.mock.callCount(), 1, "only the eligible observer queries task details");
 });

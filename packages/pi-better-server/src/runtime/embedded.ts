@@ -223,7 +223,6 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   const backgroundRequests = shared && lease.store.backgroundRequests();
   const recover = () => {
     if (!shared || stopping) return;
-    let subagentDemand = false;
     try {
       shared.verify();
       if (supervision?.idle) {
@@ -245,7 +244,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         }
       }
       recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
-      subagentDemand = subagents?.tick() ?? false;
+      try { subagents?.inspectShared(); }
+      finally { subagents?.pollRecipient(); }
       recoveryFailure = undefined;
     } catch (error) { recoveryFailure = String(error); }
     if (work?.idleForRelease && Date.now() - readsUsedAt >= 5000) {
@@ -256,7 +256,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         readFailure = { error, retryAt: Infinity };
       }).finally(() => { retiringReads = undefined; });
     }
-    recoveryTimer = setTimeout(recover, subagentDemand ? 500 : 1000);
+    recoveryTimer = setTimeout(recover, 1000);
     recoveryTimer.unref();
   };
   ports.set(root, resultPort);

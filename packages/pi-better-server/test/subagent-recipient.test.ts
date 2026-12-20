@@ -306,12 +306,16 @@ for (const [name, make, reader] of [["frontend", embeddedRecipientTranscript, sa
       }
       const attempts = t.mock.method(f.journal, "receiptNotification");
       f.observer.attach({ ...state, enqueue() { assert.fail("claimed receipts must not be redelivered"); } });
-      for (let i = 0; i < 100; i++) f.observer.tick();
+      const tick = () => {
+        const before = attempts.mock.callCount();
+        f.observer.tick();
+        assert.ok(attempts.mock.callCount() - before <= 32, "retry work has a fixed budget per poll");
+      };
+      for (let i = 0; i < 100; i++) tick();
       assert.equal(opens, 1, "unchanged unresolved receipt overflow must not reopen the transcript");
-      assert.ok(attempts.mock.callCount() <= 100 * 32, "retry work has a fixed budget per poll");
       if (fault === "replacement") f.add("notice-32", "launch", 1);
       else f.older.exec("DROP TRIGGER refuse_receipt");
-      for (let i = 0; i < 5; i++) f.observer.tick();
+      for (let i = 0; i < 5; i++) tick();
       const read = f.db.prepare("SELECT entry FROM shared_subagent_notifications_v1 WHERE id=?");
       assert.equal(read.get("notice-32")?.entry, "entry-32");
       assert.equal(opens, 1, "database progress does not change the saved revision");
@@ -320,11 +324,11 @@ for (const [name, make, reader] of [["frontend", embeddedRecipientTranscript, sa
       revision = "rewritten";
       if (fault === "replacement") f.add("notice-31", "launch", 1);
       else f.older.exec("UPDATE shared_subagent_notifications_v1 SET entry=NULL WHERE id='notice-31'; UPDATE shared_subagent_change_source_v1 SET generation='new-source'");
-      for (let i = 0; i < 5; i++) f.observer.tick();
+      for (let i = 0; i < 5; i++) tick();
       assert.equal(read.get("notice-31")?.entry, null, "a rewritten file cannot certify removed evidence");
       saved.set("entry-31", entries[32]!);
       revision = "persisted again";
-      for (let i = 0; i < 5; i++) f.observer.tick();
+      for (let i = 0; i < 5; i++) tick();
       assert.equal(read.get("notice-31")?.entry, "entry-31");
     });
   }

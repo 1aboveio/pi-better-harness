@@ -24,6 +24,10 @@ export default function (pi: ExtensionAPI) {
       publish("startup", JSON.stringify(phases));
     };
     const subscriptions: Array<ReturnType<NonNullable<typeof host>["connect"]>> = [];
+    let detachRecipient: (() => void) | undefined;
+    const originalKill = process.kill;
+    let measuredPid: number | undefined;
+    let presenceChecks = 0;
     try {
       phase("sessionStart");
       const harness = process.env.SHARED_SUBAGENT_INSTALLED === "1"
@@ -37,7 +41,8 @@ export default function (pi: ExtensionAPI) {
       const launchClient = generation
         ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-subagents/managed-launch-client.ts")).href
         : "../../../pi-better-subagents/managed-launch-client.ts";
-      host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true, generationLease: generation?.leaseFd });
+      host = await startSharedEmbeddedBackground(getAgentDir(), { sharedSubagents: true,
+        ordinarySubagents: process.env.SHARED_SUBAGENT_ORDINARY === "1", generationLease: generation?.leaseFd });
       const hello = await host!.client.ready;
       phase("hello");
       const workspace = ctx.cwd, sessionId = ctx.sessionManager.getSessionId();
@@ -63,27 +68,63 @@ export default function (pi: ExtensionAPI) {
         while (!existsSync(command)) await delay(10);
         const request = JSON.parse(readFileSync(command, "utf8"));
         if (request.tool === "quit") break;
+        if (request.tool === "suspend") {
+          publish(`reply-${sequence}`, JSON.stringify({ suspending: true }));
+          // Pause the event loop between commands, outside any SQLite transaction.
+          const wait = new Int32Array(new SharedArrayBuffer(4));
+          const deadline = performance.now() + 20_000;
+          while (!existsSync(file("resume"))) {
+            if (performance.now() >= deadline) throw new Error("Timed out waiting to resume the inspection fixture");
+            Atomics.wait(wait, 0, 0, 20);
+          }
+          publish("resumed", JSON.stringify({ resumed: true }));
+          continue;
+        }
         let result;
         try {
-          if (request.tool === "metrics") {
+          if (request.tool === "measure-writer") {
+            measuredPid = request.pid;
+            presenceChecks = 0;
+            process.kill = (pid, signal) => {
+              if (pid === measuredPid && signal === 0) presenceChecks++;
+              return originalKill(pid, signal);
+            };
+            result = { measuredPid };
+          } else if (request.tool === "metrics") {
             for (let index = subscriptions.length; index < request.sessions; index++) {
               const client = host!.connect(); subscriptions.push(client);
               await client.subscribe({ background: true, cwd: ctx.cwd, sessionId: `unrelated-${index}` });
             }
-            result = await host!.client.request("runtime_subagent_metrics");
+            result = { ...await host!.client.request("runtime_subagent_metrics"), ...(measuredPid !== undefined && { presenceChecks }) };
+          } else if (request.tool === "subagent-state") result = host!.capabilityActivity().subagents;
+          else if (request.tool === "attach") {
+            detachRecipient?.();
+            detachRecipient = host!.attachSubagentRecipient!({
+              scope: () => ({ workspace, sessionId, branchIds: ctx.sessionManager.getBranch().map(entry => entry.id) }),
+              activity(runs) { publish("activity", JSON.stringify(runs)); return true; },
+              reconcile() {},
+              enqueue(event) { if (event.claim()) publish("notification", JSON.stringify({ ...event, at: Date.now() })); },
+            });
+            result = { attached: true };
+          } else if (request.tool === "detach") {
+            detachRecipient?.();
+            detachRecipient = undefined;
+            result = { detached: true };
           } else if (request.tool === "bg_task_spawn") result = await spawnBackground(request.key, request.params);
           else if (request.tool === "background_status") {
             const { rows } = await host!.client.get({ ...backgroundScope, id: request.params.id, detail: true });
             result = rows.find(row => row.meta.id === request.params.id)?.meta ?? null;
           } else {
             const { submitManagedLaunch } = await import(launchClient);
-            result = await submitManagedLaunch(pi, ctx, request.key, request.tool, request.params, undefined, undefined, host!);
+            result = await submitManagedLaunch(pi, ctx, request.key, request.tool, request.params, undefined, undefined, host!, request.ordinary === true);
           }
         } catch (error) { result = { error: String(error) }; }
         publish(`reply-${sequence}`, JSON.stringify(result));
       }
     } catch (error) { publish("failure", String((error as Error).stack)); }
     finally {
+      process.kill = originalKill;
+      detachRecipient?.();
       subscriptions.forEach(client => client.close());
       await host?.stop();
       ctx.shutdown();
