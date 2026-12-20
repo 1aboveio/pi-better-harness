@@ -243,17 +243,17 @@ export function openStore(options) {
         parentRecoveryRevision(scope) { alive(); return parentRecoveryRevision(ctx, scope); },
         setParentCallbackPending(taskId, pending) { alive(); return setParentCallbackPending(ctx, taskId, pending); },
         listPendingParentCallbacks(scope, options) { alive(); return listPendingParentCallbacks(ctx, scope, options); },
-        claimSharedParentCallbacks(scope, branchIds, instance) {
+        claimSharedParentCallbacks(scope, branchIds, instance, recovery) {
             alive();
             if (!options.sharedBackground)
                 throw new Error('Shared Background notification requires its private namespace');
-            return claimSharedParentCallbacks(ctx, scope, branchIds, instance);
+            return claimSharedParentCallbacks(ctx, scope, branchIds, instance, recovery);
         },
-        receiptSharedParentCallback(scope, operationId, instance) {
+        receiptSharedParentCallback(scope, operationId, instance, branchIds, delivered) {
             alive();
             if (!options.sharedBackground)
                 throw new Error('Shared Background notification requires its private namespace');
-            return receiptSharedParentCallback(ctx, scope, operationId, instance);
+            return receiptSharedParentCallback(ctx, scope, operationId, instance, branchIds, delivered);
         },
         listRecentBackgroundTerminals(options) { alive(); return listRecentBackgroundTerminals(ctx, options); },
         seedPendingParentCallbacks(options) { alive(); return seedPendingParentCallbacks(ctx, options); },

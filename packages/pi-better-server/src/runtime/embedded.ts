@@ -34,6 +34,8 @@ const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-b
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
 const reads = new Set(["runtime_get_snapshot", "runtime_subscribe", "runtime_unsubscribe", "runtime_get_metrics"]);
 const cancellationCommands = new Set(["runtime_cancellation_status", "runtime_cancel_task", "runtime_query_cancellation"]);
+type Phase = "staged" | "serving" | "retained";
+type ResultPort = { instanceId: string; retain(): void; readyToReplace(): boolean; deliveryOwner: ExecutionOwner | undefined };
 
 /** Bounded foreground host. Only fresh, isolated POSIX state is supported by this probe. */
 export function startEmbeddedProbe(agentDirectory: string, log = (_message: string) => {}) {
@@ -54,14 +56,25 @@ export function startEmbeddedProbe(agentDirectory: string, log = (_message: stri
 }
 
 /** Shared local Background execution for cooperating process-local hosts. */
-export async function startSharedEmbeddedBackground(agentDirectory: string, options: {
+export async function startSharedEmbeddedBackground(agentDirectory: string, options: SharedEmbeddedOptions = {}) {
+  return openSharedEmbedded(agentDirectory, options, false);
+}
+
+type SharedEmbeddedOptions = {
   log?: (message: string) => void;
   onStage?: (stage: SharedBackgroundStage) => void;
   currentSupervisorReview?: CurrentSupervisorReview;
   generationLease?: number;
   sharedSubagents?: boolean;
   ordinarySubagents?: boolean;
-} = {}) {
+};
+
+/** Load a verified generation with no admissions, delivery, or recovery. */
+export function stageSharedEmbeddedBackground(agentDirectory: string, options: SharedEmbeddedOptions = {}) {
+  return openSharedEmbedded(agentDirectory, options, true);
+}
+
+async function openSharedEmbedded(agentDirectory: string, options: SharedEmbeddedOptions, staged: boolean) {
   // Capture the foreground SDK before startup or a later launch crosses an await.
   let sharedSubagentSdkMain: string | undefined;
   let sharedSubagentRefusal: string | undefined;
@@ -101,18 +114,22 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
     catch (error) { lease.release(); throw error; }
     prepareDarwinSourceWatch();
     return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease,
-      sharedSubagentSdkMain, options.ordinarySubagents, sharedSubagentRefusal);
+      sharedSubagentSdkMain, options.ordinarySubagents, sharedSubagentRefusal, staged);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
   lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number,
-  sharedSubagentSdkMain?: string, ordinarySubagents = false, sharedSubagentRefusal?: string) {
-  const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
-  if (ports.has(root)) {
+  sharedSubagentSdkMain?: string, ordinarySubagents = false, sharedSubagentRefusal?: string, staged = false) {
+  const ports: Map<string, ResultPort> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
+  if (!staged && ports.has(root)) {
     lease.release();
     throw new Error("An Embedded host already owns this namespace in this Pi process");
   }
+  let phase: Phase = staged ? "staged" : "serving";
+  let paused = false;
+  let deliveryOwner = shared?.owner;
+  let detachRecipient: (() => void) | undefined;
   let work: WorkQueryExecutor | undefined;
   let subagents: ReturnType<typeof prepareSharedSubagentLaunch> | undefined;
   try {
@@ -164,6 +181,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     }
   };
   const requests = new Set<Promise<unknown>>();
+  const admitting = () => phase === "serving" && !paused && !stopping;
+  let retirable: (() => void) | undefined;
   let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
   let supervisorEvents: ReturnType<typeof supervisorEventRuntime> | undefined;
   const supervisorScopes = new Map<object, { workspace: string; sessionId: string }>();
@@ -211,7 +230,14 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       throw error;
     }).finally(() => { openingSupervision = undefined; });
   };
-  const resultPort = { async status() {
+  const resultPort = { instanceId: instance, get deliveryOwner() { return deliveryOwner; },
+    readyToReplace: () => paused && !stopping && requests.size === 0, retain() {
+    phase = "retained";
+    try { detachRecipient?.(); } catch (error) {
+      try { log(`Embedded recipient cleanup failed: ${String(error)}`); } catch { /* Logging cannot change the fence. */ }
+    }
+    detachRecipient = undefined;
+  }, async status() {
     if (stopping) throw new Error("Embedded runtime is stopping");
     shared?.verify();
     const current = supervision;
@@ -224,7 +250,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let idleChecks = 0;
   const backgroundRequests = shared && lease.store.backgroundRequests();
   const recover = () => {
-    if (!shared || stopping) return;
+    if (!shared || stopping || phase === "staged") return;
     try {
       // Keep the one-second eligibility and recipient deadlines. While Background is
       // quiescent only the full maintenance pass backs off. A failed pass retries
@@ -233,11 +259,17 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         && !recoveryFailure && !backgroundRequests.hasSharedRecoveryWork();
       if (!idle || idleChecks === 0) {
         shared.verify();
-        recoverBackground(shared);
+        if (phase === "serving" || supervision || openingSupervision) recoverBackground(shared);
+      }
+      if (phase === "retained" && retirable && canRetire()) {
+        retirable();
+        return;
       }
       idleChecks = idle ? (idleChecks + 1) % 5 : 0;
-      try { subagents?.inspectShared(); }
-      finally { subagents?.pollRecipient(); }
+      if (phase === "serving") {
+        try { subagents?.inspectShared(); }
+        finally { subagents?.pollRecipient(); }
+      }
       recoveryFailure = undefined;
     } catch (error) { recoveryFailure = String(error); }
     if (work?.idleForRelease && Date.now() - readsUsedAt >= 5000) {
@@ -272,7 +304,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     }
     recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
   }
-  ports.set(root, resultPort);
+  if (!staged) ports.set(root, resultPort);
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", BACKGROUND_LIST_PROJECTION_CAPABILITY) : capabilities;
   if (subagents) localCapabilities.push("runtime-shared-subagent-v1");
   if (subagents && ordinarySubagents) localCapabilities.push("runtime-shared-subagent-tools-v1");
@@ -303,23 +335,27 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     if (!work && type === "runtime_get_metrics") return Promise.resolve({ executor: { worker: "inactive" }, inboxDiagnosticsFresh: false });
     if (!work && (type === "runtime_get_snapshot" || type === "runtime_subscribe")) workScope(command.scope);
     if (reads.has(type)) return;
+    if (phase === "staged") throw new Error("not_accepted: Embedded candidate is staged");
+    const servingAtDispatch = phase === "serving";
     if (type === "runtime_background_tool" && requests.size >= 64) throw new Error("runtime-overloaded: Background request capacity");
     const request = Promise.resolve().then(async () => {
       if (stopping) throw new Error("Embedded runtime is stopping");
       if (subagents && type === "runtime_launch_subagent") {
         const release = lease.budget.enter("control");
         if (!release) throw new Error("runtime-overloaded: control source capacity");
-        try { return await subagents.handle(command); } finally { release(); }
+        try { return await subagents.handle(command, admitting); } finally { release(); }
       }
       if (type === "runtime_background_tool") {
         const observe = async (scope: Record<string, unknown>) => (await openReads()).snapshot(scope);
-        const sharedRead = shared && sharedBackgroundRead(shared, lease.store, command, scope => observe({ ...scope }), () => Boolean(stopping));
+        const sharedRead = shared && sharedBackgroundRead(shared, lease.store, command, scope => observe({ ...scope }),
+          () => Boolean(stopping), () => servingAtDispatch && phase === "serving", deliveryOwner);
         if (sharedRead) return sharedRead;
         if (retiringBackground) await retiringBackground;
         if (stopping) throw new Error("Embedded runtime is stopping");
         if (Date.now() < backgroundRetryAt) throw new Error(backgroundFailure);
         background ??= createBackgroundTools(root, instance, () => Boolean(stopping), observe,
-          undefined, undefined, undefined, undefined, { openCancellationClient: () => connect(), shared, generationLease }).then(opened => {
+          undefined, undefined, undefined, undefined, { openCancellationClient: () => connect(), shared, generationLease,
+            admitting }).then(opened => {
           backgroundFailure = undefined;
           return openedBackground = opened;
         }).catch(error => {
@@ -414,8 +450,60 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   };
   const client = connect();
   recover();
+  function canRetire() {
+    shared?.verify();
+    return phase === "retained" && requests.size === 0 && clients.size === 1 && !supervision && !openingSupervision
+      && !backgroundRequests.sharedExecutionOwners(ENTITY_BUDGET).some((owner: ExecutionOwner) => owner.instance === instance)
+      && !subagents?.hasOwnedWork();
+  }
+  function attachRecipient(recipient: Parameters<NonNullable<typeof subagents>["attachRecipient"]>[0], stage: boolean) {
+    if (!subagents || phase !== (stage ? "staged" : "serving") || stopping) throw new Error("Embedded recipient generation is fenced");
+    const detach = detachRecipient = subagents.attachRecipient(recipient, () => phase === "serving" && !stopping, stage);
+    return () => { detach(); if (detachRecipient === detach) detachRecipient = undefined; };
+  }
   return { client, connect, root, instanceId: instance, pid: process.pid, threadId, sharedSubagentRefusal, supervisorAvailable,
-    attachSubagentRecipient: ordinarySubagents ? subagents?.attachRecipient : undefined,
+    attachSubagentRecipient: ordinarySubagents && subagents ? (recipient: Parameters<typeof attachRecipient>[0]) => attachRecipient(recipient, false) : undefined,
+    handoff: shared && {
+      version: 1 as const,
+      get phase() { return phase; },
+      busy: () => requests.size !== 0,
+      async whenIdle() { while (requests.size && !stopping) await Promise.allSettled(requests); },
+      pauseAdmissions() {
+        if (phase !== "serving" || paused || stopping) throw new Error("Embedded serving admissions are unavailable");
+        paused = true;
+        return () => { paused = false; };
+      },
+      stageRecipient: (recipient: Parameters<typeof attachRecipient>[0]) => attachRecipient(recipient, true),
+      onRetirable(retire: () => void) { retirable = retire; },
+      activate(previousInstanceId: string) {
+        if (phase !== "staged" || stopping) throw new Error("Embedded candidate is unavailable");
+        shared.verify();
+        lease.store.coordinationStatus();
+        const previous = ports.get(root);
+        if (!previous?.deliveryOwner || previous.instanceId !== previousInstanceId) throw new Error("Embedded serving owner changed");
+        if (typeof previous.readyToReplace !== "function") throw new Error("Embedded serving owner requires restart");
+        if (!previous.readyToReplace()) throw new Error("Embedded serving owner is busy");
+        previous.retain();
+        deliveryOwner = previous.deliveryOwner;
+        phase = "serving";
+        ports.set(root, resultPort);
+        // Schedule recovery after the foreground publishes the new route.
+        recoveryTimer = setTimeout(recover, 0).unref();
+      },
+      taskOwner(kind: "background" | "subagent", id: string) {
+        shared.verify();
+        lease.store.coordinationStatus();
+        if (kind === "subagent") {
+          const row = subagents?.lookup(id);
+          return row && { instanceId: row.writer.instance, terminal: row.outcome !== null };
+        }
+        const operation = lease.store.listOperations({ taskId: id })[0];
+        if (!operation) return;
+        const owner = backgroundRequests.executionOwner(operation.operationId);
+        if (!owner) throw new Error("outcome_unknown: Embedded Background execution owner is unavailable");
+        return { instanceId: owner.instance, terminal: operation.phase !== "running" };
+      },
+    },
     serverVersion: SERVER_VERSION,
     serverIdentity: shared
       ? createHash("sha256").update(readFileSync(new URL("../version.ts", import.meta.url))).digest("hex") : undefined,
@@ -458,7 +546,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         try { try { await subagents?.close(); } finally { await cancellation?.close(); } }
         finally {
           try { await supervision?.close(); }
-          finally { ports.delete(root); try { await (retiringReads ?? work?.close(false, deferWatchCleanup)); } finally { lease.release(); } }
+          finally { if (ports.get(root) === resultPort) ports.delete(root); try { await (retiringReads ?? work?.close(false, deferWatchCleanup)); } finally { lease.release(); } }
         }
       }
     });

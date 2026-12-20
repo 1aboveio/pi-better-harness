@@ -674,10 +674,15 @@ export class ManagedSubagentHost {
                     runId: meta.id, sessionId: meta.sessionId, status: meta.status,
                 })) }, content: [{ type: "text", text: `Original launch ${status}; no replacement attempt was dispatched.` }] };
     }
-    handle(command, onAccepted) {
+    handle(command, onAccepted, admitting = () => true) {
         if (Object.keys(command).some(key => !["id", "type", "authority"].includes(key)))
             return Promise.reject(new Error("unsupported launch field"));
-        return this.dispatch(() => this.grant(command.authority), command.authority, onAccepted);
+        return this.dispatch(() => {
+            const record = this.grant(command.authority);
+            if (record.tool.startsWith("subagent_spawn") && !admitting())
+                throw new Error("not_accepted: Embedded admissions are fenced");
+            return record;
+        }, command.authority, onAccepted);
     }
     async launchSupervision(input) {
         const { subject: { workspace, sessionId, branchId, sessionFile, sources }, requestId, prompt, maxMinutes = 1, sandbox } = input;

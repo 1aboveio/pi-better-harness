@@ -4,8 +4,11 @@ import { mapOperation } from './rows.ts';
 import { getRow, getRows, run, type StoreContext } from './sqlite.ts';
 import { requireBoolean, requireCounter, requireId, requirePath } from './validate.ts';
 import type { OperationRecord } from './types.ts';
+import type { BackgroundRequest } from './background-requests.ts';
 
 export interface ParentCallbackScope { sessionId: string; workspace: string }
+type CallbackWriter = NonNullable<BackgroundRequest['writerFence']>;
+export type CallbackRecovery = { owner: CallbackWriter; absent(owner: CallbackWriter): boolean };
 export interface ParentCallbackPage { after?: string; limit?: number }
 export interface RecentBackgroundTerminalPage {
     since: number;
@@ -42,35 +45,59 @@ export function listPendingParentCallbacks(ctx: StoreContext, scope: ParentCallb
         ORDER BY p.operation_id LIMIT ?`, ...scopeValues(scope), options.after === undefined ? '' : requireId('after', options.after), pageSize(options.limit)).map(mapOperation);
 }
 
-/** Transfer one bounded page. An uncertain handoff never reissues the callback. */
-export function claimSharedParentCallbacks(ctx: StoreContext, scope: ParentCallbackScope, branchIds: string[], instance: string) {
+/** Transfer one bounded page, reclaiming a fenced delivery only after its process exits. */
+export function claimSharedParentCallbacks(ctx: StoreContext, scope: ParentCallbackScope, branchIds: string[], instance: string, recovery?: CallbackRecovery) {
     const [workspace, sessionId] = scopeValues(scope);
     const writer = requireId('instance', instance);
-    const pageSql = `SELECT o.* FROM background_parent_callbacks p JOIN operations o ON o.operation_id=p.operation_id
+    const pageSql = `SELECT o.*, c.value AS callback_claim FROM background_parent_callbacks p JOIN operations o ON o.operation_id=p.operation_id
+        LEFT JOIN coordinator_state c ON c.key='shared-background-callback-v1:' || o.operation_id
         WHERE p.owner_kind='parent-session' AND p.owner_workspace=? AND p.owner_session_id=? AND o.terminal_revision>0
         AND (o.owner_branch_id IS NULL OR EXISTS (SELECT 1 FROM json_each(?) WHERE value=o.owner_branch_id))
-        AND NOT EXISTS (SELECT 1 FROM coordinator_state WHERE key='shared-background-callback-v1:' || o.operation_id)
-        ORDER BY p.operation_id LIMIT 16`;
+        AND (c.key IS NULL OR (? AND json_type(c.value,'$.owner.pid')='integer' AND json_extract(c.value,'$.writer')<>?))
+        ORDER BY p.operation_id LIMIT ?`;
     const branches = JSON.stringify(branchIds);
-    if (!getRow(ctx, pageSql, workspace, sessionId, branches)) return [];
+    const page = () => {
+        const checked = new Map<string, boolean>();
+        return getRows(ctx, pageSql, workspace, sessionId, branches, Number(Boolean(recovery)), writer, recovery ? 128 : 16).filter(row => {
+            if (row.callback_claim === null) return true;
+            const owner = (JSON.parse(String(row.callback_claim)) as { owner: CallbackWriter }).owner;
+            const key = JSON.stringify(owner);
+            if (!checked.has(key)) checked.set(key, recovery!.absent(owner));
+            return checked.get(key);
+        }).slice(0, 16).map(mapOperation);
+    };
+    if (!page().length) return [];
     return ctx.transaction(() => {
-        const records = getRows(ctx, pageSql, workspace, sessionId, branches).map(mapOperation);
+        const records = page();
         for (const operation of records) {
-            run(ctx, 'INSERT INTO coordinator_state(key,value) VALUES (?,?)', `shared-background-callback-v1:${operation.operationId}`,
-                JSON.stringify({ writer, terminalRevision: operation.terminalRevision, state: 'handoff-unknown' }));
-            setParentCallbackPending(ctx, operation.taskId, false);
+            run(ctx, 'INSERT OR REPLACE INTO coordinator_state(key,value) VALUES (?,?)', `shared-background-callback-v1:${operation.operationId}`,
+                JSON.stringify({ writer, terminalRevision: operation.terminalRevision, state: 'handoff-unknown', owner: recovery?.owner }));
+            if (!recovery) setParentCallbackPending(ctx, operation.taskId, false);
         }
         return records;
     });
 }
 
-export function receiptSharedParentCallback(ctx: StoreContext, scope: ParentCallbackScope, operationId: string, instance: string) {
+export function receiptSharedParentCallback(ctx: StoreContext, scope: ParentCallbackScope, operationId: string, instance: string,
+    branchIds?: string[], delivered = true) {
     const [workspace, sessionId] = scopeValues(scope);
     const id = requireId('operationId', operationId);
-    return ctx.transaction(() => run(ctx, `UPDATE coordinator_state SET value=json_set(value,'$.state','delivered')
-        WHERE key=? AND json_extract(value,'$.writer')=? AND EXISTS (SELECT 1 FROM operations
-            WHERE operation_id=? AND owner_kind='parent-session' AND owner_workspace=? AND owner_session_id=?)`,
-        `shared-background-callback-v1:${id}`, requireId('instance', instance), id, workspace, sessionId) === 1);
+    return ctx.transaction(() => {
+        const operation = getRow(ctx, `SELECT task_id FROM operations WHERE operation_id=? AND owner_kind='parent-session'
+            AND owner_workspace=? AND owner_session_id=? AND (? OR owner_branch_id IS NULL OR owner_branch_id IN (SELECT value FROM json_each(?)))`,
+        id, workspace, sessionId, Number(!branchIds || !delivered), JSON.stringify(branchIds ?? []));
+        if (!operation) return false;
+        const claim = `shared-background-callback-v1:${id}`;
+        const writer = requireId('instance', instance);
+        if (!delivered) {
+            run(ctx, `DELETE FROM coordinator_state WHERE key=? AND json_extract(value,'$.writer')=?
+                AND json_extract(value,'$.state')='handoff-unknown' AND json_type(value,'$.owner.pid')='integer'`, claim, writer);
+            return false;
+        }
+        const changed = run(ctx, `UPDATE coordinator_state SET value=json_set(value,'$.state','delivered') WHERE key=? AND json_extract(value,'$.writer')=?`, claim, writer);
+        if (changed) setParentCallbackPending(ctx, String(operation.task_id), false);
+        return changed === 1;
+    });
 }
 
 export function listRecentBackgroundTerminals(ctx: StoreContext, options: RecentBackgroundTerminalPage): OperationRecord[] {

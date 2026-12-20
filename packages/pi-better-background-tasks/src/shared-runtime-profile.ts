@@ -24,6 +24,17 @@ export type EmbeddedHost = {
     sharedSubagentRefusal?: string;
     supervisorAvailable?: boolean;
     attachSubagentRecipient?(recipient: EmbeddedSubagentRecipient): () => void;
+    handoff?: {
+        version: 1;
+        phase: "staged" | "serving" | "retained";
+        busy(): boolean;
+        whenIdle(): Promise<void>;
+        pauseAdmissions(): () => void;
+        stageRecipient(recipient: EmbeddedSubagentRecipient): () => void;
+        activate(previousInstanceId: string): void;
+        taskOwner(kind: "background" | "subagent", id: string): { instanceId: string; terminal: boolean } | undefined;
+        onRetirable(retire: () => void): void;
+    };
 };
 export type EmbeddedSubagentScope = { workspace: string; sessionId: string; branchIds: readonly string[];
     /** Stable only while this scope grows by appending entries. */
@@ -41,8 +52,98 @@ export interface EmbeddedConnection {
     request(type: string, params?: Record<string, unknown>, options?: { trackLaunchOutcome?: boolean }): Promise<any>;
     onChange(listener: () => void): () => void;
     subscribe(scope: Record<string, unknown>): Promise<unknown>;
+    get(scope: Record<string, unknown>): Promise<any>;
+    readonly snapshot?: any;
     readonly closed: boolean;
     close(): void;
+}
+
+export type VerifiedEmbeddedCandidate = {
+    generation: string;
+    /** Called with the current host's original startup mode and policy already selected. */
+    stage(): Promise<EmbeddedHost>;
+    /** Recheck the current install, Doctor decision and local evidence immediately before commit. */
+    revalidate(serving: EmbeddedHost, candidate: EmbeddedHost): Promise<boolean>;
+};
+export type EmbeddedHandoffResult =
+    | { status: "switched" | "already-serving"; generation: string; instanceId: string }
+    | { status: "deferred"; ready: Promise<void> }
+    | { status: "blocked" | "restart-required"; reason: string };
+
+class EmbeddedObservation {
+    private current: EmbeddedConnection;
+    private off: () => void;
+    private listeners = new Set<() => void>();
+    private scope?: Record<string, unknown>;
+    private revision = 0;
+    private pending = 0;
+    private disposed = false;
+    private release: () => void;
+
+    constructor(host: EmbeddedHost, release: () => void) {
+        this.release = release;
+        this.current = host.connect();
+        this.off = this.watch(this.current);
+    }
+
+    private watch(connection: EmbeddedConnection) {
+        return connection.onChange(() => { if (this.current === connection && !this.disposed) this.publish(); });
+    }
+    publish() { for (const listener of this.listeners) { try { listener(); } catch { /* Observers cannot own the route. */ } } }
+    get closed() { return this.disposed || this.current.closed; }
+    get ready() { return this.current.ready; }
+    get snapshot() { return this.current.snapshot; }
+    get(scope: Record<string, unknown>) { return this.current.get(scope); }
+    onChange(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+
+    async subscribe(scope: Record<string, unknown>) {
+        const revision = ++this.revision;
+        const accepted = structuredClone(scope);
+        this.pending++;
+        try {
+            const snapshot = await this.current.subscribe(accepted);
+            if (revision === this.revision) this.scope = accepted;
+            return snapshot;
+        } finally { this.pending--; }
+    }
+
+    async stage(host: EmbeddedHost) {
+        if (this.pending || this.closed) throw new Error("Embedded subscription changed during handoff");
+        const revision = this.revision;
+        const current = host.connect();
+        try {
+            const hello = await current.ready;
+            if (hello.instanceId !== host.instanceId || !hello.capabilities?.includes("runtime-subscriptions-v1"))
+                throw new Error("Embedded replacement subscription capability could not be verified");
+            if (this.scope) {
+                await current.subscribe(this.scope);
+                // Initial subscribe can acknowledge before the index is authoritative.
+                const deadline = performance.now() + 5000;
+                while (current.snapshot?.status === "rebuilding" && performance.now() < deadline) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                }
+                if (current.snapshot?.status !== "ready") throw new Error(current.snapshot?.reason ?? "Embedded replacement snapshot unavailable");
+            }
+            return { valid: () => this.disposed || (revision === this.revision && !this.closed && !current.closed),
+                close: () => current.close(), commit: () => {
+                    if (this.disposed) { current.close(); return; }
+                    const previous = this.current;
+                    this.off();
+                    this.current = current;
+                    this.off = this.watch(current);
+                    previous.close();
+                } };
+        } catch (error) { current.close(); throw error; }
+    }
+
+    close() {
+        if (this.disposed) return;
+        this.disposed = true;
+        this.off();
+        this.listeners.clear();
+        this.release();
+        this.current.close();
+    }
 }
 
 const key = Symbol.for("pi-better-harness.foreground-profile.v1");
@@ -71,6 +172,13 @@ class StartupProfile {
     private notified = false;
     private embeddedFactory?: { generation?: string; start(): Promise<EmbeddedHost> };
     private embeddedHost?: EmbeddedHost;
+    private embeddedGeneration?: string;
+    private retained = new Map<string, EmbeddedHost>();
+    private observations = new Set<EmbeddedObservation>();
+    private subagentRecipient?: { recipient: EmbeddedSubagentRecipient; detach?: () => void };
+    private switching?: Promise<EmbeddedHandoffResult>;
+    private paused = false;
+    private stopped = false;
     private embeddedFailure?: RuntimeFailure;
     private embeddedCompatibilityRefusal?: EmbeddedCompatibilityRefusal;
 
@@ -99,9 +207,110 @@ class StartupProfile {
 
     embedded() { return this.embeddedHost; }
 
-    async stopEmbedded(deferWatchCleanup?: (cleanup: () => void) => void) {
+    servingEmbedded() {
+        const host = this.embeddedHost;
+        return host && { generation: this.embeddedGeneration, instanceId: host.instanceId, serverIdentity: host.serverIdentity };
+    }
+
+    connectEmbeddedObservation() {
+        if (!this.embeddedHost || this.stopped) throw new Error("Embedded runtime is unavailable");
+        const client = new EmbeddedObservation(this.embeddedHost, () => this.observations.delete(client));
+        this.observations.add(client);
+        return client;
+    }
+
+    attachEmbeddedSubagentRecipient(recipient: EmbeddedSubagentRecipient) {
+        this.subagentRecipient?.detach?.();
+        const attachment = { recipient, detach: this.embeddedHost?.attachSubagentRecipient?.(recipient) };
+        this.subagentRecipient = attachment;
+        return () => {
+            if (this.subagentRecipient !== attachment) return;
+            attachment.detach?.();
+            this.subagentRecipient = undefined;
+        };
+    }
+
+    embeddedRoute(kind: "background" | "subagent", options: { admission?: boolean; taskId?: string } = {}) {
+        if (this.stopped || (options.admission && this.paused)) throw new Error("not_accepted: Embedded admission is paused for handoff");
+        const host = this.embeddedHost;
+        if (!host || !options.taskId || !this.retained.size) return host;
+        const owner = host.handoff?.taskOwner(kind, options.taskId);
+        if (!owner || owner.terminal || owner.instanceId === host.instanceId) return host;
+        // The selected host must still authorize the exact session and branch grant.
+        return this.retained.get(owner.instanceId) ?? host;
+    }
+
+    handoffEmbedded(candidate: VerifiedEmbeddedCandidate): Promise<EmbeddedHandoffResult> {
+        if (this.switching) return Promise.resolve({ status: "deferred", ready: this.switching.then(() => {}) });
+        const pending = Promise.resolve().then(() => this.switchEmbedded(candidate));
+        this.switching = pending;
+        void pending.finally(() => { this.switching = undefined; }).catch(() => {});
+        return pending;
+    }
+
+    private async switchEmbedded(candidate: VerifiedEmbeddedCandidate): Promise<EmbeddedHandoffResult> {
         await this.pending;
-        await this.embeddedHost?.stop(deferWatchCleanup);
+        const previous = this.embeddedHost;
+        if (!previous || this.stopped) return { status: "blocked", reason: "No serving Embedded runtime" };
+        if (previous.handoff?.version !== 1) return { status: "restart-required", reason: "Serving Embedded runtime predates handoff" };
+        if (candidate.generation === this.embeddedGeneration)
+            return { status: "already-serving", generation: candidate.generation, instanceId: previous.instanceId };
+        if (previous.handoff.busy()) return { status: "deferred", ready: previous.handoff.whenIdle() };
+        let next: EmbeddedHost | undefined;
+        let committed = false;
+        let resume: (() => void) | undefined;
+        const connections: Awaited<ReturnType<EmbeddedObservation["stage"]>>[] = [];
+        try {
+            next = await candidate.stage();
+            const replacement = next.handoff;
+            if (replacement?.version !== 1 || replacement.phase !== "staged" || next.root !== previous.root || next.pid !== previous.pid
+                || next.instanceId === previous.instanceId || Boolean(next.attachSubagentRecipient) !== Boolean(previous.attachSubagentRecipient)
+                || next.supervisorAvailable !== previous.supervisorAvailable)
+                throw new Error("Embedded replacement scope or capabilities differ");
+            this.paused = true;
+            resume = previous.handoff.pauseAdmissions();
+            const restored = new Set(this.observations);
+            const results = await Promise.allSettled([...restored].map(observer => observer.stage(next!)));
+            for (const result of results) if (result.status === "fulfilled") connections.push(result.value);
+            for (const result of results) if (result.status === "rejected") throw result.reason;
+            const recipient = this.subagentRecipient;
+            const detach = recipient && replacement.stageRecipient(recipient.recipient);
+            if (!await candidate.revalidate(previous, next)) throw new Error("Embedded candidate verification is no longer current");
+            if (this.stopped || [...this.observations].some(observer => !restored.has(observer)) || connections.some(connection => !connection.valid()))
+                throw new Error("Embedded subscription scope changed while staging");
+            if (recipient !== this.subagentRecipient) throw new Error("Embedded recipient changed while staging");
+            if (previous.handoff.busy()) return { status: "deferred", ready: previous.handoff.whenIdle() };
+            replacement.activate(previous.instanceId);
+            committed = true;
+            this.retained.set(previous.instanceId, previous);
+            this.embeddedHost = next;
+            this.embeddedGeneration = candidate.generation;
+            for (const connection of connections) connection.commit();
+            if (recipient) recipient.detach = detach;
+            previous.handoff.onRetirable(() => {
+                this.retained.delete(previous.instanceId);
+                void previous.stop().catch(() => {});
+            });
+            for (const observer of this.observations) observer.publish();
+            return { status: "switched", generation: candidate.generation, instanceId: next.instanceId };
+        } catch (error) {
+            return { status: "blocked", reason: String(error) };
+        } finally {
+            this.paused = false;
+            resume?.();
+            if (!committed && next?.handoff?.phase === "staged") {
+                for (const connection of connections) connection.close();
+                await next.stop().catch(() => {});
+            }
+        }
+    }
+
+    async stopEmbedded(deferWatchCleanup?: (cleanup: () => void) => void) {
+        this.stopped = true;
+        await this.pending;
+        await this.switching;
+        for (const observer of this.observations) observer.close();
+        await Promise.all([this.embeddedHost, ...this.retained.values()].map(host => host?.stop(deferWatchCleanup)));
     }
 
     start(): Promise<Decision> {
@@ -126,6 +335,7 @@ class StartupProfile {
         if (this.embeddedFactory && demand.includes("backgroundTasks") && this.modes.backgroundTasks.effectiveMode === "auto") {
             try {
                 this.embeddedHost = await this.embeddedFactory.start();
+                this.embeddedGeneration = this.embeddedFactory.generation;
                 backends.backgroundTasks = "embedded";
             } catch (error) {
                 const unsupported = (error as NodeJS.ErrnoException)?.code === "EMBEDDED_UNSUPPORTED";
@@ -196,7 +406,7 @@ class StartupProfile {
             ["Durable waits and delivery watches", backends.backgroundTasks === "managed"],
         ] as const;
         return { managed: managed.status, ...(managed.status === "unavailable" && { failure: managed.failure }),
-            ...(this.embeddedFactory && { embedded: { generation: this.embeddedFactory.generation,
+            ...(this.embeddedFactory && { embedded: { generation: this.embeddedGeneration ?? this.embeddedFactory.generation,
                 pid: this.embeddedHost?.pid, instanceId: this.embeddedHost?.instanceId,
                 coordination: this.embeddedHost ? "shared" : "unavailable", refusal: this.embeddedFailure,
                 compatibilityRefusal: this.embeddedCompatibilityRefusal, serverVersion: this.embeddedHost?.serverVersion,
