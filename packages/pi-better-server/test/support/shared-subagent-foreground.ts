@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { startSharedEmbeddedBackground } from "../../src/runtime/embedded.ts";
-import { foregroundProfile } from "../../../harness-settings/runtime-profile.ts";
+import { foregroundProfile } from "../../../pi-better-subagents/shared-runtime-profile.ts";
 // @ts-expect-error Generated canonical Background admission identity implementation.
 import { readAdmissionStartToken } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
 

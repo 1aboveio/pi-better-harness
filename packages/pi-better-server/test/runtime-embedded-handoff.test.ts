@@ -3,10 +3,12 @@ import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { foregroundProfile, type EmbeddedHandoffResult, type EmbeddedHost } from "../../harness-settings/runtime-profile.ts";
+import { foregroundProfile, type EmbeddedHandoffResult, type EmbeddedHost } from "../../pi-better-background-tasks/src/shared-runtime-profile.ts";
+import { readAdmissionStartToken } from "../../pi-better-background-tasks/src/process-identity.ts";
 import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
 import { stageSharedEmbeddedBackground, startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
 import { requestHandoffBackground } from "./support/embedded-handoff-grant.ts";
@@ -136,17 +138,37 @@ test("Embedded recovers the same completion after acceptance followed by process
   const accepted = JSON.parse(readFileSync(join(directory, "accepted.json"), "utf8"));
   const replacement = await startSharedEmbeddedBackground(agent);
   const request = requestHandoffBackground(directory);
-  const store = openStore({ path: join(replacement.root, SHARED_BACKGROUND_DATABASE), sharedBackground: true });
+  const database = join(replacement.root, SHARED_BACKGROUND_DATABASE);
+  const store = openStore({ path: database, sharedBackground: true });
   try {
     const operation = store.getOperation(accepted.notification.operationId)!;
     assert.equal(operation.terminalRevision, 1);
     assert.equal(operation.terminalOutcome, "succeeded");
     const owner = operation.owner;
+    const start = readAdmissionStartToken(process.pid);
+    assert.ok(start);
+    for (let index = 0; index < 128; index++) {
+      const id = `a-held-${String(index).padStart(3, "0")}`;
+      store.registerOperation({ operationId: id, taskId: `task-${id}`, launchToken: `token-${id}`, owner,
+        observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "live-peer" } });
+    }
+    const fixture = new DatabaseSync(database);
+    try { fixture.exec("UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal' WHERE operation_id GLOB 'a-held-*'"); }
+    finally { fixture.close(); }
+    const peer = { instance: "live-peer", pid: process.pid, start };
+    for (let page = 0; page < 8; page++) {
+      assert.equal(store.claimSharedParentCallbacks(owner, ["original-branch"], peer.instance, { owner: peer, absent: () => false }).length, 16);
+    }
     const { wait } = store.registerWait({ waitId: "read-the-result", owner, dependencies: [{ operationId: operation.operationId }], continuationNote: "Read completed command." });
     const ref = { waitId: wait.waitId, generation: wait.generation };
     const foreign = await request(replacement, "__background_poll", {}, undefined, "other-session");
     assert.deepEqual(foreign.deliveries, []);
-    assert.deepEqual((await request(replacement, "__background_poll", {})).deliveries, [accepted]);
+    const firstPage = await request(replacement, "__background_poll", {});
+    assert.deepEqual(firstPage.deliveries, []);
+    assert.ok(Number.isFinite(firstPage.retryAfterMs));
+    const nextPage = await request(replacement, "__background_poll", {});
+    assert.deepEqual(nextPage.deliveries, [accepted]);
+    assert.equal(nextPage.retryAfterMs, undefined);
     assert.equal(store.getWait(ref)?.phase, "ready");
     const receipt = () => request(replacement, "__background_receipt", { token: accepted.token, delivered: true });
     assert.deepEqual(await receipt(), { receipted: true });

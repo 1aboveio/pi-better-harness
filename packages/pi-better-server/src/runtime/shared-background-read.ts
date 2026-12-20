@@ -15,7 +15,7 @@ export const BACKGROUND_LIST_PROJECTION_CAPABILITY = "runtime-background-list-pr
 
 export function sharedBackgroundRead(shared: SharedBackground, store: Store, command: Record<string, unknown>,
     observe: (scope: WorkScope) => Promise<WorkSnapshot>, stopping: () => boolean, delivering: () => boolean,
-    deliveryOwner: ExecutionOwner | undefined): Promise<unknown> | undefined {
+    deliveryOwner: ExecutionOwner | undefined, callbackCursors: Map<string, { after?: string }>): Promise<unknown> | undefined {
   if (Object.keys(command).some(key => key !== "id" && key !== "type" && key !== "authority" && key !== "projection")) throw new Error("unsupported Background request field");
   shared.verify();
   const record = readBackgroundAuthority(shared.root, shared.owner.instance, command.authority);
@@ -84,9 +84,19 @@ export function sharedBackgroundRead(shared: SharedBackground, store: Store, com
     const snapshot = await observe(scope);
     const tasks = snapshot.rows.filter(({ meta }: any) => meta.durable && !meta.callbackPending &&
       (!meta.parentRecipient?.branchId || record.branchIds.includes(meta.parentRecipient.branchId))).map(({ meta }) => meta);
-    const operations = await writeNotification(() => store.claimSharedParentCallbacks(record.owner, record.branchIds, deliveryOwner.instance,
-      { owner: deliveryOwner, absent: executionOwnerAbsent }));
-    return { status: snapshot.status, tasks, deliveries: operations.map(operation => ({
+    const key = backgroundDigest([scope.cwd, scope.sessionId, record.branchIds]);
+    const { operations, more } = await writeNotification(() => {
+      const cursor = callbackCursors.get(key) ?? {};
+      const operations = store.claimSharedParentCallbacks(record.owner, record.branchIds, deliveryOwner.instance,
+        { owner: deliveryOwner, absent: executionOwnerAbsent, cursor });
+      callbackCursors.delete(key);
+      if (cursor.after) {
+        if (callbackCursors.size >= 128) callbackCursors.delete(callbackCursors.keys().next().value!);
+        callbackCursors.set(key, cursor);
+      }
+      return { operations, more: Boolean(cursor.after) };
+    });
+    return { status: snapshot.status, tasks, ...(more && { retryAfterMs: 50 }), deliveries: operations.map(operation => ({
       token: operation.operationId, receiptId: `background-terminal:${operation.operationId}`,
       notification: { operationId: operation.operationId, taskId: operation.taskId, status: operation.terminalOutcome,
         origin: { cwd: operation.owner.workspace, sessionId: operation.owner.sessionId }, branchId: operation.owner.branchId,

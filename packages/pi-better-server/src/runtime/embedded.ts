@@ -181,6 +181,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     }
   };
   const requests = new Set<Promise<unknown>>();
+  const callbackCursors = new Map<string, { after?: string }>();
   const admitting = () => phase === "serving" && !paused && !stopping;
   let retirable: (() => void) | undefined;
   let catalogAdmission: CatalogAdmission | undefined, recipient: SupervisorRecipientRuntime | undefined;
@@ -348,7 +349,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       if (type === "runtime_background_tool") {
         const observe = async (scope: Record<string, unknown>) => (await openReads()).snapshot(scope);
         const sharedRead = shared && sharedBackgroundRead(shared, lease.store, command, scope => observe({ ...scope }),
-          () => Boolean(stopping), () => servingAtDispatch && phase === "serving", deliveryOwner);
+          () => Boolean(stopping), () => servingAtDispatch && phase === "serving", deliveryOwner, callbackCursors);
         if (sharedRead) return sharedRead;
         if (retiringBackground) await retiringBackground;
         if (stopping) throw new Error("Embedded runtime is stopping");

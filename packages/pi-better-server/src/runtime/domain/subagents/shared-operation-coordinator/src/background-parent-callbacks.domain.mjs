@@ -33,36 +33,49 @@ export function listPendingParentCallbacks(ctx, scope, options = {}) {
 export function claimSharedParentCallbacks(ctx, scope, branchIds, instance, recovery) {
     const [workspace, sessionId] = scopeValues(scope);
     const writer = requireId('instance', instance);
-    const pageSql = `SELECT o.*, c.value AS callback_claim FROM background_parent_callbacks p JOIN operations o ON o.operation_id=p.operation_id
+    const pageSql = `SELECT o.*, c.value AS callback_claim FROM background_parent_callbacks p INDEXED BY background_parent_callbacks_owner
+        CROSS JOIN operations o ON o.operation_id=p.operation_id
         LEFT JOIN coordinator_state c ON c.key='shared-background-callback-v1:' || o.operation_id
-        WHERE p.owner_kind='parent-session' AND p.owner_workspace=? AND p.owner_session_id=? AND o.terminal_revision>0
+        WHERE p.owner_kind='parent-session' AND p.owner_workspace=? AND p.owner_session_id=? AND p.operation_id>? AND o.terminal_revision>0
         AND (o.owner_branch_id IS NULL OR EXISTS (SELECT 1 FROM json_each(?) WHERE value=o.owner_branch_id))
-        AND (c.key IS NULL OR (? AND json_type(c.value,'$.owner.pid')='integer' AND json_extract(c.value,'$.writer')<>?))
-        ORDER BY p.operation_id LIMIT ?`;
+        AND `;
     const branches = JSON.stringify(branchIds);
+    const freshSql = pageSql + 'c.key IS NULL ORDER BY p.operation_id LIMIT 16';
+    const recoverySql = pageSql + `json_type(c.value,'$.owner.pid')='integer' AND json_extract(c.value,'$.writer')<>?
+        ORDER BY p.operation_id LIMIT 129`;
+    const after = recovery?.cursor?.after ?? '';
     const page = () => {
+        const fresh = getRows(ctx, freshSql, workspace, sessionId, '', branches).map(mapOperation);
+        if (fresh.length || !recovery)
+            return { records: fresh, next: after || undefined };
         const checked = new Map();
-        return getRows(ctx, pageSql, workspace, sessionId, branches, Number(Boolean(recovery)), writer, recovery ? 128 : 16).filter(row => {
-            if (row.callback_claim === null)
-                return true;
+        const records = [];
+        const claimed = getRows(ctx, recoverySql, workspace, sessionId, after, branches, writer);
+        for (const [index, row] of claimed.slice(0, 128).entries()) {
             const owner = JSON.parse(String(row.callback_claim)).owner;
             const key = JSON.stringify(owner);
             if (!checked.has(key))
                 checked.set(key, recovery.absent(owner));
-            return checked.get(key);
-        }).slice(0, 16).map(mapOperation);
+            if (checked.get(key))
+                records.push(mapOperation(row));
+            if (records.length === 16 || index === 127)
+                return { records, next: claimed.length > index + 1 ? String(row.operation_id) : undefined };
+        }
+        return { records, next: undefined };
     };
-    if (!page().length)
-        return [];
-    return ctx.transaction(() => {
-        const records = page();
-        for (const operation of records) {
+    const available = page();
+    const result = available.records.length ? ctx.transaction(() => {
+        const current = page();
+        for (const operation of current.records) {
             run(ctx, 'INSERT OR REPLACE INTO coordinator_state(key,value) VALUES (?,?)', `shared-background-callback-v1:${operation.operationId}`, JSON.stringify({ writer, terminalRevision: operation.terminalRevision, state: 'handoff-unknown', owner: recovery?.owner }));
             if (!recovery)
                 setParentCallbackPending(ctx, operation.taskId, false);
         }
-        return records;
-    });
+        return current;
+    }) : available;
+    if (recovery?.cursor)
+        recovery.cursor.after = result.next;
+    return result.records;
 }
 export function receiptSharedParentCallback(ctx, scope, operationId, instance, branchIds, delivered = true) {
     const [workspace, sessionId] = scopeValues(scope);

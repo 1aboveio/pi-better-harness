@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { EmbeddedHost } from "../../../harness-settings/runtime-profile.ts";
+import type { EmbeddedHost } from "../../../pi-better-background-tasks/src/shared-runtime-profile.ts";
 // @ts-expect-error Generated canonical native identity.
 import { readAdmissionStartToken } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
 
