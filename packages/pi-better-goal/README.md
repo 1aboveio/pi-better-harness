@@ -149,4 +149,4 @@ pi remove npm:pi-better-goal
 
 - Repository: https://github.com/1aboveio/pi-better-harness
 - Detailed notes: https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-goal/docs/usage.md
-- License: https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE
+- License: MITNC-1.0. See `LICENSE` in the npm package.

@@ -2,7 +2,7 @@
   "name": "sandbox-core",
   "version": "0.1.0",
   "description": "Internal shared OS write-sandbox mechanism for Pi extensions.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "private": true,
   "exports": {

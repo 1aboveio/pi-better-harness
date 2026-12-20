@@ -6,6 +6,40 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.82.0] - 2026-12-20
+
+- Managed SSH now stays in Pi when a key connects without input. The private terminal opens for authentication prompts and returns to Pi after login.
+- This release changes the license for first-party code from MIT to MITNC-1.0. It excludes Anthropic and related parties as defined in Section 2. The README badge links to the terms and each package includes `LICENSE`. Earlier releases retain their original terms.
+
+## [pi-better-ssh@0.7.0] - 2026-12-20
+
+- Keep key-based `ssh_session open` in the background. Show the private terminal for OpenSSH prompts and gateways that read directly from the terminal.
+- Change the license from MIT to MITNC-1.0. See `LICENSE` for the exclusions.
+
+## [pi-better-server@0.19.0] - 2026-12-20
+
+- Change the license for Server and the bundled Pi Remote plugin from MIT to MITNC-1.0. Include the terms with the plugin and the embedded packages.
+
+## [pi-better-subagents@0.48.0] - 2026-12-20
+
+- Change the license from MIT to MITNC-1.0 and pin Server 0.19.0.
+
+## [pi-better-background-tasks@0.26.0] - 2026-12-20
+
+- Change the license from MIT to MITNC-1.0 and pin Server 0.19.0.
+
+## [pi-better-goal@0.20.0] - 2026-12-20
+
+- Change the license from MIT to MITNC-1.0. See `LICENSE` for the exclusions.
+
+## [pi-better-sandbox@0.17.0] - 2026-12-20
+
+- Change the license from MIT to MITNC-1.0. See `LICENSE` for the exclusions.
+
+## [pi-better-model-router@0.2.0] - 2026-12-20
+
+- Change the license from MIT to MITNC-1.0 and include the full terms in the npm package.
+
 ## [pi-better-harness@0.81.4] - 2026-12-19
 
 - When an earlier Goal has all its evidence but still has open Todo steps, repeated reports and status checks now stop after ten retries. `/goal pause` and `/goal resume` control that Goal without replacing the current Todo.

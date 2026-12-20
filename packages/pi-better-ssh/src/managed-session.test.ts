@@ -4,11 +4,32 @@ import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { startManagedTerminal } from "./managed-terminal.js";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
 const fixtureKey = "synthetic-menu-password";
+
+it.skipIf(!hasTmux)("cancels a silent login before any prompt or control socket", async () => {
+  const root = mkdtempSync("/tmp/pi-ssh-cancel-");
+  try {
+    vi.stubEnv("TMUX_TMPDIR", root);
+    vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+    writeFileSync(join(root, "ssh"), "#!/bin/sh\nexec tmux wait-for pending-login\n", { mode: 0o700 });
+    const terminal = await startManagedTerminal("pending.invalid", root, () => {});
+    try {
+      const controller = new AbortController();
+      const pending = terminal.needsLoginInput(controller.signal);
+      controller.abort();
+      await expect(pending).rejects.toThrow(/login cancelled/);
+    } finally { await terminal.close(); }
+    expect(readdirSync(root).filter(name => name.startsWith("pi-ssh-"))).toEqual([]);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it.skipIf(!hasTmux)("shares the authenticated master with scoped foreground and background commands", async () => {
   const root = mkdtempSync("/tmp/pi-managed-ssh-");
@@ -99,11 +120,18 @@ it.skipIf(!hasTmux)("shares the authenticated master with scoped foreground and 
     const diskPid = join(root, "disk-pid");
     const diskCalls = join(root, "disk-calls");
     const realTmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
-    // Delay only the foreground attach for the fast key-login case, beyond
-    // the former five client lookups. Keep the PID when entering real tmux.
+    const realSsh = execFileSync("which", ["ssh"], { encoding: "utf8" }).trim();
+    // A proxy may read the controlling tty itself, bypassing OpenSSH askpass.
+    writeFileSync(join(root, "gateway"), `#!/bin/sh
+printf 'Gateway OTP: ' >/dev/tty
+IFS= read -r otp </dev/tty || exit 1
+[ "$otp" = 123456 ] && touch "$PI_FIXTURE_ROOT/gateway-accepted"
+exit 1
+`, { mode: 0o700 });
+    // Record even a foreground attach too brief to see in a screen snapshot.
     writeFileSync(join(root, "tmux"), `#!/bin/sh
-if [ "$5" = attach-session ] && [ -f "$PI_FIXTURE_ROOT/slow-attach" ]; then
-  sleep 1
+if [ "$5" = attach-session ]; then
+  echo attached >> "$PI_FIXTURE_ROOT/attachments"
 fi
 exec "${realTmux}" "$@"
 `, { mode: 0o700 });
@@ -126,6 +154,9 @@ if [ "$1" = -F ]; then
   exec /bin/sh -c "$command"
 fi
 for target do :; done
+if [ "$target" = gateway.example ]; then
+  exec "${realSsh}" -F /dev/null -o ProxyCommand=gateway "$@"
+fi
 if [ "$target" = 'fast-key.example' ]; then
   echo login >> "$PI_FIXTURE_ROOT/key-logins"
   touch "$4"
@@ -134,10 +165,8 @@ fi
 if [ "$target" = 'buildbot$@jump-target.example' ]; then
   [ "$2" = -M ] && [ "$3" = -S ] || exit 1
   echo "$4" > "$PI_FIXTURE_ROOT/jump-control"
-  printf 'Fixture password: '
-  stty -echo
-  IFS= read -r password
-  stty echo
+  [ "$SSH_ASKPASS_REQUIRE" = force ] || exit 1
+  password=$("$SSH_ASKPASS" 'Fixture password: ') || exit 1
   [ "$password" = '${fixtureKey}' ] || exit 1
   echo login >> "$PI_FIXTURE_ROOT/jump-logins"
   touch "$4"
@@ -146,6 +175,7 @@ if [ "$target" = 'buildbot$@jump-target.example' ]; then
 fi
 [ "$target" = build.example ] || [ "$target" = 'buildbot$@build.example' ] || exit 1
 echo "$4" > "$PI_FIXTURE_ROOT/manual"
+SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'Confirm using your security key' || exit 1
 export FIXTURE_ACCOUNT='buildbot$'
 exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
 `, { mode: 0o700 });
@@ -493,9 +523,23 @@ export default function(pi) {
     expect(JSON.parse(await expectResult(/managed SSH connection is not connected/)).resolved).toBe(false);
     expect(readFileSync(join(root, "jump-logins"), "utf8")).toBe("login\n");
 
-    writeFileSync(join(root, "slow-attach"), "");
+    line('/fixture-ssh {"action":"open","host":"gateway.example"}');
+    await see(/Gateway OTP/);
+    line("123456");
+    // The local proxy closes after receiving input. No network connection is made.
+    await expectResult(/"error":/);
+    expect(existsSync(join(root, "gateway-accepted"))).toBe(true);
+    await expect.poll(() => sshSockets().length).toBe(0);
+
+    const attachments = join(root, "attachments");
+    rmSync(attachments);
+    line('/fixture-ssh {"action":"open","host":"unreachable.example"}');
+    await expectResult(/"error":/);
+    await expect.poll(() => sshSockets().length).toBe(0);
+    expect(existsSync(attachments)).toBe(false);
     line('/fixture-ssh {"action":"open","host":"fast-key.example"}');
     const fastId = JSON.parse(await expectResult(/SSH connected to fast-key/)).details.session_id;
+    expect(existsSync(attachments)).toBe(false);
     expect(readFileSync(join(root, "key-logins"), "utf8")).toBe("login\n");
     line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: fastId })}`);
     await see(/Disconnect SSH/);

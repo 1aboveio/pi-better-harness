@@ -211,7 +211,7 @@ reason. See the [projection contract](https://github.com/1aboveio/pi-better-harn
 
 - Repository: https://github.com/1aboveio/pi-better-harness
 - Detailed notes: https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md
-- License: https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE
+- License: MITNC-1.0. See `LICENSE` in the npm package.
 
 ### Select an execution mode
 

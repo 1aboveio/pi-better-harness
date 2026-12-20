@@ -54,8 +54,8 @@ Use `remote_bash` when the foreground turn should wait for a short remote comman
 
 Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and at least 40 columns. Install `pi-better-background-tasks` for Work Navigator. Managed commands and diagnostics require a POSIX-compatible login shell, `hostname` and `id` on the target. Commands also require Bash and disk checks require `df`.
 
-1. Request a connection with `ssh airflow-prod` or `ssh 到 airflow-prod 并保持连接`. Pi opens the SSH terminal without a confirmation dialog. OpenSSH reads the route, including any configured `ProxyJump`, from your SSH config.
-2. The tmux status bar shows `Connecting...` and the target while you sign in. Verify host keys and complete any password or MFA prompts in the private SSH terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
+1. Request a connection with `ssh airflow-prod` or `ssh 到 airflow-prod 并保持连接`. Pi starts the connection in the background. OpenSSH reads the route, including any configured `ProxyJump`, from your SSH config.
+2. Pi stays on screen when your SSH key works without input. If OpenSSH asks you to verify a host key, enter a passphrase, password or MFA code, or touch a security key, Pi opens the private tmux terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
 3. Once Pi is idle, press **Left** in an empty editor, select the SSH row and press **Enter**. The live terminal opens read-only. Keystrokes never reach the remote shell in this view. Press **Esc** to return to Pi and keep the connection open. Press **x** twice on the navigator row to disconnect.
 
 For interactive input, explicitly request the `terminal` action with the session ID and confirm. Return with **F12** or **Ctrl+B**, then **D**.

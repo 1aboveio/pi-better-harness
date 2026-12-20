@@ -2,7 +2,7 @@
   "name": "stall-detector",
   "version": "0.1.0",
   "description": "Observable-progress stall classification primitives for Pi extensions.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "private": true,
   "exports": {

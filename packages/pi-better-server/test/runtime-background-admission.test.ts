@@ -161,9 +161,10 @@ for (const unrelated of [1, 16]) test('one task publication with ' + unrelated +
     const counts = { snapshots: 0, polls: 0, notifications: 0 };
     let handlingQuery = false;
     let rpcError: unknown;
-    t.mock.method(model, 'snapshot', (scope: Parameters<typeof snapshot>[0]) => {
+    t.mock.method(model, 'snapshot', (...args: Parameters<typeof snapshot>) => {
         if (!handlingQuery) counts.snapshots++;
-        return snapshot(scope);
+        // Published snapshots reuse the observation already checked by reconcile.
+        return snapshot(...args);
     });
     const server = createServer(async socket => {
         const queries = new WorkQueries(model, socket);
@@ -234,12 +235,12 @@ for (const unrelated of [1, 16]) test('one task publication with ' + unrelated +
         lease.store.recordTerminalOutcome({ operationId: id, eventId: 'task-exit', owner, outcome: 'succeeded',
             evidence: [{ kind: 'terminal-record', ref: id, summary: 'exit 0' }] });
         await model.reconcile();
+        await t.waitFor(() => assert.ok(delivered, String(rpcError ?? "Expected terminal row")), { timeout: 5000, interval: 5 });
         assert.equal(queryEncodingMetrics.frames - frames, 1, 'only the owning subscription receives a frame');
         const work = model.backgroundCounters.sourceWork;
         assert.ok(work.active.stats - before.active.stats <= 32, 'at most four eight-file checks across publication');
         assert.equal(work.repair.stats, before.repair.stats, 'no unrelated terminal repair on publication');
         assert.equal(work.active.snapshots - before.active.snapshots, 1);
-        await t.waitFor(() => assert.ok(delivered, String(rpcError ?? "Expected terminal row")), { timeout: 5000, interval: 5 });
         assert.deepEqual(counts, { snapshots: 1, polls: 1, notifications: 1 });
         assert.equal(service.metrics().reconciles - reconciles, 1);
     } finally {

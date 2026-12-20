@@ -1,5 +1,7 @@
 # pi-better-harness
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-007677)](https://raw.githubusercontent.com/the-shop/mitnc/main/LICENSE)
+
 See the current step in a live Todo list. Run builds and tests in the background while you keep talking to Pi. When the results arrive, an active Goal can continue the work and verify the outcome.
 
 [![Play the Pi terminal demo from prompt entry to the test result and elapsed time.](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/harness-workflow.png)](https://github.com/1aboveio/pi-better-harness/blob/main/docs/images/package-gallery/harness-workflow.mp4)
@@ -632,4 +634,4 @@ Add `--local` to remove them from project-local settings. This also removes the 
 
 - Repository: https://github.com/1aboveio/pi-better-harness
 - Detailed notes: https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/docs/usage.md
-- License: https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE
+- License: MITNC-1.0. See `LICENSE` in the npm package.

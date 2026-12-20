@@ -1,6 +1,7 @@
 {
   "name": "task-sandbox",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Shared task execution boundary for trusted Pi runtimes.",

@@ -10,6 +10,42 @@ import type { CommandResult, CommandSpec } from "./shared-ssh-core/index.js";
 const exec = promisify(execFile);
 const backgroundRunner = createProcessRemoteRunner({ retainFullOutput: false });
 const BACKGROUND_CHANNEL_TIMEOUT_MS = 30_000;
+// Only an empty marker reaches Pi. The private pane supplies the answer
+// directly to OpenSSH via its askpass pipe, including for ProxyJump.
+const askpass = `#!/bin/bash -p
+exec 3<>/dev/tty || exit 1
+: > "$0.request" || exit 1
+printf '%s' "$1" >&3
+if [ "$SSH_ASKPASS_PROMPT" = none ]; then
+  printf '\\n' >&3
+  exit 0
+fi
+unset answer
+IFS= read -rs answer <&3 || exit 1
+printf '\\n' >&3
+printf '%s\\n' "$answer"
+`;
+// ProxyCommand can bypass askpass and read /dev/tty itself. Job control
+// stops the SSH process group on that read. Give it the pane immediately,
+// but don't request UI for the remote shell switching to raw mode after auth.
+// macOS Bash 3.2 only returns from wait on stop in interactive mode.
+const monitorLogin = `
+set +o history
+exec 2>/dev/null
+control=$1
+shift
+"$@" </dev/tty 2>/dev/tty &
+pid=$!
+trap 'kill -HUP -- "-$pid" 2>/dev/null; exit 1' HUP TERM
+wait %1
+status=$?
+case $status in
+  $((128 + $(kill -l TTIN)))|$((128 + $(kill -l TTOU))))
+    if [ ! -e "$control" ]; then : > "$SSH_ASKPASS.request"; fi
+    fg %1 >/dev/null 2>&1 ;;
+  *) exit "$status" ;;
+esac
+`;
 const config = `set-option -g history-limit 0
 set-option -g status 3
 set-option -g status-interval 0
@@ -22,6 +58,7 @@ bind-key -n F12 detach-client
 `;
 
 export interface ManagedTerminal {
+  needsLoginInput(signal?: AbortSignal): Promise<boolean>;
   login(signal?: AbortSignal): Promise<void>;
   attach(signal?: AbortSignal): Promise<void>;
   view(): Promise<void>;
@@ -48,6 +85,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
   const configPath = join(directory, "tmux.conf");
   const base = ["-S", join(directory, "socket"), "-f", configPath];
   const control = join(directory, "control");
+  const askpassPath = join(directory, "askpass");
   const env = { ...process.env, TMUX: "" };
   const tmux = async (...args: string[]) => {
     try {
@@ -62,7 +100,10 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     "-o", "EscapeChar=none", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "--", host];
   try {
     await writeFile(configPath, config, { mode: 0o600 });
-    await tmux("new-session", "-d", "-s", "ssh", "-x", "90", "-y", "24", ...ssh);
+    await writeFile(askpassPath, askpass, { mode: 0o700 });
+    await tmux("new-session", "-d", "-s", "ssh", "-x", "90", "-y", "24",
+      "-e", `SSH_ASKPASS=${askpassPath}`, "-e", "SSH_ASKPASS_REQUIRE=force",
+      "-e", "HISTFILE=/dev/null", "/bin/bash", "--noprofile", "--norc", "-pic", monitorLogin, "pi-ssh", control, ...ssh);
   } catch (error) {
     await tmux("kill-server").catch(() => undefined);
     await rm(directory, { recursive: true, force: true }).catch(() => undefined);
@@ -74,12 +115,14 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     cwd, env, stdio: ["pipe", "ignore", "ignore"],
   });
   let observerExited = false;
+  const closed = new AbortController();
   let closing = false;
   let closure: Promise<void> | undefined;
 
   function close(): Promise<void> {
     if (closure) return closure;
     closing = true;
+    closed.abort();
     closure = (async () => {
       try { await tmux("kill-server"); }
       catch {
@@ -129,23 +172,51 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
       { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
   }
 
-  let authenticated = false;
-  async function returnAfterLogin(client: ChildProcess, signal: AbortSignal) {
+  async function waitForLogin(signal: AbortSignal, allowPrompt: boolean): Promise<"prompt" | "ready"> {
+    signal.throwIfAborted();
+    const event = await new Promise<"prompt" | "ready">((resolve, reject) => {
+      let watcher: FSWatcher | undefined;
+      let fallback: NodeJS.Timeout | undefined;
+      const stop = () => {
+        watcher?.close();
+        clearInterval(fallback);
+        signal.removeEventListener("abort", cancel);
+      };
+      const cancel = () => { stop(); reject(new Error("SSH login cancelled or disconnected.")); };
+      const check = () => {
+        if (existsSync(control)) { stop(); resolve("ready"); }
+        else if (allowPrompt && existsSync(`${askpassPath}.request`)) { stop(); resolve("prompt"); }
+      };
+      const useFallback = () => {
+        watcher?.close();
+        fallback = setInterval(check, 250);
+      };
+      signal.addEventListener("abort", cancel, { once: true });
+      try { watcher = watch(directory, check).once("error", useFallback); }
+      catch { useFallback(); }
+      check();
+    });
+    if (event === "prompt") return event;
     // The socket can appear before the listener is ready. Only this local
     // check is retried, never the detach or a remote diagnostic.
     for (let remaining = 5; remaining > 0; remaining--) {
-      if (closing || signal.aborted) return;
+      signal.throwIfAborted();
       try {
         await checkMaster(signal);
-        authenticated = true;
-        break;
+        return "ready";
       } catch {
-        if (remaining === 1) return;
+        if (remaining === 1) break;
         await delay(50, undefined, { signal });
       }
     }
-    // A key login can finish before the foreground client registers. Wait
-    // outside that client so its manual detach shortcuts stay responsive.
+    throw new Error("Could not verify the authenticated SSH connection.");
+  }
+
+  let authenticated = false;
+  async function returnAfterLogin(client: ChildProcess, signal: AbortSignal) {
+    await waitForLogin(signal, false);
+    authenticated = true;
+    // Authentication can finish before the foreground client registers.
     await exec("tmux", [...base, "wait-for", "login-attached"], { cwd, env, signal });
     if (closing || signal.aborted) return;
     const clients = await tmux("list-clients", "-F", "#{client_pid} #{client_name}");
@@ -179,7 +250,6 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     const client = spawn("tmux", args, { cwd, env, signal, stdio: "inherit" });
     const lifetime = new AbortController();
     const checkSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
-    let watcher: FSWatcher | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
         // Abort can emit error before tmux has released the real terminal.
@@ -189,25 +259,10 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
           if (failed || code !== 0) reject(new Error("Could not attach to the local SSH terminal."));
           else resolve();
         });
-        if (mode !== "login") return;
-        let started = false;
-        const checkReady = () => {
-          if (started || closing || checkSignal.aborted || !existsSync(control)) return;
-          started = true;
-          watcher?.close();
-          void returnAfterLogin(client, checkSignal).catch(() => undefined);
-        };
-        try {
-          watcher = watch(directory, checkReady);
-          watcher.on("error", () => watcher?.close());
-        } catch {
-          // Watch limits must not break manual return or release terminal ownership.
-        }
-        checkReady();
+        if (mode === "login") void returnAfterLogin(client, checkSignal).catch(() => undefined);
       });
     } finally {
       lifetime.abort();
-      watcher?.close();
     }
     // Manual detach can precede authentication. Verify the local socket
     // before reporting a connection, without opening a remote command channel.
@@ -215,6 +270,10 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
   }
 
   return {
+    async needsLoginInput(signal) {
+      const pending = signal ? AbortSignal.any([signal, closed.signal]) : closed.signal;
+      return await waitForLogin(pending, true) === "prompt";
+    },
     login(signal) { return attach("login", signal); },
     attach(signal) { return attach("interactive", signal); },
     view() { return attach("view"); },

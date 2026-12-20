@@ -2,7 +2,7 @@
 
 [![npm version](https://img.shields.io/npm/v/pi-better-harness?logo=npm&logoColor=white&color=0969b5)](https://www.npmjs.com/package/pi-better-harness)<br>
 [![Monthly npm downloads](https://img.shields.io/npm/dm/pi-better-harness?color=21783b)](https://www.npmjs.com/package/pi-better-harness)<br>
-[![License](https://img.shields.io/npm/l/pi-better-harness?color=007677)](https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE)<br>
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-007677)](https://raw.githubusercontent.com/the-shop/mitnc/main/LICENSE)<br>
 [![Latest CI run on main](https://img.shields.io/github/actions/workflow/status/1aboveio/pi-better-harness/ci.yml?branch=main&label=CI&logo=github)](https://github.com/1aboveio/pi-better-harness/actions/workflows/ci.yml?query=branch%3Amain)<br>
 [![Required Node.js version](https://img.shields.io/node/v/pi-better-harness?logo=nodedotjs&logoColor=white&color=21783b)](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/package.json)<br>
 [![macOS and Linux on x64 or arm64, Windows on x64](https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/readme/platforms-stacked.svg)](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#compatibility)
@@ -110,4 +110,4 @@ Ask Pi a question while `npm test` runs. The task row shows elapsed time, and **
 
 ## License
 
-[MIT License](https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE) © 2026 1aboveio.
+[MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE) © 2026 1aboveio. Each npm package includes the full terms in `LICENSE`. Third-party components retain their original licenses.

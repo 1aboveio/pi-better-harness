@@ -1,8 +1,8 @@
 {
   "name": "pi-better-sandbox",
-  "version": "0.16.2",
+  "version": "0.17.0",
   "description": "Pi extension with independent Main and Subagents permission profiles, file guards, and OS sandbox enforcement.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "main": "index.ts",
   "keywords": [
