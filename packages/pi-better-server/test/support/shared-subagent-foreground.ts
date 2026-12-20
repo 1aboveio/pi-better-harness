@@ -67,6 +67,7 @@ export default function (pi: ExtensionAPI) {
       };
       publish("ready", JSON.stringify({ pid: host!.pid, root: host!.root, instance: host!.instanceId,
         piPackageDir: getPackageDir(), piVersion: VERSION,
+        sharedSubagentAuthority: hello.capabilities?.includes("runtime-shared-subagent-v1"), sharedSubagentRefusal: host?.sharedSubagentRefusal,
         version: host!.serverVersion, identity: host!.serverIdentity, sessionId: ctx.sessionManager.getSessionId(), branchId: ctx.sessionManager.getLeafId(), startupMs: phases }));
       for (let sequence = 1; ; sequence++) {
         const command = file(`request-${sequence}`);

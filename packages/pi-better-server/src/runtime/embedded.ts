@@ -100,30 +100,45 @@ async function openSharedEmbedded(agentDirectory: string, options: SharedEmbedde
   const instance = randomUUID();
   const shared = openSharedBackground(agentDir, instance, options.onStage);
   const deadline = performance.now() + 1000;
+  const startupBusy = (error: unknown) => (error as NodeJS.ErrnoException).code === "store-busy" || /database is locked/.test(String(error));
   for (;;) {
     shared.verify();
     let lease: ReturnType<typeof acquireMutationStore>;
     try { lease = acquireMutationStore(shared.root, true); }
     catch (error) {
-      const busy = (error as NodeJS.ErrnoException).code === "store-busy" || /database is locked/.test(String(error));
-      if (!busy || performance.now() >= deadline) throw error;
+      if (!startupBusy(error) || performance.now() >= deadline) throw error;
       await delay(20);
       continue;
     }
     try { shared.activate(); }
     catch (error) { lease.release(); throw error; }
+    let subagents: ReturnType<typeof prepareSharedSubagentLaunch> | undefined;
+    try {
+      if (sharedSubagentSdkMain)
+        subagents = prepareSharedSubagentLaunch(shared, lease.store, options.generationLease, sharedSubagentSdkMain, options.ordinarySubagents === true);
+    } catch (error) {
+      if (startupBusy(error)) {
+        lease.release();
+        if (performance.now() >= deadline) throw error;
+        await delay(20);
+        continue;
+      }
+      if (!options.ordinarySubagents) { lease.release(); throw error; }
+      sharedSubagentRefusal = String(error);
+    }
     prepareDarwinSourceWatch();
     return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease,
-      sharedSubagentSdkMain, options.ordinarySubagents, sharedSubagentRefusal, staged);
+      subagents, options.ordinarySubagents, sharedSubagentRefusal, staged);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
   lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number,
-  sharedSubagentSdkMain?: string, ordinarySubagents = false, sharedSubagentRefusal?: string, staged = false) {
+  subagents?: ReturnType<typeof prepareSharedSubagentLaunch>, ordinarySubagents = false, sharedSubagentRefusal?: string, staged = false) {
   const ports: Map<string, ResultPort> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (!staged && ports.has(root)) {
-    lease.release();
+    if (subagents) void subagents.close().finally(lease.release);
+    else lease.release();
     throw new Error("An Embedded host already owns this namespace in this Pi process");
   }
   let phase: Phase = staged ? "staged" : "serving";
@@ -131,19 +146,6 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let deliveryOwner = shared?.owner;
   let detachRecipient: (() => void) | undefined;
   let work: WorkQueryExecutor | undefined;
-  let subagents: ReturnType<typeof prepareSharedSubagentLaunch> | undefined;
-  try {
-    if (shared && sharedSubagentSdkMain) {
-      try { subagents = prepareSharedSubagentLaunch(shared, lease.store, generationLease, sharedSubagentSdkMain, ordinarySubagents); }
-      catch (error) {
-        if (!ordinarySubagents) throw error;
-        sharedSubagentRefusal = String(error);
-      }
-    }
-  } catch (error) {
-    void Promise.resolve(subagents?.close()).finally(lease.release);
-    throw error;
-  }
   let background: ReturnType<typeof createBackgroundTools> | undefined;
   let openedBackground: Awaited<ReturnType<typeof createBackgroundTools>> | undefined;
   let retiringBackground: Promise<void> | undefined;

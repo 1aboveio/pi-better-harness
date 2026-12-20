@@ -3,9 +3,11 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
+import { stageSharedEmbeddedBackground, startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
+import { SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
 // @ts-expect-error Generated native grant checks.
 import { backgroundParametersDigest } from "../src/runtime/domain/background-service/managed-authority.domain.mjs";
 // @ts-expect-error Generated native process identity.
@@ -98,5 +100,39 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
       else process.env.PI_SUBAGENT_DURABLE_DIR = oldDurable;
       rmSync(directory, { recursive: true, force: true });
     }
+  }
+});
+
+test("transient Subagent journal contention preserves the staged host's launch authority", {
+  skip: !["darwin", "linux"].includes(process.platform),
+}, async () => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "embedded-journal-contention-")));
+  const oldAgent = process.env.PI_CODING_AGENT_DIR;
+  const oldDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  let host, candidate;
+  try {
+    // Open the existing mutation connection first, leaving the optional
+    // Subagent journal uninstalled so the competing writer blocks that step.
+    host = await startSharedEmbeddedBackground(agent);
+    const lock = new DatabaseSync(join(host.root, SHARED_BACKGROUND_DATABASE));
+    lock.exec("BEGIN IMMEDIATE");
+    const released = new Promise<void>(resolve => setImmediate(() => {
+      try { lock.exec("COMMIT"); } finally { lock.close(); resolve(); }
+    }));
+    try {
+      candidate = await stageSharedEmbeddedBackground(agent, { sharedSubagents: true, ordinarySubagents: true });
+      const hello = await candidate.client.ready;
+      assert.ok(hello.capabilities?.includes("runtime-shared-subagent-tools-v1"), candidate.sharedSubagentRefusal);
+      assert.equal(candidate.handoff?.phase, "staged");
+    } finally { await released; }
+  } finally {
+    await candidate?.stop();
+    await host?.stop();
+    if (oldAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldAgent;
+    if (oldDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = oldDurable;
+    rmSync(agent, { recursive: true, force: true });
   }
 });

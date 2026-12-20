@@ -128,6 +128,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(a.sessionId, session.getSessionId());
   assert.equal(a.sessionId, b.sessionId);
   assert.equal(a.branchId, b.branchId);
+  for (const host of [a, b]) assert.equal(host.sharedSubagentAuthority, true, JSON.stringify(host));
   if (alternatePi) {
     assert.equal(a.piPackageDir, alternatePi, "the SDK still honors its package-directory override");
     const alternateMain = realpathSync(join(alternatePi, "dist/main.js"));
@@ -344,7 +345,13 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const contendedId = (await owner.call(launch(contended))).details?.runId;
   assert.ok(contendedId);
   if (replacement) assert.equal(journal.lookup(contendedId)?.writer.instance, replacement);
-  await until("contention worker reached model", () => requests.includes(contended) ? true : undefined);
+  await until("contention worker reached model", () => requests.includes(contended) ? true : undefined).catch(error => {
+    const row = journal.lookup(contendedId);
+    const log = join(a.root, "subagents", "runs", contendedId, "output.log");
+    const state = { id: contendedId, writerInstance: row?.writer.instance, workerPid: row?.attempt.writerPid,
+      bootstrapped: row?.attempt.bootstrapped, outcome: row?.outcome };
+    throw new Error(`${error.message}\nContention worker: ${JSON.stringify(state)}\n${existsSync(log) ? readFileSync(log, "utf8").slice(-3000) : "Worker log not created"}`, { cause: error });
+  });
   const contendedAttempt = JSON.parse(String(operation(contendedId)?.data));
   workerPids.add(contendedAttempt.writerPid);
   if (installedRoot) assert.equal(contendedAttempt.sdkMain, attempt.sdkMain);
