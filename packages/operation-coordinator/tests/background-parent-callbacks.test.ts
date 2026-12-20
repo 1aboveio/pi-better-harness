@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { cleanupHarnesses, createHarness, parentOwner, workerOwner } from './support.ts';
-import type { Store, OwnerIdentity } from '../index.ts';
+import { SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY, type Store, type OwnerIdentity } from '../index.ts';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 afterEach(cleanupHarnesses);
 const scope = { sessionId: parentOwner.sessionId, workspace: parentOwner.workspace };
 function operation(store: Store, id: string, owner: OwnerIdentity = parentOwner) {
@@ -41,6 +43,78 @@ test('pending obligations retain exact owner scope across branches, receipts and
     assert.deepEqual(h.store.listPendingParentCallbacks(scope).map(op=>op.operationId),['b']);
     h.closeStore();
 });
+
+test('shared notification claims preserve live owners and advance past a full recovery page', () => {
+    const h = createHarness();
+    const root = join(dirname(h.path), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const store = h.reopen({ path, sharedBackground: true });
+    const main = Array.from({ length: 128 }, (_, index) => `op-${String(index).padStart(3, '0')}`);
+    for (const id of main) operation(store, id, { ...parentOwner, branchId: 'main' });
+    operation(store, 'op-128', { ...parentOwner, branchId: 'child' });
+    operation(store, 'op-129', { ...parentOwner, branchId: 'child' });
+    operation(store, 'op-unrelated', { ...parentOwner, sessionId: 'other' });
+    const db = new DatabaseSync(path);
+    try { db.exec("UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal'"); }
+    finally { db.close(); }
+    const writer = (instance: string) => ({ instance, pid: process.pid, start: instance });
+    const claim = (instance: string, branches: string[]) => store.claimSharedParentCallbacks(scope, branches, instance,
+        { owner: writer(instance), absent: () => false }).map(record => record.operationId);
+    const held = Array.from({ length: 8 }, () => claim('live', ['main'])).flat();
+    assert.deepEqual(held, main);
+    assert.deepEqual(claim('replacement', ['main', 'child']), ['op-128', 'op-129']);
+    assert.equal(store.receiptSharedParentCallback(scope, 'op-129', 'replacement', ['main', 'child'], false), false);
+    assert.deepEqual(claim('departed', ['child']), ['op-129']);
+
+    const cursor = {};
+    const probes: string[] = [];
+    const recover = () => store.claimSharedParentCallbacks(scope, ['main', 'child'], 'replacement', {
+        owner: writer('replacement'), cursor, absent(owner) { probes.push(owner.instance); return owner.instance === 'departed'; },
+    }).map(record => record.operationId);
+    assert.deepEqual(recover(), []);
+    assert.deepEqual(probes, ['live'], 'one proof check covers all 128 held claims');
+    assert.deepEqual(recover(), ['op-129']);
+    assert.deepEqual(claim('live', ['main']), []);
+    for (const id of main) assert.equal(store.receiptSharedParentCallback(scope, id, 'live', ['main']), true);
+});
+
+for (const freshCount of [1, 15, 16]) test(`shared callbacks recover a departed claim alongside ${freshCount} fresh completions`, () => {
+    const h = createHarness();
+    const root = join(dirname(h.path), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const store = h.reopen({ path, sharedBackground: true });
+    const db = new DatabaseSync(path);
+    try {
+        const finish = (id: string) => {
+            operation(store, id, { ...parentOwner, branchId: 'main' });
+            db.prepare("UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal' WHERE operation_id=?").run(id);
+        };
+        const claim = (instance: string) => store.claimSharedParentCallbacks(scope, ['main'], instance, {
+            owner: { instance, pid: process.pid, start: instance }, absent: owner => owner.instance === 'departed',
+        }).map(record => record.operationId);
+        finish('a-crashed');
+        assert.deepEqual(claim('departed'), ['a-crashed']);
+        finish('a-live');
+        assert.deepEqual(claimLive(), ['a-live']);
+        function claimLive() {
+            return store.claimSharedParentCallbacks(scope, ['main'], 'live', {
+                owner: { instance: 'live', pid: process.pid, start: 'live' }, absent: () => false,
+            }).map(record => record.operationId);
+        }
+
+        const fresh = Array.from({ length: freshCount }, (_, index) => `fresh-${String(index).padStart(2, '0')}`);
+        for (const id of fresh) finish(id);
+        const offered = claim('replacement');
+        assert.equal(offered.length, Math.min(16, freshCount + 1));
+        assert.ok(offered.includes('a-crashed'), 'recovery receives a slot while fresh work is available');
+        assert.ok(offered.some(id => fresh.includes(id)));
+        assert.equal(store.receiptSharedParentCallback(scope, 'a-live', 'live', ['main']), true);
+        assert.deepEqual([...offered, ...claim('replacement')].sort(), ['a-crashed', ...fresh]);
+    } finally { db.close(); }
+});
+
 test('pending and recent queries decode only bounded relevant rows among 10000 historical completions',()=>{
     const h=createHarness();
     for(const id of ['recent-a','recent-b','recent-c']) operation(h.store,id);

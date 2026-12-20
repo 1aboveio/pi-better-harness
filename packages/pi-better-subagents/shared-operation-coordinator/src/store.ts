@@ -9,7 +9,7 @@
  */
 import { expireWaits, overdueOperations } from "./expiry.ts";
 import { setUpgradeFence } from "./upgrade.ts";
-import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
+import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type CallbackRecovery, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
 import { BackgroundRequests, ensureBackgroundRequestIndex } from "./background-requests.ts";
 import { installBackgroundRetentionFence, previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.ts";
 import { backgroundRetentionEnabled, enableBackgroundRetention } from "./background-retention-transition.ts";
@@ -202,8 +202,8 @@ export interface Store {
     parentRecoveryRevision(scope: ParentCallbackScope): number;
     setParentCallbackPending(taskId: string, pending: boolean): boolean;
     listPendingParentCallbacks(scope: ParentCallbackScope, options?: ParentCallbackPage): OperationRecord[];
-    claimSharedParentCallbacks(scope: ParentCallbackScope, branchIds: string[], instance: string): OperationRecord[];
-    receiptSharedParentCallback(scope: ParentCallbackScope, operationId: string, instance: string): boolean;
+    claimSharedParentCallbacks(scope: ParentCallbackScope, branchIds: string[], instance: string, recovery?: CallbackRecovery): OperationRecord[];
+    receiptSharedParentCallback(scope: ParentCallbackScope, operationId: string, instance: string, branchIds?: string[], delivered?: boolean): boolean;
     listRecentBackgroundTerminals(options: RecentBackgroundTerminalPage): OperationRecord[];
     seedPendingParentCallbacks(options?: { limit?: number }): { done: boolean; seeded: number };
     setUpgradeFence(epoch: string | null): void;
@@ -588,15 +588,15 @@ export function openStore(options: StoreOptions): Store {
         parentRecoveryRevision(scope) { alive(); return parentRecoveryRevision(ctx, scope); },
         setParentCallbackPending(taskId, pending) { alive(); return setParentCallbackPending(ctx, taskId, pending); },
         listPendingParentCallbacks(scope, options) { alive(); return listPendingParentCallbacks(ctx, scope, options); },
-        claimSharedParentCallbacks(scope, branchIds, instance) {
+        claimSharedParentCallbacks(scope, branchIds, instance, recovery) {
             alive();
             if (!options.sharedBackground) throw new Error('Shared Background notification requires its private namespace');
-            return claimSharedParentCallbacks(ctx, scope, branchIds, instance);
+            return claimSharedParentCallbacks(ctx, scope, branchIds, instance, recovery);
         },
-        receiptSharedParentCallback(scope, operationId, instance) {
+        receiptSharedParentCallback(scope, operationId, instance, branchIds, delivered) {
             alive();
             if (!options.sharedBackground) throw new Error('Shared Background notification requires its private namespace');
-            return receiptSharedParentCallback(ctx, scope, operationId, instance);
+            return receiptSharedParentCallback(ctx, scope, operationId, instance, branchIds, delivered);
         },
         listRecentBackgroundTerminals(options) { alive(); return listRecentBackgroundTerminals(ctx, options); },
         seedPendingParentCallbacks(options) { alive(); return seedPendingParentCallbacks(ctx, options); },

@@ -44,11 +44,13 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
     signal?.throwIfAborted();
     const frozenOwner = startup?.managed.status === 'available' ? startup.managed.owner : undefined;
     const exactAction = ['bg_task', 'bg_status'].includes(tool) ? input.action : tool.replace(/^bg_task_/, '');
-    const exact = existingTask && typeof input.id === 'string' && input.id.length > 0 && ['status', 'log', 'stop'].includes(String(exactAction));
+    const taskId = typeof input.id === 'string' && input.id.length > 0 &&
+        (['status', 'log', 'stop'].includes(String(exactAction)) || ['__background_stop', '__background_log'].includes(tool)) ? input.id : undefined;
+    const exact = existingTask && taskId !== undefined;
     // Resolve an exact ID before writing a grant. An unavailable or denied
     // request never selects another backend, and no request is replayed there.
     const legacyExact = selectedEmbedded && exact && !selectedEmbedded.hasBackgroundTask(input.id as string);
-    const embedded = legacyExact ? undefined : selectedEmbedded;
+    let embedded = legacyExact || !selectedEmbedded ? undefined : profile!.embeddedRoute('background', { taskId, admission: spawning });
     const existingOwner = legacyExact || existingTask && !embedded && !frozenOwner
         ? await verifyExistingManagedOwner(agentDir, new URL('../runtime-client/src/runtime/', import.meta.url)) : undefined;
     signal?.throwIfAborted();
@@ -67,6 +69,7 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         throw new Error('Invalid runtime registration');
     const module = new URL('./shared-work-client.mjs', import.meta.url).href;
     const { connectWorkClient } = await import(module);
+    if (embedded) embedded = profile!.embeddedRoute('background', { taskId, admission: spawning });
     const directory = join(root, 'background-tool-admission');
     const client = embedded?.connect() ?? await connectWorkClient(socketPathFor(registration.serverDir), root, ['runtime-background-execution-v1'], { signal, timeoutMs: 2500 });
     const id = randomUUID(), secret = randomBytes(32).toString('hex'), path = join(directory, `${id}.json`);
@@ -85,6 +88,8 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         const implicitProjection = hostedRead && hello.capabilities?.includes('runtime-shared-background-read-v1');
         if (hostedRead && !projectedList && !implicitProjection) await backgroundObservation(pi, ctx);
         signal?.throwIfAborted();
+        if (embedded && profile!.embeddedRoute('background', { taskId, admission: spawning }) !== embedded)
+            throw new Error('not_accepted: Embedded route changed before submission');
         const branch = ctx.sessionManager.getBranch();
         const branchIds = branch.map(entry => entry.id).filter((value): value is string => typeof value === 'string');
         const sessionId = ctx.sessionManager.getSessionId(), workspace = realpathSync(ctx.cwd);

@@ -2533,9 +2533,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         && (profile.snapshot().backends.subagents === "direct" || runtimeMode().effectiveMode === "direct");
     const legacyRun = (id: unknown) => typeof id === "string" && /^sa_[a-z0-9]+_\d+$/i.test(id) && Boolean(readMeta(id)?.management);
     const embeddedRequest = async (key: string, tool: string, params: unknown, ctx: ExtensionContext, signal?: AbortSignal) => {
-        const host = profile?.embedded();
-        if (!host?.attachSubagentRecipient) throw profile?.componentUnavailable("subagents") ?? new Error("Shared Subagent authority is unavailable.");
         const { submitManagedLaunch } = await import("./managed-launch-client.ts");
+        const id = (params as { id?: unknown } | undefined)?.id;
+        const admission = tool.startsWith("subagent_spawn");
+        const host = profile?.embeddedRoute("subagent", { admission, taskId: !admission && typeof id === "string" ? id : undefined });
+        if (!host?.attachSubagentRecipient) throw profile?.componentUnavailable("subagents") ?? new Error("Shared Subagent authority is unavailable.");
         return submitManagedLaunch(pi, ctx, key, tool, params, signal, undefined, host, true);
     };
     // A standalone Subagents install has no Harness extension, so the parent
@@ -5181,7 +5183,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                             if (info?.isFile()) return JSON.stringify([file, ...[info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String)]);
                         });
                     invalidateEmbeddedBranch = transcript.invalidate;
-                    detachEmbeddedRecipient = host.attachSubagentRecipient?.({
+                    detachEmbeddedRecipient = profile.attachEmbeddedSubagentRecipient({
                         activity: embeddedWorkObservation({
                             root: host.root,
                             stop(id) {
