@@ -253,7 +253,7 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
     /** Followers with verified source coverage leave discovery to the lease holder. */
     participates(id: ObservationSourceId) {
       const source = sources.get(id);
-      return !closed && isServing() && !!source && !!check(id, source, store.coordinationStatus());
+      return !closed && !!source && !!check(id, source, store.coordinationStatus());
     },
     activity: () => Object.fromEntries([...activity].map(([id, state]) => [`observation-${id}`, state])),
     release: relinquish,

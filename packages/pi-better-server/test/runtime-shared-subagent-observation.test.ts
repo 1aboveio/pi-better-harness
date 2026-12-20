@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
 import { sharedSubagentOwnerKey, type SharedSubagentOwner } from "../../operation-coordinator/src/shared-subagent-launch.ts";
 import { readAdmissionStartToken } from "../../pi-better-background-tasks/src/process-identity.ts";
-import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
+import { stageSharedEmbeddedBackground, startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
 import { openSharedBackground } from "../src/runtime/shared-background.ts";
 import { SHARED_OBSERVATION_CAPABILITY, sharedObservationRuntime, type ObservationCoverageProvider, type ObservationWriter } from "../src/runtime/shared-observation.ts";
 import { prepareSharedSubagentLaunch } from "../src/runtime/subagent-launch.ts";
@@ -15,7 +15,7 @@ import { createWorkBudget } from "../src/runtime/work-budget.ts";
 
 const skip = process.platform !== "darwin" && process.platform !== "linux";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, provideCoverage = true) {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const advance = (ms: number) => { now += ms; };
@@ -41,7 +41,7 @@ async function fixture(t: TestContext) {
   let writers: ObservationWriter[] | undefined;
   const coverage: ObservationCoverageProvider = source => source === "subagents" && writers ? { status: "verified", writers } : { status: "unknown" };
   const embedded = host = await startSharedEmbeddedBackground(agent, {
-    sharedSubagents: true, ordinarySubagents: true, observationBuildId: buildId, observationCoverage: coverage,
+    sharedSubagents: true, ordinarySubagents: true, observationBuildId: buildId, observationCoverage: provideCoverage ? coverage : undefined,
     log: message => t.diagnostic(message),
   });
   await embedded.client.ready;
@@ -60,6 +60,62 @@ async function fixture(t: TestContext) {
   return { advance, agent, store, embedded, port: embedded.observation, admit: (...peers: ObservationWriter[]) => { writers = [serving, ...peers]; },
     serving, journal, background: store.backgroundRequests(), reserve };
 }
+
+test("a build identity alone keeps Subagent inspection compatible with later unlisted writers", { skip }, async t => {
+  const { embedded, store, port, journal, reserve } = await fixture(t, false);
+  const start = readAdmissionStartToken(process.pid);
+  assert.ok(start);
+  reserve("compatible", { instance: "existing-writer", pid: process.pid, start });
+  await port.run();
+  assert.equal(store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY), null);
+  assert.equal(port.participates("subagents"), false);
+
+  // The unchanged journal admission is independent of the observation claim.
+  const scheduler = store.sharedObservationLease();
+  const fence = scheduler.acquire(embedded.instanceId, () => true);
+  assert.ok(fence);
+  const later = openStore({ path: join(embedded.root, SHARED_BACKGROUND_DATABASE), sharedBackground: true });
+  try {
+    const legacy = later.sharedSubagentLaunchJournal();
+    const token = legacy.claimInspection(() => {});
+    assert.ok(token);
+    assert.equal(legacy.inspectionSlots(token)?.length, 1);
+    assert.equal(journal.inspectionDue(), false);
+  } finally {
+    later.close();
+    scheduler.release(fence);
+  }
+});
+
+test("Subagent scheduling follows the Embedded phase even with a premature serving advertisement", { skip }, async t => {
+  const { agent, store, embedded, port, admit, serving, reserve } = await fixture(t);
+  const start = readAdmissionStartToken(process.pid);
+  assert.ok(start);
+  reserve("phase", { instance: "existing-writer", pid: process.pid, start });
+  const buildId = "candidate-subagent-build";
+  const next = await stageSharedEmbeddedBackground(agent, {
+    sharedSubagents: true, ordinarySubagents: true, observationBuildId: buildId,
+    observationCoverage: (_source, instanceId) => ({ status: "verified", writers: [{ ...serving, instanceId, buildId }] }),
+  });
+  try {
+    const candidate = next.observation!;
+    assert.equal(next.handoff?.phase, "staged");
+    await candidate.run();
+    assert.equal(store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY), null);
+    const resume = embedded.handoff!.pauseAdmissions();
+    try { next.handoff!.activate(embedded.instanceId); }
+    finally { resume(); }
+    assert.equal(embedded.handoff?.phase, "retained");
+    admit();
+    await port.run();
+    assert.equal(store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY), null);
+    assert.equal(next.handoff?.phase, "serving");
+    assert.equal(candidate.participates("subagents"), true);
+    await candidate.run();
+    assert.equal(store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY)?.hostId, next.instanceId);
+    assert.equal((await next.client.request("runtime_subagent_metrics")).activeReads, 1);
+  } finally { await next.stop(); }
+});
 
 test("the Embedded Subagent source batches due writers independent of foreground connections", { skip }, async t => {
   const { advance, agent, store, embedded, port, admit, serving, journal, background, reserve } = await fixture(t);
