@@ -92,6 +92,7 @@ type VisibleScope = NavigatorScope & {
   // Older bundled providers share the Navigator state in this process.
   manager?: ExtensionContext["sessionManager"];
   sessionMatches?(): boolean;
+  setMounted?(mounted: boolean): void;
   currentOrDefer?(resume: () => void): boolean;
   dispose?(): void;
 };
@@ -334,6 +335,7 @@ function subscribeProvider(s: NavigatorState, provider: BackgroundWorkProvider):
     const stop = provider.onVisibleChanged(change => {
       if (!active || registering || s.visibleScope !== scope) return;
       if (!change) { refreshBackgroundWorkNavigator(); return; }
+      if (!s.overlay && (change.view === "detail" || listRevision === change.revision)) return;
       routeChange(scope, change, () => {
         if (!active || s.visibleScope !== scope) return;
         if (change.view !== "detail" && listRevision !== change.revision) {
@@ -446,8 +448,10 @@ function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
   const indexedManager = typeof manager?.getEntry === "function";
   let verified = leaf === null || parents.has(leaf);
   let disposed = false;
+  let mounted = false;
   let resumeQueued = false;
-  const observation = observeSessionMutations(manager, ({ name, before, result, succeeded }) => {
+  let observation: ReturnType<typeof observeSessionMutations>;
+  function observeMutation({ name, before, result, succeeded }: SessionMutation) {
     if (!sessionMatches()) { verified = false; return; }
     if (!succeeded) {
       if (getLeaf() !== before) verified = false;
@@ -479,7 +483,7 @@ function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
         if (!disposed && isCurrent()) resumeDeferred();
       });
     }
-  });
+  }
 
   function isCurrent() {
     if (observation) {
@@ -491,6 +495,13 @@ function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
     }
     if (!sessionMatches()) return false;
     const next = getLeaf() ?? null;
+    if (!mounted && indexedManager && (work || next !== indexedLeaf)) {
+      // The first candidate after a hidden gap needs a fresh scope. Hidden
+      // appends themselves do no work and never schedule a catch-up walk.
+      parents = next === null ? new Map() : readBranch();
+      leaf = indexedLeaf = next;
+      work = undefined;
+    }
     if (!indexedManager && next !== indexedLeaf) {
       // Without a parent link, only the new leaf is proven until an explicit resync.
       const entry = manager?.getLeafEntry?.();
@@ -556,6 +567,7 @@ function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
     includesBranch: id => isCurrent() && parents.has(id),
     currentOrDefer(resume) {
       if (isCurrent()) return true;
+      if (!mounted) return !sessionMatches();
       if (!observation && !scheduled) {
         // Read-only hosts may update their unscoped status before rebinding.
         if (!sessionMatches()) return true;
@@ -566,6 +578,22 @@ function bindVisibleScope(s: NavigatorState, ctx: ExtensionContext): void {
       if (deferred.size < 256) deferred.add(resume);
       else overflowed = true;
       return false;
+    },
+    setMounted(next) {
+      if (disposed || mounted === next) return;
+      if (next) {
+        if (!isCurrent()) return;
+        verified = indexedLeaf === null || parents.has(indexedLeaf);
+        mounted = true;
+        observation = observeSessionMutations(manager, observeMutation);
+      } else {
+        mounted = false;
+        observation?.dispose();
+        observation = undefined;
+        if (scheduled) clearImmediate(scheduled);
+        scheduled = undefined;
+        if (deferred.size || overflowed) resumeDeferred();
+      }
     },
     dispose() {
       disposed = true;
@@ -763,12 +791,14 @@ function refreshMainListWidget(invalidated?: ReadonlySet<string>, request = true
     focused: s.mainListFocused === true,
   })] : undefined;
   if (!showList) {
-    if (!s.mainListWidgetInstalled) return false;
-    try { setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined); } catch { /* ignore */ }
+    if (s.mainListWidgetInstalled) {
+      try { setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined); } catch { /* ignore */ }
+    }
     s.mainListWidgetInstalled = false;
     s.mainListRequestRender = undefined;
     s.scopedRenderPending = false;
     s.lastMainListSignature = undefined;
+    s.visibleScope?.setMounted?.(Boolean(s.overlay));
     return false;
   }
   if (!s.mainListWidgetInstalled) {
@@ -777,6 +807,7 @@ function refreshMainListWidget(invalidated?: ReadonlySet<string>, request = true
       s.mainListWidgetInstalled = true;
     } catch { /* ignore */ }
   }
+  s.visibleScope?.setMounted?.(s.mainListWidgetInstalled || Boolean(s.overlay));
   if (changed && request) {
     try { s.mainListRequestRender?.(); } catch { /* ignore */ }
   }
@@ -1624,7 +1655,10 @@ function openNavigator(): void {
     let overlayRef: NavigatorState["overlay"];
     let handle: { focus?(): void; unfocus?(options?: { target: unknown }): void } | undefined;
     const release = () => {
-      if (overlayRef && s.overlay === overlayRef) s.overlay = undefined;
+      if (overlayRef && s.overlay === overlayRef) {
+        s.overlay = undefined;
+        s.visibleScope?.setMounted?.(s.mainListWidgetInstalled === true);
+      }
     };
     const opened = (ctx.ui as any).custom((tui: any, theme: any, _keybindings: any, done: (v: null) => void) => {
       const component = createOverlayComponent(rows, deps, tui, theme, (value) => {
@@ -1655,6 +1689,7 @@ function openNavigator(): void {
       },
       };
       s.overlay = overlayRef;
+      s.visibleScope?.setMounted?.(true);
       disposeToken = () => component.dismiss();
       s.dispose = disposeToken;
       return component;

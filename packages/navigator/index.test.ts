@@ -18,6 +18,7 @@ import {
   wrapLogText,
   type BackgroundWorkProvider,
   type NavigatorChange,
+  type NavigatorScope,
 } from "./index.ts";
 
 function provider(id: string, label: string, priority: number, startedAt: number, onClose: (id: string) => void): BackgroundWorkProvider {
@@ -756,6 +757,98 @@ describe("shared background work navigator", () => {
     }
   });
 
+  it("observes mutations only while the list or detail is visible", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const manager = SessionManager.inMemory("/fixture");
+    const root = manager.appendCustomEntry("fixture", "root");
+    const launch = manager.appendCustomEntry("fixture", "launch");
+    const append = manager.appendCustomEntry;
+    const leaves = t.mock.method(manager, "getLeafEntry");
+    const leafIds = t.mock.method(manager, "getLeafId");
+    const sessions = t.mock.method(manager, "getSessionId");
+    const entries = t.mock.method(manager, "getEntry");
+    const branches = t.mock.method(manager, "getBranch");
+    const base = provider("task", "Task", 1, 1, () => {});
+    let scope: NavigatorScope, publish!: (change: NavigatorChange) => void;
+    let candidates: string[] = [], revision = 0, projections = 0;
+    let widget: any, overlay: any;
+    const tui = { requestRender() {} };
+    function renderList() {
+      assert.equal(typeof widget, "function");
+      return widget(tui, {}).render(100).join("\n");
+    }
+    const ui = { editor: undefined as any, setStatus() {},
+      getEditorComponent() { return this.editor; }, setEditorComponent(value: any) { this.editor = value; },
+      setWidget(key: string, value: unknown) { if (key === MAIN_LIST_WIDGET_KEY) widget = value; },
+      custom(create: any) { return new Promise(resolve => { overlay = create(tui, {}, {}, resolve); }); } };
+    const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, ui, sessionManager: manager } as any;
+    const unregister = registerBackgroundWorkProvider({ ...base,
+      listRows(now) {
+        projections++;
+        return candidates.filter(id => scope?.includesBranch(id)).map(id => ({ ...base.listRows(now)[0]!, primary: id }));
+      },
+      onVisibleChanged(notify, visible) { publish = notify; scope = visible; return () => {}; },
+    });
+    async function notice(branchId: string) {
+      publish({ workspace: ctx.cwd, sessionId: manager.getSessionId(), branchId, revision: ++revision });
+      await Promise.resolve();
+    }
+    async function appendWhileHidden() {
+      assert.equal(widget, undefined);
+      assert.equal(manager.appendCustomEntry, append);
+      for (const read of [leaves, leafIds, sessions, entries, branches]) read.mock.resetCalls();
+      const before = projections;
+      const id = manager.appendCustomEntry("fixture", "hidden append");
+      t.mock.timers.tick(3_000);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual([leaves, leafIds, sessions, entries, branches].map(read => read.mock.callCount()), [0, 0, 0, 0, 0]);
+      assert.equal(projections, before);
+      return id;
+    }
+    try {
+      ensureBackgroundWorkNavigator(ctx, { createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+        isOpenTrigger: key => key === "left", matchKey: (input, key) => input === key, truncate: text => text });
+      const first = await appendWhileHidden();
+      candidates = [first];
+      await notice(first);
+      assert.equal(typeof widget, "function");
+      const wrapped = manager.appendCustomEntry;
+      assert.notEqual(wrapped, append);
+
+      candidates = [];
+      await notice(first);
+      await appendWhileHidden();
+      manager.branch(root);
+      const sibling = await appendWhileHidden();
+      candidates = [launch, sibling];
+      await notice(launch);
+      assert.equal(widget, undefined);
+      await notice(sibling);
+      const screen = renderList();
+      assert.ok(screen.includes(sibling));
+      assert.ok(!screen.includes(launch));
+      const remounted = manager.appendCustomEntry;
+      leaves.mock.resetCalls();
+      manager.appendCustomEntry("fixture", "visible append");
+      assert.equal(leaves.mock.callCount(), 1);
+      await notice(sibling);
+      assert.equal(manager.appendCustomEntry, remounted);
+
+      const editor = ui.editor({}, {}, {});
+      editor.handleInput("left"); editor.handleInput("enter");
+      assert.ok(overlay);
+      candidates = [];
+      await notice(sibling);
+      assert.equal(widget, undefined);
+      assert.equal(manager.appendCustomEntry, remounted, "the detail still owns observation");
+      overlay.handleInput("escape");
+      await appendWhileHidden();
+    } finally {
+      disposeBackgroundWorkNavigator(ctx);
+      unregister();
+    }
+  });
+
   it("keeps cumulative ancestry reads bounded through refresh and releases the manager on disposal", async t => {
     const manager = SessionManager.inMemory("/fixture");
     const root = manager.appendCustomEntry("fixture", "root");
@@ -769,8 +862,9 @@ describe("shared background work navigator", () => {
     const originalReset = manager.resetLeaf;
     let rows = 0;
     let publish!: (change: NavigatorChange) => void;
-    const unregister = registerBackgroundWorkProvider({ ...provider("probe", "Probe", 1, 1, () => {}),
-      listRows() { rows++; return []; },
+    const base = provider("probe", "Probe", 1, 1, () => {});
+    const unregister = registerBackgroundWorkProvider({ ...base,
+      listRows(now) { rows++; return base.listRows(now); },
       onVisibleChanged(notify) { publish = notify; return () => {}; },
     });
     const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, sessionManager: manager,
@@ -858,8 +952,9 @@ describe("shared background work navigator", () => {
       }
       if (mode === "nested and failed") manager.appendCustomEntry = nested;
       if (mode === "non-writable") Object.defineProperty(manager, "appendCustomEntry", { value: append });
-      const unregister = registerBackgroundWorkProvider({ ...provider("probe", "Probe", 1, 1, () => {}),
-        listRows() { rows++; return []; },
+      const base = provider("probe", "Probe", 1, 1, () => {});
+      const unregister = registerBackgroundWorkProvider({ ...base,
+        listRows(now) { rows++; return base.listRows(now); },
         onVisibleChanged(notify) { publish = notify; return () => {}; },
       });
       try {

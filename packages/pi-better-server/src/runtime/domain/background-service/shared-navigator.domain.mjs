@@ -198,6 +198,8 @@ function subscribeProvider(s, provider) {
                 refreshBackgroundWorkNavigator();
                 return;
             }
+            if (!s.overlay && (change.view === "detail" || listRevision === change.revision))
+                return;
             routeChange(scope, change, () => {
                 if (!active || s.visibleScope !== scope)
                     return;
@@ -343,8 +345,10 @@ function bindVisibleScope(s, ctx) {
     const indexedManager = typeof manager?.getEntry === "function";
     let verified = leaf === null || parents.has(leaf);
     let disposed = false;
+    let mounted = false;
     let resumeQueued = false;
-    const observation = observeSessionMutations(manager, ({ name, before, result, succeeded }) => {
+    let observation;
+    function observeMutation({ name, before, result, succeeded }) {
         if (!sessionMatches()) {
             verified = false;
             return;
@@ -388,7 +392,7 @@ function bindVisibleScope(s, ctx) {
                     resumeDeferred();
             });
         }
-    });
+    }
     function isCurrent() {
         if (observation) {
             if (observation.mutating())
@@ -405,6 +409,11 @@ function bindVisibleScope(s, ctx) {
         if (!sessionMatches())
             return false;
         const next = getLeaf() ?? null;
+        if (!mounted && indexedManager && (work || next !== indexedLeaf)) {
+            parents = next === null ? new Map() : readBranch();
+            leaf = indexedLeaf = next;
+            work = undefined;
+        }
         if (!indexedManager && next !== indexedLeaf) {
             const entry = manager?.getLeafEntry?.();
             if (!entry || entry.id !== next || entry.parentId !== indexedLeaf)
@@ -492,6 +501,8 @@ function bindVisibleScope(s, ctx) {
         currentOrDefer(resume) {
             if (isCurrent())
                 return true;
+            if (!mounted)
+                return !sessionMatches();
             if (!observation && !scheduled) {
                 if (!sessionMatches())
                     return true;
@@ -505,6 +516,27 @@ function bindVisibleScope(s, ctx) {
             else
                 overflowed = true;
             return false;
+        },
+        setMounted(next) {
+            if (disposed || mounted === next)
+                return;
+            if (next) {
+                if (!isCurrent())
+                    return;
+                verified = indexedLeaf === null || parents.has(indexedLeaf);
+                mounted = true;
+                observation = observeSessionMutations(manager, observeMutation);
+            }
+            else {
+                mounted = false;
+                observation?.dispose();
+                observation = undefined;
+                if (scheduled)
+                    clearImmediate(scheduled);
+                scheduled = undefined;
+                if (deferred.size || overflowed)
+                    resumeDeferred();
+            }
         },
         dispose() {
             disposed = true;
@@ -724,16 +756,17 @@ function refreshMainListWidget(invalidated, request = true) {
             focused: s.mainListFocused === true,
         })] : undefined;
     if (!showList) {
-        if (!s.mainListWidgetInstalled)
-            return false;
-        try {
-            setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined);
+        if (s.mainListWidgetInstalled) {
+            try {
+                setNavigatorPanel(ctx, MAIN_LIST_WIDGET_KEY, undefined);
+            }
+            catch { }
         }
-        catch { }
         s.mainListWidgetInstalled = false;
         s.mainListRequestRender = undefined;
         s.scopedRenderPending = false;
         s.lastMainListSignature = undefined;
+        s.visibleScope?.setMounted?.(Boolean(s.overlay));
         return false;
     }
     if (!s.mainListWidgetInstalled) {
@@ -743,6 +776,7 @@ function refreshMainListWidget(invalidated, request = true) {
         }
         catch { }
     }
+    s.visibleScope?.setMounted?.(s.mainListWidgetInstalled || Boolean(s.overlay));
     if (changed && request) {
         try {
             s.mainListRequestRender?.();
@@ -1605,8 +1639,10 @@ function openNavigator() {
         let overlayRef;
         let handle;
         const release = () => {
-            if (overlayRef && s.overlay === overlayRef)
+            if (overlayRef && s.overlay === overlayRef) {
                 s.overlay = undefined;
+                s.visibleScope?.setMounted?.(s.mainListWidgetInstalled === true);
+            }
         };
         const opened = ctx.ui.custom((tui, theme, _keybindings, done) => {
             const component = createOverlayComponent(rows, deps, tui, theme, (value) => {
@@ -1637,6 +1673,7 @@ function openNavigator() {
                 },
             };
             s.overlay = overlayRef;
+            s.visibleScope?.setMounted?.(true);
             disposeToken = () => component.dismiss();
             s.dispose = disposeToken;
             return component;
