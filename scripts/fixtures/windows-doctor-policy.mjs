@@ -52,11 +52,10 @@ function policyRows(stdout) {
 }
 
 export async function verifyDoctorPolicyEvidence({ collectDoctorReport, formatDoctorReport }, options) {
-  let reads = 0, invocation, synthetic;
+  let reads = 0, normal, synthetic;
   const report = await collectDoctorReport(options, {
     async executePolicyCommand(file, args, execOptions) {
       reads++;
-      invocation = { file, args, options: execOptions };
       assert.equal(args.at(-2), "-EncodedCommand");
       const script = Buffer.from(args.at(-1), "base64").toString("utf16le");
       const queryLoop = "\nforeach ($log in $logs) {";
@@ -64,15 +63,15 @@ export async function verifyDoctorPolicyEvidence({ collectDoctorReport, formatDo
       const command = encode(script.replace(queryLoop, () => syntheticLogs + queryLoop));
       synthetic = await run(file, [...args.slice(0, -1), command], { ...execOptions, timeout: 10000 });
       if (synthetic.summary.status !== "exited") throw new Error("Synthetic policy query failed");
+      normal = await run(file, args, execOptions);
       return { stdout: synthetic.stdout };
     },
   });
   assert.equal(reads, 1);
-  assert.ok(invocation && synthetic, "Synthetic policy query was not executed");
+  assert.ok(synthetic && normal, "Synthetic and normal policy queries were not executed");
   const expected = ["fixture-denied-read", `fixture-unrelated-event:${unrelatedPath}`];
   const checkpoints = rows(synthetic.stderr).filter(line => expected.includes(line));
   log("synthetic-query", synthetic, { deniedReadReached: checkpoints.includes(expected[0]), exactUnrelatedInput: checkpoints.includes(expected[1]) });
-  const normal = await run(invocation.file, invocation.args, invocation.options);
   const channels = policyRows(normal.stdout);
   log("normal-query", normal, { channels: channels ?? null });
   assert.equal(synthetic.summary.status, "exited", "Synthetic policy query subprocess did not exit successfully");

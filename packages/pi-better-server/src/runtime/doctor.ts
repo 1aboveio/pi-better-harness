@@ -23,7 +23,9 @@ type Evidence = Record<string, string | number | boolean | null | readonly strin
 type Check = { id: string; stage: string; status: Status; severity: "info" | "warning" | "error";
   confidence: "observed" | "inferred" | "unavailable" | "not-probed"; reason: string; detail: string; evidence: Evidence; remedy?: string };
 type Options = { harnessManifest: string; agentDir?: string; piManifest?: string; piModule?: string; probe?: boolean; signal?: AbortSignal;
-  runtimeModes?: readonly RuntimeModeStatus[]; runtimeProfile?: RuntimeProfileStatus };
+  runtimeModes?: readonly RuntimeModeStatus[]; runtimeProfile?: RuntimeProfileStatus;
+  embeddedUpgrade?: { installedBuild: string | null; servingBuild: string; serverVersion?: string; status: string;
+    required: readonly { id: string; status: "pass" | "fail" | "unknown" }[]; risks: readonly string[] } };
 type Operations = { executePolicyCommand?: ExecutePolicyCommand; runProbeProcess?: typeof probeProcess };
 const windows = process.platform === "win32";
 const mib = 1024 * 1024;
@@ -315,6 +317,39 @@ export async function collectDoctorReport(options: Options, operations: Operatio
       });
   }
   const embedded = processProfile?.embedded;
+  const upgrade = options.embeddedUpgrade;
+  if (upgrade) {
+    const descriptions: Record<string, string> = {
+      current: "This foreground is serving the installed build.",
+      "install-unverified": "The installed candidate could not be verified. Complete the update or reinstall the matching packages.",
+      checking: "This foreground is checking the installed build.",
+      blocked: "Required preflight evidence did not pass in this foreground.",
+      "awaiting-answer": "The current runtime remains serving while the shared review awaits an answer.",
+      declined: "The shared review declined this candidate. The current runtime remains serving.",
+      unanswered: "The shared review closed without an answer. The current runtime remains serving.",
+      ready: "The candidate passed preflight in this foreground.",
+      "restart-required": "Start a new Pi process to use this verified build. This foreground does not support live handoff.",
+      deferred: "This foreground deferred handoff and is still serving the original build.",
+      switched: "This foreground switched to the verified build.",
+    };
+    const id = (value: string | null) => value && /^[a-f0-9]{64}$/.test(value) ? value : null;
+    const status = Object.hasOwn(descriptions, upgrade.status) ? upgrade.status : "checking";
+    add("execution.embedded.upgrade", "embedded-upgrade", status === "blocked" ? "fail"
+      : ["current", "ready", "switched"].includes(status) ? "pass" : "warn", status, descriptions[status]!, {
+      installedBuild: id(upgrade.installedBuild), servingBuild: id(upgrade.servingBuild),
+      installedServerVersion: version(upgrade.serverVersion), restartRequired: status === "restart-required",
+      advisoryRisks: upgrade.risks.filter(risk => risk === "supervisor-recipient-unverified"),
+    });
+    add("execution.embedded.upgrade.install", "embedded-upgrade", upgrade.installedBuild ? "pass" : "unknown",
+      upgrade.installedBuild ? "commit-verified" : "commit-unverified", "Verification of the installed runtime package generation.", {},
+      upgrade.installedBuild ? undefined : "Complete the Pi npm update or explicitly reinstall matching packages.");
+    for (const check of upgrade.required) {
+      if (!["policy", "abi", "sdk", "capabilities", "ownership", "durable"].includes(check.id)) continue;
+      add(`execution.embedded.upgrade.${check.id}`, "embedded-upgrade", check.status, `required-${check.status}`,
+        `Required Embedded upgrade check for ${check.id} in this Pi process.`, {}, check.status === "pass" ? undefined
+          : "Inspect this foreground's startup, permissions and active owners before attempting handoff.");
+    }
+  }
   if (embedded) {
     const contract = embedded.contract;
     const refusal = embedded.compatibilityRefusal;
@@ -481,7 +516,7 @@ export async function collectDoctorReport(options: Options, operations: Operatio
     add("policy.applocker", "execution-policy", "not-tested", executionStop, "Skipped launching the policy reader after an execution refusal.");
     add("policy.code-integrity", "execution-policy", "not-tested", executionStop, "Skipped launching the policy reader after an execution refusal.");
   } else if (windows) {
-    const policy = await observeWindowsPolicy(observedExecutables, options.signal, operations.executePolicyCommand);
+    const policy = await observeWindowsPolicy(observedExecutables, options.signal, operations.executePolicyCommand, temp);
     for (const [index, name] of ["applocker", "code-integrity"].entries()) {
       const result = policy[index];
       add(`policy.${name}`, "execution-policy", result === "denial" || result === "audit" ? "warn" : "unknown", `policy-${result}`,
