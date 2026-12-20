@@ -132,7 +132,7 @@ export class RuntimeResultSupervision {
     return inspection?.token === entry.grant.launchToken && !inspection.terminal
       && verifyProcessIdentity(inspection.claim?.pid, inspection.claim?.pidStartTime) === "verified";
   }
-  reconcile() {
+  reconcile(exactOperationId?: string) {
     if (this.closed) return;
     const release = this.budget.enter("control");
     if (!release) {
@@ -179,7 +179,19 @@ export class RuntimeResultSupervision {
         } catch (error) { this.observationReason ??= String(error); }
       }
       for (const [id, entry] of this.active) if (entry.due <= now) this.dirty.add(id);
-      for (const id of [...this.dirty].slice(0, ENTITY_BUDGET)) {
+      if (this.shared && exactOperationId) {
+        // A scoped status read has already found terminal runner evidence. It
+        // can request an exact recheck ahead of the background recovery cursor.
+        const exact = this.store.getOperation(exactOperationId);
+        const grant = exact?.phase === "running" && this.store.resultSupervision(exactOperationId);
+        if (grant) {
+          this.retain(grant);
+          this.dirty.add(exactOperationId);
+        }
+      }
+      const pending = exactOperationId && this.dirty.has(exactOperationId)
+        ? [exactOperationId, ...Array.from(this.dirty).filter(id => id !== exactOperationId)] : [...this.dirty];
+      for (const id of pending.slice(0, ENTITY_BUDGET)) {
         this.dirty.delete(id);
         const entry = this.active.get(id)!;
         let grant = entry.grant;
@@ -223,7 +235,7 @@ export class RuntimeResultSupervision {
           // The admitting host remains the execution owner. A peer only needs
           // publication authority once the exact runner has finished.
           if (!owner || grant.epoch !== owner.instance) continue;
-          const check = sharedRecoveryCheck(grant.directory, operation.taskId, () => executionOwnerAbsent(owner));
+          const check = sharedRecoveryCheck(grant.directory, operation.taskId, () => executionOwnerAbsent(owner), false, id === exactOperationId);
           entry.due = check.due;
           if (!check.absent) continue;
         }

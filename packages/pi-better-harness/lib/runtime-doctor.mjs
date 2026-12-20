@@ -22,6 +22,7 @@ export function formatDoctorSummary(report, { color = (_tone, value) => value, d
   const blockers = [];
   const otherFailures = [];
   const warnings = [];
+  const upgrade = report.checks.find(check => check.id === "execution.embedded.upgrade");
   for (const check of report.checks) {
     counts[check.status]++;
     if (primaryIds.has(check.id)) blockers.push(check);
@@ -35,6 +36,7 @@ export function formatDoctorSummary(report, { color = (_tone, value) => value, d
   return [
     color("accent", "Runtime Doctor") + ` v${report.schemaVersion} (${report.mode}, redacted)`,
     Object.entries(counts).map(([status, count]) => color(count ? tones[status] : "dim", `${count} ${status}`)).join("  "),
+    ...(upgrade ? [upgrade.detail] : []),
     "",
     color(blockers.length ? "error" : "muted", `Primary blockers: ${blockers.length || "none observed"}`),
     ...priorities.slice(0, limit).map(({ id, status, detail }) => `${color(tones[status], `[${status}]`)} ${id}\n  ${detail}`),

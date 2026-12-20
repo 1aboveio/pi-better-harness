@@ -62,9 +62,10 @@ function publishObservationDeadline(path: string, due: number) {
 
 // A live owner's recheck is shared across peers. An absent owner found during
 // discovery leaves the fence available for the supervisor's own verification.
-export function sharedRecoveryCheck(directory: string, taskId: string, ownerAbsent: () => boolean, discovering = false) {
+export function sharedRecoveryCheck(directory: string, taskId: string, ownerAbsent: () => boolean, discovering = false, exactTerminal = false) {
   const path = join(supervisorPaths(directory, taskId).dir, "result-observation-v1");
   const pending = () => {
+    if (exactTerminal) return;
     const now = Date.now();
     let deadline: number;
     try { deadline = Number(readFileSync(path, "utf8")); }

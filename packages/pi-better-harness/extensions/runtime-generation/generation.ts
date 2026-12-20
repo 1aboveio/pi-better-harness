@@ -25,7 +25,7 @@ function within(root: string, path: string) {
   return subpath !== ".." && !subpath.startsWith(`..${sep}`) && !isAbsolute(subpath);
 }
 
-export type Generation = { root: string; leaseFd: number; bytes: number; reclaimed: string[] };
+export type Generation = { root: string; buildId: string; leaseFd: number; bytes: number; reclaimed: string[] };
 type ContentEntry = { path: string; stamp: string; stat: BigIntStats; changedAfterCommit?: boolean };
 
 export function isInstalledForegroundGeneration(agent: string, installed: string) {
@@ -39,7 +39,7 @@ export function isInstalledForegroundGeneration(agent: string, installed: string
   return windows ? installed.toLowerCase() === canonical.toLowerCase() : installed === canonical;
 }
 
-export type ForegroundGeneration = Generation | { root: string; release: string; leaseFd?: undefined };
+export type ForegroundGeneration = Generation | { root: string; release: string; buildId: string; leaseFd?: undefined };
 const foregroundKey = Symbol.for("pi-better-harness:foreground-build-v1");
 const foregrounds: Map<string, Promise<ForegroundGeneration>> = (globalThis as any)[foregroundKey] ??= new Map();
 
@@ -75,7 +75,7 @@ async function selectForeground(agentPath: string, installed: string): Promise<F
       const { preparedServerRoot } = await import(pathToFileURL(installer).href);
       const release = preparedServerRoot?.(server, agent, version);
       checkCommit(build, check);
-      if (release) return { root: installed, release };
+      if (release) return { root: installed, release, buildId: build.id };
     }
   } catch (error) { throw selectionError(error); }
   // npm may skip scripts or the detached prewarm may still be running.
@@ -312,10 +312,8 @@ function ready(published: string, build: InstalledBuild, check?: CheckWindowsPat
   return bytes as number;
 }
 
-function remember(agent: string, published: string, leaseFd: number, bytes: number, reclaimed: string[]) {
-  const generation = { root: join(published, "node_modules", "pi-better-harness"), leaseFd, bytes, reclaimed };
-  selections.set(agent, generation);
-  return generation;
+function generationAt(published: string, buildId: string, leaseFd: number, bytes: number, reclaimed: string[]): Generation {
+  return { root: join(published, "node_modules", "pi-better-harness"), buildId, leaseFd, bytes, reclaimed };
 }
 
 /** Each process pins its first build for all subsequent reloads and spawns. */
@@ -327,17 +325,28 @@ export function retainInstalledGeneration(agentPath: string, packagePath: string
   const { agent, npm, installed } = installedLocation(agentPath, packagePath);
   const previous = selections.get(agent);
   if (previous) return previous;
-  const state = join(agent, "runtime-generations-wave0");
+  const generation = retainPosixBuild(agent, npm, installed);
+  selections.set(agent, generation);
+  return generation;
+}
+
+const generationStore = (agent: string) => join(agent, process.platform === "win32" ? "runtime-generations-windows-v1" : "runtime-generations-wave0");
+
+function retainPosixBuild(agent: string, npm: string, installed: string, candidate?: InstalledBuild, underPreparationLock = false) {
+  const state = generationStore(agent);
   ensurePrivateDirectory(state);
   let stage: string | undefined, leaseFd: number | undefined;
   let lock: ReturnType<typeof lockBuildStore> | undefined;
   try {
-    lock = lockBuildStore(state);
+    if (!underPreparationLock) lock = lockBuildStore(state);
     privateDirectory(npm, true);
     privateDirectory(installed, true);
     const build = installedBuild(npm);
+    if (candidate) checkCommit(candidate);
     const published = join(state, `live-${build.id}`);
-    if (!lstatSync(published, { throwIfNoEntry: false })) {
+    const missing = !lstatSync(published, { throwIfNoEntry: false });
+    if (!missing && underPreparationLock) installedTree(npm, build);
+    if (missing) {
       const links: string[] = [];
       const before = installedTree(npm, build, links);
       stage = mkdtempSync(join(state, `stage-${process.pid}-`));
@@ -356,7 +365,7 @@ export function retainInstalledGeneration(agentPath: string, packagePath: string
     const stat = fstatSync(leaseFd);
     if (!stat.isFIFO() || stat.uid !== process.getuid!() || (stat.mode & 0o077)) throw new Error("Invalid runtime build lease");
     checkCommit(build);
-    return remember(agent, published, leaseFd, bytes, reclaim(state, published));
+    return generationAt(published, build.id, leaseFd, bytes, candidate ? [] : reclaim(state, published));
   } catch (error) {
     if (leaseFd !== undefined) closeSync(leaseFd);
     throw selectionError(error);
@@ -366,19 +375,22 @@ export function retainInstalledGeneration(agentPath: string, packagePath: string
   }
 }
 
-async function selectWindowsBuild(agent: string, npm: string, installed: string) {
+async function selectWindowsBuild(agent: string, npm: string, installed: string, candidate?: InstalledBuild, underPreparationLock = false) {
   const { ensureWindowsCodeDirectory, checkWindowsPrivateChild, openWindowsPrivateFile } = await import("pi-better-server/src/runtime/windows-directory.ts");
   const { createWindowsGenerationLease, openWindowsGenerationLease, reclaimWindowsGenerations } = await import("./windows-lease.ts");
-  const state = join(agent, "runtime-generations-windows-v1");
+  const state = generationStore(agent);
   ensureWindowsCodeDirectory(state);
   ensureWindowsCodeDirectory(npm, false);
   ensureWindowsCodeDirectory(installed, false);
-  const lock = lockBuildStore(state, checkWindowsPrivateChild);
+  const lock = underPreparationLock ? undefined : lockBuildStore(state, checkWindowsPrivateChild);
   let leaseFd: number | undefined, stage: string | undefined;
   try {
     const build = installedBuild(npm, checkWindowsPrivateChild);
+    if (candidate) checkCommit(candidate, checkWindowsPrivateChild);
     const published = join(state, `live-${build.id}`);
-    if (!lstatSync(published, { throwIfNoEntry: false })) {
+    const missing = !lstatSync(published, { throwIfNoEntry: false });
+    if (!missing && underPreparationLock) await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, undefined, readChunk, build);
+    if (missing) {
       const before = await readWindowsInstalledTree(npm, checkWindowsPrivateChild, openWindowsPrivateFile, undefined, readChunk, build);
       stage = mkdtempSync(join(state, `stage-${process.pid}-`));
       checkWindowsPrivateChild(stage, true);
@@ -395,7 +407,7 @@ async function selectWindowsBuild(agent: string, npm: string, installed: string)
     const bytes = ready(published, build, checkWindowsPrivateChild);
     leaseFd = openWindowsGenerationLease(published);
     checkCommit(build, checkWindowsPrivateChild);
-    return remember(agent, published, leaseFd, bytes, reclaimWindowsGenerations(state, published));
+    return generationAt(published, build.id, leaseFd, bytes, candidate ? [] : reclaimWindowsGenerations(state, published));
   } catch (error) {
     if (leaseFd !== undefined) closeSync(leaseFd);
     throw error;
@@ -404,7 +416,7 @@ async function selectWindowsBuild(agent: string, npm: string, installed: string)
       try { rmSync(stage, { recursive: true, force: true }); }
       catch { /* A later startup can reclaim the abandoned stage. */ }
     }
-    lock.close();
+    lock?.close();
   }
 }
 
@@ -419,11 +431,42 @@ export async function retainWindowsInstalledGeneration(agentPath: string, packag
     const key = agent.toLowerCase();
     let pending = windowsRetentions.get(key);
     if (!pending) {
-      pending = selectWindowsBuild(agent, npm, installed).finally(() => { windowsRetentions.delete(key); });
+      pending = selectWindowsBuild(agent, npm, installed).then(generation => {
+        selections.set(agent, generation);
+        return generation;
+      }).finally(() => { windowsRetentions.delete(key); });
       windowsRetentions.set(key, pending);
     }
     return await pending;
   } catch (error) {
     throw selectionError(error);
   }
+}
+
+/** Select a candidate independently of the process's serving pin. The caller owns its lease. */
+export function retainCandidateGeneration(agent: string, build: InstalledBuild) {
+  return selectCandidate(agent, build, false);
+}
+
+async function selectCandidate(agent: string, build: InstalledBuild, underPreparationLock: boolean) {
+  const npm = join(agent, "npm"), modules = join(npm, "node_modules");
+  const generation = process.platform === "win32"
+    ? await selectWindowsBuild(agent, npm, modules, build, underPreparationLock)
+    : retainPosixBuild(agent, npm, modules, build, underPreparationLock);
+  if (generation.buildId !== build.id) {
+    closeSync(generation.leaseFd);
+    throw new Error("Installed build changed during candidate selection");
+  }
+  return generation;
+}
+
+/** Serialize candidate package inspection with immutable build publication. */
+export async function withCandidatePreparation<T>(agent: string, run: (retain: (build: InstalledBuild) => Promise<Generation>) => Promise<T>) {
+  const state = generationStore(agent);
+  const native = process.platform === "win32" ? await import("pi-better-server/src/runtime/windows-directory.ts") : undefined;
+  if (native) native.ensureWindowsCodeDirectory(state);
+  else ensurePrivateDirectory(state);
+  const lock = lockBuildStore(state, native?.checkWindowsPrivateChild);
+  try { return await run(build => selectCandidate(agent, build, true)); }
+  finally { lock.close(); }
 }

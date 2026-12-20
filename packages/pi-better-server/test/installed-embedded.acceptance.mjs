@@ -1109,17 +1109,26 @@ async function runAcceptance() {
     const pending = await a.tool("bg_task_spawn", { shell: false, callback: false, timeout_seconds: 20,
       argv: [process.execPath, "-e", "const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);fs.appendFileSync(process.argv[2],'finished');}},25);", gate, effect] });
     assert.equal(pending.isError, false, JSON.stringify(pending));
-    const running = pending.result.details.id;
+    const { id: running, operationId } = pending.result.details;
     await close(b);
     await close(a);
     writeFileSync(gate, "release");
     await until("Detached runner did not finish its already-admitted command", () => existsSync(effect));
     assert.equal(readFileSync(effect, "utf8"), "finished");
+    const resultPath = join(dirname(coordinatorPath), "supervisor", "tasks", running, "result.json");
+    await until("Detached runner did not persist its terminal record", () => existsSync(resultPath));
     const recovered = foreground("embedded-recover", session);
     const status = await recovered.tool("bg_task_status", { id: running, verbose: true });
     assert.equal(status.isError, false, JSON.stringify(status));
     assert.match(status.result.content[0].text, /succeeded/);
+    const results = new DatabaseSync(coordinatorPath, { readOnly: true });
+    try {
+      const terminal = results.prepare("SELECT terminal_revision, terminal_outcome FROM operations WHERE operation_id=? AND task_id=?").get(operationId, running);
+      assert.equal(terminal?.terminal_revision, 1);
+      assert.equal(terminal?.terminal_outcome, "succeeded");
+    } finally { results.close(); }
     await close(recovered);
+    assert.equal(readFileSync(effect, "utf8"), "finished", "Recovery must not replay the detached command");
     report.lastForegroundExit = { task: running, detachedRunnerFinished: true, terminalResultObservedOnResume: true };
     report.stage = "supervisor-native-recipient";
     // Produce a confirmed review through the coordinator for a synthetic, inactive session.

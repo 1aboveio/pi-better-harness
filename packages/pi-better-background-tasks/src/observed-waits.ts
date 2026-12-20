@@ -2292,13 +2292,13 @@ export class ObservedWaitHost {
     return this.waitView(store.getWait({ waitId: result.wait.waitId }) ?? result.wait);
   }
 
-  private async resultSupervisionClient(): Promise<any> {
+  private async resultSupervisionClient(exactOperationId?: string): Promise<any> {
     const root = realpathSync(dirname(this.storePath));
     const ports = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")];
     const port = ports?.get(root);
     if (port) return { request: async (type: string) => {
       if (type !== "runtime_result_supervision") throw new Error("not_accepted: unsupported in-process supervision operation");
-      return port.status();
+      return port.status(exactOperationId);
     }, close() {} };
     // @ts-expect-error Generated standalone lightweight socket client.
     const { WorkClient } = await import("./shared-work-client.mjs");
@@ -2312,9 +2312,9 @@ export class ObservedWaitHost {
     return connect();
   }
 
-  async refreshManagedResults(): Promise<void> {
+  async refreshManagedResults(exactOperationId?: string): Promise<void> {
     if (!this.options.serverOwnedResults || !this.store || this.closed) return;
-    const client = await this.resultSupervisionClient();
+    const client = await this.resultSupervisionClient(exactOperationId);
     try { await client.request("runtime_result_supervision"); }
     finally { client.close(); }
   }
@@ -2323,7 +2323,7 @@ export class ObservedWaitHost {
   async settledStatusForParent(ctx: ExtensionContext, taskId: string): Promise<StatusView> {
     const observed = this.statusForParent(ctx, taskId);
     if (!this.options.serverOwnedResults || observed.terminalRevision > 0 || ["running", "starting"].includes(observed.status)) return observed;
-    await this.refreshManagedResults();
+    await this.refreshManagedResults(observed.operationId);
     const imported = this.statusForParent(ctx, taskId);
     if (imported.terminalRevision === 0) throw new Error("Terminal runner evidence is awaiting authoritative server import; supervision is unavailable.");
     return imported;
