@@ -3,6 +3,7 @@ import { withHarnessCommands } from "./shared-harness-commands.domain.mjs";
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.domain.mjs";
+import { embeddedRecipientTranscript } from "./embedded-recipient.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.domain.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -4246,6 +4247,7 @@ function installSubagents(pi, managed, generationFd) {
         recoverAssignmentOutcomes(pi);
     });
     pi.on("session_tree", async (_event, ctx) => {
+        invalidateEmbeddedBranch?.();
         setCallbackBatchContext(pi, ctx);
         agentSessionSettings.restore(ctx);
         try {
@@ -4257,12 +4259,14 @@ function installSubagents(pi, managed, generationFd) {
     });
     let restoreObservation;
     let detachEmbeddedRecipient;
+    let invalidateEmbeddedBranch;
     let offFirstAssignment;
     const cancelDeferredObservation = () => {
         if (restoreObservation)
             clearImmediate(restoreObservation);
         detachEmbeddedRecipient?.();
         detachEmbeddedRecipient = undefined;
+        invalidateEmbeddedBranch = undefined;
         offFirstAssignment?.();
         offFirstAssignment = undefined;
     };
@@ -4370,14 +4374,17 @@ function installSubagents(pi, managed, generationFd) {
                 });
             }
             if (!sessionTornDown && foreground === sessionOwner && profile?.snapshot().backends.subagents === "embedded") {
-                let branch = [];
-                let leaf;
-                let scope;
-                let reconciledLeaf;
-                const receipted = new Set();
                 const origin = verifiedOriginFromContext(ctx);
                 const host = profile.embedded();
-                if (origin?.sessionId && host)
+                if (origin?.sessionId && host) {
+                    const transcript = embeddedRecipientTranscript(ctx.sessionManager, { workspace: origin.cwd, sessionId: origin.sessionId }, () => !sessionTornDown && foreground === sessionOwner, () => {
+                        const file = ctx.sessionManager.getSessionFile();
+                        if (!file)
+                            return;
+                        const saved = PiCodingAgent.SessionManager.open(file);
+                        return id => saved.getEntry(id);
+                    });
+                    invalidateEmbeddedBranch = transcript.invalidate;
                     detachEmbeddedRecipient = host.attachSubagentRecipient?.({
                         activity: embeddedWorkObservation({
                             root: host.root,
@@ -4398,51 +4405,18 @@ function installSubagents(pi, managed, generationFd) {
                                 return;
                             return { meta, assignment: projectAssignment(meta, meta.status) };
                         }, () => refreshBackgroundWorkNavigator(ctx)),
-                        scope() {
-                            if (sessionTornDown || foreground !== sessionOwner || ctx.sessionManager.getSessionId() !== origin.sessionId)
-                                return;
-                            const next = ctx.sessionManager.getLeafId();
-                            if (leaf !== next) {
-                                leaf = next;
-                                branch = ctx.sessionManager.getBranch();
-                                scope = { workspace: origin.cwd, sessionId: origin.sessionId, branchIds: branch.map(entry => entry.id) };
-                            }
-                            return scope;
-                        },
-                        reconcile(receipt) {
-                            if (reconciledLeaf === leaf)
-                                return;
-                            const file = ctx.sessionManager.getSessionFile();
-                            let saved;
-                            let awaitingPersistence = false;
-                            for (let index = branch.length - 1; index >= 0; index--) {
-                                const entry = branch[index];
-                                if (entry.id === reconciledLeaf)
-                                    break;
-                                const message = entry.type === "custom_message" ? entry : entry.type === "message" && entry.message.role === "custom" ? entry.message : undefined;
-                                if (message?.customType !== "background-completion-batch")
-                                    continue;
-                                const ids = message.details?.completionEventIds;
-                                for (const id of ids ?? []) {
-                                    if (typeof id !== "string" || !id.startsWith("shared-subagent:") || receipted.has(id) || !file)
-                                        continue;
-                                    saved ??= PiCodingAgent.SessionManager.open(file).getEntries();
-                                    if (outcomeTranscriptReceipt(saved, id) !== entry.id) {
-                                        awaitingPersistence = true;
-                                        continue;
-                                    }
-                                    receipt(id.slice("shared-subagent:".length), entry.id);
-                                    receipted.add(id);
-                                }
-                            }
-                            if (!awaitingPersistence)
-                                reconciledLeaf = branch.at(-1)?.id;
-                        },
+                        scope: transcript.scope,
+                        reconcile: transcript.reconcile,
                         enqueue(event) {
-                            getCallbackBatcher(pi).enqueue({ ...event, source: "subagents", detailTool: "subagent_result",
-                                receiptId: `shared-subagent:${event.id}`, claimDelivery: event.claim });
+                            const batcher = getCallbackBatcher(pi);
+                            const callback = { ...event, source: "subagents", detailTool: "subagent_result",
+                                receiptId: `shared-subagent:${event.id}`, claimDelivery: event.claim };
+                            if (!batcher.enqueue(callback))
+                                return false;
+                            return () => batcher.withdraw?.(callback);
                         },
                     });
+                }
             }
             if (!sessionTornDown && foreground === sessionOwner && ctx.hasUI && typeof ctx.ui.notify === "function") {
                 const notice = profile?.startupNotice("subagents");
