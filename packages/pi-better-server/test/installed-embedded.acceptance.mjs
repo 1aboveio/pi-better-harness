@@ -272,6 +272,8 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
   assert.match(expectedIdentity, /^[a-f0-9]{64}$/);
   assert.equal(row.match(/\bserverVersion=(\S+)/)?.[1], expectedVersion);
   assert.equal(row.match(/\bserverIdentity=(\S+)/)?.[1], expectedIdentity);
+  const observation = result.message.split("\n").find(line => line.includes("execution.embedded.observation-background"));
+  assert.match(observation ?? "", /\(compatible\).*cannot verify and exclude unfenced writers/);
   if (executionOwnerPid) {
     const owners = result.message.split("\n").find(line => line.includes("execution.embedded.owners"));
     assert.match(owners ?? "", new RegExp(`owners=${executionOwnerPid}/[a-f0-9-]{36}/verified`));
