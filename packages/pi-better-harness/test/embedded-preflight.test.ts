@@ -210,26 +210,34 @@ if (process.argv[2] === "foreground") {
     install.unpack("1.0.0"); install.commit();
     const serving = retainInstalledGeneration(agent, install.harness);
     let prompts = 0;
-    let expectState = "ready";
-    let reached: () => void;
-    let observed = new Promise<void>(resolve => { reached = resolve; });
+    let onDecision: ((state: UpgradeObservation) => void) | undefined;
     const observer = await openEmbeddedPreflight({ agentDir: agent, servingBuild: () => serving.buildId, checkLocal: pass,
       async ask() { return ++prompts === 1 ? true : undefined; },
-      changed: state => { if (state.status === expectState) reached(); } });
+      changed: state => onDecision?.(state) });
     t.after(() => { observer.close(); closeSync(serving.leaseFd); rmSync(agent, { recursive: true, force: true }); });
-    install.unpack("2.0.0", true); install.commit();
-    await observer.resume();
-    await observed;
+    async function observeDecision(status: "ready" | "unanswered", trigger: () => void | Promise<void>) {
+      const observed = Promise.withResolvers<void>();
+      onDecision = state => { if (state.status === status) observed.resolve(); };
+      // The production watchers are unref'd. Keep the test alive until the real
+      // notification arrives, or fail with the last state at a bounded deadline.
+      const deadline = setTimeout(() => observed.reject(new Error(
+        `Expected ${status} notification, saw ${observer.observation().status} after ${prompts} prompt(s)`)), 2000);
+      try { await Promise.all([observed.promise, Promise.resolve().then(trigger)]); }
+      finally { clearTimeout(deadline); onDecision = undefined; }
+    }
+    await observeDecision("ready", () => {
+      install.unpack("2.0.0", true); install.commit();
+      return observer.resume();
+    });
     const reviewed = observer.candidate()!;
     const authorized = await observer.revalidate(reviewed);
     assert.ok(authorized);
     closeSync(authorized.leaseFd);
     assert.equal(await observer.revalidate({ ...reviewed, contract: { ...reviewed.contract!,
       capabilities: ["runtime-supervisor-review-recipient-v1"] } }), undefined, "Approval cannot authorize different evidence for the same build");
-    expectState = "unanswered";
-    observed = new Promise<void>(resolve => { reached = resolve; });
-    install.unpack("2.0.1", true); install.commit();
-    await observed;
+    await observeDecision("unanswered", () => {
+      install.unpack("2.0.1", true); install.commit();
+    });
     assert.equal(prompts, 2);
     assert.equal(observer.observation().servingBuild, serving.buildId);
     assert.equal(await observer.revalidate(reviewed), undefined);
