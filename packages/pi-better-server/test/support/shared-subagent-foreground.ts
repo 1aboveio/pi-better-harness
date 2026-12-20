@@ -70,8 +70,14 @@ export default function (pi: ExtensionAPI) {
         if (request.tool === "quit") break;
         if (request.tool === "suspend") {
           publish(`reply-${sequence}`, JSON.stringify({ suspending: true }));
-          // Pause the writer between commands, outside any SQLite transaction.
-          process.kill(process.pid, "SIGSTOP");
+          // Pause the event loop between commands, outside any SQLite transaction.
+          const wait = new Int32Array(new SharedArrayBuffer(4));
+          const deadline = performance.now() + 20_000;
+          while (!existsSync(file("resume"))) {
+            if (performance.now() >= deadline) throw new Error("Timed out waiting to resume the inspection fixture");
+            Atomics.wait(wait, 0, 0, 20);
+          }
+          publish("resumed", JSON.stringify({ resumed: true }));
           continue;
         }
         let result;

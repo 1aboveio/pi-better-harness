@@ -115,6 +115,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
       throw new Error(`${error.message}\nLast startup phases: ${phase}\n${readFileSync(join(directory, `${name}.log`), "utf8").slice(-2000)}`, { cause: error });
     });
     return { process: child, exit, ready: result("ready"), send,
+      resume() { writeFileSync(file("resume"), ""); return result("resumed"); },
       async call(command: object) { return result(`reply-${send(command)}`); } };
   }
   const first = foreground("first"), second = foreground("second");
@@ -161,7 +162,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   if (duplicate) assert.equal(duplicate.details?.status, "outcome_unknown", JSON.stringify(duplicate));
   for (const host of [first, second]) assert.equal((await host.call(launch("race", held))).details?.runId, id);
   const workerLog = join(a.root, "subagents", "runs", id, "output.log");
-  await until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined).catch(error => {
+  const workerReady = until("worker bootstrap and model call", () => requests.length === 1 ? true : undefined).catch(error => {
     const row = operation(id);
     const attempt = row?.data ? JSON.parse(String(row.data)) : undefined;
     const status = { id, bootstrapped: attempt?.bootstrapped, writerPid: attempt?.writerPid, sdkMain: attempt?.sdkMain,
@@ -169,6 +170,9 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const log = existsSync(workerLog) ? readFileSync(workerLog, "utf8").slice(-3000) : "Worker log not created";
     throw new Error(`${error.message}\nWorker status: ${JSON.stringify(status)}\n${log}`, { cause: error });
   });
+  const unrelated = [foreground("unrelated-a", null), foreground("unrelated-b", null)];
+  children.push(...unrelated);
+  const [, unrelatedSessions] = await Promise.all([workerReady, Promise.all(unrelated.map(host => host.ready))]);
   const attempt = JSON.parse(String(operation(id)?.data));
   assert.equal(attempt.bootstrapped, true);
   workerPids.add(attempt.writerPid);
@@ -180,9 +184,6 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const ownerName = owner === first ? "first" : "second";
   assert.equal(read(join(directory, `${ownerName}.activity.json`))[0].id, id);
   assert.deepEqual(await owner.call({ tool: "detach" }), { detached: true });
-  const unrelated = [foreground("unrelated-a", null), foreground("unrelated-b", null)];
-  children.push(...unrelated);
-  const unrelatedSessions = await Promise.all(unrelated.map(host => host.ready));
   assert.equal(new Set([a.sessionId, ...unrelatedSessions.map(hello => hello.sessionId)]).size, 3);
   for (const hello of unrelatedSessions) assert.equal(hello.root, a.root);
   const writerPid = owner.process.pid!;
@@ -219,8 +220,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     saveReport("live-writer-probe-budget", { normalInspections: rounds });
     t.diagnostic(JSON.stringify({ unrelatedForegrounds: unrelatedSessions.length, normalInspections: rounds }));
   } finally {
-    for (const host of suspended) host.process.kill("SIGCONT");
     journal.release(reservation, reservation, sharedWriter);
+    await Promise.all(suspended.map(async host => {
+      assert.deepEqual(await host.resume(), { resumed: true });
+    }));
   }
   for (const host of unrelated) { host.send({ tool: "quit" }); host.process.stdin!.end(); }
   assert.deepEqual(await Promise.all(unrelated.map(host => host.exit)), [{ code: 0, signal: null }, { code: 0, signal: null }]);
@@ -242,8 +245,9 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   saveReport("both-tasks-active", { subagent: { id, ownerPid: attempt.capacityOwner.pid, workerPid: attempt.writerPid, sdkMain: attempt.sdkMain },
     background: { id: backgroundId, operationId, ownerPid: writer.pid } });
   const advanced = foreground("advanced", advancedFile);
-  children.push(advanced);
-  const advancedHello = await advanced.ready;
+  const foreign = foreground("foreign", foreignFile);
+  children.push(advanced, foreign);
+  const [advancedHello, foreignHello] = await Promise.all([advanced.ready, foreign.ready]);
   assert.equal(advancedHello.sessionId, a.sessionId);
   assert.notEqual(advancedHello.branchId, a.branchId);
   const list = { tool: "subagent_list", key: "list", params: {} };
@@ -251,9 +255,6 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal((await advanced.call(control("subagent_result", id))).verified, true);
   advanced.send({ tool: "quit" }); advanced.process.stdin!.end();
   assert.deepEqual(await advanced.exit, { code: 0, signal: null });
-  const foreign = foreground("foreign", foreignFile);
-  children.push(foreign);
-  const foreignHello = await foreign.ready;
   assert.equal(foreignHello.sessionId, a.sessionId);
   assert.notEqual(foreignHello.branchId, a.branchId);
   assert.deepEqual(await foreign.call(list), []);
