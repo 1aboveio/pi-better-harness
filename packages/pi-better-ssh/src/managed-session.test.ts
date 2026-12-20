@@ -204,6 +204,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 2
     const fixtureExtension = join(root, "fixture.ts");
     writeFileSync(fixtureExtension, `import { readFileSync, writeFileSync } from 'node:fs';
 import sshExtension from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/index.ts"))};
+import { createDirectBackgroundFrontend } from ${JSON.stringify(join(repo, "packages/pi-better-background-tasks/src/direct-frontend.ts"))};
 export default function(pi) {
   const tools = {};
   let policy;
@@ -244,6 +245,32 @@ export default function(pi) {
         return channel;
       };
       const rejectWith = promise => promise.then(() => null, error => error.message);
+      if (input.action === 'watch-interval') {
+        const frontend = createDirectBackgroundFrontend(pi);
+        const { runtime } = frontend;
+        const run = fn => frontend.run(ctx, fn, undefined, true);
+        const start = async () => {
+          const { id } = run(() => runtime.startWatchTask(pi, {
+            command: 'printf waiting', ssh: { session_id: input.session_id }, callback: false,
+            interval_seconds: 60, success_when: { type: 'stdout_contains', value: 'done' },
+          }, ctx.cwd, { cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() }));
+          const first = await runtime.awaitFirstWatchCheck(id);
+          if (first?.stdout !== 'waiting') throw new Error('Unexpected first check: ' + JSON.stringify(first));
+          return id;
+        };
+        const disconnect = () => tools.ssh_session.execute('close', { action: 'disconnect', session_id: input.session_id }, undefined, undefined, ctx);
+        try {
+          const first = await start();
+          const second = await start();
+          const both = await rejectWith(disconnect());
+          await run(() => runtime.stopTask(pi, first));
+          const one = await rejectWith(disconnect());
+          await run(() => runtime.stopTask(pi, second));
+          const closed = await disconnect();
+          writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ both, one, closed }));
+        } finally { await frontend.close(ctx); }
+        return;
+      }
       if (input.action === 'background') {
         const scopeResults = [resolve(ctx.cwd + '/other'), resolve(ctx.cwd, 'other-session'),
           resolve(ctx.cwd, ctx.sessionManager.getSessionId(), 'stale-id')].map(Boolean);
@@ -268,6 +295,7 @@ export default function(pi) {
           ${JSON.stringify(`while [ ! -f '${backgroundGate}' ]; do sleep 0.05; done; printf ready`)}, undefined, 5000)));
         const overflow = await rejectWith(channel.run(identity, blockedCommand));
         const handoff = await rejectWith(tools.ssh_session.execute('handoff', { action: 'terminal', session_id: input.session_id }, undefined, undefined, ctx));
+        const disconnect = await rejectWith(tools.ssh_session.execute('disconnect', { action: 'disconnect', session_id: input.session_id }, undefined, undefined, ctx));
         let foreground;
         try {
           foreground = await tools.remote_bash.execute('foreground', { session_id: input.session_id, command: 'printf foreground' }, undefined, undefined, ctx);
@@ -280,7 +308,7 @@ export default function(pi) {
         const diagnostic = await channel.run(identity, 'printf private-path-fixture');
         const privateControlPath = readFileSync(${JSON.stringify(join(root, "jump-control"))}, 'utf8').trim();
         writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ scopeResults, target: channel.target, keys: Object.keys(channel),
-          identities, additionalIdentityCalls, wrongIdentity, main, deniedResolution, background, overflow, handoff,
+          identities, additionalIdentityCalls, wrongIdentity, main, deniedResolution, background, overflow, handoff, disconnect,
           foreground: foreground.details.output, finished: finished.map(r => r.stdout), after, timeout,
           diagnostic: diagnostic.stderr.includes('SSH diagnostic:'), exposedControlPath: JSON.stringify(diagnostic).includes(privateControlPath) }));
         return;
@@ -469,10 +497,11 @@ export default function(pi) {
       wrongIdentity: expect.stringMatching(/expected SSH target/i), main: expect.stringMatching(/Main confinement/),
       background: expect.stringMatching(/Background tasks confinement/), overflow: expect.stringMatching(/no free background channels/),
       handoff: expect.stringMatching(/busy with background operations/), foreground: "foreground",
+      disconnect: expect.stringMatching(/busy with background operations/),
       finished: ["ready", "ready", "ready", "ready"], after: { exitCode: 7, stdout: "cdef", stderr: "lure" },
       timeout: { timedOut: true }, diagnostic: true, exposedControlPath: false,
     });
-    expect(background.keys.sort()).toEqual(["identity", "run", "target"]);
+    expect(background.keys.sort()).toEqual(["identity", "retain", "run", "target"]);
     expect(background.identities).toEqual(Array.from({ length: 16 }, () => ({ hostname: "selected.example", account: "buildbot$" })));
     expect(existsSync(forbidden)).toBe(false);
     const run = (command: string, extra = {}) => line(`/fixture-ssh ${JSON.stringify({
@@ -541,10 +570,14 @@ export default function(pi) {
     const fastId = JSON.parse(await expectResult(/SSH connected to fast-key/)).details.session_id;
     expect(existsSync(attachments)).toBe(false);
     expect(readFileSync(join(root, "key-logins"), "utf8")).toBe("login\n");
-    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: fastId })}`);
-    await see(/Disconnect SSH/);
-    key("Enter");
-    await expectResult(/SSH connection closed/);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: fastId, foreign: "session" })}`);
+    await expectResult(/belongs to this Pi session/);
+    expect(sshSockets()).toHaveLength(1);
+    rmSync(join(root, "jump-control"));
+    line(`/fixture-ssh ${JSON.stringify({ action: "watch-interval", session_id: fastId })}`);
+    const watches = JSON.parse(await expectResult(/SSH connection closed|"error":/));
+    expect(watches).toMatchObject({ both: expect.stringMatching(/jobs or watches/), one: expect.stringMatching(/jobs or watches/),
+      closed: { details: { session_id: fastId } } });
     await expect.poll(() => sshSockets().length).toBe(0);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });

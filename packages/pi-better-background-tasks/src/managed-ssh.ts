@@ -9,6 +9,7 @@ type Binding = NonNullable<ResolvedRemoteTaskMetadata["managed"]>;
 type Identity = NonNullable<Binding["identity"]>;
 interface Channel {
   target: string;
+  retain?(): () => void;
   identity(): Promise<Identity>;
   run(expected: Identity, command: string, maxBufferBytes?: number, timeoutMs?: number): Promise<CommandResult>;
 }
@@ -57,5 +58,5 @@ export function managedPreset(pi: ExtensionAPI, channel: Channel,
     },
   });
   task.metadata.remote.managed = binding;
-  return task;
+  return Object.assign(task, { retainConnection: channel.retain });
 }

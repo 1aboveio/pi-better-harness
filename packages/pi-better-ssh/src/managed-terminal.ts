@@ -114,7 +114,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
   const observer = spawn("tmux", [...base, "-C", "attach-session", "-f", "no-output,ignore-size", "-t", "=ssh"], {
     cwd, env, stdio: ["pipe", "ignore", "ignore"],
   });
-  let observerExited = false;
+  const observerExited = new Promise<void>(resolve => observer.once("exit", () => resolve()));
   const closed = new AbortController();
   let closing = false;
   let closure: Promise<void> | undefined;
@@ -126,7 +126,14 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     closure = (async () => {
       try { await tmux("kill-server"); }
       catch {
-        if (!observerExited) throw new Error("Could not confirm that the local SSH terminal closed.");
+        // The last pane can exit before kill-server runs. Its observer may
+        // report that exit just after the tmux client reports no server.
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([observerExited, new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Could not confirm that the local SSH terminal closed.")), 3000);
+          })]);
+        } finally { clearTimeout(timer); }
       }
       await rm(directory, { recursive: true, force: true });
     })().catch(error => { closure = undefined; throw error; });
@@ -140,7 +147,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
   }
 
   observer.on("error", disconnected);
-  observer.on("exit", () => { observerExited = true; disconnected(); });
+  observer.on("exit", disconnected);
   observer.stdin.on("error", disconnected);
   observer.stdin.write("set-option -s exit-unattached on\n");
 
