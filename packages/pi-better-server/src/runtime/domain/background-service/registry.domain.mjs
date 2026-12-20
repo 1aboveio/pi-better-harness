@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/registry.ts. Do not edit directly.
 import { taskDeadline } from "./shared-operation-coordinator/src/task-lifetime.domain.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,19 +68,28 @@ export function nextTaskId() {
 export function ensureTaskDir(id) {
     mkdirSync(taskDir(id), { recursive: true });
 }
-export function checkpointSshMeta(meta) {
+function replaceMetaFile(meta) {
     const path = metaPathFor(meta.id);
-    const pending = `${path}.${process.pid}.tmp`;
-    writeFileSync(pending, JSON.stringify(meta, null, 2), { mode: 0o600 });
-    renameSync(pending, path);
+    const pending = `${path}.${randomUUID()}.tmp`;
+    try {
+        writeFileSync(pending, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
+        renameSync(pending, path);
+    }
+    catch (error) {
+        try {
+            rmSync(pending, { force: true });
+        }
+        catch { }
+        throw error;
+    }
+}
+export function checkpointSshMeta(meta) {
+    replaceMetaFile(meta);
     metaCache.delete(meta.id);
 }
 export function writeMeta(meta) {
     ensureTaskDir(meta.id);
-    if (meta.remote?.managed)
-        checkpointSshMeta(meta);
-    else
-        writeFileSync(metaPathFor(meta.id), JSON.stringify(meta, null, 2));
+    replaceMetaFile(meta);
     metaCache.set(meta.id, meta);
     indexMeta(meta);
     const storage = meta.remote?.managed && directRegistry.getStore();

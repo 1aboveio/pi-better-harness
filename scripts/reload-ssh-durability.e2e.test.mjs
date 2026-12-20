@@ -458,7 +458,7 @@ function legacyExitChildren(host, project, children) {
   const owned = [];
   for (const id of ids) {
     const inspection = bgRegistry.inspectMeta(id);
-    // The daemon truncates meta.json before rewriting log-progress metadata.
+    // Older writers can still truncate meta.json during a log-progress update.
     // Keep the verified launch identity through a concurrent incomplete read.
     const meta = inspection.meta ?? (inspection.error?.startsWith("invalid JSON:") ? captured.get(id) : undefined);
     if (meta && bgRegistry.belongsToOrigin(meta, origin)) owned.push(meta);
@@ -573,6 +573,7 @@ test("local and direct-SSH processes that exit after /reload deliver their compl
     } else {
       if (!id.startsWith("bgs_")) console.error("[reload-task-routing-failure]", JSON.stringify({
         id, route: id === localId ? "local" : "direct-ssh", found: inspection.found, readable: inspection.readable,
+        error: inspection.error,
         registryDirectory: bgRegistry.tasksDir(), workspace: project, sessionId: host.sessionId,
         callbacks: host.completions(id).length,
       }));
@@ -585,7 +586,7 @@ test("local and direct-SSH processes that exit after /reload deliver their compl
         runtimeOwner: inspectDaemonOwner(serverDir).status, bootstrapErrorCount: host.errors.length,
         deliveredBatches: host.completions(id).length,
       }));
-      assert.match(id, /^bgs_/);
+      assert.match(id, /^bgs_/, `Missing legacy receipt metadata for ${id}: ${inspection.error ?? "task record not found"}`);
     }
     await host.session.waitForIdle();
   }
