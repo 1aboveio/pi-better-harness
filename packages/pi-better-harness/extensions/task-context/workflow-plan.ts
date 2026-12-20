@@ -135,8 +135,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function workflowBinding(entries: Iterable<{ type: string; customType?: string; data?: unknown }>): WorkflowPlanBinding | null {
-  let binding: WorkflowPlanBinding | null = null;
+export function workflowBinding(entries: Iterable<{ type: string; customType?: string; data?: unknown }>, binding: WorkflowPlanBinding | null = null): WorkflowPlanBinding | null {
   for (const entry of entries) {
     if (entry.type === "custom" && entry.customType === "pi-better-workflow") {
       const data = entry.data;
