@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const [parent, mode = "installed-entry"] = process.argv.slice(2);
-assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "live-embedded", "live-supersede", "live-legacy", "live-handoff-failures", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
+assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "live-embedded", "live-supersede", "live-legacy", "live-handoff-failures", "observation", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
 const supersede = mode === "live-supersede";
 const live = mode === "live-embedded" || mode === "live-handoff-failures" || supersede;
 const legacy = mode === "live-legacy";
@@ -278,7 +278,7 @@ try {
   writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities, goalArchives,
     ...(legacy && { legacyRevision }) }, null, 2));
   if (mode !== "shared-subagent") {
-    await install(agent, live || legacy || mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
+    await install(agent, live || legacy || ["embedded", "ordinary-subagent", "observation"].includes(mode) ? candidate : baseline);
     writeFileSync(join(root, "latest"), candidate[name]);
   }
   if (needsRollback) {
@@ -286,7 +286,7 @@ try {
     await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
     assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
   }
-  if (live || legacy || mode === "embedded" || mode === "ordinary-subagent" || mode === "all") {
+  if (live || legacy || ["embedded", "ordinary-subagent", "observation", "all"].includes(mode)) {
     const driver = fileURLToPath(new URL("../installed-embedded.acceptance.mjs", import.meta.url));
     await run(process.execPath, [driver, pi, root, mode], workspace, updatesEnv, 180_000);
     assert.equal(json(join(root, "embedded.json")).stage, "done");

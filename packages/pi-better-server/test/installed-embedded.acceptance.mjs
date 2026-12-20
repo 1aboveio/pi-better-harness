@@ -1061,6 +1061,150 @@ async function liveAcceptance() {
   }
 }
 
+async function runObservationAcceptance(coordinatorPath) {
+  const preload = fileURLToPath(new URL("./support/installed-observation-trace.mjs", import.meta.url));
+  const traceDir = label => join(root, `observation-${label}`);
+  const start = (label, session) => {
+    const directory = traceDir(label);
+    mkdirSync(directory, { mode: 0o700 });
+    return foreground(`observation-${label}`, session, { PI_TEST_OBSERVATION_TRACE: directory,
+      NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+  };
+  const trace = label => readFileSync(join(traceDir(label), "trace.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+  const killHost = async host => {
+    host.expectedExit = { code: null, signal: "SIGKILL" };
+    assert.equal(host.child.kill("SIGKILL"), true);
+    assert.deepEqual(await host.exit, host.expectedExit);
+  };
+  const marker = label => join(root, `observation-${label}.executions`);
+  const sessionFile = async host => (await host.rpc("get_state")).sessionFile;
+  const entries = session => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const completions = (session, operationId) => entries(session).filter(entry =>
+    entry.details?.completionEventIds?.includes(`background-terminal:${operationId}`));
+  let db;
+  try {
+    report.stage = "observation-serving-builds";
+    const a = start("old");
+    const aDoctor = await doctor(a, artifacts.candidate);
+    const generationA = retainedGeneration(aDoctor, artifacts.candidate);
+    db = new DatabaseSync(coordinatorPath, { readOnly: true, timeout: 1000 });
+    const scope = "embedded-shared-observation-v1";
+    const lease = () => db.prepare("SELECT host_id,token,updated_at FROM discovery_claims WHERE scope=?").get(scope);
+    const before = await until("first installed observation lease", lease);
+    const operation = id => db.prepare("SELECT terminal_revision,terminal_outcome,terminal_event_id,owner_session_id FROM operations WHERE operation_id=?").get(id);
+    const receipt = id => db.prepare("SELECT json_extract(value,'$.state') AS state FROM coordinator_state WHERE key=?").get(`shared-background-callback-v1:${id}`)?.state;
+    writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+    const update = startPi(["update", "--extensions", "--no-approve"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const updated = opened(update);
+    for (const stream of [update.stdout, update.stderr]) stream.on("data", data => appendFileSync(join(root, "observation-update.log"), data));
+    const timer = setTimeout(() => update.kill("SIGKILL"), 25000);
+    try { assert.deepEqual(await updated, { code: 0, signal: null }); }
+    finally { clearTimeout(timer); }
+    installed(artifacts.next);
+    const b = start("next");
+    const bDoctor = await doctor(b, artifacts.next);
+    const generationB = retainedGeneration(bDoctor, artifacts.next);
+    assert.notEqual(generationA, generationB);
+    assert.equal(lease().host_id, before.host_id);
+    const live = await launch(b, marker("control"), true);
+    assert.equal(live.isError, false, JSON.stringify(live));
+    const liveId = live.result.details.id, liveOperation = live.result.details.operationId;
+    const bSession = await sessionFile(b);
+    await until("original control command", () => existsSync(marker("control")));
+    const claimPath = id => join(dirname(coordinatorPath), "supervisor", "tasks", id, "claim.json");
+    const originalClaim = json(claimPath(liveId));
+
+    // A third, short-lived launcher supplies real detached result evidence.
+    // Both serving builds are already attached before its owner disappears.
+    const orphan = start("launcher");
+    const completed = await launch(orphan, marker("orphan"), true);
+    assert.equal(completed.isError, false, JSON.stringify(completed));
+    const { id, operationId } = completed.result.details;
+    const originalSession = await sessionFile(orphan);
+    await until("detached command started", () => existsSync(marker("orphan")));
+    const orphanClaim = json(claimPath(id));
+    report.stage = "observation-paused-takeover";
+    writeFileSync(join(traceDir("old"), "pause-owner"), String(orphan.child.pid));
+    await killHost(orphan);
+    await until("old holder paused outside observation commit", () => existsSync(join(traceDir("old"), "paused")));
+    const paused = lease();
+    assert.equal(paused.host_id, before.host_id);
+    assert.equal(operation(operationId).terminal_revision, 0);
+    writeFileSync(marker("orphan") + ".release", "");
+    const takeover = await until("serving successor acquired expired lease", () => {
+      const current = lease();
+      return current?.host_id !== paused.host_id && Number(current?.token) > Number(paused.token) && current;
+    });
+    const terminal = await until("successor recovered original runner result", () => {
+      const row = operation(operationId);
+      return row.terminal_revision === 1 && row;
+    });
+    assert.equal(terminal.terminal_outcome, "succeeded");
+    assert.ok(terminal.terminal_event_id);
+    writeFileSync(join(traceDir("old"), "resume"), "");
+    const rejected = await until("resumed old batch read successor fence at commit", () => trace("old").find(row =>
+      row.event === "lease-read" && row.commit && row.holder === takeover.host_id && row.epoch === takeover.token));
+    assert.deepEqual(operation(operationId), terminal);
+    assert.equal(trace("old").some(row => row.event === "terminal-write" && row.operation.includes(operationId)), false);
+    assert.deepEqual(json(claimPath(id)), orphanClaim);
+    assert.equal(readFileSync(marker("orphan"), "utf8"), "started\n");
+    assert.ok(existsSync(generationA) && existsSync(generationB));
+    report.takeover = { paused, takeover, rejected, terminal, id, operationId, generationA, generationB, orphanClaim };
+    saveReport();
+
+    report.stage = "observation-original-control";
+    const denied = await a.tool("bg_task_stop", { id: liveId });
+    assert.equal(denied.isError, true, JSON.stringify(denied));
+    assert.match(denied.result.content[0].text, /not_accepted/);
+    assert.equal(operation(liveOperation).terminal_revision, 0);
+    const cancelled = await b.tool("bg_task_stop", { id: liveId });
+    assert.equal(cancelled.isError, false, JSON.stringify(cancelled));
+    await until("original owner cancellation receipt", () => receipt(liveOperation) === "delivered");
+    assert.equal(operation(liveOperation).terminal_outcome, "cancelled");
+    assert.equal(operation(liveOperation).terminal_revision, 1);
+    assert.deepEqual(json(claimPath(liveId)), originalClaim);
+    assert.equal(readFileSync(marker("control"), "utf8"), "started\n");
+    assert.equal(completions(bSession, liveOperation).length, 1);
+    report.control = { denied: denied.result.content[0].text, operation: operation(liveOperation), claim: originalClaim,
+      completionIds: completions(bSession, liveOperation).map(entry => entry.id) };
+    saveReport();
+
+    report.stage = "observation-recipient-interruption";
+    writeFileSync(join(traceDir("next"), "crash-receipt"), `shared-background-callback-v1:${operationId}`);
+    b.expectedExit = { code: null, signal: "SIGKILL" };
+    // The receipt hook kills B inside its real receipt transaction, after the
+    // normal callback frontend has offered the completion to Pi.
+    b.child.stdin.write(JSON.stringify({ type: "switch_session", id: "observation-recipient", sessionPath: originalSession }) + "\n");
+    await until("recipient interrupted before receipt", () => existsSync(join(traceDir("next"), "trace.jsonl")) &&
+      trace("next").some(row => row.event === "before-receipt"));
+    assert.deepEqual(await b.exit, b.expectedExit);
+    assert.equal(receipt(operationId), "handoff-unknown");
+    const accepted = completions(originalSession, operationId);
+    // Pi can accept the queued message before starting its completion turn.
+    // The receipt is interrupted even if the transcript append has yet to run.
+    assert.ok(accepted.length <= 1);
+    assert.equal((await a.rpc("switch_session", { sessionPath: originalSession })).cancelled, false);
+    await until("same identity receipted after crash", () => receipt(operationId) === "delivered");
+    const recovered = await until("recovered completion entry", () => {
+      const entries = completions(originalSession, operationId);
+      return entries.length && entries;
+    });
+    assert.equal(recovered.length, 1);
+    if (accepted.length) assert.equal(recovered[0].id, accepted[0].id);
+    assert.deepEqual(operation(operationId), terminal);
+    const visible = await a.tool("bg_task_status", { id, verbose: true });
+    assert.equal(visible.isError, false, JSON.stringify(visible));
+    assert.match(visible.result.content[0].text, /succeeded/);
+    report.interruption = { completionId: `background-terminal:${operationId}`, acceptedEntries: accepted.length, entry: recovered[0].id,
+      receipt: receipt(operationId), terminal, visible: visible.result.content[0].text };
+    await close(a);
+  } finally {
+    if (existsSync(traceDir("old"))) writeFileSync(join(traceDir("old"), "resume"), "");
+    for (const label of ["control", "orphan"]) writeFileSync(marker(label) + ".abort", "");
+    db?.close();
+  }
+}
+
 async function runAcceptance() {
   if (live) return liveAcceptance();
   if (supersede) return supersedeAcceptance();
@@ -1079,6 +1223,10 @@ async function runAcceptance() {
     initialWindowsPipes = windowsPipes();
   }
   const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
+  if (mode === "observation") {
+    await runObservationAcceptance(coordinatorPath);
+    return;
+  }
   if (hostedCheck === "policy") {
     checkpoint("policy-state-bootstrap");
     // Let the installed Auto runtime create and validate its own ordinary-user
@@ -1871,7 +2019,9 @@ async function cleanup() {
       pid: hosts[0].child.pid, code: report.exits[0].code, signal: report.exits[0].signal,
       spawnError: Boolean(report.exits[0].error) }) + "\n");
   }
-  if (report.exits.some(exit => exit.code !== 0)) {
+  if (report.exits.some((exit, index) => hosts[index].expectedExit
+    ? exit.code !== hosts[index].expectedExit.code || exit.signal !== hosts[index].expectedExit.signal
+    : exit.code !== 0)) {
     report.cleanupFailure = { stage: "foreground shutdown", exits: report.exits };
     process.exitCode = 1;
     if (protectedPipe) writeEmbeddedDiagnostic("cleanup", "foreground-shutdown", "child-exit", { status: report.exits.find(exit => exit.code !== 0)?.code });
