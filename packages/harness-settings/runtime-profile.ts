@@ -64,10 +64,13 @@ export type VerifiedEmbeddedCandidate = {
     /** Recheck the current install, Doctor decision and local evidence immediately before commit. */
     revalidate(serving: EmbeddedHost, candidate: EmbeddedHost): Promise<boolean>;
 };
+export type EmbeddedHandoffCause = "serving-unavailable" | "replacement-start-failed" | "replacement-incompatible"
+    | "subscription-restore-failed" | "subscription-changed" | "recipient-changed" | "candidate-unverified" | "activation-failed";
 export type EmbeddedHandoffResult =
     | { status: "switched" | "already-serving"; generation: string; instanceId: string }
     | { status: "deferred"; ready: Promise<void> }
-    | { status: "blocked" | "restart-required"; reason: string };
+    | { status: "blocked"; cause: EmbeddedHandoffCause; reason: string }
+    | { status: "restart-required"; reason: string };
 
 class EmbeddedObservation {
     private current: EmbeddedConnection;
@@ -250,7 +253,7 @@ class StartupProfile {
     private async switchEmbedded(candidate: VerifiedEmbeddedCandidate): Promise<EmbeddedHandoffResult> {
         await this.pending;
         const previous = this.embeddedHost;
-        if (!previous || this.stopped) return { status: "blocked", reason: "No serving Embedded runtime" };
+        if (!previous || this.stopped) return { status: "blocked", cause: "serving-unavailable", reason: "No serving Embedded runtime" };
         if (previous.handoff?.version !== 1) return { status: "restart-required", reason: "Serving Embedded runtime predates handoff" };
         if (candidate.generation === this.embeddedGeneration)
             return { status: "already-serving", generation: candidate.generation, instanceId: previous.instanceId };
@@ -258,26 +261,35 @@ class StartupProfile {
         let next: EmbeddedHost | undefined;
         let committed = false;
         let resume: (() => void) | undefined;
+        let cause: EmbeddedHandoffCause = "replacement-start-failed";
         const connections: Awaited<ReturnType<EmbeddedObservation["stage"]>>[] = [];
         try {
             next = await candidate.stage();
             const replacement = next.handoff;
+            cause = "replacement-incompatible";
             if (replacement?.version !== 1 || replacement.phase !== "staged" || next.root !== previous.root || next.pid !== previous.pid
                 || next.instanceId === previous.instanceId || Boolean(next.attachSubagentRecipient) !== Boolean(previous.attachSubagentRecipient)
                 || next.supervisorAvailable !== previous.supervisorAvailable)
                 throw new Error("Embedded replacement scope or capabilities differ");
+            cause = "activation-failed";
             this.paused = true;
             resume = previous.handoff.pauseAdmissions();
+            cause = "subscription-restore-failed";
             const restored = new Set(this.observations);
             const results = await Promise.allSettled([...restored].map(observer => observer.stage(next!)));
             for (const result of results) if (result.status === "fulfilled") connections.push(result.value);
             for (const result of results) if (result.status === "rejected") throw result.reason;
             const recipient = this.subagentRecipient;
+            cause = "activation-failed";
             const detach = recipient && replacement.stageRecipient(recipient.recipient);
+            cause = "candidate-unverified";
             if (!await candidate.revalidate(previous, next)) throw new Error("Embedded candidate verification is no longer current");
+            cause = "subscription-changed";
             if (this.stopped || [...this.observations].some(observer => !restored.has(observer)) || connections.some(connection => !connection.valid()))
                 throw new Error("Embedded subscription scope changed while staging");
+            cause = "recipient-changed";
             if (recipient !== this.subagentRecipient) throw new Error("Embedded recipient changed while staging");
+            cause = "activation-failed";
             if (previous.handoff.busy()) return { status: "deferred", ready: previous.handoff.whenIdle() };
             replacement.activate(previous.instanceId);
             committed = true;
@@ -293,7 +305,7 @@ class StartupProfile {
             for (const observer of this.observations) observer.publish();
             return { status: "switched", generation: candidate.generation, instanceId: next.instanceId };
         } catch (error) {
-            return { status: "blocked", reason: String(error) };
+            return { status: "blocked", cause, reason: String(error) };
         } finally {
             this.paused = false;
             resume?.();
