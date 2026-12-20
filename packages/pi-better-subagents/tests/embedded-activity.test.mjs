@@ -39,10 +39,8 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
         { sharedSubagentLaunchJournal: () => journal }, undefined, "", true);
     t.after(() => runtime.close());
     const profile = foregroundProfile(process.env.PI_CODING_AGENT_DIR);
-    const decision = { backends: { subagents: "embedded" }, managed: { status: "unrequested" } };
-    profile.start = async () => decision;
-    profile.snapshot = () => decision;
-    profile.embedded = () => ({ root, attachSubagentRecipient: runtime.attachRecipient });
+    profile.join("backgroundTasks", { client: new URL(import.meta.url), async verifyState() {} });
+    profile.offerEmbedded({ async start() { return { root, attachSubagentRecipient: runtime.attachRecipient }; } });
     const handlers = new Map(), tools = new Map(), widgets = new Map();
     const ctx = { cwd, mode: "tui", hasUI: true, isIdle: () => true,
         model: { id: "foreground-model" },

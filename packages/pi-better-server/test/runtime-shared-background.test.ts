@@ -476,9 +476,10 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
         const counts = participants.map(name => read(pathFor(name, "notification-claim")).count);
         claimant = counts.indexOf(1);
         assert.ok(claimant !== -1 && counts[1 - claimant] === 0, JSON.stringify(counts));
-        const handoff = { writer: hosts[claimant].instance, terminalRevision: 1, state: "handoff-unknown" };
+        const handoff = { writer: hosts[claimant].instance, terminalRevision: 1, state: "handoff-unknown",
+          owner: { instance: hosts[claimant].instance, pid: hosts[claimant].pid, start: readAdmissionStartToken(hosts[claimant].pid) } };
         assert.deepEqual(JSON.parse(String(callbackState.get(callbackKey)?.value)), handoff);
-        assert.equal(pending.get(operationId), undefined);
+        assert.ok(pending.get(operationId));
 
         notificationLock.exec("BEGIN IMMEDIATE");
         signal("notify-receipt");
@@ -500,6 +501,7 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
       assert.equal(notifications[1 - claimant].ack.receipted, false);
       assert.ok(notifications.every(item => item.foreign.deliveries.length === 0 && item.repeated.deliveries.length === 0));
       assert.equal(JSON.parse(String(callbackState.get(callbackKey)?.value)).state, "delivered");
+      assert.equal(pending.get(operationId), undefined);
       await until("both Supervisor recipient attachments", () => participants.every(name => existsSync(pathFor(name, "recipient"))));
       const store = openStore({ path: join(hosts[0].root, SHARED_BACKGROUND_DATABASE), sharedBackground: true });
       try {

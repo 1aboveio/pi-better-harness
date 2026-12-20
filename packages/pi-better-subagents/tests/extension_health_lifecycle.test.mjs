@@ -68,7 +68,7 @@ process.env.TMPDIR = HERMETIC_TMPDIR;
 const { openStore } = await import("../shared-operation-coordinator/index.ts");
 openStore({ path: join(process.env.PI_CODING_AGENT_DIR, "operation-coordinator.sqlite") }).close();
 const { startWorkRuntimeFixture } = await import("./work-runtime-fixture.mjs");
-const stopWorkRuntime = await startWorkRuntimeFixture();
+const stopWorkRuntime = await startWorkRuntimeFixture({ ...process.env, PI_TEST_SUPERVISOR_WORK_LOG: "1" });
 after(stopWorkRuntime);
 
 const { managedDomainPort } = await import("./managed-domain-port.mjs");
@@ -87,6 +87,14 @@ const { observeFailures, pendingFailureAttention } = await import("../shared-fai
 /** Above the Linux/macOS pid max: guaranteed dead, never a live group. */
 const DEAD_PID = 4194304;
 const HEALTH_TICK_MS = 15_000;
+
+async function startRecipient(options) {
+    try { return await sdkRecipient(options); }
+    catch (error) {
+        const daemon = stopWorkRuntime.diagnostics();
+        throw new Error(`${error.message}\nQuery fixture exit: ${daemon.exitCode}\n${daemon.stderr.slice(-4096)}`, { cause: error });
+    }
+}
 
 // ---- fake pi binary on PATH (real child processes, no model calls) --------
 const binDir = mkdtempSync(join(tmpdir(), "fake-pi-bin-"));
@@ -148,7 +156,7 @@ async function makeHarness(options = {}) {
     };
     betterSubagents(pi, port);
     await Promise.all(recipients.map(recipient => recipient.close()));
-    let recipient = await sdkRecipient({ cwd, sessionId, sent, notes, sendMessage: options.sendMessage, batchWindowMs: 5000 });
+    let recipient = await startRecipient({ cwd, sessionId, sent, notes, sendMessage: options.sendMessage, batchWindowMs: 5000 });
     recipients.push(recipient);
     const start = handlers.get("session_start");
     handlers.set("session_start", async (event, context) => {
@@ -156,7 +164,7 @@ async function makeHarness(options = {}) {
         const activeId = context.sessionManager?.getSessionId?.();
         if (activeId && activeId !== sessionId) {
             await recipient.close();
-            recipient = await sdkRecipient({ cwd: context.cwd, sessionId: activeId, sent, notes, sendMessage: options.sendMessage, batchWindowMs: 5000 });
+            recipient = await startRecipient({ cwd: context.cwd, sessionId: activeId, sent, notes, sendMessage: options.sendMessage, batchWindowMs: 5000 });
             recipients.push(recipient);
         }
         await recipient.start();

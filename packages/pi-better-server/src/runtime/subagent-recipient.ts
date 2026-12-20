@@ -16,7 +16,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
     listen?: (scope: EmbeddedSubagentScope, wake: () => void) => (() => void) | undefined) {
   let attachment: ReturnType<typeof attach> | undefined;
 
-  function attach(recipient: EmbeddedSubagentRecipient) {
+  function attach(recipient: EmbeddedSubagentRecipient, enabled: () => boolean) {
     let scope: EmbeddedSubagentScope | undefined;
     const branches = new Map<string, string>();
     const owners: string[] = [];
@@ -89,7 +89,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       try {
         const accepted = recipient.enqueue({ id: event.id, label: event.label, status: event.outcome, claim() {
           syncScope();
-          if (closed || generation !== source || queued.get(event.id) !== invalidate || !branches.has(event.owner)) return false;
+          if (closed || !enabled() || generation !== source || queued.get(event.id) !== invalidate || !branches.has(event.owner)) return false;
           verify();
           const claimed = journal.claimNotification(event.id, event.owner, source);
           invalidate();
@@ -119,7 +119,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       return page.rows.length;
     }
     function publish(complete: boolean) {
-      if (!recipient.activity) return;
+      if (!recipient.activity || !enabled()) return;
       const visible = new Map<string, string>();
       for (const [id, owner] of active) visible.set(id, branches.get(owner)!);
       if (published?.complete === complete && published.rows.size === visible.size
@@ -129,6 +129,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       else published = undefined;
     }
     function poll(delivery: boolean) {
+      delivery = delivery && enabled();
       syncScope();
       if (!owners.length) { publish(true); return; }
       const feed = journal.changePage(generation === undefined ? null : cursor);
@@ -153,7 +154,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       if (delivery) recipient.reconcile((id, entry, includesBranch) => {
         const source = feed.generation;
         syncScope();
-        if (closed || scopeFence !== fence || generation !== source || !owners.length) return "unconfirmed";
+        if (closed || !enabled() || scopeFence !== fence || generation !== source || !owners.length) return "unconfirmed";
         verify();
         return journal.receiptNotification(id, owner => {
           const branch = branches.get(owner);
@@ -234,10 +235,14 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
     };
   }
   return {
-    attach(recipient: EmbeddedSubagentRecipient) {
+    attach(recipient: EmbeddedSubagentRecipient, enabled = () => true, staged = false) {
       attachment?.close();
-      const current = attachment = attach(recipient);
-      try { current.poll(false); } catch { /* retry on the ordinary tick */ }
+      const current = attachment = attach(recipient, enabled);
+      try { current.poll(false); }
+      catch (error) {
+        if (staged) { attachment = undefined; current.close(); throw error; }
+        // Retry on the ordinary tick.
+      }
       return () => {
         if (attachment !== current) return;
         current.close();

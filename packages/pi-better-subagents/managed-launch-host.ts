@@ -406,7 +406,7 @@ export class ManagedSubagentHost {
         return this.initializing ??= (async () => {
             const host = this;
             const port: ManagedLaunchPort = {
-                get shared() { return host.current.ordinary === true; },
+                shared: Boolean(host.shared),
                 get supervisorScope() { return host.current.supervisorScope; },
                 get supervisorBudget() { return host.current.supervisorBudget; },
                 ...(host.shared && { authorizeConversation(meta: RunMeta) {
@@ -589,9 +589,13 @@ export class ManagedSubagentHost {
             runId: meta.id, sessionId: meta.sessionId, status: meta.status,
         })) }, content: [{ type: "text", text: `Original launch ${status}; no replacement attempt was dispatched.` }] };
     }
-    handle(command: Record<string, unknown>, onAccepted?: (id: string) => void) {
+    handle(command: Record<string, unknown>, onAccepted?: (id: string) => void, admitting = () => true) {
         if (Object.keys(command).some(key => !["id", "type", "authority"].includes(key))) return Promise.reject(new Error("unsupported launch field"));
-        return this.dispatch(() => this.grant(command.authority), command.authority, onAccepted);
+        return this.dispatch(() => {
+            const record = this.grant(command.authority);
+            if (record.tool.startsWith("subagent_spawn") && !admitting()) throw new Error("not_accepted: Embedded admissions are fenced");
+            return record;
+        }, command.authority, onAccepted);
     }
 
     /** Trusted in-process entry point. Only the runtime can supply evidence grants. */
