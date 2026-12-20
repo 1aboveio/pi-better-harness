@@ -29,6 +29,7 @@ import { supervisorReviewControl } from "./supervisor-review-control.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { BACKGROUND_LIST_PROJECTION_CAPABILITY, sharedBackgroundRead } from "./shared-background-read.ts";
 import { prepareDarwinSourceWatch } from "./source-watch.ts";
+import { sharedObservationRuntime } from "./shared-observation.ts";
 
 const capabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1",
   "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1"];
@@ -59,6 +60,8 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
   onStage?: (stage: SharedBackgroundStage) => void;
   currentSupervisorReview?: CurrentSupervisorReview;
   generationLease?: number;
+  /** Build identity verified by the caller's retained-generation boundary. */
+  observationBuildId?: string;
   sharedSubagents?: boolean;
   ordinarySubagents?: boolean;
 } = {}) {
@@ -101,13 +104,13 @@ export async function startSharedEmbeddedBackground(agentDirectory: string, opti
     catch (error) { lease.release(); throw error; }
     prepareDarwinSourceWatch();
     return startEmbedded(shared.root, instance, options.log ?? (() => {}), shared, lease, options.currentSupervisorReview, options.generationLease,
-      sharedSubagentSdkMain, options.ordinarySubagents, sharedSubagentRefusal);
+      sharedSubagentSdkMain, options.ordinarySubagents, sharedSubagentRefusal, options.observationBuildId);
   }
 }
 
 function startEmbedded(root: string, instance: string, log: (message: string) => void, shared?: SharedBackground,
   lease = acquireMutationStore(root), currentSupervisorReview?: CurrentSupervisorReview, generationLease?: number,
-  sharedSubagentSdkMain?: string, ordinarySubagents = false, sharedSubagentRefusal?: string) {
+  sharedSubagentSdkMain?: string, ordinarySubagents = false, sharedSubagentRefusal?: string, observationBuildId?: string) {
   const ports: Map<string, unknown> = (globalThis as any)[Symbol.for("pi-better-server:result-supervision-ports-v1")] ??= new Map();
   if (ports.has(root)) {
     lease.release();
@@ -223,8 +226,10 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let resultRecoveryCursor = 0;
   let idleChecks = 0;
   const backgroundRequests = shared && lease.store.backgroundRequests();
+  const observation = shared && sharedObservationRuntime(shared, lease.store, lease.budget, observationBuildId, log);
   const recover = () => {
     if (!shared || stopping) return;
+    void observation?.run();
     try {
       // Keep the one-second eligibility and recipient deadlines. While Background is
       // quiescent only the full maintenance pass backs off. A failed pass retries
@@ -415,6 +420,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   const client = connect();
   recover();
   return { client, connect, root, instanceId: instance, pid: process.pid, threadId, sharedSubagentRefusal, supervisorAvailable,
+    observation,
     attachSubagentRecipient: ordinarySubagents ? subagents?.attachRecipient : undefined,
     serverVersion: SERVER_VERSION,
     serverIdentity: shared
@@ -435,6 +441,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         resultSupervision: state(supervision, supervision?.reason ?? (supervisionFailure && String(supervisionFailure.error))),
         supervisorRecipient: state(recipient),
         recovery: state(recoveryTimer, recoveryFailure),
+        ...observation?.activity(),
       };
     },
     activeExecutionOwners() {
@@ -449,6 +456,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     mutationMetrics: () => mutationStoreMetrics(root), stop(deferWatchCleanup?: (cleanup: () => void) => void) {
     return stopping ??= Promise.resolve().then(async () => {
       clearTimeout(recoveryTimer);
+      observation?.close();
       for (const current of clients) current.close();
       await (await supervisor?.catch(() => undefined))?.work.stop();
       await Promise.allSettled(requests);

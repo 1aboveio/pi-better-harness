@@ -1,0 +1,240 @@
+import type { CoordinationStatus } from "../../../operation-coordinator/src/compatibility.ts";
+import type { ObservationFence } from "../../../operation-coordinator/src/shared-observation.ts";
+import type { Store } from "../../../operation-coordinator/src/store.ts";
+// @ts-expect-error Generated canonical coordinator.
+import { SHARED_OBSERVATION_CAPABILITY } from "./domain/coordinator/src/shared-observation.mjs";
+import { executionOwnerStatus, type ExecutionOwner, type SharedBackground } from "./shared-background.ts";
+import { ENTITY_BUDGET, type createWorkBudget } from "./work-budget.ts";
+
+export { SHARED_OBSERVATION_CAPABILITY };
+export type ObservationSourceId = "background" | "subagents";
+export type ObservationWriter = {
+  instanceId: string;
+  buildId: string;
+  coordination: CoordinationStatus;
+  role: "serving" | "staged";
+  observationCapabilities: readonly string[];
+  sources: Readonly<Partial<Record<ObservationSourceId, "fenced" | "stopped" | "legacy">>>;
+  /** Sources currently registered for scheduling by this host. */
+  schedules: readonly ObservationSourceId[];
+};
+
+/**
+ * The source supplies positive evidence from its writer admission boundary.
+ * A verified inventory covers existing writers and prevents an unlisted or
+ * stopped writer from starting an unfenced write, including during commit.
+ * A process list, a matching schema or an empty task page cannot prove this.
+ */
+export type ObservationCoverage = { status: "unknown" } | {
+  status: "verified";
+  writers: readonly ObservationWriter[];
+  verifiedTargetBuildId?: string;
+};
+
+type ProcessIdentity = Pick<ExecutionOwner, "pid" | "start">;
+type ProcessSample = Readonly<{ status: ReturnType<typeof executionOwnerStatus>; sampledAt: number }>;
+type BatchContext = {
+  /** Reuse exact PID/start observations within this batch only. Zero forces a fresh sample. */
+  observeProcess(identity: ProcessIdentity, maxAgeMs: number): ProcessSample;
+};
+type DueItem = { id: string };
+type Processed<Item, T> = { item: Item; observation: T };
+
+export interface SharedObservationSource<Item extends DueItem, T> {
+  id: ObservationSourceId;
+  coverage(): ObservationCoverage;
+  /** Read bounded due work and its revision from durable source records. */
+  due(now: number, limit: number): { revision: number; items: readonly Item[] };
+  observe(item: Item, batch: BatchContext): T | Promise<T>;
+  revision(): number;
+  /** Same Store, synchronous SQLite writes only. Keep exact record and owner checks here. */
+  commit(items: readonly Processed<Item, T>[]): true;
+  /** Scoped hints may be sent after commit. Durable work remains the source of truth. */
+  committed?(items: readonly Processed<Item, T>[]): void;
+}
+
+function batchContext(probe: (owner: ProcessIdentity) => ProcessSample["status"]): BatchContext {
+  const samples = new Map<string, ProcessSample>();
+  let remaining = ENTITY_BUDGET;
+  return { observeProcess(identity, maxAgeMs) {
+    if (!Number.isSafeInteger(identity.pid) || identity.pid < 1 || !identity.start
+        || !Number.isFinite(maxAgeMs) || maxAgeMs < 0) throw new Error("Invalid shared observation identity or freshness");
+    const now = Date.now();
+    const key = JSON.stringify([identity.pid, identity.start]);
+    const existing = samples.get(key);
+    if (existing && maxAgeMs > 0 && now >= existing.sampledAt && now - existing.sampledAt <= maxAgeMs) return existing;
+    if (remaining === 0) throw new Error("runtime-overloaded: shared observation process budget exhausted");
+    remaining--;
+    const sample = Object.freeze({ status: probe(identity), sampledAt: now });
+    samples.set(key, sample);
+    return sample;
+  } };
+}
+
+type Registered = {
+  coverage: () => ObservationCoverage;
+  run(now: number, limit: number, batch: BatchContext, commit: (write: () => true) => boolean): Promise<void>;
+};
+type Activity = { state: string; reason?: string };
+
+/** A private host port. Client requests and the generation manager do not use this lease. */
+export function sharedObservationRuntime(shared: SharedBackground, store: Store, budget: ReturnType<typeof createWorkBudget>,
+    buildId: string | undefined, log: (message: string) => void) {
+  const sources = new Map<ObservationSourceId, Registered>();
+  const activity = new Map<ObservationSourceId, Activity>();
+  let lease: ReturnType<Store["sharedObservationLease"]> | undefined;
+  let fence: ObservationFence | null = null;
+  let running: Promise<void> | undefined;
+  let closed = false;
+
+  function check(id: ObservationSourceId, source: Registered, contract: CoordinationStatus) {
+    const coverage = source.coverage();
+    if (coverage.status !== "verified" || !buildId) {
+      activity.set(id, { state: "compatible", reason: "Shared observation writer coverage is unverified. Compatible supervision continues." });
+      return;
+    }
+    const compatible = (writer: ObservationWriter) => writer.role === "serving"
+      && writer.observationCapabilities.includes(SHARED_OBSERVATION_CAPABILITY)
+      && writer.coordination.protocol === contract.protocol && writer.coordination.storageSchema === contract.storageSchema
+      && writer.coordination.minimumProtocol === contract.minimumProtocol
+      && writer.coordination.operationRecordVersion === contract.operationRecordVersion
+      && contract.capabilities.every(capability => writer.coordination.capabilities.includes(capability));
+    let self = false;
+    const preferred = new Set<string>();
+    const seen = new Set<string>();
+    for (const writer of coverage.writers) {
+      if (seen.has(writer.instanceId)) {
+        activity.set(id, { state: "suspended", reason: "Shared observation writer identity is ambiguous." });
+        return;
+      }
+      seen.add(writer.instanceId);
+      if (writer.sources[id] === "stopped") continue;
+      if (writer.sources[id] !== "fenced" || !compatible(writer)) {
+        activity.set(id, { state: "restart-required", reason: `Restart the incompatible Embedded writer for ${id} before enabling shared observation. Compatible supervision continues.` });
+        return;
+      }
+      if (writer.schedules.includes(id)) {
+        self ||= writer.instanceId === shared.owner.instance && writer.buildId === buildId;
+        if (writer.buildId === coverage.verifiedTargetBuildId) preferred.add(writer.instanceId);
+      }
+    }
+    if (!self) {
+      activity.set(id, { state: "standby" });
+      return;
+    }
+    return preferred;
+  }
+
+  function eligibleSources() {
+    if (closed) return [];
+    shared.verify();
+    const contract = store.coordinationStatus();
+    let preferred: Set<string> | undefined;
+    const eligible = [...sources].filter(([id, source]) => {
+      const result = check(id, source, contract);
+      if (!result) return false;
+      activity.set(id, { state: "standby" });
+      preferred = preferred ? new Set([...preferred].filter(writer => result.has(writer))) : result;
+      return true;
+    });
+    // Preference must cover the full eligible batch. A target which only
+    // understands one source cannot reserve the lease for that source alone.
+    return preferred?.size && !preferred.has(shared.owner.instance) ? [] : eligible;
+  }
+
+  async function runBatch() {
+    const releaseBudget = budget.enter("repair");
+    if (!releaseBudget) return;
+    try {
+      // An ineligible host never contends for the SQLite writer lock.
+      let eligible = eligibleSources();
+      if (eligible.length === 0) {
+        if (fence) release();
+        return;
+      }
+      lease ??= store.sharedObservationLease();
+      const authorize = () => (eligible = eligibleSources()).length > 0;
+      if (fence) {
+        const renewed = lease.renew(fence, authorize);
+        if (!renewed) {
+          release();
+          return;
+        }
+        fence = renewed;
+      } else fence = lease.acquire(shared.owner.instance, authorize);
+      if (!fence) return;
+      const active = fence;
+      const batch = batchContext(identity => executionOwnerStatus({ ...identity, instance: "" }));
+      const limit = Math.floor(ENTITY_BUDGET / eligible.length);
+      for (const [id, source] of eligible) {
+        if (fence !== active) break;
+        if (sources.get(id) !== source) continue;
+        activity.set(id, { state: "holder" });
+        const commit = (write: () => true) => lease!.commit(active, () => {
+          if (fence !== active || sources.get(id) !== source) return false;
+          shared.verify();
+          return !!check(id, source, store.coordinationStatus());
+        }, write);
+        try { await budget.source(`shared-observation:${id}`, () => source.run(Date.now(), limit, batch, commit)); }
+        catch (error) {
+          activity.set(id, { state: "suspended", reason: String(error) });
+          log(`Embedded ${id} observation suspended: ${String(error)}`);
+        }
+      }
+    } catch (error) {
+      for (const id of sources.keys()) activity.set(id, { state: "suspended", reason: String(error) });
+      log(`Embedded shared observation suspended: ${String(error)}`);
+    } finally { releaseBudget(); }
+  }
+
+  function release() {
+    const held = fence;
+    fence = null;
+    if (held) lease!.release(held);
+  }
+
+  return {
+    register<Item extends DueItem, T>(source: SharedObservationSource<Item, T>) {
+      if (closed || sources.has(source.id) || (source.id !== "background" && source.id !== "subagents")) {
+        throw new Error("Invalid or duplicate shared observation source");
+      }
+      const registered: Registered = { coverage: () => source.coverage(), async run(now, limit, batch, commit) {
+        const page = source.due(now, limit);
+        if (page.items.length > limit) throw new Error("Shared observation due page exceeds its work budget");
+        if (page.items.length === 0) return;
+        const results: Processed<Item, T>[] = [];
+        for (const item of page.items) results.push({ item, observation: await source.observe(item, batch) });
+        let applied = false;
+        const accepted = commit(() => {
+          if (source.revision() !== page.revision) return true;
+          if (source.commit(results) !== true) throw new Error("Shared observation source commit must finish synchronously");
+          applied = true;
+          return true;
+        });
+        if (accepted && applied) source.committed?.(results);
+      } };
+      sources.set(source.id, registered);
+      return () => {
+        if (sources.get(source.id) !== registered) return;
+        sources.delete(source.id);
+        activity.delete(source.id);
+        if (!sources.size) relinquish();
+      };
+    },
+    run() {
+      if (!closed && sources.size) running ??= Promise.resolve().then(runBatch).finally(() => { running = undefined; });
+      return running;
+    },
+    activity: () => Object.fromEntries([...activity].map(([id, state]) => [`observation-${id}`, state])),
+    release: relinquish,
+    close() {
+      closed = true;
+      relinquish();
+    },
+  };
+
+  function relinquish() {
+    try { release(); }
+    catch (error) { log(`Embedded shared observation release deferred until expiry: ${String(error)}`); }
+  }
+}

@@ -17,6 +17,7 @@ import { BACKGROUND_RETENTION_TABLE, installEvidencePathFence, registerEvidenceP
 import { StoreError } from "./errors.ts";
 import { SubagentLaunchJournal } from "./subagent-launch.ts";
 import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./shared-subagent-launch.ts";
+import { SHARED_OBSERVATION_SCOPE, sharedObservationLease } from "./shared-observation.ts";
 import { SupervisorReviews } from "./supervisor-reviews.ts";
 import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, activeResultSupervisionPage, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.ts";
 import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.ts";
@@ -152,6 +153,7 @@ export interface Store {
     resultSupervisionChanges(after?: Parameters<typeof resultSupervisionChanges>[1]): ReturnType<typeof resultSupervisionChanges>;
     subagentLaunchJournal(instance?: string): SubagentLaunchJournal;
     sharedSubagentLaunchJournal(): SharedSubagentLaunchJournal;
+    sharedObservationLease(): ReturnType<typeof sharedObservationLease>;
     supervisorReviews(): SupervisorReviews;
     supervisorEvents(): SupervisorEvents;
     supervisorWork(): SupervisorWork;
@@ -474,6 +476,9 @@ export function openStore(options: StoreOptions): Store {
         return verifyCoordination(ctx, protocol, options.sharedBackground);
     };
     let sharedSubagentJournal: SharedSubagentLaunchJournal | undefined;
+    const assertDiscoveryScope = (scope: string) => {
+        if (scope === SHARED_OBSERVATION_SCOPE) throw new StoreError("validation", "Shared observation requires its fenced lease interface.");
+    };
 
     const store: Store = {
         enableBackgroundRetention() { alive(); return enableBackgroundRetention(ctx, installBackgroundRetentionFence); },
@@ -502,6 +507,11 @@ export function openStore(options: StoreOptions): Store {
                 sharedSubagentJournal = new SharedSubagentLaunchJournal(ctx, alive);
             }
             return sharedSubagentJournal;
+        },
+        sharedObservationLease() {
+            if (!options.sharedBackground) throw new StoreError("coordination-compatibility", "Shared observation requires the private Embedded namespace.");
+            coordinationStatus();
+            return sharedObservationLease(ctx, alive);
         },
         supervisorReviews() { alive(); return new SupervisorReviews(ctx, alive, path); },
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
@@ -629,10 +639,12 @@ export function openStore(options: StoreOptions): Store {
         },
         tryClaimDiscovery(input) {
             alive();
+            assertDiscoveryScope(input.scope);
             return writeDiscoveryClaim(ctx, input);
         },
         releaseDiscoveryClaim(input) {
             alive();
+            assertDiscoveryScope(input.scope);
             return deleteDiscoveryClaim(ctx, input);
         },
         getChangeRevision() {
