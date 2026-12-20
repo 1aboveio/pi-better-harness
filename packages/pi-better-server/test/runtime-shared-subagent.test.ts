@@ -72,10 +72,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const advancedFile = join(directory, "advanced.jsonl");
   copyFileSync(sessionFile, advancedFile);
   SessionManager.open(advancedFile).appendMessage({ role: "user", content: "Continue on the same branch", timestamp: Date.now() });
-  async function until<T>(label: string, lookup: () => T | undefined): Promise<T> {
+  async function until<T>(label: string, lookup: () => T | undefined | Promise<T | undefined>): Promise<T> {
     const deadline = Date.now() + 8500;
     while (Date.now() < deadline) {
-      const value = lookup();
+      const value = await lookup();
       if (value !== undefined) return value;
       await delay(25);
     }
@@ -150,6 +150,8 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const control = (tool: string, id: string) => ({ tool, key: tool, params: { id } });
 
   const held = "held-shared-worker";
+  assert.deepEqual(await first.call({ tool: "attach" }), { attached: true });
+  assert.deepEqual(await second.call({ tool: "attach" }), { attached: true });
   const digest = createHash("sha256").update(held).digest("hex");
   writeFileSync(join(directory, `control-${digest}.json`), JSON.stringify({ holdForForegroundExit: true }));
   const raced = await Promise.all([first.call(launch("race", held)), second.call(launch("race", held))]);
@@ -175,6 +177,9 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     { id, status: "running", outcome: null, verified: true });
   const observer = attempt.capacityOwner.pid === a.pid ? second : first;
   const owner = observer === second ? first : second;
+  const ownerName = owner === first ? "first" : "second";
+  assert.equal(read(join(directory, `${ownerName}.activity.json`))[0].id, id);
+  assert.deepEqual(await owner.call({ tool: "detach" }), { detached: true });
   const bgMarker = join(directory, "background-pids");
   const backgroundLaunch = (key: string) => ({ key, tool: "bg_task_spawn", params: {
     shell: false, callback: false, timeout_seconds: 40, argv: [process.execPath, "-e", `const fs=require('node:fs');
@@ -257,6 +262,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   for (let index = 0; index < 30; index++) bg.finish("capacity", String(index), { fixture: true }, writer);
   assert.equal(count(), 2);
   const controller = updated ?? observer;
+  // The remote stop must reach the writer after its native recipient detaches.
   assert.equal((await controller.call(control("subagent_stop", id))).status, "requested");
   await until("coordinator terminal stop", () => operation(id)?.outcome === "killed" ? true : undefined);
   workerPids.delete(attempt.writerPid);
@@ -315,6 +321,13 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   owner.process.kill("SIGKILL");
   assert.deepEqual(await owner.exit, { code: null, signal: "SIGKILL" });
   assert.equal(count(), 1);
+  const inspectors = [observer, ...(updated ? [updated] : [])];
+  const rechecks = async () => (await Promise.all(inspectors.map(host => host.call({ tool: "metrics", sessions: 0 }))))
+    .reduce((total, metrics) => total + metrics.safetyRechecks, 0);
+  const beforeOrphanInspection = await rechecks();
+  await until("orphan kept after checking its live child", async () => await rechecks() >= beforeOrphanInspection + 2 ? true : undefined);
+  assert.equal(operation(exitedId)?.outcome, null);
+  assert.equal(count(), 1);
   writeFileSync(join(directory, `release-${ownerExitDigest}`), "");
   await until("dead owner work settled without replay", () => operation(exitedId)?.outcome === "outcome_unknown" ? true : undefined);
   workerPids.delete(orphan.writerPid);
@@ -327,15 +340,20 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 3);
   assert.equal(existsSync(join(agent, "operation-coordinator.sqlite")), false);
   const metrics = async (sessions: number) => observer.call({ tool: "metrics", sessions });
+  await until("idle launch adapter released", async () =>
+    (await observer.call({ tool: "subagent-state" })).state === "prepared" ? true : undefined);
   const maintenanceReads = [];
   for (const sessions of [1, 16]) {
     const before = await metrics(sessions);
     await delay(1100);
     const after = await metrics(sessions);
-    const reads = after.activeReads - before.activeReads;
-    assert.ok(reads >= 1 && reads <= 2, JSON.stringify({ sessions, reads }));
-    maintenanceReads.push({ sessions, reads });
-    t.diagnostic(JSON.stringify({ sessions, reads }));
+    const polls = after.inspectionPolls - before.inspectionPolls;
+    assert.ok(polls >= 1 && polls <= 2, JSON.stringify({ sessions, polls }));
+    for (const metric of ["activeReads", "claimAttempts", "inspectionClaims", "writerChecks", "safetyRechecks", "maintenancePasses"]) {
+      assert.equal(after[metric], before[metric], `${metric} must stay idle with ${sessions} subscriptions`);
+    }
+    maintenanceReads.push({ sessions, polls, globalReads: 0, claims: 0 });
+    t.diagnostic(JSON.stringify(maintenanceReads.at(-1)));
   }
   observer.send({ tool: "quit" });
   observer.process.stdin!.end();
