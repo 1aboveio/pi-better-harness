@@ -10,6 +10,7 @@ import { createLocalWorkClient } from "../src/runtime/local-client.ts";
 import { WorkQueryExecutor } from "../src/runtime/query-executor.ts";
 import { WorkQueries } from "../src/runtime/queries.ts";
 import { WorkReadModel, type WorkSnapshot } from "../src/runtime/read-model.ts";
+import { openEmbeddedPreflight } from "../../pi-better-harness/extensions/runtime-generation/embedded-preflight.ts";
 
 const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
 
@@ -229,6 +230,13 @@ for (const unrelatedSessions of [1, 16]) for (const hasLegacyTasks of [false, tr
   const owner = { kind: "parent-session", workspace: root, sessionId: "owner-0" };
   const scope = { background: true, cwd: root, sessionId: owner.sessionId };
   const legacyTasks = [];
+  const preflight = process.platform === "darwin" || process.platform === "linux" ? await (async () => {
+    mkdirSync(join(root, "npm", "node_modules"), { recursive: true });
+    const observer = await openEmbeddedPreflight({ agentDir: root, servingBuild: () => "serving", checkLocal: () => [] });
+    await observer.resume();
+    return observer;
+  })() : undefined;
+  const initialUpgradeWork = preflight?.metrics().reconciliations;
   try {
     for (let i = 1; i <= unrelatedSessions; i++) {
       const other = { ...owner, sessionId: "owner-" + i };
@@ -321,7 +329,14 @@ for (const unrelatedSessions of [1, 16]) for (const hasLegacyTasks of [false, tr
     assert.equal(secondOwner.frames.length, 1);
     assert.ok(secondOwner.frames[0]!.snapshot.rows.some(row => row.meta.operationId === "two"));
     assert.equal(secondOwner.frames[0]!.previousSeq, secondOwner.initial.seq, "skipped updates cannot create a sequence gap");
+    if (preflight && initialUpgradeWork !== undefined) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const upgradeChecks = preflight.metrics().reconciliations - initialUpgradeWork;
+      assert.equal(upgradeChecks, 0);
+      t.diagnostic(JSON.stringify({ unrelatedSessions, hasLegacyTasks, upgradeChecks, unrelatedWakes: unrelated }));
+    }
   } finally {
+    preflight?.close();
     queries.forEach(query => query.close());
     legacyTasks.forEach(task => legacyRegistry.removeMeta(task));
     await model.close(); store.close(); rmSync(root, { recursive: true, force: true });

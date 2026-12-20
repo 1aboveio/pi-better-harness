@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { exportDoctorReport, formatDoctorSummary, runDoctor } from "../../lib/runtime-doctor.mjs";
 import { RUNTIME_MODE_STATUS_REQUEST, type RuntimeModeStatus, type RuntimeModeStatusRequest } from "../shared-runtime-mode.ts";
 import { observedProfile } from "../shared-runtime-profile.ts";
+import { foregroundEmbeddedPreflight } from "../runtime-generation/foreground-preflight.ts";
 
 const exportError = "Runtime Doctor could not save the report to the system temporary folder.";
 
@@ -22,7 +23,8 @@ export default function (pi: ExtensionAPI) {
           const runtimeModes: RuntimeModeStatus[] = [];
           pi.events.emit(RUNTIME_MODE_STATUS_REQUEST, { reply: status => { runtimeModes.push(status); } } satisfies RuntimeModeStatusRequest);
           return await runDoctor({ agentDir: getAgentDir(), piManifest: join(getPackageDir(), "package.json"),
-            probe: flags.includes("--probe"), signal, runtimeModes, runtimeProfile: observedProfile(getAgentDir())?.capabilityStatus() });
+            probe: flags.includes("--probe"), signal, runtimeModes, runtimeProfile: observedProfile(getAgentDir())?.capabilityStatus(),
+            embeddedUpgrade: (await foregroundEmbeddedPreflight(getAgentDir()))?.observation() });
         } catch {
           if (!signal?.aborted) ctx.ui.notify("Runtime Doctor could not load. Reinstall matching Harness and Server packages.", "error");
         }
