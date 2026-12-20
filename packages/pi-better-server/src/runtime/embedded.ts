@@ -7,6 +7,7 @@ import { threadId } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { createBackgroundTools } from "./background-tools.ts";
 import { RuntimeCancellation } from "./cancellation.ts";
+import { backgroundObservationSource } from "./shared-background-observation.ts";
 import { createLocalWorkClient } from "./local-client.ts";
 import { acquireMutationStore, mutationStoreMetrics } from "./mutation-store.ts";
 import { WorkQueryExecutor } from "./query-executor.ts";
@@ -231,7 +232,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return openingSupervision ??= import("./result-supervision.ts").then(({ RuntimeResultSupervision }) => {
       if (stopping) throw new Error("Embedded runtime is stopping");
       shared?.verify();
-      supervision = new RuntimeResultSupervision(root, instance, undefined, shared);
+      supervision = new RuntimeResultSupervision(root, instance, undefined, shared, discoverSharedBackground);
       supervisionFailure = undefined;
       return supervision;
     }).catch(error => {
@@ -262,6 +263,9 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   let resultRecoveryCursor = 0;
   let idleChecks = 0;
   const backgroundRequests = shared && lease.store.backgroundRequests();
+  function discoverSharedBackground() {
+    return phase === "serving" && !stopping && (!observationCoverage || !observation?.participates("background"));
+  }
   const recover = () => {
     if (!shared || stopping || phase === "staged") return;
     void observation?.run();
@@ -269,11 +273,12 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       // Keep the one-second eligibility and recipient deadlines. While Background is
       // quiescent only the full maintenance pass backs off. A failed pass retries
       // immediately on the next tick. Subagent claims and receipts verify independently.
-      const idle = !supervision && !openingSupervision && !openedBackground && !resultRecoveryCursor
-        && !recoveryFailure && !backgroundRequests.hasSharedRecoveryWork();
-      if (!idle || idleChecks === 0) {
+      const discover = discoverSharedBackground();
+      const idle = !supervision && !openingSupervision && !openedBackground && (!discover || !resultRecoveryCursor)
+        && !recoveryFailure && (!discover || !backgroundRequests.hasSharedRecoveryWork());
+      if (!idle || discover && idleChecks === 0) {
         shared.verify();
-        if (phase === "serving" || supervision || openingSupervision) recoverBackground(shared);
+        if (phase === "serving" || supervision || openingSupervision) recoverBackground(shared, discover);
       }
       if (phase === "retained" && retirable && canRetire()) {
         retirable();
@@ -297,16 +302,18 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     recoveryTimer = setTimeout(recover, 1000);
     recoveryTimer.unref();
   };
-  function recoverBackground(namespace: SharedBackground) {
+  function recoverBackground(namespace: SharedBackground, discover: boolean) {
     if (supervision?.idle) {
       void supervision.close();
       supervision = undefined;
     }
     if (!supervision && !openingSupervision) {
-      const page = sharedResultSupervisionPage(namespace, lease.store, backgroundRequests, resultRecoveryCursor);
-      resultRecoveryCursor = page.next;
-      if (page.eligible.length) void openSupervision().catch(() => {});
-      else if (openedBackground?.idleForSharedRelease && (!work || work.idleForRelease)
+      if (discover) {
+        const page = sharedResultSupervisionPage(namespace, lease.store, backgroundRequests, resultRecoveryCursor);
+        resultRecoveryCursor = page.next;
+        if (page.eligible.length) void openSupervision().catch(() => {});
+      }
+      if (!openingSupervision && openedBackground?.idleForSharedRelease && (!work || work.idleForRelease)
           && Date.now() - backgroundUsedAt >= 5000) {
         const idle = openedBackground;
         openedBackground = background = undefined;
@@ -316,7 +323,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         }).finally(() => { retiringBackground = undefined; });
       }
     }
-    recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
+    if (discover) recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
   }
   if (!staged) ports.set(root, resultPort);
   if (subagents && observationBuildId && observationCoverage) {
@@ -372,7 +379,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         if (Date.now() < backgroundRetryAt) throw new Error(backgroundFailure);
         background ??= createBackgroundTools(root, instance, () => Boolean(stopping), observe,
           undefined, undefined, undefined, undefined, { openCancellationClient: () => connect(), shared, generationLease,
-            admitting }).then(opened => {
+            admitting, discoverSharedBackground }).then(opened => {
           backgroundFailure = undefined;
           return openedBackground = opened;
         }).catch(error => {
@@ -468,6 +475,13 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return client;
   };
   const client = connect();
+  if (shared && observation && observationBuildId && observationCoverage) {
+    observation.register(backgroundObservationSource(shared, lease.store, backgroundRequests,
+      () => observationCoverage("background", instance), delivery => {
+        void openSupervision().then(service => service.intakeDeliveryWatch(delivery.operation, delivery.deliveryWatch, delivery.inspection))
+          .catch(error => log(`Embedded Background delivery drift evidence unavailable: ${String(error)}`));
+      }, log));
+  }
   recover();
   function canRetire() {
     shared?.verify();

@@ -46,6 +46,13 @@ export function executionOwnerStatus(owner: ExecutionOwner | undefined,
   return normalizeStart(current) === normalizeStart(owner.start) ? "verified" : "absent";
 }
 
+export function withSharedRecoveryFence<T>(directory: string, taskId: string, check: () => T): T | undefined {
+  try { return withStateFence(directory, taskId, check, { waitMs: 1 }); }
+  catch (error) {
+    if (!(error instanceof SupervisorFenceBusyError) || (error as { verdict?: string }).verdict !== "busy") throw error;
+  }
+}
+
 // Publish the one-second retry hint atomically for readers outside the fence.
 // Losing it on a crash only makes the next peer check sooner. Task evidence
 // still goes through the supervisor's durable writers.
@@ -78,19 +85,14 @@ export function sharedRecoveryCheck(directory: string, taskId: string, ownerAbse
   };
   const deferred = pending();
   if (deferred) return deferred;
-  try {
-    return withStateFence(directory, taskId, () => {
+  return withSharedRecoveryFence(directory, taskId, () => {
       const deferred = pending();
       if (deferred) return deferred;
       const absent = ownerAbsent();
       const due = Date.now() + RESULT_OBSERVATION_INTERVAL_MS;
       if (!discovering || !absent) publishObservationDeadline(path, due);
       return { due, absent };
-    }, { waitMs: 1 }) as { due: number; absent: boolean };
-  } catch (error) {
-    if (!(error instanceof SupervisorFenceBusyError) || (error as { verdict?: string }).verdict !== "busy") throw error;
-    return { due: Date.now() + RESULT_OBSERVATION_INTERVAL_MS, absent: false };
-  }
+  }) ?? { due: Date.now() + RESULT_OBSERVATION_INTERVAL_MS, absent: false };
 }
 
 export function sharedResultSupervisionPage(shared: SharedBackground, store: Store, journal: BackgroundRequests,

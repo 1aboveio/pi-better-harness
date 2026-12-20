@@ -297,6 +297,10 @@ async function doctor(host, expectedPackage, executionOwnerPid) {
   assert.match(expectedIdentity, /^[a-f0-9]{64}$/);
   assert.equal(row.match(/\bserverVersion=(\S+)/)?.[1], expectedVersion);
   assert.equal(row.match(/\bserverIdentity=(\S+)/)?.[1], expectedIdentity);
+  if (!artifacts.legacyRevision || expectedPackage !== artifacts.candidate) {
+    const observation = lines.find(line => line.includes("execution.embedded.observation-background"));
+    assert.match(observation ?? "", /\(compatible\).*cannot verify and exclude unfenced writers/);
+  }
   if (executionOwnerPid) {
     const owners = lines.find(line => line.includes("execution.embedded.owners"));
     assert.match(owners ?? "", new RegExp(`owners=${executionOwnerPid}/[a-f0-9-]{36}/verified`));
