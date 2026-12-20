@@ -10,10 +10,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
 import { startInstalledSsh } from "./support/installed-embedded-ssh.mjs";
+import { installedTui, shellQuote } from "./support/installed-embedded-tui.mjs";
 import { assertOwnedProcessesGone, attestInstalledPackages, embeddedFailureKind, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun, windowsProcessSampler, writeEmbeddedDiagnostic } from "./support/installed-embedded-stages.mjs";
 
 const [pi, root, mode] = process.argv.slice(2);
 const live = mode === "live-embedded";
+const supersede = mode === "live-supersede";
 const windows = mode === "windows-embedded";
 const protectedPipe = windows && process.env.PI_EMBEDDED_PROTECTED_PIPE === "1";
 if (protectedPipe) writeEmbeddedDiagnostic("driver", "startup", "progress");
@@ -34,6 +36,8 @@ const env = { ...(windows ? process.env : { HOME: join(root, "home"), LC_ALL: "C
   PI_CODING_AGENT_DIR: agent, PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
   PI_TEST_EMBEDDED_LIFECYCLE: lifecyclePath,
   npm_config_cache: process.env.npm_config_cache, npm_config_registry: process.env.COEXIST_REGISTRY, npm_config_ignore_scripts: "true",
+  npm_config_proxy: process.env.npm_config_proxy, npm_config_https_proxy: process.env.npm_config_https_proxy,
+  npm_config_noproxy: process.env.npm_config_noproxy,
   npm_config_prefer_offline: process.env.npm_config_prefer_offline ?? "true",
   npm_config_fetch_retries: process.env.npm_config_fetch_retries ?? "0",
   npm_config_fetch_timeout: process.env.npm_config_fetch_timeout ?? "8000" };
@@ -598,6 +602,185 @@ async function legacyResume(config, coordinatorPath) {
   }
 }
 
+async function startManagedWatch(ssh, foreign) {
+  const terminal = installedTui(root, cwd, { ...env, ...ssh.managedEnvironment() },
+    [pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe], until);
+  const text = result => result.content.map(item => item.text).join("\n");
+  const tool = async (name, params) => {
+    const result = await terminal.tool(name, params);
+    assert.equal(result.isError, false, JSON.stringify(result));
+    return result;
+  };
+  try {
+    const ready = await terminal.screen(/Trust project folder\?|fake-1/);
+    if (ready.includes("Trust project folder?")) {
+      terminal.key("Enter");
+      await terminal.screen(/fake-1/);
+    }
+    const before = await terminal.serving();
+    assert.ok(before.instanceId && before.sessionId);
+    const opened = await tool("ssh_session", { action: "open", host: "embedded-fixture" });
+    const session = opened.details.session_id;
+    assert.ok(session);
+    assert.equal(ssh.authentications(), 1);
+    const remote = { session_id: session };
+    const done = join(root, "live-watch-release"), polls = join(root, "live-watch-polls.jsonl");
+    const payload = `const fs = require('node:fs');
+      const [polls, done] = process.argv.slice(1);
+      fs.appendFileSync(polls, JSON.stringify({ at: Date.now(), connection: process.env.SSH_CONNECTION }) + '\\n');
+      console.log(fs.existsSync(done) ? 'watch-finished' : 'watch-pending:' + '0123456789'.repeat(120));`;
+    const command = [process.execPath, "-e", payload, polls, done].map(shellQuote).join(" ");
+    const params = { name: "installed-ssh-watch", command, ssh: remote, interval_seconds: 2, timeout_seconds: 60,
+      success_when: { type: "stdout_contains", value: "watch-finished" } };
+    const started = await tool("bg_task_watch", params);
+    const { id } = started.details;
+    assert.match(id, /^bg_direct_/);
+    const rows = () => existsSync(polls) ? readFileSync(polls, "utf8").trimEnd().split("\n").filter(Boolean).map(JSON.parse) : [];
+    const status = async () => JSON.parse(text(await tool("bg_task_status", { id, verbose: true })));
+    const log = (params = {}) => tool("bg_task_log", { id, lines: 0, max_bytes: 256, ...params }).then(text);
+    const page = output => output.split("\n---\n")[0];
+    await until("Managed SSH watch did not poll twice", () => rows().length >= 2);
+    const initial = await status();
+    assert.equal(initial.status, "running");
+    assert.ok(initial.deadlineAt > initial.startedAt && initial.lastCheckedAt >= initial.startedAt);
+    const firstLog = await log();
+    const cursor = firstLog.match(/\bnextCursor=(\S+)/)?.[1];
+    assert.ok(cursor, firstLog);
+    const cursorPage = page(await log({ cursor }));
+    assert.ok(cursorPage);
+    return { close: terminal.close, async verify(plan) {
+      const switched = await until("Managed SSH owner did not switch Embedded hosts", async () => {
+        const now = await terminal.serving();
+        return now.instanceId !== before.instanceId && now;
+      });
+      assert.equal(switched.pid, before.pid);
+      assert.equal(switched.sessionId, before.sessionId);
+      assert.equal(switched.serverIdentity, artifacts.serverIdentities[plan["pi-better-server"]]);
+      const switchedAt = Date.now();
+      const denied = await foreign.tool("bg_task_watch", params);
+      assert.equal(denied.isError, true, JSON.stringify(denied));
+      assert.match(text(denied.result), /No live managed SSH connection/);
+      const deniedStop = await terminal.tool("ssh_session", { action: "disconnect", session_id: session });
+      assert.equal(deniedStop.isError, true, JSON.stringify(deniedStop));
+      assert.match(text(deniedStop), /watches still need|busy with background operations/);
+      await until("Managed watch never polled after handoff", () => rows().some(row => row.at >= switchedAt));
+      const resumed = await status();
+      for (const key of ["id", "startedAt", "deadlineAt", "intervalMs", "callbackOrigin"]) assert.deepEqual(resumed[key], initial[key]);
+      assert.ok(initial.remote.managed.executionId);
+      assert.equal(resumed.remote.managed.executionId, initial.remote.managed.executionId);
+      assert.equal(resumed.status, "running");
+      assert.ok(resumed.lastCheckedAt > initial.lastCheckedAt);
+      assert.equal(page(await log({ cursor })), cursorPage);
+      const command = await tool("remote_bash", { session_id: session, command: 'printf "%s" "$SSH_CONNECTION"' });
+      assert.equal(command.details.output.trim(), rows()[0].connection);
+      writeFileSync(done, "release");
+      await until("Managed SSH watch did not reach its success condition", async () => (await status()).status === "succeeded");
+      await tool("ssh_session", { action: "disconnect", session_id: session });
+      const observed = rows();
+      const gaps = observed.slice(1).map((row, index) => row.at - observed[index].at);
+      assert.ok(gaps.every(ms => ms >= 1900), JSON.stringify(observed));
+      assert.deepEqual([...new Set(observed.map(row => row.connection))], [command.details.output.trim()]);
+      assert.equal(ssh.authentications(), 1);
+      return { before, switched, session, id, deadlineAt: initial.deadlineAt, intervalMs: initial.intervalMs,
+        executionId: initial.remote.managed.executionId, switchedAt, postSwitchPolls: observed.filter(row => row.at >= switchedAt).length,
+        cursorRetained: true, foreignDenied: true, disconnectHeldForWatch: true, authentications: 1, polls: observed.length, gaps };
+    } };
+  } catch (error) { terminal.close(); throw error; }
+}
+
+function livePackageCommand(label, args = ["update", "--extensions", "--no-approve"]) {
+  const log = join(root, `${label}.log`);
+  const child = startPi(args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", bytes => appendFileSync(log, bytes));
+  const exit = opened(child);
+  const stop = () => {
+    try { process.kill(-child.pid, "SIGKILL"); }
+    catch (error) { if (error.code !== "ESRCH") throw error; }
+  };
+  const finish = async () => {
+    const timer = setTimeout(stop, 25000);
+    try { assert.deepEqual(await exit, { code: 0, signal: null }, log); }
+    finally { clearTimeout(timer); }
+  };
+  return { exit, stop, finish };
+}
+
+async function supersedeAcceptance() {
+  installed(artifacts.candidate);
+  const terminal = installedTui(root, cwd, env, [pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", reloadProbe], until);
+  try {
+    const ready = await terminal.screen(/Trust project folder\?|fake-1/);
+    if (ready.includes("Trust project folder?")) {
+      terminal.key("Enter");
+      await terminal.screen(/fake-1/);
+    }
+    const original = await terminal.serving();
+    assert.equal(original.serverIdentity, artifacts.serverIdentities[artifacts.candidate["pi-better-server"]]);
+    terminal.prompt("/fixture-stage-gate");
+    await terminal.find("Staged candidate barrier was not armed", event => event.type === "fixture-stage-gate-armed");
+    setStage("review-advisory-install");
+    writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+    await livePackageCommand("embedded-update-advisory").finish();
+    installed(artifacts.next);
+    const prompt = await terminal.screen(/Allow Embedded build.*after review\?/);
+    assert.match(prompt, /no verified Supervisor review recipient/);
+    terminal.key("Enter");
+    const staged = await terminal.find("Approved candidate did not reach the switch boundary", event => event.type === "fixture-staged");
+    assert.equal(staged.serverVersion, artifacts.next["pi-better-server"]);
+    assert.deepEqual(await terminal.serving(), original);
+    report.supersede = { original, staged };
+    saveReport();
+    setStage("supersede-approved-stage");
+    writeFileSync(join(root, "latest"), artifacts.interrupted["pi-better-harness"]);
+    await livePackageCommand("embedded-update-superseding").finish();
+    installed(artifacts.interrupted);
+    writeFileSync(join(root, "release-staged-candidate"), "release");
+    const check = await terminal.find("Final verification did not complete", event => event.type === "fixture-revalidated");
+    assert.deepEqual(check, { type: "fixture-revalidated", generation: staged.generation, passed: false });
+    const staleOutcome = await terminal.find("Stale handoff did not finish", event => event.type === "fixture-handoff-result");
+    assert.equal(staleOutcome.status, "blocked");
+    assert.equal(staleOutcome.serving.instanceId, original.instanceId);
+    const final = await until("Superseding build did not begin serving", async () => {
+      const serving = await terminal.serving();
+      return serving.serverIdentity === artifacts.serverIdentities[artifacts.interrupted["pi-better-server"]] && serving;
+    });
+    assert.equal(final.pid, original.pid);
+    assert.equal(final.sessionId, original.sessionId);
+    assert.notEqual(final.generation, staged.generation);
+    report.supersede = { ...report.supersede, finalVerification: check, staleOutcome, final };
+    saveReport();
+  } finally { terminal.close(); }
+}
+
+async function historicalLegacyAcceptance() {
+  installed(artifacts.candidate);
+  const old = foreground("live-historical-legacy");
+  const { sessionFile } = await old.rpc("get_state");
+  const original = await doctor(old, artifacts.candidate);
+  setStage("historical-legacy-update");
+  writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+  await livePackageCommand("embedded-update-historical-legacy").finish();
+  installed(artifacts.next);
+  const restartRequired = await until("Historical client did not report restart-required", async () => {
+    const rows = await doctorReport(old);
+    return rows.find(line => line.includes("execution.embedded.upgrade (restart-required)"));
+  });
+  assert.equal(await doctor(old, artifacts.candidate), original);
+  assert.equal((await old.rpc("get_state")).sessionFile, sessionFile);
+  const marker = join(root, "historical-legacy.executions");
+  const originalWork = await launch(old, marker, false);
+  assert.equal(originalWork.isError, false, JSON.stringify(originalWork));
+  await until("Historical client did not serve its Background launch", () => existsSync(marker));
+  assert.equal(readFileSync(marker, "utf8"), "started\n");
+  await close(old);
+  const replacement = foreground("live-historical-restart", sessionFile);
+  const afterRestart = await doctor(replacement, artifacts.next);
+  assert.notEqual(replacement.child.pid, old.child.pid);
+  assert.equal((await replacement.rpc("get_state")).sessionFile, sessionFile);
+  report.historicalLegacy = { revision: artifacts.legacyRevision, original, restartRequired, afterRestart, sessionFile };
+  saveReport();
+}
+
 async function liveAcceptance() {
   const active = process.env.PI_TEST_LIVE_EMBEDDED_ACTIVE;
   installed(artifacts.candidate);
@@ -627,32 +810,20 @@ async function liveAcceptance() {
   };
   const callbacks = (event, recipient = sessions[0]) => readFileSync(recipient.sessionFile, "utf8").trimEnd().split("\n").map(JSON.parse)
     .filter(entry => entry.details?.completionEventIds?.includes(event));
-  const packageCommand = (label, args = ["update", "--extensions", "--no-approve"]) => {
-    const log = join(root, `${label}.log`);
-    const child = startPi(args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    for (const stream of [child.stdout, child.stderr]) stream.on("data", bytes => appendFileSync(log, bytes));
-    const exit = opened(child);
-    const stop = () => {
-      try { process.kill(-child.pid, "SIGKILL"); }
-      catch (error) { if (error.code !== "ESRCH") throw error; }
-    };
-    const finish = async () => {
-      const timer = setTimeout(stop, 25000);
-      try { assert.deepEqual(await exit, { code: 0, signal: null }, log); }
-      finally { clearTimeout(timer); }
-    };
-    return { exit, stop, finish };
-  };
   report.live.upgradeObserved = {};
   const expectOutcome = (host, outcome) => until(`No ${outcome} Doctor outcome in ${host.log}`, async () => {
     const lines = await doctorReport(host);
     report.live.upgradeObserved[host.child.pid] = lines.filter(line => line.includes("execution.embedded.upgrade"));
     return lines.find(line => line.includes(`execution.embedded.upgrade (${outcome})`));
   });
-  let original, originalLog, run, originalWorker, sshConnection;
+  let original, originalLog, run, originalWorker, sshConnection, watch;
   const workerPrompt = "Live handoff worker awaiting its original response";
   try {
-    if (process.env.PI_TEST_LIVE_EMBEDDED_SSH === "1") {
+    if (process.env.PI_TEST_LIVE_EMBEDDED_SSH === "managed-watch") {
+      setStage("live-managed-ssh-watch-start");
+      liveSsh = await startInstalledSsh(root, env, until);
+      watch = await startManagedWatch(liveSsh, b);
+    } else if (process.env.PI_TEST_LIVE_EMBEDDED_SSH === "1") {
       setStage("live-original-ssh");
       liveSsh = await startInstalledSsh(root, env, until);
       sshConnection = await liveSsh.connection(a, false);
@@ -690,7 +861,7 @@ async function liveAcceptance() {
     }    await fixtureHandoff(b, "hold");
     setStage("live-installed-update");
     writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
-    await packageCommand("embedded-update").finish();
+    await livePackageCommand("embedded-update").finish();
     installed(artifacts.next);
     setStage("live-adoption");
     const [firstSwitch, deferred, restart] = await Promise.all([
@@ -720,7 +891,10 @@ async function liveAcceptance() {
     }
     report.live.adoption = adoption;
     report.live.serving = serving;
-    if (liveSsh) {
+    if (watch) {
+      setStage("live-managed-ssh-watch-continuity");
+      report.live.managedWatch = await watch.verify(artifacts.next);
+    } else if (sshConnection) {
       setStage("live-ssh-continuity");
       assert.equal(await liveSsh.connection(a, true), sshConnection);
       assert.equal(liveSsh.authentications(), 1);
@@ -775,7 +949,7 @@ async function liveAcceptance() {
     const lockedHarnessVersion = () => json(join(agent, "npm", "package-lock.json")).packages["node_modules/pi-better-harness"].version;
     writeFileSync(join(root, "latest"), artifacts.interrupted["pi-better-harness"]);
     writeFileSync(hold, "hold");
-    const interrupted = packageCommand("embedded-update-interrupted");
+    const interrupted = livePackageCommand("embedded-update-interrupted");
     try {
       await until("Interrupted Server dependency was never held", () => existsSync(join(root, "update-tarball-in-flight")));
       await until("Interrupted Harness package never unpacked", () => {
@@ -796,13 +970,13 @@ async function liveAcceptance() {
     assert.equal((await interrupted.exit).signal, "SIGKILL");
     setStage("live-update-retry");
     const updateSettings = readFileSync(settings);
-    await packageCommand("embedded-reinstall", ["install", `npm:pi-better-harness@${artifacts.next["pi-better-harness"]}`, "--no-approve"]).finish();
+    await livePackageCommand("embedded-reinstall", ["install", `npm:pi-better-harness@${artifacts.next["pi-better-harness"]}`, "--no-approve"]).finish();
     installed(artifacts.next);
     // An explicit pinned install changes Pi's saved source. Restore the fixture's
     // unpinned source so the next ordinary update can discover the new version.
     writeFileSync(settings, updateSettings);
     for (const [index, host] of windows.entries()) assert.equal(await doctor(host, artifacts.next), serving[index]);
-    await packageCommand("embedded-update-retry").finish();
+    await livePackageCommand("embedded-update-retry").finish();
     installed(artifacts.interrupted);
     report.live.retry = await Promise.all(windows.map(host => until(`No retry adoption in ${host.log}`, async () => {
       const lines = await doctorReport(host);
@@ -812,7 +986,10 @@ async function liveAcceptance() {
     saveReport();
   } finally {
     db.close();
-    try { await liveSsh?.stop(a); }
+    try {
+      if (watch) watch.close();
+      else if (sshConnection) await liveSsh.stop(a);
+    }
     catch (error) {
       report.cleanupFailure ??= { stage: "SSH client shutdown", error: String(error) };
       process.exitCode = 1;
@@ -825,6 +1002,8 @@ async function liveAcceptance() {
 
 async function runAcceptance() {
   if (live) return liveAcceptance();
+  if (supersede) return supersedeAcceptance();
+  if (mode === "live-legacy") return historicalLegacyAcceptance();
   const sdk = installedPiSdk(pi);
   report.sdk = sdk;
   installed(hostedCheck === "policy" ? artifacts.next : artifacts.candidate);

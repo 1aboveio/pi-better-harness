@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
+import { shellQuote } from "./installed-embedded-tui.mjs";
 
 export async function startInstalledSsh(root, env, until) {
   const listener = createServer();
@@ -29,6 +30,7 @@ export async function startInstalledSsh(root, env, until) {
   const close = async () => {
     daemon.kill();
     await exited;
+    daemon.stderr.destroy();
     // The installed SSH frontend uses its short per-user socket path for this
     // long fixture agent directory. Remove a root created for this run once empty.
     if (!socketRootExisted && existsSync(socketRoot)) rmdirSync(socketRoot);
@@ -41,7 +43,17 @@ export async function startInstalledSsh(root, env, until) {
   }
   const target = { host: "127.0.0.1", port, user, identity_file: client,
     options: { IdentitiesOnly: "yes", UserKnownHostsFile: known, StrictHostKeyChecking: "yes" } };
-  return { close, async connection(host, reused) {
+  return { close, managedEnvironment() {
+    const path = join(root, "ssh-bin");
+    const config = join(root, "ssh-config");
+    mkdirSync(path);
+    writeFileSync(config, `Host embedded-fixture\n  HostName 127.0.0.1\n  Port ${port}\n  User ${user}\n  IdentityFile ${client}\n  IdentitiesOnly yes\n  UserKnownHostsFile ${known}\n  StrictHostKeyChecking yes\n`);
+    const ssh = execFileSync("which", ["ssh"], { env, encoding: "utf8" }).trim();
+    // The managed terminal uses the ordinary ssh_config path for login and
+    // explicitly disables config reads for commands over its existing socket.
+    writeFileSync(join(path, "ssh"), `#!/bin/sh\nif [ "$1" = -F ]; then exec ${shellQuote(ssh)} "$@"; fi\nexec ${shellQuote(ssh)} -F ${shellQuote(config)} "$@"\n`, { mode: 0o700 });
+    return { PATH: `${path}:${env.PATH}` };
+  }, async connection(host, reused) {
     const response = await host.tool("remote_bash", { ...target, command: 'printf "%s\\n" "$SSH_CONNECTION"', timeout: 5 });
     assert.equal(response.isError, false, JSON.stringify(response));
     const { exitCode, output, mux } = response.result.details;

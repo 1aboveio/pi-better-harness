@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const [parent, mode = "installed-entry"] = process.argv.slice(2);
-assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "live-embedded", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
-const live = mode === "live-embedded";
+assert.ok(parent && ["installed-entry", "embedded", "ordinary-subagent", "shared-subagent", "live-embedded", "live-supersede", "live-legacy", "all"].includes(mode), "Supply an existing evidence directory and optional acceptance mode");
+const supersede = mode === "live-supersede";
+const live = mode === "live-embedded" || supersede;
+const legacy = mode === "live-legacy";
+const legacyRevision = process.env.PI_TEST_LEGACY_REVISION;
+if (legacy) assert.match(legacyRevision ?? "", /^[0-9a-f]{40}$/, "Supply the historical pre-handoff commit as PI_TEST_LEGACY_REVISION");
 const needsRollback = mode === "installed-entry" || mode === "all";
 const root = mkdtempSync(join(realpathSync(parent), "wave0-update-"));
 for (const name of ["agent", "home", "inputs", "pi", "project", "tmp"]) mkdirSync(join(root, name), { mode: 0o700 });
@@ -17,6 +21,9 @@ const agent = join(root, "agent"), cwd = join(root, "project");
 const env = { PATH: process.env.PATH, HOME: join(root, "home"), LC_ALL: "C", PI_CODING_AGENT_DIR: agent,
   TMPDIR: join(root, "tmp"), npm_config_cache: process.env.npm_config_cache ?? join(root, "../npm"), npm_config_ignore_scripts: "true",
   npm_config_prefer_offline: "true", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "8000" };
+if (process.env.PI_TEST_LOCAL_FIXTURES_ONLY === "1") Object.assign(env, {
+  npm_config_proxy: "http://127.0.0.1:9", npm_config_https_proxy: "http://127.0.0.1:9", npm_config_noproxy: "127.0.0.1",
+});
 process.env.npm_config_cache = env.npm_config_cache;
 process.env.TMPDIR = env.TMPDIR;
 const workspace = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -125,7 +132,7 @@ async function pack(stage, manifest) {
   await run("npm", ["pack", "--quiet", "--ignore-scripts", "--pack-destination", root], stage, { ...env, npm_config_cache: join(root, "pack-cache") });
   recordPackage(manifest, join(root, `${manifest.name}-${manifest.version}.tgz`));
 }
-const updatePlans = needsRollback || live ? [candidate, next, interrupted] : [candidate, next];
+const updatePlans = legacy ? [next] : needsRollback || live ? [candidate, next, interrupted] : [candidate, next];
 function stagePackage(component, stage = join(root, `pack-${component}`)) {
   cpSync(packageDir(component), stage, { recursive: true, filter: path => basename(path) !== "node_modules" });
   return stage;
@@ -135,12 +142,21 @@ async function packServer() {
   const original = manifestOf(stage);
   const serverSource = join(stage, "src/version.ts");
   const source = readFileSync(serverSource, "utf8");
+  const contractPath = join(stage, "src/runtime/embedded-preflight.json");
+  const originalContract = readFileSync(contractPath, "utf8");
   for (const { [server]: version } of updatePlans) {
     const manifest = { ...original, version };
     if (version !== original.version) {
       writeFileSync(serverSource, source.replace(JSON.stringify(original.version), JSON.stringify(version)));
     }
     serverIdentities[version] = createHash("sha256").update(readFileSync(serverSource)).digest("hex");
+    if (supersede) {
+      // The first update carries one real advisory finding. All runtime code and
+      // mandatory contract capabilities remain present in the fixture tarball.
+      const contract = JSON.parse(originalContract);
+      if (version === next[server]) contract.capabilities = contract.capabilities.filter(id => id !== "runtime-supervisor-review-recipient-v1");
+      writeFileSync(contractPath, JSON.stringify(contract));
+    }
     // npm may otherwise use the tarball by integrity without making a request.
     if (version === interrupted[server]) manifest.coexistenceFixture = randomUUID();
     await pack(stage, manifest);
@@ -166,7 +182,28 @@ async function packVersions(component, fixtureManifest) {
   const original = manifestOf(stage);
   for (const plan of updatePlans) await pack(stage, fixtureManifest(original, plan));
 }
+async function packLegacy() {
+  const archive = join(inputs, "pre-handoff-src.tar");
+  const components = [name, ...related];
+  await run("git", ["archive", `--output=${archive}`, legacyRevision, "packages", "scripts"], workspace, env);
+  await run("tar", ["-xf", archive, "-C", inputs], cwd, env);
+  symlinkSync(join(workspace, "node_modules"), join(inputs, "node_modules"), "dir");
+  await run(process.execPath, ["scripts/sync-runtime-client.mjs"], inputs, env);
+  const legacyServer = join(inputs, "packages", server);
+  const esbuild = join(workspace, "node_modules/.bin/esbuild");
+  for (const [source, target] of [["src/runtime/doctor.ts", "dist/doctor.mjs"], ["src/startup/install-local.ts", "dist/install.mjs"]]) {
+    await run(esbuild, [source, "--bundle", "--platform=node", "--format=esm", "--target=node22", `--outfile=${target}`], legacyServer, env);
+  }
+  serverIdentities[candidate[server]] = createHash("sha256").update(readFileSync(join(legacyServer, "src/version.ts"))).digest("hex");
+  for (const component of components) {
+    const stage = join(inputs, "packages", component);
+    const manifest = manifestOf(stage);
+    assert.equal(manifest.version, candidate[component], `${component} historical fixture pin`);
+    await pack(stage, manifest);
+  }
+}
 await inParallel([
+  ...(legacy ? [["Pack historical pre-handoff packages", packLegacy]] : []),
   [`Pack ${server}`, packServer],
   ...[background, subagents].map(component => [`Pack ${component}`, () => packVersions(component, componentManifest)]),
   [`Pack ${name}`, () => packVersions(name, harnessManifest)],
@@ -238,9 +275,10 @@ try {
   }
   // Store expected artifact integrity alongside the acceptance evidence.
   const integrity = Object.fromEntries(packages.map(({ manifest, integrity }) => [`${manifest.name}@${manifest.version}`, integrity]));
-  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities, goalArchives }, null, 2));
+  writeFileSync(join(root, "artifacts.json"), JSON.stringify({ piVersion, baseline, candidate, next, interrupted, overrides, integrity, serverIdentities, goalArchives,
+    ...(legacy && { legacyRevision }) }, null, 2));
   if (mode !== "shared-subagent") {
-    await install(agent, live || mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
+    await install(agent, live || legacy || mode === "embedded" || mode === "ordinary-subagent" ? candidate : baseline);
     writeFileSync(join(root, "latest"), candidate[name]);
   }
   if (needsRollback) {
@@ -248,7 +286,7 @@ try {
     await run(process.execPath, [driver, pi, root, "installed-entry"], workspace, updatesEnv, 180_000);
     assert.ok(fetched.includes(`/${server}/-/${server}-${interrupted[server]}.tgz`), "Pi must fetch the interrupted dependency");
   }
-  if (live || mode === "embedded" || mode === "ordinary-subagent" || mode === "all") {
+  if (live || legacy || mode === "embedded" || mode === "ordinary-subagent" || mode === "all") {
     const driver = fileURLToPath(new URL("../installed-embedded.acceptance.mjs", import.meta.url));
     await run(process.execPath, [driver, pi, root, mode], workspace, updatesEnv, 180_000);
     assert.equal(json(join(root, "embedded.json")).stage, "done");
