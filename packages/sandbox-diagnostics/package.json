@@ -2,7 +2,7 @@
   "name": "sandbox-diagnostics",
   "version": "0.1.0",
   "private": true,
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "description": "Redacted local diagnostics for Harness sandbox enforcement.",
   "scripts": {

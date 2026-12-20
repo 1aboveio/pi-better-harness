@@ -3,7 +3,7 @@
   "version": "0.9.1",
   "private": true,
   "description": "Retired archive of pi-better-plan; Goal & Todo is part of pi-better-harness.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "files": [
     "src",

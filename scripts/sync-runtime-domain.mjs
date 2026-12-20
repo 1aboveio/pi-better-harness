@@ -55,7 +55,7 @@ function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
       continue;
     }
     if (destination === join(backgroundService, "supervisor") && entry.name === "emit-runner.mjs") continue;
-    if (!/\.(ts|mjs|md)$/.test(entry.name) && !["config.json", "package.json"].includes(entry.name)) continue;
+    if (!/\.(ts|mjs|md)$/.test(entry.name) && !["config.json", "package.json", "LICENSE"].includes(entry.name)) continue;
     const emittedOnly = destination === subagents && emittedOnlySubagents.has(entry.name);
     if (!emittedOnly && (copyTypeScript || !entry.name.endsWith(".ts"))) {
       const canonical = join(target, "../../", entry.name);

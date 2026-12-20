@@ -3,7 +3,7 @@
 These test-only sources come from `1aboveio/ai`, resolve-issues 0.36.0 and
 its engineering-runtime companion, installed on 2026-10-18. The installed
 resolve-issues folder hash was `8e783f62b3f02d069f09eb4d7cebe85fa62cf29d`.
-Copyright (c) 2026 1AboveIO, MIT License (same owner/license as this repository).
+Copyright (c) 2026 1AboveIO, [MITNC-1.0](../../LICENSE).
 
 `next-actions.mjs`, `plan-sync.mjs`, `issue-tree.mjs`, and `main-module.mjs`
 are unmodified copies. `ready-check.mjs` and `review-verdict.mjs` contain only

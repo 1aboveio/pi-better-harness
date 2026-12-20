@@ -427,7 +427,11 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
               await connection.terminal.close();
               throw new Error("SSH login cancelled.");
             }
-            await attach(connection, context, "login", signal);
+            if (await connection.terminal.needsLoginInput(signal)) {
+              await attach(connection, context, "login", signal);
+            }
+            signal?.throwIfAborted();
+            if (disposed || connection.state !== "waiting for login") throw new Error("SSH login cancelled.");
             setState(connection, "connected");
             return connection;
           });

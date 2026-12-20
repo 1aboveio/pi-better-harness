@@ -524,4 +524,4 @@ pi remove npm:pi-better-background-tasks
 
 - Repository: https://github.com/1aboveio/pi-better-harness
 - Detailed notes: https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-background-tasks/docs/usage.md
-- License: https://github.com/1aboveio/pi-better-harness/blob/main/LICENSE
+- License: MITNC-1.0. See `LICENSE` in the npm package.

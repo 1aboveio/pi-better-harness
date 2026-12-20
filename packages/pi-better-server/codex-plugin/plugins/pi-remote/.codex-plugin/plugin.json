@@ -2,7 +2,7 @@
   "name": "pi-remote",
   "version": "0.1.0",
   "description": "Detach a Codex thread and its workspace to another machine, list and steer remote threads, and bring them back, through the pi-remote CLI.",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {

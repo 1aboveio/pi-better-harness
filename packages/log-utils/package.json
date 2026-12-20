@@ -2,7 +2,7 @@
   "name": "log-utils",
   "version": "0.1.0",
   "description": "Bounded log reading primitives for Pi extensions.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "private": true,
   "exports": {

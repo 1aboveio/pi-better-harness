@@ -1,6 +1,7 @@
 {
   "name": "navigator",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "Internal shared TUI navigator for Pi background work extensions.",
   "type": "module",
   "private": true,

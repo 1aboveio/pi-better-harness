@@ -2,7 +2,7 @@
   "name": "operation-coordinator",
   "version": "0.1.0",
   "description": "Durable operation, all-settled wait, resume-claim and outbox records for observed waits.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "private": true,
   "exports": {
