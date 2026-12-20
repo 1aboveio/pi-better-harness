@@ -1427,7 +1427,7 @@ for (const embedded of [true, false]) test(embedded
     assert.ok(!holdsWorker(await executor.livenessReasons()), "explicit liveness must recheck the current process identity");
     assert.ok((await executor.upgradeObligations()).some(reason => reason.kind === "unresolved-writer" && reason.id === id),
       "explicit upgrade checks must still report an unverified writer");
-  } finally { stream.destroy(); await executor.close(true); }
+  } finally { stream.destroy(); await executor.close(); }
 });
 
 test("ordinary replies and publications do not resample inbox diagnostics", { timeout: 10000 }, async () => {
