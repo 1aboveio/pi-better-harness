@@ -1,4 +1,5 @@
-import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isPrivateRuntimePath, windowsExecutionOwnerStatus } from "./windows-native.ts";
 import { ensureWindowsDirectory, checkWindowsPrivateChild, checkWindowsContents } from "./windows-directory.ts";
@@ -6,7 +7,7 @@ import type { BackgroundRequest, BackgroundRequests } from "../../../operation-c
 import type { Store } from "../../../operation-coordinator/src/store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 // @ts-expect-error Generated canonical task fence.
-import { SupervisorFenceBusyError, supervisorPaths, withStateFence, writeTextAtomic } from "./domain/background/supervisor/store.mjs";
+import { SupervisorFenceBusyError, supervisorPaths, withStateFence } from "./domain/background/supervisor/store.mjs";
 // @ts-expect-error Generated canonical coordinator.
 import { SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY } from "./domain/coordinator/index.mjs";
 // @ts-expect-error Generated canonical admission identity implementation.
@@ -44,6 +45,21 @@ export function executionOwnerStatus(owner: ExecutionOwner | undefined): "verifi
   return current === owner.start ? "verified" : "absent";
 }
 
+// Publish the one-second retry hint atomically for readers outside the fence.
+// Losing it on a crash only makes the next peer check sooner. Task evidence
+// still goes through the supervisor's durable writers.
+function publishObservationDeadline(path: string, due: number) {
+  const temporary = `${path}.tmp-${randomUUID()}`;
+  const fd = openSync(temporary, "wx", 0o600);
+  try {
+    try { writeFileSync(fd, String(due)); } finally { closeSync(fd); }
+    renameSync(temporary, path);
+  } catch (error) {
+    try { unlinkSync(temporary); } catch { /* Preserve the publication error. */ }
+    throw error;
+  }
+}
+
 // A live owner's recheck is shared across peers. An absent owner found during
 // discovery leaves the fence available for the supervisor's own verification.
 export function sharedRecoveryCheck(directory: string, taskId: string, ownerAbsent: () => boolean, discovering = false) {
@@ -66,7 +82,7 @@ export function sharedRecoveryCheck(directory: string, taskId: string, ownerAbse
       if (deferred) return deferred;
       const absent = ownerAbsent();
       const due = Date.now() + RESULT_OBSERVATION_INTERVAL_MS;
-      if (!discovering || !absent) writeTextAtomic(path, String(due));
+      if (!discovering || !absent) publishObservationDeadline(path, due);
       return { due, absent };
     }, { waitMs: 1 }) as { due: number; absent: boolean };
   } catch (error) {

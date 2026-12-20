@@ -994,6 +994,17 @@ describe("lost evidence is a fence, not a guess", () => {
     });
     const commandPid = running.command!.pid;
     const commandPath = supervisorPaths(directory, started.taskId).command;
+    const probes: number[] = [];
+    const publisher = createLocalSupervisor({ directory, readStartToken(pid) {
+      probes.push(pid);
+      return readProcessStartToken(pid);
+    } });
+    const publication = publisher.inspect(started.taskId, { includeLiveness: false });
+    expect(publication?.status).toBe("running");
+    expect(probes).toEqual([running.claim!.pid]);
+    probes.length = 0;
+    expect(publisher.inspect(started.taskId)?.command?.alive).toBe(true);
+    expect(probes).toContain(commandPid);
     const record = JSON.parse(readFileSync(commandPath, "utf8")) as Record<string, unknown>;
     writeFileSync(commandPath, JSON.stringify({ ...record, pidStartTime: PLANTED_START_TOKEN }));
 

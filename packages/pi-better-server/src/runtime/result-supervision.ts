@@ -228,7 +228,10 @@ export class RuntimeResultSupervision {
           if (!check.absent) continue;
         }
         this.metrics.inspections++;
-        const inspection = createLocalSupervisor({ directory: grant.directory }).inspect(operation.taskId);
+        // Publication uses the fenced verdict, never the diagnostic alive flags.
+        const inspection = createLocalSupervisor({ directory: grant.directory }).inspect(operation.taskId, {
+          includeLiveness: !this.shared,
+        });
         if (!inspection || inspection.token !== grant.launchToken) {
           uncertain("reconciling: exact runner evidence unavailable; no replacement command is permitted");
           continue;
