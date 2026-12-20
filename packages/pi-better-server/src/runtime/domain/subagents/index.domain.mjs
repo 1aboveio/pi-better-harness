@@ -1444,6 +1444,27 @@ const DELEGATION_BLURB = {
 let readDelegation = () => ({ mode: "adaptive", source: "config" });
 let cycleDelegation = () => { };
 let saveDelegationDefault = () => ({ ok: false, message: "Saving the delegation default is unavailable." });
+let idleUsage;
+function mainAgentTokens(ctx, running) {
+    if (running) {
+        idleUsage = undefined;
+        return ctx.getContextUsage()?.tokens;
+    }
+    const { sessionManager: manager, model } = ctx;
+    const sessionId = manager?.getSessionId?.();
+    const id = manager?.getLeafId?.();
+    const leaf = id == null ? id : manager.getEntry?.(id);
+    if (idleUsage && idleUsage.manager === manager && idleUsage.sessionId === sessionId
+        && idleUsage.leaf === leaf && idleUsage.model === model) {
+        return idleUsage.tokens;
+    }
+    idleUsage = undefined;
+    const tokens = ctx.getContextUsage()?.tokens;
+    if (sessionId && model && leaf !== undefined && (leaf === null || leaf.id === id) && tokens !== undefined) {
+        idleUsage = { manager, sessionId, leaf, model, tokens };
+    }
+    return tokens;
+}
 function mainAgentWorkRow(now) {
     let running = mainAgentStartedAt !== undefined;
     try {
@@ -1455,7 +1476,7 @@ function mainAgentWorkRow(now) {
     const tool = [...mainAgentTools.values()].at(-1);
     let contextTokens;
     try {
-        contextTokens = uiCtx?.getContextUsage()?.tokens;
+        contextTokens = uiCtx && mainAgentTokens(uiCtx, running);
     }
     catch {
         contextTokens = undefined;
@@ -1481,7 +1502,7 @@ function mainAgentWorkRow(now) {
         kind: "main agent",
         elapsed: running && mainAgentStartedAt !== undefined ? fmtElapsed(now - mainAgentStartedAt) : "idle",
         primary: bits.join(" · "),
-        sortStartedAt: mainAgentStartedAt ?? now,
+        sortStartedAt: mainAgentStartedAt ?? 0,
     };
 }
 function mainAgentWorkDetail(now) {
@@ -4229,6 +4250,7 @@ function installSubagents(pi, managed, generationFd) {
             refreshBackgroundWorkNavigator(ctx);
     });
     pi.on("model_select", async (_event, ctx) => {
+        idleUsage = undefined;
         try {
             noteCatalogHost(catalogHostFrom(ctx));
         }
@@ -4283,6 +4305,7 @@ function installSubagents(pi, managed, generationFd) {
         outcomeTicker.unref();
     }
     pi.on("session_start", async (event, ctx) => {
+        idleUsage = undefined;
         sessionTornDown = false;
         requestedNavigatorObservation = false;
         const startupPending = profile?.start();
@@ -4468,6 +4491,7 @@ function installSubagents(pi, managed, generationFd) {
         disposeBackgroundWorkNavigator(undefined, navigatorOwner);
     });
     pi.on("session_shutdown", async (event, ctx) => {
+        idleUsage = undefined;
         directNavigatorOwner = undefined;
         offDirect?.();
         offDirect = undefined;

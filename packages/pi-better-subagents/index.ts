@@ -1798,6 +1798,38 @@ let readDelegation = (): { mode: DelegationMode; source: "session" | "config" } 
 let cycleDelegation = (): void => {};
 let saveDelegationDefault: (mode: DelegationMode) => { ok: boolean; message: string } = () => ({ ok: false, message: "Saving the delegation default is unavailable." });
 
+// Navigator checks external work every second. Pi rebuilds the whole branch for
+// getContextUsage(), so reuse one idle display value while its inputs are stable.
+let idleUsage: {
+    manager: ExtensionContext["sessionManager"];
+    sessionId: string;
+    leaf: PiCodingAgent.SessionEntry | null;
+    model: ExtensionContext["model"];
+    tokens: number | null;
+} | undefined;
+
+function mainAgentTokens(ctx: ExtensionContext, running: boolean): number | null | undefined {
+    if (running) {
+        idleUsage = undefined;
+        return ctx.getContextUsage()?.tokens;
+    }
+
+    const { sessionManager: manager, model } = ctx;
+    const sessionId = manager?.getSessionId?.();
+    const id = manager?.getLeafId?.();
+    const leaf = id == null ? id : manager.getEntry?.(id);
+    if (idleUsage && idleUsage.manager === manager && idleUsage.sessionId === sessionId
+        && idleUsage.leaf === leaf && idleUsage.model === model) {
+        return idleUsage.tokens;
+    }
+    idleUsage = undefined;
+    const tokens = ctx.getContextUsage()?.tokens;
+    if (sessionId && model && leaf !== undefined && (leaf === null || leaf.id === id) && tokens !== undefined) {
+        idleUsage = { manager, sessionId, leaf, model, tokens };
+    }
+    return tokens;
+}
+
 function mainAgentWorkRow(now: number): BackgroundWorkRow {
     let running = mainAgentStartedAt !== undefined;
     try { running ||= uiCtx?.isIdle() === false; } catch { /* use event state */ }
@@ -1805,7 +1837,7 @@ function mainAgentWorkRow(now: number): BackgroundWorkRow {
     const effort = uiCtx?.thinkingLevel;
     const tool = [...mainAgentTools.values()].at(-1);
     let contextTokens: number | null | undefined;
-    try { contextTokens = uiCtx?.getContextUsage()?.tokens; } catch { contextTokens = undefined; }
+    try { contextTokens = uiCtx && mainAgentTokens(uiCtx, running); } catch { contextTokens = undefined; }
     const tokens = typeof contextTokens === "number" ? `${fmtTokens(contextTokens)} tok` : undefined;
     const delegation = readDelegation();
     const bits = [
@@ -1827,7 +1859,8 @@ function mainAgentWorkRow(now: number): BackgroundWorkRow {
         kind: "main agent",
         elapsed: running && mainAgentStartedAt !== undefined ? fmtElapsed(now - mainAgentStartedAt) : "idle",
         primary: bits.join(" · "),
-        sortStartedAt: mainAgentStartedAt ?? now,
+        // Parent rows precede their children. A moving timestamp invalidates the list signature.
+        sortStartedAt: mainAgentStartedAt ?? 0,
     };
 }
 
@@ -4996,6 +5029,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     });
 
     pi.on("model_select", async (_event, ctx) => {
+        idleUsage = undefined;
         // The selected model is already on ctx. Inspection between this event
         // and the next /harness-settings agents call must not keep the previous foreground.
         try { noteCatalogHost(catalogHostFrom(ctx)); } catch { /* navigator still redraws */ }
@@ -5051,6 +5085,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         outcomeTicker.unref();
     }
     pi.on("session_start", async (event, ctx) => {
+        idleUsage = undefined;
         // A session begins in this process again (reload, restart, or a session
         // switch), so the previous session's teardown no longer applies: the
         // replacing session owns this instance's supervision loops (#625).
@@ -5236,6 +5271,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
 
     // Tear down the timer and clear the widget when the session ends.
     pi.on("session_shutdown", async (event, ctx) => {
+        idleUsage = undefined;
         directNavigatorOwner = undefined;
         offDirect?.();
         offDirect = undefined;
