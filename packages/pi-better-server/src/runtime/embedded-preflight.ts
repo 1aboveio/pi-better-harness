@@ -2,6 +2,8 @@ import { lstatSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { executionOwnerStatus, openSharedBackground, type ExecutionOwner } from "./shared-background.ts";
+import { acquireMutationStore } from "./mutation-store.ts";
+import { embeddedUpgradeNotifications } from "./subagent-wake.ts";
 // @ts-expect-error Generated canonical compatibility and policy readers.
 import { verifyCoordination } from "./domain/coordinator/src/compatibility.mjs";
 // @ts-expect-error Generated canonical compatibility and policy readers.
@@ -17,6 +19,25 @@ const requiredCapabilities = ["runtime-state-v1", "runtime-subscriptions-v1", "r
   "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1", "operation-revisions-v1"];
 type Context = { agentDir: string; root: string; instanceId: string; sdkDirectory: string;
   projectTrusted: () => boolean; sharedSubagents: boolean };
+
+/** Use the same namespace, coordinator connection and scoped wake path as the Embedded host. */
+export function openEmbeddedUpgradeCoordination(agentDir: string, instanceId: string, root?: string) {
+  const shared = openSharedBackground(agentDir, instanceId);
+  if (root !== undefined && root !== shared.root) throw new Error("Serving Embedded namespace changed");
+  const lease = acquireMutationStore(shared.root, true);
+  const notifications = embeddedUpgradeNotifications(shared);
+  return {
+    read(): string | undefined { shared.verify(); return lease.store.readEmbeddedUpgrade(); },
+    replace(expected: string | undefined, next: string): boolean {
+      shared.verify();
+      if (!lease.store.replaceEmbeddedUpgrade(expected, next)) return false;
+      notifications.hint();
+      return true;
+    },
+    watch: notifications.watch,
+    close: lease.release,
+  };
+}
 
 /** Run from the serving build. Inspect current inputs without importing the candidate or opening a writer. */
 export function checkEmbeddedCandidate(candidate: EmbeddedCandidateInputs, context: Context) {
@@ -59,8 +80,11 @@ export function checkEmbeddedCandidate(candidate: EmbeddedCandidateInputs, conte
             observed.operationRecordVersion === contract.record && observed.capabilities.every((id: string) => contract.capabilities.includes(id));
         }).status === "pass";
         const hasSubagentSlots = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='shared_subagent_slots_v1'").get();
+        // Capacity is shared, but each execution kind records its own writer fence.
         const background = db.prepare(`SELECT DISTINCT json_extract(s.value, '$.writerFence') AS owner
-          FROM shared_background_active a LEFT JOIN coordinator_state s ON s.key=a.request_key LIMIT 129`).all();
+          FROM shared_background_active a LEFT JOIN coordinator_state s ON s.key=a.request_key
+          ${hasSubagentSlots ? "WHERE NOT EXISTS (SELECT 1 FROM shared_subagent_slots_v1 slot WHERE slot.slot=a.request_key)" : ""}
+          LIMIT 129`).all();
         const subagents = hasSubagentSlots ? db.prepare(`SELECT DISTINCT i.writer AS owner
           FROM shared_subagent_slots_v1 s LEFT JOIN shared_subagent_intents_v1 i USING(owner,key) LIMIT 129`).all() : [];
         const verified = (row: typeof background[number]) => {

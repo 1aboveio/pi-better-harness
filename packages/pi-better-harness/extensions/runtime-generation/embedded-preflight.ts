@@ -1,5 +1,5 @@
 import { closeSync, lstatSync, watch, type FSWatcher } from "node:fs";
-import { candidateRecord, hiddenLock, openCandidateJournal, publicLock, type Candidate, type CandidateRecord, type Risk } from "./candidate-journal.ts";
+import { hiddenLock, openCandidateJournal, publicLock, type Candidate, type CandidateRecord, type Risk, type UpgradeCoordination } from "./candidate-journal.ts";
 
 export type { Candidate } from "./candidate-journal.ts";
 export type RequiredCheck = { id: "policy" | "abi" | "sdk" | "capabilities" | "ownership" | "durable";
@@ -12,6 +12,7 @@ export type UpgradeObservation = {
 };
 type Options = {
   agentDir: string;
+  openCoordination?(): Promise<UpgradeCoordination>;
   servingBuild(): string;
   checkLocal(candidate: Candidate): RequiredCheck[] | Promise<RequiredCheck[]>;
   ask?(candidate: Candidate, explanation: string, signal: AbortSignal): Promise<boolean | undefined>;
@@ -27,7 +28,11 @@ const riskExplanation = "The replacement has no verified Supervisor review recip
 
 /** One participant per foreground host. Neither task changes nor individual session subscriptions enter this path. */
 export async function openEmbeddedPreflight(options: Options) {
-  const journal = await openCandidateJournal(options.agentDir);
+  const journal = await openCandidateJournal(options.agentDir, options.openCoordination ?? (async () => {
+    const verifier = import.meta.resolve("pi-better-server/src/runtime/embedded-preflight.ts");
+    const { openEmbeddedUpgradeCoordination } = await import(verifier);
+    return openEmbeddedUpgradeCoordination(options.agentDir, "embedded-preflight");
+  }));
   let observation: UpgradeObservation = { servingBuild: options.servingBuild(), installedBuild: null, status: "checking", required: [], risks: [] };
   let selected: Candidate | undefined;
   let lastRecord = "";
@@ -139,10 +144,10 @@ export async function openEmbeddedPreflight(options: Options) {
     try { modulesWatch = subscribe(journal.modules, name => { if (name === hiddenLock) void refresh(); }); }
     catch { modulesWatch = undefined; }
   }
-  let npmWatch: FSWatcher | undefined, recordWatch: FSWatcher | undefined;
+  let npmWatch: FSWatcher | undefined, stopNotifications: (() => void) | undefined;
   function attach() {
     npmWatch?.close();
-    recordWatch?.close();
+    stopNotifications?.();
     watchModules();
     npmWatch = subscribe(journal.npm, name => {
       if (name === "node_modules" && lstatSync(journal.modules, { bigint: true, throwIfNoEntry: false })?.ino !== modulesIdentity) {
@@ -151,7 +156,7 @@ export async function openEmbeddedPreflight(options: Options) {
       }
       if (name === publicLock) void refresh();
     });
-    recordWatch = subscribe(journal.directory, name => { if (name === candidateRecord) void refresh(); });
+    stopNotifications = journal.watch(() => { void refresh(); });
   }
 
   return {
@@ -188,9 +193,12 @@ export async function openEmbeddedPreflight(options: Options) {
       if (selected?.commit === candidate.commit) update(status, selected, observation.required, observation.risks);
     },
     close() {
+      if (closed) return;
       closed = true;
       prompt?.abort();
-      npmWatch?.close(); modulesWatch?.close(); recordWatch?.close();
+      npmWatch?.close(); modulesWatch?.close(); stopNotifications?.();
+      if (inFlight) void inFlight.then(journal.close, journal.close);
+      else journal.close();
     },
   };
 }

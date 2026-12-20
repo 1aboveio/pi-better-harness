@@ -232,7 +232,11 @@ for (const unrelatedSessions of [1, 16]) for (const hasLegacyTasks of [false, tr
   const legacyTasks = [];
   const preflight = process.platform === "darwin" || process.platform === "linux" ? await (async () => {
     mkdirSync(join(root, "npm", "node_modules"), { recursive: true });
-    const observer = await openEmbeddedPreflight({ agentDir: root, servingBuild: () => "serving", checkLocal: () => [] });
+    const durableOverride = process.env.PI_SUBAGENT_DURABLE_DIR;
+    delete process.env.PI_SUBAGENT_DURABLE_DIR;
+    const observer = await openEmbeddedPreflight({ agentDir: root, servingBuild: () => "serving", checkLocal: () => [] }).finally(() => {
+      if (durableOverride !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = durableOverride;
+    });
     await observer.resume();
     return observer;
   })() : undefined;

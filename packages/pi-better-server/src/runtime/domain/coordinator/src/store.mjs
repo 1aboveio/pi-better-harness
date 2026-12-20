@@ -258,6 +258,23 @@ export function openStore(options) {
         listRecentBackgroundTerminals(options) { alive(); return listRecentBackgroundTerminals(ctx, options); },
         seedPendingParentCallbacks(options) { alive(); return seedPendingParentCallbacks(ctx, options); },
         backgroundRequests() { alive(); return new BackgroundRequests(ctx, alive); },
+        readEmbeddedUpgrade() {
+            coordinationStatus();
+            if (!options.sharedBackground)
+                throw new Error('Embedded upgrade requires its private namespace');
+            return getRow(ctx, "SELECT value FROM coordinator_state WHERE key='embedded-upgrade-v1'")?.value;
+        },
+        replaceEmbeddedUpgrade(expected, next) {
+            return ctx.transaction(() => {
+                coordinationStatus();
+                if (!options.sharedBackground)
+                    throw new Error('Embedded upgrade requires its private namespace');
+                if (expected === undefined) {
+                    return run(ctx, "INSERT OR IGNORE INTO coordinator_state(key,value) VALUES ('embedded-upgrade-v1',?)", next) === 1;
+                }
+                return run(ctx, "UPDATE coordinator_state SET value=? WHERE key='embedded-upgrade-v1' AND value=?", next, expected) === 1;
+            });
+        },
         setUpgradeFence(epoch) { alive(); setUpgradeFence(ctx, epoch); },
         registerOperation(input) {
             alive();

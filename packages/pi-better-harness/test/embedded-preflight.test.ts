@@ -3,10 +3,16 @@ import { fork } from "node:child_process";
 import { closeSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { openEmbeddedPreflight, type RequiredCheck, type UpgradeObservation } from "../extensions/runtime-generation/embedded-preflight.ts";
 import { retainInstalledGeneration } from "../extensions/runtime-generation/generation.ts";
+import { acquireMutationStore } from "../../pi-better-server/src/runtime/mutation-store.ts";
+import { checkEmbeddedCandidate } from "../../pi-better-server/src/runtime/embedded-preflight.ts";
+import { openSharedBackground } from "../../pi-better-server/src/runtime/shared-background.ts";
+
+delete process.env.PI_SUBAGENT_DURABLE_DIR;
 
 const supported = process.platform === "darwin" || process.platform === "linux";
 const ids = ["policy", "abi", "sdk", "capabilities", "ownership", "durable"] as const;
@@ -23,8 +29,9 @@ function fixture(agent: string) {
     const dependencies = { "pi-better-server": version };
     json(join(harness, "package.json"), { version, dependencies });
     json(join(server, "package.json"), { version, engines: { node: ">=22.19.0" }, peerDependencies: { "@earendil-works/pi-coding-agent": ">=1.0.0" } });
-    json(join(server, "src/runtime/embedded-preflight.json"), { transport: 1, protocol: 2, schemas: [4], record: 1,
-      capabilities: advisory ? [] : ["runtime-supervisor-review-recipient-v1"], policy: 1 });
+    const contract = JSON.parse(readFileSync(new URL("../../pi-better-server/src/runtime/embedded-preflight.json", import.meta.url), "utf8"));
+    if (advisory) contract.capabilities = contract.capabilities.filter((id: string) => id !== "runtime-supervisor-review-recipient-v1");
+    json(join(server, "src/runtime/embedded-preflight.json"), contract);
     packages = { "node_modules/pi-better-harness": { version, dependencies }, "node_modules/pi-better-server": { version } };
   }, commit() {
     json(join(npm, "package-lock.json"), { lockfileVersion: 3, packages: { "": {}, ...packages } });
@@ -80,7 +87,57 @@ if (process.argv[2] === "foreground") {
     assert.equal(panes.flatMap(pane => pane.messages).filter(m => m === "prompt").length, 1);
     assert.deepEqual(declined.map(item => item.checks), [1, 1]);
     assert.ok(declined.every(item => item.state.servingBuild === serving.buildId));
+    const shared = openSharedBackground(agent, "preflight-test-inspection");
+    const lease = acquireMutationStore(shared.root, true);
+    try {
+      const record = JSON.parse(lease.store.readEmbeddedUpgrade());
+      assert.equal(record.candidate.buildId, published[0]!.state.installedBuild);
+      assert.equal(record.decision.state, "declined");
+    } finally { lease.release(); }
     t.diagnostic(JSON.stringify({ foregrounds: 2, committedCandidates: new Set(published.map(item => item.state.installedBuild)).size, localChecksAtFirstObservation: published.map(item => item.checks), prompts: 1 }));
+  });
+
+  test("initial review and revalidation verify durable owners for both execution kinds", { skip: !supported }, async t => {
+    const agent = realpathSync(mkdtempSync(join(tmpdir(), "embedded-preflight-owners-")));
+    t.after(() => rmSync(agent, { recursive: true, force: true }));
+    const install = fixture(agent);
+    install.unpack("1.0.0"); install.commit();
+    const serving = retainInstalledGeneration(agent, install.harness);
+    const shared = openSharedBackground(agent, "preflight-owners");
+    const lease = acquireMutationStore(shared.root, true);
+    const subagents = lease.store.sharedSubagentLaunchJournal();
+    subagents.accept("subagent-owner", "live", "digest", shared.owner);
+    assert.ok(subagents.reserve("subagent-owner", "live", shared.owner, 1));
+    lease.store.backgroundRequests().accept("background-owner", "live", "digest", shared.owner, { capacity: 32 });
+    const sdkDirectory = fileURLToPath(new URL("../../../node_modules/@earendil-works/pi-coding-agent/", import.meta.url));
+    const preflight = await openEmbeddedPreflight({ agentDir: agent, servingBuild: () => serving.buildId,
+      checkLocal: candidate => checkEmbeddedCandidate(candidate, { agentDir: agent, root: shared.root, instanceId: shared.owner.instance,
+        sdkDirectory, projectTrusted: () => true, sharedSubagents: true }) });
+    try {
+      install.unpack("2.0.0"); install.commit();
+      await preflight.resume();
+      assert.equal(preflight.observation().status, "ready");
+      const candidate = preflight.candidate()!;
+      const generation = await preflight.revalidate(candidate);
+      assert.ok(generation);
+      closeSync(generation.leaseFd);
+
+      // A PID match with a different start token cannot authorize a switch.
+      const unverifiable = { ...shared.owner, start: "unknown-start" };
+      subagents.accept("subagent-owner", "unverified", "digest", unverifiable);
+      assert.ok(subagents.reserve("subagent-owner", "unverified", unverifiable, 1));
+      assert.equal(await preflight.revalidate(candidate), undefined);
+      assert.equal(preflight.observation().required.find(check => check.id === "ownership")?.status, "fail");
+      await preflight.resume();
+      assert.equal(preflight.observation().status, "blocked");
+
+      subagents.release("subagent-owner", "unverified", unverifiable);
+      const db = new DatabaseSync(shared.database);
+      try { db.prepare("INSERT INTO shared_background_active(request_key) VALUES (?)").run("orphan-capacity-entry"); }
+      finally { db.close(); }
+      await preflight.resume();
+      assert.equal(preflight.observation().required.find(check => check.id === "ownership")?.status, "fail");
+    } finally { preflight.close(); lease.release(); closeSync(serving.leaseFd); }
   });
 
   test("approval is bound to the reviewed installation and silence retains serving", { skip: !supported, timeout: 5000 }, async t => {

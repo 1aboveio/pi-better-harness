@@ -31,14 +31,18 @@ export function attachEmbeddedPreflight(pi: ExtensionAPI, profile: ReturnType<ty
       if (!host || session !== ctx) return;
       let window = foregrounds.get(agentDir);
       if (!window) {
+        const retainedVerifier = () => import(pathToFileURL(join(dirname(embeddedEntry(handoff?.serving() ?? serving)), "embedded-preflight.ts")).href);
         const participant = openEmbeddedPreflight({ agentDir, servingBuild: () => (handoff?.serving() ?? serving).buildId,
           handoffSupported: Boolean(handoff), changed: handoff?.changed,
+          async openCoordination() {
+            const { openEmbeddedUpgradeCoordination } = await retainedVerifier();
+            return openEmbeddedUpgradeCoordination(agentDir, host.instanceId, host.root);
+          },
           async checkLocal(candidate) {
             const context = window?.context;
             const currentHost = profile.embedded();
             if (!context || !currentHost) return [];
-            const verifier = pathToFileURL(join(dirname(embeddedEntry(handoff?.serving() ?? serving)), "embedded-preflight.ts"));
-            const { checkEmbeddedCandidate } = await import(verifier.href);
+            const { checkEmbeddedCandidate } = await retainedVerifier();
             return checkEmbeddedCandidate(candidate, { agentDir, root: currentHost.root, instanceId: currentHost.instanceId, sdkDirectory,
               projectTrusted: () => context.isProjectTrusted(), sharedSubagents: Boolean(currentHost.attachSubagentRecipient) });
           },
