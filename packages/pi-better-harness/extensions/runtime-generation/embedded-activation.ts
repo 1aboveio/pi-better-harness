@@ -4,10 +4,9 @@ import type { EmbeddedHandoffCause, EmbeddedHost, foregroundProfile } from "../s
 import type { Candidate, EmbeddedPreflight, UpgradeObservation } from "./embedded-preflight.ts";
 import { foregroundEmbeddedPreflight } from "./foreground-preflight.ts";
 import { embeddedEntry, type ForegroundGeneration, type Generation } from "./generation.ts";
-import type { ObservationCoverageProvider } from "pi-better-server/src/runtime/shared-observation.ts";
 
 export function embeddedActivation(profile: ReturnType<typeof foregroundProfile>, initial: ForegroundGeneration,
-    options: { sharedSubagents: boolean; ordinarySubagents: boolean; observationCoverage?: ObservationCoverageProvider }) {
+    options: { sharedSubagents: boolean; ordinarySubagents: boolean }) {
   let serving = initial;
   let running: Candidate | undefined;
 
@@ -20,7 +19,7 @@ export function embeddedActivation(profile: ReturnType<typeof foregroundProfile>
         async stage() {
           const module = await import(pathToFileURL(embeddedEntry(generation)).href);
           const host: EmbeddedHost = await module.stageSharedEmbeddedBackground(profile.agentDir, {
-            ...options, generationLease: generation.leaseFd, observationBuildId: generation.buildId,
+            ...options, generationLease: generation.leaseFd, installedObservationBuildId: generation.buildId,
           });
           const stop = host.stop.bind(host);
           let stopping: ReturnType<typeof stop> | undefined;

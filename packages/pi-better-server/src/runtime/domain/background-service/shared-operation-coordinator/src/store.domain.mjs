@@ -18,8 +18,8 @@ import { recordAssignmentOutcome, getAssignmentOutcome, inspectAssignmentOutcome
 import { describeOwnerDiff, normalizeOwner, requireCounter, requireId, requirePath, } from "./validate.domain.mjs";
 import { ensureSchema } from "./schema.domain.mjs";
 import { randomUUID } from "node:crypto";
-import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.domain.mjs";
-import { assertSharedBackgroundSupervisorState, prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.domain.mjs";
+import { CONTRACTED_SCHEMA, ENROLLED_SCHEMA, OBSERVATION_SHARED_LAYOUT, SHARED_OBSERVATION_ADMISSION, contractCoordination, installCoordination, installManagedLaunchAuthority, OPERATION_RECORD_VERSION, requestedProtocol, verifyCoordination } from "./compatibility.domain.mjs";
+import { assertSharedBackgroundSupervisorState, freshSharedObservationNamespace, prepareEnrolledPath, prepareSharedBackgroundPath } from "./private-state.domain.mjs";
 import { SupervisorEvents } from "./supervisor-events.domain.mjs";
 import { SupervisorWork } from "./supervisor-work.domain.mjs";
 import { ensureAssignmentChanges } from "./assignment-changes.domain.mjs";
@@ -72,12 +72,13 @@ export function openStore(options) {
             return enrolled ? ENROLLED_SCHEMA : SCHEMA_VERSION;
         }
         const sharedLayout = db.prepare("SELECT value FROM schema_meta WHERE key='shared_background_layout'").get()?.value;
-        if (options.sharedBackground ? sharedLayout !== "1" || raw !== String(SCHEMA_VERSION) : sharedLayout !== undefined) {
+        const knownSharedLayout = sharedLayout === "1" || sharedLayout === OBSERVATION_SHARED_LAYOUT;
+        if (options.sharedBackground ? !knownSharedLayout || raw !== String(SCHEMA_VERSION) : sharedLayout !== undefined) {
             const error = new StoreError("coordination-compatibility", "Shared Background requires a fresh isolated namespace or its exact recorded layout. Records are left in place.");
             if (!options.sharedBackground)
                 throw error;
             throw Object.assign(error, { sharedBackgroundRefusal: {
-                    cause: sharedLayout !== "1" ? "incompatible-layout" : "unsupported-schema",
+                    cause: !knownSharedLayout ? "incompatible-layout" : "unsupported-schema",
                     observedSchema: typeof raw === "string" && /^\d{1,9}$/.test(raw) ? Number(raw) : null,
                     supportedSchema: SCHEMA_VERSION, migration: "refused",
                 } });
@@ -95,7 +96,7 @@ export function openStore(options) {
             throw new StoreError("schema-version", `Unsupported coordinator schema version ${version}. Use a build that understands the stored schema. Records are left in place.`);
         }
         if (db.prepare("SELECT 1 FROM schema_meta WHERE key IN ('coordination_layout','coordination_protocol_min','operation_record_version')").get()) {
-            verifyCoordination(createContext(db), protocol);
+            verifyCoordination(createContext(db), protocol, options.sharedBackground);
         }
         return SCHEMA_VERSION;
     };
@@ -138,8 +139,9 @@ export function openStore(options) {
                 }
                 installCoordination(ctx, schema, protocol);
                 if (options.sharedBackground && fresh) {
-                    db.exec(`INSERT INTO schema_meta VALUES ('shared_background_layout', '1');
-                    CREATE TABLE shared_background_active (request_key TEXT PRIMARY KEY, operation_id TEXT UNIQUE) WITHOUT ROWID;
+                    const layout = options.initializeSharedObservation && freshSharedObservationNamespace(path) ? OBSERVATION_SHARED_LAYOUT : "1";
+                    run(ctx, "INSERT INTO schema_meta VALUES ('shared_background_layout', ?)", layout);
+                    db.exec(`CREATE TABLE shared_background_active (request_key TEXT PRIMARY KEY, operation_id TEXT UNIQUE) WITHOUT ROWID;
                     CREATE TRIGGER shared_background_release AFTER UPDATE OF phase ON operations WHEN NEW.phase = 'terminal'
                     BEGIN DELETE FROM shared_background_active WHERE operation_id=NEW.operation_id; END;`);
                 }
@@ -202,7 +204,7 @@ export function openStore(options) {
             coordinationStatus();
             if (!sharedSubagentJournal) {
                 installSharedSubagentJournal(ctx);
-                sharedSubagentJournal = new SharedSubagentLaunchJournal(ctx, alive);
+                sharedSubagentJournal = new SharedSubagentLaunchJournal(ctx, alive, () => !coordinationStatus().capabilities.includes(SHARED_OBSERVATION_ADMISSION));
             }
             return sharedSubagentJournal;
         },

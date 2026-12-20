@@ -72,7 +72,9 @@ export class SharedSubagentLaunchJournal {
     slotCheck;
     inspectionCheck;
     inspectionRevisionCheck;
-    constructor(context, alive) {
+    legacyInspectionAllowed;
+    constructor(context, alive, legacyInspectionAllowed) {
+        this.legacyInspectionAllowed = legacyInspectionAllowed;
         this.context = context;
         this.alive = alive;
     }
@@ -331,7 +333,7 @@ export class SharedSubagentLaunchJournal {
     }
     claimInspection(verify) {
         return this.transaction(() => {
-            if (!this.inspectionDue())
+            if (!this.legacyInspectionAllowed() || !this.inspectionDue())
                 return;
             verify();
             const token = randomBytes(24).toString("hex");

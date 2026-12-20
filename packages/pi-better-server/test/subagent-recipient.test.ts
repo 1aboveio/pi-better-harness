@@ -26,7 +26,7 @@ function fixture(t: TestContext, branchIds = ["launch"]) {
   const db = new DatabaseSync(path);
   const context = createContext(db);
   installSharedSubagentJournal(context);
-  const journal = new SharedSubagentLaunchJournal(context, () => {});
+  const journal = new SharedSubagentLaunchJournal(context, () => {}, () => true);
   const observer = observeSubagentRecipient(journal, () => {});
   t.after(() => { observer.close(); db.close(); older.close(); rmSync(dir, { recursive: true }); });
   const insert = older.prepare("INSERT INTO shared_subagent_notifications_v1 VALUES (?,?,?,?,?,NULL)");

@@ -2,6 +2,8 @@ import type { CoordinationStatus } from "../../../operation-coordinator/src/comp
 import type { ObservationFence, ObservationSourceId } from "../../../operation-coordinator/src/shared-observation.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
 // @ts-expect-error Generated canonical coordinator.
+import { SHARED_OBSERVATION_ADMISSION } from "./domain/coordinator/src/compatibility.mjs";
+// @ts-expect-error Generated canonical coordinator.
 import { SHARED_OBSERVATION_CAPABILITY } from "./domain/coordinator/src/shared-observation.mjs";
 import { executionOwnerStatus, type ExecutionOwner, type SharedBackground } from "./shared-background.ts";
 import { ENTITY_BUDGET, type createWorkBudget } from "./work-budget.ts";
@@ -31,6 +33,25 @@ export type ObservationCoverage = { status: "unknown"; reason?: string } | {
   verifiedTargetBuildId?: string;
 };
 export type ObservationCoverageProvider = (source: ObservationSourceId, instanceId: string) => ObservationCoverage;
+
+export function embeddedObservationCoverage(store: Store, instanceId: string, buildId: string | undefined, subagents: boolean) {
+  const required = store.coordinationStatus().capabilities.includes(SHARED_OBSERVATION_ADMISSION);
+  const schedules: readonly ObservationSourceId[] = subagents ? ["background", "subagents"] : ["background"];
+  const coverage: ObservationCoverageProvider = (source, instance) => {
+    if (!required) return { status: "unknown", reason: "This existing Embedded layout can admit unfenced writers. Shared scheduling is deferred." };
+    const coordination = store.coordinationStatus();
+    if (instance !== instanceId || !buildId || !schedules.includes(source) || !coordination.capabilities.includes(SHARED_OBSERVATION_ADMISSION)) {
+      return { status: "unknown", reason: "Embedded observation writer admission could not be verified." };
+    }
+    // The layout excludes older hosts before either source can start. Current
+    // hosts can only schedule shared discovery through the lease, so no peer
+    // census is needed. SQLite also arbitrates disjoint source turns.
+    return { status: "verified", writers: [{ instanceId, buildId, coordination, role: "serving",
+      observationCapabilities: [SHARED_OBSERVATION_CAPABILITY], schedules,
+      sources: { background: "fenced", subagents: subagents ? "fenced" : "stopped" } }] };
+  };
+  return { required, coverage };
+}
 
 // The batch accepts shared admission tokens only. Local display tokens can be
 // timezone-dependent and use a different Linux representation.

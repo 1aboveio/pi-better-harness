@@ -8,13 +8,13 @@ import { COORDINATION_PROTOCOL, OPERATION_RECORD_VERSION, OPERATION_REVISIONS, S
 // share this connection, keeping mutations within the root's two-connection budget.
 const stores = new Map<string, { store: any; leases: number; budget: ReturnType<typeof createWorkBudget>; sharedBackground?: true }>();
 
-export function acquireMutationStore(root: string, sharedBackground?: true): { store: any; budget: ReturnType<typeof createWorkBudget>; release(): void } {
+export function acquireMutationStore(root: string, sharedBackground?: true, initializeSharedObservation?: true): { store: any; budget: ReturnType<typeof createWorkBudget>; release(): void } {
   const key = realpathSync(root);
   let entry = stores.get(key);
   if (entry && entry.sharedBackground !== sharedBackground) throw new Error("coordination-compatibility: mutation store layout mismatch");
   if (!entry) {
     const database = sharedBackground ? SHARED_BACKGROUND_DATABASE : "operation-coordinator.sqlite";
-    entry = { store: openStore({ path: join(key, database), sharedBackground, busyTimeoutMs: sharedBackground ? 250 : undefined, coordination: { requires: {
+    entry = { store: openStore({ path: join(key, database), sharedBackground, initializeSharedObservation, busyTimeoutMs: sharedBackground ? 250 : undefined, coordination: { requires: {
       protocol: COORDINATION_PROTOCOL, operationRecordVersion: OPERATION_RECORD_VERSION, capabilities: [OPERATION_REVISIONS],
     } } }), leases: 0, budget: createWorkBudget(), sharedBackground };
     stores.set(key, entry);
