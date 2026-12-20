@@ -336,7 +336,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const contendedSlot = slotForAttempt.get(contendedId)?.slot;
   assert.ok(contendedSlot);
   const ownerLog = join(directory, owner === first ? "first.log" : "second.log");
-  const lock = new DatabaseSync(path);
+  const lock = new DatabaseSync(path, { timeout: 1000 });
   try {
     lock.exec("BEGIN IMMEDIATE");
     writeFileSync(join(directory, `release-${contendedDigest}`), "");
