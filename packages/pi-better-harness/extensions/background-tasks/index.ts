@@ -27,10 +27,10 @@ export default async function backgroundTasks(pi: ExtensionAPI) {
       return module.startSharedEmbeddedBackground(profile.agentDir, {
         generationLease: retained.leaseFd,
         observationBuildId: retained.buildId,
-        // Retention verifies code identity. Shared-layout admission has no census or fence for legacy observers.
-        observationCoverage: () => ({ status: "unknown", reason: "Embedded admission cannot verify and exclude unfenced writers in this shared layout." }),
         sharedSubagents: profile.modes.subagents.effectiveMode === "auto",
         ordinarySubagents: true,
+        // Retention verifies code identity. Shared-layout admission has no census or fence for legacy observers.
+        observationCoverage: () => ({ status: "unknown", reason: "Embedded admission cannot verify and exclude unfenced writers in this shared layout." }),
       });
     } });
     pi.on("session_shutdown", async (event, ctx) => {
