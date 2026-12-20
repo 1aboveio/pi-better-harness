@@ -36,7 +36,8 @@ export function verifyManagedBootstrap(env = process.env) {
             throw new Error("coordination-compatibility: managed worker requires the compatible schema-4 coordinator layout");
         }
         if (proof.shared !== undefined) {
-            if (proof.shared !== 1 || meta.size !== 4 || !db.prepare("SELECT 1 FROM schema_meta WHERE key='shared_background_layout' AND value='1'").get()
+            // Both shared layouts use the same launch journal and writer proof.
+            if (proof.shared !== 1 || meta.size !== 4 || !db.prepare("SELECT 1 FROM schema_meta WHERE key='shared_background_layout' AND value IN ('1','2')").get()
                 || basename(proof.path) === "operation-coordinator.sqlite")
                 throw new Error("coordination-compatibility: shared Subagent worker requires private shared layout");
             const row = db.prepare(`SELECT a.data,i.writer FROM shared_subagent_attempts_v1 a

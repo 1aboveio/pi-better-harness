@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -162,4 +162,44 @@ test("installed native bootstrap verifies admission and records exactly one writ
     // The native entry and registry must use the same process identity implementation.
     const { processStartToken } = await import(pathToFileURL(join(pkg, "process-identity.mjs")));
     assert.ok(processStartToken(process.pid));
+});
+
+test("installed native shared worker admits exactly one writer on an observation-protected root", {
+    skip: process.platform !== "darwin" && process.platform !== "linux",
+}, async t => {
+    const { root, pkg, run } = installed(t);
+    const { openStore, SHARED_BACKGROUND_DIRECTORY, SHARED_BACKGROUND_DATABASE } = await import("../shared-operation-coordinator/index.ts");
+    const { sharedProcessStartToken } = await import(pathToFileURL(join(pkg, "process-identity.mjs")));
+    const shared = join(realpathSync(root), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(shared, { mode: 0o700 });
+    const path = join(shared, SHARED_BACKGROUND_DATABASE);
+    const store = openStore({ path, sharedBackground: true, initializeSharedObservation: true });
+    try {
+        const journal = store.sharedSubagentLaunchJournal();
+        const writer = { instance: "foreground", pid: process.pid, start: sharedProcessStartToken(process.pid) };
+        assert.ok(writer.start);
+        const owner = "owner", key = "request", id = "attempt", sessionId = "session";
+        const leasePath = join(root, "lease.json"), preflightPath = join(root, "preflight.json");
+        const preflight = '{"tools":["read"]}', lease = "conversation-lease";
+        writeFileSync(leasePath, JSON.stringify({ token: lease, sessionId, attemptId: id }));
+        writeFileSync(preflightPath, preflight);
+        journal.accept(owner, key, "request-digest", writer);
+        assert.equal(journal.reserve(owner, key, writer, 1), true);
+        const attempt = journal.prepare(owner, key, writer, { id, sessionId, leasePath, lease, preflightPath,
+            preflightDigest: createHash("sha256").update(preflight).digest("hex") });
+        const proof = { path, shared: 1, owner, key, id, token: attempt.token };
+        const denied = run("managed-launch-bootstrap.mjs", { ...proof, token: "wrong" });
+        assert.equal(denied.status, 1, denied.stderr);
+        assert.match(denied.stderr, /Shared Subagent owner or launch token changed/);
+        assert.deepEqual(journal.lookup(id).attempt, attempt);
+        const accepted = run("managed-launch-bootstrap.mjs", proof);
+        assert.equal(accepted.status, 0, accepted.stderr);
+        const recorded = journal.lookup(id).attempt;
+        assert.equal(recorded.bootstrapped, true);
+        assert.ok(recorded.writerPid > 0 && recorded.sharedWriterStart);
+        const replay = run("managed-launch-bootstrap.mjs", proof);
+        assert.equal(replay.status, 1, replay.stderr);
+        assert.match(replay.stderr, /token already has a writer/);
+        assert.deepEqual(journal.lookup(id).attempt, recorded);
+    } finally { store.close(); }
 });

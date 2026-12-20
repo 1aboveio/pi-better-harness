@@ -7,7 +7,7 @@
     "runtime-state-v1", "runtime-subscriptions-v1", "runtime-shared-background-v1",
     "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1",
     "runtime-shared-subagent-v1", "runtime-shared-subagent-tools-v1",
-    "runtime-supervisor-review-recipient-v1", "operation-revisions-v1"
+    "runtime-supervisor-review-recipient-v1", "operation-revisions-v1", "shared-observation-writer-admission-v1"
   ],
   "policy": 1
 }
