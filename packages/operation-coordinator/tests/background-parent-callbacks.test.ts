@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { claimSharedParentCallbacks } from '../src/background-parent-callbacks.ts';
+import { createContext } from '../src/sqlite.ts';
 import { cleanupHarnesses, createHarness, parentOwner, workerOwner } from './support.ts';
 import { SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY, type Store, type OwnerIdentity } from '../index.ts';
 import { mkdirSync } from 'node:fs';
@@ -42,6 +44,93 @@ test('pending obligations retain exact owner scope across branches, receipts and
     assert.equal(h.store.setParentCallbackPending('task-a',false),false);
     assert.deepEqual(h.store.listPendingParentCallbacks(scope).map(op=>op.operationId),['b']);
     h.closeStore();
+});
+
+for (const count of [16, 256]) test(`recovery skips ${count} unclaimed callbacks on both sides of the write lock`, () => {
+    const h = createHarness();
+    const root = join(dirname(h.path), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const store = h.reopen({ path, sharedBackground: true });
+    const db = new DatabaseSync(path);
+    const builtin = new DatabaseSync(':memory:');
+    try {
+        for (let i = 0; i < count; i++) operation(store, `fresh-${i}`);
+        db.exec("UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal'");
+        // An inner join can hide a full pending scan from the JSON counter.
+        // Inspect the outer loop of the actual recovery statement as well.
+        const prepare = db.prepare.bind(db);
+        const outerLoops: string[] = [];
+        db.prepare = (sql) => {
+            if (sql.includes('AS callback_claim')) {
+                const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(scope.workspace, scope.sessionId, '', '["main"]', 'first');
+                outerLoops.push(String(plan[0].detail));
+            }
+            return prepare(sql);
+        };
+        // Count actual predicate evaluations, including rows rejected before LIMIT.
+        const jsonType = builtin.prepare('SELECT json_type(?, ?) AS kind');
+        let missing = 0, held = 0;
+        db.function('json_type', (value, field) => {
+            if (field === '$.owner.pid') {
+                if (value === null) missing++; else held++;
+            }
+            return jsonType.get(value, field)!.kind!;
+        });
+        const ctx = createContext(db);
+        const claim = (instance: string) => claimSharedParentCallbacks(ctx, scope, ['main'], instance, {
+            owner: { instance, pid: process.pid, start: instance }, absent: () => false,
+        });
+        assert.equal(claim('first').length, 16);
+        assert.equal(missing, 0);
+        assert.ok(outerLoops.length > 0);
+        for (const loop of outerLoops) {
+            assert.match(loop, /^SEARCH .*shared_callback_claims_owner \(owner_workspace=\? AND owner_session_id=\?/);
+        }
+        assert.equal(claim('second').length, count === 16 ? 0 : 16);
+        assert.ok(held > 0, 'the probe observed real held claims');
+        assert.equal(missing, 0);
+    } finally { builtin.close(); db.close(); }
+});
+
+test('upgrading preserves pending claims and follows releases and re-registration by older writers', () => {
+    const h = createHarness();
+    const root = join(dirname(h.path), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const initial = h.reopen({ path, sharedBackground: true });
+    operation(initial, 'legacy');
+    const db = new DatabaseSync(path);
+    try {
+        db.exec(`DROP TRIGGER shared_callback_claim_added;
+            DROP TRIGGER shared_callback_claim_released;
+            DROP TRIGGER shared_callback_pending_added;
+            DROP TRIGGER shared_callback_pending_removed;
+            DROP TABLE shared_callback_claims;
+            UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal'`);
+        const key = 'shared-background-callback-v1:legacy';
+        const insert = db.prepare('INSERT INTO coordinator_state(key,value) VALUES (?,?)');
+        const oldClaim = JSON.stringify({ writer: 'old', terminalRevision: 1, state: 'handoff-unknown',
+            owner: { instance: 'old', pid: process.pid, start: 'old' } });
+        insert.run(key, oldClaim);
+        const store = h.reopen({ path, sharedBackground: true });
+        const claim = (absent: boolean) => store.claimSharedParentCallbacks(scope, ['main'], 'new', {
+            owner: { instance: 'new', pid: process.pid, start: 'new' }, absent: () => absent,
+        }).map(row => row.operationId);
+        assert.deepEqual(claim(false), []);
+        assert.deepEqual(claim(true), ['legacy']);
+        db.prepare('DELETE FROM coordinator_state WHERE key=?').run(key);
+        assert.deepEqual(claim(false), ['legacy'], 'the old connection can release a claim');
+        assert.equal(store.receiptSharedParentCallback(scope, 'legacy', 'new', ['main'], false), false);
+        store.setParentCallbackPending('task-legacy', false);
+        insert.run(key, oldClaim);
+        assert.deepEqual(claim(true), []);
+        store.setParentCallbackPending('task-legacy', true);
+        assert.deepEqual(claim(true), ['legacy']);
+        assert.equal(store.receiptSharedParentCallback(scope, 'legacy', 'new', ['main']), true);
+        assert.deepEqual(claim(true), []);
+        assert.equal(db.prepare('SELECT count(*) AS n FROM shared_callback_claims').get()?.n, 0);
+    } finally { db.close(); }
 });
 
 test('shared notification claims preserve live owners and advance past a full recovery page', () => {

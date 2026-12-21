@@ -55,7 +55,7 @@ import { TASK_BUILTINS } from "./shared-task-sandbox.domain.mjs";
 import { describeTaskTools, planTaskTools, selectEffectiveTaskTools } from "./subagent-tools.domain.mjs";
 import { announceExecutionAdapter, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveCommandSettings, resolveSubagentPermissions, } from "./permission-policy.domain.mjs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, listMetas, listActiveMetasForParent, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
+import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, listMetas, listActiveMetasForParent, shutdownChildIds, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
 import { captureProcessIdentity, extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, isAbandonedByParent, needsMonitoring, observeRunHealth, realProcessProbe, reconcileRun, resetChildEventLogCursor, } from "./health.domain.mjs";
 import { assignBatchJobNames, batchLaunchOutputSchema, batchLaunchResult, mergeJobOptions, nextBatchId, normalizeSessionSelector, planBatchLaunches, validateBatchPlan, } from "./batch.mjs";
 import { formatCapacityRejectMessage, getSharedCapacityGate, } from "./capacity.mjs";
@@ -229,20 +229,14 @@ function interruptCurrentSessionSubagents(reason, ctx) {
     const origin = callbackOriginFromContext(ctx);
     const now = Date.now();
     const interrupted = [];
-    for (const summary of listActiveMetasForParent(process.pid)) {
-        if (summary.management)
-            continue;
-        if (!ownedByThisParent(summary))
-            continue;
-        if (summary.status !== "running" && summary.status !== "orphaned")
-            continue;
-        if (!belongsToOrigin(summary, origin))
-            continue;
-        if (hasSelfProcessIdentity(summary))
-            continue;
+    for (const id of shutdownChildIds()) {
         try {
-            const meta = readMeta(summary.id);
+            const meta = readMeta(id);
             if (!meta || (meta.status !== "running" && meta.status !== "orphaned"))
+                continue;
+            if (meta.id !== id || meta.management || !ownedByThisParent(meta))
+                continue;
+            if (!belongsToOrigin(meta, origin) || hasSelfProcessIdentity(meta))
                 continue;
             meta.supervisionInterruptedAt = now;
             meta.supervisionInterruptedReason = reason;
@@ -250,9 +244,9 @@ function interruptCurrentSessionSubagents(reason, ctx) {
             interrupted.push(meta);
         }
         catch { }
-        spendCache.delete(summary.id);
-        healthLogCache.delete(summary.id);
-        resetChildEventLogCursor(summary.id);
+        spendCache.delete(id);
+        healthLogCache.delete(id);
+        resetChildEventLogCursor(id);
     }
     return interrupted;
 }

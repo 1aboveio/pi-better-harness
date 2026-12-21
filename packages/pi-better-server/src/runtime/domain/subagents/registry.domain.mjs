@@ -812,6 +812,7 @@ export function setMetaWriteBarrierForTests(barrier) {
 }
 const indexIdsCache = new Map();
 const initializedIndexes = new Set();
+const unindexedChildren = new Map();
 const metaChangedListeners = new Set();
 const registryIo = { fullDirectoryReads: 0, indexDirectoryReads: 0, metadataFileReads: 0, indexRevisionChecks: 0 };
 export function getRegistryIoMetrics() {
@@ -919,6 +920,7 @@ export function onMetaChanged(listener) {
     return () => metaChangedListeners.delete(listener);
 }
 export function notifyRunRemoved(id, meta = metaCache.get(id)) {
+    unindexedChildren.delete(id);
     metaCache.delete(id);
     for (const listener of metaChangedListeners) {
         try {
@@ -1214,6 +1216,15 @@ export function listMetasForParent(parentPid) {
     ensureIndex(directory, (meta) => meta.spawnPid === parentPid);
     return readIndexedMetas(directory).filter((meta) => meta.spawnPid === parentPid);
 }
+export function shutdownChildIds() {
+    const root = baseDir();
+    const ids = new Set(readIndexIds(join(root, "by-parent-active", String(process.pid))));
+    for (const [id, directory] of unindexedChildren) {
+        if (directory === root)
+            ids.add(id);
+    }
+    return ids;
+}
 export function listActiveMetasForParent(parentPid) {
     const directory = join(baseDir(), "by-parent-active", String(parentPid));
     ensureActiveParentIndex(directory, parentPid);
@@ -1239,13 +1250,21 @@ function readIndexedMetas(directory) {
 }
 function indexMeta(meta) {
     try {
-        writeIndexEntry(join(baseDir(), "by-parent", String(meta.spawnPid)), meta.id);
-        const activeDirectory = join(baseDir(), "by-parent-active", String(meta.spawnPid));
+        const root = baseDir();
+        if (meta.spawnPid === process.pid && isActiveStatus(meta.status) && !meta.management) {
+            unindexedChildren.set(meta.id, root);
+        }
+        else {
+            unindexedChildren.delete(meta.id);
+        }
+        writeIndexEntry(join(root, "by-parent", String(meta.spawnPid)), meta.id);
+        const activeDirectory = join(root, "by-parent-active", String(meta.spawnPid));
         if (isActiveStatus(meta.status))
             writeIndexEntry(activeDirectory, meta.id);
         else
             removeIndexEntry(activeDirectory, meta.id);
-        writeIndexEntry(join(baseDir(), "by-origin", originKey(originOf(meta))), meta.id);
+        unindexedChildren.delete(meta.id);
+        writeIndexEntry(join(root, "by-origin", originKey(originOf(meta))), meta.id);
     }
     catch {
     }

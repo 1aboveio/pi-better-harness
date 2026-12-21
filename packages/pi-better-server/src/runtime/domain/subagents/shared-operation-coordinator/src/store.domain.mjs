@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/store.ts. Do not edit directly.
 import { expireWaits, overdueOperations } from "./expiry.domain.mjs";
 import { setUpgradeFence } from "./upgrade.domain.mjs";
-import { parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from "./background-parent-callbacks.domain.mjs";
+import { ensureSharedCallbackClaims, parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from "./background-parent-callbacks.domain.mjs";
 import { BackgroundRequests, ensureBackgroundRequestIndex } from "./background-requests.domain.mjs";
 import { installBackgroundRetentionFence, previewBackgroundHistory, removeBackgroundHistory, reserveBackgroundHistory } from "./background-retention.domain.mjs";
 import { backgroundRetentionEnabled, enableBackgroundRetention } from "./background-retention-transition.domain.mjs";
@@ -45,7 +45,8 @@ function sharedBackgroundStartupStamp(ctx) {
         getRows(ctx, "SELECT key,value FROM schema_meta WHERE key<>? ORDER BY key", SHARED_BACKGROUND_STARTUP)]);
 }
 function sharedBackgroundStartupCurrent(ctx) {
-    const recorded = getRow(ctx, "SELECT value FROM schema_meta WHERE key=?", SHARED_BACKGROUND_STARTUP)?.value;
+    const recorded = getRow(ctx, `SELECT value FROM schema_meta WHERE key=?
+        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_callback_claims')`, SHARED_BACKGROUND_STARTUP)?.value;
     return typeof recorded === "string" && recorded === sharedBackgroundStartupStamp(ctx);
 }
 export function openStore(options) {
@@ -147,6 +148,7 @@ export function openStore(options) {
                 }
                 if (options.sharedBackground) {
                     ensureBackgroundRequestIndex(ctx);
+                    ensureSharedCallbackClaims(ctx);
                     run(ctx, "INSERT OR REPLACE INTO schema_meta(key,value) VALUES (?,?)", SHARED_BACKGROUND_STARTUP, sharedBackgroundStartupStamp(ctx));
                 }
                 if (!options.sharedBackground && schema === SCHEMA_VERSION)
