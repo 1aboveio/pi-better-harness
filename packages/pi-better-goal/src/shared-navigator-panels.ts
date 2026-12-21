@@ -21,8 +21,9 @@ type PointerHost = NavigatorPointerHost & {
 export function createNavigatorPointer(tui: NavigatorPointerHost, onExit?: () => void) {
   const host = tui as PointerHost;
   function write(shape?: PointerShape) {
-    // OSC 22 names the horizontal resize cursor ew-resize. An empty name resets it.
-    host.terminal?.write?.("\x1b]22;" + (shape === "col-resize" ? "ew-resize" : shape ?? "") + "\x1b\\");
+    // Ghostty before 1.4 ignores an empty OSC 22. Its mouse-tracking default is the arrow.
+    const name = shape === "col-resize" ? "ew-resize" : shape ?? (process.env.TERM_PROGRAM === "ghostty" ? "default" : "");
+    host.terminal?.write?.(`\x1b]22;${name}\x1b\\`);
   }
   function leave() {
     update();

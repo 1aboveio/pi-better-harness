@@ -17,7 +17,13 @@ test('tree keeps agents as peers, attaches tasks once and retains children with 
   assert.match(result[4].ownerGroupLabel!,/finished/);
 });
 
-test('view persists, switches mounted TUI immediately and renders at narrow and wide widths', () => {
+test('view persists, switches mounted TUI immediately and renders at narrow and wide widths', t => {
+  const program = process.env.TERM_PROGRAM;
+  process.env.TERM_PROGRAM = 'kitty';
+  t.after(() => {
+    if (program === undefined) delete process.env.TERM_PROGRAM;
+    else process.env.TERM_PROGRAM = program;
+  });
   const root=mkdtempSync(join(tmpdir(),'navigator-view-')), prior=process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR=root;
   let widget:any, editor:any;
