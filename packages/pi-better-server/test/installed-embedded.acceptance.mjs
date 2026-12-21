@@ -1269,33 +1269,37 @@ async function runObservationBudget(coordinatorPath) {
   // The full foreground matrix runs only in the hosted Linux lane. On a
   // developer machine the exact same path runs with one unrelated session.
   const sizes = process.env.GITHUB_ACTIONS === "true" ? [1, 16]
-    : process.env.PI_TEST_OBSERVATION_TWO_PEERS === "1" ? [1, 2] : [1];
+    : process.env.PI_TEST_OBSERVATION_SAME_PEERS === "1" ? [1, 1]
+      : process.env.PI_TEST_OBSERVATION_TWO_PEERS === "1" ? [1, 2] : [1];
   const probe = fileURLToPath(new URL("./support/installed-observation-window.ts", import.meta.url));
   const preload = new URL("./support/installed-observation-trace.mjs", import.meta.url).href;
   const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
   const samples = report.observationBudget = [];
   let baseline;
-  for (const count of sizes) {
-    report.stage = `observation-budget-${count}`;
+  for (const [trial, count] of sizes.entries()) {
+    const caseId = sizes.indexOf(count) === trial ? String(count) : `${count}-repeat`;
+    report.stage = `observation-budget-${caseId}`;
     const socket = `pi-observation-${randomUUID().slice(0, 8)}`;
     const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8", cwd, env });
     const windows = [];
-    const marker = join(root, `budget-${count}.executions`);
-    const label = `budget-result-${count}`;
-    const origin = foreground(`budget-origin-${count}`);
+    const marker = join(root, `budget-${caseId}.executions`);
+    const label = `budget-result-${caseId}`;
+    const origin = foreground(`budget-origin-${caseId}`);
     const launched = await origin.tool("bg_task_spawn", { name: label, shell: false, callback: false, timeout_seconds: 180,
-      argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');
-        const t=setInterval(()=>{if(fs.existsSync(process.argv[1]+'.release')){clearInterval(t);console.log('verified budget result')}},25)`, marker] });
+      argv: [process.execPath, "-e", `const fs=require('node:fs');const path=process.argv[1];
+        const start=setInterval(()=>{if(fs.existsSync(path+'.start')){
+          clearInterval(start);console.log('verified budget result');fs.appendFileSync(path,'started\\n');
+          const finish=setInterval(()=>{if(fs.existsSync(path+'.release'))clearInterval(finish)},25);
+        }},25);`, marker] });
     assert.equal(launched.isError, false, JSON.stringify(launched));
     const { id, operationId } = launched.result.details;
     const session = (await origin.rpc("get_state")).sessionFile;
-    await until("budget command running", () => existsSync(marker));
     await close(origin);
     const launchWindow = (index) => {
       const name = `window-${index}`;
-      const directory = join(root, `observation-budget-${count}-${index}`);
+      const directory = join(root, `observation-budget-${caseId}-${index}`);
       mkdirSync(directory, { mode: 0o700 });
-      const privateEnv = { ...env, TERM: "xterm-256color", PI_TEST_OBSERVATION_TRACE: directory, NODE_OPTIONS: `--import=${preload}` };
+      const privateEnv = { ...env, TERM: "xterm-256color", PI_TEST_OBSERVATION_TRACE: directory, PI_TEST_OBSERVATION_BUDGET: "1", NODE_OPTIONS: `--import=${preload}` };
       const command = ["env", "-i", ...Object.entries(privateEnv).filter(([, value]) => value !== undefined).map(([key,value]) => `${key}=${value}`),
         pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", probe, ...(index === 0 ? ["--session", session] : [])].map(quote).join(" ");
       tmux("new-session", "-d", "-s", name, "-x", "130", "-y", "55", "-c", cwd, command);
@@ -1322,6 +1326,7 @@ async function runObservationBudget(coordinatorPath) {
       tmux("send-keys", "-t", windows[0].name, "-l", text);
       tmux("send-keys", "-t", windows[0].name, "Enter");
     };
+    const traceRows = window => readFileSync(join(window.directory, "trace.jsonl"), "utf8").split("\n").slice(0, -1).map(JSON.parse);
     const readings = async (stage, participants = windows) => {
       for (const window of participants) writeFileSync(join(window.directory, "sample"), stage);
       return Promise.all(participants.map(window => until(`${window.name} ${stage}`, () => {
@@ -1333,13 +1338,18 @@ async function runObservationBudget(coordinatorPath) {
         assert.equal(value.snapshot.status, "ready");
         assert.equal(value.sessionId, window.ready.sessionId);
         assert.equal(value.pid, window.ready.pid);
-        const trace = readFileSync(join(window.directory, "trace.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse);
+        const trace = traceRows(window).filter(row => row.at <= value.at);
         const events = Object.fromEntries(["grant-page", "subagent-page", "owner-read", "shared-process-probe", "lease-read", "process-launch"].map(name => [name, trace.filter(row => row.event === name).length]));
         events.sharedLaunches = trace.filter(row => row.event === "process-launch" && row.shared).length;
         const wake = join(dirname(coordinatorPath), `subagent-${createHash("sha256").update(JSON.stringify([cwd, value.sessionId])).digest("hex")}.wake`);
         const stat = statSync(wake, { bigint: true });
         return { ...value, events, wake: { ino: String(stat.ino), mtime: String(stat.mtimeNs), ctime: String(stat.ctimeNs) } };
       }, 15000)));
+    };
+    const lease = () => {
+      const db = new DatabaseSync(coordinatorPath, { readOnly: true });
+      try { return db.prepare("SELECT host_id,token,updated_at FROM discovery_claims WHERE scope='embedded-shared-observation-v1'").get(); }
+      finally { db.close(); }
     };
     const delta = (before, after) => ({ ...Object.fromEntries(Object.keys(after.events).map(key => [key, after.events[key] - before.events[key]])),
       exactOperationQueries: after.metrics.background.exactOperationQueries - before.metrics.background.exactOperationQueries,
@@ -1352,16 +1362,35 @@ async function runObservationBudget(coordinatorPath) {
         await Promise.all(Array.from({ length: Math.min(4, count + 1 - index) }, (_, offset) => ready(launchWindow(index + offset))));
       }
       assert.equal(new Set(windows.map(window => window.ready.sessionId)).size, count + 1);
+      const readyLease = await until("target owns observation lease", () => {
+        const row = lease();
+        return row?.host_id === windows[0].ready.instanceId && row;
+      });
+      writeFileSync(marker + ".start", "");
+      await until("subscribed payload started", () => existsSync(marker));
       await until("target Navigator running result", () => screen().split("\n").some(line => line.includes(label) && /running/.test(line)));
+      // Cross the same completed live-grant turn before taking the baseline.
+      // Renewal alone occurs before the batch probes the still-running runner.
+      const started = performance.timeOrigin + performance.now();
+      const liveTurn = await until("running grant observation turn completed", () => {
+        const rows = traceRows(windows[0]).filter(row => row.at > started);
+        const scanned = rows.findIndex(row => row.event === "grant-page");
+        return scanned >= 0 && rows.slice(scanned + 1).find(row => row.event === "observation-commit");
+      });
+      const repairTurns = after => traceRows(windows[0]).filter(row => row.event === "read-repair-turn" && row.at > after);
+      const beforeRepair = await until("receiver running inventory turn", () => repairTurns(liveTurn.at)[0]);
       const before = await readings("before");
       assert.equal(before[0].snapshot.rows.find(row => row.meta.id === id)?.meta.status, "running");
+      const releaseLease = lease();
+      assert.equal(releaseLease.host_id, readyLease.host_id);
+      const releasedAt = performance.timeOrigin + performance.now();
       writeFileSync(marker + ".release", "");
       await until("target Navigator visible terminal result", () => {
         const pane = screen();
         writeFileSync(join(windows[0].directory, "terminal-screen.log"), pane);
         return pane.split("\n").some(line => line.includes(label) && /completed|succeeded/.test(line));
       });
-      writeFileSync(join(root, `observation-budget-${count}-screen.log`), screen());
+      writeFileSync(join(root, `observation-budget-${caseId}-screen.log`), screen());
       const db = new DatabaseSync(coordinatorPath, { readOnly: true });
       try {
         const terminal = await until("shared observation committed the released result", () => {
@@ -1370,10 +1399,9 @@ async function runObservationBudget(coordinatorPath) {
         });
         assert.equal(terminal.terminal_outcome, "succeeded");
       } finally { db.close(); }
-      // Read workers reconcile on their own bounded cadence. Measure after
-      // each has had a chance to receive the committed change, including the
-      // unrelated scopes which must stay visually unchanged.
-      await delay(1200);
+      // Include two real repair rounds in every change window. This keeps
+      // regular inventory work in the total while fixing its exposure.
+      await until("two receiver repair turns after baseline", () => repairTurns(before[0].at)[1]);
       const changed = await readings("changed");
       const result = changed[0].snapshot.rows.find(row => row.meta.id === id);
       assert.equal(result?.meta.status, "succeeded");
@@ -1387,10 +1415,20 @@ async function runObservationBudget(coordinatorPath) {
       const work = changed.map((sample, index) => delta(before[index], sample));
       const idleWork = idle.map((sample, index) => delta(changed[index], sample));
       const sum = rows => Object.fromEntries(Object.keys(rows[0]).map(key => [key, rows.reduce((total, row) => total + row[key], 0)]));
-      const evidence = { unrelated: count, operationId, id, work, totals: sum(work), idle: idleWork,
+      const targetChanges = readFileSync(join(windows[0].directory, "client-changes.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse)
+        .filter(row => row.at > before[0].at && row.at <= changed[0].at)
+        .map(row => ({ at: row.at, ...row.rows.find(task => task.id === id) }));
+      const terminalWrite = traceRows(windows[0]).find(row => row.event === "terminal-write" && row.operation.includes(operationId));
+      const evidence = { caseId, unrelated: count, operationId, id, work, totals: sum(work), idle: idleWork,
+        timing: { liveTurn, beforeRepair, repairTurns: repairTurns(before[0].at).filter(row => row.at <= changed[0].at), releaseLease, releasedAt, terminalWrite, targetChanges,
+          before: before.map(sample => sample.at), changed: changed.map(sample => sample.at), idle: idle.map(sample => sample.at) },
         idleTotals: sum(idleWork), target: result.meta.status, wakeMarkers: before.map((sample, index) => ({ sessionId: sample.sessionId, before: sample.wake, changed: changed[index].wake, idle: idle[index].wake })) };
       samples.push(evidence);
       saveReport();
+      assert.equal(evidence.timing.repairTurns.length, 2);
+      assert.deepEqual(targetChanges.map(row => [row.status, row.revision]), [["succeeded", 0], ["succeeded", 1]],
+        "measure the passive runner result and the committed revision in both cases");
+      assert.ok(releasedAt < targetChanges[0].at && targetChanges[0].at < terminalWrite?.at && terminalWrite.at < targetChanges[1].at);
       for (let index = 1; index <= count; index++) {
         assert.deepEqual(changed[index].wake, before[index].wake);
         assert.deepEqual(idle[index].wake, before[index].wake);
@@ -1406,7 +1444,7 @@ async function runObservationBudget(coordinatorPath) {
       }
       assert.equal(evidence.totals.upgradeChecks, 0);
       assert.equal(readFileSync(marker, "utf8"), "started\n");
-      if (count === 1) {
+      if (trial === 0) {
         const [target, foreign] = windows;
         const toolResult = async (action, name, params) => {
           const key = `observation-remount-${action}`;
@@ -1469,6 +1507,7 @@ async function runObservationBudget(coordinatorPath) {
         assert.deepEqual(growth, [], "Shared task work increased with unrelated foregrounds");
       } else baseline = evidence;
     } finally {
+      writeFileSync(marker + ".start", "");
       writeFileSync(marker + ".release", "");
       try { tmux("kill-server"); } catch { /* Private server may have exited. */ }
     }

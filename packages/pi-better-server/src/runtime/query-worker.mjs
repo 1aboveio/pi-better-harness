@@ -174,7 +174,7 @@ function session(id) {
 
 parentPort.on("message", async message => {
   if (message.type === "inbox-diagnostics") {
-    try { parentPort.postMessage({ type: "inbox-diagnostics", sample: model.inboxDiagnostics }); }
+    try { parentPort.postMessage({ type: "inbox-diagnostics", sample: model.inboxDiagnostics, background: model.backgroundCounters }); }
     catch (error) { parentPort.postMessage({ type: "inbox-diagnostics", error: String(error).slice(0, 512) }); }
     return;
   }

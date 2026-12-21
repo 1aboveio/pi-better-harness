@@ -264,7 +264,8 @@ try {
     PI_TEST_LIVE_EMBEDDED_ACTIVE: process.env.PI_TEST_LIVE_EMBEDDED_ACTIVE,
     PI_TEST_LIVE_EMBEDDED_SSH: process.env.PI_TEST_LIVE_EMBEDDED_SSH,
     ...(mode === "observation-budget" && { GITHUB_ACTIONS: process.env.GITHUB_ACTIONS,
-      PI_TEST_OBSERVATION_TWO_PEERS: process.env.PI_TEST_OBSERVATION_TWO_PEERS }) };
+      PI_TEST_OBSERVATION_TWO_PEERS: process.env.PI_TEST_OBSERVATION_TWO_PEERS,
+      PI_TEST_OBSERVATION_SAME_PEERS: process.env.PI_TEST_OBSERVATION_SAME_PEERS }) };
   async function install(directory, initial) {
     const npm = join(directory, "npm");
     mkdirSync(npm, { mode: 0o700 });

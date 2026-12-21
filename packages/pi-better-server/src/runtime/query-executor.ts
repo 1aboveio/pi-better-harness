@@ -389,6 +389,7 @@ export class WorkQueryExecutor {
     }
     if (message.type === "inbox-diagnostics") {
       if (message.sample) this.inboxSample = message.sample;
+      if (message.background) this.workerMetrics = { ...this.workerMetrics, background: message.background };
       this.inboxRequest?.finish(Boolean(message.sample), message.error);
       this.inboxRequest = undefined;
       return;

@@ -59,7 +59,11 @@ export default function (pi: ExtensionAPI) {
           client = profile().connectEmbeddedObservation();
           await client.ready;
           await client.subscribe({ background: true, cwd: ctx.cwd, sessionId, processId: process.pid });
-          client.onChange(() => { notifications++; });
+          client.onChange(() => {
+            notifications++;
+            appendFileSync(join(directory, "client-changes.jsonl"), JSON.stringify({ at: performance.timeOrigin + performance.now(),
+              rows: client.snapshot?.rows.map(({ meta }: any) => ({ id: meta.id, status: meta.status, revision: meta.terminalRevision })) }) + "\n");
+          });
           publish("ready.json", { pid: process.pid, sessionId, instanceId: host.instanceId });
         }
         const request = join(directory, "sample");
@@ -67,7 +71,7 @@ export default function (pi: ExtensionAPI) {
         const next = readFileSync(request, "utf8");
         if (next === sequence) return;
         const metrics = await host.client.request("runtime_get_metrics");
-        publish(`sample-${next}.json`, { pid: process.pid, sessionId, notifications, redraws,
+        publish(`sample-${next}.json`, { at: performance.timeOrigin + performance.now(), pid: process.pid, sessionId, notifications, redraws,
           renderHookActive: typeof wrapped === "function" && state.mainListRequestRender === wrapped,
           renderMounts, mounted: state.mainListWidgetInstalled === true,
           observesMutations: Object.hasOwn(ctx.sessionManager, "appendCustomEntry"),
