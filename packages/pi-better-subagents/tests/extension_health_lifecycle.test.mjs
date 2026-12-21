@@ -76,7 +76,8 @@ const { sdkRecipient } = await import("./sdk-recipient-fixture.mjs");
 const recipients = [];
 const { default: betterSubagents, setIdentityProbeForTests, isHealthTickerActive } = await import("../index.ts");
 const { getCallbackBatcher } = await import("../shared-callback-batcher.ts");
-const { readMeta, writeMeta, nextRunId, runDir, baseDir, recordTaskRuntimeProvenance, removeRunDirectory, taskRuntimeProvenancePath,
+const { sharedSubagentStorage } = await import("../session-store.ts");
+const { getRegistryIoMetrics, resetRegistryIoMetrics, readMeta, writeMeta, nextRunId, runDir, baseDir, recordTaskRuntimeProvenance, removeRunDirectory, taskRuntimeProvenancePath,
     discardFailedLaunch, sessionsDir, taskWorkspaceDir, processStartToken } = await import("../registry.ts");
 const { realProcessProbe, OLD_METADATA_LOST_CONFIRM_TICKS } = await import("../health.ts");
 const { killProcessTree } = await import("../spawn.ts");
@@ -696,6 +697,37 @@ describe("AC1 — subagent_spawn persists process identity into meta.json", () =
 });
 
 describe("session_shutdown child ownership (#625)", () => {
+    for (const [foreign, scenario] of [[1, "active"], [16, "active"], [16, "empty"], [16, "index failure"]]) {
+        it(`exits without rebuilding the registry with ${foreign} unrelated sessions (${scenario})`, async () => {
+            const root = mkdtempSync(join(tmpdir(), "shutdown-"));
+            try {
+                await sharedSubagentStorage.run(root, async () => {
+                    const handlers = new Map();
+                    betterSubagents({ registerTool() {}, on(name, handler) { handlers.set(name, handler); } });
+                    const cwd = tmpdir();
+                    const owned = nextRunId();
+                    if (scenario === "index failure") {
+                        mkdirSync(baseDir(), { recursive: true });
+                        writeFileSync(join(baseDir(), "by-parent-active"), "blocked");
+                    }
+                    for (let i = scenario === "empty" ? 1 : 0; i <= foreign; i++) {
+                        const id = i === 0 ? owned : nextRunId();
+                        writeMeta({ id, status: "running", pid: DEAD_PID, spawnPid: process.pid + i, cwd,
+                            callbackOrigin: { cwd, sessionId: `owner-${i}` }, promptPreview: id, startedAt: Date.now(),
+                            logPath: join(runDir(id), "output.log"), sessionId: id });
+                    }
+                    resetRegistryIoMetrics();
+                    await handlers.get("session_shutdown")({ reason: "reload" }, { cwd, hasUI: false,
+                        sessionManager: { getSessionId: () => "owner-0" }, ui: { setWidget() {}, notify() {} } });
+                    const io = getRegistryIoMetrics();
+                    if (scenario !== "empty") assert.equal(readMeta(owned).supervisionInterruptedReason, "reload");
+                    assert.equal(io.fullDirectoryReads, 0);
+                    assert.equal(io.metadataFileReads, scenario === "empty" ? 0 : 1);
+                    assert.equal(existsSync(join(baseDir(), "by-parent-active", String(process.pid), ".initialized")), false);
+                });
+            } finally { rmSync(root, { recursive: true, force: true }); }
+        });
+    }
     it("records interruption for a foreground-owned active child only in the exiting session", async () => {
         const handlers = new Map();
         betterSubagents({ registerTool() {}, on(name, handler) { handlers.set(name, handler); } });

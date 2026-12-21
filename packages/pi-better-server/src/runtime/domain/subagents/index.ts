@@ -124,6 +124,7 @@ import {
     readMeta,
     listMetas,
     listActiveMetasForParent,
+    shutdownChildIds,
     listMetasForOrigin,
     listMetasForParent,
     onMetaChanged,
@@ -480,26 +481,21 @@ function interruptCurrentSessionSubagents(reason: string, ctx: ExtensionContext)
     const origin = callbackOriginFromContext(ctx);
     const now = Date.now();
     const interrupted: RunMeta[] = [];
-    for (const summary of listActiveMetasForParent(process.pid)) {
-        if (summary.management) continue;
-        if (!ownedByThisParent(summary)) continue;
-        if (summary.status !== "running" && summary.status !== "orphaned") continue;
-        if (!belongsToOrigin(summary, origin)) continue;
-        // Corrupt or synthetic metadata must never point the interruption record
-        // (or any later signal) at the foreground Pi process itself.
-        if (hasSelfProcessIdentity(summary)) continue;
+    for (const id of shutdownChildIds()) {
         try {
-            // Re-read under the id: a run may have finished while shutdown ran.
-            const meta = readMeta(summary.id);
+            // The index only supplies candidates. Check fresh ownership and status.
+            const meta = readMeta(id);
             if (!meta || (meta.status !== "running" && meta.status !== "orphaned")) continue;
+            if (meta.id !== id || meta.management || !ownedByThisParent(meta)) continue;
+            if (!belongsToOrigin(meta, origin) || hasSelfProcessIdentity(meta)) continue;
             meta.supervisionInterruptedAt = now;
             meta.supervisionInterruptedReason = reason;
             writeMeta(meta);
             interrupted.push(meta);
         } catch { /* a failed marker must never kill or block the child */ }
-        spendCache.delete(summary.id);
-        healthLogCache.delete(summary.id);
-        resetChildEventLogCursor(summary.id);
+        spendCache.delete(id);
+        healthLogCache.delete(id);
+        resetChildEventLogCursor(id);
     }
     return interrupted;
 }

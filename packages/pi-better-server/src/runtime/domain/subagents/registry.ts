@@ -1218,6 +1218,8 @@ export function setMetaWriteBarrierForTests(barrier: (() => void) | undefined): 
 // cross-process index changes before any cached IDs are reused.
 const indexIdsCache = new Map<string, { ids: Set<string>; signature: string }>();
 const initializedIndexes = new Set<string>();
+// Keep failed foreground index writes discoverable without a shutdown sweep.
+const unindexedChildren = new Map<string, string>();
 const metaChangedListeners = new Set<(meta?: RunMeta) => void>();
 const registryIo = { fullDirectoryReads: 0, indexDirectoryReads: 0, metadataFileReads: 0, indexRevisionChecks: 0 };
 
@@ -1349,6 +1351,7 @@ export function onMetaChanged(listener: (meta?: RunMeta) => void): () => void {
 
 /** Drop volatile state in the process observing a committed cleanup. */
 export function notifyRunRemoved(id: string, meta = metaCache.get(id)): void {
+    unindexedChildren.delete(id);
     metaCache.delete(id);
     for (const listener of metaChangedListeners) {
         try { listener(meta); } catch { /* best effort */ }
@@ -1750,6 +1753,16 @@ export function listMetasForParent(parentPid: number): RunMeta[] {
     return readIndexedMetas(directory).filter((meta) => meta.spawnPid === parentPid);
 }
 
+/** Shutdown must not migrate old registries or mark a partial index complete. */
+export function shutdownChildIds(): Set<string> {
+    const root = baseDir();
+    const ids = new Set(readIndexIds(join(root, "by-parent-active", String(process.pid))));
+    for (const [id, directory] of unindexedChildren) {
+        if (directory === root) ids.add(id);
+    }
+    return ids;
+}
+
 export function listActiveMetasForParent(parentPid: number): RunMeta[] {
     const directory = join(baseDir(), "by-parent-active", String(parentPid));
     ensureActiveParentIndex(directory, parentPid);
@@ -1778,11 +1791,18 @@ function readIndexedMetas(directory: string): RunMeta[] {
 
 function indexMeta(meta: RunMeta): void {
     try {
-        writeIndexEntry(join(baseDir(), "by-parent", String(meta.spawnPid)), meta.id);
-        const activeDirectory = join(baseDir(), "by-parent-active", String(meta.spawnPid));
+        const root = baseDir();
+        if (meta.spawnPid === process.pid && isActiveStatus(meta.status) && !meta.management) {
+            unindexedChildren.set(meta.id, root);
+        } else {
+            unindexedChildren.delete(meta.id);
+        }
+        writeIndexEntry(join(root, "by-parent", String(meta.spawnPid)), meta.id);
+        const activeDirectory = join(root, "by-parent-active", String(meta.spawnPid));
         if (isActiveStatus(meta.status)) writeIndexEntry(activeDirectory, meta.id);
         else removeIndexEntry(activeDirectory, meta.id);
-        writeIndexEntry(join(baseDir(), "by-origin", originKey(originOf(meta))), meta.id);
+        unindexedChildren.delete(meta.id);
+        writeIndexEntry(join(root, "by-origin", originKey(originOf(meta))), meta.id);
     } catch {
         // Indexes are accelerators; meta.json remains authoritative.
     }
