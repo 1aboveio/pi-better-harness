@@ -849,10 +849,18 @@ export class BackgroundObservation {
   workspaceIssue(scope: WorkScope, published: boolean) {
     return this.ready && scope.cwd ? this.legacyScope(scope, !published).workspaceIssue : undefined;
   }
+  private invalidateDormantScope(entry: BackgroundScope | undefined) {
+    if (!entry || entry.references) return;
+    // Journal entries may have been consumed while this owner had no demand.
+    // Refill its bounded lists in the first refresh, even at the same revision.
+    entry.pendingRevision = undefined;
+    entry.recentRevision = undefined;
+  }
   retain(scope: WorkScope) {
     if (!this.ready) this.enabled = true;
     const entry = this.legacyScope(scope);
     const demandChanged = this.scoped && (!entry.references || scope.backgroundAll && !this.allSubscriptions || scope.backgroundHistory && !this.historySubscriptions);
+    if (this.scoped) this.invalidateDormantScope(entry);
     entry.references++;
     if (scope.backgroundAll) this.allSubscriptions++;
     if (scope.backgroundHistory) this.historySubscriptions++;
@@ -884,6 +892,7 @@ export class BackgroundObservation {
   }
   withRead<T>(scope: WorkScope, read: () => T): T {
     if (this.reading || (scope.id && !scope.backgroundHistory) || this.hasRetainedRead(scope)) return read();
+    this.invalidateDormantScope(this.legacy.get(JSON.stringify([scope.cwd, scope.sessionId])));
     this.reading = scope;
     this.scopeDirty = true;
     try { return read(); }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
@@ -154,6 +154,53 @@ for (const mode of ["global", "history", "one-shot"] as const) test(`scoped Back
     await model.close(); store.close(); rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const workspace of ["canonical", "alias"] as const) for (const returnsBy of ["read", "subscribe"] as const) {
+  for (const keepLocal of [false, true]) test(`returning Background ${returnsBy} refreshes pending callbacks (${workspace}, ${keepLocal ? "local subscription" : "no subscription"})`, async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "background-pending-resume-")));
+    const alias = join(root, "alias");
+    const path = join(root, "shared.sqlite");
+    const store = openStore({ path, now: () => Date.now() - 60000 });
+    const model = new WorkReadModel(root, "local", { coordinatorPath: path, processLocalIndexes: true,
+      baseDir: join(root, "runs"), durableDir: join(root, "archive"), supervisorDirectory: join(root, "supervisor"), intervalMs: 60000 });
+    const local = { background: true, cwd: root, sessionId: "local" };
+    const returning = { ...local, cwd: workspace === "alias" ? alias : root, sessionId: "returning" };
+    const owner = { kind: "parent-session" as const, workspace: root, sessionId: returning.sessionId };
+    const finish = (n: number) => {
+      const taskId = `bgs_${String(n).padStart(20, "0")}`;
+      store.registerOperation({ operationId: taskId, taskId, launchToken: taskId, owner, observer: { kind: "local-supervisor", version: "1" } });
+      store.recordTerminalOutcome({ operationId: taskId, eventId: taskId, owner, outcome: "succeeded", evidence: [{ kind: "terminal-record", ref: taskId }] });
+      return taskId;
+    };
+    const callbackRows = () => model.snapshot(returning).rows.map(({ meta }) => [meta.id, meta.callbackPending]);
+    let releaseLocal: (() => void) | undefined;
+    let releaseReturning: (() => void) | undefined;
+    try {
+      if (workspace === "alias") symlinkSync(root, alias, "junction");
+      const acknowledged = finish(1);
+      await model.reconcile();
+      if (keepLocal) {
+        releaseLocal = model.onChange(() => {}, local);
+        assert.deepEqual(model.snapshot(local).rows, []);
+      }
+      assert.deepEqual(callbackRows(), [[acknowledged, true]]);
+      await model.reconcile();
+
+      const before = model.backgroundCounters;
+      assert.equal(store.setParentCallbackPending(acknowledged, false), true);
+      const pending = finish(2);
+      await model.reconcile();
+      const after = model.backgroundCounters;
+      for (const key of ["exactOperationQueries", "inputStats", "repairEntries"] as const) assert.equal(after[key], before[key], key);
+
+      if (returnsBy === "subscribe") releaseReturning = model.onChange(() => {}, returning);
+      assert.deepEqual(callbackRows(), [[pending, true]], "the first returning snapshot uses committed callback state");
+    } finally {
+      releaseReturning?.(); releaseLocal?.();
+      await model.close(); store.close(); rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("shared Background projection retains committed authority without deriving it from display state", async () => {
   const root = mkdtempSync(join(tmpdir(), "background-terminal-authority-"));
