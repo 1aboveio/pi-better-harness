@@ -185,7 +185,8 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
       work = new WorkQueryExecutor(root, readsEpoch ? `${instance}:embedded-reads:${readsEpoch}` : instance, { logWatchdog: log, budgetBuffer: lease.budget.buffer,
         compiledReadModel: Boolean(shared),
         publishRevisionLiveness: shared ? false : undefined,
-        modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, supervisorDirectory: shared.supervisorDirectory,
+        // Shared Subagent reads use the native branch grant path, never this executor.
+        modelOptions: shared && { coordinatorPath: shared.database, processLocalIndexes: true, backgroundOnly: true, supervisorDirectory: shared.supervisorDirectory,
           baseDir: join(root, "subagents"), durableDir: join(root, "durable") } });
       readFailure = undefined;
       return work;

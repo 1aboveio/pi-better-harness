@@ -33,7 +33,7 @@ export interface QueryExecutorOptions {
   logWatchdog?: (line: string) => void;
   budgetBuffer?: SharedArrayBuffer;
   onTerminalLogsChanged?: (ids: string[]) => Promise<void>;
-  modelOptions?: { coordinatorPath?: string; processLocalIndexes?: boolean; supervisorDirectory?: string; baseDir?: string; durableDir?: string; intervalMs?: number };
+  modelOptions?: { coordinatorPath?: string; processLocalIndexes?: boolean; backgroundOnly?: boolean; supervisorDirectory?: string; baseDir?: string; durableDir?: string; intervalMs?: number };
 }
 
 /** One root, one read worker, one admitted operation at a time. No mutation RPC. */
@@ -316,7 +316,7 @@ export class WorkQueryExecutor {
       return Promise.resolve({ json: '{"unsubscribed":true}' });
     }
     if (typeof input.type !== "string" || !["runtime_get_snapshot", "runtime_subscribe", "runtime_unsubscribe", "runtime_get_liveness", "runtime_get_upgrade_obligations"].includes(input.type)) return Promise.reject(new Error("Unsupported read operation"));
-    const command: Query["command"] = { type: input.type, sinceSeq: input.sinceSeq, instanceId: input.instanceId };
+    const command: Query["command"] & { scope?: ReturnType<typeof workScope> } = { type: input.type, sinceSeq: input.sinceSeq, instanceId: input.instanceId };
     if (command.type === "runtime_subscribe" && Number.isSafeInteger(input.subscriptionGeneration)) {
       command.subscriptionGeneration = input.subscriptionGeneration;
     }
@@ -328,6 +328,8 @@ export class WorkQueryExecutor {
       scope.statuses = scope.statuses?.length ? [...new Set(scope.statuses)].sort() : undefined;
       command.scope = scope;
     }
+    if (this.options.modelOptions?.backgroundOnly && command.type !== "runtime_unsubscribe" && !command.scope?.background)
+      return Promise.reject(new Error("Background-only reader cannot verify Subagent inventory"));
     const key = command.type === "runtime_get_snapshot" ? JSON.stringify([this.revision, command.scope]) : undefined;
     let query = key ? this.flights.get(key) : undefined;
     if (trace && key && this.active && query !== this.active) trace.blockingReadType = this.active.command.type;

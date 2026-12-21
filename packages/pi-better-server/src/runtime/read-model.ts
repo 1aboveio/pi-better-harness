@@ -202,16 +202,18 @@ export class WorkReadModel {
   readonly agentDir: string;
   private readonly coordinatorPath: string;
   private readonly processLocalIndexes: boolean;
+  private readonly backgroundOnly: boolean;
   readonly instanceId: string;
   private readonly inventoryPhase?: (phase: InventoryPhase) => void;
 
   private watch: SourceWatch;
-  constructor(agentDir: string, instanceId: string, options: { coordinatorPath?: string; processLocalIndexes?: boolean; supervisorDirectory?: string; baseDir?: string; durableDir?: string; intervalMs?: number; watch?: SourceWatch; budgetBuffer?: SharedArrayBuffer; inventoryPhase?: (phase: InventoryPhase) => void } = {}) {
+  constructor(agentDir: string, instanceId: string, options: { coordinatorPath?: string; processLocalIndexes?: boolean; backgroundOnly?: boolean; supervisorDirectory?: string; baseDir?: string; durableDir?: string; intervalMs?: number; watch?: SourceWatch; budgetBuffer?: SharedArrayBuffer; inventoryPhase?: (phase: InventoryPhase) => void } = {}) {
     this.budget = createWorkBudget(options.budgetBuffer);
     this.watch = options.watch ?? watchSource;
     this.agentDir = agentDir; this.instanceId = instanceId;
     this.coordinatorPath = options.coordinatorPath ?? join(agentDir, "operation-coordinator.sqlite");
     this.processLocalIndexes = options.processLocalIndexes === true;
+    this.backgroundOnly = options.backgroundOnly === true;
     this.inventoryPhase = options.inventoryPhase;
     const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
     this.db = new DatabaseSync(":memory:");
@@ -237,8 +239,10 @@ export class WorkReadModel {
     // Watch directory entries, not file inodes. Node's Linux recursive watcher
     // can retain a replaced file's old inode after atomic rename and miss later
     // commits. Flat archives need one watcher; raw runs use one per directory.
-    for (const path of [this.runs, this.archives, this.markers]) { this.watchRootParent(path); this.watchDirectory(path); }
-    if (process.platform === "darwin") {
+    if (!this.backgroundOnly) {
+      for (const path of [this.runs, this.archives, this.markers]) { this.watchRootParent(path); this.watchDirectory(path); }
+    }
+    if (!this.backgroundOnly && process.platform === "darwin") {
       this.discoveryTimer = setInterval(() => {
         if (!this.imported || this.discovery) return;
         this.discovery = this.discoverSources().catch(() => {
@@ -863,7 +867,15 @@ export class WorkReadModel {
         this.inventoryPhase?.("background");
         const pollLegacy = this.legacyPollOwed;
         this.legacyPollOwed = false;
-        if (this.background.refresh({ pollLegacy, checkRunning: resetRepair })) this.publish(true);
+        const refreshed = this.background.refresh({ pollLegacy, checkRunning: resetRepair });
+        if (this.backgroundOnly) {
+          const changed = this.state !== this.background.status || this.reason !== this.background.reason;
+          this.state = this.background.status;
+          this.reason = this.background.reason;
+          if (refreshed || changed) this.publish(true);
+          break;
+        }
+        if (refreshed) this.publish(true);
         if (this.rejectUnsupportedAssignmentRevision()) break;
         this.refreshAssignments();
         // Metadata repair cannot verify an incompatible coordinator. Keep its
