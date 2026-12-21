@@ -6,6 +6,24 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.83.1] - 2026-12-21
+
+- Quitting or reloading Pi avoids scanning unrelated subagent history. Background notification recovery skips unclaimed callbacks.
+- Work Navigator refreshes stop prompts when the selected task changes.
+
+## [pi-better-server@0.20.1] - 2026-12-21
+
+- Look up outstanding notification claims by recipient before checking whether a previous writer has exited. Keep the index current across upgrades.
+- Protect the shared observation lease during handoff between Embedded hosts.
+
+## [pi-better-subagents@0.49.1] - 2026-12-21
+
+- Check active children of the exiting Pi process without rebuilding the full registry. Pin Server 0.20.1.
+
+## [pi-better-background-tasks@0.27.1] - 2026-12-21
+
+- Avoid scanning fresh completions when recovering notifications after a writer exits. Pin Server 0.20.1.
+
 ## [pi-better-harness@0.83.0] - 2026-12-21
 
 - Compatible Embedded windows can switch to a verified build after a Pi package update. Runtime Doctor reports which build each window serves and whether a switch was deferred.
