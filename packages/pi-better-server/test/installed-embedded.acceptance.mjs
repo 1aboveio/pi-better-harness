@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -856,6 +856,8 @@ async function liveAcceptance() {
   const marker = join(root, "live-original.executions");
   const coordinator = join(agent, "embedded-shared-background-v1", "shared-background.sqlite");
   const db = new DatabaseSync(coordinator, { readOnly: true });
+  const observedLease = () => db.prepare("SELECT host_id,token,updated_at FROM discovery_claims WHERE scope='embedded-shared-observation-v1'").get();
+  const initialLease = active === "all" ? await until("live observation lease", observedLease) : undefined;
   const attempt = id => db.prepare(`SELECT a.data, a.outcome, i.writer FROM shared_subagent_attempts_v1 a
     JOIN shared_subagent_intents_v1 i USING(owner,key) WHERE a.id=?`).get(id);
   const executionOwner = task => {
@@ -919,17 +921,56 @@ async function liveAcceptance() {
       assert.equal(JSON.parse(attempt(run).writer).instance, instance(initial[0]));
       report.live.originalSubagent = { id: run, workerPid: originalWorker.writerPid, workerStart: originalWorker.sharedWriterStart };
       saveReport();
-    }    await fixtureHandoff(b, "hold");
+    }
+    await fixtureHandoff(b, "hold");
+    if (initialLease) {
+      const after = a.events.length;
+      await a.rpc("prompt", { message: "/fixture-observation-stage" });
+      await a.find(event => event.type === "extension_ui_request" && event.message === "Fixture observation stage armed", after);
+    }
     setStage("live-installed-update");
     writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
     await livePackageCommand("embedded-update").finish();
     installed(artifacts.next);
+    if (initialLease) {
+      const stage = await until("actual staged observation host", () => existsSync(join(root, "observation-staged.json")) && json(join(root, "observation-staged.json")));
+      assert.equal(stage.phase, "staged");
+      assert.deepEqual(stage.activity, {});
+      assert.notEqual(stage.staged, observedLease().host_id);
+      const beforeRenewal = observedLease();
+      const renewed = await until("serving lease renewed while candidate staged", () => {
+        const row = observedLease();
+        return row?.updated_at > beforeRenewal.updated_at && row;
+      });
+      assert.equal(renewed.host_id, beforeRenewal.host_id);
+      assert.equal(renewed.token, beforeRenewal.token);
+      assert.equal(db.prepare("SELECT terminal_revision FROM operations WHERE operation_id=?").get(original.operationId).terminal_revision, 0);
+      assert.equal(attempt(run).outcome, null);
+      assert.ok(existsSync(join(agent, "runtime-generations-wave0", initial[0].match(/\bretainedGeneration=(\S+)/)[1])));
+      report.live.observationStage = { stage, beforeRenewal, renewed };
+      writeFileSync(join(root, "release-observation-stage"), "");
+      saveReport();
+    }
     setStage("live-adoption");
     const [firstSwitch, deferred, restart] = await Promise.all([
       expectOutcome(a, "switched"), expectOutcome(b, "deferred"), expectOutcome(legacy, "restart-required"),
     ]);
     assert.equal(await doctor(b, artifacts.candidate), initial[1]);
     await doctor(legacy, artifacts.candidate);
+    if (initialLease) {
+      const switched = await doctor(a, artifacts.next);
+      const allowed = new Set([instance(switched), instance(initial[1]), instance(await doctor(legacy, artifacts.candidate))]);
+      const lease = await until("serving observation after switch while peer defers", () => {
+        const row = observedLease();
+        return row && allowed.has(row.host_id) && row;
+      });
+      const scheduled = JSON.parse(db.prepare("SELECT value FROM coordinator_state WHERE key='embedded-shared-observation-v1:scheduling'").get().value);
+      assert.deepEqual([...scheduled.sources].sort(), ["background", "subagents"]);
+      assert.ok(existsSync(retainedGeneration(initial[0], artifacts.candidate)));
+      assert.ok(existsSync(retainedGeneration(switched, artifacts.next)));
+      report.live.observationSwitch = { lease, scheduled, switched, deferred };
+      saveReport();
+    }
     await fixtureHandoff(b, "release");
     const adoption = [firstSwitch, await expectOutcome(b, "switched")];
     await close(legacy);
@@ -1046,6 +1087,7 @@ async function liveAcceptance() {
     })));
     saveReport();
   } finally {
+    if (initialLease) writeFileSync(join(root, "release-observation-stage"), "");
     db.close();
     try {
       if (watch) watch.close();
@@ -1057,6 +1099,417 @@ async function liveAcceptance() {
     }
     for (const file of [marker, join(root, "live-new.executions")]) {
       if (existsSync(file)) writeFileSync(`${file}.release`, "");
+    }
+  }
+}
+
+async function runObservationAcceptance(coordinatorPath) {
+  const preload = fileURLToPath(new URL("./support/installed-observation-trace.mjs", import.meta.url));
+  const traceDir = label => join(root, `observation-${label}`);
+  const start = (label, session) => {
+    const directory = traceDir(label);
+    mkdirSync(directory, { mode: 0o700 });
+    return foreground(`observation-${label}`, session, { PI_TEST_OBSERVATION_TRACE: directory,
+      PI_BG_OBSERVED_WAITS_DEBUG: "1",
+      NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+  };
+  const trace = label => readFileSync(join(traceDir(label), "trace.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+  const killHost = async host => {
+    host.expectedExit = { code: null, signal: "SIGKILL" };
+    assert.equal(host.child.kill("SIGKILL"), true);
+    assert.deepEqual(await host.exit, host.expectedExit);
+  };
+  const marker = label => join(root, `observation-${label}.executions`);
+  const sessionFile = async host => (await host.rpc("get_state")).sessionFile;
+  const entries = session => readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse);
+  const completions = (session, operationId) => entries(session).filter(entry =>
+    entry.details?.completionEventIds?.includes(`background-terminal:${operationId}`));
+  let db;
+  try {
+    report.stage = "observation-serving-builds";
+    const a = start("old");
+    const aDoctor = await doctor(a, artifacts.candidate);
+    const generationA = retainedGeneration(aDoctor, artifacts.candidate);
+    db = new DatabaseSync(coordinatorPath, { readOnly: true, timeout: 1000 });
+    const scope = "embedded-shared-observation-v1";
+    const lease = () => db.prepare("SELECT host_id,token,updated_at FROM discovery_claims WHERE scope=?").get(scope);
+    const before = await until("first installed observation lease", lease);
+    await fixtureHandoff(a, "hold");
+    const operation = id => db.prepare("SELECT terminal_revision,terminal_outcome,terminal_event_id,owner_session_id FROM operations WHERE operation_id=?").get(id);
+    const receipt = id => db.prepare("SELECT json_extract(value,'$.state') AS state FROM coordinator_state WHERE key=?").get(`shared-background-callback-v1:${id}`)?.state;
+    writeFileSync(join(root, "latest"), artifacts.next["pi-better-harness"]);
+    const update = startPi(["update", "--extensions", "--no-approve"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const updated = opened(update);
+    for (const stream of [update.stdout, update.stderr]) stream.on("data", data => appendFileSync(join(root, "observation-update.log"), data));
+    const timer = setTimeout(() => update.kill("SIGKILL"), 25000);
+    try { assert.deepEqual(await updated, { code: 0, signal: null }); }
+    finally { clearTimeout(timer); }
+    installed(artifacts.next);
+    const b = start("next");
+    const bDoctor = await doctor(b, artifacts.next);
+    const generationB = retainedGeneration(bDoctor, artifacts.next);
+    assert.notEqual(generationA, generationB);
+    const afterTools = b.events.length;
+    await b.rpc("prompt", { message: "/fixture-wait-tools" });
+    const waitTools = await b.find(event => event.type === "extension_ui_request" && event.message?.startsWith("Fixture wait tools "), afterTools);
+    assert.deepEqual(JSON.parse(waitTools.message.slice("Fixture wait tools ".length)), []);
+    report.waitRegistration = { backend: "embedded", registered: [] };
+    assert.equal(lease().host_id, before.host_id);
+    const live = await launch(b, marker("control"), true);
+    assert.equal(live.isError, false, JSON.stringify(live));
+    const liveId = live.result.details.id, liveOperation = live.result.details.operationId;
+    const bSession = await sessionFile(b);
+    await until("original control command", () => existsSync(marker("control")));
+    const claimPath = id => join(dirname(coordinatorPath), "supervisor", "tasks", id, "claim.json");
+    const originalClaim = json(claimPath(liveId));
+
+    // A third, short-lived launcher supplies real detached result evidence.
+    // Both serving builds are already attached before its owner disappears.
+    const orphan = start("launcher");
+    const completed = await launch(orphan, marker("orphan"), true);
+    assert.equal(completed.isError, false, JSON.stringify(completed));
+    const { id, operationId } = completed.result.details;
+    const originalSession = await sessionFile(orphan);
+    await until("detached command started", () => existsSync(marker("orphan")));
+    const orphanClaim = json(claimPath(id));
+    report.stage = "observation-paused-takeover";
+    writeFileSync(join(traceDir("old"), "pause-owner"), String(orphan.child.pid));
+    await killHost(orphan);
+    await until("old holder paused outside observation commit", () => existsSync(join(traceDir("old"), "paused")));
+    const paused = lease();
+    assert.equal(paused.host_id, before.host_id);
+    assert.equal(operation(operationId).terminal_revision, 0);
+    writeFileSync(marker("orphan") + ".release", "");
+    const takeover = await until("serving successor acquired expired lease", () => {
+      const current = lease();
+      return current?.host_id !== paused.host_id && Number(current?.token) > Number(paused.token) && current;
+    });
+    const terminal = await until("successor recovered original runner result", () => {
+      const row = operation(operationId);
+      return row.terminal_revision === 1 && row;
+    });
+    assert.equal(terminal.terminal_outcome, "succeeded");
+    assert.ok(terminal.terminal_event_id);
+    writeFileSync(join(traceDir("old"), "resume"), "");
+    const rejected = await until("resumed old batch read successor fence at commit", () => trace("old").find(row =>
+      row.event === "lease-read" && row.commit && row.holder === takeover.host_id && row.epoch === takeover.token));
+    assert.deepEqual(operation(operationId), terminal);
+    assert.equal(trace("old").some(row => row.event === "terminal-write" && row.operation.includes(operationId)), false);
+    assert.deepEqual(json(claimPath(id)), orphanClaim);
+    assert.equal(readFileSync(marker("orphan"), "utf8"), "started\n");
+    assert.ok(existsSync(generationA) && existsSync(generationB));
+    report.takeover = { paused, takeover, rejected, terminal, id, operationId, generationA, generationB, orphanClaim };
+    saveReport();
+
+    report.stage = "observation-original-control";
+    const denied = await a.tool("bg_task_stop", { id: liveId });
+    assert.equal(denied.isError, true, JSON.stringify(denied));
+    assert.match(denied.result.content[0].text, /not_accepted: task belongs to another branch\b/);
+    assert.equal(operation(liveOperation).terminal_revision, 0);
+    const cancelled = await b.tool("bg_task_stop", { id: liveId });
+    assert.equal(cancelled.isError, false, JSON.stringify(cancelled));
+    await until("original owner cancellation receipt", () => receipt(liveOperation) === "delivered");
+    assert.equal(operation(liveOperation).terminal_outcome, "cancelled");
+    assert.equal(operation(liveOperation).terminal_revision, 1);
+    assert.deepEqual(json(claimPath(liveId)), originalClaim);
+    assert.equal(readFileSync(marker("control"), "utf8"), "started\n");
+    assert.equal(completions(bSession, liveOperation).length, 1);
+    report.control = { denied: denied.result.content[0].text, operation: operation(liveOperation), claim: originalClaim,
+      completionIds: completions(bSession, liveOperation).map(entry => entry.id) };
+    saveReport();
+
+    report.stage = "observation-recipient-interruption";
+    writeFileSync(join(traceDir("next"), "crash-receipt"), `shared-background-callback-v1:${operationId}`);
+    b.expectedExit = { code: null, signal: "SIGKILL" };
+    // The receipt hook kills B inside its real receipt transaction, after the
+    // normal callback frontend has offered the completion to Pi.
+    b.child.stdin.write(JSON.stringify({ type: "switch_session", id: "observation-recipient", sessionPath: originalSession }) + "\n");
+    await until("recipient interrupted before receipt", () => existsSync(join(traceDir("next"), "trace.jsonl")) &&
+      trace("next").some(row => row.event === "before-receipt"));
+    assert.deepEqual(await b.exit, b.expectedExit);
+    assert.equal(receipt(operationId), "handoff-unknown");
+    const accepted = completions(originalSession, operationId);
+    const completionId = `background-terminal:${operationId}`;
+    const interruptedTrace = trace("next");
+    const receiptIndex = interruptedTrace.findIndex(row => row.event === "before-receipt" && row.id === `shared-background-callback-v1:${operationId}`);
+    assert.ok(receiptIndex >= 0);
+    const matchesCompletion = row => row.event === "frontend-delivery" && row.receiptId === completionId
+      && row.taskId === id && row.sessionId === terminal.owner_session_id && row.pid === b.child.pid;
+    const queueIndex = interruptedTrace.findIndex(row => matchesCompletion(row) && row.stage === "queue" && row.recipientActive === true);
+    const acceptedIndex = interruptedTrace.findIndex(row => matchesCompletion(row) && row.stage === "handoff" && row.delivered === true);
+    assert.ok(queueIndex >= 0 && acceptedIndex > queueIndex && receiptIndex > acceptedIndex,
+      "native recipient must accept the named completion before the interrupted SQLite receipt");
+    // Pi can accept the queued message before starting its completion turn.
+    // The receipt is interrupted even if the transcript append has yet to run.
+    assert.ok(accepted.length <= 1);
+    assert.equal((await a.rpc("switch_session", { sessionPath: originalSession })).cancelled, false);
+    await until("same identity receipted after crash", () => receipt(operationId) === "delivered");
+    const recovered = await until("recovered completion entry", () => {
+      const entries = completions(originalSession, operationId);
+      return entries.length && entries;
+    });
+    assert.equal(recovered.length, 1);
+    if (accepted.length) assert.equal(recovered[0].id, accepted[0].id);
+    assert.deepEqual(operation(operationId), terminal);
+    const visible = await a.tool("bg_task_status", { id, verbose: true });
+    assert.equal(visible.isError, false, JSON.stringify(visible));
+    assert.match(visible.result.content[0].text, /succeeded/);
+    report.interruption = { completionId, acceptance: [interruptedTrace[queueIndex], interruptedTrace[acceptedIndex], interruptedTrace[receiptIndex]],
+      acceptedEntries: accepted.length, entry: recovered[0].id,
+      receipt: receipt(operationId), terminal, visible: visible.result.content[0].text };
+    await close(a);
+  } finally {
+    if (existsSync(traceDir("old"))) writeFileSync(join(traceDir("old"), "resume"), "");
+    for (const label of ["control", "orphan"]) writeFileSync(marker(label) + ".abort", "");
+    db?.close();
+  }
+}
+
+async function runObservationBudget(coordinatorPath) {
+  // The full foreground matrix runs only in the hosted Linux lane. On a
+  // developer machine the exact same path runs with one unrelated session.
+  const sizes = process.env.GITHUB_ACTIONS === "true" ? [1, 16]
+    : process.env.PI_TEST_OBSERVATION_SAME_PEERS === "1" ? [1, 1]
+      : process.env.PI_TEST_OBSERVATION_TWO_PEERS === "1" ? [1, 2] : [1];
+  const probe = fileURLToPath(new URL("./support/installed-observation-window.ts", import.meta.url));
+  const preload = new URL("./support/installed-observation-trace.mjs", import.meta.url).href;
+  const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const samples = report.observationBudget = [];
+  let baseline;
+  for (const [trial, count] of sizes.entries()) {
+    const caseId = sizes.indexOf(count) === trial ? String(count) : `${count}-repeat`;
+    report.stage = `observation-budget-${caseId}`;
+    const socket = `pi-observation-${randomUUID().slice(0, 8)}`;
+    const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8", cwd, env });
+    const windows = [];
+    const marker = join(root, `budget-${caseId}.executions`);
+    const label = `budget-result-${caseId}`;
+    const origin = foreground(`budget-origin-${caseId}`);
+    const launched = await origin.tool("bg_task_spawn", { name: label, shell: false, callback: false, timeout_seconds: 180,
+      argv: [process.execPath, "-e", `const fs=require('node:fs');const path=process.argv[1];
+        const start=setInterval(()=>{if(fs.existsSync(path+'.start')){
+          clearInterval(start);console.log('verified budget result');fs.appendFileSync(path,'started\\n');
+          const finish=setInterval(()=>{if(fs.existsSync(path+'.release'))clearInterval(finish)},25);
+        }},25);`, marker] });
+    assert.equal(launched.isError, false, JSON.stringify(launched));
+    const { id, operationId } = launched.result.details;
+    const session = (await origin.rpc("get_state")).sessionFile;
+    await close(origin);
+    const launchWindow = (index) => {
+      const name = `window-${index}`;
+      const directory = join(root, `observation-budget-${caseId}-${index}`);
+      mkdirSync(directory, { mode: 0o700 });
+      const privateEnv = { ...env, TERM: "xterm-256color", PI_TEST_OBSERVATION_TRACE: directory, PI_TEST_OBSERVATION_BUDGET: "1", NODE_OPTIONS: `--import=${preload}` };
+      const command = ["env", "-i", ...Object.entries(privateEnv).filter(([, value]) => value !== undefined).map(([key,value]) => `${key}=${value}`),
+        pi, "--provider", "fake", "--model", "fake-1", "-e", model, "-e", probe, ...(index === 0 ? ["--session", session] : [])].map(quote).join(" ");
+      tmux("new-session", "-d", "-s", name, "-x", "130", "-y", "55", "-c", cwd, command);
+      const window = { name, directory };
+      windows.push(window);
+      return window;
+    };
+    async function ready(window) {
+      window.ready = await until(`budget ${window.name} subscription`, () => {
+        const pane = tmux("capture-pane", "-p", "-t", window.name);
+        if (pane.includes("Trust project folder?") && !window.trusted) {
+          window.trusted = true;
+          tmux("send-keys", "-t", window.name, "Enter");
+        }
+        writeFileSync(join(window.directory, "screen.log"), pane);
+        const failure = join(window.directory, "failure.json");
+        if (existsSync(failure)) throw new Error(readFileSync(failure, "utf8"));
+        const path = join(window.directory, "ready.json");
+        return existsSync(path) && json(path);
+      }, 35000);
+    }
+    const screen = (window = windows[0]) => tmux("capture-pane", "-p", "-t", window.name);
+    const prompt = text => {
+      tmux("send-keys", "-t", windows[0].name, "-l", text);
+      tmux("send-keys", "-t", windows[0].name, "Enter");
+    };
+    const traceRows = window => readFileSync(join(window.directory, "trace.jsonl"), "utf8").split("\n").slice(0, -1).map(JSON.parse);
+    const readings = async (stage, participants = windows) => {
+      for (const window of participants) writeFileSync(join(window.directory, "sample"), stage);
+      return Promise.all(participants.map(window => until(`${window.name} ${stage}`, () => {
+        const failure = join(window.directory, "failure.json");
+        if (existsSync(failure)) throw new Error(readFileSync(failure, "utf8"));
+        const path = join(window.directory, `sample-${stage}.json`);
+        if (!existsSync(path)) return;
+        const value = json(path);
+        assert.equal(value.snapshot.status, "ready");
+        assert.equal(value.sessionId, window.ready.sessionId);
+        assert.equal(value.pid, window.ready.pid);
+        const trace = traceRows(window).filter(row => row.at <= value.at);
+        const events = Object.fromEntries(["grant-page", "subagent-page", "owner-read", "shared-process-probe", "lease-read", "process-launch"].map(name => [name, trace.filter(row => row.event === name).length]));
+        events.sharedLaunches = trace.filter(row => row.event === "process-launch" && row.shared).length;
+        const wake = join(dirname(coordinatorPath), `subagent-${createHash("sha256").update(JSON.stringify([cwd, value.sessionId])).digest("hex")}.wake`);
+        const stat = statSync(wake, { bigint: true });
+        return { ...value, events, wake: { ino: String(stat.ino), mtime: String(stat.mtimeNs), ctime: String(stat.ctimeNs) } };
+      }, 15000)));
+    };
+    const lease = () => {
+      const db = new DatabaseSync(coordinatorPath, { readOnly: true });
+      try { return db.prepare("SELECT host_id,token,updated_at FROM discovery_claims WHERE scope='embedded-shared-observation-v1'").get(); }
+      finally { db.close(); }
+    };
+    const delta = (before, after) => ({ ...Object.fromEntries(Object.keys(after.events).map(key => [key, after.events[key] - before.events[key]])),
+      exactOperationQueries: after.metrics.background.exactOperationQueries - before.metrics.background.exactOperationQueries,
+      inputStats: after.metrics.background.inputStats - before.metrics.background.inputStats,
+      notifications: after.notifications - before.notifications, redraws: after.redraws - before.redraws,
+      upgradeChecks: after.upgradeChecks - before.upgradeChecks });
+    try {
+      await ready(launchWindow(0));
+      for (let index = 1; index <= count; index += 4) {
+        await Promise.all(Array.from({ length: Math.min(4, count + 1 - index) }, (_, offset) => ready(launchWindow(index + offset))));
+      }
+      assert.equal(new Set(windows.map(window => window.ready.sessionId)).size, count + 1);
+      const readyLease = await until("target owns observation lease", () => {
+        const row = lease();
+        return row?.host_id === windows[0].ready.instanceId && row;
+      });
+      writeFileSync(marker + ".start", "");
+      await until("subscribed payload started", () => existsSync(marker));
+      await until("target Navigator running result", () => screen().split("\n").some(line => line.includes(label) && /running/.test(line)));
+      // Cross the same completed live-grant turn before taking the baseline.
+      // Renewal alone occurs before the batch probes the still-running runner.
+      const started = performance.timeOrigin + performance.now();
+      const liveTurn = await until("running grant observation turn completed", () => {
+        const rows = traceRows(windows[0]).filter(row => row.at > started);
+        const scanned = rows.findIndex(row => row.event === "grant-page");
+        return scanned >= 0 && rows.slice(scanned + 1).find(row => row.event === "observation-commit");
+      });
+      const repairTurns = after => traceRows(windows[0]).filter(row => row.event === "read-repair-turn" && row.at > after);
+      const beforeRepair = await until("receiver running inventory turn", () => repairTurns(liveTurn.at)[0]);
+      const before = await readings("before");
+      assert.equal(before[0].snapshot.rows.find(row => row.meta.id === id)?.meta.status, "running");
+      const releaseLease = lease();
+      assert.equal(releaseLease.host_id, readyLease.host_id);
+      const releasedAt = performance.timeOrigin + performance.now();
+      writeFileSync(marker + ".release", "");
+      await until("target Navigator visible terminal result", () => {
+        const pane = screen();
+        writeFileSync(join(windows[0].directory, "terminal-screen.log"), pane);
+        return pane.split("\n").some(line => line.includes(label) && /completed|succeeded/.test(line));
+      });
+      writeFileSync(join(root, `observation-budget-${caseId}-screen.log`), screen());
+      const db = new DatabaseSync(coordinatorPath, { readOnly: true });
+      try {
+        const terminal = await until("shared observation committed the released result", () => {
+          const row = db.prepare("SELECT terminal_revision,terminal_outcome FROM operations WHERE operation_id=?").get(operationId);
+          return row?.terminal_revision === 1 && row;
+        });
+        assert.equal(terminal.terminal_outcome, "succeeded");
+      } finally { db.close(); }
+      // Include two real repair rounds in every change window. This keeps
+      // regular inventory work in the total while fixing its exposure.
+      await until("two receiver repair turns after baseline", () => repairTurns(before[0].at)[1]);
+      const changed = await readings("changed");
+      const result = changed[0].snapshot.rows.find(row => row.meta.id === id);
+      assert.equal(result?.meta.status, "succeeded");
+      assert.ok(changed[0].notifications > before[0].notifications);
+      assert.ok(changed[0].redraws > before[0].redraws);
+      await delay(1200);
+      const idle = await readings("idle");
+      for (const sample of [...before, ...changed, ...idle]) {
+        assert.equal(sample.renderHookActive, true, `Navigator redraw observer missing for ${sample.sessionId}`);
+      }
+      const work = changed.map((sample, index) => delta(before[index], sample));
+      const idleWork = idle.map((sample, index) => delta(changed[index], sample));
+      const sum = rows => Object.fromEntries(Object.keys(rows[0]).map(key => [key, rows.reduce((total, row) => total + row[key], 0)]));
+      const targetChanges = readFileSync(join(windows[0].directory, "client-changes.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse)
+        .filter(row => row.at > before[0].at && row.at <= changed[0].at)
+        .map(row => ({ at: row.at, ...row.rows.find(task => task.id === id) }));
+      const terminalWrite = traceRows(windows[0]).find(row => row.event === "terminal-write" && row.operation.includes(operationId));
+      const evidence = { caseId, unrelated: count, operationId, id, work, totals: sum(work), idle: idleWork,
+        timing: { liveTurn, beforeRepair, repairTurns: repairTurns(before[0].at).filter(row => row.at <= changed[0].at), releaseLease, releasedAt, terminalWrite, targetChanges,
+          before: before.map(sample => sample.at), changed: changed.map(sample => sample.at), idle: idle.map(sample => sample.at) },
+        idleTotals: sum(idleWork), target: result.meta.status, wakeMarkers: before.map((sample, index) => ({ sessionId: sample.sessionId, before: sample.wake, changed: changed[index].wake, idle: idle[index].wake })) };
+      samples.push(evidence);
+      saveReport();
+      assert.equal(evidence.timing.repairTurns.length, 2);
+      assert.deepEqual(targetChanges.map(row => [row.status, row.revision]), [["succeeded", 0], ["succeeded", 1]],
+        "measure the passive runner result and the committed revision in both cases");
+      assert.ok(releasedAt < targetChanges[0].at && targetChanges[0].at < terminalWrite?.at && terminalWrite.at < targetChanges[1].at);
+      for (let index = 1; index <= count; index++) {
+        assert.deepEqual(changed[index].wake, before[index].wake);
+        assert.deepEqual(idle[index].wake, before[index].wake);
+        assert.equal(work[index].notifications, 0);
+        assert.equal(work[index].redraws, 0);
+        assert.equal(work[index].exactOperationQueries, 0);
+        assert.equal(work[index].inputStats, 0);
+        assert.equal(idleWork[index].notifications, 0);
+        assert.equal(idleWork[index].redraws, 0);
+        assert.equal(idleWork[index].exactOperationQueries, 0);
+        assert.equal(idleWork[index].inputStats, 0);
+        assert.equal(changed[index].snapshot.rows.some(row => row.meta.id === id), false);
+      }
+      assert.equal(evidence.totals.upgradeChecks, 0);
+      assert.equal(readFileSync(marker, "utf8"), "started\n");
+      if (trial === 0) {
+        const [target, foreign] = windows;
+        const toolResult = async (action, name, params) => {
+          const key = `observation-remount-${action}`;
+          prompt(`background fixture ${JSON.stringify({ name, params, key })}`);
+          const path = join(target.directory, "remount-tools.jsonl");
+          const result = await until(`Navigator ${action} tool result`, () => existsSync(path) &&
+            readFileSync(path, "utf8").trim().split("\n").map(JSON.parse).find(row => row.toolCallId === key));
+          assert.equal(result.isError, false, JSON.stringify(result));
+          return result;
+        };
+        const rowVisible = (pane, name, state) => pane.split("\n").some(line => line.includes(name) && state.test(line));
+        assert.equal(idle[0].mounted, true);
+        assert.equal(idle[0].observesMutations, true);
+        prompt("/fixture-observation-task-rail");
+        await until("target task rail hidden after terminal retention expires", () => !rowVisible(screen(), label, /completed|succeeded/), 40000);
+        const [hidden] = await readings("hidden", [target]);
+        assert.equal(hidden.mounted, false);
+        assert.equal(hidden.renderHookActive, false);
+        assert.equal(hidden.observesMutations, false);
+        prompt("/fixture-observation-hidden-append");
+        await until("session appended while the task rail was hidden", () => existsSync(join(target.directory, "hidden-append")));
+        const [appended, foreignBefore] = await readings("hidden-append");
+        assert.equal(appended.mounted, false);
+        assert.equal(appended.observesMutations, false);
+        assert.equal(appended.redraws, hidden.redraws);
+
+        const remountLabel = "eligible-remount-task";
+        const remountedTool = await toolResult("spawn", "bg_task_spawn", { name: remountLabel, shell: false, callback: false,
+          timeout_seconds: 25, argv: [process.execPath, "-e", "setTimeout(() => console.log('remount finished'), 12_000)"] });
+        const remountId = remountedTool.details.id;
+        assert.ok(remountId);
+        const pane = await until("first eligible result remounted target Navigator", () => {
+          const value = screen();
+          return rowVisible(value, remountLabel, /running/) && value;
+        });
+        const [remounted, foreignAfter] = await readings("remounted");
+        const foreignPane = screen(foreign);
+        assert.equal(remounted.snapshot.rows.find(row => row.meta.id === remountId)?.meta.status, "running");
+        assert.equal(remounted.mounted, true);
+        assert.equal(remounted.renderHookActive, true);
+        assert.equal(remounted.observesMutations, true);
+        assert.equal(remounted.renderMounts, hidden.renderMounts + 1);
+        assert.equal(foreignAfter.snapshot.rows.some(row => row.meta.id === remountId), false);
+        assert.ok(!foreignPane.includes(remountLabel));
+        assert.deepEqual(foreignAfter.wake, foreignBefore.wake);
+        assert.equal(foreignAfter.redraws, foreignBefore.redraws);
+        assert.equal(foreignAfter.notifications, foreignBefore.notifications);
+        writeFileSync(join(target.directory, "remounted-screen.log"), pane);
+        writeFileSync(join(foreign.directory, "remounted-screen.log"), foreignPane);
+        evidence.remount = { hidden: { mounted: hidden.mounted, observesMutations: hidden.observesMutations },
+          hiddenAppendRedraws: appended.redraws - hidden.redraws, remountId, renderMounts: remounted.renderMounts - hidden.renderMounts,
+          foreignNotifications: foreignAfter.notifications - foreignBefore.notifications, foreignRedraws: foreignAfter.redraws - foreignBefore.redraws };
+        saveReport();
+        await toolResult("stop", "bg_task_stop", { id: remountId });
+      }
+      if (baseline) {
+        const growth = ["grant-page", "subagent-page", "owner-read", "shared-process-probe", "process-launch", "sharedLaunches", "exactOperationQueries", "inputStats"]
+          .filter(key => evidence.totals[key] > baseline.totals[key])
+          .map(key => ({ key, before: baseline.totals[key], after: evidence.totals[key] }));
+        assert.deepEqual(growth, [], "Shared task work increased with unrelated foregrounds");
+      } else baseline = evidence;
+    } finally {
+      writeFileSync(marker + ".start", "");
+      writeFileSync(marker + ".release", "");
+      try { tmux("kill-server"); } catch { /* Private server may have exited. */ }
     }
   }
 }
@@ -1079,6 +1532,14 @@ async function runAcceptance() {
     initialWindowsPipes = windowsPipes();
   }
   const coordinatorPath = join(agent, "embedded-shared-background-v1/shared-background.sqlite");
+  if (mode === "observation") {
+    await runObservationAcceptance(coordinatorPath);
+    return;
+  }
+  if (mode === "observation-budget") {
+    await runObservationBudget(coordinatorPath);
+    return;
+  }
   if (hostedCheck === "policy") {
     checkpoint("policy-state-bootstrap");
     // Let the installed Auto runtime create and validate its own ordinary-user
@@ -1537,7 +1998,13 @@ async function runAcceptance() {
     const lock = new DatabaseSync(coordinatorPath);
     const blockedMarker = join(root, "blocked-task.executions");
     try {
-      lock.exec("BEGIN IMMEDIATE");
+      await until("Fixture could not acquire the coordinator write lock", () => {
+        try { lock.exec("BEGIN IMMEDIATE"); return true; }
+        catch (error) {
+          if (error.code !== "ERR_SQLITE_ERROR" || ![5, 6].includes(error.errcode & 255)) throw error;
+          return false;
+        }
+      });
       const at = performance.now();
       const after = b.events.length;
       const attempt = launch(b, blockedMarker, false);
@@ -1871,7 +2338,9 @@ async function cleanup() {
       pid: hosts[0].child.pid, code: report.exits[0].code, signal: report.exits[0].signal,
       spawnError: Boolean(report.exits[0].error) }) + "\n");
   }
-  if (report.exits.some(exit => exit.code !== 0)) {
+  if (report.exits.some((exit, index) => hosts[index].expectedExit
+    ? exit.code !== hosts[index].expectedExit.code || exit.signal !== hosts[index].expectedExit.signal
+    : exit.code !== 0)) {
     report.cleanupFailure = { stage: "foreground shutdown", exits: report.exits };
     process.exitCode = 1;
     if (protectedPipe) writeEmbeddedDiagnostic("cleanup", "foreground-shutdown", "child-exit", { status: report.exits.find(exit => exit.code !== 0)?.code });

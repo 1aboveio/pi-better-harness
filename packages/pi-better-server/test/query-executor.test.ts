@@ -1465,6 +1465,24 @@ test("ordinary replies and publications do not resample inbox diagnostics", { ti
   } finally { await f.close(); }
 });
 
+test("explicit diagnostics include quiet Background worker maintenance", { timeout: 10000 }, async t => {
+  const f = await fixture({ intervalMs: 100 });
+  try {
+    const client = await f.client();
+    await ready(f, client);
+    const scope = { background: true, cwd: f.root, sessionId: "quiet" };
+    await client.subscribe(scope);
+    const before = await client.request("runtime_get_metrics");
+    await t.waitFor(async () => {
+      const current = await client.request("runtime_get_metrics");
+      assert.equal(current.inboxDiagnosticsFresh, true);
+      assert.ok(current.background.activeQueries > before.background.activeQueries);
+      assert.equal(current.queryCount, before.queryCount, "sampling never calls the snapshot query");
+      assert.deepEqual(client.snapshot?.rows, []);
+    });
+  } finally { await f.close(); }
+});
+
 test("concurrent metrics readers share a stalled inbox sample and recover after its reply", { timeout: 10000 }, async t => {
   const f = await fixture();
   try {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, realpathSync } from "node:fs";
+import { appendFileSync, realpathSync, existsSync, writeFileSync } from "node:fs";
 import { watch } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { foregroundProfile, VerifiedEmbeddedCandidate } from "../../../harness-settings/runtime-profile.ts";
 
@@ -77,6 +77,43 @@ export default function (pi: ExtensionAPI) {
     async handler(_args, ctx) {
       await observedProfile()?.start();
       ctx.ui.notify("Fixture runtime startup settled", "info");
+    },
+  });
+  pi.registerCommand("fixture-wait-tools", {
+    description: "Record the installed foreground's wait tool registration boundary",
+    async handler(_args, ctx) {
+      await observedProfile()?.start();
+      ctx.ui.notify(`Fixture wait tools ${JSON.stringify(pi.getAllTools().map(tool => tool.name).filter(name =>
+        ["wait_for_operations", "acknowledge_operation_result", "bg_task_wait_list", "bg_task_wait_cancel"].includes(name)))}`, "info");
+    },
+  });
+  pi.registerCommand("fixture-observation-stage", {
+    description: "Observe the actual staged runtime while holding final verification",
+    async handler(_args, ctx) {
+      const profile = observedProfile();
+      if (!profile) throw new Error("Missing installed runtime profile");
+      const original = profile.handoffEmbedded;
+      profile.handoffEmbedded = async (candidate: VerifiedEmbeddedCandidate) => {
+        profile.handoffEmbedded = original;
+        return original.call(profile, { ...candidate, async revalidate(previous, staged) {
+          const observation = (staged as typeof staged & { observation?: { run(): Promise<void> | undefined; activity(): unknown } }).observation;
+          if (!observation || staged.handoff?.phase !== "staged") throw new Error("Missing staged observation port");
+          await observation.run();
+          const root = dirname(target);
+          const release = join(root, "release-observation-stage");
+          const list = watch(root, { signal: AbortSignal.timeout(30_000) });
+          const next = list.next();
+          writeFileSync(join(root, "observation-staged.json"), JSON.stringify({ previous: previous.instanceId,
+            staged: staged.instanceId, phase: staged.handoff.phase, generation: candidate.generation, activity: observation.activity() }));
+          try {
+            if (!existsSync(release)) for (let event = await next; !event.done; event = await list.next()) {
+              if (existsSync(release)) break;
+            }
+          } finally { await list.return?.(undefined); }
+          return candidate.revalidate(previous, staged);
+        } });
+      };
+      ctx.ui.notify("Fixture observation stage armed", "info");
     },
   });
   pi.registerCommand("fixture-handoff-failure", {

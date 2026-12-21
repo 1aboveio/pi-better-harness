@@ -809,13 +809,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: ["1/7", "2/7", "3/7", "4/7", "5/7", "6/7", "7/7", standalone, installed-entry, embedded, shared-subagent]
+        partition: ["1/7", "2/7", "3/7", "4/7", "5/7", "6/7", "7/7", standalone, installed-entry, embedded, shared-subagent, observation, observation-budget]
         include:
           - partition: installed-entry
             installed: true
           - partition: embedded
             installed: true
           - partition: shared-subagent
+            installed: true
+          - partition: observation
+            installed: true
+          - partition: observation-budget
             installed: true
     steps:
       - uses: actions/checkout@v4
@@ -893,6 +897,8 @@ jobs:
             ${{ runner.temp }}/installed-generations/wave0-update-*/embedded-lifecycle.jsonl
             ${{ runner.temp }}/installed-generations/wave0-update-*/embedded-progress.jsonl
             ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent.json
+            ${{ runner.temp }}/installed-generations/wave0-update-*/observation-*/*.jsonl
+            ${{ runner.temp }}/installed-generations/wave0-update-*/observation-*/sample-*.json
             ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent/pi-shared-subagent-*/*.log
             ${{ runner.temp }}/installed-generations/wave0-update-*/shared-subagent/agent/embedded-shared-background-v1/subagents/runs/*/output.log
             ${{ runner.temp }}/installed-generations/wave0-update-*/artifacts.json

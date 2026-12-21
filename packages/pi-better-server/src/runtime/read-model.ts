@@ -182,7 +182,7 @@ export class WorkReadModel {
     this.db = new DatabaseSync(":memory:");
     this.checkpoints = new LogCheckpoints(this.processLocalIndexes ? ":memory:" : join(agentDir, "runtime-log-checkpoints.sqlite"), this.db, { defer: true });
     this.background = new BackgroundObservation(agentDir, options.supervisorDirectory, this.db, () => this.publish(true), refresh => this.reader?.connection(refresh), {
-      defer: true, coordinatorPath: this.coordinatorPath, inboxPath: this.processLocalIndexes ? ":memory:" : undefined,
+      defer: true, coordinatorPath: this.coordinatorPath, inboxPath: this.processLocalIndexes ? ":memory:" : undefined, scoped: this.processLocalIndexes,
     });
     this.db.exec(`CREATE TABLE rows (id TEXT PRIMARY KEY, cwd TEXT, origin_cwd TEXT, origin_session TEXT,
       started REAL, state TEXT, active INTEGER, ended REAL, recipient_pending INTEGER, payload TEXT);
@@ -620,6 +620,7 @@ export class WorkReadModel {
     if (!scope.detail || !scope.id || !this.matchesScope(scope, this.projected.get(scope.id))) return "";
     return this.logs.get(scope.id) ?? "missing";
   }
+  hasRetainedBackgroundRead(scope: WorkScope) { return this.background.hasRetainedRead(scope); }
   contentRevision(scope: WorkScope = {}, fromRefresh = false) {
     if (scope.background) {
       if (!this.observationInitialized) return hash([this.state, this.reason]);
@@ -1395,7 +1396,7 @@ export class WorkReadModel {
     if (!this.observationInitialized && !this.closed) return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([scope, this.state, this.reason]), seq: this.revision,
       observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision }, status: this.state, reason: this.reason,
       rows: [], totalMatching: 0, activity: { active: 0 }, nextDeadline: null };
-    if (scope.background) {
+    if (scope.background) return this.background.withRead(scope, () => {
       if (!this.observationInitialized) {
         const status = this.state === "ready" ? "degraded" : this.state;
         const reason = this.reason ?? "Derived observation inputs are unavailable.";
@@ -1421,7 +1422,7 @@ export class WorkReadModel {
         ...(index?.page.nextCursor ? { nextCursor: index.page.nextCursor } : {}),
         ...(index ? { backgroundIndex: index } : {}),
         activity: { active }, nextDeadline };
-    }
+    });
     const clauses: string[] = [], args: any[] = [];
     if (scope.id) { clauses.push("id = ?"); args.push(scope.id); }
     if (scope.sessionId) { clauses.push("origin_session = ? AND origin_cwd = ?"); args.push(scope.sessionId, scope.cwd); }

@@ -1,11 +1,206 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import { BackgroundObservation } from "../src/runtime/background.ts";
-import { WorkReadModel } from "../src/runtime/read-model.ts";
+import { WorkReadModel, type WorkScope } from "../src/runtime/read-model.ts";
 const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
+
+test("independent scoped read workers do no foreign task work on journal, file and repair changes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "background-scoped-workers-"));
+  const directory = join(root, "supervisor");
+  const path = join(root, "shared.sqlite");
+  const store = openStore({ path });
+  const models = ["owner", "other", "third"].map(sessionId => {
+    const model = new WorkReadModel(root, sessionId, { coordinatorPath: path, processLocalIndexes: true,
+      baseDir: join(root, "runs"), durableDir: join(root, "archive"), supervisorDirectory: directory, intervalMs: 60000 });
+    const scope = { background: true, cwd: root, sessionId };
+    return { model, scope };
+  });
+  const owner = { kind: "parent-session" as const, workspace: root, sessionId: "owner" };
+  const taskId = "bgs_00000000000000000001";
+  const operationId = "scoped-operation";
+  const releases: (() => void)[] = [];
+  const metrics = () => models.map(({ model }) => ({ ...model.backgroundCounters }));
+  const assertForeignIdle = (before: ReturnType<typeof metrics>) => {
+    for (const [i, after] of metrics().entries()) if (i) {
+      for (const key of ["exactOperationQueries", "inputStats", "runnerSnapshots", "dependencyQueries", "repairEntries"] as const)
+        assert.equal(after[key], before[i]![key], `${models[i]!.scope.sessionId} ${key}`);
+    }
+  };
+  try {
+    mkdirSync(join(directory, "observed"), { recursive: true });
+    store.registerOperation({ operationId, taskId, launchToken: operationId, owner, observer: { kind: "local-supervisor", version: "1" } });
+    for (const { model, scope } of models) {
+      await model.reconcile();
+      model.snapshot(scope);
+      releases.push(model.onChange(() => {}, scope));
+      await model.reconcile();
+    }
+    assert.equal(models[0]!.model.snapshot(models[0]!.scope).rows[0]?.meta.id, taskId);
+    const before = metrics();
+    const sidecar = join(directory, "observed", `${taskId}.json`);
+    writeFileSync(sidecar, JSON.stringify({ name: "updated task" }));
+    store.recordTerminalOutcome({ operationId, eventId: "terminal", owner, outcome: "succeeded", evidence: [{ kind: "terminal-record", ref: taskId }] });
+    for (const { model } of models) await model.reconcile();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    for (const { model } of models) await model.reconcile();
+    assertForeignIdle(before);
+    const visible = models[0]!.model.snapshot(models[0]!.scope).rows[0]?.meta;
+    assert.equal(visible?.terminalOutcome, "succeeded");
+    assert.equal(visible?.name, "updated task");
+    for (const { model, scope } of models.slice(1)) assert.deepEqual(model.snapshot(scope).rows, []);
+    const beforeRepair = metrics();
+    writeFileSync(sidecar + ".tmp", JSON.stringify({ name: "repair without journal" }));
+    renameSync(sidecar + ".tmp", sidecar);
+    for (const { model } of models) await model.reconcile();
+    assertForeignIdle(beforeRepair);
+    assert.equal(models[0]!.model.snapshot(models[0]!.scope).rows[0]?.meta.name, "repair without journal");
+    // A new demand must independently catch up even after discarded foreign hints.
+    const third = models[2]!;
+    assert.equal(third.model.snapshot({ ...third.scope, sessionId: owner.sessionId }).rows[0]?.meta.terminalOutcome, "succeeded");
+    assert.equal(third.model.snapshot({ ...third.scope, backgroundAll: true }).rows[0]?.meta.id, taskId);
+    await models[0]!.model.reconcile();
+    releases[0]!();
+    await models[0]!.model.reconcile();
+    const released = metrics()[0]!;
+    const nextId = "bgs_00000000000000000002";
+    store.registerOperation({ operationId: "next", taskId: nextId, launchToken: "next", owner, observer: { kind: "local-supervisor", version: "1" } });
+    await models[0]!.model.reconcile();
+    assert.equal(metrics()[0]!.exactOperationQueries, released.exactOperationQueries);
+    assert.equal(metrics()[0]!.inputStats, released.inputStats);
+    assert.ok(models[0]!.model.snapshot(models[0]!.scope).rows.some(row => row.meta.id === nextId), "an explicit new read restores running inventory");
+  } finally {
+    releases.forEach(release => release());
+    await Promise.all(models.map(({ model }) => model.close()));
+    store.close(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const mode of ["global", "history", "one-shot"] as const) test(`scoped Background work follows current ${mode} demand`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "background-ended-demand-"));
+  const path = join(root, "shared.sqlite");
+  const store = openStore({ path });
+  const model = new WorkReadModel(root, "local", { coordinatorPath: path, processLocalIndexes: true,
+    baseDir: join(root, "runs"), durableDir: join(root, "archive"), supervisorDirectory: join(root, "supervisor"), intervalMs: 60000 });
+  const local = { background: true, cwd: root, sessionId: "local" };
+  const foreign = { ...local, sessionId: "other" };
+  const scope = mode === "history" ? { ...local, backgroundHistory: true }
+    : mode === "global" ? { ...local, backgroundAll: true } : foreign;
+  const release: (() => void)[] = [];
+  const register = (n: number) => {
+    const taskId = `bgs_${String(n).padStart(20, "0")}`;
+    store.registerOperation({ operationId: taskId, taskId, launchToken: taskId,
+      owner: { kind: "parent-session", workspace: root, sessionId: foreign.sessionId }, observer: { kind: "local-supervisor", version: "1" } });
+    return taskId;
+  };
+  const historyReady = async (history: WorkScope) => {
+    const deadline = Date.now() + 3000;
+    do {
+      const snapshot = model.snapshot(history);
+      if (snapshot.status === "ready") return snapshot.rows.map(row => row.meta.id);
+      await yieldTurn();
+    } while (Date.now() < deadline);
+    assert.fail("Background history did not catch up");
+  };
+  try {
+    await model.reconcile();
+    release.push(model.onChange(() => {}, local));
+    model.snapshot(local);
+    if (mode === "one-shot") {
+      assert.deepEqual(model.snapshot(scope).rows, []);
+    } else {
+      const first = model.onChange(() => {}, scope), second = model.onChange(() => {}, scope);
+      release.push(first, second);
+      model.snapshot(scope);
+      first();
+      first();
+      const before = model.backgroundCounters;
+      const historyReads = before.history!.operationReads;
+      const activeId = register(1);
+      await model.reconcile();
+      assert.ok(model.backgroundCounters.inputStats > before.inputStats, "overlapping demand still includes foreign inventory");
+      if (mode === "global") assert.ok(model.snapshot(scope).rows.some(row => row.meta.id === activeId));
+      else {
+        assert.deepEqual(await historyReady(scope), []);
+        assert.ok(model.backgroundCounters.history!.operationReads > historyReads, "the active history index processes changes");
+      }
+      second();
+    }
+    await model.reconcile();
+    const before = model.backgroundCounters;
+    const idleHistoryQueries = before.history!.operationQueries;
+    const endedId = register(3);
+    await model.reconcile();
+    await yieldTurn();
+    await model.reconcile();
+    const after = model.backgroundCounters;
+    assert.equal(after.exactOperationQueries, before.exactOperationQueries, "ended demand cannot query foreign operations");
+    assert.equal(after.inputStats, before.inputStats, "ended demand cannot inspect foreign inputs");
+    assert.equal(after.history!.operationQueries, idleHistoryQueries, "ended history cannot query the archive");
+    assert.equal(model.snapshot(local).rows.some(row => row.meta.id === endedId), false);
+    if (mode === "history") assert.ok((await historyReady({ ...scope, backgroundAll: true })).includes(endedId));
+    else assert.ok(model.snapshot(scope).rows.some(row => row.meta.id === endedId));
+    await model.reconcile();
+    const restored = model.backgroundCounters;
+    register(4);
+    await model.reconcile();
+    assert.equal(model.backgroundCounters.exactOperationQueries, restored.exactOperationQueries);
+    assert.equal(model.backgroundCounters.inputStats, restored.inputStats);
+  } finally {
+    release.forEach(off => off());
+    await model.close(); store.close(); rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const workspace of ["canonical", "alias"] as const) for (const returnsBy of ["read", "subscribe"] as const) {
+  for (const keepLocal of [false, true]) test(`returning Background ${returnsBy} refreshes pending callbacks (${workspace}, ${keepLocal ? "local subscription" : "no subscription"})`, async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "background-pending-resume-")));
+    const alias = join(root, "alias");
+    const path = join(root, "shared.sqlite");
+    const store = openStore({ path, now: () => Date.now() - 60000 });
+    const model = new WorkReadModel(root, "local", { coordinatorPath: path, processLocalIndexes: true,
+      baseDir: join(root, "runs"), durableDir: join(root, "archive"), supervisorDirectory: join(root, "supervisor"), intervalMs: 60000 });
+    const local = { background: true, cwd: root, sessionId: "local" };
+    const returning = { ...local, cwd: workspace === "alias" ? alias : root, sessionId: "returning" };
+    const owner = { kind: "parent-session" as const, workspace: root, sessionId: returning.sessionId };
+    const finish = (n: number) => {
+      const taskId = `bgs_${String(n).padStart(20, "0")}`;
+      store.registerOperation({ operationId: taskId, taskId, launchToken: taskId, owner, observer: { kind: "local-supervisor", version: "1" } });
+      store.recordTerminalOutcome({ operationId: taskId, eventId: taskId, owner, outcome: "succeeded", evidence: [{ kind: "terminal-record", ref: taskId }] });
+      return taskId;
+    };
+    const callbackRows = () => model.snapshot(returning).rows.map(({ meta }) => [meta.id, meta.callbackPending]);
+    let releaseLocal: (() => void) | undefined;
+    let releaseReturning: (() => void) | undefined;
+    try {
+      if (workspace === "alias") symlinkSync(root, alias, "junction");
+      const acknowledged = finish(1);
+      await model.reconcile();
+      if (keepLocal) {
+        releaseLocal = model.onChange(() => {}, local);
+        assert.deepEqual(model.snapshot(local).rows, []);
+      }
+      assert.deepEqual(callbackRows(), [[acknowledged, true]]);
+      await model.reconcile();
+
+      const before = model.backgroundCounters;
+      assert.equal(store.setParentCallbackPending(acknowledged, false), true);
+      const pending = finish(2);
+      await model.reconcile();
+      const after = model.backgroundCounters;
+      for (const key of ["exactOperationQueries", "inputStats", "repairEntries"] as const) assert.equal(after[key], before[key], key);
+
+      if (returnsBy === "subscribe") releaseReturning = model.onChange(() => {}, returning);
+      assert.deepEqual(callbackRows(), [[pending, true]], "the first returning snapshot uses committed callback state");
+    } finally {
+      releaseReturning?.(); releaseLocal?.();
+      await model.close(); store.close(); rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("shared Background projection retains committed authority without deriving it from display state", async () => {
   const root = mkdtempSync(join(tmpdir(), "background-terminal-authority-"));

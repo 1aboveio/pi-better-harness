@@ -273,7 +273,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   }
   const recover = () => {
     if (!shared || stopping || phase === "staged") return;
-    void observation?.run();
+    const batch = observation?.run();
     try {
       // Keep the one-second eligibility and recipient deadlines. While Background is
       // quiescent only the full maintenance pass backs off. A failed pass retries
@@ -304,8 +304,14 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         readFailure = { error, retryAt: Infinity };
       }).finally(() => { retiringReads = undefined; });
     }
-    recoveryTimer = setTimeout(recover, 1000);
-    recoveryTimer.unref();
+    const schedule = () => {
+      if (stopping) return;
+      // Sources set their next due times inside the batch. A timer armed
+      // before then can renew the lease a millisecond before work is due.
+      recoveryTimer = setTimeout(recover, 1000).unref();
+    };
+    if (batch) void batch.then(schedule, schedule);
+    else schedule();
   };
   function recoverBackground(namespace: SharedBackground, discover: boolean) {
     if (supervision?.idle) {
