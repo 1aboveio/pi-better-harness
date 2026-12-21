@@ -6,6 +6,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.83.3] - 2026-12-21
+
+- Starting Pi uses less CPU in Embedded mode. Background Tasks subscriptions no longer read or watch unrelated Subagent history.
+
+## [pi-better-server@0.20.3] - 2026-12-21
+
+- Skip Subagent directory watches, history scans and log parsing in the shared Embedded reader dedicated to Background Tasks.
+
+## [pi-better-subagents@0.49.3] - 2026-12-21
+
+- Use Server 0.20.3 to avoid duplicate reads of Subagent history when Pi starts.
+
+## [pi-better-background-tasks@0.27.3] - 2026-12-21
+
+- Use Server 0.20.3 to limit shared Embedded subscriptions to Background Tasks data.
+
 ## [pi-better-harness@0.83.2] - 2026-12-21
 
 - Reopening Pi can reuse completed task summaries. A single task update no longer triggers extra history scans across open sessions.

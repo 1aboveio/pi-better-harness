@@ -60,6 +60,11 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
     assert.equal(host.capabilityActivity().background.state, "prepared");
     assert.equal(workerCount(), baseline);
     const digest = backgroundParametersDigest(ListParams);
+    const history = join(host.root, "subagents", "runs", "sa_unrelated");
+    mkdirSync(history, { recursive: true, mode: 0o700 });
+    writeFileSync(join(history, "meta.json"), JSON.stringify({ id: "sa_unrelated", cwd: directory,
+      sessionId: "another-session", status: "completed", startedAt: 1, callback: false }));
+    writeFileSync(join(history, "output.log"), '{"type":"agent_end"}\n');
     assert.deepEqual((await list(digest, "background-list-v1")).backgroundList.rows, []);
     assert.equal(host.capabilityActivity().background.state, "prepared");
     assert.equal(workerCount(), baseline + 1);
@@ -72,6 +77,10 @@ test("Embedded opens one read worker for concurrent authorized reads and closes 
       snapshot = await first.get(scope);
     }
     assert.equal(snapshot.status, "ready", snapshot.reason);
+    const metrics = await first.request("runtime_get_metrics");
+    assert.equal(metrics.sourceWatchers, 0, "Background subscriptions must not watch Subagent history");
+    assert.equal(metrics.scheduling.repairEntries, 0);
+    assert.equal(metrics.logReads.bytes, 0);
     const legacy = await list(digest);
     assert.match(legacy.content?.[0]?.text ?? "", /No background tasks found/);
     assert.equal(legacy.backgroundList, undefined);
