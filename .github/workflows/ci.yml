@@ -337,6 +337,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact|installed native bootstrap loads" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+
+      - name: Windows installer cancellation and same-build retry
+        run: node --import tsx --test --test-name-pattern="a cleanup error during cancellation" packages/pi-better-server/test/startup-install.test.ts
+
   windows-installed:
     name: windows-installed (${{ matrix.name }})
     needs: changes

@@ -3,6 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -36,8 +37,9 @@ function fixture(t: any) {
   cpSync(join(ownPackageDir, "scripts/private-runtime"), join(pkg, "scripts/private-runtime"), { recursive: true });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "installer-fixture", version: "1.0.0", type: "module" }));
   writeFileSync(join(pkg, "src/cli.ts"), "throw new Error('staging must not start the CLI');");
-  writeFileSync(join(pkg, "src/server.ts"), `import {readdirSync} from 'node:fs'; if (process.env.EXTERNAL_SECRET || !process.env.PI_CODING_AGENT_DIR.endsWith('/home/agent') || readdirSync(process.env.PI_CODING_AGENT_DIR).length) throw new Error('isolation failed'); export const imported = true;`);
+  writeFileSync(join(pkg, "src/server.ts"), `import {readdirSync} from 'node:fs'; import {join, sep} from 'node:path'; if (process.env.EXTERNAL_SECRET || !process.env.PI_CODING_AGENT_DIR.endsWith(join(sep, 'home', 'agent')) || readdirSync(process.env.PI_CODING_AGENT_DIR).length) throw new Error('isolation failed'); export const imported = true;`);
   const artifact = createServerArtifact({ platform: `${process.platform}-${process.arch}` as RuntimePlatform, packageDir: pkg });
+  const { nodePath, npmPath } = nodeDistribution(artifact.build.platform);
   const root = join(home, "managed"); mkdirSync(root);
   const trace = join(home, "npm-installs");
   function work(name: string, options?: { wrapNode?: boolean; nodeVersion?: string }) {
@@ -51,16 +53,16 @@ function fixture(t: any) {
       versionArgs = ` --import '${preload.replaceAll("'", `'"'"'`)}'`;
     }
     if (nodeVersion || options?.wrapNode) writeFileSync(join(path, "node/bin/node"), `#!/bin/sh\nexec '${privateNode.node.replaceAll("'", `'"'"'`)}'${versionArgs} "$@"\n`, { mode: 0o755 });
-    else copyFileSync(privateNode.node, join(path, "node/bin/node"));
-    const npm = join(path, "node/lib/node_modules/npm/bin"); mkdirSync(npm, { recursive: true });
+    else copyFileSync(privateNode.node, join(path, nodePath));
+    const npm = join(path, npmPath, ".."); mkdirSync(npm, { recursive: true });
     // npm is the external boundary here. The real pinned npm/SDK closure is exercised by the opt-in integration below.
     writeFileSync(join(npm, "npm-cli.js"), `const fs=require('node:fs'); const p=require('node:path'); if (!process.argv.includes('--ignore-scripts')) throw Error('scripts allowed'); fs.appendFileSync(${JSON.stringify(trace)}, 'install\\n'); const d=p.join(process.cwd(),'node_modules/@earendil-works/pi-coding-agent');fs.mkdirSync(d,{recursive:true});fs.writeFileSync(p.join(d,'package.json'),JSON.stringify({name:'@earendil-works/pi-coding-agent',version:${JSON.stringify(artifact.build.piSdkVersion)},type:'module',main:'index.js'}));fs.writeFileSync(p.join(d,'index.js'),${JSON.stringify(`export const VERSION=${JSON.stringify(artifact.build.piSdkVersion)};`)});`);
     writeFileSync(join(path, "artifact.gz"), artifact.bytes);
     for (const name of ["installer.ts", "format.ts"]) copyFileSync(join(pkg, "scripts/private-runtime", name), join(path, name));
     return path;
   }
-  const install = (path: string, onStderr?: (text: string) => void, mode = "online") => execute(join(path, "node/bin/node"), [join(path, "installer.ts"), path, root, artifact.sha256, mode, artifact.build.contentId], { HOME: home, PATH: process.env.PATH, EXTERNAL_SECRET: "must-be-cleared" }, undefined, onStderr);
-  return { home, root, artifact, trace, work, install };
+  const install = (path: string, onStderr?: (text: string) => void, mode = "online") => execute(join(path, nodePath), [join(path, "installer.ts"), path, root, artifact.sha256, mode, artifact.build.contentId], { HOME: home, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, EXTERNAL_SECRET: "must-be-cleared" }, undefined, onStderr);
+  return { home, root, artifact, trace, work, install, nodePath, npmPath };
 }
 
 async function cachedFixture(t: any) {
@@ -718,11 +720,11 @@ fs.rmSync = function(path, ...args) {
   return remove.call(this, path, ...args);
 };
 syncBuiltinESMExports();`);
-  writeFileSync(join(work, "node/lib/node_modules/npm/bin/npm-cli.js"),
+  writeFileSync(join(work, setup.npmPath),
     `require('node:fs').writeFileSync(${JSON.stringify(join(work, "cancel"))}, '');`);
-  const result = await execute(join(work, "node/bin/node"), ["--import", hook, join(work, "installer.ts"),
+  const result = await execute(join(work, setup.nodePath), ["--import", pathToFileURL(hook).href, join(work, "installer.ts"),
     work, setup.root, setup.artifact.sha256, "online", setup.artifact.build.contentId, "--caller-cleans"],
-    { HOME: setup.home, PATH: process.env.PATH });
+    { HOME: setup.home, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot });
   assert.notEqual(result.exitCode, 0);
   assert.match(result.stderr, /installation cancelled/);
   assert.match(result.stderr, /EBUSY: candidate still open/);
