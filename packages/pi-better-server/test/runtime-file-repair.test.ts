@@ -62,6 +62,33 @@ test("reopening Embedded reuses completed log summaries and invalidates changed 
   assert.deepEqual(recovered.rows, changed.rows);
 });
 
+test("a metadata-only completion shares the running reader's final log on first reopen", async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.root, { recursive: true, force: true }));
+  const id = "sa_completed_later";
+  f.put(id);
+  writeFileSync(join(f.runs, id, "output.log"), JSON.stringify({ type: "message_end",
+    message: { role: "assistant", usage: { input: 1, cost: { total: 1 } } } }) + "\n");
+  const open = () => new WorkReadModel(f.agent, "transition", { baseDir: f.base, processLocalIndexes: true, intervalMs: 60000 });
+  const first = open();
+  try {
+    await first.reconcile();
+    assert.equal(first.snapshot().rows[0]?.meta.status, "running");
+    const before = first.metrics.logReads.bytes;
+    f.put(id, { status: "completed" });
+    await first.reconcile(); await settleHints(first);
+    assert.equal(first.snapshot().rows[0]?.meta.status, "completed");
+    assert.equal(first.metrics.logReads.bytes, before);
+  } finally { await first.close(); }
+  const next = open();
+  try {
+    const before = next.metrics.logReads.bytes;
+    await next.reconcile();
+    assert.match((next.snapshot().rows[0] as any).display.spend, /1\.00/);
+    assert.equal(next.metrics.logReads.bytes - before, 0);
+  } finally { await next.close(); }
+});
+
 test("Embedded reuses a large completed log only after the final usage batch", async t => {
   const f = fixture();
   t.after(() => rmSync(f.root, { recursive: true, force: true }));

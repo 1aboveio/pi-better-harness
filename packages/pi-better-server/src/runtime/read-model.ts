@@ -1196,12 +1196,16 @@ export class WorkReadModel {
           if (assignmentChanged) this.counters.assignmentProjections++;
           const assignment = assignmentChanged ? project(meta, processes.get(meta.id) ?? meta.status) : row!.assignment;
           let display = row?.display, health = row?.health;
+          const logPath = join(this.runs, meta.id, "output.log");
+          const signature = logs.get(meta.id);
+          const summary = this.processLocalIndexes && meta.status === "completed" && signature && signature !== "missing" && signature !== "unverified"
+            ? completedSummary(this.agentDir, logPath, signature) : undefined;
+          // The last log append can precede the terminal metadata write.
+          if (!logChanged && row?.meta.status !== "completed" && health) {
+            summary?.save(display, { facts: health.facts, rawLog: health.rawLog, coverage: health.coverage });
+          }
           if (logChanged) withLogReadBatch(() => {
             this.counters.logProjections++; this.counters.healthProjections++;
-            const logPath = join(this.runs, meta.id, "output.log");
-            const signature = logs.get(meta.id);
-            const summary = this.processLocalIndexes && meta.status === "completed" && signature && signature !== "missing" && signature !== "unverified"
-              ? completedSummary(this.agentDir, logPath, signature) : undefined;
             const cached = summary?.load();
             if (cached) {
               display = cached.display; health = cached.health;
