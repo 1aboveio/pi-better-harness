@@ -6,6 +6,28 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.83.0] - 2026-12-21
+
+- Compatible Embedded windows can switch to a verified build after a Pi package update. Runtime Doctor reports which build each window serves and whether a switch was deferred.
+- Work Navigator refreshes the affected view when a task changes and releases observers when the view is hidden. In Ghostty, leaving a control restores the default mouse pointer.
+
+## [pi-better-goal@0.20.2] - 2026-12-21
+
+- Restore the default mouse pointer in Ghostty after leaving a Work Navigator control.
+
+## [pi-better-server@0.20.0] - 2026-12-21
+
+- Compatible Embedded hosts share a renewable SQLite lease to check Background Tasks and Subagents. A host that loses its lease can no longer publish stale results.
+- Preserve task ownership and completion identity across updates and recovery. Defer exclusive scheduling when older writers may still be active.
+
+## [pi-better-subagents@0.49.0] - 2026-12-21
+
+- Share writer and process checks across Embedded windows and retain the original owner's control of running Subagents. Pin Server 0.20.0.
+
+## [pi-better-background-tasks@0.27.0] - 2026-12-21
+
+- Share task discovery and recovery checks across Embedded windows. Limit task reads and notifications to interested sessions. Pin Server 0.20.0.
+
 ## [pi-better-harness@0.82.1] - 2026-12-20
 
 - Reuse SSH logins across turns, background jobs and verification. The agent can disconnect a login it opened for a completed task without asking for confirmation. Jobs and watches keep the login open between checks.
