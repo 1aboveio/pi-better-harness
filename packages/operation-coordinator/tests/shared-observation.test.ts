@@ -28,6 +28,16 @@ function database(t: TestContext) {
     return { agent, path, open, setTime: (at: number) => { now = at; } };
 }
 
+test("result scope handoff cannot disable the reserved observation lease", { skip: !supported }, t => {
+    const db = database(t);
+    const store = db.open();
+    assert.throws(() => store.handoffResultScope({ scope: SHARED_OBSERVATION_SCOPE, expectedDiscovery: null, grants: [] }),
+        { code: "validation" });
+    const peer = db.open();
+    assert.equal(peer.resultScopeManaged(SHARED_OBSERVATION_SCOPE), false);
+    assert.equal(peer.sharedObservationLease().acquire("observer", () => true, ["background"])?.epoch, 1);
+});
+
 test("observation takeover fences stale renewals and rolls back an expired SQLite commit", { skip: !supported }, t => {
     const db = database(t);
     const first = db.open(), second = db.open();
@@ -109,7 +119,18 @@ test("a verified source's turn survives reopen, excludes competing sources and e
 
     assert.equal(candidate.acquire("subagents", () => false, ["subagents"]), null);
     assert.equal(incumbent.renew(active, authorized, ["background"])?.epoch, active.epoch);
-    assert.equal(candidate.acquire("subagents", authorized, ["subagents"]), null);
+    const blocker = new DatabaseSync(db.path);
+    try {
+        blocker.exec("BEGIN IMMEDIATE");
+        assert.equal(candidate.acquire("covered-background", authorized, ["background"]), null);
+        assert.throws(() => candidate.acquire("subagents", authorized, ["subagents"]), { code: "store-busy" });
+        blocker.exec("ROLLBACK");
+
+        assert.equal(candidate.acquire("subagents", authorized, ["subagents"]), null);
+        blocker.exec("BEGIN IMMEDIATE");
+        assert.equal(candidate.acquire("subagents", authorized, ["subagents"]), null);
+        blocker.exec("ROLLBACK");
+    } finally { blocker.close(); }
     candidateStore.close();
     assert.equal(incumbent.renew(active, authorized, ["background"]), null);
     assert.equal(incumbent.release(active), true);

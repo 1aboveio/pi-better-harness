@@ -1130,6 +1130,104 @@ describe("shared background work navigator", () => {
     }
   });
 
+  for (const surface of ["list", "detail"]) for (const unrelated of [1, 16]) {
+    it(`refreshes the armed ${surface} prompt when the task finishes (${unrelated} unrelated ${unrelated === 1 ? "session" : "sessions"})`, async t => {
+      t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+      const manager = SessionManager.inMemory("/fixture");
+      const branchId = manager.appendCustomEntry("fixture", "launch");
+      const branchReads = t.mock.method(manager, "getBranch");
+      const entryReads = t.mock.method(manager, "getEntry");
+      const change = { workspace: "/fixture", sessionId: manager.getSessionId(), branchId, view: "list" as const };
+      let publish!: (value: NavigatorChange) => void;
+      const idle = { list: 0, detail: 0, prepareDetail: 0, other: 0, labels: 0, paints: 0 };
+      const calls = { ...idle };
+      const closed: Array<{ id: string; action: string }> = [];
+      let finished = false;
+      let neighborVisible = true;
+      const base = provider("background-tasks", "Tasks", 10, 200, () => {});
+      const targetId = `${base.id}-1`;
+      const unregister = registerBackgroundWorkProvider({ ...base,
+        listRows(now) {
+          calls.list++;
+          const [target] = base.listRows(now);
+          const current = finished ? { ...target!, status: "succeeded", statusTone: "success" as const, sortStartedAt: 100 } : target!;
+          const id = neighborVisible ? "neighbor" : "replacement";
+          return [current, { ...target!, id, name: id, sortStartedAt: 150 }];
+        },
+        detail(id, now) { calls.detail++; return base.detail(id, now); },
+        prepareDetail() { calls.prepareDetail++; },
+        armCloseLabel(row) {
+          calls.labels++;
+          return row.status === "running" ? "x again to stop" : "x again to dismiss";
+        },
+        close(id) {
+          closed.push({ id, action: id === targetId && finished ? "dismiss" : "stop" });
+          // Managed Background acknowledges the request before the row disappears from its snapshot.
+          return { action: "requested", providerId: base.id, id };
+        },
+        onVisibleChanged(notify) { publish = notify; return () => {}; },
+      });
+      const other = provider("other", "Other", 20, 100, id => closed.push({ id, action: "stop" }));
+      const unregisterOther = registerBackgroundWorkProvider({ ...other, listRows() { calls.other++; return []; } });
+      let widgetFactory: any, overlay: any;
+      const tui = { requestRender() { calls.paints++; } };
+      const ui = { editor: undefined as any, setStatus() {},
+        setWidget(_key: string, value: unknown) { if (typeof value === "function") widgetFactory = value; },
+        getEditorComponent() { return this.editor; }, setEditorComponent(value: any) { this.editor = value; },
+        custom(create: any) { return new Promise(resolve => { overlay = create(tui, {}, {}, resolve); }); } };
+      const ctx = { cwd: "/fixture", mode: "tui", hasUI: true, ui, sessionManager: manager } as any;
+      try {
+        ensureBackgroundWorkNavigator(ctx, { createDefaultEditor: () => ({ getText: () => "", handleInput() {} }),
+          isOpenTrigger: key => key === "left", matchKey: (input, key) => input === key, truncate: truncateToWidth });
+        const widget = widgetFactory(tui, {});
+        const editor = ui.editor({}, {}, {});
+        editor.handleInput("left");
+        if (surface === "detail") editor.handleInput("enter");
+        const input = surface === "detail" ? overlay : editor;
+        const rail = surface === "detail" ? overlay : widget;
+        const paint = () => rail.render(120).join("\n");
+        input.handleInput("x");
+        assert.match(paint(), /x again to stop Tasks row/);
+        assert.deepEqual(closed, []);
+
+        Object.assign(calls, idle);
+        branchReads.mock.resetCalls();
+        entryReads.mock.resetCalls();
+        for (let i = 0; i < unrelated; i++) publish({ ...change, sessionId: `unrelated-${i}`, id: targetId, revision: 1 });
+        await Promise.resolve();
+        assert.deepEqual(calls, idle);
+
+        finished = true;
+        publish({ ...change, id: targetId, revision: 1 });
+        await Promise.resolve();
+        const screen = paint();
+        assert.match(screen, /x again to dismiss Tasks row/);
+        assert.doesNotMatch(screen, /x again to stop/);
+        for (let i = 0; i < 60; i++) assert.equal(paint(), screen);
+        assert.deepEqual(calls, { ...idle, list: 1, labels: 1, paints: 1 });
+        assert.equal(branchReads.mock.callCount(), 0);
+        assert.equal(entryReads.mock.callCount(), 0);
+
+        input.handleInput("x");
+        assert.deepEqual(closed, [{ id: targetId, action: "dismiss" }]);
+        assert.doesNotMatch(paint(), /Tasks row|x again to dismiss/);
+
+        input.handleInput("x");
+        assert.match(paint(), /x again to stop neighbor/);
+        neighborVisible = false;
+        publish({ ...change, id: "neighbor", revision: 2 });
+        await Promise.resolve();
+        input.handleInput("x");
+        assert.deepEqual(closed, [{ id: targetId, action: "dismiss" }], "a vanished target cannot transfer its confirmation");
+        assert.doesNotMatch(paint(), /x again to stop neighbor/);
+      } finally {
+        disposeBackgroundWorkNavigator(ctx);
+        unregisterOther();
+        unregister();
+      }
+    });
+  }
+
   it("renders failed rows with Pi-supported theme colors", () => {
     const seenColors: string[] = [];
     const widgets: unknown[] = [];

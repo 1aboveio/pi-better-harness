@@ -552,7 +552,11 @@ export function openStore(options: StoreOptions): Store {
         supervisorEvents() { alive(); return new SupervisorEvents(ctx, alive); },
         supervisorWork() { alive(); return new SupervisorWork(ctx, alive); },
         resultScopeManaged(scope) { alive(); return resultScopeManaged(ctx, scope); },
-        handoffResultScope(input) { alive(); return handoffResultScope(ctx, input); },
+        handoffResultScope(input) {
+            alive();
+            assertDiscoveryScope(input.scope);
+            return handoffResultScope(ctx, input);
+        },
         resultSupervision(id) { alive(); return resultSupervision(ctx, id); },
         hasSubagentManagement() {
             alive();

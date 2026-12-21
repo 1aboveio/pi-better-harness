@@ -743,6 +743,8 @@ function refreshMainListWidget(invalidated, request = true) {
         s.mainListDeadlineScheduler?.schedule(Math.min(MAIN_LIST_REFRESH_MS, nextExpiry === undefined ? Infinity : nextExpiry - now));
     }
     syncMainListSelection(rows);
+    refreshBackgroundCloseHint(s.mainListCloseArm, rows);
+    s.overlay?.refreshCloseHint?.(rows);
     const showList = rows.length > 0 || activeToolStyle() !== undefined;
     const nextSignature = showList ? mainListSignature(rows, {
         selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
@@ -1426,6 +1428,21 @@ function closeHintFor(row) {
         return null;
     }
 }
+function armClose(row, armedAt) {
+    return {
+        id: row.navigatorId, armedAt, hint: closeHintFor(row),
+        backgroundStatus: row.providerId === "background-tasks" ? row.status : undefined,
+    };
+}
+function refreshBackgroundCloseHint(arm, rows) {
+    if (arm?.backgroundStatus === undefined)
+        return;
+    const row = rows.find(row => row.navigatorId === arm.id);
+    if (!row || row.status === arm.backgroundStatus)
+        return;
+    arm.backgroundStatus = row.status;
+    arm.hint = closeHintFor(row);
+}
 function installNavigatorEditor(ui, deps) {
     const prev = typeof ui.getEditorComponent === "function" ? ui.getEditorComponent() : undefined;
     if (prev && prev[FACTORY_MARK] === true) {
@@ -1592,7 +1609,7 @@ function handleMainListCloseKey() {
         return;
     }
     clearMainListCloseArm();
-    s.mainListCloseArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
+    s.mainListCloseArm = armClose(row, now);
     s.mainListCloseArmTimer = setTimeout(() => {
         clearMainListCloseArm();
         refreshMainListWidget();
@@ -1662,6 +1679,7 @@ function openNavigator() {
             overlayRef = {
                 showDetail: (navigatorId) => component.showDetail(navigatorId),
                 refreshDetail: () => component.refreshDetail(),
+                refreshCloseHint: (rows) => component.refreshCloseHint(rows),
                 notify: (providerId, change) => component.notify(providerId, change),
                 focus: () => {
                     if (s.overlay !== overlayRef)
@@ -1882,6 +1900,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
         close();
     }
     function handleCloseKey() {
+        refreshRows(state().mainListRows ?? overlayState.rows);
         const row = selectedRow();
         if (!row || row.parentRow || row.readOnly)
             return;
@@ -1908,7 +1927,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             return;
         }
         clearCloseArm();
-        closeArm = { id: row.navigatorId, armedAt: now, hint: closeHintFor(row) };
+        closeArm = armClose(row, now);
         closeArmTimer = setTimeout(() => {
             closeArmTimer = undefined;
             closeArm = undefined;
@@ -2070,6 +2089,7 @@ function createOverlayComponent(initialRows, deps, tui, theme, done, onClosed, i
             }
         },
         refreshDetail,
+        refreshCloseHint(rows) { refreshBackgroundCloseHint(closeArm, rows); },
         notify: notifyDetail,
         showDetail(navigatorId) {
             if (closed)

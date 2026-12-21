@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -78,6 +78,26 @@ test("installed admission schedules both sources across renewal and transfers on
     store.close();
     await first.stop();
   }
+});
+
+test("first startup defers shared scheduling in a nonempty namespace without a database", { skip }, async t => {
+  const { agent, shared, connect } = fixture(t);
+  const existing = join(shared.root, "unrelated");
+  writeFileSync(existing, "keep", { flag: "wx", mode: 0o600 });
+  assert.equal(existsSync(shared.database), false);
+  const host = await startSharedEmbeddedBackground(agent,
+    { installedObservationBuildId: "verified-first", sharedSubagents: true, ordinarySubagents: true });
+  try {
+    await host.client.ready;
+    await host.observation!.run();
+    const activity = host.observation!.activity();
+    assert.equal(activity["observation-background"]?.state, "compatible");
+    assert.equal(activity["observation-subagents"]?.state, "compatible");
+    const store = connect();
+    try { assert.equal(store.readDiscoveryClaim(leaseScope), null); }
+    finally { store.close(); }
+    assert.equal(readFileSync(existing, "utf8"), "keep");
+  } finally { await host.stop(); }
 });
 
 test("an already-open compatible observer keeps its claim path across installed startup and switch", { skip }, async t => {

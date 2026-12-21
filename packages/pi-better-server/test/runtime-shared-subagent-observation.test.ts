@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -217,10 +217,17 @@ test("expired Subagent observation leaves capacity and scoped hints intact until
   embedded.attachSubagentRecipient!({ scope: () => ownerScope, activity: runs => { activity.push(runs.map(run => run.id)); return true; },
     reconcile() {}, enqueue() { assert.fail("uncertain recovery must not invent a successful completion"); } });
   assert.deepEqual(activity.at(-1), [id]);
-  const hintKey = createHash("sha256").update(JSON.stringify([origin.workspace, origin.sessionId])).digest("hex");
-  const marker = join(embedded.root, `subagent-${hintKey}.wake`);
+  function markerFor(sessionId: string) {
+    const key = createHash("sha256").update(JSON.stringify([origin.workspace, sessionId])).digest("hex");
+    return join(embedded.root, `subagent-${key}.wake`);
+  }
+  const marker = markerFor(origin.sessionId);
+  const unrelated = markerFor("unrelated-session");
+  writeFileSync(unrelated, "", { flag: "wx", mode: 0o600 });
   utimesSync(marker, 1, 1);
+  utimesSync(unrelated, 1, 1);
   const originalHint = statSync(marker).mtimeMs;
+  const unrelatedHint = statSync(unrelated).mtimeMs;
 
   let expireOnProbe: number | undefined = 1;
   let denyFreshRecheck = false;
@@ -271,5 +278,6 @@ test("expired Subagent observation leaves capacity and scoped hints intact until
   assert.deepEqual(journal.ownedSlots(reused), []);
   assert.equal(journal.ownedSlots(live).length, 1);
   assert.notEqual(statSync(marker).mtimeMs, originalHint);
+  assert.equal(statSync(unrelated).mtimeMs, unrelatedHint, "recovery must not wake another session in the same workspace");
   assert.doesNotThrow(() => background.accept("capacity", "fill", "digest", live, { capacity: 2 }));
 });
