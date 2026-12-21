@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { replacePlan } from "../../extensions/task-context/plan-state.js";
 import { renderCompactPlan } from "../../extensions/task-context/plan-render.js";
 import { createPlanWidget } from "../../extensions/task-context/plan-widget.js";
 import { renderWorkflowFrame, type WorkflowFrame } from "../../extensions/task-context/workflow-view.js";
 
-test("the Goal button changes pointer and highlight only at its visible edges", () => {
+function useGhostty(t: TestContext) {
+  const program = process.env.TERM_PROGRAM;
+  process.env.TERM_PROGRAM = "ghostty";
+  t.after(() => {
+    if (program === undefined) delete process.env.TERM_PROGRAM;
+    else process.env.TERM_PROGRAM = program;
+  });
+}
+
+test("the Goal button changes pointer and highlight only at its visible edges on Ghostty", t => {
+  useGhostty(t);
   const writes: string[] = [];
   const button = { y: 0, left: 2, right: 8 };
   const widget = createPlanWidget(() => ["  [Goal]"], () => false, () => false, () => {},
@@ -20,13 +30,14 @@ test("the Goal button changes pointer and highlight only at its visible edges", 
   assert.equal(move(7)?.render, false);
   assert.equal(move(8)?.render, true);
   assert.equal(widget.render(12)[1], "  [Goal]");
-  assert.deepEqual(writes, ["\x1b]22;pointer\x1b\\", "\x1b]22;\x1b\\"]);
+  assert.deepEqual(writes, ["\x1b]22;pointer\x1b\\", "\x1b]22;default\x1b\\"]);
 });
 
-test("the workflow divider uses its drag bounds and releases the pointer outside the panel", () => {
+test("the workflow divider uses its drag bounds and releases the pointer outside the panel on Ghostty", t => {
+  useGhostty(t);
   const writes: string[] = [];
   const resize = "\x1b]22;ew-resize\x1b\\";
-  const reset = "\x1b]22;\x1b\\";
+  const reset = "\x1b]22;default\x1b\\";
   const dispatch = (_data: string) => false;
   const tui = { terminal: { write: (data: string) => writes.push(data) }, handleViewportInput: dispatch };
   let frame: WorkflowFrame;

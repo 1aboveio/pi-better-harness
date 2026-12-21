@@ -8,7 +8,8 @@ const HOVER_WATCH = Symbol.for("pi-better-harness.navigator.hover-watch");
 export function createNavigatorPointer(tui, onExit) {
     const host = tui;
     function write(shape) {
-        host.terminal?.write?.("\x1b]22;" + (shape === "col-resize" ? "ew-resize" : shape ?? "") + "\x1b\\");
+        const name = shape === "col-resize" ? "ew-resize" : shape ?? (process.env.TERM_PROGRAM === "ghostty" ? "default" : "");
+        host.terminal?.write?.(`\x1b]22;${name}\x1b\\`);
     }
     function leave() {
         update();
