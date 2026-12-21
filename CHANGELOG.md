@@ -6,6 +6,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.83.2] - 2026-12-21
+
+- Reopening Pi can reuse completed task summaries. A single task update no longer triggers extra history scans across open sessions.
+
+## [pi-better-server@0.20.2] - 2026-12-21
+
+- Share verified summaries of completed logs between Embedded readers, including tasks that finish after their last log write. Wait only for pending file watches and keep periodic history repair separate from individual file changes.
+
+## [pi-better-subagents@0.49.2] - 2026-12-21
+
+- Use Server 0.20.2 to reduce repeated log parsing and history scans in Embedded sessions.
+
+## [pi-better-background-tasks@0.27.2] - 2026-12-21
+
+- Use Server 0.20.2 for the shared Embedded runtime.
+
 ## [pi-better-harness@0.83.1] - 2026-12-21
 
 - Quitting or reloading Pi avoids scanning unrelated subagent history. Background notification recovery skips unclaimed callbacks.
