@@ -1204,7 +1204,7 @@ async function runObservationAcceptance(coordinatorPath) {
     report.stage = "observation-original-control";
     const denied = await a.tool("bg_task_stop", { id: liveId });
     assert.equal(denied.isError, true, JSON.stringify(denied));
-    assert.match(denied.result.content[0].text, /not_accepted/);
+    assert.match(denied.result.content[0].text, /not_accepted: task belongs to another branch\b/);
     assert.equal(operation(liveOperation).terminal_revision, 0);
     const cancelled = await b.tool("bg_task_stop", { id: liveId });
     assert.equal(cancelled.isError, false, JSON.stringify(cancelled));
@@ -1998,7 +1998,13 @@ async function runAcceptance() {
     const lock = new DatabaseSync(coordinatorPath);
     const blockedMarker = join(root, "blocked-task.executions");
     try {
-      lock.exec("BEGIN IMMEDIATE");
+      await until("Fixture could not acquire the coordinator write lock", () => {
+        try { lock.exec("BEGIN IMMEDIATE"); return true; }
+        catch (error) {
+          if (error.code !== "ERR_SQLITE_ERROR" || ![5, 6].includes(error.errcode & 255)) throw error;
+          return false;
+        }
+      });
       const at = performance.now();
       const after = b.events.length;
       const attempt = launch(b, blockedMarker, false);

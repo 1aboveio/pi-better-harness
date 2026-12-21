@@ -27,6 +27,7 @@ export class BackgroundHistory {
   private source: () => any;
   private project: (operations: any[]) => any[];
   private directoryFor: (operation: any) => string;
+  private retained: () => boolean;
   private changed: () => void;
   private pending?: Promise<void>;
   private completed = 0;
@@ -35,7 +36,7 @@ export class BackgroundHistory {
   private generation = 0;
   private watchers = new Map<string, FSWatcher>();
   private activated = false;
-  get active() { return this.activated; }
+  get observing() { return this.activated && this.retained(); }
   private scheduled = false;
   private timer?: ReturnType<typeof setInterval>;
   private changes = 0;
@@ -67,9 +68,11 @@ export class BackgroundHistory {
   reason?: string;
   readonly metrics = { inventories: 0, metadataReads: 0, projections: 0, operationReads: 0, operationQueries: 0, dependencyQueries: 0, inputStats: 0, incrementalBatches: 0 };
 
-  constructor(db: any, directory: string, source: () => any, project: (operations: any[]) => any[], changed: () => void, directoryFor = (_operation: any) => directory) {
+  constructor(db: any, directory: string, source: () => any, project: (operations: any[]) => any[], changed: () => void,
+    directoryFor = (_operation: any) => directory, retained = () => true) {
     this.db = db; this.directory = directory; this.source = source; this.project = project; this.changed = changed;
     this.directoryFor = directoryFor;
+    this.retained = retained;
     db.exec(`CREATE TABLE background_history (key TEXT PRIMARY KEY, id TEXT, workspace TEXT, session TEXT,
       known INTEGER, unreadable INTEGER, state TEXT, started REAL, payload TEXT, signature TEXT, failure TEXT, spawn_pid INTEGER, active INTEGER, context TEXT, dismissed INTEGER);
       CREATE INDEX background_history_scope ON background_history(dismissed, workspace, session, state, started DESC, id DESC);
@@ -98,6 +101,10 @@ export class BackgroundHistory {
       try {
         const watcher = watch(path, { recursive: true }, (_event, file) => {
           if (this.closed) return;
+          if (!this.observing) {
+            if (!file || /(?:meta|result|lost|launch|claim|command|stop|cleanup)\.json$|failures\.jsonl(?:\.observed)?$|^observed[/\\].*\.json$/.test(String(file))) this.sourceChangedWhileIdle();
+            return;
+          }
           const legacy = file && /^tasks[/\\]([A-Za-z0-9_-]+)[/\\](?:meta\.json|failures\.jsonl(?:\.observed)?)$/.exec(String(file));
           if (path !== this.directory && legacy) { this.dirtyLegacy.add(legacy[1]!); this.invalidateOperation(""); return; }
           const match = file && /^tasks[/\\]([^/\\]+)[/\\](?:result|lost|launch|claim|command|stop|cleanup)\.json$|^observed[/\\]([^/\\]+)\.json$/.exec(String(file));
@@ -117,15 +124,28 @@ export class BackgroundHistory {
   invalidate() {
     this.completed = 0; this.generation++; this.legacyOwed = true;
     this.imported = false;
-    if (!this.activated || this.closed || this.scheduled) return;
+    if (!this.observing || this.closed || this.scheduled) return;
     this.scheduled = true;
-    setImmediate(() => { this.scheduled = false; if (!this.closed && !this.pending) this.startRefresh(); });
+    setImmediate(() => { this.scheduled = false; if (this.observing && !this.closed && !this.pending) this.startRefresh(); });
+  }
+
+  sourceChangedWhileIdle() {
+    // Keep the index reusable without chasing task identities between reads.
+    if (this.activated && !this.observing) this.invalidate();
+  }
+
+  suspend() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    this.dirty.clear();
+    this.dirtyLegacy.clear();
+    this.sourceChangedWhileIdle();
   }
 
   invalidateOperation(id: string) {
-    if (!this.activated || this.closed) return;
+    if (!this.observing || this.closed) return;
     this.dirty.add(id);
-    if (!this.scheduled) { this.scheduled = true; setImmediate(() => { this.scheduled = false; if (!this.closed && !this.pending) this.startRefresh(); }); }
+    if (!this.scheduled) { this.scheduled = true; setImmediate(() => { this.scheduled = false; if (this.observing && !this.closed && !this.pending) this.startRefresh(); }); }
   }
 
   private operationInput(op: any) {
@@ -142,7 +162,7 @@ export class BackgroundHistory {
   }
 
   repairOperation(op: any, id: string) {
-    if (!this.activated || this.closed) return;
+    if (!this.observing || this.closed) return;
     if (!this.imported) { this.invalidateOperation(id); return; }
     const previous = this.db.prepare("SELECT signature FROM background_history WHERE key=?").get(`d:${id}`);
     if (op?.owner_kind !== "parent-session" || op.observer_kind !== "local-supervisor") {
@@ -156,7 +176,8 @@ export class BackgroundHistory {
   }
 
   reconcile(checkRecent = false) {
-    if (!this.activated || this.closed) return;
+    if (!this.observing || this.closed) return;
+    if (!this.timer) { this.prepareRead(); return; }
     const version = this.sourceVersion();
     if (version !== this.observedVersion) { this.observedVersion = version; this.invalidateLegacy(); }
     if (checkRecent && process.platform === "darwin" && Date.now() >= this.nextLegacyProbe && this.queryStatus === "ready") {
@@ -185,10 +206,16 @@ export class BackgroundHistory {
     if (this.source()?.observationActive) return;
     if (this.closed || this.pending) return;
     const previous = this.queryStatus, changes = this.changes;
+    const generation = this.generation;
     this.status = "rebuilding";
-    this.pending = Promise.resolve().then(() => this.refresh(version ?? this.sourceVersion())).catch(error => {
-      for (const id of this.applying) this.dirty.add(id);
-      for (const id of this.applyingLegacy) this.dirtyLegacy.add(id);
+    this.pending = Promise.resolve().then(() => {
+      if (generation !== this.generation) throw this.sourceChanged;
+      return this.refresh(version ?? this.sourceVersion(), generation);
+    }).catch(error => {
+      if (this.observing) {
+        for (const id of this.applying) this.dirty.add(id);
+        for (const id of this.applyingLegacy) this.dirtyLegacy.add(id);
+      }
       if (!this.closed) {
         this.status = error === this.sourceChanged ? "rebuilding" : "degraded";
         this.reason = error === this.sourceChanged ? undefined : String(error);
@@ -205,8 +232,8 @@ export class BackgroundHistory {
 
   private prepareRead() {
     this.observeSources();
-    if (!this.activated) {
-      this.activated = true;
+    this.activated = true;
+    if (this.observing && !this.timer) {
       this.timer = setInterval(() => { this.legacyOwed = true; this.startRefresh(); }, 30000); this.timer.unref();
     }
     const version = this.sourceVersion();
@@ -218,7 +245,7 @@ export class BackgroundHistory {
   }
 
   read(scope: WorkScope, published = false, durableWorkspace = scope.cwd) {
-    if (!published || !this.activated) this.prepareRead();
+    if (!published || !this.activated || this.observing && !this.timer) this.prepareRead();
     const workspaceKey = !scope.backgroundAll && durableWorkspace !== scope.cwd ? ":" + JSON.stringify(durableWorkspace) : "";
     const resource = `list:${sessionScopeKey({ all: scope.backgroundAll, origin: { cwd: scope.cwd, sessionId: scope.sessionId }, processId: scope.processId })}:${[...(scope.statuses ?? [])].sort().join(",")}${workspaceKey}`;
     const ownerClauses: string[] = [], ownerArgs: any[] = [];
@@ -288,8 +315,7 @@ export class BackgroundHistory {
   }
 
   private readonly sourceChanged = new Error("Background history source replaced during refresh");
-  private async refresh(version: string) {
-    const generation = this.generation;
+  private async refresh(version: string, generation: number) {
     const ownerBusy = () => {
       if (generation !== this.generation) throw this.sourceChanged;
       return !this.closed && this.source()?.observationActive;
@@ -356,6 +382,7 @@ export class BackgroundHistory {
       if (!operations.length) break;
       for (const op of operations) {
         if (this.closed) return;
+        if (generation !== this.generation) throw this.sourceChanged;
         const key = `d:${op.operation_id}`;
         const { context, active, signature } = this.operationInput(op);
         let meta;
@@ -379,6 +406,7 @@ export class BackgroundHistory {
     let batch = 0;
     for (const id of ids) {
       if (this.closed) return;
+      if (generation !== this.generation) throw this.sourceChanged;
       if (!/^[A-Za-z0-9_-]+$/.test(id)) continue;
       const key = `l:${id}`, path = join(tasksDir(), id);
       this.metrics.inputStats += 3;

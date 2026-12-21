@@ -106,7 +106,7 @@ model.snapshot = (scope, published = false) => observeExecution("snapshot", () =
   const key = JSON.stringify(scope ?? {});
   // Explicit exact and history requests verify their sources inside snapshot().
   // During publication identical subscribers can share the committed observation.
-  const cacheable = published || !scope?.backgroundHistory && !(scope?.background && scope.id);
+  const cacheable = published || !scope.background || !scope.backgroundHistory && !scope.id && model.hasRetainedBackgroundRead(scope);
   const revision = cacheable ? model.contentRevision(scope, published) : undefined;
   // Historical IDs can outlive the parent's active/recent observation window.
   const previous = cacheable ? cache.get(key) : undefined;

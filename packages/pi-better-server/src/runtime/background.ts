@@ -73,7 +73,11 @@ export class BackgroundObservation {
   private nextScopeVersion = 0;
   private directory: string;
   private enabled = false;
-  private allRequested = false;
+  private unscopedAllRequested = false;
+  private allSubscriptions = 0;
+  private reading?: WorkScope;
+  private get allRequested() { return this.unscopedAllRequested || this.allSubscriptions > 0 || this.reading?.backgroundAll === true; }
+  private get broadDemand() { return this.allRequested || this.historySubscriptions > 0; }
   private history?: BackgroundHistory;
   private historySubscriptions = 0;
   private legacy = new Map<string, BackgroundScope>();
@@ -181,8 +185,8 @@ export class BackgroundObservation {
           const id = (match[1] ?? match[2])!;
           // Foreign file events cannot initiate a task read in a scoped worker.
           // New tasks enter through the journal or the scoped repair inventory.
-          const operationId = this.scoped && !this.allRequested && !this.history?.active
-            ? this.taskOperations.get(id)
+          const operationId = this.scoped && !this.broadDemand
+            ? this.scopeDirty ? undefined : this.taskOperations.get(id)
             : this.db?.prepare("SELECT operation_id FROM operations WHERE task_id=? AND observer_kind='local-supervisor'").get(id)?.operation_id;
           if (operationId) {
             if (this.dirtyOperations.size < 256) this.dirtyOperations.add(operationId);
@@ -222,13 +226,13 @@ export class BackgroundObservation {
       if (!this.ready) throw new Error("Background inbox coverage is unverified");
       if (this.status === "degraded") throw new Error(this.reason);
       return this.db;
-    }, operations => this.project(operations, false), changed, op => this.directoryFor(op));
+    }, operations => this.project(operations, false), changed, op => this.directoryFor(op), () => !this.scoped || this.historySubscriptions > 0);
     if (!options.defer) this.initialize();
   }
   private scopedOwners(): ScopedOwners | undefined {
-    if (!this.scoped || this.allRequested || this.history?.active) return;
+    if (!this.scoped || this.broadDemand) return;
     const parents = new Set<string>();
-    for (const entry of this.legacy.values()) if (!entry.workspaceIssue && entry.origin.sessionId) {
+    for (const entry of this.legacy.values()) if (this.demands(entry) && !entry.workspaceIssue && entry.origin.sessionId) {
       parents.add(JSON.stringify([entry.origin.cwd, entry.origin.sessionId]));
       parents.add(entry.durableKey);
     }
@@ -250,6 +254,10 @@ export class BackgroundObservation {
     return { keys, sql: ` AND (owner_kind,owner_workspace,owner_session_id) IN
       (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?))`,
       args: [JSON.stringify(owners.sort())] };
+  }
+  private demands(entry: BackgroundScope) {
+    return !this.scoped || entry.references > 0 ||
+      (entry.origin.cwd === this.reading?.cwd && entry.origin.sessionId === this.reading?.sessionId);
   }
   initialize(): void {
     if (this.closed) throw new Error("Background observation is closed");
@@ -321,14 +329,19 @@ export class BackgroundObservation {
         this.repairComplete = false;
         this.terminalProjections.clear();
         this.taskOperations.clear();
+        // Hints accepted under the previous demand cannot select exact reads
+        // after it ends. The inventory and bounded repair rebase on current demand.
+        this.dirtyOperations.clear();
       }
       let batch: any;
       if (this.db && this.hasInputVersions) {
         batch = this.inbox.receive(this.db, this.identity);
+        if (batch.size) this.history?.sourceChangedWhileIdle();
         for (const [scope, seq] of batch) if (scope !== "*") {
           const [session, workspace, operationId] = JSON.parse(scope);
           const key = JSON.stringify([workspace, session]);
-          if (!owners || owners.keys.has(key) || this.terminalProjections.has(operationId)) {
+          const previousTask = this.terminalProjections.get(operationId)?.operation.task_id;
+          if (!owners || owners.keys.has(key) || (previousTask && this.taskOperations.get(previousTask) === operationId)) {
             this.dirtyOperations.add(operationId);
             this.scopeVersions.set(key, Number(seq));
           }
@@ -341,7 +354,7 @@ export class BackgroundObservation {
       this.changedOperations.clear();
       this.repairIds.clear();
       if (this.db) this.repairOperations(pollLegacy, owners);
-      for (const row of this.rows) {
+      for (const row of demandChanged ? [] : this.rows) {
         if ((row.progress?.nextDeadline ?? Infinity) <= Date.now()) this.dirtyOperations.add(row.operationId);
       }
       const hasPendingIndex = Boolean(this.db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_parent_callbacks'").get());
@@ -376,6 +389,9 @@ export class BackgroundObservation {
         }
         this.recent = [...recent.values()].sort((a, b) => b.terminal_at - a.terminal_at || b.operation_id.localeCompare(a.operation_id)).slice(0, DISCOVERY_PAGE_SIZE);
         this.recentRevision = revision;
+      } else {
+        this.recent = [];
+        this.recentRevision = undefined;
       }
       this.recent = this.recent.filter(op => Date.now() - op.terminal_at < 30000);
       const changedIds = new Set(this.changedOperations.keys());
@@ -435,8 +451,9 @@ export class BackgroundObservation {
         }
         if (op.observer_kind !== "local-supervisor" || !this.legacy.size) continue;
         const direct = op.owner_kind === "parent-session" && JSON.stringify([op.owner_workspace, op.owner_session_id]);
-        if (direct && !this.legacy.has(direct) && !prior) {
-          this.retainedParentKeys ??= new Set(Array.from(this.legacy.values(), entry => entry.durableKey));
+        const entry = direct && this.legacy.get(direct);
+        if (direct && !(entry && this.demands(entry)) && !prior) {
+          this.retainedParentKeys ??= new Set([...this.legacy.values()].filter(entry => entry.references || !this.scoped).map(entry => entry.durableKey));
           if (!this.retainedParentKeys.has(direct)) continue;
         }
         if (!projected.has(id)) projected.set(id, this.project([op])[0]);
@@ -448,11 +465,13 @@ export class BackgroundObservation {
       }
       // Journal entries and runner hints say nothing about unrelated legacy files.
       // The periodic inventory verifies old writers even when no journal event arrives.
-      const scan = this.legacy.size && (pollLegacy || this.status !== "ready") ? beginOriginIndexScan(this.legacyIndexState) : undefined;
+      const scan = (pollLegacy || this.status !== "ready") && [...this.legacy.values()].some(entry => this.demands(entry))
+        ? beginOriginIndexScan(this.legacyIndexState) : undefined;
       const origins = new Map<string, LegacyActivity>();
       let changed = changedParents.size > 0 || this.status !== "ready";
       if (pollLegacy) void this.pollWorkspaces();
       for (const [key, retained] of this.legacy) {
+        if (!this.demands(retained)) continue;
         let entry = retained;
         const target = entry.references && this.resolvedWorkspaces.get(entry);
         if (target) {
@@ -505,7 +524,7 @@ export class BackgroundObservation {
       this.dirtyOperations.clear();
       if (this.inbox.hasPendingChanges) this.schedule();
       if (this.expiry) clearTimeout(this.expiry);
-      const deadlines = [...rows.flatMap(row => row.progress?.nextDeadline ?? []), ...this.recent.map(op => op.terminal_at + 30000), ...[...this.legacy.values()].flatMap(entry => [
+      const deadlines = [...rows.flatMap(row => row.progress?.nextDeadline ?? []), ...this.recent.map(op => op.terminal_at + 30000), ...[...this.legacy.values()].filter(entry => this.demands(entry)).flatMap(entry => [
         entry.recentDeadline ?? NaN, entry.legacyDeadline ?? NaN])].filter(Number.isFinite);
       if (deadlines.length) {
         const delay = Math.max(1, Math.min(2_147_483_647, Math.min(...deadlines) - Date.now()));
@@ -527,7 +546,7 @@ export class BackgroundObservation {
   }
   private repairOperations(maintenance: boolean, owners?: ScopedOwners) {
     let page: any[];
-    if (!this.repairComplete || maintenance && (!this.hasInputVersions || this.history?.active && Date.now() >= this.nextHistoryRepair)) {
+    if (!this.repairComplete || maintenance && (!this.hasInputVersions || this.history?.observing && Date.now() >= this.nextHistoryRepair)) {
       page = this.db.prepare("SELECT * FROM operations WHERE observer_kind='local-supervisor' AND operation_id>?" + (owners?.sql ?? "") + " ORDER BY operation_id LIMIT ?")
         .all(this.repairAfter, ...(owners?.args ?? []), ENTITY_BUDGET);
       this.repairAfter = page.length === ENTITY_BUDGET ? page.at(-1).operation_id : "";
@@ -572,7 +591,7 @@ export class BackgroundObservation {
       || (owner.branchId ?? null) !== (op.owner_branch_id ?? null) || (owner.goalId ?? null) !== (op.owner_goal_id ?? null) || recipient.kind !== "parent-session") return undefined;
     return {parentAgentId: owner.sessionId, parentRecipient: recipient, readOnly: true};
   }
-  private project(operations: any[], useCache = true) {
+  private project(operations: any[], useCache = true, trackHints = useCache) {
       return operations.map((op: any) => {
         try {
         const saved = this.terminalProjections.get(op.operation_id);
@@ -623,7 +642,13 @@ export class BackgroundObservation {
         const version = JSON.stringify([op, directory, identities, waits, parent]);
         // Both paths validate authority, file identities and dependencies above.
         // History mode changes accounting/invalidation, not projection identity.
-        if (cached?.version === version) { cached.dependencyVersion = dependencyVersion; this.terminalProjections.set(op.operation_id, cached); this.metrics.projectionHits++; return cached.row; }
+        if (cached?.version === version) {
+          cached.dependencyVersion = dependencyVersion;
+          this.terminalProjections.set(op.operation_id, cached);
+          if (this.scoped && trackHints) this.taskOperations.set(op.task_id, op.operation_id);
+          this.metrics.projectionHits++;
+          return cached.row;
+        }
         if (useCache) this.history?.invalidateOperation(op.operation_id);
         this.metrics.runnerSnapshots++;
         work.snapshots++;
@@ -643,14 +668,14 @@ export class BackgroundObservation {
           signal: inspection?.result?.signal ?? null, logPaths: inspection?.logs ?? {} };
         this.terminalProjections.delete(op.operation_id);
         this.terminalProjections.set(op.operation_id, { version, authority, directory, operation: op, inspection, row, dependencyVersion });
-        if (this.scoped) this.taskOperations.set(op.task_id, op.operation_id);
+        if (this.scoped && trackHints) this.taskOperations.set(op.task_id, op.operation_id);
         if (this.terminalProjections.size > 4096) {
           const oldest = this.terminalProjections.keys().next().value!;
           this.taskOperations.delete(this.terminalProjections.get(oldest)!.operation.task_id);
           this.terminalProjections.delete(oldest);
         }
         return row;
-        } catch (error) { this.dirtyOperations.add(op.operation_id); throw error; }
+        } catch (error) { if (trackHints || !this.scoped) this.dirtyOperations.add(op.operation_id); throw error; }
       }).filter(Boolean).map(row => {
         if (!row.active) return row;
         const projection = this.terminalProjections.get(row.operationId);
@@ -690,7 +715,7 @@ export class BackgroundObservation {
         AND terminal_revision>0 AND terminal_at >= $after ORDER BY terminal_at DESC,operation_id DESC LIMIT $limit`)
         .all({ $cwd: entry.origin.cwd, $workspace: entry.durableWorkspace, $session: entry.origin.sessionId ?? "",
           $after: Date.now() - 30000, $limit: DISCOVERY_PAGE_SIZE });
-      entry.recent = this.project(operations).filter(row => this.belongsToDurableOrigin(row, entry.origin, entry.durableWorkspace));
+      entry.recent = this.project(operations, true, this.demands(entry)).filter(row => this.belongsToDurableOrigin(row, entry.origin, entry.durableWorkspace));
       entry.recentRevision = revision;
     } else {
       const rows = new Map(entry.recent.filter(row => Date.now() - row.endedAt < 30000).map(row => [row.operationId, row]));
@@ -784,7 +809,7 @@ export class BackgroundObservation {
   }
   private replaceWorkspace(key: string, origin: BackgroundOrigin, target: {path: string; issue?: string}, references: number) {
     this.retainedParentKeys = undefined;
-    if (this.scoped) this.scopeDirty = true;
+    if (this.scoped && (references || this.reading?.cwd === origin.cwd && this.reading?.sessionId === origin.sessionId)) this.scopeDirty = true;
     const entry: BackgroundScope = {origin, durableWorkspace: target.path, durableKey: JSON.stringify([target.path, origin.sessionId]),
       workspaceIssue: target.issue, references, rows: [], recent: [], pending: [], signature: "", legacyDeadline: null,
       version: ++this.nextScopeVersion, bindingDirty: this.legacy.has(key)};
@@ -827,32 +852,56 @@ export class BackgroundObservation {
   retain(scope: WorkScope) {
     if (!this.ready) this.enabled = true;
     const entry = this.legacyScope(scope);
+    const demandChanged = this.scoped && (!entry.references || scope.backgroundAll && !this.allSubscriptions || scope.backgroundHistory && !this.historySubscriptions);
     entry.references++;
+    if (scope.backgroundAll) this.allSubscriptions++;
     if (scope.backgroundHistory) this.historySubscriptions++;
+    if (demandChanged) {
+      this.retainedParentKeys = undefined;
+      this.scopeDirty = true;
+      this.schedule();
+    }
     const key = JSON.stringify([scope.cwd, scope.sessionId]);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      this.legacy.get(key)!.references--;
-      if (scope.backgroundHistory) this.historySubscriptions--;
-      if (this.scoped && !this.legacy.get(key)!.references) {
-        this.legacy.delete(key);
+      const entry = this.legacy.get(key)!;
+      entry.references--;
+      const lastAll = scope.backgroundAll && --this.allSubscriptions === 0;
+      const lastHistory = scope.backgroundHistory && --this.historySubscriptions === 0;
+      if (this.scoped && lastHistory) this.history?.suspend();
+      if (this.scoped && (!entry.references || lastAll || lastHistory)) {
+        if (!entry.references) this.legacy.delete(key);
         this.retainedParentKeys = undefined;
         this.scopeDirty = true;
         this.schedule();
       }
     };
   }
+  hasRetainedRead(scope: WorkScope) {
+    return !this.scoped || Boolean((!scope.backgroundAll || this.allSubscriptions) && this.legacy.get(JSON.stringify([scope.cwd, scope.sessionId]))?.references);
+  }
+  withRead<T>(scope: WorkScope, read: () => T): T {
+    if (this.reading || (scope.id && !scope.backgroundHistory) || this.hasRetainedRead(scope)) return read();
+    this.reading = scope;
+    this.scopeDirty = true;
+    try { return read(); }
+    finally {
+      this.reading = undefined;
+      this.scopeDirty = true;
+      this.schedule();
+    }
+  }
   private enable(scope: WorkScope) {
     if (!scope.cwd) throw new Error("Background activity requires an exact workspace");
-    const newlyGlobal = scope.backgroundAll && !this.allRequested;
-    if (scope.backgroundAll) this.allRequested = true;
+    const newlyGlobal = !this.scoped && scope.backgroundAll && !this.unscopedAllRequested;
+    if (newlyGlobal) this.unscopedAllRequested = true;
     if (this.scoped) this.legacyScope(scope);
-    if (!this.enabled || newlyGlobal || this.scopeDirty) { this.enabled = true; this.refresh({ pollLegacy: false }); }
+    if (!this.enabled || newlyGlobal || this.scopeDirty || this.allRequested && this.recentRevision === undefined) { this.enabled = true; this.refresh({ pollLegacy: false }); }
   }
   read(scope: WorkScope, index?: any): any[] {
-    return this.query(scope, index).rows;
+    return this.withRead(scope, () => this.query(scope, index).rows);
   }
   query(scope: WorkScope, index?: any, published = false): { rows: any[]; nextDeadline: number | null } {
     if (!this.ready) { this.enabled = true; return { rows: [], nextDeadline: null }; }
@@ -865,7 +914,7 @@ export class BackgroundObservation {
       if (!/^[A-Za-z0-9_-]+$/.test(scope.id)) throw new Error("Invalid Background task ID");
       const operations = this.db?.prepare("SELECT * FROM operations WHERE task_id=? AND observer_kind='local-supervisor'").all(scope.id) ?? [];
       const workspacePath = this.legacyScope(scope).durableWorkspace;
-      const durable = this.project(operations).filter(row => this.belongsToDurableOrigin(row, scope, workspacePath) && row.dismissedAt === undefined && (!scope.active || row.active));
+      const durable = this.project(operations, true, false).filter(row => this.belongsToDurableOrigin(row, scope, workspacePath) && row.dismissedAt === undefined && (!scope.active || row.active));
       const local = observeOriginActivity(scope, [], scope.id);
       const workspace = scope.sessionId ? observeOriginActivity({ cwd: scope.cwd }, [], scope.id) : undefined;
       const visible = [...local.rows.filter((row: any) => !row.callbackOrigin || scope.sessionId || row.spawnPid === scope.processId),
