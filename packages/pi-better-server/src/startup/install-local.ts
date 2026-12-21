@@ -59,7 +59,9 @@ export async function prepareInstalledRuntime(packageDir: string, agentDir: stri
   const { build } = decodeServerArchive(bytes);
   if (build.platform !== platform || build.nodeVersion !== version || build.serverVersion !== serverVersion) throw new Error("Unexpected packaged Server build");
   return stageLocalRuntime({ artifact: { build, bytes, sha256: digest(bytes) }, agentDir: selectedAgent,
-    signal: AbortSignal.timeout(120_000) });
+    // Windows can spend up to four minutes installing dependencies after
+    // extracting Node. Keep this detached warmup separate from client timeouts.
+    signal: AbortSignal.timeout(process.platform === "win32" ? 360_000 : 120_000) });
 }
 
 export async function installLocalServer(packageDir: string, agentDir: string): Promise<ActivationResult> {

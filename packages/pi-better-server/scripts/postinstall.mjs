@@ -15,9 +15,11 @@ function prepareWindows(packageDir, agentDir) {
     mkdirSync(addon, { recursive: true });
     copyFileSync(binding, join(addon, "index.node"));
     copyFileSync(join(packageDir, "dist", "install.mjs"), join(work, "install.mjs"));
+    // prepareInstalledRuntime cancels cooperatively. A second timeout here
+    // can kill the caller before the installer releases its build lock.
     execFileSync(process.execPath, ["--input-type=module", "-e",
       'import { prepareInstalledRuntime } from "./install.mjs"; await prepareInstalledRuntime(...process.argv.slice(1));',
-      packageDir, agentDir], { cwd: work, windowsHide: true, stdio: "ignore", timeout: 150_000 });
+      packageDir, agentDir], { cwd: work, windowsHide: true, stdio: "ignore" });
   } finally {
     rmSync(work, { recursive: true, force: true, maxRetries: 5 });
   }

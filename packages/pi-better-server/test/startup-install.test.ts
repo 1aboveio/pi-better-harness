@@ -706,6 +706,32 @@ test("installer rejects a runtime whose Node version differs from its artifact",
   assert.equal(existsSync(join(setup.root, "releases", setup.artifact.build.contentId)), false);
 });
 
+test("a cleanup error during cancellation cannot strand the installer's build lock", async t => {
+  const setup = fixture(t);
+  const work = setup.work("interrupted-cleanup");
+  const hook = join(work, "busy-directory.mjs");
+  writeFileSync(hook, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const remove = fs.rmSync;
+fs.rmSync = function(path, ...args) {
+  if (path === ${JSON.stringify(join(work, "release"))}) throw new Error('EBUSY: candidate still open');
+  return remove.call(this, path, ...args);
+};
+syncBuiltinESMExports();`);
+  writeFileSync(join(work, "node/lib/node_modules/npm/bin/npm-cli.js"),
+    `require('node:fs').writeFileSync(${JSON.stringify(join(work, "cancel"))}, '');`);
+  const result = await execute(join(work, "node/bin/node"), ["--import", hook, join(work, "installer.ts"),
+    work, setup.root, setup.artifact.sha256, "online", setup.artifact.build.contentId, "--caller-cleans"],
+    { HOME: setup.home, PATH: process.env.PATH });
+  assert.notEqual(result.exitCode, 0);
+  assert.match(result.stderr, /installation cancelled/);
+  assert.match(result.stderr, /EBUSY: candidate still open/);
+  assert.deepEqual(readdirSync(join(setup.root, "locks")), []);
+  assert.equal(existsSync(join(setup.root, "releases", setup.artifact.build.contentId)), false);
+  const retry = await setup.install(setup.work("retry"));
+  assert.equal(retry.exitCode, 0, retry.stderr);
+});
+
 test("cancelled install removes only its candidate and releases its owner lock", async (t) => {
   const setup = fixture(t);
   const path = setup.work("cancelled"); writeFileSync(join(path, "cancel"), "");

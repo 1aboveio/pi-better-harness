@@ -200,9 +200,11 @@ try {
   process.stderr.write(`Runtime staging ${code === "ENOSPC" ? "disk space" : code === "EACCES" || code === "EPERM" ? "permission" : "verification/install"}: ${String(error)}\n`);
   process.exitCode = 1;
 } finally {
+  // Publication is finished. A busy private staging directory must not block
+  // the next installer from acquiring this build.
+  if (acquired && lock) rmSync(lock, { recursive: true, force: true, maxRetries: 3 });
   const sameStage = !cleanLocalStage || (ownsWork && localStageIdentity(work) === expectedStage);
   if (candidate && sameStage) removeOwned(candidate);
-  if (acquired && lock) rmSync(lock, { recursive: true, force: true });
   if (ownsWork) {
     if (cleanLocalStage) {
       if (localStageIdentity(work) === expectedStage) rmSync(work, { recursive: true, force: true, maxRetries: 3 });
