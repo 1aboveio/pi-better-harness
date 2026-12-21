@@ -57,6 +57,17 @@ for (const count of [16, 256]) test(`recovery skips ${count} unclaimed callbacks
     try {
         for (let i = 0; i < count; i++) operation(store, `fresh-${i}`);
         db.exec("UPDATE operations SET terminal_revision=1,terminal_at=100,phase='terminal'");
+        // An inner join can hide a full pending scan from the JSON counter.
+        // Inspect the outer loop of the actual recovery statement as well.
+        const prepare = db.prepare.bind(db);
+        const outerLoops: string[] = [];
+        db.prepare = (sql) => {
+            if (sql.includes('AS callback_claim')) {
+                const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(scope.workspace, scope.sessionId, '', '["main"]', 'first');
+                outerLoops.push(String(plan[0].detail));
+            }
+            return prepare(sql);
+        };
         // Count actual predicate evaluations, including rows rejected before LIMIT.
         const jsonType = builtin.prepare('SELECT json_type(?, ?) AS kind');
         let missing = 0, held = 0;
@@ -72,6 +83,10 @@ for (const count of [16, 256]) test(`recovery skips ${count} unclaimed callbacks
         });
         assert.equal(claim('first').length, 16);
         assert.equal(missing, 0);
+        assert.ok(outerLoops.length > 0);
+        for (const loop of outerLoops) {
+            assert.match(loop, /^SEARCH .*shared_callback_claims_owner \(owner_workspace=\? AND owner_session_id=\?/);
+        }
         assert.equal(claim('second').length, count === 16 ? 0 : 16);
         assert.ok(held > 0, 'the probe observed real held claims');
         assert.equal(missing, 0);
