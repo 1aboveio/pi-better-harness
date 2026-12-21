@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { WorkReadModel } from "../src/runtime/read-model.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
@@ -23,12 +24,121 @@ function fixture() {
   return { root, agent, base, runs, put };
 }
 
+test("reopening Embedded reuses completed log summaries and invalidates changed logs", async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.root, { recursive: true, force: true }));
+  const event = (cost: number, at: number) => JSON.stringify({ type: "message_end", at,
+    message: { role: "assistant", stopReason: "stop", usage: { input: 3, output: 2, cost: { total: cost } } } }) + "\n";
+  const ids = ["sa_history_a", "sa_history_b"];
+  for (const id of ids) {
+    f.put(id, { status: "completed" });
+    writeFileSync(join(f.runs, id, "output.log"), Array.from({ length: 1000 }, (_, i) => event(0.01, i)).join(""));
+  }
+  const open = async () => {
+    const model = new WorkReadModel(f.agent, "reopen", { baseDir: f.base, durableDir: join(f.root, "durable"),
+      processLocalIndexes: true, intervalMs: 60000 });
+    try {
+      const before = model.metrics.logReads;
+      await model.reconcile();
+      const snapshot = model.snapshot();
+      assert.equal(snapshot.status, "ready");
+      assert.equal(snapshot.rows.length, 2);
+      return { events: model.metrics.logReads.parsedEvents - before.parsedEvents, bytes: model.metrics.logReads.bytes - before.bytes, rows: snapshot.rows };
+    } finally { await model.close(); }
+  };
+  const first = await open(), second = await open();
+  assert.equal(first.events, 2000);
+  assert.deepEqual(second.rows, first.rows);
+  assert.equal(second.events, 0);
+  assert.equal(second.bytes, 0);
+  appendFileSync(join(f.runs, ids[0]!, "output.log"), event(1, 1000));
+  const changed = await open();
+  assert.equal(changed.events, 1001);
+  assert.match((changed.rows.find(row => row.meta.id === ids[0]) as any).display.spend, /11\.00/);
+  const cache = join(f.agent, "completed-log-summaries");
+  for (const slot of readdirSync(cache)) writeFileSync(join(cache, slot), "{");
+  const recovered = await open();
+  assert.equal(recovered.events, 2001);
+  assert.deepEqual(recovered.rows, changed.rows);
+});
+
+test("Embedded reuses a large completed log only after the final usage batch", async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.root, { recursive: true, force: true }));
+  const id = "sa_large_history";
+  f.put(id, { status: "completed" });
+  const padding = JSON.stringify({ type: "message_update", message: { role: "assistant", content: "x".repeat(60000) } }) + "\n";
+  const usage = JSON.stringify({ type: "message_end", message: { role: "assistant", usage: { input: 1, cost: { total: 1 } } } }) + "\n";
+  writeFileSync(join(f.runs, id, "output.log"), usage + padding.repeat(25) + usage);
+  const open = () => new WorkReadModel(f.agent, "large", { baseDir: f.base, durableDir: join(f.root, "durable"),
+    processLocalIndexes: true, intervalMs: 60000 });
+  const first = open();
+  try {
+    await first.reconcile();
+    assert.equal((first.snapshot().rows[0] as any).display.coverage.complete, false);
+    await first.reconcile();
+    assert.equal((first.snapshot().rows[0] as any).display.coverage.complete, true);
+  } finally { await first.close(); }
+  const next = open();
+  try {
+    const before = next.metrics.logReads.bytes;
+    await next.reconcile();
+    assert.match((next.snapshot().rows[0] as any).display.spend, /2\.00/);
+    assert.equal(next.metrics.logReads.bytes - before, 0);
+  } finally { await next.close(); }
+});
+
 async function settleHints(model: WorkReadModel) {
   // A completed turn can schedule another turn before its waiter resumes.
   let pending: Promise<void> | undefined;
   while ((pending = (model as any).pending)) await pending;
   assert.equal(model.metrics.scheduling.queued, 0, "hint obligations must be drained");
 }
+
+for (const unrelated of [1, 16]) test(`exact changes do not advance history repair across ${unrelated} unrelated Embedded readers`, async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = fixture();
+  const models: WorkReadModel[] = [];
+  t.after(async () => {
+    await Promise.all(models.map(model => model.close()));
+    rmSync(f.root, { recursive: true, force: true });
+  });
+  for (let i = 0; i < 256; i++) f.put(`sa_history_${i}`, { status: "completed" });
+  let rechecks = 0, affected = 0, unrelatedFrames = 0;
+  for (let i = 0; i <= unrelated; i++) {
+    const model = new WorkReadModel(f.agent, `reader-${i}`, { baseDir: f.base, processLocalIndexes: true,
+      watch: () => {
+        const ready = Promise.resolve();
+        let checked = false;
+        return new class extends EventEmitter {
+          get ready() { if (checked) rechecks++; checked = true; return ready; }
+          close() {}
+        }();
+      } });
+    models.push(model);
+  }
+  await Promise.all(models.map(model => model.reconcile()));
+  t.mock.timers.tick(1000);
+  await Promise.all(models.map(settleHints));
+  for (const [i, model] of models.entries()) {
+    assert.equal(model.metrics.scheduling.repairEntries, 256 + 128);
+    model.onChange(() => { if (i) unrelatedFrames++; else affected++; }, { cwd: f.root, sessionId: i ? `other-${i}` : "parent" });
+  }
+  rechecks = 0;
+  f.put("sa_history_0", { status: "completed", name: "changed" });
+  for (const model of models) model.fileHint(join(f.runs, "sa_history_0"), "meta.json");
+  await Promise.all(models.map(settleHints));
+  assert.equal(models[0]!.snapshot({ id: "sa_history_0" }).rows[0]?.meta.name, "changed");
+  assert.equal(affected, 1);
+  assert.equal(unrelatedFrames, 0);
+  const extra = models.reduce((n, model) => n + model.metrics.scheduling.repairEntries - 384, 0);
+  t.diagnostic(JSON.stringify({ unrelated, extra, rechecks }));
+  assert.equal(extra, 0);
+  assert.equal(rechecks, 0);
+  t.mock.timers.tick(1000);
+  await Promise.all(models.map(settleHints));
+  for (const model of models) assert.equal(model.metrics.scheduling.repairEntries, 512);
+});
 
 test("retired root and child watcher callbacks cannot schedule repair", async () => {
   const f = fixture(); f.put("sa_retired");

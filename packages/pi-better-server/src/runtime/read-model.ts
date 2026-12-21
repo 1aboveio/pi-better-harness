@@ -1,11 +1,11 @@
 import { discoveryWorkspace } from "./domain/subagents/workspace-scope.domain.mjs";
 import { affectedAttempts } from "./attempt-invalidation.ts";
 import { processMatchesStart } from "../daemon-owner.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { opendir, readFile, stat, writeFile, mkdir, rename } from "node:fs/promises";
 import { watchSource, type SourceWatch, type SourceWatcher as FSWatcher } from "./source-watch.ts";
 import { basename, dirname, relative, join, resolve, sep } from "node:path";
-import { realpathSync, readdirSync, statSync, mkdirSync } from "node:fs";
+import { realpathSync, readdirSync, statSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { setImmediate as yieldTurn } from "node:timers/promises";
@@ -39,6 +39,41 @@ export interface WorkSnapshot {
   resyncRequired?: boolean; resyncReason?: string;
 }
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+// Embedded workers have independent in-memory checkpoints. Share only final
+// display and health facts, never process state, delivery or task authority.
+// 16K slots of 8 KiB each. A collision or a concurrent replacement is a miss.
+function completedSummary(root: string, log: string, signature: string) {
+  const directory = join(root, "completed-log-summaries");
+  const key = hash([1, log, signature, process.env.PI_SUBAGENT_MAX_LOG_PARSE_BYTES, process.env.PI_SUBAGENT_MAX_HEALTH_READ_BYTES]);
+  const path = join(directory, String(parseInt(hash(basename(dirname(log))).slice(0, 4), 16) % 16384));
+  const limit = 8192;
+  return {
+    load() {
+      try {
+        const info = lstatSync(path, { throwIfNoEntry: false });
+        if (!info?.isFile() || info.size > limit) return;
+        const entry = JSON.parse(readFileSync(path, "utf8"));
+        if (entry.key === key && entry.display?.coverage?.complete && Array.isArray(entry.health?.facts?.activeTools)
+            && entry.checksum === hash([key, entry.display, entry.health])) return entry;
+      } catch { /* Replay on a missing or damaged entry. */ }
+    },
+    save(display: any, health: any) {
+      if (!display?.coverage?.complete || health?.rawLog?.error || !health?.facts || health.rawLog.windowTruncated) return;
+      const temp = `${path}.${randomUUID()}`;
+      try {
+        const info = statSync(log, { bigint: true });
+        if (`${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` !== signature) return;
+        const payload = JSON.stringify({ key, display, health, checksum: hash([key, display, health]) });
+        if (Buffer.byteLength(payload) > limit) return;
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        if (!lstatSync(directory).isDirectory()) return;
+        writeFileSync(temp, payload, { mode: 0o600, flag: "wx" });
+        renameSync(temp, path);
+      } catch { try { unlinkSync(temp); } catch { /* Optional derived data. */ } }
+    },
+  };
+}
 const safeId = /^[A-Za-z0-9_-]+$/;
 const archiveConflict = new Error("Source changed during observation (terminal archive); retrying.");
 const DARWIN_ACTIVE_METADATA_WATCH_LIMIT = 32;
@@ -46,7 +81,7 @@ const DARWIN_COMPLETED_METADATA_WATCH_LIMIT = 16;
 const DARWIN_DISCOVERY_MS = 250;
 const DARWIN_PENDING_LIMIT = 16;
 const DARWIN_PENDING_MS = 5000;
-type MetadataWatch = { identity: string; watcher: FSWatcher; ready: Promise<void>; modified: bigint };
+type MetadataWatch = { identity: string; watcher: FSWatcher; modified: bigint };
 
 function healthWithThresholds(health: any, config: any, meta: any) {
   if (!health) return undefined;
@@ -222,7 +257,7 @@ export class WorkReadModel {
   }
 
   private unwatchDirectory(path: string) {
-    this.watchers.get(path)?.close(); this.watchers.delete(path);
+    this.retireWatch(this.watchers.get(path)); this.watchers.delete(path);
     if (path === this.runs) this.closeRunWatches();
   }
 
@@ -298,10 +333,11 @@ export class WorkReadModel {
         });
         watcher.on("error", () => {
           if (this.rootParents.get(root)?.watcher !== watcher) return;
-          watcher.close(); this.rootParents.delete(root);
+          this.retireWatch(watcher); this.rootParents.delete(root);
           this.invalidate("Source parent watcher failed; reconciling source inventory.");
         });
-        previous?.watcher.close();
+        this.retireWatch(previous?.watcher);
+        this.trackRegistration(watcher);
         this.rootParents.set(root, { path: parent, identity, watcher });
         return;
       } catch { /* Missing source ancestors are watched from their nearest existing parent. */ }
@@ -345,6 +381,7 @@ export class WorkReadModel {
         this.unwatchDirectory(path);
         this.invalidate("Watcher overflow or failure; reconciling source inventory.");
       });
+      this.trackRegistration(watcher);
       this.watchers.set(path, watcher);
       if (identity) this.rootWatchIdentities.set(path, identity);
     } catch { /* Missing roots are discovered by the existing compatibility inventory. */ }
@@ -352,7 +389,7 @@ export class WorkReadModel {
 
   private unwatchMetadata(path: string) {
     for (const watches of [this.activeMetadataWatches, this.completedMetadataWatches]) {
-      watches.get(path)?.watcher.close();
+      this.retireWatch(watches.get(path)?.watcher);
       watches.delete(path);
     }
   }
@@ -395,7 +432,8 @@ export class WorkReadModel {
       const retire = () => {
         if (watches.get(path)?.watcher === watcher) this.unwatchMetadata(path);
       };
-      watches.set(path, { identity, watcher, modified, ready: watcher.ready.catch(retire) });
+      watches.set(path, { identity, watcher, modified });
+      this.trackRegistration(watcher, watcher.ready.catch(retire));
       watcher.on("error", retire);
     } catch { /* The directory watch and bounded repair retain coverage. */ }
   }
@@ -841,6 +879,12 @@ export class WorkReadModel {
           await this.measuredScan("entity", entries.map(([path]) => path));
           this.scheduling.maxPublicationMs = Math.max(this.scheduling.maxPublicationMs, performance.now() - started);
           if (this.sourceConflicts > 1) break;
+          // An exact notification must not spend another page of a paused
+          // history walk. Keep servicing the timer even under continuous writes.
+          if (this.imported && !drain && !pollLegacy) {
+            if (this.hints.size) { await yieldTurn(); continue; }
+            break;
+          }
         }
         if (!this.repair && this.imported && !drain && !this.repairOwed) {
           if (this.hints.size) { await yieldTurn(); continue; }
@@ -896,12 +940,19 @@ export class WorkReadModel {
     counter.logBytes += logReadMetrics.bytes - before.logBytes; counter.logReads += logReadMetrics.reads - before.logReads;
   }
 
+  private registrations = new Map<FSWatcher, Promise<void>>();
+  private trackRegistration(watcher: FSWatcher, ready = watcher.ready) {
+    this.registrations.set(watcher, ready);
+    // Failed required watches still block publication until retired.
+    void ready.then(() => this.registrations.delete(watcher), () => {});
+  }
+  private retireWatch(watcher?: FSWatcher) {
+    if (!watcher) return;
+    this.registrations.delete(watcher);
+    watcher.close();
+  }
   private async watchRegistrations() {
-    await Promise.all([
-      ...[...this.watchers.values(), ...[...this.rootParents.values()].map(value => value.watcher)].map(watcher => watcher.ready),
-      ...[...this.activeMetadataWatches.values()].map(({ ready }) => ready),
-      ...[...this.completedMetadataWatches.values()].map(({ ready }) => ready),
-    ]);
+    if (this.registrations.size) await Promise.all(this.registrations.values());
   }
 
   private async scan(paths: string[]) {
@@ -1019,6 +1070,7 @@ export class WorkReadModel {
       const processes = new Map<string, string>();
       const logFamilies = new Set<string>();
       const terminalLogChanges: string[] = [];
+      const scanned = new Set(paths);
       for (const [path, entry] of next) {
         if (!path.startsWith(this.runs + sep)) continue;
         if (failedPaths.has(path)) {
@@ -1028,7 +1080,7 @@ export class WorkReadModel {
           if (this.processes.has(id)) processes.set(id, this.processes.get(id)!);
           continue;
         }
-        if (!paths.includes(path)) {
+        if (!scanned.has(path)) {
           const id = entry.meta.id;
           if (baseline.logs.has(id)) logs.set(id, baseline.logs.get(id)!);
           if (baseline.failureJournals.has(id)) failureJournals.set(id, baseline.failureJournals.get(id)!);
@@ -1147,6 +1199,15 @@ export class WorkReadModel {
           if (logChanged) withLogReadBatch(() => {
             this.counters.logProjections++; this.counters.healthProjections++;
             const logPath = join(this.runs, meta.id, "output.log");
+            const signature = logs.get(meta.id);
+            const summary = this.processLocalIndexes && meta.status === "completed" && signature && signature !== "missing" && signature !== "unverified"
+              ? completedSummary(this.agentDir, logPath, signature) : undefined;
+            const cached = summary?.load();
+            if (cached) {
+              display = cached.display; health = cached.health;
+              this.parseStates.delete(logPath); this.healthStates.delete(logPath);
+              return;
+            }
             const priorDisplay = parseBefore.get(logPath), priorHealth = healthBefore.get(logPath);
             if (priorDisplay && this.parseStates.get(logPath) === priorDisplay)
               this.parseStates.set(logPath, decodeParseLogState(structuredClone(encodeParseLogState(priorDisplay))));
@@ -1174,6 +1235,7 @@ export class WorkReadModel {
             if (health && healthState) health = { ...health, coverage: { start: healthState.cursor.coverageStart ?? 0,
               offset: healthState.cursor.offset, missing: healthState.cursor.missing } };
             if (displayState?.catchingUp) logs.set(meta.id, `${logs.get(meta.id)}:catching-up`);
+            summary?.save(display, health);
             if (displayState && healthState) checkpointWrites.push([logPath, {
               display: encodeParseLogState(displayState), health: encodeHealthLogState(healthState),
             }]);
@@ -1482,9 +1544,9 @@ export class WorkReadModel {
     if (this.discoveryTimer) clearInterval(this.discoveryTimer);
     this.pendingMetadata.clear();
     if (this.conflictRetry) clearTimeout(this.conflictRetry);
-    for (const watcher of this.watchers.values()) watcher.close();
+    for (const watcher of this.watchers.values()) this.retireWatch(watcher);
     this.closeRunWatches();
-    for (const { watcher } of this.rootParents.values()) watcher.close();
+    for (const { watcher } of this.rootParents.values()) this.retireWatch(watcher);
     this.rootParents.clear();
     this.watchers.clear(); this.rootWatchIdentities.clear();
     await this.discovery; await this.pending; await this.repairWrite;
