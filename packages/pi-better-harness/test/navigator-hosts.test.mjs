@@ -72,7 +72,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for bo
     const saved = createGoalSnapshot("Deliver the change", null);
     const entries = [
         { type: "custom", id: branchId, customType: "pi-better-goal", data: goalSetEntry(saved, "command") },
-        { type: "custom", id: "plan", customType: "pi-better-plan",
+        { type: "custom", id: "plan", parentId: branchId, customType: "pi-better-plan",
             data: planSetEntry(replacePlan(null, [{ step: "Verify change", status: "in_progress" }])) },
     ];
     const bus = new EventEmitter(), handlers = new Map(), widgets = new Map(), tools = new Map();
@@ -84,13 +84,14 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for bo
     const theme = { fg: (_c, s) => s };
     const ctx = { cwd, mode: "tui", hasUI: true, isIdle: () => true, isProjectTrusted: () => false,
         sessionManager: { getSessionId: () => sessionId, getBranch: () => entries,
+            getEntry: id => entries.find(entry => entry.id === id), getLeafEntry: () => entries.at(-1),
             getLeafId: () => entries.at(-1).id, getSessionFile: () => undefined },
         ui: { theme, notify() {}, setStatus() {}, setWidget(key, value) { widgets.set(key, value); },
             getEditorComponent() { return this.factory; }, setEditorComponent(f) { this.factory = f; } } };
     const pi = { events, registerTool: tool => tools.set(tool.name, tool), registerCommand() {},
         on(key, fn) { if (!handlers.has(key)) handlers.set(key, []); handlers.get(key).push(fn); },
         getActiveTools: () => [], getAllTools: () => [], setActiveTools() {},
-        appendEntry(customType, data) { entries.push({ type: "custom", id: String(entries.length), customType, data }); },
+        appendEntry(customType, data) { entries.push({ type: "custom", id: String(entries.length), parentId: entries.at(-1).id, customType, data }); },
         sendMessage(message) { messages.push(message); }, sendUserMessage(message) { messages.push(message); } };
     const flush = () => new Promise(resolve => setImmediate(resolve));
     async function emit(type) {
@@ -140,7 +141,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for bo
     const { getObservedWaitHost } = await import("../../pi-better-background-tasks/src/observed-wait-client.ts");
     const done = join(cwd, "build-done");
     if (mode === "embedded") {
-        snapshot.rows.push({ meta: { id: "bgs_12345678901234567890", name: "Build", cwd, callbackOrigin,
+        snapshot.rows.push({ meta: { id: "bgs_12345678901234567890", name: "Build", cwd, callbackOrigin, callback: false,
             status: "running", startedAt: Date.now(), spawnPid: process.pid, pid: process.pid, kind: "command", command: "build" } });
         snapshot.seq++;
         for (const notify of listeners) notify(snapshot);
@@ -174,7 +175,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for bo
     assert.equal(messages.length, before, "a remaining Background Task keeps the Goal waiting");
     if (mode !== "embedded") writeFileSync(done, "");
     else {
-        snapshot.rows = [];
+        snapshot.rows = [{ meta: { ...snapshot.rows[0].meta, status: "succeeded", endedAt: Date.now() } }];
         snapshot.seq++;
         for (const notify of listeners) notify(snapshot);
         await getObservedWaitHost(pi).reconcileNow();
