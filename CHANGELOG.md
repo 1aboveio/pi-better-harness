@@ -6,6 +6,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.84.0] - 2026-12-22
+
+- Goals now wait when there is no actionable next step. A verified human handoff pauses the workflow, and duplicate results no longer restart it. Use `/goal resume` to recheck work or continue a standalone Goal.
+
+## [pi-better-goal@0.21.0] - 2026-12-22
+
+- Require a fresh cause for each automatic turn and cap automatic sends even when tool output changes. Standalone Goals can record a concrete next action or pause for human input. A scheduler deadline now triggers a recheck.
+
+## [pi-better-server@0.20.4] - 2026-12-22
+
+- Keep the launch context and terminal identity of callback-disabled work so the owning Goal can recognize its result once.
+
+## [pi-better-subagents@0.49.4] - 2026-12-22
+
+- Identify completed work for the owning Goal and leave callback delivery to the existing notification path. Use Server 0.20.4.
+
+## [pi-better-background-tasks@0.27.4] - 2026-12-22
+
+- Link callback-disabled terminal results to the Goal active at launch. A disappearing task alone cannot start another turn. Use Server 0.20.4.
+
 ## [pi-better-harness@0.83.3] - 2026-12-21
 
 - Starting Pi uses less CPU in Embedded mode. Background Tasks subscriptions no longer read or watch unrelated Subagent history.
