@@ -23,6 +23,10 @@ export default function (pi: ExtensionAPI) {
   };
   pi.on("session_start", (value, ctx) => record("start", value.reason, ctx));
   pi.on("session_shutdown", (value, ctx) => record("shutdown", value.reason, ctx));
+  const goalActivity = process.env.PI_TEST_OBSERVATION_GOAL_ACTIVITY;
+  if (goalActivity) pi.events.on("pi-better-goal:activity", snapshot => {
+    appendFileSync(goalActivity, JSON.stringify(snapshot) + "\n");
+  });
   const trace = process.env.PI_TEST_EMBEDDED_TUI_TRACE;
   if (trace) {
     const write = (event: unknown) => appendFileSync(trace, JSON.stringify(event) + "\n");
