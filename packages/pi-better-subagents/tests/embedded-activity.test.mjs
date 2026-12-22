@@ -20,10 +20,17 @@ const { createContext } = await import("../../operation-coordinator/src/sqlite.t
 function recipientJournal(t) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
+    db.exec("CREATE TABLE shared_background_active (request_key TEXT PRIMARY KEY, operation_id TEXT UNIQUE) WITHOUT ROWID");
     const domain = createContext(db);
     installSharedSubagentJournal(domain);
     const journal = new SharedSubagentLaunchJournal(domain, () => {});
     return { journal, add: ({ owner, id }) => db.prepare("INSERT INTO shared_subagent_slots_v1 VALUES (?,?,?,?)").run(id, owner, id, id),
+        recordAttempt(owner, id) {
+            const writer = { instance: "host", pid: process.pid, start: "fixture" };
+            journal.accept(owner, id, id, writer);
+            db.prepare("INSERT INTO shared_subagent_attempts_v1 VALUES (?,?,?,?,?,NULL,NULL)").run(id, id, owner, id, "{}");
+            return writer;
+        },
         remove: id => db.prepare("DELETE FROM shared_subagent_slots_v1 WHERE id=?").run(id) };
 }
 
@@ -33,7 +40,7 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const sessionId = "parent";
     let branchId = "launch";
-    const { journal, add, remove } = recipientJournal(t);
+    const { journal, add, remove, recordAttempt } = recipientJournal(t);
     const feed = t.mock.method(journal, "changePage");
     const runtime = prepareSharedSubagentLaunch({ root, owner: { instance: "host" }, verify() {} },
         { sharedSubagentLaunchJournal: () => journal }, undefined, "", true);
@@ -128,15 +135,34 @@ test("Embedded publishes the same branch activity to the mounted Navigator, Goal
     runtime.pollRecipient();
     assert.equal((await activity()).length, 1);
     assert.equal(changes, 6);
+
+    const id = "sa_test_5";
+    const owner = sharedSubagentOwnerKey({ workspace: cwd, sessionId, branchId });
+    assert.equal(journal.settle(id, recordAttempt(owner, id), "completed", undefined, "goal"), true);
+    runtime.pollRecipient();
+    const terminal = async () => (await provider.getActivity(ctx)).items.find(item => item.terminal);
+    const result = await terminal();
+    assert.deepEqual(result?.terminalResult, { id: JSON.stringify(["shared-attempt", id]), callback: false, goalId: "goal" });
+    assert.equal((await activity()).length, 0);
+    assert.equal(hooks.listRows().length, 0);
+    assert.equal(journal.pendingNotification(owner, id), undefined);
+    branchId = "launch";
+    runtime.pollRecipient();
+    assert.equal(await terminal(), undefined);
+    branchId = "sibling";
+    runtime.pollRecipient();
+    assert.deepEqual(await terminal(), result, "branch repair replays the same committed result");
 });
 
 for (const unrelated of [1, 16]) test(`one changed task, ${unrelated} unrelated Embedded sessions`, async t => {
     const root = process.env.TMPDIR;
-    const { journal, add } = recipientJournal(t);
+    const { journal, add, recordAttempt } = recipientJournal(t);
     const feed = t.mock.method(journal, "changePage");
     const repair = t.mock.method(journal, "visibleSlots");
     const inspection = t.mock.method(journal, "inspectionDue");
     const details = t.mock.method(journal, "visibleSlot");
+    const resultRepair = t.mock.method(journal, "recentGoalResults");
+    const resultReads = t.mock.method(journal, "recentGoalResult");
     const published = [];
     const hosts = Array.from({ length: unrelated + 1 }, (_, i) => {
         const runtime = prepareSharedSubagentLaunch({ root, owner: { instance: "host" }, verify() {} },
@@ -145,7 +171,7 @@ for (const unrelated of [1, 16]) test(`one changed task, ${unrelated} unrelated 
         const scope = { workspace: root, sessionId: String(i), branchIds: ["launch"] };
         runtime.attachRecipient({
             scope: () => scope,
-            activity: rows => { published.push([i, rows.length]); return true; },
+            activity: (rows, _complete, _observation, results) => { published.push([i, rows.length, results?.length ?? 0]); return true; },
             reconcile() {}, enqueue() {},
         });
         return runtime;
@@ -153,11 +179,22 @@ for (const unrelated of [1, 16]) test(`one changed task, ${unrelated} unrelated 
     published.length = 0;
     feed.mock.resetCalls();
     repair.mock.resetCalls();
-    add({ id: "sa_test_1", owner: sharedSubagentOwnerKey({ workspace: root, sessionId: "0", branchId: "launch" }) });
+    resultRepair.mock.resetCalls();
+    const id = "sa_test_1";
+    const owner = sharedSubagentOwnerKey({ workspace: root, sessionId: "0", branchId: "launch" });
+    add({ id, owner });
     for (const host of hosts) host.pollRecipient();
-    assert.deepEqual(published, [[0, 1]]);
+    assert.deepEqual(published, [[0, 1, 0]]);
     assert.equal(feed.mock.callCount(), hosts.length, "one change-page read per recipient poll");
     assert.equal(repair.mock.callCount(), 0, "warmed recipients need no scoped repair");
     assert.equal(inspection.mock.callCount(), 0, "recipient polling does not inspect writers");
     assert.equal(details.mock.callCount(), 1, "only the eligible observer queries task details");
+    assert.equal(resultRepair.mock.callCount(), 0, "warmed recipients need no terminal result scan");
+    assert.equal(resultReads.mock.callCount(), 0, "a live slot does not query terminal results");
+    published.length = 0;
+    journal.settle(id, recordAttempt(owner, id), "completed", undefined, "goal");
+    for (const host of hosts) host.pollRecipient();
+    assert.deepEqual(published, [[0, 0, 1]]);
+    assert.equal(resultReads.mock.callCount(), 1, "only the owner looks up the settled result");
+    assert.equal(resultRepair.mock.callCount(), 0, "settlement reuses the existing change feed");
 });

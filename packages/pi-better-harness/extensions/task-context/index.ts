@@ -19,7 +19,7 @@ import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, formatOutcome, type Outc
 import { changeLedgerPreference, parseOutcomeTodoPreferences } from "./preferences.js";
 import { canRenderTaskRuntime, renderCompactTaskHeader, type CompactTaskHeader } from "./compact-task-header.js";
 import type { GoalSnapshot } from "pi-better-goal/src/types.ts";
-import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
+import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, TASK_CONTEXT_EVENT, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
 
 import {
   completedPlanClearDelay,
@@ -27,6 +27,7 @@ import {
   planDisplayEntry,
   planProgress,
   planSetEntry,
+  projectPlanContinuation,
   reconstructPlanState,
   replacePlan,
 } from "./plan-state.js";
@@ -1118,10 +1119,20 @@ function taskContextExtension(pi: ExtensionAPI): void {
   const registerSettings = () => controls.forEach(control => pi.events.emit("harness-settings:register", control));
   const unsubscribeSettings = pi.events.on("harness-settings:request", registerSettings);
   registerSettings();
-  const unsubscribeTask = pi.events.on("pi-better-harness:task-context", (event: unknown) => {
+  const unsubscribeTask = pi.events.on(TASK_CONTEXT_EVENT, (event: unknown) => {
     if (!event || typeof event !== "object") return;
     const request = event as TaskContextRequest;
     request.enabled = true;
+    if (request.action === "continuation") {
+      const manager = sessionContext?.sessionManager;
+      if (!request.goalId || outcome?.goalId !== request.goalId || outcome.status !== "active" || !currentPlan ||
+          !manager || manager.getSessionId?.() !== displaySessionId ||
+          displayedWorkflowOwner || rushBinding || dynamic.run() || dynamic.pending()) return;
+      const { goal, owner, binding } = displayBranch.read(manager);
+      if (goal?.goalId !== request.goalId || goal.status !== "active" || goal.workflowBinding || owner || binding) return;
+      Object.assign(request, projectPlanContinuation(currentPlan));
+      return;
+    }
     if (request.action === "pause" && request.clearWorkflowGoal && request.goalId) {
       if (outcome?.goalId === request.goalId) {
         saveOutcome({ ...outcome, status: "paused" });

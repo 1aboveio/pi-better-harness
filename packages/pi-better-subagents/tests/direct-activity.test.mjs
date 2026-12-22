@@ -40,7 +40,7 @@ test("Direct work remains visible to Goal and Navigator outside the launch call"
     });
     await tools.get("subagent_list").execute("read", { source: "direct" }, undefined, undefined, ctx);
     const meta = { id: "sa_test_1", name: "Direct worker", sessionId: "child", pid: process.pid, spawnPid: process.pid,
-        callbackOrigin: { cwd, sessionId, branchId }, startedAt: Date.now(), cwd, status: "running" };
+        callbackOrigin: { cwd, sessionId, branchId }, startedAt: Date.now(), cwd, status: "running", callback: false };
     const hooks = globalThis[Symbol.for("pi-better-subagents.acceptance-hooks")];
     const active = async () => (await provider.getActivity(ctx)).items.filter(item => item.active).length;
     owner.runs.add(meta.id);
@@ -63,9 +63,13 @@ test("Direct work remains visible to Goal and Navigator outside the launch call"
     assert.equal(await active(), 0);
     branchId = "launch";
     assert.equal(hooks.listRows().length, 1);
-    owner.run(() => registry.writeMeta({ ...meta, status: "failed", endedAt: Date.now() }));
+    const endedAt = Date.now();
+    owner.run(() => registry.writeMeta({ ...meta, status: "failed", endedAt }));
     assert.equal(hooks.listRows()[0]?.status, "failed");
     assert.equal(await active(), 0);
+    assert.deepEqual((await provider.getActivity(ctx)).items[0]?.terminalResult, {
+        id: JSON.stringify(["attempt", meta.id, endedAt]), callback: false, launchBranchId: branchId,
+    });
     const previous = owner;
     await handlers.get("session_shutdown")({}, ctx);
     await handlers.get("session_start")({}, ctx);

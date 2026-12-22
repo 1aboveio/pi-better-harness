@@ -11,7 +11,7 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-w
 import extension, { toolContext } from "./extension-fixture.js";
 import { currentContinuationState, currentGoalSnapshot } from "../src/goal-state.js";
 import { currentWorkflowOwner } from "../src/workflow.js";
-import { completionGate, runScheduler, schedulerWaitUntil, waitUntil } from "../src/workflow-gates.js";
+import { completionGate, pauseGate, runScheduler, schedulerWaitUntil, waitUntil, workflowWake } from "../src/workflow-gates.js";
 
 /** Stands in for resolve-issues' next-actions.mjs: prints the run's stub.json stdout and exits with its status. */
 const STUB_SCHEDULER = `#!/usr/bin/env node
@@ -24,7 +24,7 @@ if (stdout !== undefined) process.stdout.write(typeof stdout === "string" ? stdo
 process.exit(exit);
 `;
 
-interface Due { action: string; unit: string | null; detail: string }
+interface Due { action: string; unit: string | null; detail: string; wakeAt?: string; settlement?: unknown[] }
 type Unit = Record<string, unknown>;
 
 const timersMocked = new WeakSet<TestContext>();
@@ -62,7 +62,7 @@ function setup(t: TestContext, skill = "rush-issues") {
     appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
     getCommands: () => [{ name: `skill:${skill}`, source: "skill", sourceInfo: { path: skillPath } }],
     sendMessage() {},
-    sendUserMessage(content: string) { userMessages.push(content); },
+    sendUserMessage(content: string) { userMessages.push(content); pi.events.emit("test:sent", content); },
     registerCommand(name: string, command: { handler(args: string, ctx: ExtensionContext): Promise<void> | void }) { commands.set(name, command); },
     registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
     on(event: string, handler: (event: any, ctx: ExtensionContext) => any) { handlers.set(event, handler); },
@@ -519,7 +519,7 @@ test("release_workflow is refused for a block the run retries itself, and allowe
 
   const hold = setup(t);
   await hold.startGoal();
-  hold.plan([{ id: "7", status: "blocked", blockedReason: "human-decision", humanItem: 3 }, { id: "a", status: "succeeded" }]);
+  hold.plan([{ id: "7", status: "blocked", blockedReason: "human-decision", humanItem: 3, humanNeed: "Provide credentials" }, { id: "a", status: "succeeded" }]);
   hold.scheduler([{ action: "unblock", unit: "7", detail: "unit 7 is blocked human-decision" }]);
   const released = await hold.run("release_workflow");
   assert.equal((released.details as { released: boolean }).released, true);
@@ -548,6 +548,206 @@ test("release_workflow lets a quiet unit through and fails open when the schedul
   const result = await failing.run("release_workflow");
   assert.equal((result.details as { released: boolean }).released, true);
   assert.match(failing.text(result), /Warning: could not check the rush-issues run/);
+});
+
+const HOLD = { id: "2", status: "blocked", blockedReason: "human-decision", humanItem: 3, humanNeed: "Provide staging credentials" };
+const HANDOFF: Due = { action: "handoff", unit: null, detail: "write the handoff", settlement: [
+  { unit: "2", status: "blocked", evidence: HOLD.humanNeed },
+  { unit: "9", status: "delivered", evidence: "Acceptance check passed" },
+] };
+
+function saveVerifiedPlan(h: { runDir: string }, units: Unit[], planRevision = 1, extra = {}) {
+  writeFileSync(join(h.runDir, "task-plan.json"), JSON.stringify({
+    skill: "rush-issues", runId: "run-1", planRevision, units, ...extra,
+  }));
+}
+
+test("workflow wake and release agree on a verified sole human handoff", async (t) => {
+  const h = setup(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  const wake = () => workflowWake(h.entries, owner, { reserveProbe: () => assert.fail("unexpected live probe") });
+  saveVerifiedPlan(h, [HOLD, { id: "9", status: "succeeded" }], 7);
+  h.scheduler([HANDOFF]);
+  const human = await wake();
+  assert.equal(human.kind, "human");
+  assert.match(human.humanNeed!, /Provide staging credentials/);
+  assert.equal(human.isCurrent(), true);
+  assert.deepEqual(human.milestones, { runId: "run-1", revision: 7, open: ["2"], succeeded: ["9"] });
+  assert.equal((await pauseGate(h.entries, owner)).allow, true);
+
+  const action = { action: "start-review", unit: "9", detail: "review the changed HEAD" };
+  h.scheduler([HANDOFF, action]);
+  const mixed = await wake();
+  assert.equal(mixed.kind, "ready");
+  assert.match(mixed.reason, /start-review/);
+  const release = await pauseGate(h.entries, owner);
+  assert.equal(release.allow, false);
+  assert.equal(!release.allow && release.wake?.key, mixed.key);
+
+  h.scheduler([HANDOFF]);
+  for (const units of [
+    [{ ...HOLD, humanItem: 1 }], [{ ...HOLD, humanNeed: "   " }],
+    [{ ...HOLD, blockedReason: "retry-ci" }], [HOLD, { id: "3", status: "pending" }],
+  ]) {
+    saveVerifiedPlan(h, [...units, { id: "9", status: "succeeded" }]);
+    assert.equal((await wake()).kind, "unknown");
+    assert.equal((await pauseGate(h.entries, owner)).allow, false);
+  }
+  saveVerifiedPlan(h, [HOLD, { id: "9", status: "succeeded" }]);
+  h.scheduler([{ action: "handoff", unit: null, detail: "write the handoff" }]);
+  assert.equal((await wake()).kind, "unknown");
+  assert.equal((await pauseGate(h.entries, owner)).allow, false);
+});
+
+test("workflow ready keys track action prerequisites and finish allows one audit per bound run", async (t) => {
+  const h = setup(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  const wake = () => workflowWake(h.entries, owner, { reserveProbe: () => assert.fail("unexpected live probe") });
+  const subject = { id: "2", status: "in-flight", headSha: "head-a", dependsOn: ["9"] };
+  const parent = { id: "9", status: "succeeded", headSha: "parent-a" };
+  saveVerifiedPlan(h, [subject, parent]);
+  h.scheduler([{ action: "deliver", unit: "2", detail: "Review passed, deliver when CI is green [printed 12m ago and still not done: do it now]" }]);
+  const first = await wake();
+  assert.equal(first.kind, "ready");
+  saveVerifiedPlan(h, [parent, { ...subject, note: "Rephrased plan note" }], 2);
+  h.scheduler([{ action: "deliver", unit: "2", detail: "Merge on green after review" }]);
+  assert.equal((await wake()).key, first.key);
+  assert.equal(first.isCurrent(), false);
+  saveVerifiedPlan(h, [subject, { ...parent, headSha: "parent-b" }], 3);
+  assert.notEqual((await wake()).key, first.key);
+
+  h.scheduler([FINISH]);
+  saveVerifiedPlan(h, [{ ...subject, status: "succeeded" }, parent], 4);
+  const finish = await wake();
+  assert.equal(finish.kind, "ready");
+  assert.notEqual(finish.key, first.key);
+  assert.match(finish.reason, /Audit the Goal/);
+  saveVerifiedPlan(h, [parent, { ...subject, status: "succeeded" }], 5);
+  assert.equal((await wake()).key, finish.key);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+});
+
+test("workflow wake waits until the deadline, then rechecks independently of live probe history", async (t) => {
+  const h = setup(t);
+  await h.startGoal();
+  const now = Date.now();
+  const deadline = now + 60_000;
+  const owner = currentWorkflowOwner(h.entries)!;
+  const wake = () => workflowWake(h.entries, owner, { previousProbe: "old", reserveProbe: () => assert.fail("unexpected live probe") });
+  saveVerifiedPlan(h, [{ id: "2", status: "blocked", blockedReason: "retry-ci", autoRetries: 1 }]);
+  h.scheduler([{ action: "wait", unit: "2", wakeAt: new Date(deadline).toISOString(), detail: "retry on schedule" }]);
+  const wait = await wake();
+  assert.equal(wait.kind, "wait");
+  assert.equal(wait.wakeAt, deadline);
+  assert.equal(wait.isCurrent(), true);
+  t.mock.method(Date, "now", () => deadline);
+  assert.equal(wait.isCurrent(), false);
+  assert.equal((await wake()).kind, "unknown", "an expired wait cannot authorize model work");
+  h.scheduler([{ action: "retry-blocked", unit: "2", detail: "retry CI" }]);
+  assert.equal((await wake()).kind, "ready");
+});
+
+test("workflow wake rejects missing, mismatched and stale plan evidence", async (t) => {
+  const h = setup(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  let branch = [...h.entries];
+  const wake = () => workflowWake(branch, owner, { getEntries: () => branch, reserveProbe: () => assert.fail("unexpected live probe") });
+  h.scheduler([FINISH]);
+  const missing = await wake();
+  assert.equal(missing.kind, "unknown");
+  assert.equal(missing.isCurrent(), true, "a current observation of missing evidence can be shown to the user");
+  saveVerifiedPlan(h, [HOLD], 1, { runId: "other-run" });
+  assert.equal(missing.isCurrent(), false);
+  assert.equal((await wake()).kind, "unknown");
+  saveVerifiedPlan(h, [HOLD], 1, { runId: undefined, runDir: h.runDir });
+  assert.equal((await wake()).kind, "ready", "preflight may record runDir in place of runId");
+  const pending = wake();
+  branch = [...branch, { type: "custom", customType: "pi-better-workflow", data: { version: 1, kind: "clear" } }];
+  const stale = await pending;
+  assert.equal(stale.kind, "unknown");
+  assert.equal(stale.isCurrent(), false);
+  assert.match(stale.reason, /changed during/);
+});
+
+test("workflow wake reserves one isolated live probe per semantic input across repeated checks", async (t) => {
+  const h = setupRealScheduler(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  const units = [{ id: "2", status: "succeeded" }];
+  saveVerifiedPlan(h, units, 1, { spec: "fixture/repo#1" });
+  h.failFetch();
+  let previousProbe: string | undefined;
+  let reservations = 0;
+  const reserveProbe = (key: string, force = false) => {
+    if (!force && previousProbe === key) return false;
+    previousProbe = key;
+    reservations++;
+    return true;
+  };
+  const before = runFiles(h.runDir);
+  const start = () => workflowWake(h.entries, owner, { reserveProbe });
+  const results = await Promise.all([start(), start()]);
+  assert.ok(results.every((result) => result.kind === "unknown" && /issue.tree/i.test(result.reason)));
+  assert.equal(h.calls(), 1);
+  assert.equal(reservations, 1);
+  assert.deepEqual(runFiles(h.runDir), before);
+
+  saveVerifiedPlan(h, units, 2, { spec: "fixture/repo#1", updatedAt: new Date().toISOString() });
+  const reload = await workflowWake([...h.entries], owner, { previousProbe: previousProbe!, reserveProbe: () => assert.fail("reused probe") });
+  assert.equal(reload.kind, "unknown");
+  assert.equal(h.calls(), 1);
+  saveVerifiedPlan(h, [{ ...units[0], headSha: "changed" }], 3, { spec: "fixture/repo#1" });
+  assert.equal((await start()).kind, "unknown");
+  assert.equal(h.calls(), 2);
+  h.tree();
+  const manual = await workflowWake(h.entries, owner, { previousProbe: previousProbe!, force: true, reserveProbe: (key) => reserveProbe(key, true) });
+  assert.equal(manual.kind, "ready");
+  assert.equal(h.calls(), 3);
+  assert.equal(reservations, 3);
+  assert.equal(existsSync(join(h.runDir, "issue-tree.json")), false);
+});
+
+test("workflow wake skips a reserved live probe when its bound plan changes", async (t) => {
+  const h = setupRealScheduler(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  const units = [{ id: "2", status: "succeeded" }];
+  saveVerifiedPlan(h, units, 1, { spec: "fixture/repo#1" });
+  h.tree();
+  let reserved = false;
+  const stale = await workflowWake(h.entries, owner, { reserveProbe: () => {
+    reserved = true;
+    saveVerifiedPlan(h, [{ id: "2", status: "pending" }], 2, { spec: "fixture/repo#1" });
+    return true;
+  } });
+  assert.equal(reserved, true);
+  assert.equal(stale.kind, "unknown");
+  assert.equal(stale.isCurrent(), false);
+  assert.match(stale.reason, /changed during/);
+  assert.equal(h.calls(), 0);
+});
+
+test("a refused release gives the caller its wake and probe key without another live check", async (t) => {
+  const h = setupRealScheduler(t);
+  await h.startGoal();
+  const owner = currentWorkflowOwner(h.entries)!;
+  saveVerifiedPlan(h, [{ id: "2", status: "succeeded" }], 1, { spec: "fixture/repo#1" });
+  h.tree(false, true);
+  const before = runFiles(h.runDir);
+  const release = await pauseGate(h.entries, owner);
+  assert.equal(release.allow, false);
+  if (release.allow) assert.fail("new scope must block release");
+  assert.ok(release.probeKey);
+  assert.equal(release.wake?.kind, "ready");
+  assert.equal(release.wake?.isCurrent(), true);
+  assert.match(release.wake!.reason, /add-unit/);
+  const wake = await workflowWake(h.entries, owner, { previousProbe: release.probeKey, reserveProbe: () => assert.fail("reused release probe") });
+  assert.equal(wake.kind, "unknown");
+  assert.equal(h.calls(), 1);
+  assert.deepEqual(runFiles(h.runDir), before);
 });
 
 test("invoking rush-issues or resolve-issues with no goal binds one without re-running the skill", async (t) => {
@@ -598,7 +798,38 @@ test("auto-bind skips other skills, synthetic input, and completed goals are rep
   assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
 });
 
-test("a scheduler wait wakes the goal at the stated time and is not counted as no progress", async (t) => {
+test("human handoff requires no follow-up even after reload", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  saveVerifiedPlan(h, [HOLD, { id: "9", status: "succeeded" }], 28);
+  h.scheduler([HANDOFF]);
+  const before = h.userMessages.length;
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx)?.pauseReason, "handback");
+  await h.handlers.get("session_start")!({ reason: "reload" }, h.ctx);
+  t.mock.timers.tick(24 * 3600_000);
+  assert.equal(h.userMessages.length, before);
+  assert.match(h.text(await h.run("get_goal")), /Provide staging credentials/);
+});
+
+test("removing a sibling does not authorize a second send for an unchanged action", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  saveVerifiedPlan(h, [{ id: "2", status: "pending" }, { id: "9", status: "pending" }]);
+  const actions = ["2", "9"].map(unit => ({ action: "start-review", unit, detail: "review" }));
+  const before = h.userMessages.length;
+  for (const due of [actions, actions.slice(1)]) {
+    h.scheduler(due);
+    await h.handlers.get("agent_start")!({}, h.ctx);
+    await h.handlers.get("agent_end")!({ messages: [] }, h.ctx);
+    await h.handlers.get("agent_settled")!({}, h.ctx);
+    t.mock.timers.tick(600_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(h.userMessages.length, before + 1);
+  }
+});
+
+test("a scheduler deadline rechecks work before sending one continuation", { timeout: 10000 }, async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: Date.now() });
   timersMocked.add(t);
   const h = setup(t);
@@ -621,6 +852,7 @@ test("a scheduler wait wakes the goal at the stated time and is not counted as n
   const before = h.userMessages.length;
 
   for (const [cycle, interruption] of ["idle", "unverified", "running"].entries()) {
+    saveVerifiedPlan(h, [{ id: "261", status: "blocked", blockedReason: "retry-ci", autoRetries: cycle }], cycle + 1);
     waiting();
     await h.handlers.get("agent_settled")?.({}, h.ctx);
     t.mock.timers.tick(120_000);
@@ -635,8 +867,10 @@ test("a scheduler wait wakes the goal at the stated time and is not counted as n
     t.mock.timers.tick(479_999);
     await flush();
     assert.equal(h.userMessages.length, before + cycle, `${interruption}: nothing is sent before the stated time`);
+    h.scheduler([{ action: "retry-blocked", unit: "261", detail: "retry CI" }]);
+    const sent = new Promise<void>(resolve => { const off = h.events.on("test:sent", () => { if (typeof off === "function") off(); resolve(); }); });
     t.mock.timers.tick(1);
-    await flush();
+    await sent;
     assert.equal(h.userMessages.length, before + cycle + 1, `${interruption}: the wake sends one continuation at the deadline`);
     assert.match(h.userMessages.at(-1) ?? "", /Continue the existing goal/);
     await h.handlers.get("agent_start")?.({}, h.ctx);
@@ -647,9 +881,10 @@ test("a scheduler wait wakes the goal at the stated time and is not counted as n
   assert.notEqual(state?.blocked, true);
 });
 
-test("a wait with other due actions, or no parseable time, keeps the ordinary retry schedule", async (t) => {
+test("a wait with other due actions keeps the ordinary retry schedule", async (t) => {
   const h = setup(t);
   await h.startGoal();
+  saveVerifiedPlan(h, [{ id: "261", status: "blocked" }, { id: "9", status: "pending" }]);
   const before = h.userMessages.length;
   h.scheduler([
     { action: "wait", unit: "261", detail: `its next automatic attempt is at ${new Date(Date.now() + 3_600_000).toISOString()}` },

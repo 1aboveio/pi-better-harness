@@ -1,4 +1,4 @@
-import type { EmbeddedSubagentRecipient, EmbeddedSubagentScope } from "../../../harness-settings/runtime-profile.ts";
+import type { EmbeddedSubagentGoalResult, EmbeddedSubagentRecipient, EmbeddedSubagentScope } from "../../../harness-settings/runtime-profile.ts";
 import type { SharedSubagentLaunchJournal } from "../../../operation-coordinator/src/shared-subagent-launch.ts";
 import type { SharedSubagentNotification } from "../../../operation-coordinator/src/shared-subagent-changes.ts";
 // @ts-expect-error Generated canonical coordinator implementation.
@@ -8,6 +8,7 @@ import { SHARED_SUBAGENT_NOTIFICATION_PAGE } from "./domain/coordinator/src/shar
 
 const OWNER_PAGE = 128;
 const NOTIFICATION_LIMIT: number = SHARED_SUBAGENT_NOTIFICATION_PAGE;
+const GOAL_RESULT_RETENTION_MS = 30_000;
 type ActivityRepair = { activity: number; end: number };
 type Repair = { owner: number; after: string; end: number };
 
@@ -21,6 +22,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
     const branches = new Map<string, string>();
     const owners: string[] = [];
     const active = new Map<string, string>();
+    const goalResults = new Map<string, EmbeddedSubagentGoalResult>();
     const queued = new Map<string, () => void>();
     let generation: string | undefined;
     let cursor = 0;
@@ -31,7 +33,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
     let activityGap = false;
     let appendTurn = false;
     let repairFirst = true;
-    let published: { complete: boolean; rows: Map<string, string> } | undefined;
+    let published: { complete: boolean; rows: Map<string, string>; results: Set<string> } | undefined;
     let activityPublication = 0;
     let scopeFence = {};
     let closed = false;
@@ -46,6 +48,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
     function reset() {
       withdraw();
       active.clear();
+      goalResults.clear();
       generation = undefined;
       cursor = 0;
       repair = activityRepair = appended = undefined;
@@ -100,7 +103,11 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
         else if (typeof accepted === "function") cancel = accepted;
       } catch (error) { invalidate(); throw error; }
     }
-    function repairActivity(pass: ActivityRepair, budget: number) {
+    function addGoalResult({ owner, ...result }: ReturnType<typeof journal.recentGoalResults>[number]) {
+      const branchId = branches.get(owner);
+      if (branchId !== undefined) goalResults.set(result.id, { ...result, branchId });
+    }
+    function repairActivity(pass: ActivityRepair, budget: number, after: number) {
       if (!recipient.activity) { pass.activity = pass.end; return; }
       if (pass.activity >= pass.end) return;
       const keys = owners.slice(pass.activity, Math.min(pass.end, pass.activity + budget));
@@ -108,6 +115,7 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       const checked = new Set(keys);
       for (const [id, owner] of active) if (checked.has(owner)) active.delete(id);
       for (const { id, owner } of rows) active.set(id, owner);
+      for (const result of journal.recentGoalResults(keys, after)) addGoalResult(result);
       pass.activity += keys.length;
     }
     function repairNotifications(pass: Repair, budget: number) {
@@ -123,13 +131,16 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
       if (!recipient.activity || !enabled()) return;
       const visible = new Map<string, string>();
       for (const [id, owner] of active) visible.set(id, branches.get(owner)!);
+      const results = new Set(goalResults.keys());
       if (published?.complete === complete && published.rows.size === visible.size
-        && [...visible].every(([id, branch]) => published?.rows.get(id) === branch)) return;
-      if (visible.size) verify();
+        && [...visible].every(([id, branch]) => published?.rows.get(id) === branch)
+        && published.results.size === results.size && [...results].every(id => published?.results.has(id))) return;
+      if (visible.size || results.size) verify();
       // Repair pages can publish several different snapshots at one feed position.
       const observation = scope && revision !== undefined ? { workspace: scope.workspace, sessionId: scope.sessionId,
         revision: JSON.stringify([revision, ++activityPublication]) } : undefined;
-      if (recipient.activity(Array.from(visible, ([id, branchId]) => ({ id, branchId })), complete, observation)) published = { complete, rows: visible };
+      if (recipient.activity(Array.from(visible, ([id, branchId]) => ({ id, branchId })), complete, observation,
+        [...goalResults.values()])) published = { complete, rows: visible, results };
       else published = undefined;
     }
     function poll(delivery: boolean) {
@@ -166,9 +177,11 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
         }, entry, source);
       }, feed.generation);
       if (closed || scopeFence !== fence) return;
+      const after = Date.now() - GOAL_RESULT_RETENTION_MS;
+      for (const [id, result] of goalResults) if (result.endedAt <= after) goalResults.delete(id);
       const appendedActivity = appended && appended.activity < appended.end ? appended : undefined;
-      if (activityRepair) repairActivity(activityRepair, appendedActivity ? OWNER_PAGE / 2 : OWNER_PAGE);
-      if (appendedActivity) repairActivity(appendedActivity, activityRepair ? OWNER_PAGE / 2 : OWNER_PAGE);
+      if (activityRepair) repairActivity(activityRepair, appendedActivity ? OWNER_PAGE / 2 : OWNER_PAGE, after);
+      if (appendedActivity) repairActivity(appendedActivity, activityRepair ? OWNER_PAGE / 2 : OWNER_PAGE, after);
 
       // Repair and the feed both get a chance when callback capacity is scarce.
       let budget = delivery ? NOTIFICATION_LIMIT - queued.size : 0;
@@ -187,7 +200,13 @@ export function observeSubagentRecipient(journal: SharedSubagentLaunchJournal, v
         if (branches.has(change.owner)) {
           if (change.kind === "slot" && recipient.activity) {
             if (journal.visibleSlot(change.owner, change.id)) active.set(change.id, change.owner);
-            else if (active.get(change.id) === change.owner) active.delete(change.id);
+            else {
+              if (active.get(change.id) === change.owner) active.delete(change.id);
+              if (!goalResults.has(change.id)) {
+                const result = journal.recentGoalResult(change.owner, change.id, after);
+                if (result) addGoalResult(result);
+              }
+            }
           } else if (change.kind === "notification" && delivery) {
             if (budget && !queued.has(change.id)) {
               budget--;

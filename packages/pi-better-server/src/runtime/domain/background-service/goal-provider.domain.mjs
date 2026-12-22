@@ -9,7 +9,7 @@ const GOAL_REGISTER_PROVIDER_EVENT = "pi-better-goal:register-provider";
 const readySubscriptions = new WeakSet();
 export function collectBackgroundTaskGoalActivity(metas = listMetas(), ctx, now = Date.now(), durable = []) {
     const items = [
-        ...metas.filter((meta) => isVisibleGoalActivity(meta, ctx, now)).map(backgroundTaskToGoalItem),
+        ...metas.filter((meta) => isVisibleGoalActivity(meta, ctx, now)).map(meta => backgroundTaskToGoalItem(meta, ctx)),
         ...durable.filter((task) => isVisibleDurableGoalActivity(task, ctx, now)).map(durableTaskToGoalItem),
     ];
     const deadlines = items.filter(item => item.terminal && typeof item.endedAt === "number")
@@ -164,9 +164,19 @@ function durableTaskToGoalItem(task) {
         item.label = task.name;
     if (task.endedAt !== undefined)
         item.endedAt = task.endedAt;
+    const { goalId } = task.owner;
+    if (task.terminal && !task.active && task.owner.kind === "parent-session" && (goalId || task.goalLaunchBranchId) &&
+        task.callbackDisabled === true && task.operationId && Number.isSafeInteger(task.terminalRevision) &&
+        task.terminalRevision > 0 && task.terminalOutcome) {
+        item.terminalResult = {
+            id: JSON.stringify(["operation", task.operationId, task.terminalRevision]),
+            callback: false,
+            ...(goalId ? { goalId } : { launchBranchId: task.goalLaunchBranchId }),
+        };
+    }
     return item;
 }
-function backgroundTaskToGoalItem(meta) {
+function backgroundTaskToGoalItem(meta, ctx) {
     const active = meta.status === "running";
     const terminal = isTerminalStatus(meta.status);
     const stall = observeBackgroundTaskStall(meta);
@@ -196,5 +206,14 @@ function backgroundTaskToGoalItem(meta) {
         item.label = meta.name;
     if (meta.endedAt !== undefined)
         item.endedAt = meta.endedAt;
+    const origin = meta.callbackOrigin;
+    if (ctx && terminal && meta.callback === false && origin?.sessionId && origin.branchId &&
+        typeof meta.endedAt === "number" && Number.isFinite(meta.endedAt)) {
+        item.terminalResult = {
+            id: JSON.stringify(["task", meta.id, meta.endedAt]),
+            callback: false,
+            launchBranchId: origin.branchId,
+        };
+    }
     return item;
 }

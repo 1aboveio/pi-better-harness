@@ -41,7 +41,7 @@ export function embeddedWorkObservation(embedded, read, changed) {
     const current = generation;
     const rows = new Map();
     snapshot = { status: "rebuilding", rows: [], reason: "Waiting for Embedded subagent activity." };
-    const activity = (runs, complete = true, observation) => {
+    const activity = (runs, complete = true, observation, goalResults = []) => {
         if (current !== generation)
             return true;
         const active = new Set(runs.map(run => run.id));
@@ -66,6 +66,7 @@ export function embeddedWorkObservation(embedded, read, changed) {
             return allMetadata;
         const status = ready ? "ready" : "rebuilding";
         snapshot = { status, rows: [...rows.values()], embedded,
+            goalResults, goalResultScope: observation,
             activity: { active: rows.size }, observedAtLocal: Date.now() };
         if (!observation)
             changed();

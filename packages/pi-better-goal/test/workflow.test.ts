@@ -78,12 +78,12 @@ test("workflow metadata opts in through Pi's skill command provenance", async (t
   await handlers.get("session_start")?.({ reason: "resume" }, ctx);
   t.mock.timers.tick(60_000);
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.match(userMessages[1]?.content ?? "", /Continue the existing goal/);
+  assert.equal(userMessages.length, 1, "restoring an idle coordinator without an action must not run it");
   await commands.get("goal")?.handler("pause", ctx);
   await handlers.get("session_start")?.({ reason: "resume" }, ctx);
   await commands.get("goal")?.handler("resume", ctx);
-  assert.match(userMessages[2]?.content ?? "", /^\/skill:fixture implement task/);
-  assert.match(userMessages[2]?.content ?? "", /Continue the existing goal/);
+  assert.match(userMessages[1]?.content ?? "", /^\/skill:fixture implement task/);
+  assert.match(userMessages[1]?.content ?? "", /Continue the existing goal/);
   assert.equal(currentWorkflowOwner(entries)?.name, "fixture");
   const resumed = await invokeBeforeAgentStart(handlers, ctx, "base");
   assert.match(resumed.systemPrompt, /Only coordinate work/);

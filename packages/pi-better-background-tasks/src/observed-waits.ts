@@ -457,6 +457,8 @@ export interface DurableTaskProjection {
   readonly terminalRevision: number;
   readonly terminalOutcome: string | null;
   readonly detailLost: boolean;
+  readonly callbackDisabled?: true;
+  readonly goalLaunchBranchId?: string;
   readonly dismissedAt?: number;
   readonly logDiscardedBytes?: number;
   readonly intervalSeconds?: number;
@@ -464,7 +466,7 @@ export interface DurableTaskProjection {
   readonly logPaths: { stdout: string; stderr: string; events: string };
   readonly waits: readonly WaitView[];
   readonly sandbox?: TaskSandboxProvenance;
-  readonly owner: { sessionId: string; workspace: string; branchId?: string | null };
+  readonly owner: { sessionId: string; workspace: string; branchId?: string | null; kind?: string; goalId?: string | null };
 }
 
 export interface DurableTaskLogView {
@@ -690,6 +692,7 @@ interface LaunchContext {
   readonly parentOrigin?: BackgroundTaskCallbackOrigin;
   readonly gated: boolean;
   readonly callback: boolean;
+  readonly goalLaunchBranchId?: string;
   readonly name?: string;
   readonly command?: string;
   readonly argv?: readonly string[];
@@ -1575,11 +1578,13 @@ export class ObservedWaitHost {
     const outcomeId = this.options.currentOutcomeId?.();
     const ciRun = outcomeId && !prepared.spec.env && prepared.cwd === owner.workspace
       ? ciRunFromArgv(input.kind, ciObserverArgv(prepared.spec)) : undefined;
+    const goalLaunchBranchId = input.params.callback === false ? this.latestBranchId(input.ctx) : null;
     const launchContext: LaunchContext = {
       kind: input.kind,
       parentOrigin: this.parentOrigin,
       gated: prepared.gated,
       callback: input.params.callback !== false,
+      ...(goalLaunchBranchId ? { goalLaunchBranchId } : {}),
       ...(typeof input.params.name === "string" ? { name: input.params.name } : {}),
       ...(typeof input.params.command === "string" ? { command: input.params.command } : {}),
       ...(prepared.spec.argv ? { argv: [...prepared.spec.argv] } : {}),
@@ -2125,6 +2130,8 @@ export class ObservedWaitHost {
       terminalRevision: operation.terminalRevision,
       terminalOutcome: operation.terminalOutcome,
       detailLost: lost !== undefined || operation.terminalDetailLost,
+      ...(context?.callback === false ? { callbackDisabled: true } : {}),
+      ...(context?.goalLaunchBranchId ? { goalLaunchBranchId: context.goalLaunchBranchId } : {}),
       ...(context?.dismissedAt !== undefined ? { dismissedAt: context.dismissedAt } : {}),
       ...(result ? { logDiscardedBytes: result.stdoutDiscardedBytes + result.stderrDiscardedBytes } : {}),
       ...(inspection?.launch.intervalSeconds !== undefined ? { intervalSeconds: inspection.launch.intervalSeconds } : {}),
@@ -2132,7 +2139,8 @@ export class ObservedWaitHost {
       logPaths: { stdout: pathSet.stdout, stderr: pathSet.stderr, events: pathSet.events },
       waits,
       ...(context?.sandbox ? { sandbox: context.sandbox } : {}),
-      owner: { sessionId: operation.owner.sessionId, workspace: operation.owner.workspace, branchId: operation.owner.branchId ?? null },
+      owner: { sessionId: operation.owner.sessionId, workspace: operation.owner.workspace, branchId: operation.owner.branchId ?? null,
+        kind: operation.owner.kind, goalId: operation.owner.goalId ?? null },
     };
   }
 
@@ -4526,6 +4534,7 @@ export class ObservedWaitHost {
           ? { parentOrigin: value.parentOrigin as BackgroundTaskCallbackOrigin } : {}),
         gated: value.gated === true,
         callback: value.callback !== false,
+        ...(typeof value.goalLaunchBranchId === "string" && value.goalLaunchBranchId ? { goalLaunchBranchId: value.goalLaunchBranchId } : {}),
         ...(typeof value.name === "string" ? { name: value.name } : {}),
         ...(typeof value.command === "string" ? { command: value.command } : {}),
         ...(Array.isArray(value.argv) && value.argv.every((entry) => typeof entry === "string")

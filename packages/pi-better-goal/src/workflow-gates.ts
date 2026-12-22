@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 import { EXTENSION_NAME } from "./types.js";
-import { ISSUE_WORKFLOW_SKILLS, type WorkflowOwner } from "./workflow.js";
+import { currentWorkflowOwner, ISSUE_WORKFLOW_SKILLS, type WorkflowOwner } from "./workflow.js";
 
 /** Branch entry the plan extension writes when it binds a workflow-owned task plan. */
 export const WORKFLOW_PLAN_ENTRY = "pi-better-workflow-plan";
@@ -30,6 +31,9 @@ export interface SchedulerAction {
   action: string;
   unit: string | null;
   detail: string;
+  wakeAt?: number | string;
+  settlement?: unknown[];
+  prerequisites?: string[];
 }
 
 export type SchedulerRun =
@@ -38,13 +42,33 @@ export type SchedulerRun =
 
 /** A gate either lets the call through (optionally with a warning when it could not check) or refuses it. */
 export type GateVerdict =
-  | { allow: true; warning?: string }
-  | { allow: false; message: string; due?: SchedulerAction[] };
+  | { allow: true; warning?: string; humanNeed?: string }
+  | { allow: false; message: string; due?: SchedulerAction[]; probeKey?: string; wake?: WorkflowWake };
+
+export interface WorkflowWake {
+  actions?: { key: string; reason: string }[];
+  kind: "ready" | "human" | "wait" | "unknown";
+  key?: string;
+  reason: string;
+  wakeAt?: number;
+  humanNeed?: string;
+  isCurrent: () => boolean;
+  milestones?: { runId: string; revision: number; open: string[]; succeeded: string[] };
+}
 
 interface EntryLike {
   type: string;
   customType?: string;
   data?: unknown;
+}
+
+export interface WorkflowWakeOptions {
+  previousProbe?: string;
+  /** Atomically claim this key for the current Goal before the live check starts. */
+  reserveProbe: (key: string) => boolean;
+  force?: boolean;
+  /** Supply a live branch reader when entries is a session snapshot. */
+  getEntries?: () => Iterable<EntryLike>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -181,13 +205,18 @@ function parseSchedulerOutput(stdout: string): SchedulerRun {
   const due: SchedulerAction[] = [];
   for (const item of parsed.due) {
     // A malformed entry could hide due work, so it invalidates the answer instead of being dropped.
-    if (!isRecord(item) || typeof item.action !== "string") {
+    if (!isRecord(item) || typeof item.action !== "string" || !item.action.trim()) {
       return { ok: false, reason: "the scheduler output has a due entry without an action" };
     }
+    const prerequisites = [item.issue, item.blocker, item.dependsOn, item.blockers].flat()
+      .filter((value): value is string => typeof value === "string").sort();
     due.push({
       action: item.action,
       unit: item.unit === null || item.unit === undefined ? null : String(item.unit),
       detail: typeof item.detail === "string" ? item.detail : "",
+      ...((typeof item.wakeAt === "string" || typeof item.wakeAt === "number") && { wakeAt: item.wakeAt }),
+      ...(Array.isArray(item.settlement) && { settlement: item.settlement }),
+      ...(prerequisites.length > 0 && { prerequisites }),
     });
   }
   return { ok: true, due };
@@ -226,7 +255,10 @@ function executeScheduler(script: string, runDir: string, timeoutMs: number, liv
 async function settlementScheduler(script: string, runDir: string, timeoutMs?: number): Promise<SchedulerRun> {
   const cached = await runScheduler(script, runDir, timeoutMs);
   if (!cached.ok || cached.due.length !== 1 || cached.due[0]!.action !== "sync") return cached;
+  return liveScheduler(script, runDir, timeoutMs);
+}
 
+async function liveScheduler(script: string, runDir: string, timeoutMs?: number): Promise<SchedulerRun> {
   // --peek suppresses seen bookkeeping, not syncRun's issue-tree write. Give the live
   // probe private inputs; keep cwd so relative workspace paths retain their meaning.
   const budget = timeoutMs ?? SCHEDULER_SYNC_TIMEOUT_MS;
@@ -284,6 +316,7 @@ interface PlannedRun {
   runDir: string;
   script: string;
   planPath: string;
+  runId?: string;
 }
 
 /** The run a gate would check, or what it could not locate, so each gate decides how to report it. */
@@ -292,9 +325,9 @@ type RunLocation = PlannedRun | { missing: "scheduler" | "plan"; problem: string
 function locateRun(entries: Iterable<EntryLike>, owner: WorkflowOwner): RunLocation {
   const script = findScheduler(owner);
   if (!script) return { missing: "scheduler", problem: `${owner.name} ships no scheduler` };
-  const plan = boundPlanPath(entries, owner);
+  const plan = boundPlanEntry(entries, owner);
   if (!plan) return { missing: "plan", problem: `no task plan is bound for ${owner.name} yet` };
-  return { runDir: dirname(plan), script, planPath: plan };
+  return { runDir: dirname(plan.path), script, planPath: plan.path, ...(plan.runId !== undefined && { runId: plan.runId }) };
 }
 
 function unchecked(warning: string): GateVerdict {
@@ -369,13 +402,24 @@ export async function completionGate(
   };
 }
 
-function readUnits(runDir: string): Array<Record<string, unknown>> | null {
+function readPlan(path: string): Record<string, unknown> | null {
   try {
-    const plan: unknown = JSON.parse(readFileSync(join(runDir, "task-plan.json"), "utf8"));
-    return isRecord(plan) && Array.isArray(plan.units) ? plan.units.filter(isRecord) : null;
+    const plan: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return isRecord(plan) ? plan : null;
   } catch {
     return null;
   }
+}
+
+function planUnits(plan: Record<string, unknown> | null): unknown[] | null {
+  return Array.isArray(plan?.units) ? plan.units : Array.isArray(plan?.issues) ? plan.issues : null;
+}
+
+function humanNeed(unit: Record<string, unknown> | undefined): string | undefined {
+  if (unit?.status !== "blocked" || unit.blockedReason !== "human-decision" ||
+    typeof unit.humanItem !== "number" || !HUMAN_HOLD_ITEMS.has(unit.humanItem) ||
+    typeof unit.humanNeed !== "string") return undefined;
+  return unit.humanNeed.trim() || undefined;
 }
 
 /**
@@ -385,43 +429,55 @@ function readUnits(runDir: string): Array<Record<string, unknown>> | null {
 export async function pauseGate(
   entries: Iterable<EntryLike>,
   owner: WorkflowOwner,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; getEntries?: () => Iterable<EntryLike> } = {},
 ): Promise<GateVerdict> {
-  const located = locateRun(entries, owner);
+  const branch = Array.from(entries);
+  const located = locateRun(branch, owner);
   if ("missing" in located) return unchecked(`${located.problem}, so the run was not checked`);
-  const units = readUnits(located.runDir);
-  if (!units) return unchecked(`could not read the ${owner.name} task plan`);
-  const run = await settlementScheduler(located.script, located.runDir, options.timeoutMs);
+  const current = workflowInputs(located, branch, options.getEntries ?? (() => Array.isArray(entries) ? entries : branch), owner);
+  const plan = readPlan(join(located.runDir, "task-plan.json"));
+  const units = planUnits(plan);
+  if (!plan || !units) return unchecked(`could not read the ${owner.name} task plan`);
+  const evidence = current && readWorkflowEvidence(located, branch, owner, plan, units, current);
+  const { run, probeKey } = evidence
+    ? await checkWorkflowScheduler(evidence, undefined, options.timeoutMs)
+    : { run: await settlementScheduler(located.script, located.runDir, options.timeoutMs), probeKey: undefined };
+  if (evidence && !evidence.isCurrent()) {
+    return { allow: false, message: "Workflow not released: the bound workflow inputs changed during the release check." };
+  }
   if (!run.ok) return unchecked(`could not check the ${owner.name} run (${run.reason})`);
+  const wake = evidence && classifyWorkflowWake(evidence, run.due);
+  if (wake?.kind === "human") return { allow: true, humanNeed: wake.reason };
 
   const refusals: string[] = [];
-  const unfinished = new Set<string>();
-  for (const unit of units) {
-    const id = String(unit.id);
-    const status = typeof unit.status === "string" ? unit.status : "";
-    if (FINISHED_STATUSES.has(status)) continue;
-    unfinished.add(id);
-    const due = run.due.filter((action) => action.unit === id && action.action !== "finish");
-    if (due.length === 0) continue;
-    const humanHold = status === "blocked" && unit.blockedReason === "human-decision" &&
-      typeof unit.humanItem === "number" && HUMAN_HOLD_ITEMS.has(unit.humanItem);
-    if (humanHold) continue;
+  const byId = evidence?.units ?? new Map(units.filter(isRecord).map(unit => [String(unit.id), unit]));
+  const reported = new Set<string>();
+  for (const action of run.due) {
+    if (action.action === "finish") continue;
+    const id = action.unit;
+    const unit = id === null ? undefined : byId.get(id);
+    const status = typeof unit?.status === "string" ? unit.status : "";
+    if (!unit || id === null || FINISHED_STATUSES.has(status)) {
+      refusals.push(`${id ? `unit ${id}` : "the run"} has ${action.action} due: ${action.detail.slice(0, DETAIL_LIMIT)}`);
+      continue;
+    }
+    // Older schedulers could report an unblock for a single held unit.
+    if (action.action === "unblock" && humanNeed(unit)) continue;
+    if (reported.has(id)) continue;
+    reported.add(id);
     refusals.push(status === "blocked" && typeof unit.blockedReason === "string"
       ? unit.blockedReason === "human-decision"
-        ? `unit ${id} is blocked human-decision${unit.humanItem === undefined ? "" : ` item ${String(unit.humanItem)}`}; only items 2-5 are genuine holds, so decide it yourself (${due[0]!.action})`
-        : `unit ${id} is blocked ${unit.blockedReason}; the run retries it itself (${due[0]!.action})`
-      : `unit ${id} is ${status || "unfinished"} with ${due[0]!.action} due`);
-  }
-  for (const action of run.due) {
-    if (action.action !== "finish" && (action.unit === null || !unfinished.has(action.unit))) {
-      refusals.push(`${action.unit ? `unit ${action.unit}` : "the run"} has ${action.action} due: ${action.detail.slice(0, DETAIL_LIMIT)}`);
-    }
+        ? `unit ${id} is blocked human-decision${unit.humanItem === undefined ? "" : ` item ${String(unit.humanItem)}`}; ${action.action} is still due (a human handoff requires item 2-5 and a named human need)`
+        : `unit ${id} is blocked ${unit.blockedReason}; the run retries it itself (${action.action})`
+      : `unit ${id} is ${status || "unfinished"} with ${action.action} due`);
   }
   if (refusals.length === 0) return { allow: true };
   return {
     allow: false,
     message: `Workflow not released: the ${owner.name} run still has work it can do itself, so the goal stays active.\n` +
       refusals.map((line) => `- ${line}`).join("\n"),
+    ...(probeKey && { probeKey }),
+    ...(wake && { wake }),
   };
 }
 
@@ -429,6 +485,7 @@ export async function pauseGate(
 export function waitUntil(due: readonly SchedulerAction[]): number | undefined {
   if (due.length === 0 || due.some((action) => action.action !== "wait")) return undefined;
   const times = due.map((action) => {
+    if (action.wakeAt !== undefined) return typeof action.wakeAt === "number" ? action.wakeAt : Date.parse(action.wakeAt);
     const match = /next automatic attempt is at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z?)/.exec(action.detail);
     return match ? Date.parse(match[1]!) : Number.NaN;
   }).filter(Number.isFinite);
@@ -460,7 +517,7 @@ export function completionPlan(entries: Iterable<EntryLike>, owner: WorkflowOwne
 }
 
 /** Check scheduler inputs without walking the workers' workspaces. */
-function admissionInputs({ script, runDir }: PlannedRun): string {
+function schedulerInputs({ script, runDir }: PlannedRun): string[] {
   const inputs = [script, ...["task-plan.json", "issue-tree.json", "next-actions-seen.json"].map((name) => join(runDir, name))];
   for (const name of ["reviews", "results"]) {
     const dir = join(runDir, name);
@@ -471,7 +528,206 @@ function admissionInputs({ script, runDir }: PlannedRun): string {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  return JSON.stringify(inputs.map((path) => [path, metadata(path)]));
+  return inputs;
+}
+
+function admissionInputs(located: PlannedRun): string {
+  return JSON.stringify(schedulerInputs(located).map((path) => [path, metadata(path)]));
+}
+
+interface WorkflowEvidence {
+  located: PlannedRun;
+  plan: Record<string, unknown>;
+  units: Map<string, Record<string, unknown>>;
+  milestones: NonNullable<WorkflowWake["milestones"]>;
+  isCurrent: () => boolean;
+}
+
+function workflowInputs(
+  located: RunLocation, branch: EntryLike[], getEntries: () => Iterable<EntryLike>, owner: WorkflowOwner,
+): (() => boolean) | undefined {
+  try {
+    const binding = admissionBinding(branch);
+    const inputs = "missing" in located ? undefined : admissionInputs(located);
+    return () => {
+      try {
+        if (admissionBinding(getEntries()) !== binding) return false;
+        const script = findScheduler(owner);
+        if ("missing" in located) return located.missing === "plan" ? script !== undefined : script === undefined;
+        return script === located.script && admissionInputs(located) === inputs;
+      } catch { return false; }
+    };
+  } catch { return undefined; }
+}
+
+function readWorkflowEvidence(
+  located: PlannedRun, branch: EntryLike[], owner: WorkflowOwner, plan: Record<string, unknown>, rows: unknown[],
+  isCurrent: () => boolean,
+): WorkflowEvidence | undefined {
+  const { runId, planPath, runDir } = located;
+  const active = currentWorkflowOwner(branch);
+  if (active?.name !== owner.name || active.path !== owner.path || !runId || runId !== basename(runDir) ||
+    !isAbsolute(planPath) || basename(planPath) !== "task-plan.json") return undefined;
+  try {
+    if (typeof plan.planRevision !== "number" || !Number.isSafeInteger(plan.planRevision) || plan.planRevision < 0) return undefined;
+    if (plan.runId !== undefined ? plan.runId !== runId : plan.runDir === undefined) return undefined;
+    if (plan.runDir !== undefined && (typeof plan.runDir !== "string" || !isAbsolute(plan.runDir) ||
+      realpathSync(plan.runDir) !== realpathSync(runDir))) return undefined;
+    const units = new Map<string, Record<string, unknown>>();
+    const open: string[] = [];
+    const succeeded: string[] = [];
+    for (const unit of rows) {
+      if (!isRecord(unit) || (typeof unit.id !== "string" && typeof unit.id !== "number") ||
+        !String(unit.id).trim() || typeof unit.status !== "string" || !unit.status.trim()) return undefined;
+      const id = String(unit.id);
+      if (units.has(id)) return undefined;
+      units.set(id, unit);
+      if (unit.status === "succeeded") succeeded.push(id);
+      if (!FINISHED_STATUSES.has(unit.status)) open.push(id);
+    }
+    return { located, plan, units, isCurrent, milestones: { runId, revision: plan.planRevision, open: open.sort(), succeeded: succeeded.sort() } };
+  } catch { return undefined; }
+}
+
+function semanticKey(prefix: string, value: unknown): string {
+  const canonical = JSON.stringify(value, (_key, item) => isRecord(item)
+    ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item);
+  return `${prefix}:${createHash("sha256").update(canonical).digest("hex")}`;
+}
+
+async function schedulerProbeKey(evidence: WorkflowEvidence): Promise<string> {
+  const { located, plan } = evidence;
+  const { planRevision: _revision, updatedAt: _updated, ...schedulerPlan } = plan;
+  const records: Array<[string, unknown]> = [];
+  const { script, runDir } = located;
+  for (const path of schedulerInputs(located)) {
+    if (path === script || path === located.planPath || path === join(runDir, "next-actions-seen.json") ||
+      path === join(runDir, "reviews") || path === join(runDir, "results")) continue;
+    try {
+      if (!(await stat(path)).isFile()) continue;
+      const text = await readFile(path, "utf8");
+      let value: unknown = text;
+      try { value = JSON.parse(text); } catch { /* Keep malformed evidence in the input identity. */ }
+      if (path === join(runDir, "issue-tree.json") && isRecord(value)) {
+        const { fetchedAt: _fetched, ...tree } = value;
+        value = tree;
+      }
+      records.push([path, value]);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return semanticKey("workflow-probe", [located, await readFile(script, "utf8"), schedulerPlan, records]);
+}
+
+async function checkWorkflowScheduler(
+  evidence: WorkflowEvidence, options?: WorkflowWakeOptions, timeoutMs?: number,
+): Promise<{ run: SchedulerRun; probeKey?: string }> {
+  const { script, runDir } = evidence.located;
+  const cached = await runScheduler(script, runDir, timeoutMs);
+  if (!cached.ok || cached.due.length !== 1 || cached.due[0]!.action !== "sync" || !evidence.isCurrent()) return { run: cached };
+  let probeKey: string | undefined;
+  try {
+    const key = await schedulerProbeKey(evidence);
+    if (!evidence.isCurrent()) return { run: cached };
+    if (options && ((!options.force && options.previousProbe === key) || !options.reserveProbe(key))) {
+      return { run: { ok: false, reason: "Live issue-tree evidence is unavailable for the current scheduler inputs. Retry manually to check again." } };
+    }
+    if (!evidence.isCurrent()) return { run: cached };
+    probeKey = key;
+    return { run: await liveScheduler(script, runDir, timeoutMs), probeKey };
+  } catch (error) {
+    return { run: { ok: false, reason: `Could not check live issue-tree evidence (${String(error).slice(0, DETAIL_LIMIT)})` },
+      ...(probeKey && { probeKey }) };
+  }
+}
+
+function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): string | undefined {
+  if (action.unit !== null || !action.settlement?.length) return undefined;
+  const covered = new Set<string>();
+  const needs: string[] = [];
+  for (const row of action.settlement) {
+    if (!isRecord(row) || typeof row.unit !== "string" || covered.has(row.unit)) return undefined;
+    covered.add(row.unit);
+    const unit = evidence.units.get(row.unit);
+    if (row.status === "delivered" || row.status === "removed") {
+      if (unit && !FINISHED_STATUSES.has(String(unit.status))) return undefined;
+      continue;
+    }
+    const need = humanNeed(unit);
+    if (row.status !== "blocked" || !need) return undefined;
+    needs.push(`Unit ${row.unit} (item ${String(unit!.humanItem)}): ${need}`);
+  }
+  if (evidence.milestones.open.some((id) => !covered.has(id))) return undefined;
+  return needs.length > 0 ? needs.join("\n") : undefined;
+}
+
+const NON_ACTIONABLE = new Set(["handoff", "finish", "wait", "sync"]);
+
+function actionIdentity(evidence: WorkflowEvidence, { action, unit, detail, prerequisites: reported }: SchedulerAction): string {
+  const row = unit === null ? undefined : evidence.units.get(unit);
+  const dependencies = Array.isArray(row?.dependsOn) ? row.dependsOn.map(String).sort() : [];
+  const parents = Array.isArray(row?.stacksOn) ? row.stacksOn.map(String) : [];
+  const prerequisites = [...new Set([...dependencies, ...parents])].map((id) => {
+    const parent = evidence.units.get(id);
+    return [id, parent?.status, parent?.stage, parent?.headSha];
+  });
+  // The scheduler prints these record identities in its instructions. Ignore prose and elapsed time.
+  const records = [...new Set(detail.match(/(?:reviews|results)\/[^\s"';,()]+\.json\b|\bround \d+\b/g) ?? [])].sort();
+  const retry = action === "retry-blocked" ? [row?.blockedReason, row?.blockedAt, row?.autoRetries ?? 0] : [];
+  const owner = row?.implementationOwner;
+  const implementation = action.startsWith("owner-") && isRecord(owner) ? [owner.sessionId, owner.runId, owner.kind] : null;
+  return JSON.stringify([action, unit, row?.headSha, row?.pr, row?.worker, implementation,
+    dependencies, parents, prerequisites, reported, records, retry]);
+}
+
+function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]): WorkflowWake {
+  const { located, isCurrent, milestones } = evidence;
+  const run = [located.planPath, located.runId];
+  const wake = { isCurrent, milestones };
+  if (due.length === 1 && due[0]!.action === "handoff") {
+    const need = handoffNeed(evidence, due[0]!);
+    return need ? { ...wake, kind: "human", reason: `Workflow awaits human action:\n${need}`, humanNeed: need }
+      : { ...wake, kind: "unknown", reason: "The scheduler handoff does not verify a human-only hold for every open item." };
+  }
+  const actionable = due.filter((action) => !NON_ACTIONABLE.has(action.action));
+  if (actionable.length > 0) {
+    const actions = actionable.map(action => ({ key: semanticKey("workflow-ready", [run, actionIdentity(evidence, action)]), reason: describe(action) }));
+    return { ...wake, kind: "ready", key: actions[0]!.key, actions,
+      reason: actionable.map(describe).join("\n") };
+  }
+  if (due.length === 1 && due[0]!.action === "finish" && due[0]!.unit === null) {
+    return { ...wake, kind: "ready", key: semanticKey("workflow-audit", run), reason: "The scheduler reports finish. Audit the Goal before requesting completion." };
+  }
+  if (due.some((action) => action.action === "sync")) {
+    return { ...wake, kind: "unknown", reason: `Live issue-tree evidence is unavailable. ${due.filter((action) => action.action === "sync").map(describe).join("\n")}` };
+  }
+  const wakeAt = waitUntil(due);
+  if (wakeAt !== undefined && wakeAt > Date.now()) {
+    return { ...wake, kind: "wait", wakeAt, reason: "The scheduler is waiting for its next automatic attempt.",
+      isCurrent: () => Date.now() < wakeAt && isCurrent() };
+  }
+  if (due.length === 0) return { ...wake, kind: "wait", reason: "The scheduler reports no work due." };
+  return { ...wake, kind: "unknown", reason: "The scheduler reports no actionable work or verified retry deadline." };
+}
+
+/** Read the bound run for automatic continuation. The caller owns probe reservations and wake consumption. */
+export async function workflowWake(
+  entries: Iterable<EntryLike>, owner: WorkflowOwner, options: WorkflowWakeOptions,
+): Promise<WorkflowWake> {
+  const branch = Array.from(entries);
+  const located = locateRun(branch, owner);
+  const unknown = (reason: string, isCurrent = () => false): WorkflowWake => ({ kind: "unknown", reason, isCurrent });
+  const current = workflowInputs(located, branch, options.getEntries ?? (() => Array.isArray(entries) ? entries : branch), owner);
+  if ("missing" in located) return unknown(located.problem, current);
+  const plan = readPlan(located.planPath);
+  const rows = planUnits(plan);
+  const evidence = plan && rows && current && readWorkflowEvidence(located, branch, owner, plan, rows, current);
+  if (!evidence) return unknown(`Could not verify the bound ${owner.name} task plan.`, current);
+  const { run } = await checkWorkflowScheduler(evidence, options);
+  if (!evidence.isCurrent()) return unknown("The bound workflow inputs changed during the scheduler check.");
+  if (!run.ok) return { kind: "unknown", reason: run.reason, isCurrent: evidence.isCurrent };
+  return classifyWorkflowWake(evidence, run.due);
 }
 
 /**

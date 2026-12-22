@@ -121,10 +121,33 @@ test('fixed Background adapter fences new admissions, accepts exact replay and r
         await assert.rejects(invoke('bg_task_spawn', ssh, 'changed-rule', r => r.parametersDigest = backgroundParametersDigest(changed)), /capability-mismatch/);
         await assert.rejects(invoke('bg_task_spawn', { shell: 'invalid' }, 'invalid'), /Invalid Background tool parameters/);
         draining = false;
-        const result = await invoke('bg_task_spawn', { shell: false, argv: [process.execPath, '-e', 'process.exit(0)'], callback: false }, 'accepted');
+        const onAnchor = (record: any) => { record.branchIds = ['owner-anchor']; };
+        const result = await invoke('bg_task_spawn', { shell: false, argv: [process.execPath, '-e', 'process.exit(0)'], callback: false }, 'accepted', onAnchor);
         assert.ok(result.details.id);
+        const quiet = await invoke('bg_task_spawn', { shell: false, argv: [process.execPath, '-e', 'process.exit(0)'], callback: false }, 'quiet-goal',
+            record => { record.branchIds = ['owner-anchor', 'goal-launch']; });
+        const loud = await invoke('bg_task_spawn', { shell: false, argv: [process.execPath, '-e', 'process.exit(0)'] }, 'default-callback', onAnchor);
+        const model = new WorkReadModel(root, 'instance', { baseDir: root, durableDir: root, intervalMs: 60000 });
+        try {
+            const scope = { background: true, cwd: root, sessionId: 'native' };
+            await t.waitFor(async () => {
+                supervision.reconcile();
+                await model.reconcile();
+                const read = (id: string) => model.snapshot({ ...scope, id }).rows[0]?.meta;
+                const terminal = read(quiet.details.id);
+                assert.equal(terminal?.terminalRevision, 1);
+                assert.equal(terminal.callbackDisabled, true);
+                assert.equal(terminal.goalLaunchBranchId, 'goal-launch');
+                assert.equal(terminal.owner.branchId, 'owner-anchor', 'wait ownership keeps its original anchor');
+                const callback = read(loud.details.id);
+                assert.equal(callback?.terminalRevision, 1);
+                assert.equal(callback.callback, true);
+                assert.equal(callback.callbackDisabled, undefined);
+                assert.equal(callback.goalLaunchBranchId, undefined);
+            }, { timeout: 5000, interval: 25 });
+        } finally { await model.close(); }
         draining = true;
-        const replay = await invoke('bg_task_spawn', { shell: false, argv: [process.execPath, '-e', 'process.exit(0)'], callback: false }, 'accepted');
+        const replay = await invoke('bg_task_spawn', { shell: false, argv: [process.execPath, '-e', 'process.exit(0)'], callback: false }, 'accepted', onAnchor);
         assert.deepEqual(replay, result);
         await assert.rejects(invoke('bg_task_spawn', { command: 'changed' }, 'accepted'), /request-conflict/);
         await service.close();

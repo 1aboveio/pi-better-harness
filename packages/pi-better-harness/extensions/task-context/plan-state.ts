@@ -5,6 +5,7 @@ const MAX_STEPS = 50;
 const MAX_STEP_CHARS = 500;
 const MAX_EXPLANATION_CHARS = 2_000;
 const STEP_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const GENERATED_STEP_ID = /^step_\d+_\d+$/;
 export const COMPLETED_PLAN_RETENTION_MS = 30_000;
 
 interface SessionEntryLike {
@@ -160,6 +161,23 @@ export function planProgress(plan: PlanSnapshot): PlanProgress {
           : blocked > 0
             ? "blocked"
             : "draft",
+  };
+}
+
+export function projectPlanContinuation(plan: PlanSnapshot) {
+  if (plan.steps.length === 0 || plan.steps.length > MAX_STEPS) return undefined;
+  const ids = new Set<string>();
+  for (const step of plan.steps) {
+    // Saved plans don't record ID provenance. Generated IDs can change when labels are edited.
+    if (typeof step?.id !== "string" || !STEP_ID.test(step.id) || GENERATED_STEP_ID.test(step.id) || ids.has(step.id) ||
+        (step.dependsOn !== undefined && !Array.isArray(step.dependsOn))) return undefined;
+    ids.add(step.id);
+  }
+  const progress = planProgress(plan);
+  return {
+    readyStepIds: progress.readyIndices.map(index => plan.steps[index]!.id),
+    openStepIds: plan.steps.filter(step => step.status !== "completed").map(step => step.id),
+    allStepsComplete: progress.state === "complete",
   };
 }
 

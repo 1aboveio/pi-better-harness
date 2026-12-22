@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { installSharedSubagentChanges, SHARED_SUBAGENT_CHANGE_PAGE, SHARED_SUBAGENT_NOTIFICATION_PAGE } from "./shared-subagent-changes.mjs";
 export const SHARED_EXECUTION_CAPACITY = 32;
 const INSPECTION_MS = 1000;
+const goalResultAt = "json_extract(data, '$.goalResult.endedAt')";
 export const sameSharedSubagentWriter = (a, b) => a.instance === b.instance && a.pid === b.pid && a.start === b.start;
 // The base-36 timestamp has variable width. The suffix has fixed width.
 const attemptOrder = "printf('%04d', length(id)) || id";
@@ -18,6 +19,7 @@ export function installSharedSubagentJournal(context) {
             ('table', 'shared_subagent_inspection_v1', 'shared_subagent_inspection_v1'),
             ('index', 'shared_subagent_attempt_intent_v1', 'shared_subagent_attempts_v1'),
             ('index', 'shared_subagent_attempt_page_v1', 'shared_subagent_attempts_v1'),
+            ('index', 'shared_subagent_goal_result_v1', 'shared_subagent_attempts_v1'),
             ('index', 'shared_subagent_unresolved_conversation_v1', 'shared_subagent_attempts_v1'),
             ('index', 'shared_subagent_intent_key_v1', 'shared_subagent_intents_v1'),
             ('index', 'shared_subagent_pending_notifications_v1', 'shared_subagent_notifications_v1'),
@@ -49,6 +51,8 @@ export function installSharedSubagentJournal(context) {
         CREATE INDEX IF NOT EXISTS shared_subagent_attempt_intent_v1 ON shared_subagent_attempts_v1(owner,key);
         CREATE INDEX IF NOT EXISTS shared_subagent_attempt_page_v1
             ON shared_subagent_attempts_v1(owner,outcome,(${attemptOrder}));
+        CREATE INDEX IF NOT EXISTS shared_subagent_goal_result_v1
+            ON shared_subagent_attempts_v1(owner,(${goalResultAt})) WHERE ${goalResultAt} IS NOT NULL;
         CREATE INDEX IF NOT EXISTS shared_subagent_unresolved_conversation_v1
             ON shared_subagent_attempts_v1(json_extract(data, '$.sessionId'))
             WHERE outcome IS NULL OR outcome='outcome_unknown';
@@ -215,12 +219,17 @@ export class SharedSubagentLaunchJournal {
             this.release(owner, key, writer);
         });
     }
-    settle(id, writer, outcome, notificationLabel) {
+    settle(id, writer, outcome, notificationLabel, goalId) {
         return this.transaction(() => {
             const row = this.lookup(id);
             if (!row || row.outcome !== null || !sameSharedSubagentWriter(row.writer, writer))
                 return false;
-            this.db.prepare("UPDATE shared_subagent_attempts_v1 SET outcome=? WHERE id=?").run(outcome, id);
+            if (goalId && notificationLabel === undefined) {
+                this.db.prepare(`UPDATE shared_subagent_attempts_v1 SET outcome=?,data=json_set(data,'$.goalResult',json_object('goalId',?,'endedAt',?)) WHERE id=?`)
+                    .run(outcome, goalId, this.context.now(), id);
+            }
+            else
+                this.db.prepare("UPDATE shared_subagent_attempts_v1 SET outcome=? WHERE id=?").run(outcome, id);
             if (notificationLabel !== undefined)
                 this.db.prepare(`INSERT INTO shared_subagent_notifications_v1
                 (id,owner,label,outcome) VALUES (?,?,?,?)`).run(id, row.owner, notificationLabel, outcome);
@@ -263,6 +272,16 @@ export class SharedSubagentLaunchJournal {
     }
     visibleSlot(owner, id) {
         return Boolean(this.db.prepare("SELECT 1 FROM shared_subagent_slots_v1 WHERE id=? AND owner=?").get(id, owner));
+    }
+    recentGoalResults(owners, after) {
+        return this.db.prepare(`SELECT a.id,a.owner,a.outcome,json_extract(a.data,'$.goalResult.goalId') AS goalId,
+            ${goalResultAt} AS endedAt FROM json_each(?) AS o CROSS JOIN shared_subagent_attempts_v1 AS a
+            WHERE a.owner=o.value AND ${goalResultAt}>?`).all(JSON.stringify(owners), after);
+    }
+    recentGoalResult(owner, id, after) {
+        return this.db.prepare(`SELECT id,owner,outcome,json_extract(data,'$.goalResult.goalId') AS goalId,
+            ${goalResultAt} AS endedAt FROM shared_subagent_attempts_v1 WHERE id=? AND owner=? AND ${goalResultAt}>?`)
+            .get(id, owner, after);
     }
     pendingNotification(owner, id) {
         return this.db.prepare(`SELECT owner,id,label,outcome FROM shared_subagent_notifications_v1

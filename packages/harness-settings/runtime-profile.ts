@@ -38,11 +38,12 @@ export type EmbeddedHost = {
 export type EmbeddedSubagentScope = { workspace: string; sessionId: string; branchIds: readonly string[];
     /** Stable only while this scope grows by appending entries. */
     branchEpoch?: object };
+export type EmbeddedSubagentGoalResult = { id: string; branchId: string; outcome: string; goalId: string; endedAt: number };
 export type EmbeddedSubagentRecipient = {
     scope(): EmbeddedSubagentScope | undefined;
     /** Return false while a reserved attempt is still publishing its metadata. */
     activity?(runs: readonly { id: string; branchId: string }[], complete?: boolean,
-        observation?: { workspace: string; sessionId: string; revision: string }): boolean;
+        observation?: { workspace: string; sessionId: string; revision: string }, results?: readonly EmbeddedSubagentGoalResult[]): boolean;
     reconcile(receipt: (id: string, entryId: string, includesBranch?: (branchId: string) => boolean) =>
         "recorded" | "already-recorded" | "unconfirmed", generation?: string): void;
     enqueue(event: { id: string; label: string; status: string; claim(): boolean }): void | false | (() => void);
