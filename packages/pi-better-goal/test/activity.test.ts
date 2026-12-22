@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 import { collectActivitySnapshot, planBackgroundDrainWake } from "../src/activity.js";
 import { reconstructGoalSnapshot } from "../src/goal-state.js";
-import type { ActivitySnapshot, GoalSnapshot } from "../src/types.js";
+import type { ActivitySnapshot, BackgroundWorkItem, GoalSnapshot } from "../src/types.js";
 import {
   collectSubagentActivity,
   effectiveSubagentStatus,
@@ -117,25 +117,93 @@ test("activity category prefers foreground over background", async () => {
   assert.equal(snapshot.activeBackgroundCount, 1);
 });
 
-test("background drain wake is scoped to the goal that observed active background work", () => {
+test("drain wakes for a verified Goal result once, including when the running snapshot was missed", () => {
   const observed = planBackgroundDrainWake(null, goal("g1"), activitySnapshot(true));
   assert.deepEqual(observed, {
     nextTracker: { goalId: "g1", activeSignature: "work:running" },
     wakeSignature: null,
   });
 
-  const differentGoal = planBackgroundDrainWake(observed.nextTracker, goal("g2"), activitySnapshot(false));
+  const settled = activitySnapshot(false);
+  settled.providers[0]!.items[0]!.terminalResult = { id: "result-1", goalId: "g1", callback: false };
+  const differentGoal = planBackgroundDrainWake(observed.nextTracker, goal("g2"), settled);
   assert.deepEqual(differentGoal, { nextTracker: null, wakeSignature: null });
 
-  const sameGoalObserved = planBackgroundDrainWake(null, goal("g1"), activitySnapshot(true));
-  const sameGoalDrained = planBackgroundDrainWake(sameGoalObserved.nextTracker, goal("g1"), activitySnapshot(false));
-  assert.deepEqual(sameGoalDrained, {
-    nextTracker: null,
-    wakeSignature: "g1:work:running",
-  });
+  const expected = JSON.stringify(["g1", "test", "result-1"]);
+  const drained = planBackgroundDrainWake(observed.nextTracker, goal("g1"), settled);
+  assert.equal(drained.wakeSignature, expected);
+  assert.deepEqual(drained.wakeSignatures, [expected]);
+  assert.equal(planBackgroundDrainWake(null, goal("g1"), settled).wakeSignature, expected);
 
-  const completed = planBackgroundDrainWake(sameGoalObserved.nextTracker, goal("g1", "complete"), activitySnapshot(false));
+  const runningAgain = planBackgroundDrainWake(drained.nextTracker, goal("g1"), activitySnapshot(true));
+  settled.providers[0]!.items[0]!.status = "failed";
+  settled.generatedAt = 50;
+  assert.equal(planBackgroundDrainWake(runningAgain.nextTracker, goal("g1"), settled).wakeSignature, null);
+  const completed = planBackgroundDrainWake(observed.nextTracker, goal("g1", "complete"), settled);
   assert.deepEqual(completed, { nextTracker: null, wakeSignature: null });
+});
+
+test("disappearance, provider-owned results and missing proof cannot wake a Goal", () => {
+  const running = planBackgroundDrainWake(null, goal("g1"), activitySnapshot(true));
+  const settled = activitySnapshot(false);
+  const item = settled.providers[0]!.items[0]!;
+  const result = { id: "stable", goalId: "g1", callback: false } as const;
+  for (const items of [
+    [], [item], [{ ...item, terminalResult: { ...result, callback: true } as unknown as BackgroundWorkItem["terminalResult"] }],
+    [{ ...item, terminalResult: { ...result, id: " " } }], [{ ...item, terminalResult: { ...result, goalId: "g2" } }],
+    [{ ...item, terminalResult: result, terminal: false }],
+  ]) {
+    settled.providers[0]!.items = items as BackgroundWorkItem[];
+    assert.equal(planBackgroundDrainWake(running.nextTracker, goal("g1"), settled).wakeSignature, null);
+  }
+});
+
+test("simultaneous results retain separate durable keys across changes in the visible batch", () => {
+  const snapshot = activitySnapshot(false);
+  const item = snapshot.providers[0]!.items[0]!;
+  snapshot.providers[0]!.items = [
+    { ...item, terminalResult: { id: "first", goalId: "g1", callback: false } },
+    { ...item, terminalResult: { id: "second", goalId: "g1", callback: false } },
+  ];
+  const batch = planBackgroundDrainWake(null, goal("g1"), snapshot);
+  assert.deepEqual(batch.wakeSignatures, [JSON.stringify(["g1", "test", "first"]), JSON.stringify(["g1", "test", "second"])]);
+  snapshot.providers[0]!.items.shift();
+  assert.equal(planBackgroundDrainWake(null, goal("g1"), snapshot).wakeSignature, batch.wakeSignatures?.[1]);
+  assert.equal(planBackgroundDrainWake(batch.nextTracker, goal("g1"), snapshot).wakeSignature, null);
+});
+
+test("the captured launch entry resolves against its historic Goal in one branch read", async () => {
+  let branchReads = 0;
+  const ctx = { sessionManager: { getBranch() {
+    branchReads++;
+    return [
+      { id: "before", type: "message" },
+      { id: "goal", type: "custom", customType: "pi-better-goal", data: { kind: "set", goal: { goalId: "g1" } } },
+      { id: "launch", type: "message" },
+      { id: "clear", type: "custom", customType: "pi-better-goal", data: { kind: "clear" } },
+      { id: "after", type: "message" },
+      { id: "new", type: "custom", customType: "pi-better-goal", data: { kind: "set", goal: { goalId: "g2" } } },
+    ];
+  } } } as never;
+  const cache = new Map<string, string | undefined>();
+  const snapshot = await collectActivitySnapshot(ctx, [
+    { id: "test", getActivity: () => ({ providerId: "test", items: ["before", "launch", "after", "missing"].map(id => ({
+      id, status: "completed", active: false, terminal: true,
+      terminalResult: { id, callback: false, launchBranchId: id },
+    })) }) },
+  ], false, 0, cache);
+  const repeated = await collectActivitySnapshot(ctx, [{ id: "test", getActivity: () => ({ providerId: "test", items: [{
+    id: "launch", status: "completed", active: false, terminal: true,
+    terminalResult: { id: "launch", callback: false, launchBranchId: "launch" },
+  }, {
+    id: "missing", status: "completed", active: false, terminal: true,
+    terminalResult: { id: "missing", callback: false, launchBranchId: "missing" },
+  }] }) }], false, 1, cache);
+  assert.equal(repeated.providers[0]!.items[0]!.terminalResult?.goalId, "g1");
+  assert.equal(branchReads, 1);
+  assert.deepEqual(snapshot.providers[0]!.items.map(item => item.terminalResult?.goalId), [undefined, "g1", undefined, undefined]);
+  assert.equal(planBackgroundDrainWake(null, goal("g1"), snapshot).wakeSignature, JSON.stringify(["g1", "test", "launch"]));
+  assert.equal(planBackgroundDrainWake(null, goal("g2"), snapshot).wakeSignature, null);
 });
 
 test("goal reconstruction follows set, usage, and clear entries", () => {
@@ -181,11 +249,13 @@ test("goal reconstruction follows set, usage, and clear entries", () => {
 test("partial unverified coverage retains only the current goal's verified drain tracker", async () => {
   const snapshot = await collectActivitySnapshot({} as never, [
     { id: "unknown", getActivity: () => { throw new Error("scope rebuilding"); } },
-    { id: "known", getActivity: () => ({ providerId: "known", items: [{ id: "new", status: "running", active: true }] }) },
+    { id: "known", getActivity: () => ({ providerId: "known", items: [
+      { id: "settled", status: "completed", active: false, terminal: true, terminalResult: { id: "stable", goalId: "g1", callback: false } },
+    ] }) },
   ], false);
   const tracker = { goalId: "g1", activeSignature: "previous:running" };
   assert.equal(snapshot.coverage, "unverified");
-  assert.equal(snapshot.activeBackgroundCount, 1, "verified rows remain observable without inventing active work");
+  assert.equal(snapshot.providers[1]!.items.length, 1, "verified rows remain observable without authorizing drain");
   assert.deepEqual(planBackgroundDrainWake(tracker, goal("g1"), snapshot), { nextTracker: tracker, wakeSignature: null });
   assert.deepEqual(planBackgroundDrainWake(tracker, goal("g2"), snapshot), { nextTracker: null, wakeSignature: null });
   assert.deepEqual(planBackgroundDrainWake(tracker, goal("g1", "paused"), snapshot), { nextTracker: null, wakeSignature: null });

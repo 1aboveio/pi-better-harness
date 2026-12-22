@@ -951,11 +951,13 @@ export class ObservedWaitHost {
         const outcomeId = this.options.currentOutcomeId?.();
         const ciRun = outcomeId && !prepared.spec.env && prepared.cwd === owner.workspace
             ? ciRunFromArgv(input.kind, ciObserverArgv(prepared.spec)) : undefined;
+        const goalLaunchBranchId = input.params.callback === false ? this.latestBranchId(input.ctx) : null;
         const launchContext = {
             kind: input.kind,
             parentOrigin: this.parentOrigin,
             gated: prepared.gated,
             callback: input.params.callback !== false,
+            ...(goalLaunchBranchId ? { goalLaunchBranchId } : {}),
             ...(typeof input.params.name === "string" ? { name: input.params.name } : {}),
             ...(typeof input.params.command === "string" ? { command: input.params.command } : {}),
             ...(prepared.spec.argv ? { argv: [...prepared.spec.argv] } : {}),
@@ -1508,6 +1510,8 @@ export class ObservedWaitHost {
             terminalRevision: operation.terminalRevision,
             terminalOutcome: operation.terminalOutcome,
             detailLost: lost !== undefined || operation.terminalDetailLost,
+            ...(context?.callback === false ? { callbackDisabled: true } : {}),
+            ...(context?.goalLaunchBranchId ? { goalLaunchBranchId: context.goalLaunchBranchId } : {}),
             ...(context?.dismissedAt !== undefined ? { dismissedAt: context.dismissedAt } : {}),
             ...(result ? { logDiscardedBytes: result.stdoutDiscardedBytes + result.stderrDiscardedBytes } : {}),
             ...(inspection?.launch.intervalSeconds !== undefined ? { intervalSeconds: inspection.launch.intervalSeconds } : {}),
@@ -1515,7 +1519,8 @@ export class ObservedWaitHost {
             logPaths: { stdout: pathSet.stdout, stderr: pathSet.stderr, events: pathSet.events },
             waits,
             ...(context?.sandbox ? { sandbox: context.sandbox } : {}),
-            owner: { sessionId: operation.owner.sessionId, workspace: operation.owner.workspace, branchId: operation.owner.branchId ?? null },
+            owner: { sessionId: operation.owner.sessionId, workspace: operation.owner.workspace, branchId: operation.owner.branchId ?? null,
+                kind: operation.owner.kind, goalId: operation.owner.goalId ?? null },
         };
     }
     status(taskId, owner) {
@@ -3795,6 +3800,7 @@ export class ObservedWaitHost {
                     ? { parentOrigin: value.parentOrigin } : {}),
                 gated: value.gated === true,
                 callback: value.callback !== false,
+                ...(typeof value.goalLaunchBranchId === "string" && value.goalLaunchBranchId ? { goalLaunchBranchId: value.goalLaunchBranchId } : {}),
                 ...(typeof value.name === "string" ? { name: value.name } : {}),
                 ...(typeof value.command === "string" ? { command: value.command } : {}),
                 ...(Array.isArray(value.argv) && value.argv.every((entry) => typeof entry === "string")

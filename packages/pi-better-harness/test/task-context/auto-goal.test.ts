@@ -84,6 +84,7 @@ async function fixture(t: TestContext, options: { autoStart?: boolean; ledger?: 
     getGoal: async () => (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details,
     getTodo: async () => (await tools.get("get_todo").execute("get", {}, undefined, undefined, ctx)).details,
     releaseWorkflow: async () => (await tools.get("release_workflow").execute("release", {}, undefined, undefined, ctx)).details,
+    declareNextAction: (nextAction: string) => tools.get("update_goal").execute("continue", { status: "continue", nextAction }, undefined, undefined, ctx),
     complete: (evidence?: { criterion: string; result: string }[]) => tools.get("update_goal").execute("complete", { status: "complete", evidence }, undefined, undefined, ctx),
     command: (args: string) => commands.get("goal").handler(args, ctx),
   };
@@ -439,12 +440,18 @@ for (const harnessFirst of [false, true]) {
   });
 }
 
-for (const autoContinue of [true, false]) {
-  test(`an automatically created Goal respects idle continuation (enabled: ${autoContinue})`, async t => {
+for (const { autoContinue, declared } of [
+  { autoContinue: true, declared: true },
+  { autoContinue: false, declared: true },
+  { autoContinue: true, declared: false },
+]) {
+  test(`an automatically created Goal requires idle continuation and a cause (enabled: ${autoContinue}, declared: ${declared})`, async t => {
     const h = await fixture(t);
     await h.command(`settings auto-continue ${autoContinue ? "on" : "off"}`);
     await h.emit("agent_start");
     await h.update({ outcome: accepted });
+    const nextAction = "Run the checkout smoke test in staging and capture the receipt.";
+    if (declared) assert.equal((await h.declareNextAction(nextAction)).details.ok, true);
     assert.deepEqual(h.messages, []);
     await h.emit("agent_end", { messages: [{
       role: "assistant", content: [{ type: "text", text: "Checkout verification is still pending." }], stopReason: "stop",
@@ -453,10 +460,65 @@ for (const autoContinue of [true, false]) {
     await h.emit("agent_settled");
     t.mock.timers.tick(60_000);
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(h.messages.length, autoContinue ? 1 : 0);
+    assert.equal(h.messages.length, autoContinue && declared ? 1 : 0);
     assert.equal(h.goal()?.status, "active");
+    if (autoContinue && declared) {
+      assert.equal((await h.getGoal()).continuation.wake.sends, 1);
+      assert.match(JSON.stringify(h.messages[0]), /Run the checkout smoke test in staging and capture the receipt/);
+      await h.emit("agent_start");
+      const repeated = await h.declareNextAction("Capture the receipt from a staging checkout smoke test.");
+      assert.equal(repeated.details.ok, false);
+      assert.match(repeated.content[0].text, /follow-up was already used/);
+      await h.emit("agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: "Still verifying checkout." }] }] });
+      await h.emit("agent_settled");
+      t.mock.timers.tick(720_000);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(h.messages.length, 1);
+    }
   });
 }
+
+test("eleven ready Todo steps hit the ten-send ceiling even when each report changes", async t => {
+  const h = await fixture(t);
+  const todo = Array.from({ length: 11 }, (_, i) => ({
+    id: `checkout-case-${i + 1}`, step: `Verify checkout case ${i + 1}`, status: "pending",
+  }));
+  await h.update({ outcome: accepted, todo });
+  const goalId = h.goal()!.goalId;
+  const before = h.messages.length;
+  for (let i = 0; i < todo.length; i++) {
+    h.setIdle(false);
+    await h.emit("agent_start");
+    await h.emit("agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: `Checkout inspection ${i + 1}` }] }] });
+    h.setIdle(true);
+    await h.emit("agent_settled");
+    t.mock.timers.tick(720_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(h.messages.length - before, Math.min(i + 1, 10), `turn ${i + 1}`);
+  }
+  const { continuation } = await h.getGoal();
+  assert.equal(continuation.blocked, true);
+  assert.equal(continuation.noProgressRetries, 0);
+  assert.equal(continuation.wake.sends, 10);
+  assert.deepEqual(continuation.wake.used, todo.slice(0, 10).map(step => `todo:${step.id}`));
+  assert.equal(h.goal()?.status, "active");
+  const evidence = [{ criterion: accepted.doneWhen[0]!, result: "Staging checkout passed" }];
+  const rejected = await h.complete(evidence);
+  assert.equal(rejected.details.ok, false);
+  assert.deepEqual(rejected.details.openSteps, todo.map(step => step.step));
+
+  await h.emit("session_start", { reason: "reload" });
+  assert.equal((await h.getGoal()).continuation.wake.sends, 10);
+  assert.equal(h.messages.length - before, 10);
+  await h.command("resume");
+  assert.equal(h.messages.length - before, 11, "explicit resume queues exactly one turn");
+  assert.equal((await h.getGoal()).continuation.blocked, false);
+  assert.equal(h.goal()?.goalId, goalId);
+  await h.update({ todo: todo.map(step => ({ ...step, status: "completed" })) });
+  assert.deepEqual((await h.complete()).details.missing, accepted.doneWhen);
+  assert.equal((await h.complete(evidence)).details.ok, true);
+  assert.equal(h.goal()?.status, "complete");
+});
 
 test("auto-start defaults off, enabling does not replay existing state, and disabling affects future outcomes", async t => {
   const h = await fixture(t, { autoStart: false });
@@ -704,9 +766,12 @@ test("agent completion consults bound dynamic work and reuses the recorded objec
 
 test("a rejected detached completion cannot loop through changing reports and inspections", async t => {
   const h = await fixture(t);
-  await h.update({ outcome: accepted, todo: [{ step: "Verify checkout", status: "pending" }] });
+  await h.update({ outcome: accepted, todo: [{ id: "verify-checkout", step: "Verify checkout", status: "blocked" }] });
   const goalId = h.goal()!.goalId;
-  await h.update({ newTask: true, outcome: { objective: "Refunds" } });
+  await h.update({ newTask: true, outcome: { objective: "Refunds" }, todo: [
+    { id: "verify-refunds", step: "Verify refunds", status: "pending" },
+  ] });
+  const savedPlan = (await h.getTodo()).plan;
   const evidence = [{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }];
   const turn = async (attempt: number) => {
     h.setIdle(false);
@@ -714,6 +779,8 @@ test("a rejected detached completion cannot loop through changing reports and in
     const messages: unknown[] = [];
     if (attempt === 0 || attempt === 5) {
       const rejected = await h.complete(evidence);
+      assert.equal(rejected.details.ok, false);
+      assert.deepEqual(rejected.details.missing, []);
       assert.deepEqual(rejected.details.openSteps, ["Verify checkout"]);
       messages.push({ role: "toolResult", toolName: "update_goal", ...rejected });
     } else if (attempt % 2) {
@@ -727,16 +794,26 @@ test("a rejected detached completion cannot loop through changing reports and in
     await new Promise<void>(resolve => setImmediate(resolve));
   };
   const before = h.messages.length;
-  for (let i = 0; i <= 10; i++) await turn(i);
-  assert.equal(h.messages.length - before, 10, "unchanged detached work exhausts the retry allowance");
+  for (let i = 0; i <= 10; i++) {
+    await turn(i);
+    assert.equal(h.messages.length, before, `turn ${i} supplies no cause for an automatic send`);
+  }
+  const { continuation } = await h.getGoal();
+  assert.equal(continuation.wake.sends, 0);
+  assert.equal(continuation.noProgressRetries, 10, "unchanged detached work still bounds manually driven attempts");
+  assert.equal(continuation.blocked, true);
+  assert.equal(h.goal()?.goalId, goalId);
   assert.equal(h.goal()?.status, "active");
   await h.update({ completeDetached: { goalId, step: "Verify checkout" } });
   assert.equal((await h.getGoal()).continuation.blocked, true, "progress does not release an exhausted hold");
   await h.command("resume");
-  assert.equal(h.messages.length - before, 11, "explicit resume queues exactly one turn");
+  assert.equal(h.messages.length, before + 1, "explicit resume queues exactly one turn");
   assert.equal((await h.getGoal()).continuation.blocked, false);
+  assert.equal(h.goal()?.goalId, goalId);
   assert.equal((await h.complete(evidence)).details.ok, true);
+  assert.equal(h.goal()?.status, "complete");
   assert.equal(h.outcome()?.objective, "Refunds");
+  assert.deepEqual((await h.getTodo()).plan, savedPlan);
 });
 
 test("partial detached progress restarts the retry allowance until the last step closes", async t => {
@@ -760,21 +837,27 @@ test("partial detached progress restarts the retry allowance until the last step
 });
 
 for (const reset of ["partial step", "input", "background drain", "resume"] as const) {
-  test(`remaining detached work still bounds changing reports after ${reset}`, async t => {
+  test(`remaining detached work stays ineligible for automatic turns after ${reset}`, async t => {
     const h = await fixture(t);
     let active = false;
     if (reset === "background drain") h.events.emit("pi-better-goal:register-provider", {
       id: "fixture",
       getActivity: () => ({ providerId: "fixture", items: active ? [{ id: "work", status: "running", active: true }] : [] }),
     });
-    await h.update({ goal: accepted, todo: ["Verify checkout", "Save receipt"].map(step => ({ step, status: "pending" })) });
+    await h.update({ goal: accepted, todo: [
+      { id: "verify-checkout", step: "Verify checkout", status: "blocked" },
+      { id: "save-receipt", step: "Save receipt", status: "pending", dependsOn: ["verify-checkout"] },
+    ] });
     const goalId = h.goal()!.goalId;
     await h.update({ newTask: true, goal: { objective: "Refunds" } });
     await h.emit("agent_start");
-    const rejection = await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }]);
+    const evidence = [{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }];
+    const rejection = await h.complete(evidence);
+    assert.equal(rejection.details.ok, false);
     assert.deepEqual(rejection.details.openSteps, ["Verify checkout", "Save receipt"]);
     await h.emit("agent_end", { messages: [{ role: "toolResult", toolName: "update_goal", ...rejection }] });
     await h.emit("agent_settled");
+    const beforeReset = h.messages.length;
     if (reset === "partial step") await h.update({ completeDetached: { goalId, step: "Verify checkout" } });
     if (reset === "input") await h.emit("input", { source: "interactive", text: "What remains?" });
     if (reset === "resume") {
@@ -792,6 +875,7 @@ for (const reset of ["partial step", "input", "background drain", "resume"] as c
       await h.emit("tool_execution_start", { toolName: "ask_user_question", toolCallId: "ask" });
     }
     const before = h.messages.length;
+    assert.equal(before, beforeReset + (reset === "resume" ? 1 : 0));
     for (let i = 0; i <= 10; i++) {
       if (i || reset !== "background drain") await h.emit("agent_start");
       await h.emit("agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: `Report ${i}` }] }] });
@@ -799,10 +883,19 @@ for (const reset of ["partial step", "input", "background drain", "resume"] as c
       await h.emit("agent_settled");
       t.mock.timers.tick(720_000);
       await new Promise<void>(resolve => setImmediate(resolve));
-      assert.equal(h.messages.length - before, Math.min(i + 1, 10), `turn ${i}`);
+      assert.equal(h.messages.length, before, `turn ${i} supplies no cause for an automatic send`);
       h.setIdle(false);
     }
-    assert.equal((await h.getGoal()).continuation.blocked, true);
+    const { continuation } = await h.getGoal();
+    assert.equal(continuation.wake.sends, 0);
+    assert.equal(continuation.noProgressRetries, 10);
+    assert.equal(continuation.blocked, true);
+    const audit = await h.complete(evidence);
+    assert.equal(audit.details.ok, false);
+    assert.deepEqual(audit.details.openSteps, reset === "partial step" ? ["Save receipt"] : ["Verify checkout", "Save receipt"]);
+    assert.equal(h.goal()?.goalId, goalId);
+    assert.equal(h.goal()?.status, "active");
+    assert.equal(h.outcome()?.objective, "Refunds");
   });
 }
 

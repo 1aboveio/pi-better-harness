@@ -21,6 +21,7 @@ export interface GoalBackgroundWorkItem {
   attention?: boolean;
   startedAt?: number;
   endedAt?: number;
+  terminalResult?: { id: string; callback: false; goalId?: string; launchBranchId?: string };
   details?: Record<string, unknown>;
 }
 
@@ -38,7 +39,7 @@ export function collectBackgroundTaskGoalActivity(
   durable: readonly DurableTaskProjection[] = [],
 ): GoalBackgroundProviderSnapshot {
   const items = [
-    ...metas.filter((meta) => isVisibleGoalActivity(meta, ctx, now)).map(backgroundTaskToGoalItem),
+    ...metas.filter((meta) => isVisibleGoalActivity(meta, ctx, now)).map(meta => backgroundTaskToGoalItem(meta, ctx)),
     ...durable.filter((task) => isVisibleDurableGoalActivity(task, ctx, now)).map(durableTaskToGoalItem),
   ];
   const deadlines = items.filter(item => item.terminal && typeof item.endedAt === "number")
@@ -180,10 +181,20 @@ function durableTaskToGoalItem(task: DurableTaskProjection): GoalBackgroundWorkI
   };
   if (task.name !== undefined) item.label = task.name;
   if (task.endedAt !== undefined) item.endedAt = task.endedAt;
+  const { goalId } = task.owner;
+  if (task.terminal && !task.active && task.owner.kind === "parent-session" && (goalId || task.goalLaunchBranchId) &&
+      task.callbackDisabled === true && task.operationId && Number.isSafeInteger(task.terminalRevision) &&
+      task.terminalRevision > 0 && task.terminalOutcome) {
+    item.terminalResult = {
+      id: JSON.stringify(["operation", task.operationId, task.terminalRevision]),
+      callback: false,
+      ...(goalId ? { goalId } : { launchBranchId: task.goalLaunchBranchId! }),
+    };
+  }
   return item;
 }
 
-function backgroundTaskToGoalItem(meta: BackgroundTaskMeta): GoalBackgroundWorkItem {
+function backgroundTaskToGoalItem(meta: BackgroundTaskMeta, ctx?: ExtensionContext): GoalBackgroundWorkItem {
   const active = meta.status === "running";
   const terminal = isTerminalStatus(meta.status);
   const stall = observeBackgroundTaskStall(meta);
@@ -211,5 +222,14 @@ function backgroundTaskToGoalItem(meta: BackgroundTaskMeta): GoalBackgroundWorkI
   };
   if (meta.name !== undefined) item.label = meta.name;
   if (meta.endedAt !== undefined) item.endedAt = meta.endedAt;
+  const origin = meta.callbackOrigin;
+  if (ctx && terminal && meta.callback === false && origin?.sessionId && origin.branchId &&
+      typeof meta.endedAt === "number" && Number.isFinite(meta.endedAt)) {
+    item.terminalResult = {
+      id: JSON.stringify(["task", meta.id, meta.endedAt]),
+      callback: false,
+      launchBranchId: origin.branchId,
+    };
+  }
   return item;
 }

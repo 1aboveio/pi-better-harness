@@ -12,11 +12,14 @@ import type {
 export interface BackgroundDrainTracker {
   goalId: string;
   activeSignature: string;
+  seenWakeSignatures?: ReadonlySet<string>;
 }
 
 export interface BackgroundDrainPlan {
   nextTracker: BackgroundDrainTracker | null;
   wakeSignature: string | null;
+  /** Persist each result key when several results share one drain wake. */
+  wakeSignatures?: readonly string[];
 }
 
 export function hasUnverifiedActivity(snapshot: ActivitySnapshot): boolean {
@@ -54,26 +57,78 @@ export function planBackgroundDrainWake(
     return { nextTracker: null, wakeSignature: null };
   }
 
+  const current = tracker?.goalId === goal.goalId ? tracker : null;
   if (hasUnverifiedActivity(snapshot)) {
-    return { nextTracker: tracker?.goalId === goal.goalId ? tracker : null, wakeSignature: null };
+    return { nextTracker: current, wakeSignature: null };
   }
 
   const active = activeSignature(snapshot);
-  if (active) {
-    return {
-      nextTracker: { goalId: goal.goalId, activeSignature: active },
-      wakeSignature: null,
-    };
+  if (snapshot.backgroundRunning || active) {
+    return { nextTracker: { ...current, goalId: goal.goalId, activeSignature: active }, wakeSignature: null };
   }
 
-  if (!snapshot.backgroundRunning && tracker?.goalId === goal.goalId && tracker.activeSignature) {
-    return {
-      nextTracker: null,
-      wakeSignature: `${goal.goalId}:${tracker.activeSignature}`,
-    };
+  const eligible = new Set<string>();
+  for (const provider of snapshot.providers) {
+    for (const item of provider.items) {
+      const result = item.terminalResult;
+      if (item.active || item.terminal !== true || result?.callback !== false || result.goalId !== goal.goalId ||
+          typeof result.id !== "string" || result.id.trim().length === 0) continue;
+      const signature = JSON.stringify([goal.goalId, provider.providerId, result.id]);
+      if (!current?.seenWakeSignatures?.has(signature)) eligible.add(signature);
+    }
   }
 
-  return { nextTracker: tracker?.goalId === goal.goalId ? tracker : null, wakeSignature: null };
+  if (!eligible.size) return { nextTracker: current, wakeSignature: null };
+
+  const wakeSignatures = [...eligible].sort();
+  return {
+    nextTracker: { goalId: goal.goalId, activeSignature: "", seenWakeSignatures: new Set([...current?.seenWakeSignatures ?? [], ...wakeSignatures]) },
+    wakeSignature: wakeSignatures[0]!,
+    wakeSignatures,
+  };
+}
+
+function resolveLaunchGoalBindings(ctx: ExtensionContext, providers: BackgroundProviderSnapshot[], cache: Map<string, string | undefined>): void {
+  const anchors = new Map<string, string | undefined>();
+  for (const { items } of providers) {
+    for (const { terminalResult } of items) {
+      if (terminalResult?.callback === false && terminalResult.goalId === undefined && terminalResult.launchBranchId) {
+        anchors.set(terminalResult.launchBranchId, undefined);
+      }
+    }
+  }
+  if (!anchors.size) return;
+
+  let goalId: string | undefined;
+  for (const id of cache.keys()) if (!anchors.has(id)) cache.delete(id);
+  let remaining = anchors.size - cache.size;
+  let branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+  try {
+    branch = remaining ? ctx.sessionManager.getBranch() : [];
+  } catch {
+    return;
+  }
+  for (const entry of branch) {
+    if (entry.type === "custom" && (entry.customType === "pi-better-goal" || entry.customType === "pi-codex-goal")) {
+      const data = entry.data as { kind?: string; goal?: { goalId?: unknown } } | undefined;
+      if (data?.kind === "clear") goalId = undefined;
+      if (data?.kind === "set") goalId = typeof data.goal?.goalId === "string" ? data.goal.goalId : undefined;
+    }
+    if (!anchors.has(entry.id) || cache.has(entry.id)) continue;
+    cache.set(entry.id, goalId);
+    if (--remaining === 0) break;
+  }
+  // Launch entries predate terminal results. A missing anchor stays off this branch until navigation.
+  if (remaining) for (const id of anchors.keys()) if (!cache.has(id)) cache.set(id, undefined);
+  for (const provider of providers) {
+    provider.items = provider.items.map(item => {
+      const result = item.terminalResult;
+      const goalId = result?.launchBranchId && cache.get(result.launchBranchId);
+      return result && result.goalId === undefined && goalId
+        ? { ...item, terminalResult: { ...result, goalId } }
+        : item;
+    });
+  }
 }
 
 export function summarizeActiveBackground(snapshot: ActivitySnapshot): string {
@@ -96,6 +151,7 @@ export async function collectActivitySnapshot(
   providers: Iterable<BackgroundActivityProvider>,
   foregroundRunning: boolean,
   now = Date.now(),
+  launchGoals = new Map<string, string | undefined>(),
 ): Promise<ActivitySnapshot> {
   const providerSnapshots: BackgroundProviderSnapshot[] = [];
 
@@ -152,6 +208,7 @@ export async function collectActivitySnapshot(
   );
 
   const coverage = providerSnapshots.some(provider => provider.coverage === "unverified") ? "unverified" : "verified";
+  if (coverage === "verified") resolveLaunchGoalBindings(ctx, providerSnapshots, launchGoals);
   const category: ActivityCategory = foregroundRunning
     ? "foreground-running"
     : coverage === "unverified" ? "unverified" : activeBackgroundCount > 0

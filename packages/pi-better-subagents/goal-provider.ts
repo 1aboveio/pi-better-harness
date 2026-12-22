@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { activateWorkObservation, hasWorkObservationContext, workObservation, onWorkObservation } from "./work-observation.ts";
+import { activateWorkObservation, hasWorkObservationContext, workObservation, onWorkObservation, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.ts";
+import type { EmbeddedSubagentGoalResult } from "./shared-runtime-profile.ts";
 import {
     belongsToOrigin,
     effectiveStatus,
@@ -7,11 +8,33 @@ import {
     listMetasForParent,
     onMetaChanged,
     readParkRecord,
+    type RunMeta,
 } from "./registry.ts";
+import type { AssignmentProjection } from "./assignment-projection.mjs";
 
 const GOAL_READY_EVENT = "pi-better-goal:ready";
 const GOAL_REGISTER_PROVIDER_EVENT = "pi-better-goal:register-provider";
 const goalReadySubscriptions = new WeakSet<ExtensionAPI>();
+
+type ObservedRow = { meta: RunMeta; assignment: AssignmentProjection; sourceRevision?: string };
+
+function terminalResult(meta: RunMeta, assignment?: AssignmentProjection, onBranch?: (id: string) => boolean) {
+    const origin = meta.callbackOrigin;
+    if (meta.callback !== false || meta.purpose === "supervision" || !origin?.sessionId) return;
+    if (meta.assignment) {
+        const { recipient } = meta.assignment;
+        if (assignment?.verified !== true || assignment.attemptId !== meta.id || !assignment.outcomeEventId || !recipient.goalId ||
+            recipient.kind !== "parent-session" || recipient.sessionId !== origin.sessionId || recipient.workspace !== origin.cwd ||
+            (recipient.branchId && !onBranch?.(recipient.branchId))) return;
+        return { id: assignment.outcomeEventId, callback: false as const, goalId: recipient.goalId };
+    }
+    // A bridge or park may settle an attempt while its assignment remains open.
+    if (meta.operations || meta.park || !origin.branchId || meta.status === "running" || meta.status === "orphaned") return;
+    if (assignment && (assignment.verified !== true || assignment.attemptId !== meta.id)) return;
+    const endedAt = meta.endedAt ?? meta.lostAt;
+    if (typeof endedAt !== "number" || !Number.isFinite(endedAt)) return;
+    return { id: JSON.stringify(["attempt", meta.id, endedAt]), callback: false as const, launchBranchId: origin.branchId };
+}
 
 /**
  * Project a worker's park disposition for the Goal/navigator surface.
@@ -43,23 +66,36 @@ function observedActivity(observed: any, ctx?: ExtensionContext) {
     if (observed?.status !== "ready") throw new Error(observed?.reason ?? "Subagent activity is unverified");
     const origin = ctx && { cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() };
     let branch: Set<string> | undefined;
+    const onBranch = (id: string) => {
+        branch ??= new Set(ctx?.sessionManager.getBranch().map(entry => entry.id));
+        return branch.has(id);
+    };
+    const now = Date.now();
+    const results: readonly EmbeddedSubagentGoalResult[] = origin && observed.goalResultScope?.workspace === origin.cwd &&
+        observed.goalResultScope.sessionId === origin.sessionId ? observed.goalResults ?? [] : [];
+    const recent = results.filter(result => result.endedAt + TERMINAL_NAVIGATOR_RETENTION_MS > now && onBranch(result.branchId));
+    const nextDeadline = recent.reduce((deadline, result) => Math.min(deadline, result.endedAt + TERMINAL_NAVIGATOR_RETENTION_MS),
+        observed.nextDeadline ?? Infinity);
     return {
-        providerId: "subagents", label: "Subagents", nextDeadline: observed.nextDeadline ?? null,
-        items: observed.rows.filter((row: any) => {
+        providerId: "subagents", label: "Subagents", nextDeadline: Number.isFinite(nextDeadline) ? nextDeadline : null,
+        items: [...observed.rows.filter((row: ObservedRow) => {
             if (!ctx || !origin) return true;
             if (!belongsToOrigin(row.meta, origin)) return false;
             const id = row.meta.callbackOrigin?.branchId;
-            if (!id) return true;
-            branch ??= new Set(ctx.sessionManager.getBranch().map(entry => entry.id));
-            return branch.has(id);
-        }).map((row: any) => {
+            return !id || onBranch(id);
+        }).map((row: ObservedRow) => {
             const status = row.assignment.state;
             const active = status === "running" || status === "waiting";
+            const result = ctx && !active ? terminalResult(row.meta, row.assignment, onBranch) : undefined;
             return { id: row.meta.id, label: row.meta.name, status, active, terminal: !active,
                 attention: !active && status !== "completed", unhealthy: row.meta.status === "orphaned",
                 startedAt: row.meta.startedAt, endedAt: row.meta.endedAt,
+                ...(result ? { terminalResult: result } : {}),
                 details: { assignment: row.assignment, sourceRevision: row.sourceRevision } };
-        }),
+        }), ...recent.map(({ id, outcome, goalId, endedAt }) => ({
+            id, status: outcome, active: false, terminal: true, endedAt,
+            terminalResult: { id: JSON.stringify(["shared-attempt", id]), callback: false as const, goalId },
+        }))],
     };
 }
 
@@ -100,6 +136,7 @@ export function registerSubagentsGoalProvider(pi: ExtensionAPI): void {
                             const active = status === "running" || status === "orphaned";
                             const park = parkActivity(meta);
                             const held = park?.held === true;
+                            const result = ctx && !active && !park ? terminalResult(meta) : undefined;
                             return {
                                 id: meta.id,
                                 ...(meta.name ? { label: meta.name } : {}),
@@ -112,6 +149,7 @@ export function registerSubagentsGoalProvider(pi: ExtensionAPI): void {
                                 attention: status === "orphaned" || status === "failed" || status === "killed" || status === "lost" || status === "exited" || held,
                                 startedAt: meta.startedAt,
                                 ...(meta.endedAt !== undefined ? { endedAt: meta.endedAt } : {}),
+                                ...(result ? { terminalResult: result } : {}),
                                 ...(park ? { details: { park } } : {}),
                             };
                         }),

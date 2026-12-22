@@ -15,8 +15,11 @@ import type {
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 
 import extension, { goalArgumentCompletions, toolContext } from "./extension-fixture.js";
+import { currentGoalSnapshot, type ContinuationState } from "../src/goal-state.js";
 import { goalPreferencesPath } from "../src/preferences.js";
 import type { PermissionHold } from "../src/permission-hold.js";
+import { TASK_CONTEXT_EVENT, type TaskContextRequest } from "../src/task-context.js";
+import type { BackgroundProviderSnapshot, BackgroundTerminalResult } from "../src/types.js";
 import { harnessProducerSource, installedHarnessFixture, registeredProducerTools } from "./permission-producer-fixture.js";
 import { invokeBeforeAgentStart } from "./before-agent-start.js";
 
@@ -381,11 +384,12 @@ test("setting a goal while the agent is streaming avoids chat notify and confirm
   assert.equal(latestGoal(entries)?.objective, "second objective");
 });
 
-test("external active background providers suppress idle goal continuation", async (t) => {
+test("external active background providers suppress declared goal continuation", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const entries: SessionEntry[] = [];
   const commands = new Map<string, CommandDefinition>();
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+  const tools = new Map<string, ToolDefinition>();
   const messages: unknown[] = [];
 
   const ctx = {
@@ -412,8 +416,8 @@ test("external active background providers suppress idle goal continuation", asy
     registerCommand(name: string, command: CommandDefinition) {
       commands.set(name, command);
     },
-    registerTool() {
-      // Not needed for this regression.
+    registerTool(tool: ToolDefinition) {
+      tools.set(tool.name, tool);
     },
     registerShortcut() {
       // Not asserted in this test.
@@ -436,13 +440,14 @@ test("external active background providers suppress idle goal continuation", asy
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
   await handlers.get("agent_start")?.({}, ctx);
+  await declareNextAction(tools, ctx);
   messages.length = 0;
 
   await handlers.get("agent_settled")?.({}, ctx);
   t.mock.timers.tick(60_000);
   await flushPromises();
 
-  assert.equal(messages.length, 0, "active background tasks must not trigger idle continuation");
+  assert.equal(messages.length, 0, "active background tasks hold the declared continuation");
 });
 
 for (const unhealthy of [false, true]) {
@@ -472,7 +477,7 @@ for (const unhealthy of [false, true]) {
       await h.commands.get("goal")?.handler("keep watching", h.ctx);
       h.statuses.length = 0;
       h.messages.length = 0;
-      await h.handlers.get("agent_settled")?.({}, h.ctx);
+      await settleNetworkFailure(h, h.declareNextAction);
       t.mock.timers.tick(60_000);
       await flushPromises();
       assert.deepEqual(h.statuses, [], "active goal activity must not write a status");
@@ -497,16 +502,16 @@ for (const unhealthy of [false, true]) {
   });
 }
 
-test("idle goal continuation waits for the inactivity grace period", async (t) => {
+test("declared goal continuation waits for the inactivity grace period", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const { commands, handlers, messages, ctx } = createContinuationHarness();
+  const h = createContinuationHarness();
+  const { commands, handlers, messages, ctx } = h;
 
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
-  await handlers.get("agent_start")?.({}, ctx);
   messages.length = 0;
 
-  await handlers.get("agent_settled")?.({}, ctx);
+  await settleNetworkFailure(h, h.declareNextAction);
   assert.equal(messages.length, 0);
 
   t.mock.timers.tick(59_999);
@@ -518,10 +523,11 @@ test("idle goal continuation waits for the inactivity grace period", async (t) =
   assert.equal(messages.length, 1);
 });
 
-test("idle goal continuation rechecks background activity before waking", async (t) => {
+test("declared goal continuation rechecks background activity before waking", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   let active = false;
-  const { commands, handlers, messages, ctx, events } = createContinuationHarness();
+  const h = createContinuationHarness();
+  const { commands, handlers, messages, ctx, events } = h;
   events.emit("pi-better-goal:register-provider", {
     id: "background-tasks",
     label: "Background Tasks",
@@ -533,10 +539,9 @@ test("idle goal continuation rechecks background activity before waking", async 
 
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
-  await handlers.get("agent_start")?.({}, ctx);
   messages.length = 0;
 
-  await handlers.get("agent_settled")?.({}, ctx);
+  await settleNetworkFailure(h, h.declareNextAction);
   active = true;
   t.mock.timers.tick(60_000);
   await flushPromises();
@@ -547,7 +552,8 @@ test("idle goal continuation rechecks background activity before waking", async 
 test("identical autonomous outcomes hold continuation across conversation until explicit resume", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   isolatePreferences(t);
-  const { commands, handlers, messages, ctx, entries } = createContinuationHarness();
+  const { commands, handlers, messages, ctx, entries, events } = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(events, 11);
 
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
@@ -573,6 +579,7 @@ test("identical autonomous outcomes hold continuation across conversation until 
   // one more 60s grace period than the last.
   for (let attempt = 0; attempt <= 10; attempt += 1) {
     await handlers.get("agent_start")?.({}, ctx);
+    readyNextStep();
     await handlers.get("agent_end")?.(identicalOutcome, ctx);
     await handlers.get("agent_settled")?.({}, ctx);
     const delay = 60_000 * (attempt + 1);
@@ -632,9 +639,10 @@ test("identical autonomous outcomes hold continuation across conversation until 
 test("/goal resume reopens an active no-progress hold without replacing the goal", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const h = createContinuationHarness(undefined, { hasUI: true });
+  const readyNextStep = todoContinuationSteps(h.events, 11);
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("wait for network recovery", h.ctx);
-  await exhaustNoProgressRetries(h, t);
+  await exhaustNoProgressRetries(h, t, readyNextStep);
   assert.deepEqual(h.statuses, [], "the no-progress hold does not write a status");
   assert.equal(latestContinuationState(h.entries)?.blocked, true);
   const before = h.messages.length;
@@ -646,7 +654,7 @@ test("/goal resume reopens an active no-progress hold without replacing the goal
   assert.equal(latestContinuationState(h.entries)?.blocked, false);
   assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0);
   assert.equal(h.messages.length, before + 1, "explicit resume queues one new turn");
-  await settleNetworkFailure(h);
+  await settleNetworkFailure(h, h.declareNextAction);
   const afterResume = h.messages.length;
   t.mock.timers.tick(59_999);
   await flushPromises();
@@ -660,10 +668,11 @@ test("/goal resume reopens an active no-progress hold without replacing the goal
 test("interrupting held conversation cannot enable conversational resume, but the hotkey can reopen it", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const h = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(h.events, 11);
   t.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("wait for authorization", h.ctx);
-  await exhaustNoProgressRetries(h, t);
+  await exhaustNoProgressRetries(h, t, readyNextStep);
   const held = latestContinuationState(h.entries);
   const before = h.messages.length;
   await h.handlers.get("input")?.({ source: "interactive", text: "why is it blocked?" }, h.ctx);
@@ -703,6 +712,7 @@ test("a permission report stays diagnostic and does not pause or suppress contin
   assert.deepEqual(h.statuses, [], "diagnostics do not write a footer status");
 
   await h.handlers.get("agent_start")?.({}, h.ctx);
+  await h.declareNextAction();
   await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   const before = h.messages.length;
@@ -717,6 +727,7 @@ test("a permission report stays diagnostic and does not pause or suppress contin
 test("repeated unchanged permission evidence reaches the ordinary no-progress hold", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 1_000_000 });
   const h = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(h.events, 11);
   t.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("verify fixture access before completing the goal", h.ctx);
@@ -727,6 +738,7 @@ test("repeated unchanged permission evidence reaches the ordinary no-progress ho
     "Neither permission failure has been resolved; verification is blocked.",
   ];
   for (let attempt = 0; attempt <= 10; attempt += 1) {
+    readyNextStep();
     await settlePermissionFailure(h, rephrasings[attempt % rephrasings.length]!);
     assert.equal(latestGoal(h.entries)?.status, "active", "unchanged permission failures never pause the goal");
     assert.equal(latestGoal(h.entries)?.pauseReason, undefined);
@@ -800,7 +812,7 @@ test("a permission diagnostic does not cancel a pending timer or in-flight wake 
       } });
       await h.handlers.get("session_start")?.({}, h.ctx);
       await h.commands.get("goal")?.handler("verify fixture access", h.ctx);
-      await settleNetworkFailure(h);
+      await settleNetworkFailure(h, h.declareNextAction);
       if (stage === "audit") {
         subtest.mock.timers.tick(59_999);
         await flushPromises();
@@ -824,11 +836,13 @@ test("a permission diagnostic does not cancel a pending timer or in-flight wake 
 test("prose-only denials retain the generic retry allowance without rewording progress", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 1_000_000 });
   const h = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(h.events, 11);
   t.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("verify fixture access", h.ctx);
   const kickoff = h.messages.length;
   for (let attempt = 0; attempt <= 10; attempt += 1) {
+    readyNextStep();
     await settlePermissionFailure(h, attempt % 2 ? "Neither permission is recovered." : "Both permissions remain denied.", false);
     if (attempt < 10) {
       t.mock.timers.tick(60_000 * (attempt + 1));
@@ -867,13 +881,14 @@ test("legacy permission state neither pauses an active goal nor gates resume of 
   await t.test("an active goal keeps running", async (subtest) => {
     subtest.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
     const h = createContinuationHarness();
+    const readyNextStep = todoContinuationSteps(h.events, 1);
     subtest.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
     h.entries.push(...legacyEntries("active"));
     await h.handlers.get("session_start")?.({}, h.ctx);
     assert.equal(latestGoal(h.entries)?.status, "active", "replay no longer pauses a held active goal");
     assert.equal(latestGoal(h.entries)?.pauseReason, undefined);
     assert.deepEqual((await inspectPermissionHold(h)).blockers, [fixtureBlockers()[0]]);
-    await settleNetworkFailure(h);
+    await settleNetworkFailure(h, readyNextStep);
     const before = h.messages.length;
     subtest.mock.timers.tick(60_000);
     await flushPromises();
@@ -982,6 +997,7 @@ test("trusted harness producers record diagnostics without gating continuation",
       await h.handlers.get("tool_result")?.({ toolName: "subagent_output", details: { permissionBlockersOmitted: 1 } }, h.ctx);
       assert.equal((await inspectPermissionHold(h)).saturated, true, "omitted reports remain visible as incomplete observation");
       await h.handlers.get("agent_start")?.({}, h.ctx);
+      await h.declareNextAction();
       await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
       await h.handlers.get("agent_settled")?.({}, h.ctx);
       const before = h.messages.length;
@@ -1059,6 +1075,7 @@ test("omitted parent reports mark observation incomplete without pausing or bloc
       assert.equal(hold.saturated, true);
       assert.equal(latestGoal(h.entries)?.status, "active", "incomplete observation does not pause the goal");
       await h.handlers.get("agent_start")?.({}, h.ctx);
+      await h.declareNextAction();
       await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
       await h.handlers.get("agent_settled")?.({}, h.ctx);
       const before = h.messages.length;
@@ -1085,7 +1102,7 @@ test("blocker scope saturation keeps prior diagnostics and does not gate continu
   assert.equal(permissionRecords(h).filter((record) => record.kind === "permission-hold").length, 32);
   assert.equal(permissionRecords(h).filter((record) => record.kind === "permission-gap").length, 1,
     "overflow records an incomplete-scope marker instead of dropping evidence");
-  await settleNetworkFailure(h);
+  await settleNetworkFailure(h, h.declareNextAction);
   const before = h.messages.length;
   t.mock.timers.tick(60_000);
   await flushPromises();
@@ -1105,6 +1122,7 @@ test("permission diagnostic history survives reload without pausing or blocking 
   await first.handlers.get("session_shutdown")?.({}, first.ctx);
 
   const restored = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(restored.events, 1);
   t.after(() => restored.handlers.get("session_shutdown")?.({}, restored.ctx));
   restored.entries.push(...structuredClone(first.entries));
   const legacyRelease = { version: 1, kind: "permission-release", goalId, at: 100 };
@@ -1117,7 +1135,7 @@ test("permission diagnostic history survives reload without pausing or blocking 
   t.mock.timers.tick(720_000);
   await flushPromises();
   assert.equal(restored.messages.length, 0, "replay alone does not queue a continuation");
-  await settleNetworkFailure(restored);
+  await settleNetworkFailure(restored, readyNextStep);
   const before = restored.messages.length;
   t.mock.timers.tick(60_000);
   await flushPromises();
@@ -1171,6 +1189,7 @@ test("partial corrupt permission history stays incomplete without gating", async
       });
       assert.equal(corrupted, true);
       const restored = createContinuationHarness();
+      const readyNextStep = todoContinuationSteps(restored.events, 1);
       subtest.after(() => restored.handlers.get("session_shutdown")?.({}, restored.ctx));
       restored.entries.push(...history);
       const goalId = latestGoal(history)!.goalId;
@@ -1181,7 +1200,7 @@ test("partial corrupt permission history stays incomplete without gating", async
       assert.equal(hold.saturated, true);
       assert.equal(latestGoal(restored.entries)?.status, "active", "damaged history does not pause the goal");
       assert.deepEqual(restored.entries.slice(0, history.length), history, "replay never repairs or rewrites history");
-      await settleNetworkFailure(restored);
+      await settleNetworkFailure(restored, readyNextStep);
       const before = restored.messages.length;
       subtest.mock.timers.tick(60_000);
       await flushPromises();
@@ -1198,6 +1217,7 @@ test("unrelated goal corruption leaves valid diagnostics intact", async (t) => {
   await settlePermissionFailure(first, "Blocked.");
   await first.handlers.get("session_shutdown")?.({}, first.ctx);
   const restored = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(restored.events, 1);
   t.after(() => restored.handlers.get("session_shutdown")?.({}, restored.ctx));
   restored.entries.push(...structuredClone(first.entries));
   for (const data of [
@@ -1210,7 +1230,7 @@ test("unrelated goal corruption leaves valid diagnostics intact", async (t) => {
   assert.equal((await inspectPermissionHold(restored)).saturated, false);
   assert.deepEqual((await inspectPermissionHold(restored)).blockers, fixtureBlockers());
   assert.equal(latestGoal(restored.entries)?.status, "active");
-  await settleNetworkFailure(restored);
+  await settleNetworkFailure(restored, readyNextStep);
   const before = restored.messages.length;
   t.mock.timers.tick(60_000);
   await flushPromises();
@@ -1220,6 +1240,7 @@ test("unrelated goal corruption leaves valid diagnostics intact", async (t) => {
 test("held resumes preserve active time across repeated holds and later pause/completion", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 1_000_000 });
   const h = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(h.events, 22);
   const clock = async () => {
     const result = await h.tools.get("get_goal")!.execute("clock", {}, undefined, undefined, toolContext(h.ctx));
     return (result.details as { timing: { activeSeconds: number; elapsedSeconds: number } }).timing;
@@ -1227,7 +1248,7 @@ test("held resumes preserve active time across repeated holds and later pause/co
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("preserve the clock", h.ctx);
   for (let cycle = 0; cycle < 2; cycle += 1) {
-    await exhaustNoProgressRetries(h, t);
+    await exhaustNoProgressRetries(h, t, readyNextStep);
     const before = await clock();
     assert.ok(before.activeSeconds > 0);
     assert.equal(before.activeSeconds, before.elapsedSeconds);
@@ -1263,21 +1284,18 @@ test("/goal resume does not restart a non-held active or completed goal", async 
 test("background drain and callback results preserve an exhausted no-progress hold", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const h = createContinuationHarness();
-  let active = false;
-  h.events.emit("pi-better-goal:register-provider", {
-    id: "fixture",
-    getActivity: () => ({ providerId: "fixture", items: active ? [{ id: "work", status: "running", active: true }] : [] }),
-  });
+  const readyNextStep = todoContinuationSteps(h.events, 11);
+  const work = fixtureBackgroundWork(h);
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("wait for recovery", h.ctx);
-  await exhaustNoProgressRetries(h, t);
+  await exhaustNoProgressRetries(h, t, readyNextStep);
   const held = latestContinuationState(h.entries);
   assert.equal(held?.blocked, true);
   const before = h.messages.length;
 
-  active = true;
+  work.start();
   await h.handlers.get("agent_start")?.({}, h.ctx);
-  active = false;
+  work.finish();
   await h.handlers.get("tool_execution_start")?.({ toolName: "ask_user_question", toolCallId: "question" }, h.ctx);
   assert.deepEqual(latestContinuationState(h.entries), held, "a drain is not explicit resume");
   await h.handlers.get("agent_end")?.({ messages: [{ role: "toolResult", toolName: "subagent_result", content: [{ type: "text", text: "completed" }] }] }, h.ctx);
@@ -1289,23 +1307,19 @@ test("background drain and callback results preserve an exhausted no-progress ho
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
-test("each background active-to-idle cycle resets backoff even for the same task identity", async (t) => {
+test("each confirmed background drain resets backoff even for the same task identity", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const h = createContinuationHarness();
-  let active = false;
-  h.events.emit("pi-better-goal:register-provider", {
-    id: "fixture",
-    getActivity: () => ({ providerId: "fixture", items: active ? [{ id: "work", status: "running", active: true }] : [] }),
-  });
+  const work = fixtureBackgroundWork(h);
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("watch recurring work", h.ctx);
   for (let cycle = 0; cycle < 2; cycle += 1) {
     await settleNetworkFailure(h);
     await settleNetworkFailure(h);
     assert.ok((latestContinuationState(h.entries)?.noProgressRetries ?? 0) > 0);
-    active = true;
+    work.start();
     await h.handlers.get("agent_start")?.({}, h.ctx);
-    active = false;
+    work.finish();
     await h.handlers.get("tool_execution_start")?.({ toolName: "ask_user_question", toolCallId: `question-${cycle}` }, h.ctx);
     assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0, `cycle ${cycle} resets the durable ledger`);
     await h.handlers.get("agent_end")?.(networkFailureOutcome, h.ctx);
@@ -1315,24 +1329,20 @@ test("each background active-to-idle cycle resets backoff even for the same task
 });
 
 test("an idle background drain keeps its base-delay harvest wake without resetting again at handoff", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 1_000_000 });
   const h = createContinuationHarness();
-  let active = false;
-  h.events.emit("pi-better-goal:register-provider", {
-    id: "fixture",
-    getActivity: () => ({ providerId: "fixture", items: active ? [{ id: "work", status: "running", active: true }] : [] }),
-  });
+  const work = fixtureBackgroundWork(h);
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("harvest completed work", h.ctx);
   await settleNetworkFailure(h);
   await settleNetworkFailure(h);
   assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 1);
-  active = true;
+  work.start();
   await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
-  active = false;
+  work.finish();
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0);
-  const entriesBeforeWake = h.entries.length;
+  const { wake: pendingWake, ...evidenceBeforeWake } = latestContinuationState(h.entries)!;
   const before = h.messages.length;
   t.mock.timers.tick(59_999);
   await flushPromises();
@@ -1341,27 +1351,25 @@ test("an idle background drain keeps its base-delay harvest wake without resetti
   await flushPromises();
   assert.equal(h.messages.length, before + 1);
   assert.equal((h.messages.at(-1) as { details: { kind: string } }).details.kind, "background-drained");
-  assert.equal(h.entries.length, entriesBeforeWake, "sending a wake must not erase newer evidence again");
+  const { wake: sentWake, ...evidenceAfterWake } = latestContinuationState(h.entries)!;
+  assert.equal(sentWake?.sends, (pendingWake?.sends ?? 0) + 1, "the handoff records one send");
+  assert.deepEqual(evidenceAfterWake, evidenceBeforeWake, "sending a wake must not reset evidence again");
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
 test("background drains do not resume explicitly paused goals", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const h = createContinuationHarness();
-  let active = false;
-  h.events.emit("pi-better-goal:register-provider", {
-    id: "fixture",
-    getActivity: () => ({ providerId: "fixture", items: active ? [{ id: "work", status: "running", active: true }] : [] }),
-  });
+  const work = fixtureBackgroundWork(h);
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("watch work", h.ctx);
   await settleNetworkFailure(h);
   await settleNetworkFailure(h);
   await h.commands.get("goal")?.handler("pause", h.ctx);
   const before = h.messages.length;
-  active = true;
+  work.start();
   await h.handlers.get("agent_start")?.({}, h.ctx);
-  active = false;
+  work.finish();
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   t.mock.timers.tick(360_000);
   await flushPromises();
@@ -1380,6 +1388,7 @@ test("changed evidence resets accumulated backoff to the base delay", async (t) 
   await settleNetworkFailure(h);
   assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 1);
   await h.handlers.get("agent_start")?.({}, h.ctx);
+  await h.declareNextAction();
   await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0);
@@ -1394,7 +1403,7 @@ test("changed evidence resets accumulated backoff to the base delay", async (t) 
 });
 
 for (const recovery of ["before", "after"] as const) {
-  test(`idle continuation survives unverified coverage that recovers ${recovery} its deadline`, async (t) => {
+  test(`declared continuation survives unverified coverage that recovers ${recovery} its deadline`, async (t) => {
     t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100_000 });
     const h = createContinuationHarness();
     let coverage: "verified" | "unverified" = "verified";
@@ -1411,7 +1420,7 @@ for (const recovery of ["before", "after"] as const) {
     await h.handlers.get("session_start")?.({}, h.ctx);
     t.after(async () => { await h.handlers.get("session_shutdown")?.({}, h.ctx); });
     await h.commands.get("goal")?.handler("finish work", h.ctx);
-    await settleNetworkFailure(h);
+    await settleNetworkFailure(h, h.declareNextAction);
     const before = h.messages.length;
 
     t.mock.timers.tick(20_000);
@@ -1444,7 +1453,7 @@ for (const recovery of ["before", "after"] as const) {
 }
 
 for (const transition of ["idle", "pause", "session switch"] as const) {
-  test(`idle continuation deferred by a busy host handles ${transition}`, async (t) => {
+  test(`declared continuation deferred by a busy host handles ${transition}`, async (t) => {
     t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100_000 });
     const h = createContinuationHarness();
     let reads = 0;
@@ -1456,7 +1465,9 @@ for (const transition of ["idle", "pause", "session switch"] as const) {
     await h.handlers.get("session_start")?.({}, current);
     t.after(async () => { await h.handlers.get("session_shutdown")?.({}, current); });
     await h.commands.get("goal")?.handler("finish work", h.ctx);
-    await settleNetworkFailure(h);
+    // The other session shares the Goal history up to the point it branched.
+    const replacementEntries = [...h.entries];
+    await settleNetworkFailure(h, h.declareNextAction);
     const before = h.messages.length;
     const settledReads = reads;
 
@@ -1475,7 +1486,7 @@ for (const transition of ["idle", "pause", "session switch"] as const) {
       await h.handlers.get("session_shutdown")?.({ reason: "resume" }, h.ctx);
       current = {
         ...h.ctx,
-        sessionManager: { getSessionId: () => "replacement", getBranch: () => [...h.entries] },
+        sessionManager: { getSessionId: () => "replacement", getBranch: () => replacementEntries },
       } as ExtensionContext;
       await h.handlers.get("session_start")?.({ reason: "resume" }, current);
     }
@@ -1503,7 +1514,7 @@ test("enlarged backoff is cancelled by background work or an interrupt", async (
       await h.handlers.get("session_start")?.({}, h.ctx);
       await h.commands.get("goal")?.handler("wait for recovery", h.ctx);
       await settleNetworkFailure(h);
-      await settleNetworkFailure(h);
+      await settleNetworkFailure(h, h.declareNextAction);
       assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 1);
       const before = h.messages.length;
       if (cause === "background") active = true;
@@ -1520,22 +1531,19 @@ test("enlarged backoff is cancelled by background work or an interrupt", async (
 test("a drain invalidates cached evidence until a fresh post-drain turn settles", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const h = createContinuationHarness();
-  let active = false;
-  h.events.emit("pi-better-goal:register-provider", {
-    id: "fixture", getActivity: () => fixtureActivity(active),
-  });
+  const work = fixtureBackgroundWork(h);
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("harvest fresh evidence", h.ctx);
   await settleNetworkFailure(h);
-  active = true;
+  work.start();
   await h.handlers.get("agent_start")?.({}, h.ctx);
   await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
-  active = false;
+  work.finish();
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   assert.equal(latestContinuationState(h.entries)?.lastEvidenceSignature, null);
-  const beforeMissingEvidence = h.entries.length;
   await h.handlers.get("agent_settled")?.({}, h.ctx);
-  assert.equal(h.entries.length, beforeMissingEvidence, "missing evidence cannot establish a synthetic baseline");
+  assert.equal(latestContinuationState(h.entries)?.lastEvidenceSignature, null, "missing evidence cannot establish a synthetic baseline");
+  assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0);
   await h.handlers.get("agent_start")?.({}, h.ctx);
   await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
   await h.handlers.get("agent_settled")?.({}, h.ctx);
@@ -1565,20 +1573,19 @@ test("an outcome from the replaced goal cannot become the new goal's baseline", 
 test("drain reset is durable before activity listeners can pause the goal", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const h = createContinuationHarness();
-  let active = false;
-  h.events.emit("pi-better-goal:register-provider", { id: "fixture", getActivity: () => fixtureActivity(active) });
+  const work = fixtureBackgroundWork(h);
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("harvest work", h.ctx);
   await settleNetworkFailure(h);
   await settleNetworkFailure(h);
-  active = true;
+  work.start();
   await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
   let observedReset = false;
   h.events.once("pi-better-goal:activity", () => {
     observedReset = latestContinuationState(h.entries)?.noProgressRetries === 0;
     void h.commands.get("goal")?.handler("pause", h.ctx);
   });
-  active = false;
+  work.finish();
   const before = h.messages.length;
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   assert.equal(observedReset, true);
@@ -1624,30 +1631,35 @@ test("obsolete concurrent provider results neither publish nor rearm a drain", a
 test("wake-disabled observation preserves an exhausted hold without automatic handoffs", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   isolatePreferences(t);
+  const first = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(first.events, 11);
+  await first.handlers.get("session_start")?.({}, first.ctx);
+  await first.commands.get("goal")?.handler("observe without waking", first.ctx);
+  await exhaustNoProgressRetries(first, t, readyNextStep);
+  const held = latestContinuationState(first.entries);
+  assert.equal(held?.blocked, true);
+  assert.equal(held?.noProgressRetries, 10);
+  await first.handlers.get("session_shutdown")?.({}, first.ctx);
+
   const overrides = {
     PI_BETTER_GOAL_DISABLE_WAKE: "1",
     PI_BETTER_GOAL_IDLE_CONTINUATION_DELAY_MS: "0",
-    PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES: "1",
   };
   const previous = new Map(Object.keys(overrides).map((key) => [key, process.env[key]]));
   try {
     Object.assign(process.env, overrides);
     const fresh = await import(`${new URL("../src/index.ts", import.meta.url).href}?wake-disabled`);
     const h = createContinuationHarness(undefined, { factory: fresh.default });
-    let active = false;
-    h.events.emit("pi-better-goal:register-provider", { id: "fixture", getActivity: () => fixtureActivity(active) });
+    const work = fixtureBackgroundWork(h);
+    h.entries.push(...structuredClone(first.entries));
     await h.handlers.get("session_start")?.({}, h.ctx);
     await h.commands.get("goal")?.handler("settings auto-continue on", h.ctx);
-    await h.commands.get("goal")?.handler("observe without waking", h.ctx);
-    await settleNetworkFailure(h);
-    await settleNetworkFailure(h);
-    assert.equal(latestContinuationState(h.entries)?.blocked, true);
-    active = true;
+    assert.deepEqual(latestContinuationState(h.entries), held);
+    work.start();
     await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
-    active = false;
+    work.finish();
     await h.handlers.get("agent_settled")?.({}, h.ctx);
-    assert.equal(latestContinuationState(h.entries)?.blocked, true);
-    assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 1);
+    assert.deepEqual(latestContinuationState(h.entries), held);
     const before = h.messages.length;
     t.mock.timers.tick(10_000);
     await flushPromises();
@@ -1679,7 +1691,7 @@ test("in-flight wake audits cannot survive pause, Escape, resume, replacement, c
       });
       await h.handlers.get("session_start")?.({}, h.ctx);
       await h.commands.get("goal")?.handler("original objective", h.ctx);
-      await settleNetworkFailure(h);
+      await settleNetworkFailure(h, h.declareNextAction);
       subtest.mock.timers.tick(59_999);
       await flushPromises();
       delayed = true;
@@ -1744,6 +1756,7 @@ test("terminal Escape pauses an idle goal, cancels its wake, and passes through 
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("keep watching", h.ctx);
   await h.handlers.get("agent_start")?.({}, h.ctx);
+  await h.declareNextAction();
   await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   t.mock.timers.tick(5_000);
@@ -1772,7 +1785,7 @@ test("Escape pause Off preserves idle wakes, manual pauses, and toggles back On 
   const h = createContinuationHarness(undefined, { hasUI: true, mode: "tui" });
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("keep watching", h.ctx);
-  await settleNetworkFailure(h);
+  await settleNetworkFailure(h, h.declareNextAction);
   await h.commands.get("goal")?.handler("settings pause-on-escape off", h.ctx);
   const before = h.entries.length;
   assert.deepEqual(h.terminalInput("\x1b"), [undefined]);
@@ -1974,16 +1987,16 @@ test("terminal observer detaches on restart/shutdown and does not attach outside
   }
 });
 
-test("an aborted run cancels an already-scheduled idle continuation", async (t) => {
+test("an aborted run cancels an already-scheduled declared continuation", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const { commands, handlers, messages, ctx, entries } = createContinuationHarness();
+  const h = createContinuationHarness();
+  const { commands, handlers, messages, ctx, entries } = h;
 
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
   messages.length = 0;
 
-  await handlers.get("agent_start")?.({}, ctx);
-  await handlers.get("agent_settled")?.({}, ctx);
+  await settleNetworkFailure(h, h.declareNextAction);
   assert.equal(messages.length, 0, "the continuation waits for the grace period");
 
   const abortedOutcome = { messages: [{ role: "assistant", content: [], stopReason: "aborted" }] };
@@ -2253,11 +2266,12 @@ test("a completed goal stays complete after user messages and interrupts", async
 
 test("non-conversational commands leave an active goal and its continuation untouched", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const { commands, handlers, messages, ctx, entries } = createContinuationHarness();
+  const { commands, handlers, messages, ctx, entries, declareNextAction } = createContinuationHarness();
 
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
   await handlers.get("agent_start")?.({}, ctx);
+  await declareNextAction();
   await handlers.get("agent_end")?.(answeredOutcome, ctx);
   await handlers.get("agent_settled")?.({}, ctx);
   messages.length = 0;
@@ -2276,21 +2290,23 @@ test("non-conversational commands leave an active goal and its continuation unto
 
 test("background work that finishes during a pending question is harvested right after the answer", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const { commands, handlers, messages, sendOptions, ctx, events, tools, statuses } = createContinuationHarness(undefined, { hasUI: true });
+  const { commands, handlers, messages, sendOptions, ctx, events, tools, statuses, setBusy } = createContinuationHarness(undefined, { hasUI: true });
   let workerStatus = "running";
   events.emit("pi-better-goal:register-provider", {
     id: "fixture",
     getActivity: () => ({
       providerId: "fixture",
       items: [
-        { id: "sa_1", label: "developer", status: workerStatus, active: workerStatus === "running" },
-        { id: "sa_2", label: "reviewer", status: "running", active: true },
+        { id: "sa_1", label: "developer", status: workerStatus, active: workerStatus === "running", terminal: workerStatus === "completed",
+          terminalResult: { callback: false, id: "question-result", goalId: currentGoalSnapshot(ctx)?.goalId } },
+        { id: "sa_2", label: "reviewer", status: workerStatus, active: workerStatus === "running", terminal: workerStatus === "completed" },
       ],
     }),
   });
 
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
+  setBusy(true);
   await handlers.get("agent_start")?.({}, ctx);
   messages.length = 0;
   sendOptions.length = 0;
@@ -2308,11 +2324,17 @@ test("background work that finishes during a pending question is harvested right
   assert.deepEqual(harvest.details.finished.map((item) => item.id), ["sa_1"], "only work that finished during the question is listed");
   assert.match(harvest.content, /developer \(sa_1\): completed/);
   assert.equal((sendOptions[0] as { deliverAs?: string }).deliverAs, "steer", "steering drains right after the tool batch, not after the run");
+  setBusy(false);
+  await handlers.get("agent_end")?.({ messages: [] }, ctx);
+  await handlers.get("agent_settled")?.({}, ctx);
+  t.mock.timers.tick(120_000);
+  await flushPromises();
+  assert.equal(messages.length, 1, "a result consumed during a question cannot also cause a drain wake");
 });
 
 test("a question with no background completions, or a non-question tool, adds nothing", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const { commands, handlers, messages, ctx, events } = createContinuationHarness();
+  const { commands, handlers, messages, ctx, events, setBusy } = createContinuationHarness();
   let status = "running";
   events.emit("pi-better-goal:register-provider", {
     id: "fixture",
@@ -2321,6 +2343,7 @@ test("a question with no background completions, or a non-question tool, adds no
 
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
+  setBusy(true);
   await handlers.get("agent_start")?.({}, ctx);
   messages.length = 0;
 
@@ -2405,6 +2428,7 @@ test("all settings persist across extension recreation without disabling kickoff
   await first.handlers.get("session_shutdown")?.({}, first.ctx);
 
   const h = createContinuationHarness();
+  const readyNextStep = todoContinuationSteps(h.events, 1);
   await h.handlers.get("session_start")?.({}, h.ctx);
   const inspected = await h.tools.get("get_goal")!.execute("settings", {}, undefined, undefined, toolContext(h.ctx));
   assert.deepEqual((inspected.details as { preferences: unknown }).preferences, { autoContinue: false, conversationalResume: false, pauseOnEscape: false, autoStartFromOutcome: false });
@@ -2426,30 +2450,29 @@ test("all settings persist across extension recreation without disabling kickoff
   assert.equal(h.messages.length, 3, "explicit hotkey queues a turn even with both settings off");
   assert.equal(latestGoal(h.entries)?.goalId, original);
   assert.equal(latestGoal(h.entries)?.status, "active");
-  await settleNetworkFailure(h);
+  await settleNetworkFailure(h, readyNextStep);
   t.mock.timers.tick(120_000);
   await flushPromises();
   assert.equal(h.messages.length, 3, "explicit resume does not re-enable automatic idle continuation");
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
-test("automatic continuation off cancels pending idle and drain wakes but preserves drain observation", async (t) => {
-  for (const kind of ["idle", "drain"] as const) {
+test("automatic continuation off cancels pending declared and drain wakes but preserves drain observation", async (t) => {
+  for (const kind of ["declared", "drain"] as const) {
     await t.test(kind, async (subtest) => {
       subtest.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
       isolatePreferences(subtest);
       const h = createContinuationHarness();
-      let active = false;
-      h.events.emit("pi-better-goal:register-provider", { id: "fixture", getActivity: () => fixtureActivity(active) });
+      const work = fixtureBackgroundWork(h);
       await h.handlers.get("session_start")?.({}, h.ctx);
       await h.commands.get("goal")?.handler("watch recurring work", h.ctx);
       await settleNetworkFailure(h);
-      await settleNetworkFailure(h);
+      await settleNetworkFailure(h, kind === "declared" ? h.declareNextAction : undefined);
       assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 1);
       if (kind === "drain") {
-        active = true;
+        work.start();
         await h.commands.get("harness-settings")?.handler("better-activity", h.ctx);
-        active = false;
+        work.finish();
         await h.commands.get("harness-settings")?.handler("better-activity", h.ctx);
         assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0);
       }
@@ -2462,9 +2485,9 @@ test("automatic continuation off cancels pending idle and drain wakes but preser
 
       await settleNetworkFailure(h);
       await settleNetworkFailure(h);
-      active = true;
+      work.start();
       await h.commands.get("harness-settings")?.handler("better-activity", h.ctx);
-      active = false;
+      work.finish();
       await h.commands.get("harness-settings")?.handler("better-activity", h.ctx);
       assert.equal(latestContinuationState(h.entries)?.noProgressRetries, 0, "disabled wakes still observe background progress");
       subtest.mock.timers.tick(120_000);
@@ -2507,7 +2530,7 @@ test("conversational resume off withdraws and refuses the tool while retaining p
   assert.equal(h.messages.length, before, "enabling the control itself does not resume the goal");
   await h.commands.get("goal")?.handler("resume", h.ctx);
   await h.commands.get("goal")?.handler("settings conversational-resume off", h.ctx);
-  await settleNetworkFailure(h);
+  await settleNetworkFailure(h, h.declareNextAction);
   const afterExplicit = h.messages.length;
   t.mock.timers.tick(60_000);
   await flushPromises();
@@ -2515,16 +2538,23 @@ test("conversational resume off withdraws and refuses the tool while retaining p
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
-test("re-enabling automatic continuation waits the grace period and conversational settings do not cancel it", async (t) => {
+test("re-enabling automatic continuation permits a declared wake that survives conversational settings changes", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   isolatePreferences(t);
   const h = createContinuationHarness();
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("settings auto-continue off", h.ctx);
   await h.commands.get("goal")?.handler("keep watching", h.ctx);
-  await settleNetworkFailure(h);
+  await h.handlers.get("agent_start")?.({}, h.ctx);
+  await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
+  await h.handlers.get("agent_settled")?.({}, h.ctx);
   const before = h.messages.length;
   await h.commands.get("goal")?.handler("settings auto-continue on", h.ctx);
+  t.mock.timers.tick(60_000);
+  await flushPromises();
+  assert.equal(h.messages.length, before, "enabling continuation alone does not start work");
+
+  await settleNetworkFailure(h, h.declareNextAction);
   t.mock.timers.tick(30_000);
   await flushPromises();
   await h.commands.get("goal")?.handler("settings conversational-resume off", h.ctx);
@@ -2586,8 +2616,34 @@ function isolatePreferences(t: TestContext): void {
   });
 }
 
-async function settleNetworkFailure(h: ReturnType<typeof createContinuationHarness>): Promise<void> {
+async function declareNextAction(tools: Map<string, ToolDefinition>, ctx: ExtensionContext): Promise<void> {
+  const result = await tools.get("update_goal")!.execute("declare", {
+    status: "continue", nextAction: "Review the latest result and check the next step.",
+  }, undefined, undefined, toolContext(ctx));
+  assert.equal((result.details as { ok: boolean }).ok, true, JSON.stringify(result.content));
+}
+
+function todoContinuationSteps(events: EventEmitter, count: number): () => void {
+  const openStepIds = Array.from({ length: count }, (_, index) => `step-${index + 1}`);
+  let next = 0;
+  let readyStepIds: string[] = [];
+  events.on(TASK_CONTEXT_EVENT, (request: TaskContextRequest) => {
+    if (request.action !== "continuation") return;
+    Object.assign(request, { readyStepIds, openStepIds, allStepsComplete: false });
+  });
+  return () => {
+    const id = openStepIds[next++];
+    assert.ok(id, "the test Todo has an unused step");
+    readyStepIds = [id];
+  };
+}
+
+async function settleNetworkFailure(
+  h: ReturnType<typeof createContinuationHarness>,
+  cause?: () => Promise<void> | void,
+): Promise<void> {
   await h.handlers.get("agent_start")?.({}, h.ctx);
+  await cause?.();
   await h.handlers.get("agent_end")?.(networkFailureOutcome, h.ctx);
   await h.handlers.get("agent_settled")?.({}, h.ctx);
 }
@@ -2624,9 +2680,13 @@ async function settlePermissionFailure(h: ReturnType<typeof createContinuationHa
   await h.handlers.get("agent_settled")?.({}, h.ctx);
 }
 
-async function exhaustNoProgressRetries(h: ReturnType<typeof createContinuationHarness>, t: TestContext): Promise<void> {
+async function exhaustNoProgressRetries(
+  h: ReturnType<typeof createContinuationHarness>,
+  t: TestContext,
+  readyNextStep: () => void,
+): Promise<void> {
   for (let attempt = 0; attempt <= 10; attempt += 1) {
-    await settleNetworkFailure(h);
+    await settleNetworkFailure(h, readyNextStep);
     if (attempt < 10) {
       t.mock.timers.tick(60_000 * (attempt + 1));
       await flushPromises();
@@ -2724,6 +2784,7 @@ function createContinuationHarness(signal?: AbortSignal, options: { hasUI?: bool
     events,
     shortcuts,
     tools,
+    declareNextAction: () => declareNextAction(tools, ctx),
     statuses,
     notifications,
     terminalListeners,
@@ -2779,14 +2840,14 @@ function latestGoal(entries: SessionEntry[]) {
 }
 
 function latestContinuationState(entries: SessionEntry[]) {
-  let state: { blocked?: boolean; noProgressRetries?: number; lastEvidenceSignature?: string | null } | undefined;
+  let state: ContinuationState | undefined;
   for (const entry of entries) {
     if (entry.type !== "custom" || entry.customType !== "pi-better-goal" || !entry.data || typeof entry.data !== "object") {
       continue;
     }
     const data = entry.data as { kind?: unknown; state?: unknown };
     if (data.kind === "continuation-state" && data.state && typeof data.state === "object") {
-      state = data.state as { blocked?: boolean; noProgressRetries?: number; lastEvidenceSignature?: string | null };
+      state = data.state as ContinuationState;
     }
   }
   return state;
@@ -2794,6 +2855,28 @@ function latestContinuationState(entries: SessionEntry[]) {
 
 function fixtureActivity(active: boolean) {
   return { providerId: "fixture", items: active ? [{ id: "work", status: "running", active: true }] : [] };
+}
+
+function fixtureBackgroundWork(h: ReturnType<typeof createContinuationHarness>) {
+  let active = false;
+  let attempt = 0;
+  let terminalResult: BackgroundTerminalResult | undefined;
+  h.events.emit("pi-better-goal:register-provider", {
+    id: "fixture",
+    getActivity(): BackgroundProviderSnapshot {
+      if (active || !terminalResult) return fixtureActivity(active);
+      return { providerId: "fixture", items: [{ id: "work", status: "succeeded", active: false, terminal: true, terminalResult }] };
+    },
+  });
+  return {
+    start() { active = true; },
+    finish() {
+      const goalId = latestGoal(h.entries)?.goalId;
+      assert.ok(goalId);
+      terminalResult = { id: `work-result-${++attempt}`, goalId, callback: false };
+      active = false;
+    },
+  };
 }
 
 function deferred<T>() {

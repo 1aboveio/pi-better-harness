@@ -47,7 +47,8 @@ import { createRenderScheduler } from "./shared-render-scheduler.js";
 import { initializeNavigatorPanels, setNavigatorPanel } from "./shared-navigator-panels.js";
 import { collectSubagentActivity } from "./subagents.js";
 import { currentWorkflowOwner, restoredWorkflowMatches, ISSUE_WORKFLOW_SKILLS, skillCommandName, workflowEntry, workflowOwnerFromSkill, WORKFLOW_ENTRY_TYPE } from "./workflow.js";
-import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, completionPlan, pauseGate, schedulerWaitUntil, operationResumeSchedulerGate } from "./workflow-gates.js";
+import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, completionPlan, pauseGate, workflowWake, operationResumeSchedulerGate } from "./workflow-gates.js";
+import { creditMilestones, ordinaryCause, wakeState, type Cause } from "./wake.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
 import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, inspectTaskContextDisplay, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
 import {
@@ -213,15 +214,12 @@ export function finishedSinceQuestion(
   snapshot: ActivitySnapshot,
 ): BackgroundWorkItem[] {
   if (hasUnverifiedActivity(snapshot)) return [];
-  const stillActive = activeItemsByKey(snapshot);
-  const current = new Map<string, BackgroundWorkItem>();
-  for (const provider of snapshot.providers) {
-    for (const item of provider.items) current.set(`${provider.providerId}:${item.id}`, item);
-  }
   const finished: BackgroundWorkItem[] = [];
-  for (const [key, started] of activeAtStart) {
-    if (stillActive.has(key)) continue;
-    finished.push(current.get(key) ?? { ...started, active: false, status: "unknown" });
+  for (const provider of snapshot.providers) {
+    for (const item of provider.items) {
+      if (!item.active && item.terminal && item.terminalResult?.callback === false &&
+          activeAtStart.has(`${provider.providerId}:${item.id}`)) finished.push(item);
+    }
   }
   return finished;
 }
@@ -269,7 +267,9 @@ function formatGoal(
   }
   const budget = goal.tokenBudget === null ? "none" : String(goal.tokenBudget);
   const timing = goalTiming(goal);
-  const continuationStatus = continuation?.blocked
+  const continuationStatus = continuation?.wake?.reason
+    ? `Automatic continuation: ${continuation.wake.reason} (${continuation.wake.sends}/${MAX_NO_PROGRESS_RETRIES} sends). Use /goal resume or alt+g.`
+    : continuation?.blocked
     ? `Automatic continuation: waiting after ${continuation.noProgressRetries} identical retries (${continuation.lastEvidenceSummary})`
     : `Automatic continuation: retry limit ${MAX_NO_PROGRESS_RETRIES}`;
   return [
@@ -322,6 +322,8 @@ function formatSnapshot(snapshot: ActivitySnapshot): string {
 }
 
 interface IdleContinuation {
+  cause?: Cause;
+  valid?: () => boolean;
   goalId: string;
   drainSnapshot: ActivitySnapshot | undefined;
   workflowWait: boolean;
@@ -335,6 +337,7 @@ function installGoal(pi: ExtensionAPI): void {
   const providers = new Map<string, BackgroundActivityProvider>();
   const providerUnsubscribers = new Map<string, () => void>();
   const providerCache = new Map<string, BackgroundProviderSnapshot>();
+  let launchGoals = new Map<string, string | undefined>();
   const providerCacheSequences = new Map<string, number>();
   const dirtyProviders = new Set<string>();
   const providerBindings = new Map<string, number>();
@@ -394,9 +397,11 @@ function installGoal(pi: ExtensionAPI): void {
   let terminalInputIsEditor: (() => boolean) | undefined;
   let uiPromptDepth = 0;
   let lastAgentEvidence: ContinuationEvidence | null = null;
+  let releaseCheck: { goalId: string; turn: number; result: Awaited<ReturnType<typeof workflowWake>> } | undefined;
+  let decisionGeneration = 0;
   let preferences: GoalPreferences = { autoContinue: true, conversationalResume: true, pauseOnEscape: true, autoStartFromOutcome: false };
   /** Background items active when each pending blocking question started, keyed by tool call id. */
-  const pendingQuestions = new Map<string, Map<string, BackgroundWorkItem>>();
+  const pendingQuestions = new Map<string, { turn: number; session: number; items: Map<string, BackgroundWorkItem> }>();
 
   const getGoal = (ctx: ExtensionContext): GoalSnapshot | null => currentGoalSnapshot(ctx);
   const displayBranch = createDisplayBranch<GoalSnapshot | null>(reconstructDisplayGoal);
@@ -580,6 +585,21 @@ function installGoal(pi: ExtensionAPI): void {
     if (!current) return { ok: false, message: "No Goal is set." };
     const continuation = currentContinuationState(ctx, current.goalId);
     const held = current.status === "active" && continuation?.blocked === true;
+    if (current.status === "active" && !held && continuation?.wake?.reason && source === "command" && !isForegroundBusy(ctx)) {
+      if (current.workflowBinding || boundWorkflow(current, ctx)) {
+        if (!boundWorkflow(current, ctx)) return { ok: false, message: "Restore the original workflow binding before resuming." };
+        if (!preferences.autoContinue || WAKE_DISABLED) return { ok: false, message: "Enable automatic continuation to recheck the workflow." };
+        void considerWake(current, ctx, true);
+      } else if (continuationQueuedFor !== current.goalId && boundCommandReady(current, ctx)) {
+        clearIdleContinuation();
+        const wake = wakeState(continuation.wake);
+        delete wake.reason;
+        appendContinuationState({ ...continuation, wake });
+        continuationQueuedFor = current.goalId;
+        sendGoalContinuation(current, continuationPrompt(current, getWorkflow(ctx)), "continuation");
+      }
+      return { ok: true, goal: current };
+    }
     if (current.status !== "paused" && !held) {
       return { ok: false, message: current.status === "active" ? "This Goal is already running." : `This Goal is ${current.status}.` };
     }
@@ -652,7 +672,7 @@ function installGoal(pi: ExtensionAPI): void {
   const scheduleIdleContinuation = (
     goal: GoalSnapshot,
     ctx: ExtensionContext,
-    { drainSnapshot, waitDelayMs }: { drainSnapshot?: ActivitySnapshot; waitDelayMs?: number } = {},
+    { drainSnapshot, waitDelayMs, cause, valid }: { drainSnapshot?: ActivitySnapshot; waitDelayMs?: number; cause?: Cause; valid?: () => boolean } = {},
   ): void => {
     if (WAKE_DISABLED || !preferences.autoContinue || !isPokeable(goal) || continuationQueuedFor === goal.goalId) {
       return;
@@ -661,12 +681,13 @@ function installGoal(pi: ExtensionAPI): void {
       return;
     }
     // A drain resets regular backoff but must respect a workflow scheduler's wait.
-    if (waitDelayMs === undefined && idleContinuation?.goalId === goal.goalId && (idleContinuation.workflowWait || !drainSnapshot)) {
+    if (waitDelayMs === undefined && idleContinuation?.goalId === goal.goalId && idleContinuation.cause?.key === cause?.key && !drainSnapshot) {
       return;
     }
     clearIdleContinuation();
     const wake: IdleContinuation = {
       goalId: goal.goalId, drainSnapshot, workflowWait: waitDelayMs !== undefined,
+      ...(cause && { cause }), ...(valid && { valid }),
       due: false, auditing: false, timer: undefined,
     };
     idleContinuation = wake;
@@ -712,11 +733,27 @@ function installGoal(pi: ExtensionAPI): void {
       if (!goal || !canWake(latestSnapshot)) return;
     }
     if (!latestSnapshot || dirtyProviders.size || lastAppliedSnapshotSequence !== snapshotSequence || !boundCommandReady(goal, ctx)) return;
-    const { drainSnapshot } = wake;
-    const prompt = continuationPrompt(goal, getWorkflow(ctx));
+    const { drainSnapshot, cause } = wake;
+    const state = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
+    const saved = wakeState(state.wake);
+    if (!cause || !wake.valid?.() || saved.used.includes(cause.key) || saved.sends >= MAX_NO_PROGRESS_RETRIES) {
+      clearIdleContinuation();
+      await considerWake(goal, ctx, false, undefined, undefined, wake.workflowWait);
+      return;
+    }
+    const prompt = `${continuationPrompt(goal, getWorkflow(ctx))}\n\nNext action: ${cause.reason}`;
     const content = drainSnapshot
       ? "Background activity for the active goal is no longer running. Inspect any subagent callbacks or final results, then continue the completion audit before marking the goal complete.\n\n" + prompt
       : prompt;
+    saved.used = [...new Set([...saved.used, ...(cause.keys ?? [cause.key])])];
+    saved.sends++;
+    delete saved.reason;
+    delete saved.nextAction;
+    if (saved.pending?.includes(cause.key)) {
+      saved.used.push(...saved.pending.filter(key => key !== cause.key));
+      delete saved.pending;
+    }
+    appendContinuationState({ ...state, wake: saved });
     continuationQueuedFor = goal.goalId;
     try {
       sendGoalContinuation(goal, content, drainSnapshot ? "background-drained" : "continuation", drainSnapshot);
@@ -758,7 +795,7 @@ function installGoal(pi: ExtensionAPI): void {
     if (command) {
       if (owner) recordWorkflow(owner);
       if (dispatch) pi.sendUserMessage(commandInvocation(command), { deliverAs: "followUp", expandPromptTemplates: true });
-      if (dispatch && command.source === "extension") scheduleIdleContinuation(goal, ctx);
+      if (dispatch && command.source === "extension") void considerWake(goal, ctx);
     } else {
       queueGoalContinuation(goal, ctx);
     }
@@ -808,7 +845,7 @@ function installGoal(pi: ExtensionAPI): void {
         }
         return value;
       },
-    })), foregroundRunning);
+    })), foregroundRunning, Date.now(), launchGoals);
     if (execution !== executionGeneration) return null;
     if (sequence < lastAppliedSnapshotSequence) return latestSnapshot;
     lastAppliedSnapshotSequence = sequence;
@@ -822,9 +859,16 @@ function installGoal(pi: ExtensionAPI): void {
       const state = currentContinuationState(ctx, goal.goalId);
       if (!state?.blocked) {
         // Persist external progress now: a foreground/callback turn may cancel its delayed wake.
-        resetContinuationState(goal, state?.awaitingDetachedStep);
+        const wake = wakeState(state?.wake);
+        const keys = (wakePlan.wakeSignatures ?? [wakePlan.wakeSignature]).map(key => `result:${key}`).filter(key => !wake.used.includes(key));
+        if (keys.length) {
+          wake.pending = [...new Set([...(wake.pending ?? []), ...keys])];
+          wake.used = wake.used.filter(id => id !== "declared");
+          appendContinuationState({ ...createContinuationState(goal.goalId), wake,
+            ...(state?.awaitingDetachedStep && { awaitingDetachedStep: true }) });
+        }
         lastAgentEvidence = null;
-        if (!snapshot.foregroundRunning) scheduleIdleContinuation(goal, ctx, { drainSnapshot: snapshot });
+        if (!snapshot.foregroundRunning && !settlingExecution && keys.length) void considerWake(goal, ctx, false, snapshot);
       }
     }
 
@@ -1161,7 +1205,8 @@ function installGoal(pi: ExtensionAPI): void {
       if (!event.hasRemaining) appendContinuationState({ ...state, awaitingDetachedStep: false });
       return;
     }
-    resetContinuationState(goal, event.hasRemaining);
+    appendContinuationState({ ...createContinuationState(goal.goalId), ...(state.wake && { wake: state.wake }),
+      awaitingDetachedStep: event.hasRemaining });
   });
 
   const inspectGoal = (ctx: ExtensionContext) => {
@@ -1247,7 +1292,7 @@ function installGoal(pi: ExtensionAPI): void {
       const snapshot = await publishSnapshot(ctx);
       const goal = getGoal(ctx);
       if (snapshot && isPokeable(goal) && !isForegroundBusy(ctx) && !snapshot.backgroundRunning && !hasUnverifiedActivity(snapshot)) {
-        scheduleIdleContinuation(goal, ctx);
+        await considerWake(goal, ctx);
       }
     }
   };
@@ -1376,17 +1421,38 @@ function installGoal(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "update_goal",
     label: "Update Goal",
-    description: "Mark the Goal complete after verifying the requested outcome. For each recorded doneWhen criterion, supply its exact text and observed result in evidence. If the Goal has no criteria, use its objective. A scheduler finish alone only confirms that workflow actions have settled.",
+    description: "Mark the Goal complete after verifying the requested outcome. For each recorded doneWhen criterion, supply its exact text and observed result in evidence. If the Goal has no criteria, use its objective. A scheduler finish alone only confirms that workflow actions have settled. For a standalone Goal only, before yielding use continue with a concrete nextAction once, or human with the required user action. Never request a turn to poll.",
     promptSnippet: "Mark the current Codex-style goal complete after verification.",
     parameters: Type.Object({
       evidence: Type.Optional(Type.Array(Type.Object({
         criterion: Type.String(),
         result: Type.String({ description: "Observed result and its source, such as a test run, deployment receipt, or issue state." }),
       }))),
-      status: Type.String({ description: "Only 'complete' is accepted." }),
+      status: Type.String({ description: "complete, continue or human" }),
+      nextAction: Type.Optional(Type.String({ maxLength: 512 })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const input = params as { status: string; evidence?: Array<{ criterion: string; result: string }> };
+      const input = params as { status: string; nextAction?: string; evidence?: Array<{ criterion: string; result: string }> };
+      if (input.status === "continue" || input.status === "human") {
+        const goal = getGoal(ctx);
+        const action = input.nextAction?.trim();
+        const prior = goal && currentContinuationState(ctx, goal.goalId);
+        if (!isPokeable(goal) || getWorkflow(ctx) || goal.workflowBinding || prior?.blocked || !action || action.length > 512) {
+          return { content: [{ type: "text", text: "A concrete nextAction and an active, unheld standalone Goal are required." }], details: { ok: false } };
+        }
+        const wake = wakeState(prior?.wake);
+        if (input.status === "continue" && wake.used.includes("declared")) {
+          return { content: [{ type: "text", text: "The declared follow-up was already used. Continue useful work now or report what is missing." }], details: { ok: false } };
+        }
+        delete wake.reason;
+        if (input.status === "human") {
+          delete wake.nextAction;
+          wake.reason = action;
+          setGoal(goalWithStatus(goal, "paused", undefined, "handback"), ctx, "tool");
+        } else wake.nextAction = action;
+        appendContinuationState({ ...(prior ?? createContinuationState(goal.goalId)), wake });
+        return { content: [{ type: "text", text: input.status === "human" ? `Goal paused. ${action}` : `Next action recorded: ${action}` }], details: { ok: true } };
+      }
       if (input.status !== "complete") {
         return {
           content: [{ type: "text", text: "Only status:'complete' is accepted." }],
@@ -1455,7 +1521,7 @@ function installGoal(pi: ExtensionAPI): void {
             if (state && (state.blocked || current.status === "paused")) {
               appendContinuationState({ ...state, awaitingDetachedStep: true });
             } else {
-              resetContinuationState(current, true);
+              appendContinuationState({ ...createContinuationState(current.goalId), ...(state?.wake && { wake: state.wake }), awaitingDetachedStep: true });
             }
           }
         }
@@ -1556,16 +1622,25 @@ function installGoal(pi: ExtensionAPI): void {
       const goal = getGoal(ctx);
       const gated = goal?.status === "active" ? boundWorkflow(goal, ctx) : null;
       const execution = executionGeneration;
-      const verdict = gated ? await pauseGate(ctx.sessionManager.getBranch(), gated) : null;
+      const verdict = gated ? await pauseGate(ctx.sessionManager.getBranch(), gated, { getEntries: () => ctx.sessionManager.getBranch() }) : null;
       if (goal && gated && (execution !== executionGeneration || !ownsCurrentRun(ctx.sessionManager.getBranch(), gated, goal.goalId))) {
         return { content: [{ type: "text", text: "Goal or workflow changed during the release check. Read the current Goal." }],
           details: { released: false, goalPaused: false } };
       }
       if (verdict && !verdict.allow) {
+        if (goal && verdict.wake) {
+          releaseCheck = { goalId: goal.goalId, turn: turnGeneration, result: verdict.wake };
+          const state = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
+          if (verdict.probeKey) appendContinuationState({ ...state, wake: { ...wakeState(state.wake), probe: verdict.probeKey } });
+        }
         return { content: [{ type: "text", text: verdict.message }], details: { released: false, goalPaused: false } };
       }
       const warning = verdict?.allow ? verdict.warning : undefined;
       let resumeCommand: string | undefined;
+      if (goal && verdict?.allow && verdict.humanNeed) {
+        const prior = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
+        appendContinuationState({ ...prior, wake: { ...wakeState(prior.wake), reason: verdict.humanNeed } });
+      }
       if (goal?.status === "active" && goal.command?.source === "skill") {
         const boundOwner = workflowOwnerFromSkill(goal.command.name.slice("skill:".length), goal.command.path, registeredSkillPath);
         if (boundOwner?.name === owner.name && boundOwner.path === owner.path) {
@@ -1575,7 +1650,7 @@ function installGoal(pi: ExtensionAPI): void {
       }
       recordWorkflow(null);
       return {
-        content: [{ type: "text", text: `Released ${owner.name} workflow ownership.${resumeCommand ? ` Its Goal is paused, not complete; the user's go-ahead or /goal resume rebinds /${resumeCommand}.` : ""}${warning ? ` ${warning}` : ""}` }],
+        content: [{ type: "text", text: `Released ${owner.name} workflow ownership.${resumeCommand ? ` Its Goal is paused, not complete; the user's go-ahead or /goal resume rebinds /${resumeCommand}.` : ""}${warning ? ` ${warning}` : ""}${verdict?.allow && verdict.humanNeed ? `\n${verdict.humanNeed}` : ""}` }],
         details: { released: true, owner: owner.name, goalPaused: resumeCommand !== undefined },
       };
     },
@@ -1601,6 +1676,8 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    launchGoals = new Map();
+    releaseCheck = undefined;
     displayBranch.reset();
     terminalInputUnsubscribe?.();
     terminalInputUnsubscribe = undefined;
@@ -1679,9 +1756,9 @@ function installGoal(pi: ExtensionAPI): void {
     syncPollingState();
     if (restoredGoal?.status === "active") {
       const resumeIfIdle = (activity: ActivitySnapshot | null) => {
-        if (activity && restoredGoal.command && boundCommandReady(restoredGoal, ctx) && !foregroundRunning &&
+        if (activity && boundCommandReady(restoredGoal, ctx) && !foregroundRunning &&
             !activity.backgroundRunning && !hasUnverifiedActivity(activity)) {
-          scheduleIdleContinuation(restoredGoal, ctx);
+          void considerWake(restoredGoal, ctx);
         }
       };
       if (hasUnverifiedActivity(snapshot)) {
@@ -1693,6 +1770,8 @@ function installGoal(pi: ExtensionAPI): void {
 
   pi.on("ui_prompt_start", () => { uiPromptDepth += 1; });
   pi.on("session_tree", async (_event, ctx) => {
+    launchGoals = new Map();
+    releaseCheck = undefined;
     displayBranch.reset();
     executionGeneration += 1;
     clearIdleContinuation();
@@ -1746,7 +1825,8 @@ function installGoal(pi: ExtensionAPI): void {
       executionGeneration += 1;
       clearIdleContinuation();
       lastAgentEvidence = null;
-      resetContinuationState(goal, state?.awaitingDetachedStep);
+      appendContinuationState({ ...createContinuationState(goal.goalId), ...(state?.wake && { wake: state.wake }),
+        ...(state?.awaitingDetachedStep && { awaitingDetachedStep: true }) });
     }
   });
 
@@ -1892,7 +1972,7 @@ function installGoal(pi: ExtensionAPI): void {
     const snapshot = await publishSnapshot(ctx);
     if (!snapshot) return;
     const active = activeItemsByKey(snapshot);
-    if (active.size > 0) pendingQuestions.set(event.toolCallId, active);
+    if (active.size > 0) pendingQuestions.set(event.toolCallId, { items: active, turn: turnGeneration, session: sessionGeneration });
   });
 
   pi.on("tool_execution_end", async (event, ctx) => {
@@ -1902,8 +1982,20 @@ function installGoal(pi: ExtensionAPI): void {
     currentCtx = ctx;
     const snapshot = await publishSnapshot(ctx);
     if (!snapshot) return;
-    const finished = finishedSinceQuestion(activeAtStart, snapshot);
+    if (!agentLoopActive || activeAtStart.turn !== turnGeneration || activeAtStart.session !== sessionGeneration) return;
+    const goal = getGoal(ctx);
+    if (!isPokeable(goal)) return;
+    const state = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
+    if (state.blocked) return;
+    const wake = wakeState(state.wake);
+    const keys = new Map(snapshot.providers.flatMap(p => p.items.map(item =>
+      [item, `result:${JSON.stringify([goal.goalId, p.providerId, item.terminalResult?.id])}`] as const)));
+    const finished = finishedSinceQuestion(activeAtStart.items, snapshot).filter(item =>
+      item.terminalResult?.goalId === goal.goalId && !wake.used.includes(keys.get(item)!));
     if (finished.length === 0) return;
+    wake.used = [...wake.used, ...finished.map(item => keys.get(item)!)];
+    if (wake.pending) wake.pending = wake.pending.filter(key => !wake.used.includes(key));
+    appendContinuationState({ ...state, wake });
     // Steering is drained right after this tool batch, so the model sees the
     // finished work together with the user's answer instead of after the run.
     pi.sendMessage({
@@ -1939,61 +2031,115 @@ function installGoal(pi: ExtensionAPI): void {
     if (!isPokeable(goal) || snapshot.backgroundRunning || hasUnverifiedActivity(snapshot)) {
       return;
     }
-    // A run the scheduler says is only waiting (a retry is due at a known time) is not stuck: wake at
-    // that time and leave the no-progress count alone, since nothing the model could do changes it.
-    const waitOwner = preferences.autoContinue && !WAKE_DISABLED ? boundWorkflow(goal, ctx) : null;
-    if (waitOwner) {
-      const execution = executionGeneration;
-      const waitUntil = await schedulerWaitUntil(ctx.sessionManager.getBranch(), waitOwner);
-      if (execution !== executionGeneration) return;
-      if (waitUntil !== undefined) {
-        resetContinuationState(goal);
-        lastAgentEvidence = null;
-        scheduleIdleContinuation(goal, ctx, {
-          waitDelayMs: Math.min(MAX_TIMER_DELAY_MS, Math.max(MIN_WAIT_DELAY_MS, waitUntil - Date.now())),
-        });
-        return;
-      }
-    }
-    if (!lastAgentEvidence) {
-      scheduleIdleContinuation(goal, ctx);
-      return;
-    }
+    const pending = currentContinuationState(ctx, goal.goalId)?.wake?.pending;
+    await considerWake(goal, ctx, false, pending?.length ? snapshot : undefined, lastAgentEvidence);
+  }
+
+  async function considerWake(goal: GoalSnapshot, ctx: ExtensionContext, force = false,
+    drainSnapshot?: ActivitySnapshot, observed?: ContinuationEvidence | null, deadline = false): Promise<void> {
+    if (WAKE_DISABLED || !preferences.autoContinue || !isPokeable(goal) || continuationQueuedFor === goal.goalId) return;
+    const execution = executionGeneration;
     const previous = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
     if (previous.blocked) return;
+    const decision = ++decisionGeneration;
+    const wake = wakeState(previous.wake);
+    const owner = boundWorkflow(goal, ctx);
+    const current = () => decision === decisionGeneration && execution === executionGeneration && preferences.autoContinue && !WAKE_DISABLED &&
+      getGoal(ctx)?.goalId === goal.goalId && !currentContinuationState(ctx, goal.goalId)?.blocked;
+    let cause: Cause | undefined;
+    let milestone = false;
+    let reason = "Next step unknown";
+    let valid: () => boolean;
+    if (owner && ISSUE_WORKFLOW_SKILLS.has(owner.name)) {
+      const branch = ctx.sessionManager.getBranch();
+      if (!ownsCurrentRun(branch, owner, goal.goalId)) {
+        clearIdleContinuation();
+        wake.reason = "Workflow binding unavailable";
+        appendContinuationState({ ...previous, wake });
+        return;
+      }
+      const reuse = !force && releaseCheck?.goalId === goal.goalId && releaseCheck.turn === turnGeneration && releaseCheck.result.isCurrent();
+      const result = reuse ? releaseCheck!.result : await workflowWake(branch, owner, {
+        getEntries: () => ctx.sessionManager.getBranch(),
+        ...(wake.probe && { previousProbe: wake.probe }), force,
+        reserveProbe(key) {
+          if (!current()) return false;
+          wake.probe = key;
+          appendContinuationState({ ...previous, wake: { ...wake } });
+          return true;
+        },
+      });
+      valid = () => current() && ownsCurrentRun(ctx.sessionManager.getBranch(), owner, goal.goalId) && result.isCurrent();
+      if (!current() || (!valid() && result.kind !== "unknown")) return;
+      if (result.milestones) milestone = creditMilestones(wake, result.milestones);
+      reason = result.reason;
+      if (result.kind === "human") {
+        appendContinuationState({ ...previous, wake: { ...wake, reason } });
+        setGoal(goalWithStatus(goal, "paused", undefined, "handback"), ctx, "runtime");
+        recordWorkflow(null);
+        notifyGoal(ctx, `Goal waiting for you. ${reason}`, "warning");
+        return;
+      }
+      if (result.kind === "wait" && result.wakeAt !== undefined && result.wakeAt > Date.now()) {
+        delete wake.reason;
+        appendContinuationState({ ...previous, wake, ...(milestone && { noProgressRetries: 0, lastEvidenceSignature: null }) });
+        scheduleIdleContinuation(goal, ctx, { waitDelayMs: Math.min(MAX_TIMER_DELAY_MS, Math.max(MIN_WAIT_DELAY_MS, result.wakeAt - Date.now())) });
+        return;
+      }
+      if (result.kind === "ready" && result.key) {
+        const fresh = (result.actions ?? [result]).filter(action => !wake.used.includes(`workflow:${action.key}`));
+        const keys = fresh.map(action => `workflow:${action.key}`);
+        if (keys.length) cause = { key: keys[0]!, keys, reason: fresh.map(action => action.reason).join("\n") };
+        else reason = "No new workflow action";
+      }
+    } else if (goal.workflowBinding && ISSUE_WORKFLOW_SKILLS.has(goal.workflowBinding.name)) {
+      reason = "Workflow binding unavailable";
+      valid = () => false;
+    } else {
+      const next = () => ordinaryCause(wake, requestTaskContext(pi, "continuation", goal));
+      cause = next();
+      valid = () => current() && next()?.key === cause?.key;
+    }
+    if (cause && wake.used.includes(cause.key)) {
+      reason = "No new evidence for the previous action";
+      cause = undefined;
+    }
     const awaitingStep = previous.awaitingDetachedStep === true;
     const evidence = awaitingStep
       ? { signature: "detached-todo-open", summary: "unchanged detached Todo" }
-      : lastAgentEvidence;
-    const repeated = previous.lastEvidenceSignature === evidence.signature;
-    const noProgressRetries = repeated ? previous.noProgressRetries + 1 : 0;
-    const blocked = repeated && noProgressRetries >= MAX_NO_PROGRESS_RETRIES;
+      : observed;
+    const repeated = !milestone && evidence && previous.lastEvidenceSignature === evidence.signature;
+    const noProgressRetries = repeated ? previous.noProgressRetries + 1 : !evidence && !milestone ? previous.noProgressRetries : 0;
+    const blocked = noProgressRetries >= MAX_NO_PROGRESS_RETRIES || wake.sends >= MAX_NO_PROGRESS_RETRIES;
+    if (blocked) reason = repeated ? `Stopped after ${noProgressRetries} identical retries` : "Automatic continuation limit reached";
+    if (blocked || !cause) wake.reason = reason;
+    else delete wake.reason;
     const now = Date.now();
     appendContinuationState({
+      ...previous, wake,
       goalId: goal.goalId,
-      lastEvidenceSignature: evidence.signature,
-      lastEvidenceSummary: evidence.summary,
+      lastEvidenceSignature: evidence?.signature ?? previous.lastEvidenceSignature,
+      lastEvidenceSummary: evidence?.summary ?? previous.lastEvidenceSummary,
       ...(awaitingStep && { awaitingDetachedStep: true }),
-      ...(repeated
+      ...(repeated || (!evidence && !milestone)
         ? (previous.lastProgressAt !== undefined ? { lastProgressAt: previous.lastProgressAt } : {})
         : { lastProgressAt: now }),
       noProgressRetries,
       blocked,
       updatedAt: Math.floor(now / 1000),
     });
-    if (blocked) {
+    if (blocked || !cause) {
       clearIdleContinuation();
       syncPollingState();
       refreshGoalWidget?.();
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `Goal automatic continuation is waiting after ${noProgressRetries} identical retries (${evidence.summary}). Use /goal resume or alt+g to resume it.`,
-          "warning",
-        );
-      }
+      if (previous.wake?.reason !== reason) notifyGoal(ctx, `${reason}. Use /goal resume or alt+g.`, "warning");
       return;
     }
-    scheduleIdleContinuation(goal, ctx);
+    scheduleIdleContinuation(goal, ctx, { cause, valid, ...(drainSnapshot && { drainSnapshot }) });
+    if (deadline && idleContinuation?.cause === cause) {
+      idleContinuation.due = true;
+      await tryIdleContinuation();
+    }
   }
 
   // A compaction summary keeps run state but drops the coordinator skill's rules. Re-inject them

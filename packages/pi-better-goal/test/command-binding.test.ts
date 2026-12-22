@@ -50,7 +50,7 @@ test("extension commands dispatch once, then resume as goal supervision", async 
   assert.equal(currentGoalSnapshot(ctx)?.command?.source, "extension");
   t.mock.timers.tick(60_000);
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.match(followups.at(-1) ?? "", /Goal: \/publish report/);
+  assert.equal(followups.length, 0, "an idle extension command did not request another turn");
   assert.equal(sent.length, 1);
   await commands.get("goal")?.handler("pause", ctx);
   await commands.get("goal")?.handler("resume", ctx);

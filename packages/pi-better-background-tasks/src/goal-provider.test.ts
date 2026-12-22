@@ -67,6 +67,49 @@ describe("goal provider", () => {
     expect(snapshot.items.map((item) => item.id)).toEqual(["active-session"]);
   });
 
+  it("carries terminal proof only for explicitly opted-out tasks with a captured launch entry", () => {
+    const origin = { cwd: "/tmp/project", sessionId: "session-a", branchId: "launch" };
+    const ctx = { cwd: origin.cwd, sessionManager: { getSessionId: () => origin.sessionId, getBranch: () => [{ id: "launch" }] } } as never;
+    const settled = { callback: false, callbackOrigin: origin, status: "succeeded", endedAt: 200 } as const;
+    const snapshot = collectBackgroundTaskGoalActivity([
+      meta({ ...settled, id: "eligible" }),
+      meta({ ...settled, id: "not-finished", status: "running" }),
+      meta({ ...settled, id: "callback", callback: true }),
+      meta({ ...settled, id: "default", callback: undefined }),
+      meta({ ...settled, id: "missing-branch", callbackOrigin: { ...origin, branchId: null } }),
+      meta({ ...settled, id: "missing-end", endedAt: undefined }),
+      meta({ ...settled, id: "foreign", callbackOrigin: { ...origin, branchId: "other" } }),
+    ], ctx, 300);
+    expect(snapshot.items.map(({ id, terminalResult }) => [id, terminalResult])).toEqual([
+      ["eligible", { id: JSON.stringify(["task", "eligible", 200]), callback: false, launchBranchId: "launch" }],
+      ["not-finished", undefined], ["callback", undefined], ["default", undefined],
+      ["missing-branch", undefined], ["missing-end", undefined],
+    ]);
+  });
+
+  it("uses the committed operation revision and explicit parent ownership for durable rows", () => {
+    const task = {
+      id: "task", operationId: "operation", kind: "process", status: "succeeded",
+      active: false, terminal: true, attention: false, cwd: "/tmp/project", startedAt: 100, endedAt: 200,
+      exitCode: 0, signal: null, waits: [], logPaths: { stdout: "out", stderr: "err", events: "events" },
+      detailLost: false, terminalRevision: 1, terminalOutcome: "succeeded", callbackDisabled: true,
+      owner: { kind: "parent-session", workspace: "/tmp/project", sessionId: "session-a", goalId: "goal" },
+    } as const;
+    const snapshot = collectBackgroundTaskGoalActivity([], context("/tmp/project", "session-a"), 300, [
+      task,
+      { ...task, id: "uncommitted", terminalRevision: 0 },
+      { ...task, id: "default", callbackDisabled: undefined },
+      { ...task, id: "independent", owner: { ...task.owner, kind: "worker-conversation" } },
+      { ...task, id: "unowned", owner: { ...task.owner, goalId: null } },
+      { ...task, id: "captured-launch", goalLaunchBranchId: "launch-entry", owner: { ...task.owner, goalId: null } },
+    ]);
+    expect(snapshot.items.map(({ terminalResult }) => terminalResult)).toEqual([
+      { id: JSON.stringify(["operation", "operation", 1]), callback: false, goalId: "goal" },
+      undefined, undefined, undefined, undefined,
+      { id: JSON.stringify(["operation", "operation", 1]), callback: false, launchBranchId: "launch-entry" },
+    ]);
+  });
+
   it("drops old terminal rows from goal attention", () => {
     const now = 1_000_000;
     const snapshot = collectBackgroundTaskGoalActivity([

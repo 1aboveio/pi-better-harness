@@ -55,8 +55,13 @@ export function projectAssignment(meta, processStatus, observation = { verified:
     reason = String(reason ?? "Assignment state is unverified.").slice(0, 512);
     const evidence = waits.slice(0, 8).map((wait) => `wait:${wait.waitId}:${wait.generation}`);
     evidence.push(`run:${meta.id}:output.log`, `run:${meta.id}:meta.json`);
-    const revision = createHash("sha256").update(JSON.stringify([meta.rootRunId ?? meta.id, meta.id, state, reason, evidence])).digest("hex").slice(0, 16);
+    const outcome = observation.outcome;
+    const outcomeEventId = observation.verified && meta.assignment && outcome && outcome.assignmentId === meta.assignment.assignmentId
+        ? outcome.eventId : undefined;
+    const revision = createHash("sha256").update(JSON.stringify([meta.rootRunId ?? meta.id, meta.id, state, reason, evidence,
+        ...(outcomeEventId ? [outcomeEventId] : [])])).digest("hex").slice(0, 16);
     return { state, reason, revision, attemptId: meta.id, processStatus,
+        ...(outcomeEventId ? { outcomeEventId } : {}),
         termination: !["running", "orphaned", "lost", "exited"].includes(processStatus)
             && (typeof meta.exitCode === "number" || meta.signal) ? "attempt exit recorded" : "unproven",
         evidence, verified: observation.verified };

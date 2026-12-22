@@ -31,6 +31,7 @@ export type GoalEntrySource = "command" | "tool" | "runtime";
 
 export interface ContinuationState {
   goalId: string;
+  wake?: import("./wake.js").WakeState;
   lastEvidenceSignature: string | null;
   /** False retains the detached control target when the last step closes during a pause or hold. */
   awaitingDetachedStep?: boolean;

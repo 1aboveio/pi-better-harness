@@ -47,6 +47,6 @@ An agent completion request with an open Todo step or missing criterion evidence
 
 ## Pause or pick up the same Goal
 
-Use `/goal pause` to hold the Goal and `/goal resume` to continue it. Resume the same saved Pi session and branch to recover its Goal and Todo after a reload. Already delegated work keeps its execution owner when the Goal is paused. When automatic continuation is enabled, registered background activity can wake an active Goal after it drains. Repeated attempts with no observed progress can put the Goal on hold until you resume it.
+Use `/goal pause` to hold the Goal and `/goal resume` to continue it. Resume the same saved Pi session and branch to recover its Goal and Todo after a reload. Already delegated work keeps its execution owner when the Goal is paused. A ready Todo step with a stable ID can trigger a follow-up once. If no next step is known, check `/goal` and use `/goal resume` for one manual turn. A workflow rechecks its scheduler first. A retry hold requires `/goal resume` or `alt+g`.
 
 See [Goal & Todo usage](../../packages/pi-better-harness/docs/usage.md#goal--todo) and [how to run a background build or test](run-builds-and-tests-in-the-background.md).

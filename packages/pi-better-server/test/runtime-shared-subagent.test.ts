@@ -63,6 +63,8 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     provider: "test", model: "model", stopReason: "stop", timestamp: Date.now(),
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
   session.appendThinkingLevelChange("off");
+  const goalId = "embedded-fixture-goal";
+  session.appendCustomEntry("pi-better-goal", { kind: "set", goal: { goalId } });
   const sessionFile = session.getSessionFile()!;
   const foreignFile = join(directory, "sibling.jsonl");
   copyFileSync(sessionFile, foreignFile);
@@ -326,6 +328,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   // The stop must reach the original writer after its native recipient detaches.
   assert.equal((await controller.call(control("subagent_stop", id))).status, "requested");
   await until("coordinator terminal stop", () => operation(id)?.outcome === "killed" ? true : undefined);
+  const goalResult = JSON.parse(String(operation(id)?.data)).goalResult;
+  assert.equal(goalResult?.goalId, goalId);
+  assert.ok(Number.isFinite(goalResult?.endedAt));
+  assert.equal(database.prepare("SELECT id FROM shared_subagent_notifications_v1 WHERE id=?").get(id), undefined);
   workerPids.delete(attempt.writerPid);
   for (const host of [first, second, ...(updated ? [updated] : [])]) {
     assert.equal((await host.call(control("subagent_result", id))).outcome, "killed");

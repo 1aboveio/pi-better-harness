@@ -473,7 +473,7 @@ async function listNewerSubagents(host, liveId, completed) {
   return { count: shown.length, pages: cursors.size + 1, firstCursor: cursors.values().next().value };
 }
 
-const launch = (host, marker, hold) => host.tool("bg_task_spawn", { shell: false, callback: true,
+const launch = (host, marker, hold, callback = true) => host.tool("bg_task_spawn", { shell: false, callback,
   timeout_seconds: hold ? (windows ? (marker.endsWith("embedded-A.executions") ? Math.ceil(stages.remaining() / 1000) + 60 : 180) : 90) : 30,
   argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');console.log('embedded-proof');${hold ?
     `const marker=process.argv[1];
@@ -1106,12 +1106,12 @@ async function liveAcceptance() {
 async function runObservationAcceptance(coordinatorPath) {
   const preload = fileURLToPath(new URL("./support/installed-observation-trace.mjs", import.meta.url));
   const traceDir = label => join(root, `observation-${label}`);
-  const start = (label, session) => {
+  const start = (label, extraEnv = {}) => {
     const directory = traceDir(label);
     mkdirSync(directory, { mode: 0o700 });
-    return foreground(`observation-${label}`, session, { PI_TEST_OBSERVATION_TRACE: directory,
+    return foreground(`observation-${label}`, undefined, { PI_TEST_OBSERVATION_TRACE: directory,
       PI_BG_OBSERVED_WAITS_DEBUG: "1",
-      NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` });
+      NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, ...extraEnv });
   };
   const trace = label => readFileSync(join(traceDir(label), "trace.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
   const killHost = async host => {
@@ -1213,9 +1213,17 @@ async function runObservationAcceptance(coordinatorPath) {
     assert.equal(operation(liveOperation).terminal_revision, 1);
     assert.deepEqual(json(claimPath(liveId)), originalClaim);
     assert.equal(readFileSync(marker("control"), "utf8"), "started\n");
-    assert.equal(completions(bSession, liveOperation).length, 1);
+    // The receipt acknowledges Pi's handoff. Wait separately for transcript persistence.
+    const cancellationTurn = await b.find(event => event.type === "agent_end" && event.messages.some(message =>
+      message.customType === "background-completion-batch" && message.details?.completionEventIds?.includes(`background-terminal:${liveOperation}`)));
+    await b.find(event => event.type === "agent_settled", b.events.indexOf(cancellationTurn) + 1);
+    const cancellationEntries = await until("original owner persisted cancellation completion", () => {
+      const found = completions(bSession, liveOperation);
+      return found.length && found;
+    });
+    assert.equal(cancellationEntries.length, 1);
     report.control = { denied: denied.result.content[0].text, operation: operation(liveOperation), claim: originalClaim,
-      completionIds: completions(bSession, liveOperation).map(entry => entry.id) };
+      completionIds: cancellationEntries.map(entry => entry.id) };
     saveReport();
 
     report.stage = "observation-recipient-interruption";
@@ -1257,10 +1265,79 @@ async function runObservationAcceptance(coordinatorPath) {
     report.interruption = { completionId, acceptance: [interruptedTrace[queueIndex], interruptedTrace[acceptedIndex], interruptedTrace[receiptIndex]],
       acceptedEntries: accepted.length, entry: recovered[0].id,
       receipt: receipt(operationId), terminal, visible: visible.result.content[0].text };
+    saveReport();
     await close(a);
+
+    report.stage = "observation-goal-wake";
+    const activityPath = join(traceDir("goal"), "goal-activity.jsonl");
+    const wakeDelay = 100;
+    const goalHost = start("goal", { PI_TEST_OBSERVATION_GOAL_ACTIVITY: activityPath,
+      PI_BETTER_GOAL_IDLE_CONTINUATION_DELAY_MS: String(wakeDelay) });
+    const goalSession = await sessionFile(goalHost);
+    const goalMessages = kind => goalHost.events.filter(event => event.type === "message_end"
+      && event.message.customType === "pi-better-goal" && event.message.details?.kind === kind);
+    const agentStarts = () => goalHost.events.filter(event => event.type === "agent_start").length;
+    const observed = (id, matches) => {
+      if (!existsSync(activityPath)) return;
+      const snapshots = readFileSync(activityPath, "utf8").split("\n").slice(0, -1).map(JSON.parse);
+      for (const snapshot of snapshots.reverse()) {
+        if (snapshot.coverage !== "verified" || snapshot.foregroundRunning) continue;
+        const task = snapshot.providers.find(provider => provider.providerId === "background-tasks")?.items.find(item => item.id === id);
+        if (task && matches(task, snapshot)) return task;
+      }
+    };
+    const spawnGoalTask = async label => {
+      const launched = await launch(goalHost, marker(label), true, false);
+      assert.equal(launched.isError, false, JSON.stringify(launched));
+      await until(`${label} command started`, () => existsSync(marker(label)));
+      return launched.result.details;
+    };
+    const completeGoalTask = async (label, task) => {
+      writeFileSync(marker(label) + ".release", "");
+      const result = await until(`${label} committed terminal result`, () => {
+        const row = operation(task.operationId);
+        return row.terminal_revision === 1 && row;
+      });
+      assert.equal(result.terminal_outcome, "succeeded");
+      const observedTask = await until(`Goal observed committed ${label} result`, () => observed(task.id, (item, snapshot) =>
+        !snapshot.backgroundRunning && item.terminal && item.terminalResult?.id === JSON.stringify(["operation", task.operationId, 1])));
+      assert.equal(observedTask.terminalResult.callback, false);
+      assert.equal(receipt(task.operationId), undefined);
+      assert.equal(completions(goalSession, task.operationId).length, 0);
+      return observedTask.terminalResult;
+    };
+
+    const unlinked = await spawnGoalTask("unlinked");
+    const afterStart = goalHost.events.length;
+    await goalHost.rpc("prompt", { message: "/goal Verify the installed Background result" });
+    await goalHost.find(event => event.type === "agent_settled", afterStart);
+    const [initialGoal] = goalMessages("continuation");
+    const goalId = initialGoal?.message.details.goalId;
+    assert.ok(goalId, "Goal must start before either result is released");
+    await until("Goal observed running unlinked work", () => observed(unlinked.id, item => item.active));
+    const beforeUnlinked = agentStarts();
+    const unlinkedResult = await completeGoalTask("unlinked", unlinked);
+    assert.equal(unlinkedResult.goalId, undefined);
+    await delay(4 * wakeDelay);
+    assert.equal(agentStarts(), beforeUnlinked, "unlinked work must leave the Goal idle");
+
+    const linked = await spawnGoalTask("linked");
+    await until("Goal observed running linked work", () => observed(linked.id, item => item.active));
+    const beforeLinked = agentStarts();
+    const linkedResult = await completeGoalTask("linked", linked);
+    assert.equal(linkedResult.goalId, goalId);
+    const wake = await until("Goal continued from the linked terminal result", () => goalMessages("background-drained")[0]);
+    assert.deepEqual(wake.message.details.snapshot.providers.find(provider => provider.providerId === "background-tasks")
+      ?.items.find(item => item.id === linked.id)?.terminalResult, linkedResult);
+    await goalHost.find(event => event.type === "agent_settled", goalHost.events.indexOf(wake) + 1);
+    await delay(4 * wakeDelay);
+    assert.equal(goalMessages("background-drained").length, 1);
+    assert.equal(agentStarts(), beforeLinked + 1);
+    report.goalWake = { goalId, unlinked: unlinkedResult, linked: linkedResult, automaticTurns: agentStarts() - beforeLinked };
+    await close(goalHost);
   } finally {
     if (existsSync(traceDir("old"))) writeFileSync(join(traceDir("old"), "resume"), "");
-    for (const label of ["control", "orphan"]) writeFileSync(marker(label) + ".abort", "");
+    for (const label of ["control", "orphan", "unlinked", "linked"]) writeFileSync(marker(label) + ".abort", "");
     db?.close();
   }
 }
@@ -1358,32 +1435,41 @@ async function runObservationBudget(coordinatorPath) {
       upgradeChecks: after.upgradeChecks - before.upgradeChecks });
     try {
       await ready(launchWindow(0));
+      // A prior tmux trial can leave a claim until its lease expires. Let the
+      // target acquire with no contenders so both trials measure the same path.
+      const readyLease = await until("target acquires observation lease before peers start", () => {
+        const row = lease();
+        return row?.host_id === windows[0].ready.instanceId && row;
+      });
       for (let index = 1; index <= count; index += 4) {
         await Promise.all(Array.from({ length: Math.min(4, count + 1 - index) }, (_, offset) => ready(launchWindow(index + offset))));
       }
       assert.equal(new Set(windows.map(window => window.ready.sessionId)).size, count + 1);
-      const readyLease = await until("target owns observation lease", () => {
-        const row = lease();
-        return row?.host_id === windows[0].ready.instanceId && row;
-      });
+      assert.equal(lease()?.host_id, readyLease.host_id, "target must hold observation lease after peers subscribe");
       writeFileSync(marker + ".start", "");
       await until("subscribed payload started", () => existsSync(marker));
       await until("target Navigator running result", () => screen().split("\n").some(line => line.includes(label) && /running/.test(line)));
-      // Cross the same completed live-grant turn before taking the baseline.
-      // Renewal alone occurs before the batch probes the still-running runner.
+      // The scheduler and the read worker have separate one-second clocks.
+      // Sample just after both have done their running-task work, with enough
+      // time to collect the samples and release the runner before either repeats.
       const started = performance.timeOrigin + performance.now();
-      const liveTurn = await until("running grant observation turn completed", () => {
-        const rows = traceRows(windows[0]).filter(row => row.at > started);
-        const scanned = rows.findIndex(row => row.event === "grant-page");
-        return scanned >= 0 && rows.slice(scanned + 1).find(row => row.event === "observation-commit");
+      const targetTurns = (event, after) => traceRows(windows[0]).filter(row => row.event === event && row.at > after);
+      const { liveTurn, beforeRepair } = await until("completed live observation and receiver repair turns", () => {
+        const rows = traceRows(windows[0]);
+        const livePage = rows.findLastIndex(row => row.event === "grant-page" && row.at > started);
+        const liveTurn = livePage >= 0 && rows.slice(livePage + 1).findLast(row => row.event === "observation-commit");
+        const beforeRepair = rows.findLast(row => row.event === "read-repair-turn" && row.at > started);
+        if (liveTurn && beforeRepair && performance.timeOrigin + performance.now() - Math.min(liveTurn.at, beforeRepair.at) < 650) {
+          return { liveTurn, beforeRepair };
+        }
       });
-      const repairTurns = after => traceRows(windows[0]).filter(row => row.event === "read-repair-turn" && row.at > after);
-      const beforeRepair = await until("receiver running inventory turn", () => repairTurns(liveTurn.at)[0]);
       const before = await readings("before");
       assert.equal(before[0].snapshot.rows.find(row => row.meta.id === id)?.meta.status, "running");
       const releaseLease = lease();
       assert.equal(releaseLease.host_id, readyLease.host_id);
       const releasedAt = performance.timeOrigin + performance.now();
+      assert.equal(targetTurns("grant-page", liveTurn.at).length, 0, "running grant work repeated before release");
+      assert.equal(targetTurns("read-repair-turn", beforeRepair.at).length, 0, "receiver repair repeated before release");
       writeFileSync(marker + ".release", "");
       await until("target Navigator visible terminal result", () => {
         const pane = screen();
@@ -1399,9 +1485,10 @@ async function runObservationBudget(coordinatorPath) {
         });
         assert.equal(terminal.terminal_outcome, "succeeded");
       } finally { db.close(); }
-      // Include two real repair rounds in every change window. This keeps
-      // regular inventory work in the total while fixing its exposure.
-      await until("two receiver repair turns after baseline", () => repairTurns(before[0].at)[1]);
+      // Include two turns from each clock in every change window. This keeps
+      // regular inventory and observation work in the measured deltas.
+      await until("two grant observation and receiver repair turns after baseline", () =>
+        targetTurns("grant-page", before[0].at)[1] && targetTurns("read-repair-turn", before[0].at)[1]);
       const changed = await readings("changed");
       const result = changed[0].snapshot.rows.find(row => row.meta.id === id);
       assert.equal(result?.meta.status, "succeeded");
@@ -1420,12 +1507,14 @@ async function runObservationBudget(coordinatorPath) {
         .map(row => ({ at: row.at, ...row.rows.find(task => task.id === id) }));
       const terminalWrite = traceRows(windows[0]).find(row => row.event === "terminal-write" && row.operation.includes(operationId));
       const evidence = { caseId, unrelated: count, operationId, id, work, totals: sum(work), idle: idleWork,
-        timing: { liveTurn, beforeRepair, repairTurns: repairTurns(before[0].at).filter(row => row.at <= changed[0].at), releaseLease, releasedAt, terminalWrite, targetChanges,
+        timing: { liveTurn, beforeRepair, repairTurns: targetTurns("read-repair-turn", before[0].at).filter(row => row.at <= changed[0].at),
+          grantTurns: targetTurns("grant-page", before[0].at).filter(row => row.at <= changed[0].at), releaseLease, releasedAt, terminalWrite, targetChanges,
           before: before.map(sample => sample.at), changed: changed.map(sample => sample.at), idle: idle.map(sample => sample.at) },
         idleTotals: sum(idleWork), target: result.meta.status, wakeMarkers: before.map((sample, index) => ({ sessionId: sample.sessionId, before: sample.wake, changed: changed[index].wake, idle: idle[index].wake })) };
       samples.push(evidence);
       saveReport();
       assert.equal(evidence.timing.repairTurns.length, 2);
+      assert.equal(evidence.timing.grantTurns.length, 2);
       assert.deepEqual(targetChanges.map(row => [row.status, row.revision]), [["succeeded", 0], ["succeeded", 1]],
         "measure the passive runner result and the committed revision in both cases");
       assert.ok(releasedAt < targetChanges[0].at && targetChanges[0].at < terminalWrite?.at && terminalWrite.at < targetChanges[1].at);

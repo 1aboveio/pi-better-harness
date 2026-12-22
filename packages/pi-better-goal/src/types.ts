@@ -31,6 +31,15 @@ export type BackgroundWorkStatus =
   | "exited"
   | string;
 
+export interface BackgroundTerminalResult {
+  /** Immutable identity of the source's recorded terminal result. */
+  id: string;
+  callback: false;
+  /** Captured owner, or the exact launch entry when the source captured only that anchor. */
+  goalId?: string;
+  launchBranchId?: string;
+}
+
 export interface BackgroundWorkItem {
   id: string;
   label?: string;
@@ -41,6 +50,7 @@ export interface BackgroundWorkItem {
   attention?: boolean;
   startedAt?: number;
   endedAt?: number;
+  terminalResult?: BackgroundTerminalResult;
   details?: Record<string, unknown>;
 }
 

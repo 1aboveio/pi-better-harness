@@ -3,8 +3,17 @@ import { EventEmitter } from "node:events";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import extension from "./extension-fixture.js";
-import type { ActivitySnapshot } from "../src/types.js";
+import type { ActivitySnapshot, BackgroundWorkItem } from "../src/types.js";
 import { currentGoalSnapshot, continuationStateEntry, createContinuationState } from "../src/goal-state.js";
+
+function completedWorker(ctx: ExtensionContext): BackgroundWorkItem {
+  const goal = currentGoalSnapshot(ctx);
+  assert.ok(goal);
+  return {
+    id: "worker", status: "completed", active: false, terminal: true,
+    terminalResult: { id: "worker-result", callback: false, goalId: goal.goalId },
+  };
+}
 
 for (const failure of ["throw", "explicit"]) {
   test(`Goal preserves unverified ${failure} coverage until a verified notification`, async t => {
@@ -19,6 +28,7 @@ for (const failure of ["throw", "explicit"]) {
       sendMessage: (message: any) => messages.push(message),
     } as unknown as ExtensionAPI);
     let state = "running", reads = 0, notify = () => {};
+    let completion: BackgroundWorkItem | undefined;
     events.on("pi-better-goal:activity", value => snapshots.push(value));
     events.emit("pi-better-goal:register-provider", { id: "subagents", activityVersion: 1,
       onActivityChanged: (changed: () => void) => { notify = changed; return () => {}; },
@@ -26,7 +36,7 @@ for (const failure of ["throw", "explicit"]) {
         reads++;
         if (state === "unknown" && failure === "throw") throw new Error("scope rebuilding");
         return { providerId: "subagents", nextDeadline: null, coverage: state === "unknown" ? "unverified" : "verified",
-          items: state === "running" ? [{ id: "worker", status: "running", active: true }] : [] };
+          items: completion ? [completion] : state === "running" ? [{ id: "worker", status: "running", active: true }] : [] };
       },
     });
     const flush = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -45,10 +55,11 @@ for (const failure of ["throw", "explicit"]) {
     t.mock.timers.tick(60_000); await flush();
     assert.equal(messages.length, before, "unknown activity cannot drain or send an idle continuation");
     assert.equal(reads, unknownReads, "no polling or retry timer is added");
-    state = "ready"; notify(); await flush();
+    completion = completedWorker(ctx);
+    state = "completed"; notify(); await flush();
     assert.equal(snapshots.at(-1)?.coverage, "verified");
     t.mock.timers.tick(60_000); await flush();
-    assert.equal(messages.length, before + 1, "verified empty publication drains the preserved tracker once");
+    assert.equal(messages.length, before + 1, "verified completion wakes the Goal once");
     t.mock.timers.tick(60_000); await flush();
     assert.equal(messages.length, before + 1);
   });
@@ -71,14 +82,15 @@ for (const inspection of ["command", "tool", "registration", "replacement"]) {
       sendMessage: (message: any) => messages.push(message),
     } as unknown as ExtensionAPI);
     const flush = () => new Promise<void>(resolve => setImmediate(resolve));
-    let notify = () => {}, running = true, defer = false, reads = 0;
+    let notify = () => {}, defer = false, reads = 0;
+    let completion: BackgroundWorkItem | undefined;
     let resolveOld!: (value: any) => void;
     const provider = { id: "subagents", activityVersion: 1,
       onActivityChanged: (changed: () => void) => { notify = changed; return () => {}; },
       getActivity: () => {
         reads++;
-        const value = { providerId: "subagents", nextDeadline: registering && running ? 100_001 : null,
-          items: [{ id: "worker", status: running ? "running" : "completed", active: running, terminal: !running }] };
+        const value = { providerId: "subagents", coverage: "verified", nextDeadline: registering && !completion ? 100_001 : null,
+          items: [completion ?? { id: "worker", status: "running", active: true }] };
         return defer ? new Promise(resolve => { resolveOld = resolve; }) : value;
       },
     };
@@ -98,7 +110,7 @@ for (const inspection of ["command", "tool", "registration", "replacement"]) {
     } else notify(); // A captures running, then waits while the task completes.
     assert.equal(typeof resolveOld, "function");
     defer = false;
-    running = false;
+    completion = completedWorker(ctx);
     notify();
     if (registering) {
       // Re-registering even the same object invalidates its in-flight reads.
@@ -238,15 +250,15 @@ test("Goal observes notifications and exact deadlines without polling a warmed p
   } as unknown as ExtensionAPI);
   let notify = () => {};
   let calls = 0;
-  let running = true;
+  let completion: BackgroundWorkItem | undefined;
   let deadline: number | null = 110_000;
   events.emit("pi-better-goal:register-provider", {
     id: "subagents", onActivityChanged: (changed: () => void) => { notify = changed; return () => {}; },
     getActivity: () => {
       calls++;
       if (deadline !== null && Date.now() >= deadline) deadline = null;
-      return { providerId: "subagents", nextDeadline: deadline,
-        items: [{ id: "worker", status: running ? "running" : "completed", active: running, terminal: !running }] };
+      return { providerId: "subagents", coverage: "verified", nextDeadline: deadline,
+        items: [completion ?? { id: "worker", status: "running", active: true }] };
     },
   });
   events.on("pi-better-goal:activity", value => snapshots.push(value));
@@ -274,7 +286,7 @@ test("Goal observes notifications and exact deadlines without polling a warmed p
   t.mock.timers.tick(10_000);
   for (let i = 0; i < 12; i++) await Promise.resolve();
   assert.equal(calls, rearmed + 1, "the replacement deadline fires exactly once");
-  running = false;
+  completion = completedWorker(ctx);
   notify();
   for (let i = 0; i < 12; i++) await Promise.resolve();
   assert.equal(snapshots.at(-1)?.backgroundRunning, false);

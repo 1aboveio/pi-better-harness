@@ -4,7 +4,7 @@ import type { GoalSnapshot } from "./types.js";
 /** Synchronous request bus shared with an installed `pi-better-harness` runtime. */
 export const TASK_CONTEXT_EVENT = "pi-better-harness:task-context";
 
-export type TaskContextAction = "saved" | "adopt" | "inspect" | "audit" | "start" | "bind" | "pause" | "resume" | "complete";
+export type TaskContextAction = "saved" | "adopt" | "inspect" | "audit" | "continuation" | "start" | "bind" | "pause" | "resume" | "complete";
 
 export const OUTCOME_ACCEPTED_EVENT = "pi-better-harness:outcome-accepted";
 export const DETACHED_STEP_COMPLETED_EVENT = "pi-better-harness:detached-step-completed";
@@ -57,6 +57,11 @@ export interface TaskContextRequest {
   status?: GoalSnapshot["status"];
   doneWhen?: readonly string[];
   openSteps?: readonly string[];
+  /** Continuation only. Absent when there is no eligible stable-ID Todo. */
+  readyStepIds?: string[];
+  /** All unfinished steps, including blocked and in-progress work. */
+  openStepIds?: string[];
+  allStepsComplete?: boolean;
   /** The Goal delegated its checklist to the workflow checked by the completion gate. */
   workflowOwnsPlan?: boolean;
   /** Evidence retained by a finished workflow bound to this Goal. */
