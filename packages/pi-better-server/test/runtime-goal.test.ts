@@ -9,6 +9,7 @@ import { WorkReadModel } from "../src/runtime/read-model.ts";
 import { WorkQueries } from "../src/runtime/queries.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
 import { checkHello } from "../src/handshake.ts";
+import { reconstructGoalSnapshot } from "../../pi-better-goal/src/goal-state.ts";
 const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
 const { createLocalSupervisor } = await import(new URL("../../pi-better-background-tasks/src/supervisor/index.ts", import.meta.url).href);
 const { registerBackgroundTasksGoalProvider } = await import(new URL("../../pi-better-background-tasks/src/goal-provider.ts", import.meta.url).href);
@@ -46,13 +47,18 @@ test("Goal consumes real Subagent and Background transitions without granting se
   const entries: any[] = [{ id: "branch-a" }], wakes: any[] = [];
   let latest: any;
   const ctx = { cwd: root, hasUI: false, isIdle: () => true, sessionManager: {
-    getSessionId: () => "parent", getBranch: () => entries, getLeafId: () => "branch-a",
+    getSessionId: () => "parent", getBranch: () => entries, getLeafId: () => entries.at(-1)?.id,
   }, ui: { notify() {}, setWidget() {} } };
   const api: any = { events, on: (key: string, handler: any) => handlers.set(key, handler),
     registerCommand: (key: string, command: any) => commands.set(key, command), registerTool() {},
-    appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }), sendMessage: (message: any) => wakes.push(message) };
-  const worker: any = { id: "sa_goal805", sessionId: "worker805", cwd: root, spawnPid: process.pid, pid: process.pid,
-    callbackOrigin: { cwd: root, sessionId: "parent", branchId: "branch-a" }, status: "running", startedAt: Date.now(), promptPreview: "worker", logPath: logPathFor("sa_goal805") };
+    appendEntry: (customType: string, data: any) => entries.push({ id: `entry-${entries.length}`, type: "custom", customType, data }),
+    sendMessage: (message: any, options: any) => wakes.push({ message, options }) };
+  const launchBranchId = "worker-launch";
+  const worker = { id: "sa_goal805", sessionId: "worker805", cwd: root, spawnPid: process.pid, pid: process.pid, callback: false,
+    callbackOrigin: { cwd: root, sessionId: "parent", branchId: launchBranchId }, status: "running" as const,
+    startedAt: Date.now(), promptPreview: "worker", logPath: logPathFor("sa_goal805") };
+  const backgroundItem = () => latest.providers.find((p: any) => p.providerId === "background-tasks").items.find((item: any) => item.id === taskId);
+  const drainWakes = () => wakes.filter(({ message }) => message.details?.kind === "background-drained");
   let taskId: string | undefined;
   const until = async (predicate: () => boolean) => {
     const deadline = Date.now() + 5000;
@@ -75,7 +81,6 @@ test("Goal consumes real Subagent and Background transitions without granting se
     goal(api);
     registerBackgroundTasksGoalProvider(api); registerSubagentsGoalProvider(api);
     events.on("pi-better-goal:activity", value => { latest = value; });
-    writeMeta(worker);
     const started = await supervisor.start({ token: "goal805", kind: "process", cwd: root,
       argv: [process.execPath, "-e", "const fs=require('fs');const t=setInterval(()=>{if(fs.existsSync('finish')){clearInterval(t);console.log('exact805');process.exit(0)}},10)"] });
     taskId = started.taskId;
@@ -84,6 +89,10 @@ test("Goal consumes real Subagent and Background transitions without granting se
     await model.reconcile();
     await handlers.get("session_start")({}, ctx);
     await commands.get("goal").handler("integrate exact results", ctx);
+    const activeGoal = reconstructGoalSnapshot(entries);
+    assert.ok(activeGoal);
+    entries.push({ id: launchBranchId });
+    writeMeta(worker);
     await handlers.get("agent_start")({}, ctx);
     await handlers.get("agent_settled")({}, ctx);
     assert.equal(latest.activeBackgroundCount, 2);
@@ -92,19 +101,34 @@ test("Goal consumes real Subagent and Background transitions without granting se
     assert.equal(fullQueries, warm, "healthy notifying providers send no full-state query");
     store.registerWait({ waitId: "goal805-wait", owner, dependencies: [{ operationId: "goal805" }], continuationNote: "Inspect exact result" });
     await model.reconcile();
-    await until(() => latest.providers.some((p: any) => p.items.some((item: any) => item.details?.waits?.includes("goal805-wait:waiting"))));
-    writeMeta({ ...worker, status: "completed", endedAt: Date.now() });
+    await until(() => backgroundItem()?.details.waits.includes("goal805-wait:waiting"));
     writeFileSync(join(root, "finish"), "done");
     await until(() => supervisor.snapshot(taskId!)?.terminal === true);
     assert.match(readFileSync(supervisor.snapshot(taskId!)!.logs.stdout, "utf8"), /exact805/);
     await model.reconcile();
+    await until(() => backgroundItem()?.status === "succeeded");
+    assert.equal(backgroundItem().terminal, true);
+    assert.equal(backgroundItem().terminalResult, undefined, "runner status alone does not verify a Goal result");
+    assert.equal(latest.activeBackgroundCount, 1);
+    assert.equal(drainWakes().length, 0);
+
+    const endedAt = Date.now();
+    writeMeta({ ...worker, status: "completed", endedAt });
     await until(() => latest.activeBackgroundCount === 0);
-    await until(() => wakes.filter(message => message.details?.kind === "background-drained").length === 1);
+    assert.equal(latest.coverage, "verified");
+    await until(() => drainWakes().length === 1);
+    const [{ message, options }] = drainWakes();
+    assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+    const subagent = message.details.snapshot.providers.find((p: any) => p.providerId === "subagents").items.find((item: any) => item.id === worker.id);
+    assert.equal(subagent.status, "completed");
+    assert.deepEqual(subagent.terminalResult, {
+      id: JSON.stringify(["attempt", worker.id, endedAt]), callback: false, launchBranchId, goalId: activeGoal.goalId,
+    });
     assert.equal(store.getOperation("goal805")!.terminalRevision, 0, "activity observation cannot import or consume a result");
     assert.equal(store.listWaits({ owner })[0]!.phase, "waiting");
     for (let i = 0; i < 5; i++) await handlers.get("before_agent_start")({ systemPrompt: "base" }, ctx);
-    assert.equal(wakes.filter(message => message.details?.kind === "background-drained").length, 1);
-    assert.equal(latest.providers.find((p: any) => p.providerId === "background-tasks").items[0].id, taskId);
+    assert.equal(drainWakes().length, 1);
+    assert.equal(backgroundItem()?.status, "succeeded");
   } finally {
     await handlers.get("session_shutdown")?.({}, ctx);
     closeBackgroundObservation(api);
