@@ -44,7 +44,7 @@ function rpc(t: TestContext, teardown: Array<() => Promise<void>>, script: strin
     } };
 }
 
-for (const backend of ["embedded", "managed", "direct"] as const) test(`extension model inspection and actual ${backend} child launches agree`, { timeout: 75_000 }, async t => {
+for (const backend of ["embedded", "managed", "direct"] as const) test(`catalog inspection and ${backend} child launches agree at startup and after a model switch`, { timeout: 75_000 }, async t => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "foreground-catalog-")));
     const agentDir = join(root, "agent"), cwd = join(root, "work");
     const socketDir = process.env.PI_TEST_CATALOG_SOCKET_DIR;
@@ -121,12 +121,17 @@ export default function (pi) {
         const state = await foreground.ready;
         assert.equal(state.decision.backends.subagents, backend, JSON.stringify(state.decision));
         const call = (tool: string, params: object, grant?: string) => foreground.send({ tool, params, grant });
-        const inspect = await call("agents_catalog", { action: "inspect", id: "reviewer" });
-        assert.equal(inspect.error, undefined, inspect.error);
-        const text = inspect.result.content.map(({ text }: { text: string }) => text).join("\n");
-        assert.match(text, /actual model: "litellm\/openai.fixture\/reviewer"/);
-        assert.match(text, /availability: available/);
-        assert.match(text, /actual effort: "medium"/);
+        const model = `litellm/${primary}`;
+        const inspectReviewer = async (expectedModel: string) => {
+            const inspect = await call("agents_catalog", { action: "inspect", id: "reviewer" });
+            assert.equal(inspect.error, undefined, inspect.error);
+            const lines = inspect.result.content.flatMap(({ text }: { text: string }) => text.split("\n"));
+            assert.ok(lines.includes(`actual model: "${expectedModel}"`), lines.join("\n"));
+            assert.ok(lines.includes("availability: available"), lines.join("\n"));
+            assert.ok(lines.includes('actual effort: "medium"'), lines.join("\n"));
+            return inspect.reads;
+        };
+        await inspectReviewer(model);
         async function terminalMeta(log: string) {
             const metaPath = join(dirname(log), "meta.json");
             return waitFor(`${backend} child ${log} terminal metadata`, () => {
@@ -147,7 +152,6 @@ export default function (pi) {
             if (effort) assert.equal(meta.catalog.effortSelection.actual, effort);
             return meta;
         }
-        const model = `litellm/${primary}`;
         const logFor = (receipt: any) => {
             const log = receipt.result.content[0].text.match(/^Log: (.+)$/m)?.[1];
             assert.ok(log, JSON.stringify(receipt.result));
@@ -159,6 +163,20 @@ export default function (pi) {
             assert.equal(receipt.result.details.executionMode, backend);
             assert.equal(receipt.result.details.launched, true);
             return receipt;
+        };
+        const laterModel = `next/${later}`;
+        const switchForeground = async () => {
+            const switched = await foreground.send({ action: "switch", params: { current: ["next", later], remove: "litellm" } });
+            assert.equal(switched.error, undefined, switched.error);
+            assert.equal(switched.sessionId, state.sessionId);
+        };
+        const verifyUpdatedFallback = async () => {
+            const readsBeforeLaunch = await inspectReviewer(laterModel);
+            const next = await launch({ role: "reviewer" }, "after foreground switch");
+            assert.equal(next.reads, readsBeforeLaunch + 1);
+            assert.equal((await verifyChild(logFor(next), "next", later, "medium")).model, laterModel);
+            t.diagnostic(`${backend}: same-session switch ${model} → ${laterModel}, inspection and actual fallback response agree at medium`);
+            return next.reads;
         };
         const fallback = await launch({ role: "reviewer" }, `${backend} fallback`, backend === "direct" ? undefined : "inspect");
         const runs = dirname(dirname(logFor(fallback)));
@@ -237,8 +255,7 @@ export default function (pi) {
                 jobs: [{ prompt: "shared reviewer batch" }, { prompt: "named reviewer batch", agent: "agent.second" }] });
             assert.equal((await paused).reads, readBaseline.reads + 1);
             const peerRun = peer.send({ tool: "subagent_spawn", params: { ...launchOptions, role: "reviewer", prompt: "overlapping peer" } });
-            const switched = await foreground.send({ action: "switch", params: { current: ["next", later], remove: "litellm" } });
-            assert.equal(switched.error, undefined, switched.error);
+            await switchForeground();
             await foreground.send({ action: "resume" });
             const [old, other] = await Promise.all([batch, peerRun]);
             assert.equal(old.error, undefined, old.error);
@@ -261,12 +278,10 @@ export default function (pi) {
                 }
             }
             await checkBatch(old, [{ provider: "litellm", id: primary, catalog: "role.reviewer" }, { provider: "litellm", id: primary, catalog: "agent.second" }]);
-            const next = await launch({ role: "reviewer" }, "after foreground switch");
-            assert.equal(next.reads, old.reads + 1);
-            assert.equal((await verifyChild(logFor(next), "next", later, "medium")).model, `next/${later}`);
+            const updatedReads = await verifyUpdatedFallback();
             const mixed = await call("subagent_spawn_batch", { shared: launchOptions,
                 jobs: [{ prompt: "mixed role", role: "reviewer" }, { prompt: "mixed no selector", model }] });
-            assert.equal(mixed.reads, next.reads + 1);
+            assert.equal(mixed.reads, updatedReads + 1);
             await checkBatch(mixed, [{ provider: "next", id: later, catalog: "role.reviewer" }, { provider: "litellm", id: primary }]);
             t.diagnostic("embedded: one pre-wait read for shared role and named override, next launch refreshed, role-free mixed job and overlapping peer preserved their choices");
             const measurements = [];
@@ -283,6 +298,9 @@ export default function (pi) {
             const oneLaunch = { reads: 1, notifications: 0, unrelatedDeliveries: 0, starts: 1, modelCalls: 1 };
             assert.deepEqual(measurements, [oneLaunch, oneLaunch]);
             t.diagnostic(`embedded: with 1 and 16 unrelated subscriptions ${JSON.stringify(measurements)}`);
+        } else {
+            await switchForeground();
+            await verifyUpdatedFallback();
         }
         passed = true;
     } catch (error) {

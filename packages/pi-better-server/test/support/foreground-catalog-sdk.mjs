@@ -96,7 +96,8 @@ process.on("message", async ({ id, tool, params, action, grant }) => {
             syncBuiltinESMExports();
         }
         const result = tool && await runner.getToolDefinition(tool).execute(`fixture-${id}`, params, undefined, undefined, context());
-        process.send({ id, result, reads, notifications: notes.length, deliveries, modelView });
+        process.send({ id, result, reads, notifications: notes.length, deliveries, modelView,
+            ...(action === "switch" && { sessionId: session.sessionManager.getSessionId() }) });
     } catch (error) { process.send({ id, error: error.stack ?? String(error), reads }); }
     finally {
         if (grant) { fs.renameSync = rename; syncBuiltinESMExports(); }
