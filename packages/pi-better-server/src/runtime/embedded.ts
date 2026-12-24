@@ -342,7 +342,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     observation?.register(subagents.inspectionSource(() => observationCoverage("subagents", instance)));
   }
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", BACKGROUND_LIST_PROJECTION_CAPABILITY) : capabilities;
-  if (subagents) localCapabilities.push("runtime-shared-subagent-v1");
+  if (subagents) localCapabilities.push("runtime-shared-subagent-v1", "runtime-subagent-foreground-model-view-v1");
   if (subagents && ordinarySubagents) localCapabilities.push("runtime-shared-subagent-tools-v1");
   const clients = new Set<ReturnType<typeof createLocalWorkClient>>();
   const coordination = shared && lease.store.coordinationStatus();
