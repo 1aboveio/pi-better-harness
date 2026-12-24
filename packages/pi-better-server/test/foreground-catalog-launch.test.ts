@@ -3,8 +3,9 @@ import { fork } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { waitFor } from "./helpers.ts";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
 
@@ -107,7 +108,14 @@ export default function (pi) {
         providerExtensions: { xai: "npm:pi-xai-oauth", next: "npm:pi-foreground-later", router: "npm:pi-foreground-router" },
     } } }));
     writeFileSync(join(agentDir, "agents", "agents", "second.md"), "---\nschema: pi-agent/v1\nkind: agent\nid: agent.second\nname: Second reviewer\nroleId: role.reviewer\n---\nReview the fixture.\n");
-    const env = { PATH: process.env.PATH, HOME: root, TMPDIR: root, PI_CODING_AGENT_DIR: agentDir,
+    let path = process.env.PATH;
+    if (backend === "direct" && process.platform !== "win32") {
+        // This also selects the alternate SDK's npm bin in the copied CI compatibility fixture.
+        const sdkBin = fileURLToPath(new URL("../../../.bin/", import.meta.resolve("@earendil-works/pi-coding-agent")));
+        assert.ok(existsSync(join(sdkBin, "pi")), `Missing installed Pi CLI in ${sdkBin}`);
+        path = [sdkBin, dirname(process.execPath), path].filter(Boolean).join(delimiter);
+    }
+    const env = { PATH: path, HOME: root, TMPDIR: root, PI_CODING_AGENT_DIR: agentDir,
         PI_SERVER_DIR: serverDir, PI_OFFLINE: "1", CATALOG_WORKSPACE: cwd, CATALOG_BACKEND: backend,
         CATALOG_EXTENSIONS: JSON.stringify(extensions), CATALOG_CURRENT: JSON.stringify(["litellm", primary]),
         ...(process.env.PI_TEST_PRIVATE_RUNTIME_NODE && { PI_TEST_PRIVATE_RUNTIME_NODE: process.env.PI_TEST_PRIVATE_RUNTIME_NODE }) };
