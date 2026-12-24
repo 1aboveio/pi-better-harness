@@ -156,9 +156,12 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const screen = render();
     for (const label of [/todo.*0\/1 complete/, /goal active/, /Worker/, /Build/]) assert.match(screen, label);
     const workerLine = () => render().split("\n").find(line => line.includes("Worker"));
+    const assertWorkerModel = line => {
+        assert.equal(line.match(/gpt-6\.2-sol/g)?.length, 1, line);
+        assert.equal(line.match(/\bxhigh\b/g)?.length, 1, line);
+    };
     const initial = workerLine();
-    assert.equal(initial.match(/gpt-6\.2-sol/g)?.length, 1, initial);
-    assert.match(initial, /xhigh/);
+    assertWorkerModel(initial);
     assert.doesNotMatch(initial, /\d+ tok/);
     const log = direct ? owner.run(() => logPathFor(id)) : daemon ? logPathFor(id) : join(dir, "output.log");
     const appendUsage = async (toolName, total) => {
@@ -172,7 +175,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
             await delay(20);
         }
         const line = workerLine();
-        assert.equal(line.match(/gpt-6\.2-sol/g)?.length, 1, line);
+        assertWorkerModel(line);
         assert.ok(line.includes(toolName) && line.includes(`${total} tok`), line);
     };
     await appendUsage("read", 42);
