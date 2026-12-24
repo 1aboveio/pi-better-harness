@@ -40,16 +40,21 @@ export function newCatalogLaunch(tool, params) {
 }
 export function captureForegroundModels(ctx) {
     try {
-        const current = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null;
-        const available = ctx.modelRegistry.getAvailable().map(model => {
-            const thinkingLevelMap = {};
-            for (const level of THINKING_LEVELS) {
-                const value = model.thinkingLevelMap?.[level];
-                if (value === null || typeof value === "string")
-                    thinkingLevelMap[level] = value;
-            }
+        const selected = ctx.model;
+        let current = null;
+        if (selected != null) {
+            const { provider, id } = selected;
+            if (!modelProvider(provider) || !modelId(id))
+                throw new Error("Invalid current model identity");
+            current = `${provider}/${id}`;
+        }
+        const listed = ctx.modelRegistry.getAvailable();
+        if (!Array.isArray(listed))
+            throw new Error("Invalid available model list");
+        const available = listed.map(model => {
+            const thinkingLevelMap = snapshotThinkingLevelMap(model.thinkingLevelMap);
             return { provider: model.provider, id: model.id, reasoning: model.reasoning, virtual: model.api === "pi-virtual",
-                ...(model.thinkingLevelMap && { thinkingLevelMap }) };
+                ...(thinkingLevelMap !== undefined && { thinkingLevelMap }) };
         });
         return readForegroundModels({ current, available });
     }
@@ -58,22 +63,61 @@ export function captureForegroundModels(ctx) {
     }
 }
 function recordWithKeys(value, keys) {
-    return !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
+    return !!value && typeof value === "object" && Object.prototype.toString.call(value) === "[object Object]"
+        && Object.keys(value).every(key => keys.includes(key));
+}
+function modelId(value) {
+    return typeof value === "string" && value.trim() !== "";
+}
+function modelProvider(value) {
+    return modelId(value) && !value.includes("/");
+}
+function qualifiedModel(value) {
+    if (typeof value !== "string")
+        return false;
+    const separator = value.indexOf("/");
+    return separator > 0 && modelProvider(value.slice(0, separator)) && modelId(value.slice(separator + 1));
+}
+function effortValue(value) {
+    return value === null || typeof value === "string";
+}
+function snapshotThinkingLevelMap(value) {
+    if (value === undefined)
+        return undefined;
+    if (!recordWithKeys(value, THINKING_LEVELS))
+        throw new Error("Invalid thinking level map");
+    const snapshot = {};
+    for (const level of THINKING_LEVELS) {
+        const mapped = value[level];
+        if (mapped === undefined)
+            continue;
+        if (!effortValue(mapped))
+            throw new Error("Invalid thinking level mapping");
+        snapshot[level] = mapped;
+    }
+    return snapshot;
 }
 function modelRow(value) {
     return recordWithKeys(value, ["provider", "id", "reasoning", "virtual", "thinkingLevelMap"])
-        && typeof value.provider === "string" && value.provider.trim() !== "" && !value.provider.includes("/")
-        && typeof value.id === "string" && value.id.trim() !== ""
+        && modelProvider(value.provider) && modelId(value.id)
         && typeof value.reasoning === "boolean" && typeof value.virtual === "boolean"
         && (value.thinkingLevelMap === undefined || (recordWithKeys(value.thinkingLevelMap, THINKING_LEVELS)
-            && Object.values(value.thinkingLevelMap).every(level => level === null || typeof level === "string")));
+            && Object.values(value.thinkingLevelMap).every(effortValue)));
+}
+function modelRows(value) {
+    if (!Array.isArray(value))
+        return false;
+    for (const row of value)
+        if (!modelRow(row))
+            return false;
+    return true;
 }
 export function readForegroundModels(value) {
     if (value === undefined)
         throw new Error("Missing foreground model view for this catalog launch. Update or restart the foreground Pi and runtime together. No child was started.");
     if (!recordWithKeys(value, ["current", "available"])
-        || !(value.current === null || (typeof value.current === "string" && /^[^/]+\/.+$/s.test(value.current)))
-        || !Array.isArray(value.available) || !value.available.every(modelRow)) {
+        || !(value.current === null || qualifiedModel(value.current))
+        || !modelRows(value.available)) {
         throw new Error("Invalid foreground model view for this catalog launch. Update or restart the foreground Pi and runtime together. No child was started.");
     }
     return { current: value.current, available: value.available };
