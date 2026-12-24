@@ -27,6 +27,24 @@ test("an ordinary package edit selects only the workspace lane", () => {
   assert.deepEqual(selected(["packages/pi-better-read-aloud/src/index.ts"]), ["workspace"]);
 });
 
+test("Navigator sources, hosts, and providers each select workspace CI", () => {
+  for (const path of [
+    "packages/navigator/index.ts",
+    "packages/navigator/panels.ts",
+    "packages/harness-settings/runtime-profile.ts",
+    "packages/pi-better-server/src/runtime/embedded.ts",
+    "packages/pi-better-server/src/runtime/work-client.mjs",
+    "packages/pi-better-subagents/direct-owner.ts",
+    "packages/pi-better-subagents/index.ts",
+    "packages/pi-better-subagents/navigator-logs.ts",
+    "packages/pi-better-subagents/work-observation.ts",
+    "packages/pi-better-background-tasks/src/navigator-provider.ts",
+    "packages/pi-better-goal/src/index.ts",
+    "packages/pi-better-harness/extensions/task-context/index.ts",
+    "packages/pi-better-harness/test/navigator-hosts.test.mjs",
+  ]) assert.equal(selectAreas([path]).workspace, true, path);
+});
+
 test("a sandbox edit exercises sandbox and installed Windows policy checks", () => {
   assert.deepEqual(selected(["packages/pi-better-sandbox/src/index.ts"]).sort(), [
     "resources",

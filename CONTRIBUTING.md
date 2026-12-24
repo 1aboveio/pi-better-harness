@@ -12,6 +12,20 @@ Change the homepage when a first-time reader would otherwise see an inaccurate d
 
 The maintainers of the referenced packages own their [workflow guides](docs/guides/). Update the relevant guide when a tool, setting, or default changes. Rerun the example and check the links before review. Update the [tool index](llms.txt) and [comparison links](docs/native-pi-comparison.md) when moving or adding a guide.
 
+## Host compatibility
+
+When changing a shared feature or a host adapter, run the same regression scenario through Embedded, Direct and Managed in PR CI. Exercise each provider and assert the user-visible result at startup and after a live update. For intentional capability differences, document the distinction in [the runtime support table](docs/runtime-startup-profile.md#server-consumers) and test the expected refusal or fallback. A silent skip leaves that mode unverified.
+
+Keep the tests in the owning suite and verify that [CI selection](scripts/ci-changed-areas.mjs) covers changes to each provider and its shared sources independently. For subscriptions, check session and branch isolation, cleanup and the [cost of unrelated sessions](docs/adr/0032-runtime-performance-design.md).
+
+For example, [Navigator host tests](packages/pi-better-harness/test/navigator-hosts.test.mjs) check that the worker shows its model once before usage arrives and updates its tool and token count as the log grows. Edit the shared renderer in `packages/navigator` and regenerate its package copies with `npm run sync:shared-log-utils`.
+
+The [required `ci` check](.github/workflows/ci.yml) includes these tests through `workspace-ci (workspaces-3)` and the Harness test suite. After `npm ci`, run the focused test from the repository root.
+
+```sh
+node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-harness/test/navigator-hosts.test.mjs
+```
+
 ## Windows compatibility
 
 Include a regression test with each Windows bug fix. Prefer a portable package test. When the failure depends on how Windows starts processes or handles paths and files, run the test on the native `windows-verify` job in [.github/workflows/ci.yml](.github/workflows/ci.yml).
