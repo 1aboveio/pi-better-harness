@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import "../../pi-better-subagents/tests/isolate-registry.mjs";
 
-for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for both work providers while showing Todo and Goal`, async t => {
+for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates worker usage and waits for both work providers while showing Todo and Goal`, async t => {
     const cwd = join(process.env.PI_SUBAGENTS_TEST_ISOLATED_TMPDIR, mode);
     process.env.PI_CODING_AGENT_DIR = cwd;
     mkdirSync(cwd, { recursive: true });
@@ -31,8 +31,8 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for bo
     const callbackOrigin = { cwd, sessionId, branchId };
     const dir = join(cwd, "subagents/runs", id);
     mkdirSync(dir, { recursive: true });
-    const worker = { id, sessionId: id, name: "Worker", status: "running", spawnPid: process.pid,
-        pid: process.pid, startedAt: Date.now(), callbackOrigin, cwd };
+    const worker = { id, sessionId: id, name: "Worker", model: "openai/gpt-6.2-sol", effort: "xhigh", status: "running", spawnPid: process.pid,
+        pid: process.pid, startedAt: Date.now(), callback: false, callbackOrigin, cwd };
     if (mode === "embedded") writeFileSync(join(dir, "meta.json"), JSON.stringify(worker));
     let recipient, stop;
     const listeners = new Set();
@@ -106,7 +106,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for bo
         finally { await stopDaemon?.(); }
     });
     await emit("session_start");
-    const { writeMeta } = await import("../../pi-better-subagents/registry.ts");
+    const { writeMeta, logPathFor } = await import("../../pi-better-subagents/registry.ts");
     let owner;
     const execute = (name, params) => tools.get(name).execute(name, params, new AbortController().signal, undefined, ctx);
     if (direct) {
@@ -155,6 +155,31 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} waits for bo
     await waitForCount(2);
     const screen = render();
     for (const label of [/todo.*0\/1 complete/, /goal active/, /Worker/, /Build/]) assert.match(screen, label);
+    const workerLine = () => render().split("\n").find(line => line.includes("Worker"));
+    const assertWorkerModel = line => {
+        assert.equal(line.match(/gpt-6\.2-sol/g)?.length, 1, line);
+        assert.equal(line.match(/\bxhigh\b/g)?.length, 1, line);
+    };
+    const initial = workerLine();
+    assertWorkerModel(initial);
+    assert.doesNotMatch(initial, /\d+ tok/);
+    const log = direct ? owner.run(() => logPathFor(id)) : daemon ? logPathFor(id) : join(dir, "output.log");
+    const appendUsage = async (toolName, total) => {
+        appendFileSync(log, [
+            { type: "tool_execution_start", toolName },
+            { type: "message_end", message: { role: "assistant", content: [], usage: { input: 40, output: 2 } } },
+        ].map(event => JSON.stringify(event) + "\n").join(""));
+        const until = performance.now() + 10000;
+        while (performance.now() < until && !workerLine()?.includes(`${total} tok`)) {
+            if (!daemon) t.mock.timers.tick(200);
+            await delay(20);
+        }
+        const line = workerLine();
+        assertWorkerModel(line);
+        assert.ok(line.includes(toolName) && line.includes(`${total} tok`), line);
+    };
+    await appendUsage("read", 42);
+    await appendUsage("bash", 84);
     const provider = globalThis[Symbol.for("pi-better-harness.navigator.state")].providers.get("subagents");
     if (!daemon) assert.equal(provider.detail(id, Date.now()).title, "Worker");
     if (mode === "embedded") {

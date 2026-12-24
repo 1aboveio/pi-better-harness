@@ -1325,7 +1325,7 @@ function rowSummary(row) {
             parts.push(singleLine(row.tool));
         if (row.tokens)
             parts.push(singleLine(row.tokens));
-        else if (row.primary)
+        else if (!row.model && !row.tool && row.primary)
             parts.push(singleLine(row.primary));
         if (parts.length)
             return parts.join(" · ");

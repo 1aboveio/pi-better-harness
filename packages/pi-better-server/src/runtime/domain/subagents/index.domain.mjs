@@ -28,6 +28,7 @@ import { initializeNavigatorPanels } from "./shared-navigator-panels.domain.mjs"
 import { workObservation, onWorkObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, configureDirectObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.domain.mjs";
 import { withAssignmentObservations } from "./assignment-projection.mjs";
 import { formatNavigatorHealthFacts } from "./health-surface.mjs";
+import { localNavigatorLogs } from "./navigator-logs.domain.mjs";
 import { matchesKey, Key, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { disposeBackgroundWorkNavigator, ensureBackgroundWorkNavigator, isNavigatorUiAvailable, refreshBackgroundWorkNavigator, refreshNavigatorScope, registerBackgroundWorkProvider, observeNavigatorLaunch, renderRegisteredWorkDetail, } from "./shared-navigator.domain.mjs";
@@ -1406,6 +1407,11 @@ function statusTone(status) {
     }
 }
 let navigatorScope;
+let navigatorLogs;
+const localLogPath = Symbol("navigator-log");
+function localWorkRow(meta) {
+    return { meta, assignment: projectAssignment(meta, meta.status), [localLogPath]: logPathFor(meta.id) };
+}
 function subagentWorkRows(now) {
     const snapshot = workObservation();
     const sourceRows = snapshot?.rows ?? [];
@@ -1415,16 +1421,23 @@ function subagentWorkRows(now) {
             if (!undismissed.has(id))
                 pendingNavigatorDismissals.delete(id);
     }
-    const rows = sourceRows.filter((row) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt
-        && (!row.meta.callbackOrigin?.branchId || !navigatorScope || navigatorScope.includesBranch(row.meta.callbackOrigin.branchId))).map((row) => {
+    const visible = sourceRows.filter((row) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt
+        && (!row.meta.callbackOrigin?.branchId || !navigatorScope || navigatorScope.includesBranch(row.meta.callbackOrigin.branchId)));
+    const paths = new Map();
+    for (const row of visible)
+        if (row[localLogPath])
+            paths.set(row.meta.id, row[localLogPath]);
+    navigatorLogs?.sync(paths);
+    const rows = visible.map((row) => {
         const meta = row.meta;
+        const display = row.display ?? navigatorLogs?.display(meta.id);
         const health = row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? meta.status : row.assignment.processStatus, now, startedAt: meta.startedAt }) : undefined;
         const terminal = !["running", "waiting"].includes(row.assignment.state);
         return { providerId: "subagents", id: meta.id, agentId: meta.sessionId ?? meta.id, name: meta.name || meta.id,
             model: shortModel(meta.model), effort: meta.effort, status: row.assignment.state,
-            tool: row.display?.tool, tokens: row.display?.spend,
+            tool: display?.tool, tokens: display?.spend,
             statusTone: statusTone(row.assignment.state), kind: "subagent", elapsed: fmtElapsed((meta.endedAt ?? now) - meta.startedAt),
-            primary: [shortModel(meta.model), meta.effort, row.display?.tool, row.display?.spend].filter(Boolean).join(" ") || "subagent run", facts: formatNavigatorHealthFacts(health), sortStartedAt: meta.startedAt,
+            primary: [shortModel(meta.model), meta.effort, display?.tool, display?.spend].filter(Boolean).join(" ") || "subagent run", facts: formatNavigatorHealthFacts(health), sortStartedAt: meta.startedAt,
             expiresAt: terminal && typeof meta.endedAt === "number" ? meta.endedAt + TERMINAL_NAVIGATOR_RETENTION_MS : undefined };
     });
     if (workObservationStarted() && snapshot?.status !== "ready")
@@ -1684,6 +1697,8 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
         },
         onVisibleChanged(notify, scope) {
             navigatorScope = scope;
+            const logs = navigatorLogs = localNavigatorLogs(id => notify({ workspace: scope.workspace, sessionId: scope.sessionId,
+                id, revision: `subagent-log:${++metaRevision}`, view: "list" }));
             const offMeta = onMetaChanged(meta => {
                 if (!meta) {
                     notify();
@@ -1695,6 +1710,9 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
             });
             const offObservation = onWorkObservation(notify);
             return () => {
+                logs.dispose();
+                if (navigatorLogs === logs)
+                    navigatorLogs = undefined;
                 if (navigatorScope === scope)
                     navigatorScope = undefined;
                 offMeta();
@@ -2463,7 +2481,7 @@ function installSubagents(pi, managed, generationFd) {
     const captureDirect = (meta) => {
         if (!meta || !directStorage.getStore() || !foreground.runs.has(meta.id))
             return;
-        directRows.set(meta.id, { meta, assignment: projectAssignment(meta, meta.status) });
+        directRows.set(meta.id, localWorkRow(meta));
     };
     let offDirect = profile ? onMetaChanged(captureDirect) : undefined;
     healthPi = pi;
@@ -4450,7 +4468,7 @@ function installSubagents(pi, managed, generationFd) {
                             const meta = sharedSubagentStorage.run(host.root, () => readMeta(id));
                             if (!meta || meta.id !== id || !belongsToOrigin(meta, origin) || meta.callbackOrigin?.branchId !== branchId)
                                 return;
-                            return { meta, assignment: projectAssignment(meta, meta.status) };
+                            return sharedSubagentStorage.run(host.root, () => localWorkRow(meta));
                         }, () => refreshBackgroundWorkNavigator(ctx)),
                         scope: transcript.scope,
                         reconcile: transcript.reconcile,

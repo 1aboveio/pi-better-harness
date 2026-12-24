@@ -1375,7 +1375,7 @@ function rowSummary(row: BackgroundWorkRow): string {
     if (row.model) parts.push(row.effort ? `${singleLine(row.model)} ${singleLine(row.effort)}` : singleLine(row.model));
     if (row.tool) parts.push(singleLine(row.tool));
     if (row.tokens) parts.push(singleLine(row.tokens));
-    else if (row.primary) parts.push(singleLine(row.primary));
+    else if (!row.model && !row.tool && row.primary) parts.push(singleLine(row.primary));
     if (parts.length) return parts.join(" · ");
   }
   const facts = row.facts?.map(singleLine).filter(Boolean).join(" · ");

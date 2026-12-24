@@ -42,6 +42,7 @@ import { initializeNavigatorPanels } from "./shared-navigator-panels.ts";
 import { workObservation, onWorkObservation, workObservationStarted, workObservationFailure, hasWorkObservationContext, configureWorkObservation, configureDirectObservation, embeddedWorkObservation, warmWorkRuntime, activateWorkObservation, stopWorkObservation, observedAssignment, observedList, requestWorkDetail, observeWorkDetail, TERMINAL_NAVIGATOR_RETENTION_MS } from "./work-observation.ts";
 import { withAssignmentObservations } from "./assignment-projection.mjs";
 import { formatNavigatorHealthFacts } from "./health-surface.mjs";
+import { localNavigatorLogs } from "./navigator-logs.ts";
 import { matchesKey, Key, truncateToWidth, type AutocompleteItem } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
@@ -1764,6 +1765,12 @@ function statusTone(status: string): BackgroundWorkRow["statusTone"] {
 }
 
 let navigatorScope: NavigatorScope | undefined;
+let navigatorLogs: ReturnType<typeof localNavigatorLogs> | undefined;
+// Only a verified local owner can supply a path, never a wire snapshot or meta.logPath.
+const localLogPath = Symbol("navigator-log");
+function localWorkRow(meta: RunMeta) {
+    return { meta, assignment: projectAssignment(meta, meta.status), [localLogPath]: logPathFor(meta.id) };
+}
 function subagentWorkRows(now: number): BackgroundWorkRow[] {
     const snapshot = workObservation();
     const sourceRows = snapshot?.rows ?? [];
@@ -1772,16 +1779,21 @@ function subagentWorkRows(now: number): BackgroundWorkRow[] {
         const undismissed = new Set(sourceRows.filter((row: any) => !row.meta.dismissedAt).map((row: any) => row.meta.id));
         for (const id of pendingNavigatorDismissals) if (!undismissed.has(id)) pendingNavigatorDismissals.delete(id);
     }
-    const rows: BackgroundWorkRow[] = sourceRows.filter((row: any) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt
-        && (!row.meta.callbackOrigin?.branchId || !navigatorScope || navigatorScope.includesBranch(row.meta.callbackOrigin.branchId))).map((row: any) => {
+    const visible = sourceRows.filter((row: any) => !pendingNavigatorDismissals.has(row.meta.id) && !row.meta.dismissedAt
+        && (!row.meta.callbackOrigin?.branchId || !navigatorScope || navigatorScope.includesBranch(row.meta.callbackOrigin.branchId)));
+    const paths = new Map<string, string>();
+    for (const row of visible) if (row[localLogPath]) paths.set(row.meta.id, row[localLogPath]);
+    navigatorLogs?.sync(paths);
+    const rows: BackgroundWorkRow[] = visible.map((row: any) => {
         const meta = row.meta;
+        const display = row.display ?? navigatorLogs?.display(meta.id);
         const health = row.health ? observeRunHealth({ ...row.health, status: row.assignment.processStatus === "exited" ? meta.status : row.assignment.processStatus, now, startedAt: meta.startedAt }) : undefined;
         const terminal = !["running", "waiting"].includes(row.assignment.state);
         return { providerId: "subagents", id: meta.id, agentId: meta.sessionId ?? meta.id, name: meta.name || meta.id,
             model: shortModel(meta.model), effort: meta.effort, status: row.assignment.state,
-            tool: row.display?.tool, tokens: row.display?.spend,
+            tool: display?.tool, tokens: display?.spend,
             statusTone: statusTone(row.assignment.state), kind: "subagent", elapsed: fmtElapsed((meta.endedAt ?? now) - meta.startedAt),
-            primary: [shortModel(meta.model), meta.effort, row.display?.tool, row.display?.spend].filter(Boolean).join(" ") || "subagent run", facts: formatNavigatorHealthFacts(health), sortStartedAt: meta.startedAt,
+            primary: [shortModel(meta.model), meta.effort, display?.tool, display?.spend].filter(Boolean).join(" ") || "subagent run", facts: formatNavigatorHealthFacts(health), sortStartedAt: meta.startedAt,
             expiresAt: terminal && typeof meta.endedAt === "number" ? meta.endedAt + TERMINAL_NAVIGATOR_RETENTION_MS : undefined };
     });
     if (workObservationStarted() && snapshot?.status !== "ready") rows.unshift({ providerId: "subagents", id: "runtime-observation", name: "Status sync",
@@ -2049,6 +2061,8 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
         },
         onVisibleChanged(notify, scope) {
             navigatorScope = scope;
+            const logs = navigatorLogs = localNavigatorLogs(id => notify({ workspace: scope.workspace, sessionId: scope.sessionId,
+                id, revision: `subagent-log:${++metaRevision}`, view: "list" }));
             const offMeta = onMetaChanged(meta => {
                 if (!meta) { notify(); return; }
                 const origin = meta.callbackOrigin;
@@ -2057,6 +2071,8 @@ function ensureSubagentProvider(onOpen = () => { void activateWorkObservation();
             });
             const offObservation = onWorkObservation(notify);
             return () => {
+                logs.dispose();
+                if (navigatorLogs === logs) navigatorLogs = undefined;
                 if (navigatorScope === scope) navigatorScope = undefined;
                 offMeta();
                 offObservation();
@@ -2906,10 +2922,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     });
     // Direct writes are synchronous, but later readers run outside the launch's
     // private storage context. Publish before the Navigator and Goal listeners.
-    const directRows = new Map<string, { meta: RunMeta; assignment: ReturnType<typeof projectAssignment> }>();
+    const directRows = new Map<string, ReturnType<typeof localWorkRow>>();
     const captureDirect = (meta?: RunMeta) => {
         if (!meta || !directStorage.getStore() || !foreground.runs.has(meta.id)) return;
-        directRows.set(meta.id, { meta, assignment: projectAssignment(meta, meta.status) });
+        directRows.set(meta.id, localWorkRow(meta));
     };
     let offDirect = profile ? onMetaChanged(captureDirect) : undefined;
     // Capture for the health ticker (module-level); needed for orphaned/lost
@@ -5212,7 +5228,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                             if (!/^sa_[a-z0-9]+_[a-z0-9]+$/i.test(id)) return;
                             const meta = sharedSubagentStorage.run(host.root, () => readMeta(id));
                             if (!meta || meta.id !== id || !belongsToOrigin(meta, origin) || meta.callbackOrigin?.branchId !== branchId) return;
-                            return { meta, assignment: projectAssignment(meta, meta.status) };
+                            return sharedSubagentStorage.run(host.root, () => localWorkRow(meta));
                         }, () => refreshBackgroundWorkNavigator(ctx)),
                         scope: transcript.scope,
                         reconcile: transcript.reconcile,

@@ -136,6 +136,19 @@ test("the seven-way plan includes every subagent file once and reserves lane 6 f
   assert.deepEqual(lanes[5], []);
 });
 
+test("the seven-way runner invokes the Harness test script exactly once", (t) => {
+  const root = fixture(t);
+  workspace(root, "pi-better-server", {});
+  workspace(root, "pi-better-harness", { scripts: { test: "node -e \"console.log('ran:harness')\"" } });
+  const runs = [];
+  for (let shard = 1; shard <= 7; shard++) {
+    const result = run(root, ["--shard", `${shard}/7`]);
+    assert.equal(result.status, 0, result.stderr);
+    runs.push(...result.stdout.split(/\r?\n/).filter(line => line === "ran:harness"));
+  }
+  assert.deepEqual(runs, ["ran:harness"]);
+});
+
 test("the seven-way runner keeps pinned compatibility on lane 6 and propagates native shard failure", (t) => {
   const root = fixture(t);
   workspace(root, "pi-better-server", {});
