@@ -6,6 +6,24 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.85.0] - 2026-12-24
+
+- Work Navigator shows each worker's model and reasoning effort once. Tool names and token usage update as workers run in Embedded, Direct and Managed modes.
+- When Session recap is enabled, press Tab to accept a suggested follow-up in the empty editor. You can edit it before sending or type your own message to dismiss it.
+- Workers launched by role or name now select from the same available models shown in the foreground session.
+
+## [pi-better-server@0.21.0] - 2026-12-24
+
+- Support foreground model resolution for role and named agent launches in Managed and Embedded hosts.
+
+## [pi-better-subagents@0.50.0] - 2026-12-24
+
+- Resolve role and named agent models against the foreground session's available models. Restore live tool and usage updates for local workers in Work Navigator. Use Server 0.21.0.
+
+## [pi-better-background-tasks@0.27.5] - 2026-12-24
+
+- Show a worker's model once in the shared Work Navigator while token usage is unavailable. Use Server 0.21.0.
+
 ## [pi-better-harness@0.84.0] - 2026-12-22
 
 - Goals now wait when there is no actionable next step. A verified human handoff pauses the workflow, and duplicate results no longer restart it. Use `/goal resume` to recheck work or continue a standalone Goal.
