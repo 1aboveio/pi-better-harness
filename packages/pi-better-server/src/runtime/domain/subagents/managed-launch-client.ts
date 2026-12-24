@@ -14,6 +14,7 @@ import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.ts";
 import { canonicalJson } from "./operation-bridge-types.ts";
 import { activeChildProviders } from "./config.ts";
 import { captureLaunchContext } from "./launch-context.ts";
+import { CATALOG_MODEL_GRANT_VERSION, LAUNCH_GRANT_MAX_BYTES, type ForegroundModelView } from "./foreground-model-view.ts";
 import type { RuntimeFailure } from "./shared-runtime-mode.ts";
 import { verifyManagedFallbackState as verifyFallbackState } from "./shared-runtime-fallback-state.ts";
 import { verifyRuntimeOwner, type EmbeddedHost, type RuntimeOwner } from "./shared-runtime-profile.ts";
@@ -24,7 +25,7 @@ export function verifyManagedFallbackState() {
 }
 
 /** The fixed Pi host issues execution grants. Catalog registration grants no execution. */
-export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, signal?: AbortSignal, expected?: RuntimeOwner, embedded?: Pick<EmbeddedHost, "root" | "connect">, ordinary = false) {
+export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, signal?: AbortSignal, expected?: RuntimeOwner, embedded?: Pick<EmbeddedHost, "root" | "connect">, ordinary = false, foregroundModelView?: ForegroundModelView) {
     signal?.throwIfAborted();
     ctx = captureLaunchContext(ctx);
     mkdirSync(getAgentDir(), { recursive: true });
@@ -59,6 +60,9 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         const hello = await client.ready;
         if (embedded && !hello.capabilities?.includes(ordinary ? "runtime-shared-subagent-tools-v1" : "runtime-shared-subagent-v1")) throw new Error("Shared Subagent authority is unavailable");
         if (!embedded) verifyRuntimeOwner(expected, serverDir!, hello.instanceId, hello.build?.contentId);
+        if (foregroundModelView && !hello.capabilities?.includes("runtime-subagent-foreground-model-view-v1")) {
+            throw new Error("The runtime cannot use the foreground model view for catalog launches. Update or restart the foreground Pi and runtime together. No child was started.");
+        }
         const catalogAuthority = embedded ? undefined : await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(serverDir!)), signal);
         signal?.throwIfAborted();
         const owner = ownerBindingFromContext(ctx);
@@ -66,13 +70,18 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         // Only branch-local settings travel to the mechanical host, never the transcript.
         const branch = ctx.sessionManager.getBranch();
         const settings = branch.filter(entry => entry.type === "custom" && entry.customType.startsWith("pi-better-subagents-"));
-        const payload = { version: 1, id, secretHash: createHash("sha256").update(secret).digest("hex"), instanceId: hello.instanceId,
+        const payload = { version: foregroundModelView ? CATALOG_MODEL_GRANT_VERSION : 1, id, secretHash: createHash("sha256").update(secret).digest("hex"), instanceId: hello.instanceId,
             owner, pid: process.pid, start: processStartToken(process.pid), projectTrusted: ctx.isProjectTrusted(),
             background: { available: !embedded && (getWorkerOperationService(pi)?.assignmentContinuation === 1 || nativeBackgroundCapability(pi)), tools: [...resolveProductionSchemas(pi, DEFAULT_WORKER_BRIDGE_TOOLS).schemas.keys()] },
             activeProviders: activeChildProviders(pi), permissions: currentSandboxPermissions(pi) ?? {}, settings, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-            catalogAuthority, key, tool, params, ...(embedded && { branchIds: branch.map(entry => entry.id), ...(ordinary && { ordinary }) }) };
+            catalogAuthority, key, tool, params, foregroundModelView,
+            ...(embedded && { branchIds: branch.map(entry => entry.id), ...(ordinary && { ordinary }) }) };
+        const serialized = JSON.stringify(payload);
+        if (Buffer.byteLength(serialized) > LAUNCH_GRANT_MAX_BYTES) {
+            throw new Error("The subagent launch grant exceeds the 1 MiB limit. Reduce the launch input or foreground model catalog and try again. No child was started.");
+        }
         const staging = `${path}.tmp`;
-        writeFileSync(staging, JSON.stringify(payload), { flag: "wx", mode: 0o600 });
+        writeFileSync(staging, serialized, { flag: "wx", mode: 0o600 });
         renameSync(staging, path);
         let checking = false;
         unsubscribe = pi.events.on(SANDBOX_POLICY_CHANNEL, () => {

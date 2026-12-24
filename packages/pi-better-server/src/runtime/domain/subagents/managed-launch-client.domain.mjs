@@ -15,12 +15,13 @@ import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.domain.mjs";
 import { canonicalJson } from "./operation-bridge-types.domain.mjs";
 import { activeChildProviders } from "./config.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
+import { CATALOG_MODEL_GRANT_VERSION, LAUNCH_GRANT_MAX_BYTES } from "./foreground-model-view.domain.mjs";
 import { verifyManagedFallbackState as verifyFallbackState } from "./shared-runtime-fallback-state.domain.mjs";
 import { verifyRuntimeOwner } from "./shared-runtime-profile.domain.mjs";
 export function verifyManagedFallbackState() {
     return verifyFallbackState(getAgentDir(), new URL("./runtime-client/src/runtime/", import.meta.url));
 }
-export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, expected, embedded, ordinary = false) {
+export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, expected, embedded, ordinary = false, foregroundModelView) {
     signal?.throwIfAborted();
     ctx = captureLaunchContext(ctx);
     mkdirSync(getAgentDir(), { recursive: true });
@@ -63,6 +64,9 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
             throw new Error("Shared Subagent authority is unavailable");
         if (!embedded)
             verifyRuntimeOwner(expected, serverDir, hello.instanceId, hello.build?.contentId);
+        if (foregroundModelView && !hello.capabilities?.includes("runtime-subagent-foreground-model-view-v1")) {
+            throw new Error("The runtime cannot use the foreground model view for catalog launches. Update or restart the foreground Pi and runtime together. No child was started.");
+        }
         const catalogAuthority = embedded ? undefined : await waitForCatalogSetup(catalogHostAuthority(root, ctx.cwd, socketPathFor(serverDir)), signal);
         signal?.throwIfAborted();
         const owner = ownerBindingFromContext(ctx);
@@ -70,13 +74,18 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
             throw new Error("Launch requires a registered parent session");
         const branch = ctx.sessionManager.getBranch();
         const settings = branch.filter(entry => entry.type === "custom" && entry.customType.startsWith("pi-better-subagents-"));
-        const payload = { version: 1, id, secretHash: createHash("sha256").update(secret).digest("hex"), instanceId: hello.instanceId,
+        const payload = { version: foregroundModelView ? CATALOG_MODEL_GRANT_VERSION : 1, id, secretHash: createHash("sha256").update(secret).digest("hex"), instanceId: hello.instanceId,
             owner, pid: process.pid, start: processStartToken(process.pid), projectTrusted: ctx.isProjectTrusted(),
             background: { available: !embedded && (getWorkerOperationService(pi)?.assignmentContinuation === 1 || nativeBackgroundCapability(pi)), tools: [...resolveProductionSchemas(pi, DEFAULT_WORKER_BRIDGE_TOOLS).schemas.keys()] },
             activeProviders: activeChildProviders(pi), permissions: currentSandboxPermissions(pi) ?? {}, settings, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-            catalogAuthority, key, tool, params, ...(embedded && { branchIds: branch.map(entry => entry.id), ...(ordinary && { ordinary }) }) };
+            catalogAuthority, key, tool, params, foregroundModelView,
+            ...(embedded && { branchIds: branch.map(entry => entry.id), ...(ordinary && { ordinary }) }) };
+        const serialized = JSON.stringify(payload);
+        if (Buffer.byteLength(serialized) > LAUNCH_GRANT_MAX_BYTES) {
+            throw new Error("The subagent launch grant exceeds the 1 MiB limit. Reduce the launch input or foreground model catalog and try again. No child was started.");
+        }
         const staging = `${path}.tmp`;
-        writeFileSync(staging, JSON.stringify(payload), { flag: "wx", mode: 0o600 });
+        writeFileSync(staging, serialized, { flag: "wx", mode: 0o600 });
         renameSync(staging, path);
         let checking = false;
         unsubscribe = pi.events.on(SANDBOX_POLICY_CHANNEL, () => {

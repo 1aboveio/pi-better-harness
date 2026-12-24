@@ -23,6 +23,7 @@ import { readConversationLease, releaseUnspawnedConversationLease } from "./cont
 import { Worker } from "node:worker_threads";
 import { processExists } from "./spawn.ts";
 import type { ManagedLaunchPort } from "./managed-launch-port.ts";
+import { CATALOG_MODEL_GRANT_VERSION, LAUNCH_GRANT_MAX_BYTES, newCatalogLaunch, readForegroundModels, withForegroundModels } from "./foreground-model-view.ts";
 import type { SharedSubagentLaunchJournal, SharedSubagentOwner } from "./shared-operation-coordinator/src/shared-subagent-launch.ts";
 import type { LaunchAttempt } from "./shared-operation-coordinator/src/subagent-launch.ts";
 import { sharedSubagentOwnerKey } from "./shared-operation-coordinator/src/shared-subagent-launch.ts";
@@ -360,16 +361,20 @@ export class ManagedSubagentHost {
         const directory = join(this.root, "subagent-launch-admission"), path = join(directory, `${authority.id}.json`);
         const dir = lstatSync(directory), stat = lstatSync(path);
         if (!dir.isDirectory() || !isPrivateRuntimePath(directory, dir)
-            || !stat.isFile() || !isPrivateRuntimePath(path, stat) || stat.size > 1024 * 1024) throw new Error("launch-authority-refused");
+            || !stat.isFile() || !isPrivateRuntimePath(path, stat)) throw new Error("launch-authority-refused");
+        if (stat.size > LAUNCH_GRANT_MAX_BYTES) throw new Error("The subagent launch grant exceeds the 1 MiB limit. Reduce the launch input or foreground model catalog and try again. No child was started.");
         const record = JSON.parse(readFileSync(path, "utf8"));
         const digest = createHash("sha256").update(authority.secret).digest("hex");
-        if (record.version !== 1 || record.instanceId !== this.instance || record.id !== authority.id || typeof record.secretHash !== "string"
+        if (record.instanceId !== this.instance || record.id !== authority.id || typeof record.secretHash !== "string"
             || record.secretHash.length !== digest.length || !timingSafeEqual(Buffer.from(record.secretHash), Buffer.from(digest))
             || !record.owner?.sessionId
             || !Number.isSafeInteger(record.pid)
             || !["subagent_spawn", "subagent_spawn_batch", ...(this.shared ? ["subagent_list", "subagent_result", "subagent_stop"] : []),
                 ...(this.shared?.ordinary ? ["subagent_output"] : [])].includes(record.tool)
             || typeof record.key !== "string" || !record.key) throw new Error("launch-authority-refused");
+        if (record.version !== 1 && record.version !== CATALOG_MODEL_GRANT_VERSION) {
+            throw new Error("Unsupported subagent launch grant version. Update or restart the foreground Pi and runtime together. No child was started.");
+        }
         if (this.shared && (record.pid !== process.pid || typeof record.owner.branchId !== "string" || !record.owner.branchId
             || !Array.isArray(record.branchIds) || !record.branchIds.includes(record.owner.branchId)))
             throw new Error("permission-unavailable: exact Subagent branch and foreground identity required");
@@ -725,7 +730,13 @@ export class ManagedSubagentHost {
             lastProgressAt: Date.now(), executionDeadline: null, nextDeadline: null,
             recovery: 'validate-captured-native-authority-before-admission-no-detached-execution-lease' });
         const result = this.tail.catch(() => undefined).then(async () => {
-            const record = admit();
+            const granted = admit();
+            const { foregroundModelView, ...record } = granted;
+            const needsModelView = !supervisorScope && newCatalogLaunch(record.tool, record.params);
+            if (needsModelView && record.version !== CATALOG_MODEL_GRANT_VERSION && foregroundModelView !== undefined) {
+                throw new Error("Incompatible foreground model view in the subagent launch grant. Update or restart the foreground Pi and runtime together. No child was started.");
+            }
+            const modelView = needsModelView ? readForegroundModels(foregroundModelView) : undefined;
             this.shared?.verify();
             if (this.shared && !record.tool.startsWith("subagent_spawn")) return this.sharedControl(record);
             if (this.shared) {
@@ -759,7 +770,7 @@ export class ManagedSubagentHost {
                 return this.recoveredResult(intent);
             }
             try {
-                this.current = { ...record, ownerKey, authority, supervisorScope, grantDigest: authority ? launchDigest(record) : undefined };
+                this.current = { ...record, ownerKey, authority, supervisorScope, grantDigest: authority ? launchDigest(granted) : undefined };
                 this.acceptedRequestLive = true;
                 await this.initialize();
                 this.api.events.emit("pi-better-sandbox:policy", { state: "enabled", ...record.permissions });
@@ -773,7 +784,8 @@ export class ManagedSubagentHost {
                 }
                 const tool = this.session.extensionRunner.getToolDefinition(record.tool);
                 if (!tool) throw new Error("Fixed subagent adapter unavailable");
-                const response = await tool.execute(record.key, record.params, undefined, undefined, context);
+                const response = await withForegroundModels(context, modelView,
+                    ctx => tool.execute(record.key, record.params, undefined, undefined, ctx));
                 this.journal.finish(ownerKey, record.key, this.epoch, response);
                 return response;
             } catch (error) {

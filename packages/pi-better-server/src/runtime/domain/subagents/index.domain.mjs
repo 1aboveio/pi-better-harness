@@ -5,6 +5,7 @@ import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.domain.mjs";
 import { embeddedRecipientTranscript, savedSubagentReceiptReader } from "./embedded-recipient.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
+import { captureForegroundModels, foregroundModels, newCatalogLaunch, withForegroundModels } from "./foreground-model-view.domain.mjs";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.domain.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { directStorage, sharedSubagentStorage } from "./session-store.domain.mjs";
@@ -2120,14 +2121,14 @@ function installSubagents(pi, managed, generationFd) {
     const directSelected = () => profile && !profile.restartRequired("subagents")
         && (profile.snapshot().backends.subagents === "direct" || runtimeMode().effectiveMode === "direct");
     const legacyRun = (id) => typeof id === "string" && /^sa_[a-z0-9]+_\d+$/i.test(id) && Boolean(readMeta(id)?.management);
-    const embeddedRequest = async (key, tool, params, ctx, signal) => {
+    const embeddedRequest = async (key, tool, params, ctx, signal, modelView) => {
         const { submitManagedLaunch } = await import("./managed-launch-client.domain.mjs");
         const id = params?.id;
         const admission = tool.startsWith("subagent_spawn");
         const host = profile?.embeddedRoute("subagent", { admission, taskId: !admission && typeof id === "string" ? id : undefined });
         if (!host?.attachSubagentRecipient)
             throw profile?.componentUnavailable("subagents") ?? new Error("Shared Subagent authority is unavailable.");
-        return submitManagedLaunch(pi, ctx, key, tool, params, signal, undefined, host, true);
+        return submitManagedLaunch(pi, ctx, key, tool, params, signal, undefined, host, true, modelView);
     };
     pi.on("before_agent_start", (event) => {
         restrictContextFilesToWorktree(event.systemPromptOptions, PiCodingAgent.getAgentDir());
@@ -2505,6 +2506,7 @@ function installSubagents(pi, managed, generationFd) {
                 return launchWorkflowAssignment(pi, ctx, key, params, args => definition.execute(key, args, signal, onUpdate, ctx));
             } } : { ...definition, description: definition.description + " In Direct mode the foreground owns the child until exit. Saved session continuation requires Embedded or Managed. Workflow assignments and worker waits require Managed.", async execute(key, params, signal, onUpdate, ctx) {
                 ctx = captureLaunchContext(ctx);
+                const modelView = newCatalogLaunch(definition.name, params) ? captureForegroundModels(ctx) : undefined;
                 catalogHostFrom(ctx);
                 const selection = runtimeMode();
                 const mode = selection.effectiveMode;
@@ -2535,7 +2537,7 @@ function installSubagents(pi, managed, generationFd) {
                         throw new Error(directUnsupported);
                     restoreDelegationMode(ctx);
                     return owner.launch(signal, async () => {
-                        const result = await definition.execute(key, params, signal, onUpdate, ctx);
+                        const result = await withForegroundModels(ctx, modelView, context => definition.execute(key, params, signal, onUpdate, context));
                         const receipt = result.details;
                         if (owner === foreground && (receipt?.launched === true || Array.isArray(receipt?.launched) && receipt.launched.length > 0)) {
                             directAvailability = { status: "available" };
@@ -2567,7 +2569,7 @@ function installSubagents(pi, managed, generationFd) {
                     if (request.workflow)
                         throw new Error("Durable workflow assignments require Managed execution.");
                     return observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", async () => {
-                        const result = await embeddedRequest(key, definition.name, params, ctx, signal);
+                        const result = await embeddedRequest(key, definition.name, params, ctx, signal, modelView);
                         return result.isError ? result : withLaunchDetails(result, "embedded");
                     });
                 }
@@ -2576,7 +2578,7 @@ function installSubagents(pi, managed, generationFd) {
                 bindManagedObservation(ctx);
                 void activateWorkObservation();
                 return launchWorkflowAssignment(pi, ctx, key, params, async (args) => await observeNavigatorLaunch(ctx, "subagents", key, "Subagent launch", async () => {
-                    const result = await submitManagedLaunch(pi, ctx, key, definition.name, args, signal, expected);
+                    const result = await submitManagedLaunch(pi, ctx, key, definition.name, args, signal, expected, undefined, false, modelView);
                     return result.isError ? result : withLaunchDetails(result, "managed");
                 }));
             } };
@@ -2637,9 +2639,14 @@ function installSubagents(pi, managed, generationFd) {
             },
         };
     }
-    async function admitCatalog(ctx, jobs) {
+    function catalogLaunchHost(ctx) {
         const host = catalogHostFrom(ctx);
         noteCatalogHost(host);
+        const models = foregroundModels(ctx);
+        return models ? { ...host, registry: models.registry, foregroundModel: models.foregroundModel } : host;
+    }
+    async function admitCatalog(ctx, jobs) {
+        const host = catalogLaunchHost(ctx);
         if (!jobs.some((job) => hasCatalogSelector(job))) {
             return { status: "ready", jobs: jobs };
         }
@@ -2964,8 +2971,9 @@ function installSubagents(pi, managed, generationFd) {
                 extensionConfig = { ...cfg, toolExtensions: {} };
             if (supervisorScope)
                 extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {} };
+            const capturedModels = !resume && p.catalogResolved === true ? foregroundModels(ctx) : undefined;
             const dependencyOptions = {
-                model, virtual: (() => {
+                model, virtual: capturedModels ? capturedModels.isVirtual(model) : (() => {
                     const slash = model?.indexOf("/") ?? -1;
                     return slash > 0 && ctx.modelRegistry?.find?.(model.slice(0, slash), model.slice(slash + 1))?.api === "pi-virtual";
                 })(), config: extensionConfig, resolvePath: workerResolvePath,
@@ -3794,13 +3802,8 @@ function installSubagents(pi, managed, generationFd) {
                 throw new Error(blankSelector);
             let catalogSnapshot;
             let catalogHost;
-            const needsCatalog = p.jobs.some((job) => {
-                const merged = mergeJobOptions(p.shared, job);
-                return merged.session_id === undefined && merged.session_name === undefined && hasCatalogSelector(merged);
-            });
-            if (needsCatalog) {
-                catalogHost = catalogHostFrom(ctx);
-                noteCatalogHost(catalogHost);
+            if (newCatalogLaunch("subagent_spawn_batch", p)) {
+                catalogHost = catalogLaunchHost(ctx);
                 catalogSnapshot = managed ? await managed.snapshot(catalogHost) : loadLaunchSnapshot(catalogHost);
                 const clarified = await clarifyCatalogRequest(p.jobs.map((job) => mergeJobOptions(p.shared, job)), { hasUI: catalogHost.hasUI === true, select: catalogHost.select });
                 if (clarified.status === "clarification-needed")

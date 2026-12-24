@@ -73,6 +73,29 @@ test("installed generation checks follow the generation entry and archive inputs
   ]) assert.equal(selectAreas([path]).server, true, path);
 });
 
+test("the Server host-compatibility shard is selected by each catalog launch path and shared inputs", () => {
+  for (const path of [
+    "packages/pi-better-subagents/direct-owner.ts",
+    "packages/pi-better-server/src/runtime/embedded.ts",
+    "packages/pi-better-server/src/handshake.ts",
+    "packages/pi-better-subagents/managed-launch-host.ts",
+    "packages/pi-better-server/src/runtime/domain/subagents/managed-launch-host.domain.mjs",
+    "packages/pi-better-harness/extensions/subagents/index.ts",
+    "packages/pi-better-subagents/foreground-model-view.ts",
+    "packages/pi-better-subagents/extensions.mjs",
+    "packages/pi-better-subagents/child-dependencies.mjs",
+    "packages/pi-better-model-router/src/index.ts",
+    "packages/harness-settings/runtime-profile.ts",
+    "packages/navigator/index.ts",
+    "scripts/sync-runtime-domain.mjs",
+    "scripts/sync-runtime-client.mjs",
+    "scripts/sync-shared-log-utils.mjs",
+    "packages/pi-better-server/test/foreground-catalog-launch.test.ts",
+    "packages/pi-better-server/test/support/foreground-catalog-sdk.mjs",
+    "packages/pi-better-server/test/support/subagent-offline-model.ts",
+  ]) assert.equal(selectAreas([path]).server, true, path);
+});
+
 test("Windows checks follow their packages, shared sources and generation scripts", () => {
   for (const path of [
     "packages/ssh-core/src/index.ts",

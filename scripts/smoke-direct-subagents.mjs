@@ -31,9 +31,11 @@ process.env.PATH = [resolve("node_modules/.bin"), process.env.PATH].join(delimit
 for (const key of ["TMPDIR", "TEMP", "TMP"]) process.env[key] = dir;
 const requests = [];
 const model = await startContinuationModel(dir, prompt => requests.push(prompt));
-// Keep the socket path short without changing the canonical registered directory.
-const serverDir = join(realpathSync(dir), "s");
-mkdirSync(serverDir);
+// Deep checkout paths can exceed the Unix socket limit even with a private TMPDIR.
+const socketParent = realpathSync(process.env.PI_TEST_DIRECT_SOCKET_PARENT ?? dir);
+const serverDir = join(socketParent, "s"), absentTransport = join(socketParent, "o");
+mkdirSync(serverDir, { mode: 0o700 });
+mkdirSync(absentTransport, { mode: 0o700 });
 const pipeHash = createHash("sha256").update(userInfo().homedir.toLowerCase()).update("\0").update(serverDir.toLowerCase()).digest("hex");
 const socketPath = process.platform === "win32" ? "\\\\.\\pipe\\pi-better-server-" + pipeHash : join(serverDir, "pi-server.sock");
 const manifestName = `${process.platform}-${process.arch}.json`;
@@ -55,14 +57,19 @@ const probe = createServer(socket => {
         const reply = (data) => socket.write(JSON.stringify({ id, success: true, data }) + "\n");
         const refuse = (error) => socket.write(JSON.stringify({ id, success: false, error }) + "\n");
         if (type === "hello" && runtime === "offline") return refuse("runtime-unhealthy: hello timed out");
-        if (type === "hello" && runtime === "catalog only" && requiredCapabilities.includes("runtime-subagent-launch-v1")) {
-            return refuse("capability-mismatch: required runtime capability is unavailable");
+        if (type === "hello") {
+            const capabilities = ["runtime-status-v1", "runtime-state-v1", "runtime-subscriptions-v1", "runtime-catalog-v1"];
+            if (runtime !== "catalog only") capabilities.push("runtime-subagent-launch-v1");
+            if (runtime !== "catalog only" && runtime !== "old launch host") capabilities.push("runtime-subagent-foreground-model-view-v1");
+            if (runtime === "launch offline" && requiredCapabilities?.includes("runtime-subagent-launch-v1")) {
+                return refuse("runtime-unhealthy: hello timed out");
+            }
+            if (requiredCapabilities?.some(capability => !capabilities.includes(capability))) {
+                return refuse("capability-mismatch: required runtime capability is unavailable");
+            }
+            return reply({ instanceId: "smoke", agentDir: runtimeRoot, protocolVersion: 1,
+                build, nodeVersion: build.nodeVersion, capabilities });
         }
-        if (type === "hello" && runtime === "launch offline" && requiredCapabilities.includes("runtime-subagent-launch-v1")) {
-            return refuse("runtime-unhealthy: hello timed out");
-        }
-        if (type === "hello") return reply({ instanceId: "smoke", agentDir: runtimeRoot, protocolVersion: 1,
-            build, nodeVersion: build.nodeVersion, capabilities: ["runtime-status-v1"] });
         if (type === "runtime_get_status") return reply({ instanceId: "smoke", agentDir: realpathSync(agentDir), serverDir });
         if (type === "runtime_bind_catalog_host" || type === "runtime_register_catalog") return reply({});
         if (type === "runtime_subscribe" || type === "runtime_get_snapshot") return reply({ instanceId: "smoke",
@@ -225,8 +232,6 @@ try {
         { requestedMode: "auto", effectiveMode: "auto", source: "component" });
     const spawn = (prompt = "Return the deterministic answer.") => call("subagent_spawn", { ...options, prompt, callback: false });
     await assert.rejects(spawn, /registration/i);
-    const absentTransport = join(realpathSync(dir), "offline");
-    mkdirSync(absentTransport);
     await bindMode("auto-offline", "auto", absentTransport);
     const beforeRefusedRuns = await directRunIds();
     await assert.rejects(() => call("subagent_spawn", { ...options, session_id: "prior", prompt: "Resume." }), /continuation requires Managed/);
@@ -281,7 +286,10 @@ try {
     runtime = "launch offline";
     await assert.rejects(() => call("subagent_spawn_batch", batchParams), /hello timed out/);
     assert.equal(submissions, 0);
-    runtime = "online";
+    runtime = "old launch host";
+    await assert.rejects(() => call("subagent_spawn_batch", batchParams), /runtime cannot use the foreground model view.*No child was started/);
+    assert.equal(submissions, 0, "An incompatible catalog launch must stop before Managed submission");
+    assert.deepEqual(await directRunIds(), beforeManaged, "An incompatible catalog launch must not start Direct workers");
     const managed = await spawn();
     assert.equal(managed.details.runId, "managed-fixture");
     assert.equal(managed.details.executionMode, "managed");
@@ -300,12 +308,17 @@ try {
     assert.equal(partial.details.fallback, undefined);
     assert.equal(submissions, 4);
     assert.deepEqual(await directRunIds(), beforeManaged, "A partial Managed batch must not launch Direct");
-    console.log("Direct workers and auto routing passed: single and batch fallback, recovery, policy refusal and lost receipt.", extension);
+    console.log("Direct workers and auto routing passed: fallback, old host catalog refusal, Managed batch, policy refusal and lost receipt.", extension);
 } finally {
     await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session?.dispose();
     await model.close();
     for (const socket of connections) socket.destroy();
     await new Promise(resolve => probe.close(resolve));
+    // These may live outside the fixture directory when an alternate parent is supplied.
+    if (socketParent !== realpathSync(dir)) {
+        rmSync(serverDir, { recursive: true, force: true });
+        rmSync(absentTransport, { recursive: true, force: true });
+    }
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 }
