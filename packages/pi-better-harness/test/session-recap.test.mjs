@@ -6,10 +6,11 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { CustomEditor, SessionManager } from "@earendil-works/pi-coding-agent";
+import { CURSOR_MARKER, getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
 import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import recapExtension from "../extensions/recap/index.ts";
+import { previewSuggestion } from "../extensions/recap/preview.ts";
 import { DEFAULT_PROMPT, ENTRY, latestAnswer, parseSummary, summarize } from "../extensions/recap/summary.ts";
 
 const reply = { recap: "PR merged. Local Pi still uses 0.51.3.", next: "Verify the staged install." };
@@ -157,6 +158,124 @@ test("settings edit, cancel and restore the auxiliary prompt without changing fo
   f.switchTo("Off");
   assert.deepEqual(f.rendered(), Array(2).fill(["↳ Recap: " + reply.recap, "         Next: " + reply.next]).flat());
   assert.deepEqual(f.rendered(true), f.rendered());
+});
+
+test("the transcript keeps the recap without saving or replaying the input preview", async t => {
+  const f = fixture(t);
+  f.switchTo("On");
+  const recap = "数据服务已部署。";
+  const suggestion = "能帮我看看 Airflow 里最新一次任务是否成功吗？";
+  f.respond(Promise.resolve(fauxAssistantMessage(JSON.stringify({ recap, suggestion }))));
+  f.answer("部署数据服务，上游用 Airflow 调度。", recap);
+  const before = f.sessionManager.buildSessionContext();
+  f.fire("agent_settled");
+  await tick();
+  assert.ok(!Object.hasOwn(f.updates[0], "suggestion"));
+  assert.deepEqual(f.rendered(), ["↳ Recap: " + recap]);
+  assert.deepEqual(f.sessionManager.buildSessionContext(), before);
+  f.start();
+  assert.deepEqual(f.rendered(), ["↳ Recap: " + recap]);
+  assert.equal(f.requests.length, 1);
+});
+
+function editorFixture() {
+  let widget;
+  const tui = { terminal: { rows: 24 }, requestRender() {}, getFocusedComponent: () => editor, hasOverlay: () => false };
+  const editor = new CustomEditor(tui, { borderColor: s => s }, getKeybindings());
+  editor.focused = true;
+  editor.onEscape = () => {};
+  const ui = {
+    theme: { fg: (color, text) => color === "dim" ? `\x1b[2m${text}\x1b[22m` : text },
+    getEditorText: () => editor.getText(),
+    setWidget(_key, factory) { widget?.dispose?.(); widget = factory?.(tui); },
+  };
+  const ctx = { ui, isIdle: () => true, hasPendingMessages: () => false };
+  return { editor, tui, offer: text => previewSuggestion(ctx, text) };
+}
+
+test("a dim preview fits the empty editor and Tab inserts even the clipped part", () => {
+  const { editor, offer } = editorFixture();
+  const suggestion = "可以检查一下订单服务还有哪些迁移未执行吗？";
+  const original = editor.render(18);
+  offer(suggestion);
+  const lines = editor.render(18);
+  assert.equal(lines.length, original.length);
+  assert.ok(lines.every(line => visibleWidth(line) <= 18));
+  assert.match(lines.find(line => line.includes(CURSOR_MARKER)), /\x1b\[2m可以.*…/);
+  assert.equal(editor.getText(), "");
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), suggestion);
+  editor.setText("");
+  assert.deepEqual(editor.render(18), original);
+});
+
+test("a user binding for Tab keeps its normal editor action", t => {
+  const original = getKeybindings();
+  t.after(() => setKeybindings(original));
+  const definitions = { ...TUI_KEYBINDINGS, "app.model.select": { defaultKeys: "ctrl+l" } };
+  for (const bindings of [{ "app.model.select": "tab" }, { "app.model.select": "tab", "tui.input.tab": "ctrl+space" }]) {
+    setKeybindings(new KeybindingsManager(definitions, bindings));
+    const { editor, offer } = editorFixture();
+    let opened = 0;
+    editor.onAction("app.model.select", () => opened++);
+    offer("Can you check deployment status?");
+    editor.render(80);
+    editor.handleInput("\t");
+    assert.equal(opened, 1);
+    assert.equal(editor.getText(), "");
+  }
+  setKeybindings(new KeybindingsManager(definitions, { "tui.select.down": "tab" }));
+  const { editor, offer } = editorFixture();
+  offer("Check deployment?");
+  editor.render(80);
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), "Check deployment?", "a closed menu does not own Tab");
+});
+
+test("the editor receives a legacy Tab byte when it also matches the user's Ctrl+I undo binding", t => {
+  const original = getKeybindings();
+  t.after(() => setKeybindings(original));
+  setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.editor.undo": "ctrl+i" }));
+  const { editor, offer } = editorFixture();
+  const keys = [];
+  editor.handleInput = data => keys.push(data);
+  offer("Check deployment?");
+  assert.ok(editor.render(80).some(line => line.includes("Check deployment?")));
+  editor.handleInput("\x09");
+  assert.deepEqual(keys, ["\x09"]);
+  assert.equal(editor.getText(), "");
+});
+
+test("drafts dismiss the preview and other input owners retain Tab", () => {
+  const { editor, tui, offer } = editorFixture();
+  const keys = [];
+  editor.handleInput = key => keys.push(key);
+  const suggestion = "Can you check the deployment?";
+  editor.setText("my draft");
+  offer(suggestion);
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), "my draft");
+  editor.setText("");
+  offer(suggestion);
+  assert.ok(editor.render(80).some(line => line.includes(suggestion)));
+  tui.hasOverlay = () => true;
+  editor.handleInput("\t");
+  tui.hasOverlay = () => false;
+  editor.isShowingAutocomplete = () => true;
+  editor.handleInput("\t");
+  editor.isShowingAutocomplete = () => false;
+  editor.setText("/help");
+  editor.setText("");
+  assert.ok(!editor.render(80).some(line => line.includes(suggestion)));
+  editor.handleInput("\t");
+  assert.deepEqual(keys, Array(4).fill("\t"));
+});
+
+test("unsafe or duplicate suggestions leave the recap and agreed step intact", () => {
+  const summary = { recap: "Service deployed.", next: "Check the migration." };
+  for (const suggestion of ["\u001b[2J", "a".repeat(251), "   ", null, "Check  the migration.", summary.recap, " /reload", "!run", "@file"]) {
+    assert.deepEqual(parseSummary({ ...summary, suggestion }), summary);
+  }
 });
 
 test("recap wraps Chinese text at terminal cell boundaries and omits an absent next step", t => {

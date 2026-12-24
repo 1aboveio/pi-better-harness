@@ -26,6 +26,7 @@ test(
     const affinity = [];
     const prompt = "RECAP-STYLE-CANARY";
     const panel = "RECAP-OUTPUT-CANARY";
+    const suggestion = "Check deployment status?";
     const server = createServer(async (req, res) => {
       let raw = "";
       for await (const chunk of req) raw += chunk;
@@ -38,7 +39,7 @@ test(
         body.previous_response_id,
       ]);
       const isRecap = body.messages.some((m) => String(m.content).includes(prompt));
-      const text = isRecap ? JSON.stringify({ recap: panel, next: "Verify the staged install." }) : "Confirmed foreground answer.";
+      const text = isRecap ? JSON.stringify({ recap: panel, next: "Verify the staged install.", suggestion }) : "Confirmed foreground answer.";
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const [delta, finish_reason] of [
         [{ role: "assistant", content: text }, null],
@@ -182,15 +183,28 @@ test(
     assert.equal(requests.length, 0);
     send("First exchange");
     key("Enter");
-    await wait((p) => p.includes("↳ Recap: " + panel) && p.includes("Next: Verify the staged install."));
+    const first = await wait(p => p.includes("↳ Recap: " + panel) && p.includes(suggestion));
+    const lines = first.split("\n");
+    const recapRow = lines.findIndex(line => line.includes("↳ Recap:"));
+    assert.ok(lines[recapRow + 1].includes("Next: Verify the staged install."));
+    assert.equal(first.split(suggestion).length, 2, "the suggestion appears only in the editor");
+    assert.doesNotMatch(first, /Suggestion:/);
+    key("Tab");
+    send(" Please.");
+    await wait(p => p.includes(suggestion + " Please."));
+    assert.equal(requests.length, 2, "Tab fills an editable draft without sending it");
+    key("C-u");
+    await wait(p => !p.includes(suggestion));
     send("Second exchange");
     key("Enter");
-    const transcript = await wait(p => requests.length >= 4 && p.split(panel).length === 3);
+    const transcript = await wait(p => requests.length >= 4 && p.split(panel).length === 3 && p.split(suggestion).length === 2);
     assert.ok(transcript.indexOf(panel) < transcript.indexOf("Second exchange"));
     assert.ok(transcript.lastIndexOf(panel) > transcript.indexOf("Second exchange"));
     assert.equal(requests.length, 4);
-    for (const body of [requests[0], requests[2]])
+    for (const body of [requests[0], requests[2]]) {
       assert.doesNotMatch(JSON.stringify(body), /RECAP-(STYLE|OUTPUT)-CANARY/);
+      assert.ok(!JSON.stringify(body).includes(suggestion));
+    }
     for (const body of [requests[1], requests[3]]) {
       assert.ok(JSON.stringify(body.messages).includes(prompt));
       assert.equal(body.tools?.length ?? 0, 0);
@@ -199,7 +213,7 @@ test(
     assert.deepEqual(requests[0].tools, requests[2].tools);
     send("/reload");
     key("Enter");
-    await wait(p => p.includes("Reloaded") && p.split(panel).length === 3);
+    await wait(p => p.includes("Reloaded") && p.split(panel).length === 3 && !p.includes(suggestion));
     assert.equal(requests.length, 4);
     tmux("new-session", "-d", "-s", "keep-alive");
     tmux("kill-session", "-t", "recap");
