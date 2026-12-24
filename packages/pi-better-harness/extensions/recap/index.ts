@@ -4,6 +4,7 @@ import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { sessionIdleEvent, type SessionIdleInspection } from "pi-better-goal/src/types.ts";
 import { Text, visibleWidth } from "@earendil-works/pi-tui";
 import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.ts";
+import { previewSuggestion } from "./preview.ts";
 import {
   DEFAULT_PROMPT,
   ENTRY,
@@ -31,8 +32,11 @@ function recapExtension(pi: ExtensionAPI): void {
   let run: AbortController | undefined;
   let ended: { timestamp: number; aborted: boolean } | undefined;
   let stopWatching: (() => void) | undefined;
+  let dismissPreview: (() => void) | undefined;
 
   function cancel() {
+    dismissPreview?.();
+    dismissPreview = undefined;
     ended = undefined;
     stopWatching?.();
     stopWatching = undefined;
@@ -180,7 +184,11 @@ function recapExtension(pi: ExtensionAPI): void {
                 onIdle(true);
                 return;
               }
-              pi.appendEntry(ENTRY, record);
+              const { suggestion, ...saved } = record;
+              pi.appendEntry(ENTRY, saved);
+              cancel();
+              if (suggestion && !interrupted) dismissPreview = previewSuggestion(ctx, suggestion);
+              return;
             }
             cancel();
           };
