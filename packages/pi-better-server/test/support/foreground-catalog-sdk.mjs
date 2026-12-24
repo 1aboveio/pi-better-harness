@@ -1,6 +1,7 @@
 import { createAgentSession, DefaultResourceLoader, initTheme, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { basename, dirname } from "node:path";
 import subagents from "../../../pi-better-subagents/index.ts";
 import { foregroundProfile } from "../../../pi-better-subagents/shared-runtime-profile.ts";
 
@@ -42,6 +43,7 @@ const observers = [];
 let deliveries = 0;
 process.on("message", async ({ id, tool, params, action, grant }) => {
     const rename = fs.renameSync;
+    const available = registry.getAvailable;
     let modelView;
     try {
         if (action === "stop") {
@@ -68,6 +70,15 @@ process.on("message", async ({ id, tool, params, action, grant }) => {
             registry.unregisterProvider(params.remove);
         }
         if (action === "resume") release();
+        if (action === "malformed-availability") {
+            const current = session.model;
+            registry.getAvailable = () => available().map(model => {
+                if (model.provider !== current.provider || model.id !== current.id) return model;
+                const malformed = { ...model };
+                delete malformed.reasoning;
+                return malformed;
+            });
+        }
         if (action === "observers") {
             while (observers.length < params.count) {
                 const unrelated = SessionManager.inMemory(cwd);
@@ -83,7 +94,7 @@ process.on("message", async ({ id, tool, params, action, grant }) => {
         }
         if (grant) {
             fs.renameSync = (from, to) => {
-                if (String(from).includes("/subagent-launch-admission/") && String(from).endsWith(".json.tmp")) {
+                if (basename(dirname(String(from))) === "subagent-launch-admission" && String(from).endsWith(".json.tmp")) {
                     const payload = JSON.parse(fs.readFileSync(from, "utf8"));
                     modelView = payload.foregroundModelView;
                     if (grant === "missing") delete payload.foregroundModelView;
@@ -100,6 +111,7 @@ process.on("message", async ({ id, tool, params, action, grant }) => {
             ...(action === "switch" && { sessionId: session.sessionManager.getSessionId() }) });
     } catch (error) { process.send({ id, error: error.stack ?? String(error), reads }); }
     finally {
+        if (action === "malformed-availability") registry.getAvailable = available;
         if (grant) { fs.renameSync = rename; syncBuiltinESMExports(); }
     }
 });

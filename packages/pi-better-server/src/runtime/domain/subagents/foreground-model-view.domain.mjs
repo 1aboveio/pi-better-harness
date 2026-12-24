@@ -41,7 +41,7 @@ export function newCatalogLaunch(tool, params) {
 export function captureForegroundModels(ctx) {
     try {
         const current = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : null;
-        const available = ctx.modelRegistry.getAvailable().filter(model => typeof model.reasoning === "boolean").map(model => {
+        const available = ctx.modelRegistry.getAvailable().map(model => {
             const thinkingLevelMap = {};
             for (const level of THINKING_LEVELS) {
                 const value = model.thinkingLevelMap?.[level];

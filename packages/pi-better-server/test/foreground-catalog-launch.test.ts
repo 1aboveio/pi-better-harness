@@ -207,9 +207,17 @@ export default function (pi) {
         const beforeRejected = countStarts();
         const rejected = await call("subagent_spawn", { ...launchOptions, prompt: "missing explicit", role: "reviewer", model: "litellm/missing" });
         assert.match(rejected.error, /Explicit invocation model litellm\/missing is not in the foreground available set/);
+        const catalogOptions = { ...launchOptions, role: "reviewer", model };
+        for (const [tool, params] of [
+            ["subagent_spawn", { ...catalogOptions, prompt: "malformed foreground model" }],
+            ["subagent_spawn_batch", { shared: catalogOptions, jobs: [{ prompt: "malformed foreground batch" }] }],
+        ] as const) {
+            const malformed = await foreground.send({ tool, params, action: "malformed-availability" });
+            assert.match(malformed.error, /Cannot read foreground model availability.*No child was started/);
+        }
         assert.equal(requests.length, 3);
         assert.equal(countStarts(), beforeRejected);
-        t.diagnostic(`${backend}: inspected ${model}, three actual child responses, unavailable explicit choice blocked`);
+        t.diagnostic(`${backend}: inspected ${model}, three actual child responses, unavailable explicit choice and malformed single/batch contexts blocked`);
         if (backend === "embedded") {
             const loadedBy = (pid: number) => readFileSync(join(root, "loaded.log"), "utf8").trim().split("\n")
                 .map(line => JSON.parse(line)).filter(load => load.pid === pid).map(load => load.provider);
@@ -257,21 +265,29 @@ export default function (pi) {
             const peerState = await peer.ready;
             assert.notEqual(peerState.sessionId, state.sessionId);
             const readBaseline = await foreground.send({});
+            const beforeOverlap = countStarts();
             await foreground.send({ action: "pause" });
             const paused = foreground.message(value => value.paused);
             const batch = call("subagent_spawn_batch", { shared: { ...launchOptions, role: "reviewer" },
                 jobs: [{ prompt: "shared reviewer batch" }, { prompt: "named reviewer batch", agent: "agent.second" }] });
             assert.equal((await paused).reads, readBaseline.reads + 1);
-            const peerRun = peer.send({ tool: "subagent_spawn", params: { ...launchOptions, role: "reviewer", prompt: "overlapping peer" } });
-            await switchForeground();
-            await foreground.send({ action: "resume" });
-            const [old, other] = await Promise.all([batch, peerRun]);
-            assert.equal(old.error, undefined, old.error);
+            const other = await peer.send({ tool: "subagent_spawn", params: { ...launchOptions, role: "reviewer", prompt: "overlapping peer" } });
             assert.equal(other.error, undefined, other.error);
-            assert.equal(old.reads, readBaseline.reads + 1);
             assert.equal(other.reads, 1);
             assert.equal(other.result.details.executionMode, "embedded");
             assert.equal((await verifyChild(logFor(other), "next", later, "medium")).model, `next/${later}`);
+            // A terminal meta file can appear before the shared coordinator commits the receipt.
+            await waitFor("peer's committed terminal receipt", async () => {
+                const result = await peer.send({ tool: "subagent_result", params: { id: other.result.details.runId } });
+                assert.equal(result.error, undefined, result.error);
+                return result.result?.details?.status === "completed" || undefined;
+            });
+            assert.equal(countStarts(), beforeOverlap + 1, "Only the peer child starts while the batch waits");
+            await switchForeground();
+            await foreground.send({ action: "resume" });
+            const old = await batch;
+            assert.equal(old.error, undefined, old.error);
+            assert.equal(old.reads, readBaseline.reads + 1);
             async function checkBatch(receipt: any, expected: Array<{ provider: string; id: string; catalog?: string }>) {
                 assert.equal(receipt.error, undefined, receipt.error);
                 const { launched, failed, skipped, executionMode } = receipt.result.details;
