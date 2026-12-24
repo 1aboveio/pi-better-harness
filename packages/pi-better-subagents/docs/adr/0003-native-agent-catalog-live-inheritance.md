@@ -73,6 +73,16 @@ role/default effort, select the nearest supported level in the ordered sequence
 reporting the adjustment. Saved agent effort overrides and per-run effort choices
 are explicit and fail when unsupported.
 
+### Foreground availability in Embedded and Managed launches
+
+Clarification accepted on 24 December 2026.
+
+[#1336](https://github.com/1aboveio/pi-better-harness/issues/1336) exposed a gap between inspection and launch. An extension can register a model in the invoking Pi session that the launch host cannot find. Passing the model name alone loses the evidence needed for explicit selection and fallback. Loading every foreground provider into a shared host would initialize unrelated extensions and still could not reproduce each session's live registrations.
+
+For new Pi role and named-agent launches, carry the invoking session's current model identity and a minimal, credential-free view of its available models in the existing private launch grant. Share it within one batch only. Keep the launch host isolated. It applies the existing selection rules using the captured view, including effort support and virtual model identity. The extra data scales with the invoking session's available models. A host that cannot use the view must report that failure before launch.
+
+The final model determines which provider dependencies the isolated child loads. Follow existing trusted mappings and transitive declarations, then verify availability in the child. The view grants no extension, tool or credential access. Keep the [host-specific catalog rules](0008-shared-worker-catalog.md) and [Harness tool and permission rules](../../../../docs/adr/0027-sandbox-tools-and-permissions.md). See the [launch flow and acceptance cases](../agent-model-resolution.md#foreground-models-across-launch-hosts).
+
 ## Alternatives and consequences
 
 - **Copied role templates:** rejected because later role improvements would not
