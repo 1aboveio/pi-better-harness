@@ -10,6 +10,7 @@
 | How an opted-in session gets a read-only investigation, a durable follow-up and human-approved steering | [Harness 0037 · Investigative Supervisor](0037-investigative-supervisor.md) |
 | When the foreground continues, waits, pauses or completes, and how Todo and acceptance evidence affect that decision | [Harness 0030 · Goal and Todo](0030-goal-and-todo-lifecycle.md) |
 | How Recap summarizes a settled run and preserves foreground context and cache identity | [Harness 0031 · Session recaps](0031-isolated-session-recaps.md) |
+| How a user browses an MCP result in Pi or the local Conversation page and submits a selection once | [Harness 0040 · Interactive answers](0040-interactive-answers.md) |
 | What survives a subagent attempt, which limits apply, what the parent receives, and when a workspace can be reclaimed | [Subagents 0007 · Subagent lifecycle](../../packages/pi-better-subagents/docs/adr/0007-subagent-lifecycle.md) |
 
 When a worker parks on a Background task, the Background policy determines when the wait is ready. The worker resumes when eligible and interprets the evidence. The coordinator records the terminal assignment outcome. The server routes its notification to the parent, which checks the deliverable against its Goal.
