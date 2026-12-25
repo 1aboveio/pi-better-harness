@@ -1,6 +1,6 @@
 {
   "name": "pi-better-ui",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Browse authorized MCP results and carry selections into the next Pi question.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
