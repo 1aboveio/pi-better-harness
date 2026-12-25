@@ -773,8 +773,8 @@ test("first install and same-build connectors publish once, isolate imports, and
   assert.equal(readFileSync(sdk, "utf8"), "corrupt cached SDK", "staging does not repair or overwrite a published build");
 });
 
-for (const scenario of ["transient lock", "persistent denial", "cancellation", "occupied target"] as const) {
-  test(`release publication handles a ${scenario} after sealing`, async t => {
+for (const scenario of ["transient lock", "long-lived lock", "executed image lock", "persistent denial", "cancellation", "occupied target"] as const) {
+  test(`release publication handles ${scenario === "executed image lock" ? "an" : "a"} ${scenario} after sealing`, async t => {
     const setup = fixture(t);
     const work = setup.work("publication");
     const release = join(setup.root, "releases", setup.artifact.build.contentId);
@@ -782,16 +782,40 @@ for (const scenario of ["transient lock", "persistent denial", "cancellation", "
     const trace = join(work, "rename-attempts");
     const hook = join(work, "rename-lock.mjs");
     writeFileSync(hook, `import fs from 'node:fs';
+import childProcess from 'node:child_process';
+import timers from 'node:timers/promises';
 import { syncBuiltinESMExports } from 'node:module';
 const rename = fs.renameSync;
+const spawn = childProcess.spawnSync;
+const scenario = ${JSON.stringify(scenario)};
+let candidateImageUsed = false;
+let publicationWait = 0;
 let attempts = 0;
+// Simulate a handle on the executed image that outlives the old retry window.
+childProcess.spawnSync = function(command, ...args) {
+  if (command === ${JSON.stringify(join(candidate, setup.nodePath))}) candidateImageUsed = true;
+  return spawn.call(this, command, ...args);
+};
+const delay = timers.setTimeout;
+timers.setTimeout = function(ms, ...args) {
+  if (!attempts || scenario !== 'long-lived lock') return delay.call(this, ms, ...args);
+  publicationWait += ms;
+  return Promise.resolve();
+};
+let sealed;
 fs.renameSync = function(from, to) {
   if (from !== ${JSON.stringify(candidate)} || to !== ${JSON.stringify(release)}) return rename.call(this, from, to);
-  if (!fs.existsSync(${JSON.stringify(join(candidate, "integrity.json"))})) throw new Error('candidate is missing its integrity inventory');
+  const stat = fs.lstatSync(from);
+  const identity = [stat.dev, stat.ino, fs.readFileSync(${JSON.stringify(join(candidate, "integrity.json"))}, 'utf8')].join(':');
+  if (sealed !== undefined && identity !== sealed) throw new Error('candidate changed during publication');
+  sealed = identity;
+  if (!fs.existsSync(${JSON.stringify(join(setup.root, "locks", setup.artifact.build.contentId, "owner.json"))})) throw new Error('publication without the build lock');
   fs.appendFileSync(${JSON.stringify(trace)}, 'rename\\n');
   attempts++;
-  switch (${JSON.stringify(scenario)}) {
+  switch (scenario) {
     case 'transient lock': if (attempts > 2) return rename.call(this, from, to); break;
+    case 'long-lived lock': if (publicationWait >= 2_000) return rename.call(this, from, to); break;
+    case 'executed image lock': if (!candidateImageUsed) return rename.call(this, from, to); break;
     case 'cancellation': fs.writeFileSync(${JSON.stringify(join(work, "cancel"))}, ''); break;
     case 'occupied target': fs.mkdirSync(to); break;
   }
@@ -802,9 +826,14 @@ syncBuiltinESMExports();`);
       work, setup.root, setup.artifact.sha256, "online", setup.artifact.build.contentId, "--caller-cleans"],
     { HOME: setup.home, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot });
     const attempts = readFileSync(trace, "utf8").trim().split("\n").length;
-    if (scenario === "transient lock") {
+    if (scenario === "transient lock" || scenario === "long-lived lock" || scenario === "executed image lock") {
       assert.equal(result.exitCode, 0, result.stderr);
-      assert.equal(attempts, 3);
+      if (scenario === "transient lock") assert.equal(attempts, 3);
+      if (scenario === "long-lived lock") assert.ok(attempts > 6 && attempts <= 8, `publication attempts: ${attempts}`);
+      if (scenario === "executed image lock") {
+        assert.equal(attempts, 1);
+        assert.equal(digest(readFileSync(join(release, setup.nodePath))), digest(readFileSync(join(work, setup.nodePath))));
+      }
       assert.equal(JSON.parse(result.stdout).root, release);
       const verified = await setup.install(setup.work("verify"), undefined, "reuse-only");
       assert.equal(verified.exitCode, 0, verified.stderr);
