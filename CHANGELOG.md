@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.85.3] - 2026-12-25
+
+- Restore unfinished Todo steps at the next prompt after compaction. Progress updates keep dependency IDs and avoid repeating an unchanged Goal. Workflow-owned plans keep their own reminders.
+
 ## [pi-better-harness@0.85.2] - 2026-12-25
 
 - Keep the README logo beside the title and show all eight feature icons at their original size on pi.dev. Each icon links to its feature guide. Demo previews and the package video now load from jsDelivr.
