@@ -342,7 +342,7 @@ jobs:
           node-version: 24.14.1
 
       - name: Windows installer registry, cancellation and same-build retry
-        run: node --import tsx --test --test-name-pattern="a cleanup error during cancellation|npm registry and keeps npm isolated|rejects registry credentials" packages/pi-better-server/test/startup-install.test.ts
+        run: node --import tsx --test --test-name-pattern="a cleanup error during cancellation|npm registry and keeps npm isolated|rejects registry credentials|release publication handles" packages/pi-better-server/test/startup-install.test.ts
 
   windows-installed:
     name: windows-installed (${{ matrix.name }})

@@ -15,6 +15,26 @@ let acquired = false;
 let ownsWork = false;
 let candidate: string | undefined;
 function cancelled() { if (existsSync(join(work, "cancel"))) throw new Error("installation cancelled"); }
+async function publishRelease(source: string, target: string) {
+  // A scanner can briefly hold a handle to the validated release on Windows.
+  // Hold the build lock and retry only the final rename of this same candidate.
+  const retryDelays = [50, 100, 200, 400, 800];
+  const original = lstatSync(source);
+  for (let attempt = 0; ; attempt++) {
+    cancelled();
+    if (lstatSync(target, { throwIfNoEntry: false })) throw new Error("permission: publication target already exists");
+    const current = lstatSync(source);
+    if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== original.dev || current.ino !== original.ino) {
+      throw new Error("permission: publication candidate changed");
+    }
+    try { renameSync(source, target); return; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= retryDelays.length || (code !== "EPERM" && code !== "EBUSY")) throw error;
+      await delay(retryDelays[attempt]);
+    }
+  }
+}
 function plainDirectory(path: string) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) throw new Error(`permission: unsafe directory ${path}`);
@@ -190,8 +210,7 @@ try {
       // macOS requires write permission on a directory while renaming it.
       chmodSync(candidate, 0o700);
       writeFileSync(join(candidate, "integrity.json"), stable(await inventory(candidate)), { mode: 0o400 });
-      cancelled();
-      renameSync(candidate, finalRoot);
+      await publishRelease(candidate, finalRoot);
       candidate = undefined;
       chmodSync(finalRoot, 0o500);
       process.stdout.write(JSON.stringify(runtime));
