@@ -27,6 +27,13 @@ test("an ordinary package edit selects only the workspace lane", () => {
   assert.deepEqual(selected(["packages/pi-better-read-aloud/src/index.ts"]), ["workspace"]);
 });
 
+test("the standalone UI runtime, skill and packaged fixture select Pi compatibility", () => {
+  for (const path of ["src/index.ts", "src/interaction.ts", "skills/interactive-results/SKILL.md",
+    "test/fixtures/domain/SKILL.md", "test/installed.py"]) {
+    assert.deepEqual(selected([`packages/pi-better-ui/${path}`]), ["workspace", "extensions"], path);
+  }
+});
+
 test("Navigator sources, hosts, and providers each select workspace CI", () => {
   for (const path of [
     "packages/navigator/index.ts",

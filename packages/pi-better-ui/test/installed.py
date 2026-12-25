@@ -1,0 +1,234 @@
+"""Pack and install pi-better-ui into an isolated plain Pi, then exercise its keyboard and print entry points."""
+import argparse
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import tarfile
+import tempfile
+import termios
+import time
+
+HERE = Path(__file__).resolve().parent
+MARKER = "中段_81X"
+CASES = ["reuse", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "parentfail", "revoked", "restricted", "print", "json", "rpc"]
+
+
+def invoke(command, root, env):
+    result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=25)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode(errors="replace")[-2000:] or result.stdout.decode(errors="replace")[-2000:])
+    return result.stdout
+
+
+def terminal(command, root, env, steps, width):
+    fd, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
+    proc = subprocess.Popen(command, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+    os.close(slave)
+    deadline = time.monotonic() + (float(os.environ.get("UI_TEST_TIMEOUT", "90")) if env["UI_TEST_CASE"] == "live" else 20)
+    data = bytearray()
+    start = 0
+    try:
+        while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            try:
+                chunk = os.read(fd, 64 * 1024)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            data.extend(chunk)
+            if steps and steps[0][0].encode() in data[start:]:
+                match, keys = steps.pop(0)
+                start = data.index(match.encode(), start) + len(match.encode())
+                os.write(fd, keys.encode())
+        if proc.poll() is None and time.monotonic() < deadline:
+            proc.wait(timeout=2)
+        assert not steps and proc.returncode == 0, (steps[:1], proc.returncode)
+        return bytes(data)
+    finally:
+        (root / "terminal.ansi").write_bytes(data)
+        os.close(fd)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=4)
+
+
+def prepare(root, packaged, pi, case):
+    agent = root / "agent"
+    agent.mkdir(parents=True)
+    (root / "tmp").mkdir()
+    env = dict(PATH=os.environ["PATH"], HOME=str(root), TMPDIR=str(root / "tmp"),
+               LANG="en_US.UTF-8", TERM="xterm-256color", PI_CODING_AGENT_DIR=str(agent),
+               PI_OFFLINE="1", UI_TEST_CASE=case, UI_TEST_TRACE=str(root / "trace.jsonl"))
+    (root / "trace.jsonl").touch()
+    (agent / "settings.json").write_text(json.dumps({"defaultProjectTrust": "never", "quietStartup": True,
+          "codemode": {"mode": "only"}, "cacheWarming": {"enabled": False}}))
+    (agent / "mcp.json").write_text(json.dumps({"mcpServers": {name: {"command": shutil.which("node"),
+          "args": [str(HERE / "fixtures/source.mjs"), name], "env": {"UI_TEST_TRACE": env["UI_TEST_TRACE"]},
+          "exposure": "codemode"} for name in ["catalog", "issues"]}}))
+    shutil.copytree(HERE / "fixtures/domain", agent / "skills/synthetic-sources")
+    invoke([pi, "install", str(packaged)], root, env)
+    tools = "read,codemode,ui_render" if case == "restricted" else "read,codemode,ui_bind,ui_render,mcp__catalog__list,mcp__issues__list"
+    return env, [pi, "--offline", "-nc", "-e", "builtin:mcp", "-e", "builtin:codemode", "-e", str(HERE / "fixtures/driver.ts"), "--tools", tools]
+
+
+def trace(root):
+    return [json.loads(line) for line in (root / "trace.jsonl").read_text().splitlines()]
+
+
+def run(case, root, packaged, pi):
+    env, base = prepare(root, packaged, pi, case)
+    if case == "live":
+        return live(root, env, base)
+    base += ["--model", "synthetic-ui/fixture"]
+    prompt = "/skill:interactive-results Browse what I can use"
+    steps = {
+        "reuse": [("Search (17/17)", MARKER), ("Search (1/17)", "\t "), ("Selected: d8", "\t\t\r\t "),
+                  ("[x] net", "\t\r\r"), ("READY_1", "Where do I find fees?\r"),
+                  ("Search (2/2)", "\x1b"), ("READY_2", "Continue with my selection\r")],
+        "cancel": [("Search (17/17)", "\x1b")],
+        "issues": [("Search (2/2)", "Searchable"), ("Search (1/2)", "\t "), ("Selected: 92", "\x1b[Z\x1b[Z\r")],
+    }.get(case, [])
+    if case == "print":
+        output = invoke(base + ["-p", prompt], root, env)
+    elif case == "json":
+        output = invoke(base + ["--mode", "json", prompt], root, env)
+    elif case == "rpc":
+        with subprocess.Popen(base + ["--mode", "rpc"], env=env, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, bufsize=0) as child:
+            child.stdin.write((json.dumps({"id": "browse", "type": "prompt", "message": prompt}) + "\n").encode())
+            data = bytearray()
+            deadline = time.monotonic() + 20
+            try:
+                while select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                    chunk = child.stdout.read(65536)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if b'"type":"agent_end"' in data:
+                        break
+                output = bytes(data)
+                assert b'"type":"agent_end"' in output, output[-1000:]
+            finally:
+                child.stdin.close()
+                child.terminate()
+                child.wait(timeout=4)
+    else:
+        output = terminal(base + [prompt], root, env, steps, 48 if case == "issues" else 120)
+    (root / "output.ansi").write_bytes(output)
+    entries = trace(root)
+    by = lambda kind: [entry for entry in entries if entry["kind"] == kind]
+    session, = (root / "agent/sessions").rglob("*.jsonl")
+    history = session.read_text()
+    assert MARKER not in history and "z" * 100 not in history
+    assert len(by("mcp")) == (0 if case in ["deny", "restricted"] else 2 if case == "ambiguous" else 1), entries
+    assert by("request")[0]["skill"], entries
+    assert all(not row["marker"] and not row["padding"] and row["stablePrefix"] for row in by("request")), entries
+    renders = by("render")
+    if case == "reuse":
+        assert MARKER.encode() in output and b"Charges minus refunds" in output and b"Transaction date" in output
+        capture, = by("capture")
+        assert not capture["markerText"] and capture["markerStructured"] and capture["markerTemp"] and by("mcp")[0]["bytes"] > 20480
+        selection = json.loads(renders[0]["text"])
+        assert (selection["ids"], selection["fields"]) == (["d8"], ["net"])
+        assert json.loads(renders[1]["text"]) == {"cancelled": True}
+        assert [line["requests"] for line in by("turn")] == [2, 3, 4]
+        assert [line["actions"] for line in by("request")] == [0, 0, 1, 1]
+        invoke(base + ["--session", str(session), "-p", "Open again"], root, {**env, "UI_TEST_CASE": "resume"})
+        extra = trace(root)[len(entries):]
+        assert len([event for event in extra if event["kind"] == "mcp"]) == 0
+        assert next(event for event in extra if event["kind"] == "request")["actions"] == 1
+        assert "No current snapshot" in next(event for event in extra if event["kind"] == "render")["text"]
+    elif case == "issues":
+        assert b"Title: Searchable issue list" in output
+        assert json.loads(renders[0]["text"])["ids"] == [92]
+        assert len(by("request")) == 2
+    elif case == "cancel":
+        assert json.loads(renders[0]["text"]) == {"cancelled": True}
+        assert renders[0]["draft"] == "DRAFT_IN_PROGRESS" and len(by("request")) == 2
+    elif case in ["deny", "redact", "mixed", "ambiguous", "parentfail", "revoked", "restricted"]:
+        assert b"Search (17/17)" not in output and len(by("request")) == 3
+        assert ("Call ui_render alone" if case == "mixed" else "No current snapshot") in renders[0]["text"]
+        if case == "mixed":
+            assert "Other tool ran" in history
+    else:
+        assert b"17 rows" in output and "17 rows" in renders[0]["text"] and len(by("request")) == 3
+    assert all(item["closed"] for item in renders)
+    print(f"{case}: PASS ({root})", flush=True)
+
+
+def live(root, env, base):
+    if not os.environ.get("OPENAI_API_KEY") or not os.environ.get("OPENAI_BASE_URL"):
+        raise RuntimeError("Live case requires OPENAI_API_KEY and OPENAI_BASE_URL for the selected OpenAI-compatible provider")
+    env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
+    model = os.environ.get("UI_TEST_MODEL", "gpt-6.2-sol")
+    (root / "agent/models.json").write_text(json.dumps({"providers": {"fixture-live": {
+        "api": "openai-responses", "baseUrl": os.environ["OPENAI_BASE_URL"], "apiKey": "$OPENAI_API_KEY",
+        "models": [{"id": model, "name": model, "contextWindow": 128000, "maxTokens": 8192, "reasoning": True}],
+    }}}))
+    steps = [("Search (17/17)", "\t" + "\x1b[B" * 8 + " "), ("Selected: d8", "\t\t\t"),
+             ("Fields: [ ] net", " \t\r"), ("READY_1", "Where do I find fees? Compare the order fees and the actual fees in the same catalog.\r"),
+             ("Search (2/2)", "\x1b"), ("READY_2", "Now open the whole unrelated issue registry in a searchable view so I can choose an issue. Read the list once and use the issue numbers from that read.\r"),
+             ("Search (2/2)", "\t\x1b[B "), ("Selected: 92", "\x1b[Z\x1b[Z\r")]
+    output = terminal(base + ["--model", f"fixture-live/{model}", "--thinking", "low",
+                                "/skill:interactive-results What data can I use? Use the synthetic-sources skill and open the whole catalog in a searchable view so I can choose a source and fields. Keep a compact index of source names and IDs so we can compare sources in the next question."],
+                      root, env, steps, 150)
+    entries = trace(root)
+    requests = [event for event in entries if event["kind"] == "request"]
+    declarations_by_id = {event["id"]: event["input"] for event in entries if event["kind"] == "declaration"}
+    completed = [(declarations_by_id[event["id"]], json.loads(event["text"])) for event in entries
+                 if event["kind"] == "render" and event["text"].startswith("{")]
+    assert len(completed) == 3, f"Expected three completed views, received {len(completed)}"
+    declarations = [view for view, _ in completed]
+    assert declarations[0]["ref"] == declarations[1]["ref"], "Fees must reuse the catalog reference"
+    assert {"unit", "basis", "date"} <= {column["field"] for column in declarations[1]["columns"]}
+    assert declarations[2]["key"] == "number" and declarations[2]["path"] == ["nodes"]
+    assert [event["source"] for event in entries if event["kind"] == "mcp"] == ["catalog", "issues"], "Unexpected extra source reads"
+    assert b"Charges minus refunds" in output and b"Transaction date" in output
+    assert [answer.get("ids") for _, answer in completed] == [["d8"], None, [92]]
+    assert max(event["actions"] for event in requests) == 1
+    assert all(not event["marker"] and not event["padding"] and event["system"] == requests[0]["system"] for event in requests), "Request contained raw source data or its initial prefix changed"
+    session, = (root / "agent/sessions").rglob("*.jsonl")
+    assert MARKER not in session.read_text() and "z" * 100 not in session.read_text()
+    print(f"live: PASS ({root})", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cases", nargs="*", default=CASES)
+    parser.add_argument("--pi", default=shutil.which("pi"))
+    parser.add_argument("--evidence", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="pi-ui-installed-") as tmp:
+        root = args.evidence.resolve() if args.evidence else Path(tmp)
+        root.mkdir(parents=True, exist_ok=True)
+        pack = json.loads(invoke(["npm", "pack", "--workspaces=false", "--json", "--pack-destination", str(root)], HERE.parent, os.environ))
+        with tarfile.open(root / pack[0]["filename"]) as tar:
+            tar.extractall(root, filter="data")
+        print(invoke([args.pi, "--version"], root, os.environ).decode().strip(), flush=True)
+        for case in args.cases:
+            try:
+                run(case, root / case, root / "package", args.pi)
+            except Exception:
+                case_root = root / case
+                print(f"{case}: FAIL ({case_root})", flush=True)
+                print((case_root / "trace.jsonl").read_text()[-4000:], flush=True)
+                screen = case_root / "terminal.ansi"
+                if screen.exists():
+                    print(re.sub(rb"\x1b\[[0-9?;:]*[A-Za-z]", b"", screen.read_bytes())[-2000:].decode(errors="replace"), flush=True)
+                raise
+
+
+if __name__ == "__main__":
+    main()

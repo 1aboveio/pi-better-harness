@@ -627,6 +627,12 @@ jobs:
           PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-sdk-compat-agent
         run: npm test -w pi-better-background-tasks -w navigator -w ssh-core -w pi-better-ssh
 
+      - name: Verify the installed standalone Pi result browser
+        if: matrix.lane == 'extensions' || matrix.pi-version == '1.0.0'
+        run: |
+          npm run typecheck -w pi-better-ui
+          python3 packages/pi-better-ui/test/installed.py --pi "$PWD/node_modules/.bin/pi"
+
       - name: Set up Pi's minimum Node version
         if: matrix.lane == 'harness' && matrix.pi-version == '1.0.0'
         uses: actions/setup-node@v4

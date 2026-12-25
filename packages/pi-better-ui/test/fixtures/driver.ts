@@ -1,0 +1,120 @@
+import { appendFileSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+
+const scenario = process.env.UI_TEST_CASE;
+const trace = process.env.UI_TEST_TRACE!;
+const marker = "中段_81X";
+const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
+const log = (kind: string, data = {}) => appendFileSync(trace, JSON.stringify({ kind, ...data }) + "\n");
+const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const columns = (...fields: string[]) => fields.map(field => ({ field, label: field[0].toUpperCase() + field.slice(1) }));
+
+export default function (pi: ExtensionAPI) {
+  let requests = 0;
+  let turns = 0;
+  let boundRef: string | undefined;
+  let viewHandle: { current(): unknown } | undefined;
+  pi.events.on("pi-ui/1:register", (value: any) => { viewHandle = value.handle; });
+  pi.on("session_start", () => pi.events.emit("pi-ui/1:discover", undefined));
+  pi.on("tool_call", (event, ctx) => {
+    if (scenario === "deny" && event.toolName === source) return { block: true, reason: "Synthetic permission denied" };
+    if (event.toolName === "ui_render") {
+      log("declaration", { id: event.toolCallId, input: event.input });
+      if (scenario === "cancel" && ctx.hasUI) ctx.ui.setEditorText("DRAFT_IN_PROGRESS");
+      if (scenario === "revoked") pi.events.emit("pi-ui/1:invalidate", undefined);
+    }
+  });
+  pi.on("tool_result", event => {
+    if (scenario === "redact" && event.toolName === source) return { content: [{ type: "text", text: "Withheld" }] };
+  });
+  pi.on("tool_execution_end", (event, ctx) => {
+    const text = event.result.content.map(item => item.type === "text" ? item.text : "").join("");
+    if (event.toolName === "ui_bind" && !event.isError) boundRef = text;
+    if (event.toolName.startsWith("mcp__")) {
+      const path = (event.result.details as { fullOutputPath?: string })?.fullOutputPath;
+      log("capture", { error: event.isError, markerText: text.includes(marker), markerStructured: JSON.stringify(event.result.structuredContent ?? null).includes(marker),
+        markerTemp: path ? readFileSync(path, "utf8").includes(marker) : false });
+    }
+    if (event.toolName === "ui_render") log("render", { id: event.toolCallId, text, draft: ctx.ui.getEditorText(), closed: !viewHandle?.current() });
+  });
+  pi.on("agent_end", (event, ctx) => {
+    log("turn", { number: ++turns, requests });
+    const last = event.messages.at(-1);
+    if (scenario === "live" && last?.role === "assistant" && last.stopReason === "error") {
+      log("provider-error", { message: (last.errorMessage ?? "Unknown provider error").replaceAll(process.env.OPENAI_API_KEY ?? "<unset>", "[redacted]").slice(0, 250) });
+      ctx.shutdown();
+      return;
+    }
+    if ((scenario === "reuse" || scenario === "live") && turns < 3) ctx.ui.notify(`READY_${turns}`, "info");
+    else if (ctx.mode === "tui") ctx.shutdown();
+  });
+
+  if (scenario === "live") {
+    pi.on("context_with_system", event => {
+      const encoded = JSON.stringify(event.messages);
+      const system = createHash("sha256").update(JSON.stringify(event.messages[0])).digest("hex");
+      log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
+        actions: event.messages.filter(message => message.role === "toolResult" && message.toolName === "ui_render" &&
+          message.content.some(block => block.type === "text" && block.text.includes('"action":"continue"'))).length, system });
+    });
+    return;
+  }
+
+  // The provider is deterministic. Pi still executes the installed extension, Codemode and MCP.
+  let firstPrompt: string | undefined;
+  pi.registerProvider("synthetic-ui", {
+    api: "synthetic-ui-api", apiKey: "fixture", baseUrl: "http://127.0.0.1",
+    models: [{ id: "fixture", name: "Fixture", reasoning: false, input: ["text"], cost: zero, contextWindow: 128000, maxTokens: 4096 }],
+    streamSimple(model, context) {
+      const stream = createAssistantMessageEventStream();
+      const encoded = JSON.stringify(context.messages);
+      const system = JSON.stringify(context.messages[0]);
+      firstPrompt ??= system;
+      const results = context.messages.filter(message => message.role === "toolResult");
+      const resultText = results.map(message => message.content.map(block => block.type === "text" ? block.text : "").join("")).join("\n");
+      log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
+        actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
+        skill: encoded.includes("Interactive results") });
+      const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
+      const ref = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/)?.[0] ?? (scenario === "parentfail" ? boundRef : undefined) ?? "missing";
+      let content;
+      if (requests === 1 && scenario !== "resume") {
+        const code = `const { ref } = await tools.ui_bind({name: '${source}'}); const value = await tools.${source}({});
+          ${scenario === "ambiguous" ? `await tools.${source}({});` : ""}
+          ${scenario === "parentfail" ? "throw Error('Synthetic parent failure after read');" : ""}
+          if (value.isError) return {ref, error: 'source unavailable'};
+          const data = value.structuredContent ?? JSON.parse(value.content[0].text);
+          const path = Object.keys(data)[0]; return {ref, path, fields: Object.keys(data[path][0])}`;
+        content = [call("codemode", { code })];
+      } else if ((requests === 1 && scenario === "resume") || requests === 2 || (scenario === "reuse" && requests === 3)) {
+        const fees = scenario === "reuse" && requests === 3;
+        const input = scenario === "issues" ? { ref, title: "Browse issues", path: ["nodes"], key: "number", columns: columns("title", "state") } :
+          { ref, title: fees ? "Compare fee sources" : "Browse catalog", path: ["items"], key: "id", fields: "fields",
+            columns: fees ? columns("name", "unit", "basis", "date") : columns("name", "question"),
+            details: ["description", "capabilities"], ...(fees ? { includeKeys: ["d7", "d8"] } : {}) };
+        content = [call("ui_render", input)];
+        if (scenario === "mixed") content.push(call("codemode", { code: "return 'Other tool ran'" }));
+      } else {
+        content = [{ type: "text", text: (scenario === "print" || scenario === "resume") ? resultText.split("\n").slice(1).join("\n") : "Follow-up received" }];
+      }
+      const message = { role: "assistant", content: [], api: model.api, model: model.id, provider: model.provider,
+        timestamp: Date.now(), stopReason: "pending", usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } } } as any;
+      queueMicrotask(() => {
+        stream.push({ type: "start", partial: message });
+        for (const block of content) {
+          const contentIndex = message.content.length;
+          message.content.push(block);
+          const kind = block.type === "toolCall" ? "toolcall" : "text";
+          stream.push({ type: `${kind}_start`, contentIndex, partial: message } as any);
+          stream.push({ type: `${kind}_end`, contentIndex, partial: message, toolCall: block, content: (block as any).text } as any);
+        }
+        message.stopReason = content[0].type === "toolCall" ? "toolUse" : "stop";
+        stream.push({ type: "done", reason: message.stopReason, message });
+        stream.end();
+      });
+      return stream;
+    },
+  });
+}
