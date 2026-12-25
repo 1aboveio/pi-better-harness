@@ -28,7 +28,7 @@ test("an ordinary package edit selects only the workspace lane", () => {
 });
 
 test("the standalone UI runtime, skill and packaged fixture select Pi compatibility", () => {
-  for (const path of ["src/index.ts", "src/interaction.ts", "skills/interactive-results/SKILL.md",
+  for (const path of ["src/index.ts", "src/interaction.ts", "skills/gen-ui/SKILL.md",
     "test/fixtures/domain/SKILL.md", "test/installed.py"]) {
     assert.deepEqual(selected([`packages/pi-better-ui/${path}`]), ["workspace", "extensions"], path);
   }
