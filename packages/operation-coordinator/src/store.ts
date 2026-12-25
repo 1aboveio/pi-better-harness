@@ -6,7 +6,7 @@
  * synchronous and transactional; a refusal throws `StoreError` with a typed code
  * and leaves no partial record.
  */
-import { expireWaits, overdueOperations } from "./expiry.ts";
+import { expireWaits, overdueOperationPage, overdueOperations } from "./expiry.ts";
 import { setUpgradeFence } from "./upgrade.ts";
 import { ensureSharedCallbackClaims, parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback, type CallbackRecovery, type ParentCallbackScope, type ParentCallbackPage, type RecentBackgroundTerminalPage } from './background-parent-callbacks.ts';
 import { BackgroundRequests, ensureBackgroundRequestIndex } from "./background-requests.ts";
@@ -145,6 +145,7 @@ export interface Store {
     reserveBackgroundHistory(...args: Tail<Parameters<typeof reserveBackgroundHistory>>): ReturnType<typeof reserveBackgroundHistory>;
     removeBackgroundHistory(...args: Tail<Parameters<typeof removeBackgroundHistory>>): ReturnType<typeof removeBackgroundHistory>;
     overdueOperations(): OperationRecord[];
+    overdueOperationPage(options?: Parameters<typeof overdueOperationPage>[1]): ReturnType<typeof overdueOperationPage>;
     expireWaits(): number;
     hasSubagentManagement(): boolean;
     serverAssignmentCleanupRevision(): number;
@@ -160,7 +161,7 @@ export interface Store {
     handoffResultScope(input: Parameters<typeof handoffResultScope>[1]): ReturnType<typeof handoffResultScope>;
     resultSupervision(operationId: string): ReturnType<typeof resultSupervision>;
     resultSupervisions(activeOnly?: boolean, hostId?: string): ReturnType<typeof resultSupervisions>;
-    activeResultSupervisionPage(limit: number, after?: number): ReturnType<typeof activeResultSupervisionPage>;
+    activeResultSupervisionPage(limit: number, after?: number | string): ReturnType<typeof activeResultSupervisionPage>;
     handoffResultSupervision(input: Parameters<typeof handoffResultSupervision>[1]): ReturnType<typeof handoffResultSupervision>;
     handoffResultSupervisions(input: Parameters<typeof handoffResultSupervisions>[1]): ReturnType<typeof handoffResultSupervisions>;
     recoverResultSupervision(input: Parameters<typeof recoverResultSupervision>[1]): void;
@@ -235,6 +236,8 @@ export interface Store {
      * transaction, before anything can be delivered.
      */
     recordTerminalOutcome(input: RecordTerminalOutcomeInput): RecordTerminalOutcomeResult;
+    /** Isolate one expiry within an existing observation transaction. */
+    tryPublishExpiry(input: RecordTerminalOutcomeInput): { error: unknown } | undefined;
     getOperation(operationId: string): OperationRecord | null;
     listOperations(filter?: OperationFilter): OperationRecord[];
     /**
@@ -389,7 +392,8 @@ function sharedBackgroundStartupStamp(ctx: StoreContext): string {
 
 function sharedBackgroundStartupCurrent(ctx: StoreContext): boolean {
     const recorded = getRow(ctx, `SELECT value FROM schema_meta WHERE key=?
-        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_callback_claims')`, SHARED_BACKGROUND_STARTUP)?.value;
+        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_callback_claims')
+        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='operations_local_expiry')`, SHARED_BACKGROUND_STARTUP)?.value;
     return typeof recorded === "string" && recorded === sharedBackgroundStartupStamp(ctx);
 }
 
@@ -522,6 +526,7 @@ export function openStore(options: StoreOptions): Store {
         reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
         removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },
         overdueOperations() { alive(); return overdueOperations(ctx); },
+        overdueOperationPage(options) { alive(); return overdueOperationPage(ctx, options); },
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal(instance) {
             if (options.sharedBackground || coordinationStatus().storageSchema !== SCHEMA_VERSION) {
@@ -653,6 +658,21 @@ export function openStore(options: StoreOptions): Store {
         recordTerminalOutcome(input) {
             alive();
             return writeTerminalOutcome(ctx, input);
+        },
+        tryPublishExpiry(input) {
+            alive();
+            if (!ctx.transactionDepth) throw new StoreError("validation", "Expiry publication requires an observation transaction.");
+            // Nested coordinator calls normally share the whole transaction.
+            // Preserve the outer lease check while isolating evidence, waits and
+            // outbox mutations belonging to a single rejected publication.
+            ctx.db.exec("SAVEPOINT expiry_item");
+            try {
+                writeTerminalOutcome(ctx, input);
+            } catch (error) {
+                ctx.db.exec("ROLLBACK TO expiry_item; RELEASE expiry_item");
+                return { error };
+            }
+            ctx.db.exec("RELEASE expiry_item");
         },
         getOperation(operationId) {
             alive();

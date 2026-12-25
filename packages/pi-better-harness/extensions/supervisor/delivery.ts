@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { getAgentDir, parseSessionEntries, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { matchesSupervisorScope, supervisorSubjectOwner, type SupervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
@@ -51,9 +51,7 @@ function inScope(leaf: string | null, entries: Map<string, SessionEntry>, delive
   return leaf === null && matchesSupervisorScope(owner, branch.reverse(), { branchId: delivery.owner.branchId, outcomeId: delivery.outcomeId }, supervisorAssignment(owner));
 }
 
-function inspectTranscript(ctx: RecipientContext, delivery: ApprovedSupervisorDelivery, owner: SupervisorSubjectOwner) {
-  const file = ctx.sessionManager.getSessionFile();
-  if (!file) return;
+function readTranscript(file: string, delivery: ApprovedSupervisorDelivery) {
   let transcript: string;
   try {
     transcript = readFileSync(file, "utf8");
@@ -72,14 +70,25 @@ function inspectTranscript(ctx: RecipientContext, delivery: ApprovedSupervisorDe
     if (entry.type === "custom_message" && entry.customType === SUPERVISOR_DELIVERY
       && (entry.details as { deliveryId?: string } | undefined)?.deliveryId === delivery.deliveryId) matches.push(entry);
   }
-  const match = matches[0];
-  if (!match) return { index };
+  return { index, matches };
+}
+
+function transcriptStamp(file: string) {
+  try {
+    const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+    if (stat?.isFile() && stat.ino) return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("/");
+  } catch { /* Without file identity, read the transcript directly. */ }
+}
+
+function deliveryProof(transcript: ReturnType<typeof readTranscript>, delivery: ApprovedSupervisorDelivery,
+  owner: SupervisorSubjectOwner): SupervisorDeliveryResult | undefined {
+  const match = transcript?.matches[0];
+  if (!match) return;
   const deliveredAt = Date.parse(match.timestamp);
-  const proof: SupervisorDeliveryResult = matches.length === 1 && match.content === delivery.approvedText && Number.isFinite(deliveredAt)
-    && match.display === true && inScope(match.parentId, index, delivery, owner)
+  return transcript.matches.length === 1 && match.content === delivery.approvedText && Number.isFinite(deliveredAt)
+    && match.display === true && inScope(match.parentId, transcript.index, delivery, owner)
     ? { status: "receipt", deliveryId: delivery.deliveryId, entryId: match.id, deliveredAt }
     : { status: "indeterminate", reason: "conflicting-entry" };
-  return { index, proof };
 }
 
 /** Call at a recipient delivery boundary. The context and send API must belong to the same attachment.
@@ -92,13 +101,30 @@ export async function reconcileSupervisorDelivery(
   delivery: ApprovedSupervisorDelivery,
   state: SupervisorDeliveryState,
 ): Promise<SupervisorDeliveryResult> {
+  let snapshot: { manager: RecipientContext["sessionManager"]; file: string; stamp: string; transcript: NonNullable<ReturnType<typeof readTranscript>> } | undefined;
+  function observeTranscript(manager: RecipientContext["sessionManager"]) {
+    const file = manager.getSessionFile();
+    if (!file) return;
+    const stamp = transcriptStamp(file);
+    if (snapshot?.manager === manager && snapshot.file === file && snapshot.stamp === stamp) return snapshot.transcript;
+    const transcript = readTranscript(file, delivery);
+    // Reuse parsing across claim and arm only for an unchanged file. Each observation
+    // still recomputes the current leaf, scope and send policy.
+    snapshot = undefined;
+    if (stamp && transcript) {
+      if (transcriptStamp(file) !== stamp) return;
+      snapshot = { manager, file, stamp, transcript };
+    }
+    return transcript;
+  }
   const observe = (maySend: boolean): SupervisorDeliveryResult | { status: "ready"; ctx: RecipientContext; owner: SupervisorSubjectOwner; steer: boolean } => {
     const ctx = recipient.currentContext();
     const owner = ctx && supervisorSubjectOwner(recipient.agentDir ?? getAgentDir(), ctx.cwd, ctx.sessionManager.getSessionId());
     if (!ctx || !owner || owner.workspace !== delivery.owner.workspace || owner.sessionId !== delivery.owner.sessionId)
       return { status: "pending", reason: "recipient-unavailable" };
-    const transcript = inspectTranscript(ctx, delivery, owner);
-    if (transcript?.proof) return transcript.proof;
+    const transcript = observeTranscript(ctx.sessionManager);
+    const proof = deliveryProof(transcript, delivery, owner);
+    if (proof) return proof;
     if (!transcript) return { status: "pending", reason: "transcript-unavailable" };
     if (!inScope(ctx.sessionManager.getLeafId(), transcript.index, delivery, owner))
       return { status: "pending", reason: "scope-changed" };
@@ -157,6 +183,7 @@ export async function reconcileSupervisorDelivery(
   }
   if (current.steer && error === undefined) return { status: "in-flight" };
   // A successful call can still lack a persisted entry. Evidence comes from the actual custom message.
-  const proof = inspectTranscript(current.ctx, delivery, current.owner)?.proof;
+  const file = current.ctx.sessionManager.getSessionFile();
+  const proof = file ? deliveryProof(readTranscript(file, delivery), delivery, current.owner) : undefined;
   return proof ?? { status: "indeterminate", reason: "no-receipt", ...(error === undefined ? {} : { error }) };
 }

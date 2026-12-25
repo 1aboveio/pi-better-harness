@@ -704,9 +704,10 @@ describe("harness timing: orphaned runs and memory", () => {
 
     it("releases a run's progress state once it is no longer live, whatever ended it", async () => {
         await withFakeClock(async () => {
-            const h = await makeHarness();
+            // The recipient can still append failures.jsonl after the lost child's exit.
+            const h = await makeHarness({ sessionId: "timing-lost-progress" });
             try {
-                const run = await spawnRun(h, { deadline_minutes: 0, max_minutes: 0, stuck_minutes: 5 });
+                const run = await spawnRun(h, { deadline_minutes: 0, max_minutes: 0, stuck_minutes: 5, removeAfterRuntime: true });
                 await tick();
                 assert.ok(progressCacheIdsForTests().includes(run.id), "held while running");
                 const meta = readMeta(run.id);
@@ -717,6 +718,7 @@ describe("harness timing: orphaned runs and memory", () => {
                 await tick();
                 assert.equal(progressCacheIdsForTests().includes(run.id), false, "released after reconcile marks it lost");
                 await reap(run);
+                assert.ok(existsSync(runDir(run.id)), "keep the run until the failure recipient and daemon have exited");
             } finally { await h.shutdown(); }
         });
     });

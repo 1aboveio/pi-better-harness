@@ -31,7 +31,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { appendFileSync, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync, } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync, } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { validateCondition } from "../conditions.mjs";
 import { SUPERVISOR_FENCE_WAIT_MS, SUPERVISOR_RECORD_VERSION, SUPERVISOR_TASK_ID_PATTERN, SUPERVISOR_TASK_ID_PREFIX, } from "./types.mjs";
@@ -523,7 +523,11 @@ function stopRequestProblem(taskId) {
     };
 }
 export function readStopRequest(directory, taskId) {
-    return readJsonRecord(supervisorPaths(directory, taskId).stop, stopRequestProblem(taskId)).value;
+    const path = supervisorPaths(directory, taskId).stop;
+    // Check on every tick, but avoid a failed open and exception for idle runners.
+    if (!existsSync(path))
+        return undefined;
+    return readJsonRecord(path, stopRequestProblem(taskId)).value;
 }
 /** Keep the earliest request time when a stop is repeated. */
 export function writeStopRequest(directory, request) {

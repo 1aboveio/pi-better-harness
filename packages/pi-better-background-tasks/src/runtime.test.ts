@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { failurePath } from "./failures.js";
 import { getCallbackBatcher } from "./shared-callback-batcher.js";
-import { readMeta, taskDir, writeMeta } from "./registry.js";
+import { onMetaChanged, readMeta, taskDir, writeMeta } from "./registry.js";
 import { createBackgroundTaskRuntime, resumeRunningTask, resumeScheduledWork, spawnTask, startWatchTask, stopTask, suspendScheduledWork } from "./runtime.js";
 import { actionableFailures, readFailureState } from "./shared-failure-observations.js";
 import { formatLaunch } from "./tools.js";
@@ -525,6 +525,59 @@ describe("runtime", () => {
       })]);
     } finally {
       rmSync(taskDir(id), { recursive: true, force: true });
+    }
+  });
+
+  it.each(["exit", "deadline", "cancel"] as const)("backs off idle tmux polls and handles %s", async (action) => {
+    vi.useFakeTimers();
+    // The filesystem clock keeps advancing while fake timers are paused.
+    vi.setSystemTime(Date.now() + 60_000);
+    const runtime = createBackgroundTaskRuntime();
+    const empty = successfulResult("__PI_BG_STATUS__=running\n__PI_BG_SIZE__=0\n");
+    const runner = new FakeRemoteRunner([
+      successfulResult("__PI_BG_TMUX_PATH__=/usr/bin/tmux\n__PI_BG_TMUX_VERSION__=tmux 3.4\n"),
+      successfulResult(""),
+      ...Array(15).fill(empty),
+      ...(action === "exit" ? [
+        successfulResult("__PI_BG_STATUS__=running\n__PI_BG_SIZE__=4\nlog\n"),
+        successfulResult("__PI_BG_STATUS__=0\n__PI_BG_SIZE__=4\n"),
+      ] : [successfulResult("")]),
+    ]);
+    const run = runner.runOnce.bind(runner);
+    runner.runOnce = async (...args) => ({ ...await run(...args), endedAt: Date.now() });
+    const started = Date.now();
+    const meta = runtime.spawnTask(fakePi, {
+      command: "sleep 300", callback: false, ssh: { host: "idle.example" },
+      timeout_seconds: action === "deadline" ? 11.75 : 60,
+    }, process.cwd(), undefined, undefined, { remoteRunner: runner });
+    const checks: number[] = [];
+    const unsubscribe = onMetaChanged(current => {
+      if (current?.id === meta.id && current.lastCheckedAt !== undefined) checks.push(current.lastCheckedAt - started);
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(11_600);
+      // Polls at 0, 100, 300, 700, 1500 ms and then once per second.
+      expect(runner.runCalls).toHaveLength(2 + 15);
+      expect(checks).toEqual([0, 10_500]);
+      expect(readMeta(meta.id)?.lastCheckedAt).toBe(started + 10_500);
+      if (action === "cancel") await runtime.stopTask(fakePi, meta.id);
+      else await vi.advanceTimersByTimeAsync(action === "deadline" ? 150 : 1_000);
+      const result = readMeta(meta.id);
+      if (action === "exit") {
+        expect(result).toMatchObject({ status: "succeeded", remote: { logOffset: 4 } });
+        expect(readFileSync(meta.logPath, "utf8").match(/log\n/g)).toHaveLength(1);
+        expect(checks).toEqual([0, 10_500, 12_500, 12_600]);
+      } else {
+        expect(result?.status).toBe(action === "cancel" ? "cancelled" : "timed_out");
+        expect(runner.runCalls.at(-1)?.command).toContain("tmux kill-session");
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(runner.runCalls).toHaveLength(18);
+      }
+    } finally {
+      unsubscribe();
+      runtime.suspendScheduledWork();
+      vi.useRealTimers();
+      rmSync(taskDir(meta.id), { recursive: true, force: true });
     }
   });
 

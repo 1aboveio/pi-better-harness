@@ -124,6 +124,7 @@ import {
     nextRunId,
     writeMeta,
     readMeta,
+    isRunStorageBusy,
     listMetas,
     listActiveMetasForParent,
     shutdownChildIds,
@@ -528,9 +529,26 @@ let sessionTornDown = false;
 let outcomeHost = createOutcomeHost();
 const outcomeAdmission = new Map<string, () => boolean>();
 const outcomeEnqueuing = new Set<string>();
-let outcomeTicker: ReturnType<typeof setInterval> | undefined;
+let outcomeRetry: ReturnType<typeof setTimeout> | undefined;
 const pendingRecipientRecovery = new Map<string, Set<"timing" | "health" | "failure" | "completion" | "assignment">>();
+const inactiveRecipients = new Set<string>();
 const observedRecipientRows = new Map<string, string>();
+function cancelOutcomeRetry(): void {
+    if (outcomeRetry) clearTimeout(outcomeRetry);
+    outcomeRetry = undefined;
+}
+
+function scheduleOutcomeRetry(pi: ExtensionAPI): void {
+    if (sessionTornDown || !hasWorkObservationContext() || pendingRecipientRecovery.size === inactiveRecipients.size) {
+        cancelOutcomeRetry();
+    } else if (!outcomeRetry) {
+        outcomeRetry = setTimeout(() => {
+            outcomeRetry = undefined;
+            recoverAssignmentOutcomes(pi);
+        }, 1000);
+        outcomeRetry.unref();
+    }
+}
 function trackRecipientRecovery(id: string, kind: "timing" | "health" | "failure" | "completion" | "assignment"): void {
     let pending = pendingRecipientRecovery.get(id);
     if (!pending) pendingRecipientRecovery.set(id, pending = new Set());
@@ -539,7 +557,11 @@ function trackRecipientRecovery(id: string, kind: "timing" | "health" | "failure
 function finishRecipientRecovery(id: string, kind: "timing" | "health" | "failure" | "completion" | "assignment"): void {
     const pending = pendingRecipientRecovery.get(id);
     pending?.delete(kind);
-    if (!pending?.size) pendingRecipientRecovery.delete(id);
+    if (!pending?.size) {
+        pendingRecipientRecovery.delete(id);
+        inactiveRecipients.delete(id);
+        if (pendingRecipientRecovery.size === inactiveRecipients.size) cancelOutcomeRetry();
+    }
 }
 
 /**
@@ -762,9 +784,25 @@ async function tryEnqueueAssignmentOutcome(pi: ExtensionAPI, meta: RunMeta): Pro
  * path never takes a live pi's terminal callback (#625, DEV-226 criterion 5).
  */
 function recoverAssignmentOutcomes(pi: ExtensionAPI): void {
+    try {
+        recoverPendingRecipients(pi);
+    } finally {
+        scheduleOutcomeRetry(pi);
+    }
+}
+
+function recoverPendingRecipients(pi: ExtensionAPI): void {
     for (const [id, pending] of pendingRecipientRecovery) {
+        if (inactiveRecipients.has(id)) continue;
         const meta = readMeta(id);
         if (!meta) { pendingRecipientRecovery.delete(id); continue; }
+        // A tree switch or a changed row can make this recipient eligible again.
+        // Keep the obligation, but skip disk and coordinator reads until then.
+        if (callbackSuppressionReason(meta)?.startsWith("origin branch ")) {
+            inactiveRecipients.add(id);
+            if (pending.has("assignment")) void enqueueAssignmentOutcome(pi, meta);
+            continue;
+        }
         if (pending.has("timing")) {
             replayTimingWakes(pi, meta);
             if (!meta.timing?.pendingWakes?.some(wake => !timingWakeReceipt(id, wake.key))) finishRecipientRecovery(id, "timing");
@@ -797,6 +835,7 @@ function observeRecipientNotifications(pi: ExtensionAPI): void {
         const revision = JSON.stringify(row);
         if (observedRecipientRows.get(meta.id) === revision) continue;
         observedRecipientRows.set(meta.id, revision);
+        inactiveRecipients.delete(meta.id);
         if (meta.timing?.pendingWakes?.length) trackRecipientRecovery(meta.id, "timing");
         if (!meta.assignment && meta.completionCallbackPendingAt !== undefined && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined
             && (meta.management || ownedByThisParent(meta) || (meta.supervisionInterruptedAt !== undefined && isAbandonedByParent(meta, realProcessProbe)))) trackRecipientRecovery(meta.id, "completion");
@@ -1418,11 +1457,17 @@ function reconcileHealth(ids?: readonly string[]): void {
                     }
                     interruptedReconciliation = observed.reconciliation;
                 }
-            } catch { /* best-effort; the ordinary reconciliation below still runs */ }
+            } catch (error) {
+                if (ids && isRunStorageBusy(error)) throw error;
+                // Other failures still allow ordinary reconciliation below.
+            }
         }
         try {
             if (enforceTiming(pi, meta, now)) continue;
-        } catch { /* timing is best-effort per tick; supervision below still runs */ }
+        } catch (error) {
+            if (ids && isRunStorageBusy(error)) throw error;
+            // Other timing failures still allow supervision below.
+        }
 
         if (meta.status === "running" || meta.status === "orphaned") {
             const result = interruptedReconciliation ?? reconcileRun(meta, realProcessProbe, now);
@@ -5093,6 +5138,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         agentSessionSettings.restore(ctx);
         try { noteCatalogHost(catalogHostFrom(ctx)); } catch { /* catalog inspection stays undecided */ }
         restoreDelegationMode(ctx);
+        inactiveRecipients.clear();
         recoverAssignmentOutcomes(pi);
     });
 
@@ -5118,8 +5164,6 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         configureWorkObservation(PiCodingAgent.getAgentDir(), activeCallbackOrigin, () => {
             observeRecipientNotifications(pi);
         }, startup?.managed.status === "available" ? startup.managed.owner : undefined);
-        outcomeTicker ??= setInterval(() => recoverAssignmentOutcomes(pi), 1000);
-        outcomeTicker.unref();
     }
     pi.on("session_start", async (event, ctx) => {
         idleUsage = undefined;
@@ -5153,11 +5197,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         mainAgentTools.clear();
         activeCallbackOrigin = callbackOriginFromContext(ctx);
         pendingRecipientRecovery.clear();
+        inactiveRecipients.clear();
         observedRecipientRows.clear();
         cancelDeferredObservation();
         stopWorkObservation();
-        if (outcomeTicker) clearInterval(outcomeTicker);
-        outcomeTicker = undefined;
+        cancelOutcomeRetry();
         const sessionOwner = foreground;
         const restoreObservationForSession = () => {
             if (sessionTornDown || foreground !== sessionOwner) return;
@@ -5318,8 +5362,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         cancelDeferredObservation();
         stopWorkObservation();
         pendingNavigatorDismissals.clear();
-        if (outcomeTicker) clearInterval(outcomeTicker);
-        outcomeTicker = undefined;
+        cancelOutcomeRetry();
         outcomeAdmission.clear();
         closeOutcomeHost(outcomeHost);
         if (typeof unsubscribeOutcomeWorkflow === "function") unsubscribeOutcomeWorkflow();

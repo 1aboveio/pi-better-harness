@@ -57,7 +57,7 @@ import { TASK_BUILTINS } from "./shared-task-sandbox.domain.mjs";
 import { describeTaskTools, planTaskTools, selectEffectiveTaskTools } from "./subagent-tools.domain.mjs";
 import { announceExecutionAdapter, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveCommandSettings, resolveSubagentPermissions, } from "./permission-policy.domain.mjs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, listMetas, listActiveMetasForParent, shutdownChildIds, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
+import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, isRunStorageBusy, listMetas, listActiveMetasForParent, shutdownChildIds, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
 import { captureProcessIdentity, extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, isAbandonedByParent, needsMonitoring, observeRunHealth, realProcessProbe, reconcileRun, resetChildEventLogCursor, } from "./health.domain.mjs";
 import { assignBatchJobNames, batchLaunchOutputSchema, batchLaunchResult, mergeJobOptions, nextBatchId, normalizeSessionSelector, planBatchLaunches, validateBatchPlan, } from "./batch.mjs";
 import { formatCapacityRejectMessage, getSharedCapacityGate, } from "./capacity.mjs";
@@ -271,9 +271,27 @@ let sessionTornDown = false;
 let outcomeHost = createOutcomeHost();
 const outcomeAdmission = new Map();
 const outcomeEnqueuing = new Set();
-let outcomeTicker;
+let outcomeRetry;
 const pendingRecipientRecovery = new Map();
+const inactiveRecipients = new Set();
 const observedRecipientRows = new Map();
+function cancelOutcomeRetry() {
+    if (outcomeRetry)
+        clearTimeout(outcomeRetry);
+    outcomeRetry = undefined;
+}
+function scheduleOutcomeRetry(pi) {
+    if (sessionTornDown || !hasWorkObservationContext() || pendingRecipientRecovery.size === inactiveRecipients.size) {
+        cancelOutcomeRetry();
+    }
+    else if (!outcomeRetry) {
+        outcomeRetry = setTimeout(() => {
+            outcomeRetry = undefined;
+            recoverAssignmentOutcomes(pi);
+        }, 1000);
+        outcomeRetry.unref();
+    }
+}
 function trackRecipientRecovery(id, kind) {
     let pending = pendingRecipientRecovery.get(id);
     if (!pending)
@@ -283,8 +301,12 @@ function trackRecipientRecovery(id, kind) {
 function finishRecipientRecovery(id, kind) {
     const pending = pendingRecipientRecovery.get(id);
     pending?.delete(kind);
-    if (!pending?.size)
+    if (!pending?.size) {
         pendingRecipientRecovery.delete(id);
+        inactiveRecipients.delete(id);
+        if (pendingRecipientRecovery.size === inactiveRecipients.size)
+            cancelOutcomeRetry();
+    }
 }
 function isConversationIdentityReason(reason) {
     return reason === NO_ACTIVE_SESSION_REASON
@@ -498,10 +520,26 @@ async function tryEnqueueAssignmentOutcome(pi, meta) {
     });
 }
 function recoverAssignmentOutcomes(pi) {
+    try {
+        recoverPendingRecipients(pi);
+    }
+    finally {
+        scheduleOutcomeRetry(pi);
+    }
+}
+function recoverPendingRecipients(pi) {
     for (const [id, pending] of pendingRecipientRecovery) {
+        if (inactiveRecipients.has(id))
+            continue;
         const meta = readMeta(id);
         if (!meta) {
             pendingRecipientRecovery.delete(id);
+            continue;
+        }
+        if (callbackSuppressionReason(meta)?.startsWith("origin branch ")) {
+            inactiveRecipients.add(id);
+            if (pending.has("assignment"))
+                void enqueueAssignmentOutcome(pi, meta);
             continue;
         }
         if (pending.has("timing")) {
@@ -547,6 +585,7 @@ function observeRecipientNotifications(pi) {
         if (observedRecipientRows.get(meta.id) === revision)
             continue;
         observedRecipientRows.set(meta.id, revision);
+        inactiveRecipients.delete(meta.id);
         if (meta.timing?.pendingWakes?.length)
             trackRecipientRecovery(meta.id, "timing");
         if (!meta.assignment && meta.completionCallbackPendingAt !== undefined && meta.completionCallbackSentAt === undefined && meta.completionCallbackSuppressedAt === undefined
@@ -1144,13 +1183,19 @@ function reconcileHealth(ids) {
                     interruptedReconciliation = observed.reconciliation;
                 }
             }
-            catch { }
+            catch (error) {
+                if (ids && isRunStorageBusy(error))
+                    throw error;
+            }
         }
         try {
             if (enforceTiming(pi, meta, now))
                 continue;
         }
-        catch { }
+        catch (error) {
+            if (ids && isRunStorageBusy(error))
+                throw error;
+        }
         if (meta.status === "running" || meta.status === "orphaned") {
             const result = interruptedReconciliation ?? reconcileRun(meta, realProcessProbe, now);
             if (result.status === "lost" && meta.assignment && directlySupervisedRunIds.has(meta.id))
@@ -4316,6 +4361,7 @@ function installSubagents(pi, managed, generationFd) {
         }
         catch { }
         restoreDelegationMode(ctx);
+        inactiveRecipients.clear();
         recoverAssignmentOutcomes(pi);
     });
     let restoreObservation;
@@ -4339,8 +4385,6 @@ function installSubagents(pi, managed, generationFd) {
         configureWorkObservation(PiCodingAgent.getAgentDir(), activeCallbackOrigin, () => {
             observeRecipientNotifications(pi);
         }, startup?.managed.status === "available" ? startup.managed.owner : undefined);
-        outcomeTicker ??= setInterval(() => recoverAssignmentOutcomes(pi), 1000);
-        outcomeTicker.unref();
     }
     pi.on("session_start", async (event, ctx) => {
         idleUsage = undefined;
@@ -4379,12 +4423,11 @@ function installSubagents(pi, managed, generationFd) {
         mainAgentTools.clear();
         activeCallbackOrigin = callbackOriginFromContext(ctx);
         pendingRecipientRecovery.clear();
+        inactiveRecipients.clear();
         observedRecipientRows.clear();
         cancelDeferredObservation();
         stopWorkObservation();
-        if (outcomeTicker)
-            clearInterval(outcomeTicker);
-        outcomeTicker = undefined;
+        cancelOutcomeRetry();
         const sessionOwner = foreground;
         const restoreObservationForSession = () => {
             if (sessionTornDown || foreground !== sessionOwner)
@@ -4539,9 +4582,7 @@ function installSubagents(pi, managed, generationFd) {
         cancelDeferredObservation();
         stopWorkObservation();
         pendingNavigatorDismissals.clear();
-        if (outcomeTicker)
-            clearInterval(outcomeTicker);
-        outcomeTicker = undefined;
+        cancelOutcomeRetry();
         outcomeAdmission.clear();
         closeOutcomeHost(outcomeHost);
         if (typeof unsubscribeOutcomeWorkflow === "function")

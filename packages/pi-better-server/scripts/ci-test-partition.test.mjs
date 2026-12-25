@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const script = fileURLToPath(new URL("./ci-test-partition.mjs", import.meta.url));
 const expected = readdirSync(new URL("../test/", import.meta.url))
   .filter(name => name.endsWith(".test.ts")).map(name => `test/${name}`).sort();
-const standalone = ["test/runtime-standalone.test.ts"];
+const standalone = ["test/runtime-standalone.test.ts", "test/runtime-embedded-observation-io.test.ts"];
 const recovery = ["test/runtime-result-supervision.test.ts", "test/startup-ensure.test.ts"];
 
 function select(suite, partition) {

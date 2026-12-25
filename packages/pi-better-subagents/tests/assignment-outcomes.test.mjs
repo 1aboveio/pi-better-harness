@@ -12,7 +12,7 @@ register(new URL("./pi_host_stub_hooks.mjs", import.meta.url));
 const { default: extension } = await import("../index.ts");
 const { getCallbackBatcher } = await import("../shared-callback-batcher.ts");
 const { finalizeRun } = await import("../finalization.ts");
-const { listMetasForOrigin, writeMeta, readMeta, runDir, logPathFor, removeRunDirectory } = await import("../registry.ts");
+const { listMetasForOrigin, writeMeta, readMeta, runDir, logPathFor, removeRunDirectory, getRegistryIoMetrics, resetRegistryIoMetrics } = await import("../registry.ts");
 const { registerAssignmentAttempt, coordinatorPath, readOutcome } = await import("../assignment-outcomes.ts");
 const { commitAssignmentTerminal, outcomeTranscriptReceipt } = await import("../assignment-outcomes.ts");
 const { assignmentFor } = await import("../assignment-projection.mjs");
@@ -123,6 +123,31 @@ function endedAssignment(id, conversationId) {
     finalizeRun(id, 0);
     return { store, meta: readMeta(id) };
 }
+
+test("empty and inactive recipient recovery stays asleep until the branch returns", async t => {
+    const intervals = t.mock.method(globalThis, "setInterval");
+    const timeouts = t.mock.method(globalThis, "setTimeout");
+    const idle = host("empty-recipient");
+    try {
+        await idle.start();
+        assert.equal(intervals.mock.calls.filter(call => call.arguments[1] === 1000).length, 0);
+    } finally { await idle.close(); }
+    const { store, meta } = failedAssignment("sleeping-branch", "return-here");
+    const h = host("parent", { entries: [{ id: "elsewhere", type: "custom", customType: "anchor" }] });
+    try {
+        await h.start();
+        assert.equal(h.sent.length, 0);
+        assert.match(readMeta(meta.id).outcomeDeliveryDeferredReason, /inactive/);
+        resetRegistryIoMetrics();
+        const before = timeouts.mock.callCount();
+        for (let i = 0; i < 32; i++) h.pi.events.emit("pi-better-workflow:changed");
+        assert.equal(getRegistryIoMetrics().metadataFileReads, 0);
+        assert.equal(timeouts.mock.calls.slice(before).filter(call => call.arguments[1] === 1000).length, 0);
+        h.entries[0].id = "return-here";
+        await h.handlers.get("session_tree")({}, h.ctx);
+        await deliveredOutcome(h, meta);
+    } finally { await h.close(); store.close(); }
+});
 
 test("paused Goal still receives failed assignment notification without starting a turn", async () => {
     const { store, meta } = failedAssignment("paused-notification");

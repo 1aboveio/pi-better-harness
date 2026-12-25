@@ -5,7 +5,9 @@ const suites = {
   server: { shards: 7, recovery: false },
   compat: { shards: 6, recovery: true },
 };
-const standalone = ["runtime-standalone"];
+// These fixtures run one at a time. Starting 32 Embedded workers alongside
+// history reconstruction can exhaust both tests' wall-clock budgets.
+const standalone = ["runtime-standalone", "runtime-embedded-observation-io"];
 const recovery = ["runtime-result-supervision", "startup-ensure"];
 
 // Rounded per-file TAP durations from hosted run 49000430739 across Pi 1.0,

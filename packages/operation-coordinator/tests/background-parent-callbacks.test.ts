@@ -3,6 +3,7 @@ import { afterEach, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { claimSharedParentCallbacks } from '../src/background-parent-callbacks.ts';
 import { createContext } from '../src/sqlite.ts';
+import { overdueOperationPage } from '../src/expiry.ts';
 import { cleanupHarnesses, createHarness, parentOwner, workerOwner } from './support.ts';
 import { SHARED_BACKGROUND_DATABASE, SHARED_BACKGROUND_DIRECTORY, type Store, type OwnerIdentity } from '../index.ts';
 import { mkdirSync } from 'node:fs';
@@ -91,6 +92,25 @@ for (const count of [16, 256]) test(`recovery skips ${count} unclaimed callbacks
         assert.ok(held > 0, 'the probe observed real held claims');
         assert.equal(missing, 0);
     } finally { builtin.close(); db.close(); }
+});
+
+test('a stamped shared database gains the local expiry index on upgrade', () => {
+    const h = createHarness();
+    const root = join(dirname(h.path), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const initial = h.reopen({ path, sharedBackground: true });
+    operation(initial, 'legacy');
+    const db = new DatabaseSync(path);
+    try {
+        db.exec(`DROP INDEX operations_local_expiry;
+            UPDATE operations SET created_at=1;
+            UPDATE schema_meta SET value=json_set(value, '$[1]', (SELECT schema_version FROM pragma_schema_version))
+            WHERE key='shared_background_startup_v1'`);
+        const upgraded = h.reopen({ path, sharedBackground: true });
+        assert.deepEqual(upgraded.overdueOperationPage({ localOnly: true }).operationIds, ['legacy']);
+        assert.equal(upgraded.getOperation('legacy')?.phase, 'running');
+    } finally { db.close(); h.closeStore(); }
 });
 
 test('upgrading preserves pending claims and follows releases and re-registration by older writers', () => {
@@ -234,6 +254,42 @@ test('pending and recent queries decode only bounded relevant rows among 10000 h
     assert.match(JSON.stringify(pendingPlan),/SEARCH p USING COVERING INDEX background_parent_callbacks_owner/);
     db.close();h.closeStore();
 });
+test('expiry reads only eligible operations among 10000 historical completions', () => {
+    const h = createHarness();
+    const db = new DatabaseSync(h.path);
+    try {
+        history(db, 10_000);
+        db.exec(`WITH RECURSIVE other(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM other WHERE n<10000)
+            INSERT INTO operations(operation_id,task_id,launch_token,owner_kind,owner_workspace,owner_session_id,
+                observer_kind,observer_version,phase,health,created_at,updated_at)
+            SELECT 'other-'||n,'task-other-'||n,'token-'||n,'parent-session','workspace','other',
+                'other','1','running','active',0,0 FROM other`);
+        for (const id of ['old', 'later', 'tied', 'new']) operation(h.store, id);
+        db.exec(`UPDATE operations SET created_at=1 WHERE operation_id IN ('old','tied');
+            UPDATE operations SET created_at=2 WHERE operation_id='later'`);
+        const prepare = db.prepare.bind(db);
+        const plans: string[] = [];
+        db.prepare = sql => {
+            if (sql.includes('created_at <= ?')) {
+                plans.push(JSON.stringify(prepare(`EXPLAIN QUERY PLAN ${sql}`).all()));
+            }
+            return prepare(sql);
+        };
+        const ctx = createContext(db);
+        assert.deepEqual(overdueOperationPage(ctx, { localOnly: true }).operationIds, ['old', 'tied', 'later']);
+        const rowId = String(db.prepare("SELECT rowid FROM operations WHERE operation_id='old'").get()!.rowid);
+        assert.deepEqual(overdueOperationPage(ctx, { localOnly: true, after: { createdAt: 1, rowId } }).operationIds, ['tied', 'later']);
+        // A tuple comparison alone re-reads every earlier row with the
+        // same timestamp. Require an index seek on both parts of the key.
+        assert.ok(plans.some(plan => /created_at=\? AND rowid>\?/.test(plan)), JSON.stringify(plans));
+        assert.equal(plans.length, 2);
+        for (const plan of plans) {
+            assert.match(plan, /SEARCH operations USING INDEX operations_local_expiry/);
+            assert.doesNotMatch(plan, /TEMP B-TREE/);
+        }
+    } finally { db.close(); h.closeStore(); }
+});
+
 test('legacy seeding is bounded, durable across restart and never repeats a completed migration',()=>{
     const h=createHarness(), db=new DatabaseSync(h.path);
     history(db,600);

@@ -7,6 +7,24 @@ import { DatabaseSync } from "node:sqlite";
 afterEach(cleanupHarnesses);
 const transfer = (operationId: string) => ({ operationId, expectedHostId: "host-1", directory: "/supervisor", hostId: "server:epoch-1", epoch: "epoch-1" });
 
+test("result discovery resumes on adjacent rowids beyond the safe integer range", () => {
+    const { store, path } = createHarness();
+    const db = new DatabaseSync(path);
+    try {
+        for (const id of ["first", "second", "third"]) {
+            store.registerOperation({ operationId: id, taskId: id, launchToken: id, owner: workerOwner,
+                observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "host-1" } });
+            store.handoffResultSupervision(transfer(id));
+        }
+        db.exec("UPDATE operations SET rowid=rowid+9007199254741000");
+        const first = store.activeResultSupervisionPage(1);
+        const second = store.activeResultSupervisionPage(1, first.next);
+        const rest = store.activeResultSupervisionPage(2, second.next);
+        assert.deepEqual([first, second, rest].map(page => page.grants.map(item => item.grant.operationId)), [["first"], ["second"], ["third"]]);
+        assert.equal(rest.next, 0);
+    } finally { db.close(); }
+});
+
 test("result supervision follows exact shared changes and detects a retained-feed gap", () => {
     const { store, path } = createHarness();
     const baseline = store.resultSupervisionChanges();

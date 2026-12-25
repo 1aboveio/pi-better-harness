@@ -6,11 +6,39 @@ import { MAX_TASK_LIFETIME_MS } from "./task-lifetime.mjs";
 import { cancelGeneration } from "./waits.mjs";
 const reason = "24-hour task lifetime exceeded";
 const batch = 8;
+export function overdueOperationPage(ctx, options = {}) {
+    const { after, localOnly } = options;
+    // Advance by index keys even when a task payload cannot be decoded.
+    const index = localOnly ? 'operations_local_expiry' : 'operations_expiry';
+    const cutoff = ctx.now() - MAX_TASK_LIFETIME_MS;
+    const candidates = `SELECT rowid AS rid, created_at, operation_id
+        FROM operations INDEXED BY ${index}
+        WHERE phase = 'running' AND terminal_revision = 0 AND created_at <= ?
+        ${localOnly ? "AND observer_kind = 'local-supervisor'" : ""}`;
+    // A tuple comparison starts at the first row of the millisecond. Two
+    // disjoint seeks avoid revisiting earlier rows with the same timestamp.
+    const range = after ? `${candidates} AND created_at = ? AND rowid > CAST(? AS INTEGER)
+        UNION ALL ${candidates} AND created_at > ?` : `${candidates} AND created_at >= 0`;
+    // Keep 64-bit rowids exact. Never coerce a binary ID to a different task's identity.
+    const rows = getRows(ctx, `SELECT CAST(rid AS TEXT) AS cursor_id, created_at,
+        CASE WHEN typeof(operation_id)='text' AND instr(operation_id, char(0))=0 THEN operation_id END AS operation_id
+        FROM (${range} ORDER BY created_at, rid LIMIT ?)`, cutoff, ...(after ? [after.createdAt, after.rowId, cutoff, after.createdAt] : []), batch);
+    const last = rows.length === batch ? rows.at(-1) : undefined;
+    const operationIds = [], invalidRows = [];
+    for (const row of rows) {
+        if (typeof row.operation_id === 'string')
+            operationIds.push(row.operation_id);
+        else
+            invalidRows.push(columnText(row, 'cursor_id'));
+    }
+    return { operationIds, invalidRows,
+        next: last && { createdAt: columnNumber(last, 'created_at'), rowId: columnText(last, 'cursor_id') } };
+}
 export function overdueOperations(ctx) {
-    return getRows(ctx, `SELECT operation_id FROM operations WHERE phase = 'running' AND terminal_revision = 0
-        AND created_at <= ? ORDER BY created_at LIMIT ?`, ctx.now() - MAX_TASK_LIFETIME_MS, batch)
-        .map(row => getOperation(ctx, columnText(row, "operation_id")))
-        .filter(operation => operation.phase === "running");
+    return overdueOperationPage(ctx).operationIds.flatMap(id => {
+        const operation = getOperation(ctx, id);
+        return operation?.phase === 'running' ? [operation] : [];
+    });
 }
 export function expireWaits(ctx) {
     const now = ctx.now();
