@@ -32,20 +32,22 @@ function respectReservation(text: string) {
 // Only an explicit user transition can separate task instructions. Keep the whole
 // transition message, including reservations and every subsequent clarification.
 function startsSeparateTask(text: string) {
-  return /^(?:(?:start |begin )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)\s*[:：.\-]|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)\s*[:：。])/iu.test(text.trimStart()) ||
-    /\bI (?:explicitly )?delegate [^.?!]+ to Auto Mode\b/i.test(text);
+  const instruction = text.normalize("NFKC").trimStart();
+  // Never treat a quoted example or a delegation of one subdecision as a reset.
+  if (/["“”`]|^>/.test(instruction)) return false;
+  return /(?:^|[.!?。！？]\s*)(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)\b|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(instruction);
 }
 
 function instructions(branch: SessionEntry[]) {
   let start = 0;
-  let newTask = false;
+  let completion = -1;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type === "custom" && entry.customType === OUTCOME_ENTRY) {
-      const data = entry.data as { version?: number; newTask?: boolean } | undefined;
-      newTask ||= data?.version === 1 && data.newTask === true;
+      const data = entry.data as { version?: number; outcome?: { status?: string } } | undefined;
+      if (completion < 0 && data?.version === 1 && ["complete", "cancelled"].includes(data.outcome?.status ?? "")) completion = i;
     }
-    if (!newTask || entry.type !== "message" || entry.message.role !== "user") continue;
+    if (entry.type !== "message" || entry.message.role !== "user") continue;
     const content = entry.message.content;
     const first = typeof content === "string" ? content : content[0]?.type === "text" ? content[0].text : "";
     if (startsSeparateTask(first)) {
@@ -68,6 +70,9 @@ function instructions(branch: SessionEntry[]) {
       check(block.type === "text", "Non-text user instruction");
       return block.text;
     }).join("\n");
+    // A restriction expressly limited to a finished task expires with it. It
+    // cannot remove any other message, including a simultaneous handoff.
+    if (i < completion && /\bfor (?:this|that) task only\b/i.test(text) && !/\b(?:next|then|new task|afterwards)\b/i.test(text)) continue;
     respectReservation(text);
 
     remaining -= Buffer.byteLength(text);

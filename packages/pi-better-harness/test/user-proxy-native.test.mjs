@@ -67,6 +67,8 @@ for (const [name, prior, instruction] of [
   ["long request", [], `${reservation} ${"Implement local report pagination. ".repeat(64)}`],
   ["clarification", [`${intent} ${reservation}`], "Also keep the existing report response shape while adding that pagination."],
   ["intermediate correction", [intent, reservation], "Keep the same format."],
+  ["narrow delegation", [`New task: ${intent} ${reservation}`], "I delegate the report column order to Auto Mode."],
+  ["quoted example", [`New task: ${intent} ${reservation}`], 'Document the example "I delegate sorting to Auto Mode".'],
 ]) test(`an explicit user reservation stays manual after a ${name}`, { timeout }, async t => {
   const owner = await proxySession(t, { mode: "auto", prior, instruction });
   owner.resolve(recommendation);
@@ -83,6 +85,7 @@ for (const [scenario, reserved, handoff] of [
   ["a delayed newTask record cannot discard the initiating reservation", true, false],
   ["a completed task's reservation does not block the next delegated decision", false, false],
   ["an explicit replacement releases the prior task-specific reservation", false, "replacement"],
+  ["a user can switch tasks in prose before a task marker exists", false, "prose"],
   ["a single instruction can close a task and reserve a decision on the next task", true, true],
   ["a clarification after completion retains the combined handoff", true, "clarified"],
 ]) test(scenario, { timeout }, async t => {
@@ -97,11 +100,11 @@ for (const [scenario, reserved, handoff] of [
   owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, { objective: "Fix help text", status: handoff === "replacement" ? "active" : "complete" }) });
   if (handoff === "clarified") say("Also keep the existing response shape.");
   if (!combined) {
-    const prefix = handoff === "replacement" ? "New unrelated task: " : "";
+    const prefix = handoff === "replacement" ? "New unrelated task: " : handoff === "prose" ? "The prior task is finished. Switch to a separate task: " : "";
     say(`${prefix}${intent} ${reserved ? reservation : "I delegate the pagination strategy to Auto Mode."}`);
     say("Also keep the existing response shape.");
   }
-  owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: true, outcome: prepareOutcome(null, { objective: intent }, true) });
+  owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: handoff !== "prose", outcome: prepareOutcome(null, { objective: intent }, true) });
   owner.start();
   await owner.pending();
   if (!reserved) {
