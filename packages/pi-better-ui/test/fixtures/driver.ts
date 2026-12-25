@@ -46,10 +46,15 @@ export default function (pi: ExtensionAPI) {
   });
   if (web && process.env.UI_WEB_REFRESH) {
     const path = process.env.UI_WEB_REFRESH;
-    const watcher = watch(path, { persistent: false }, () => {
-      if (readFileSync(path, "utf8") === "refresh") pi.setSessionName("Fixture conversation updated");
+    let watcher: ReturnType<typeof watch> | undefined;
+    pi.on("session_start", (_event, ctx) => {
+      watcher = watch(path, { persistent: false }, () => {
+        const command = readFileSync(path, "utf8");
+        if (command === "refresh") pi.setSessionName("Fixture conversation updated");
+        if (command === "quit") ctx.shutdown();
+      });
     });
-    pi.on("session_shutdown", () => watcher.close());
+    pi.on("session_shutdown", () => watcher?.close());
   }
   if (scenario === "branch") {
     pi.registerCommand("redirect-fixture", {

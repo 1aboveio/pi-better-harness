@@ -49,7 +49,11 @@ def until(check, label):
 def stop(proc):
     if proc.poll() is None:
         os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3)
 
 
 def run(root, harness, standalone, pi, case, screenshots, executable):
@@ -217,20 +221,35 @@ process.on('SIGTERM', () => { web.close(); });
             error.add_note(f"Snapshot failed: {snapshot_error}")
         raise
     finally:
-        try:
-            browser("close")
-        except Exception as close_error:
-            if failures:
-                failures[0].add_note(f"Browser cleanup failed: {close_error}")
-            else:
-                raise
-        finally:
-            if terminal:
+        cleanup_errors = []
+
+        def cleanup(label, action):
+            try:
+                action()
+            except Exception as error:
+                cleanup_errors.append(f"{label}: {error}")
+
+        def close_terminal():
+            if terminal.poll() is not None:
+                return
+            refresh.write_text("quit")
+            try:
+                terminal.wait(timeout=3)
+            except subprocess.TimeoutExpired:
                 stop(terminal)
-            os.close(control)
-            if drain is not None:
-                drain.wait(timeout=5)
-            stop(console)
+
+        cleanup("Browser", lambda: browser("close"))
+        if terminal is not None:
+            cleanup("Pi", close_terminal)
+        cleanup("PTY", lambda: os.close(control))
+        if drain is not None:
+            cleanup("PTY capture", lambda: drain.wait(timeout=5))
+        cleanup("Console", lambda: stop(console))
+        if failures:
+            for error in cleanup_errors:
+                failures[0].add_note(error)
+        elif cleanup_errors:
+            raise RuntimeError("Fixture cleanup failed: " + "\n".join(cleanup_errors))
 
 
 def main():
