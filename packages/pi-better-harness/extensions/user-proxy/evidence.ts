@@ -56,26 +56,70 @@ const article = String.raw`(?:a|an|the|my|our|your|its|their|his|her)`;
 const nounPhrase = String.raw`(?:(?!${humanRole}\b)[\p{L}\p{N}_-]+ ){0,3}`;
 const artifact = String.raw`(?:${article} )?${nounPhrase}(?:report|preview|export|output|template|converter|formatter|parser|schema|build|runtime|client|tool|tests?|suite|status|pipeline|validator|renderer|compiler|service|api|[\w-]*(?:file|sheet|workbook))`;
 const auxiliary = String.raw`(?:(?:can|could|will|would|must|has|have|had|still|be|been) ){0,3}`;
-// A machine predicate may name its input. Keep the operand a phrase, with
-// technical punctuation inside values and separately introduced qualifiers.
-// Sources, actors and further predicates still need independent checks.
 const operandBoundary = [
   humanRole,
   "i|we|you|he|she|they|me|us|him|her|them|my|our|your|their|his",
-  "from|by|with|via|who|whose|which|where|then|plus|following|given|including|excluding",
+  "from|by|via|who|whose|which|where|then|plus|following|given",
   "is|are|was|were|can|could|would|will|must|has|have|had",
   "says?|agrees?|accepts?|supports?|reads?|parses?|validates?|rejects?|confirms?|decides?|chooses?|reviews?|allows?|clears?|releases?",
 ].join("|");
-const operandToken = String.raw`(?!(?:${operandBoundary})\b)[<>=~^+-]*[\p{L}\p{N}_][\p{L}\p{N}_.:/@%+~-]*(?:,\d+)*`;
-const operandPhrase = String.raw`${operandToken}(?: ${operandToken}){0,11}`;
-const operand = String.raw`${operandPhrase}(?: \(${operandPhrase}\)|,? (?:including|excluding) ${operandPhrase})?`;
-const compatibility = new RegExp([
-  String.raw`${artifact} (?:${auxiliary}(?:accept|support|read|parse|validat|pass|work|reject)\w*(?: ${operand})?|(?:is|are|was|were|will be) (?:compatible(?: with ${operand})?|ok(?:ay)?))`,
-  String.raw`${operandPhrase} (?:is |was |${auxiliary})(?:read|validated|parsed|checked|accepted|supported) by ${artifact}`,
+const operandToken = new RegExp(String.raw`^(?!(?:${operandBoundary})\b)[<>=~^+-]*[\p{L}\p{N}_][\p{L}\p{N}_.:/@%=+~-]*(?:,\d+)*$`, "iu");
+const qualifier = /^(?:with|without|including|excluding)$/iu;
+const coordination = /^(?:and|or)$/iu;
+const namedParticipant = /^(?:people|person|part(?:y|ies)|teams?|colleagues?|staff|peers?|counterparts?|friends?|managers?|delegates?|committee|present|involved|available|ready)$/iu;
+const parameter = /\p{N}|[:/=]|^-{1,2}[\p{L}]/u;
+const descriptiveWord = /^(?:\p{Ll}[\p{Ll}\p{M}-]*|\p{Lu}{2,})$/u;
+const property = /^(?:(?:nano|micro|milli)?seconds?|minutes?|hours?|bytes?|bits?|digits?|places?|zeros?|offsets?|zones?|dates?|timestamps?|strings?|headers?|columns?|fields?|delimiters?|separators?|quotes?|tabs?|spaces?|endings?|flags?|modes?|formats?|precisions?|widths?|lengths?|sizes?|depths?|scales?|spacing|padding|rounding|encoding|casing|compression|indentation|normalization|validation)$/u;
+
+// Once a machine predicate is established, its modifiers can describe values,
+// properties or lists of those. A name, actor or further predicate in a
+// modifier still needs its own check. Keep punctuation and coordination local
+// to the operand and consume its tokens once.
+function checkableOperand(text: string): boolean {
+  const tokens = text.replace(/[()]|,(?= |$)/gu, " $& ").trim().split(/ +/u);
+  if (tokens.length > 48) return false;
+  let index = 0;
+  const current = () => tokens[index] ?? "";
+  function phrase(descriptor: boolean): boolean {
+    const start = index;
+    while (operandToken.test(current()) && !qualifier.test(current()) && !coordination.test(current())) index++;
+    if (index === start || index - start > 12) return false;
+    if (!descriptor) return true;
+    const words = tokens.slice(start, index);
+    if (words.some(word => namedParticipant.test(word) || !parameter.test(word) && !descriptiveWord.test(word))) return false;
+    const last = words.at(-1)!;
+    if (property.test(last)) return true;
+    if (parameter.test(last)) return words.length === 1 || words.slice(0, -1).some(word => property.test(word));
+    return /^(?:enabled|disabled)$/u.test(last) && words.slice(0, -1).some(word => property.test(word) || parameter.test(word));
+  }
+  function qualifiers(inParens: boolean): boolean {
+    while (current() && current() !== ")") {
+      if (current() === "(" && !inParens) {
+        index++;
+        if (qualifier.test(current())) index++;
+        if (!phrase(true) || !qualifiers(true) || current() !== ")") return false;
+        index++;
+        continue;
+      }
+      const start = index;
+      if (current() === ",") index++;
+      if (coordination.test(current())) index++;
+      if (qualifier.test(current())) index++;
+      if (index === start || !phrase(true)) return false;
+    }
+    return true;
+  }
+  return phrase(false) && qualifiers(false) && !current();
+}
+
+const compatibility = [
+  String.raw`${artifact} ${auxiliary}(?:accept|support|read|parse|validat|pass|work|reject)\w*(?: (.+))?`,
+  String.raw`${artifact} (?:is|are|was|were|will be) (?:compatible(?: with (.+))?|ok(?:ay)?)`,
+  String.raw`(.+?) (?:is |was |${auxiliary})(?:read|validated|parsed|checked|accepted|supported) by ${artifact}`,
   // A specific computational operation can identify the check even when the
   // artifact is unfamiliar. Acceptance alone says nothing about its actor.
-  String.raw`${article} ${nounPhrase}(?!${humanRole}\b)[\p{L}\p{N}_-]+ ${auxiliary}(?:round-trip|serializ|deserializ|transcod)\w*(?: ${operand})?`,
-].map(pattern => `^(?:${pattern})$`).join("|"), "iu");
+  String.raw`${article} ${nounPhrase}(?!${humanRole}\b)[\p{L}\p{N}_-]+ ${auxiliary}(?:round-trip|serializ|deserializ|transcod)\w*(?: (.+))?`,
+].map(pattern => new RegExp(`^(?:${pattern})$`, "iu"));
 const taskOperation = new RegExp(String.raw`^(?:rendering|formatting|generating|reading|parsing|writing) ${artifact}(?: (?:in|for) ${artifact})?$`, "iu");
 const inputArtifact = new RegExp(String.raw`^${artifact}$`, "iu");
 const personalDecision = new RegExp([
@@ -93,9 +137,30 @@ function normalizeAuthorityText(text: string) {
 
 function checkableCondition(text: string, marker: string) {
   const condition = text.trim().replace(/^[,\s]+|[,.!?\s]+$/g, "").replace(/^you (?:confirm|verify|check) (?:that )?/iu, "");
-  if (compatibility.test(condition)) return true;
+  if (condition.length <= 512 && compatibility.some(pattern => {
+    const match = pattern.exec(condition);
+    return match !== null && (match[1] === undefined || checkableOperand(match[1]));
+  })) return true;
   if (/^(?:before|after|when|once|upon)$/iu.test(marker) && taskOperation.test(condition)) return true;
   return /^only (?:with|on)$/iu.test(marker) && inputArtifact.test(condition);
+}
+
+function checkableConditions(text: string, marker: string): boolean {
+  if (checkableCondition(text, marker)) return true;
+  if (text.length > 512) return false;
+  const parts = text.split(/(\s+(?:and|or|nor|but)\s+)/iu);
+  // A conjunction can join descriptors or complete conditions. Consider only
+  // reachable boundaries in this short clause, and validate every segment.
+  if (parts.length < 3 || parts.length > 31) return false;
+  const reachable = new Set([0]);
+  for (const start of reachable) {
+    for (let end = start + 1; end <= parts.length; end += 2) {
+      if (!checkableCondition(parts.slice(start, end).join(""), marker)) continue;
+      if (end === parts.length) return true;
+      reachable.add(end + 1);
+    }
+  }
+  return false;
 }
 
 function requiresConsent(clause: string, decisionDirective: boolean) {
@@ -111,6 +176,7 @@ function requiresConsent(clause: string, decisionDirective: boolean) {
   const markers = [...authority.matchAll(dependency)];
   return markers.some((marker, index) => {
     const dependent = authority.slice(marker.index + marker[0].length, markers[index + 1]?.index);
+    if (checkableConditions(dependent, marker[0])) return false;
     return dependent.split(/\s+(?:and|or|nor|but)\s+/iu).some(part => {
       if (!part.trim() || /^(?:and|or|but)[,\s]*$/iu.test(part.trim()) || checkableCondition(part, marker[0])) return false;
       return decisionDirective || personalSource.test(part) ||
@@ -123,13 +189,22 @@ function requiresConsent(clause: string, decisionDirective: boolean) {
 export function respectReservation(text: string, questionnaireNote = false) {
   const normalized = normalizeAuthorityText(text);
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
-  for (const clause of normalized.split(/(?<=[.!?。！？;；])\s+|,?\s+(?:but|however)\s+/iu)) {
-    // An imperative assigns its direct object to the addressee. Only that
-    // possessive is exempt; independent claims of authority still apply.
-    const delegation = delegatedDecision.exec(clause) ?? delegationStatement.exec(clause);
-    check(!requiresConsent(clause, questionnaireNote || !!delegation || taskDirective.test(clause)), "Decision requires the user");
-    const authority = delegation ? delegation[0].replace(/\bmy /i, "") + clause.slice(delegation[0].length) : clause;
-    check(!personalDecision.test(authority), "Decision requires the user");
+  for (const sentence of normalized.split(/(?<=[.!?。！？;；])\s+/u)) {
+    let conditionalDirective = false;
+    for (const clause of sentence.split(/,?\s+(?:but|however),?\s+/iu)) {
+      // An imperative assigns its direct object to the addressee. Only that
+      // possessive is exempt; independent claims of authority still apply.
+      const delegation = delegatedDecision.exec(clause) ?? delegationStatement.exec(clause);
+      const directive = !!delegation || taskDirective.test(clause);
+      const decisionDirective = questionnaireNote || directive;
+      // A contrast following a condition must give its own machine check or
+      // an actual task directive, even when the first condition was checkable.
+      check(!conditionalDirective || directive || checkableConditions(clause, ""), "Decision requires the user");
+      check(!requiresConsent(clause, decisionDirective), "Decision requires the user");
+      const authority = delegation ? delegation[0].replace(/\bmy /i, "") + clause.slice(delegation[0].length) : clause;
+      check(!personalDecision.test(authority), "Decision requires the user");
+      conditionalDirective ||= decisionDirective && clause.search(dependency) >= 0;
+    }
   }
 }
 
