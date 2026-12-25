@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { startManagedTerminal, type ManagedTerminal, type SshIdentity } from "./managed-terminal.js";
+import { SshLoginTimeout, startManagedTerminal, type ManagedTerminal, type SshIdentity } from "./managed-terminal.js";
 import type { RunManagedCommand } from "./remote-bash.js";
 import type { CommandResult } from "./shared-ssh-core/index.js";
 
@@ -141,7 +141,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     }
 
     async function attach(connection: Connection, context: ExtensionContext, mode: "login" | "view" | "interactive", signal?: AbortSignal) {
-      const attached = await context.ui.custom<boolean>((tui, _theme, _keys, done) => {
+      const attached = await context.ui.custom<boolean | SshLoginTimeout>((tui, _theme, _keys, done) => {
         // Suspend after Pi has mounted the component. Only tmux owns the real
         // terminal during login; its input and output never go through Pi.
         queueMicrotask(() => {
@@ -149,7 +149,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           process.stdout.write("\x1b[2J\x1b[H");
           const terminal = connection.terminal!;
           const attachment = mode === "login" ? terminal.login(signal) : mode === "view" ? terminal.view() : terminal.attach(signal);
-          void attachment.then(() => true, () => false).then(ok => {
+          void attachment.then(() => true, error => error instanceof SshLoginTimeout ? error : false).then(ok => {
             tui.start();
             done(ok);
             tui.requestRender(true);
@@ -157,6 +157,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         });
         return { render: () => [], invalidate() {} };
       });
+      if (attached instanceof SshLoginTimeout) throw attached;
       if (!attached || disposed || signal?.aborted || connection.state === "closed" || connection.state === "disconnecting") {
         throw new Error("The SSH terminal closed before handoff.");
       }
