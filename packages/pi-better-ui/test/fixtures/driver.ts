@@ -141,7 +141,7 @@ export default function (pi: ExtensionAPI) {
       const resultText = results.map(message => message.content.map(block => block.type === "text" ? block.text : "").join("")).join("\n");
       log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
-        skill: encoded.includes("Interactive results") });
+        skill: encoded.includes("# Generative UI for MCP results") });
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
       const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
       const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];

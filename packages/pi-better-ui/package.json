@@ -4,6 +4,11 @@
   "description": "Browse authorized MCP results and carry selections into the next Pi question.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/1aboveio/pi-better-harness.git",
+    "directory": "packages/pi-better-ui"
+  },
   "keywords": ["pi-package", "pi-extension", "mcp", "tui"],
   "pi": {
     "extensions": ["./src/index.ts"],

@@ -201,7 +201,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "ui_render", label: "Browse result", exposure: "model-only", parameters: renderSchema,
-    description: "Open a declared view of a previously bound result as the only call in this turn. Load the interactive-results skill for usage. Use text for simple answers.",
+    description: "Open a declared view of a previously bound result as the only call in this turn. Load the gen-ui skill for usage. Use text for simple answers.",
     async execute(id, params, signal, _update, ctx) {
       if (!renders.delete(id)) return output(solo);
       if (scope !== scopeOf(ctx) || signal?.aborted) return output(missing);

@@ -15,6 +15,7 @@ on:
           - pi-better-goal
           - pi-better-server
           - pi-better-model-router
+          - pi-better-ui
           - pi-better-harness
       harness_docs_base:
         description: "For a Harness documentation patch, reuse all runtime files from this published Harness version"
@@ -89,6 +90,7 @@ jobs:
             pi-better-goal) WORKSPACE="packages/pi-better-goal" ;;
             pi-better-server) WORKSPACE="packages/pi-better-server" ;;
             pi-better-model-router) WORKSPACE="packages/pi-better-model-router" ;;
+            pi-better-ui) WORKSPACE="packages/pi-better-ui" ;;
             pi-better-harness) WORKSPACE="packages/pi-better-harness" ;;
             *) echo "Unsupported package: $PACKAGE" >&2; exit 1 ;;
           esac
@@ -208,6 +210,11 @@ jobs:
               ;;
             pi-better-goal)
               check_pack_file /tmp/package-pack.json src/index.ts
+              ;;
+            pi-better-ui)
+              check_pack_file /tmp/package-pack.json src/index.ts
+              check_pack_file /tmp/package-pack.json skills/gen-ui/SKILL.md
+              check_pack_file /tmp/package-pack.json LICENSE
               ;;
             pi-better-model-router)
               check_pack_file /tmp/package-pack.json src/index.ts
