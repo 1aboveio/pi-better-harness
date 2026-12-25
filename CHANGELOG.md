@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.85.4] - 2026-12-25
+
+- Load the light and dark README logos from jsDelivr so a GitHub image server error no longer pushes the title onto a second line on pi.dev.
+
 ## [pi-better-harness@0.85.3] - 2026-12-25
 
 - Restore unfinished Todo steps at the next prompt after compaction. Progress updates keep dependency IDs and avoid repeating an unchanged Goal. Workflow-owned plans keep their own reminders.
