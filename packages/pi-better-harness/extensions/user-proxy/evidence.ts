@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { currentContinuationState, reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
-
 import { supervisorSubject, supervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
 import { restoreOutcome } from "../task-context/outcome-state.ts";
@@ -24,6 +23,30 @@ function transcript(ctx: ExtensionContext) {
   return [file, dev, ino, size, mtimeNs].join(":");
 }
 
+// The shared subject's display excerpts can omit an explicit user reservation. Keep the
+// complete scoped instructions or decline the request. Never infer authority from a suffix.
+function instructions(branch: SessionEntry[], first: string) {
+  const start = branch.findIndex(entry => entry.id === first);
+  check(start >= 0, "Missing original instruction");
+  const messages: string[] = [];
+  let remaining = 12000;
+  for (let i = start; i < branch.length; i++) {
+    const entry = branch[i];
+    check((entry.type as string) !== "context_edit", "Edited task context");
+    if (entry.type !== "message" || entry.message.role !== "user") continue;
+    const content = entry.message.content;
+    const text = typeof content === "string" ? content : content.map(block => {
+      check(block.type === "text", "Non-text user instruction");
+      return block.text;
+    }).join("\n");
+    remaining -= Buffer.byteLength(text);
+    check(text.trim() && remaining >= 0 && messages.length < 16, "Incomplete or oversized task instructions");
+    messages.push(text);
+  }
+  check(messages.length, "Missing user instruction");
+  return messages;
+}
+
 export function capture(ctx: ExtensionContext, toolCallId: string, questions: Question[]) {
   const session = ctx.sessionManager;
   const owner = supervisorSubjectOwner(getAgentDir(), ctx.cwd, session.getSessionId());
@@ -32,18 +55,20 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
   const scope = supervisorSubject(owner, branch);
   const goal = reconstructGoalSnapshot(branch);
   const outcome = restoreOutcome(branch, goal);
-  check(scope && scope.taskInstruction.trim(), "Missing original user instruction");
+  check(scope?.instructionId, "Missing original user instruction");
   check((!goal || goal.status === "active" && !currentContinuationState(ctx, goal.goalId)?.blocked) &&
     (!outcome || outcome.status === "active"), "Goal is paused, held or inactive");
   const turn = [...branch].reverse().find(e => e.type === "message" && e.message.role === "assistant");
   check(turn?.type === "message" && turn.message.role === "assistant" && turn.message.content.some(c =>
     c.type === "toolCall" && c.name === "ask_user_question" && c.id === toolCallId), "Missing original assistant turn");
-  const evidence: Record<string, string> = { intent: scope.taskInstruction };
-  if (scope.instruction !== scope.taskInstruction) evidence.latest = scope.instruction;
+  const [intent, ...clarifications] = instructions(branch, scope.instructionId);
+  const evidence: Record<string, string> = { intent };
+  if (clarifications.length) evidence.clarifications = JSON.stringify(clarifications);
   if (goal) evidence.goal = goal.objective;
   if (outcome) evidence.criteria = JSON.stringify({ objective: outcome.objective, boundaries: outcome.boundaries, doneWhen: outcome.doneWhen });
   const rules = Array.from(ctx.getSystemPrompt().matchAll(/<project_instructions [^>]*>\n?([\s\S]*?)<\/project_instructions>/g), m => m[1]).join("\n");
-  if (rules) evidence.rules = rules.slice(0, 4000);
+  if (rules) evidence.rules = rules;
+  check(Buffer.byteLength(JSON.stringify(evidence)) <= 20000, "Task instructions and rules exceed decision budget");
   const recent: string[] = [];
   for (let i = branch.length - 1; i >= 0 && recent.length < 8; i--) {
     const entry = branch[i];
@@ -65,7 +90,7 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
   if (recent.length) evidence.execution = recent.reverse().join("\n");
   check(!sensitive(JSON.stringify(evidence)) && !sensitive(JSON.stringify(questions)), "Sensitive context");
   check(!/\b(ask me|wait for me|do not decide|only i (can|will)|my (explicit )?(consent|approval)|manual only)\b|问我|等我|由我决定|手动确认/i.test(
-    [evidence.intent, evidence.latest, evidence.criteria, evidence.goal].join(" ")), "Decision requires the user");
+    [intent, ...clarifications, evidence.criteria, evidence.goal, rules].join(" ")), "Decision requires the user");
   const identity = { sessionId: owner.sessionId, owner: digest(owner), branch: scope.branchAnchor, turn: turn.id,
     scopeRevision: scope.revision, questionRevision: digest(questions), toolCallId };
   return { identity, evidence, revision: digest([identity, session.getLeafId(), transcript(ctx), evidence]) };

@@ -34,7 +34,7 @@ export function textOf(content) {
   return typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n");
 }
 
-export async function nativeQuestionSession(t, { questions = [question], extensions = [], activeGoal = false } = {}) {
+export async function nativeQuestionSession(t, { questions = [question], extensions = [], activeGoal = false, instruction = intent } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "user-proxy-native-")));
   const cwd = join(root, "workspace");
   const agentDir = join(root, "agent");
@@ -161,7 +161,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   t.after(unsubscribe);
 
   function start() {
-    running = session.prompt(intent);
+    running = session.prompt(instruction);
     // Several assertions can run before finish() observes the original rejection.
     void running.catch(() => {});
   }
@@ -221,7 +221,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
     }
     const entries = SessionManager.open(manager.getSessionFile()).getBranch();
     const messages = entries.filter(entry => entry.type === "message").map(entry => entry.message);
-    assert.deepEqual(messages.filter(message => message.role === "user").map(({ content }) => textOf(content)), [intent]);
+    assert.deepEqual(messages.filter(message => message.role === "user").map(({ content }) => textOf(content)), [instruction]);
     assert.equal(messages.filter(message => message.role === "toolResult" && message.toolCallId === questionCallId).length, 1);
     assert.ok(messages.some(message => message.role === "assistant" && message.model === "owner" && message.stopReason === "stop" &&
       textOf(message.content) === `Owner continued with ${textOf(delivered.content)}`));
