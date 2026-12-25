@@ -27,6 +27,11 @@ async function fixture(t: TestContext, events = createEventBus()) {
   await hooks.get("session_start")({}, ctx);
   return {
     ctx, manager, goal, pi,
+    reminder: () => hooks.get("before_agent_start")({ systemPrompt: "" }, ctx)?.message,
+    async compact(firstKept: string | null = null) {
+      manager.appendCompaction("Conversation summary only", firstKept, 1_000);
+      await hooks.get("session_compact")({ reason: "threshold", willRetry: false }, ctx);
+    },
     update: (input: unknown) => tools.get("update_todo").execute("", input, undefined, undefined, ctx),
     start() {
       manager.appendCustomEntry("pi-better-goal", goalSetEntry(goal, "command"));
@@ -36,6 +41,54 @@ async function fixture(t: TestContext, events = createEventBus()) {
     restore: () => hooks.get("session_tree")({}, ctx),
   };
 }
+
+test("the next prompt restores the unfinished Todo and Goal only when absent from active context", async t => {
+  const f = await fixture(t);
+  f.start();
+  await f.update({ todo: [{ step: "Verify payments", status: "in_progress" }] });
+  const first = f.reminder();
+  f.manager.appendCustomMessageEntry(first.customType, first.content, first.display, first.details);
+  assert.equal(f.reminder(), undefined);
+  await f.compact();
+  const restored = f.reminder();
+  assert.equal(restored.display, false);
+  assert.match(restored.content, /Deliver checkout/);
+  assert.match(restored.content, /\[in_progress\] Verify payments/);
+  f.manager.appendCustomMessageEntry(restored.customType, restored.content, restored.display, restored.details);
+  assert.equal(f.reminder(), undefined);
+  await f.update({ todo: [{ step: "Verify payments", status: "completed" }] });
+  assert.equal(f.reminder(), undefined);
+  await f.compact();
+  assert.doesNotMatch(f.reminder().content, /Verify payments/);
+});
+
+test("compaction that keeps a progress update restores only the missing Goal", async t => {
+  const f = await fixture(t);
+  f.start();
+  const goal = f.reminder();
+  f.manager.appendCustomMessageEntry(goal.customType, goal.content, goal.display, goal.details);
+  await f.update({ todo: [{ step: "Verify payments", status: "in_progress" }] });
+  const todo = f.reminder();
+  assert.match(todo.content, /Verify payments/);
+  const kept = f.manager.appendCustomMessageEntry(todo.customType, todo.content, todo.display, todo.details);
+  await f.compact(kept);
+  const restored = f.reminder();
+  assert.equal(restored.content, goal.content);
+  f.manager.appendCustomMessageEntry(restored.customType, restored.content, restored.display, restored.details);
+  assert.equal(f.reminder(), undefined);
+});
+
+test("a standalone Todo can be recovered without a Goal and stops after clearing", async t => {
+  const f = await fixture(t);
+  await f.update({ todo: [{ step: "Await approval", status: "blocked" }] });
+  await f.compact();
+  const reminder = f.reminder();
+  assert.match(reminder?.content ?? "", /\[blocked\] Await approval/);
+  f.manager.appendCustomMessageEntry(reminder.customType, reminder.content, reminder.display, reminder.details);
+  assert.equal(f.reminder(), undefined);
+  await f.update({ todo: [] });
+  assert.equal(f.reminder(), undefined);
+});
 
 test("projects stable IDs, open statuses, and dependency readiness without writing or waking", async t => {
   const f = await fixture(t);
@@ -104,30 +157,35 @@ test("omits skill-owned, bound, and dynamic workflow plans", async t => {
   f.start();
   await f.update({ todo: [{ id: "verify", step: "Verify checkout", status: "pending" }] });
   const absent = { action: "continuation", goalId: f.goal.goalId, enabled: true };
+  const checkWorkflow = () => {
+    assert.deepEqual(f.request(), absent);
+    assert.doesNotMatch(f.reminder().content, /Verify checkout/);
+  };
   f.manager.appendCustomEntry("pi-better-workflow", {
     version: 1, kind: "set", owner: { name: "resolve-issues", planOwner: "workflow" },
   });
-  assert.deepEqual(f.request(), absent);
+  checkWorkflow();
   f.manager.appendCustomEntry("pi-better-workflow", { version: 1, kind: "clear" });
   f.manager.appendCustomEntry(WORKFLOW_PLAN_ENTRY, {
     version: 1, kind: "set", owner: "resolve-issues", path: "unused.json", runId: "run",
   });
-  assert.deepEqual(f.request(), absent);
+  checkWorkflow();
   f.manager.appendCustomEntry(WORKFLOW_PLAN_ENTRY, { version: 1, kind: "clear" });
   f.manager.appendCustomEntry(DYNAMIC_ENTRY, { version: 1, pending: true });
   await f.restore();
-  assert.deepEqual(f.request(), absent);
+  checkWorkflow();
   const run = defineWorkflow({ objective: f.goal.objective, goalId: f.goal.goalId, criteria: ["Checkout succeeds"],
     steps: [{ id: "workflow-verify", title: "Verify workflow", output: "Verified checkout" }] }, []);
   f.manager.appendCustomEntry(DYNAMIC_ENTRY, { version: 1, run });
   await f.restore();
-  assert.deepEqual(f.request(), absent);
+  checkWorkflow();
   f.manager.appendCustomEntry(DYNAMIC_ENTRY, { version: 1, clear: true });
   await f.restore();
   assert.deepEqual(f.request().readyStepIds, ["verify"]);
+  assert.match(f.reminder().content, /\[pending\] Verify checkout/);
 });
 
-test("continuation reads only the matching owner's branch with 1 or 16 unrelated owners", async t => {
+test("continuation and prompt reminders read only the matching owner's branch with 1 or 16 unrelated owners", async t => {
   for (const count of [1, 16]) {
     await t.test(`${count} unrelated owners`, async t => {
       const events = createEventBus();
@@ -141,8 +199,12 @@ test("continuation reads only the matching owner's branch with 1 or 16 unrelated
         sessions.push(f);
       }
       const reads = sessions.map(f => t.mock.method(f.manager, "getBranch"));
+      const contexts = sessions.map(f => t.mock.method(f.manager, "buildContextEntries"));
       const writes = sessions.map(f => t.mock.method(f.pi, "appendEntry"));
       for (let i = 0; i < 2; i++) assert.deepEqual(sessions[0]!.request().readyStepIds, ["verify-0"]);
+      assert.match(sessions[0]!.reminder().content, /Verify checkout/);
+      assert.equal(contexts[0]!.mock.callCount(), 1);
+      assert.ok(contexts.slice(1).every(read => read.mock.callCount() === 0));
       assert.equal(reads[0]!.mock.callCount(), 1, "only the initial read reconstructs the branch");
       assert.ok(reads.slice(1).every(read => read.mock.callCount() === 0));
       assert.ok(writes.every(write => write.mock.callCount() === 0));
