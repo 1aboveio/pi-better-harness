@@ -34,7 +34,7 @@ export function textOf(content) {
   return typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n");
 }
 
-export async function nativeQuestionSession(t, { questions = [question], extensions = [], activeGoal = false, instruction = intent, prior = [] } = {}) {
+export async function nativeQuestionSession(t, { questions = [question], extensions = [], activeGoal = false, instruction = intent, prior = [], mirrorTerminal = false } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "user-proxy-native-")));
   const cwd = join(root, "workspace");
   const agentDir = join(root, "agent");
@@ -97,6 +97,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   let prompt, blocked, mounted, auditAppended;
   const lifecycle = [];
   const receipts = [];
+  const notifications = [];
   const results = [];
   const errors = [];
   const resources = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noSkills: true,
@@ -134,7 +135,8 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   const ui = session.extensionRunner.getUIContext();
   const keys = new KeybindingsManager(TUI_KEYBINDINGS);
   await session.bindExtensions({ mode: "tui", onError: error => errors.push(error.message ?? error.error),
-    uiContext: { ...ui, async custom(factory) {
+    uiContext: { ...ui, ...(mirrorTerminal && { setWidget(_id, factory) { factory?.(tui); } }),
+      notify(message) { notifications.push(message); }, async custom(factory) {
       const dialog = Promise.withResolvers();
       closeDialog = () => dialog.resolve(undefined);
       try {
@@ -167,7 +169,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
     blocked = Promise.withResolvers();
     mounted = Promise.withResolvers();
     auditAppended = Promise.withResolvers();
-    for (const events of [requests, lifecycle, receipts, results, auditRows]) events.length = 0;
+    for (const events of [requests, lifecycle, receipts, results, auditRows, notifications]) events.length = 0;
     instructions.push(text);
     running = session.prompt(text);
     // Several assertions can run before finish() observes the original rejection.
@@ -241,7 +243,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
       audit: entries.filter(entry => entry.type === "custom" && entry.customType === auditEntryType).map(entry => entry.data) };
   }
 
-  return { pi, session, manager, ctx, requests, receipts, results, start, duringQuestion, pending, manualAnswer, assertPending, finish,
+  return { pi, session, manager, ctx, requests, receipts, results, notifications, start, duringQuestion, pending, manualAnswer, assertPending, finish,
     waitForAudit: () => duringQuestion(auditAppended.promise, "User Proxy audit entry") };
 }
 

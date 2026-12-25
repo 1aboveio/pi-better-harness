@@ -35,7 +35,8 @@ const decisionNoun = String.raw`(?:choice|decision|selection|say|call)s?`;
 // constraint without changing who makes the decision.
 const modifiers = String.raw`(?:(?!(?:that|which|who|while|and|but)\b)[\w-]+ ){0,5}`;
 const decisionAction = String.raw`(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|mak(?:e|es|ing) ${modifiers}${decisionNoun})`;
-const decisionHolder = String.raw`(?:me|myself|(?:the )?user)`;
+const humanDecisionHolder = String.raw`(?:the )?(?:end )?user\b(?![ -]+proxy\b)`;
+const decisionHolder = String.raw`(?:me|myself|${humanDecisionHolder})`;
 const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
 const delegationStatement = new RegExp([
   String.raw`^(?:i (?:delegate|entrust|assign)|(?:i am|i'm) (?:delegating|entrusting|assigning))`,
@@ -358,6 +359,9 @@ const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
   String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to ${decisionHolder}|for ${decisionHolder} to (?:make|${decisionAction}))\b`,
   String.raw`\b${decisionNoun} belongs? to ${decisionHolder}\b`,
+  String.raw`\b${humanDecisionHolder} (?:alone )?(?:will|must|shall|can|should) (?:alone )?${decisionAction}\b`,
+  String.raw`\b${decisionNoun} (?:is|are|will be|must be|shall be) (?:made|chosen|decided|determined|selected) by ${decisionHolder}\b`,
+  String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:reserved|left|kept) (?:to|for) ${decisionHolder}\b`,
   String.raw`\b(?:let me|for me to|i(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)?) (?:\w+ly )?${decisionAction}\b`,
   String.raw`\bi ${modifiers}(?:have|hold|claim|own|reserv\w*|retain\w*|keep\w*) ${modifiers}(?:${decisionNoun}|authority|control|discretion)\b`,
   String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) ${decisionHolder}\b`,

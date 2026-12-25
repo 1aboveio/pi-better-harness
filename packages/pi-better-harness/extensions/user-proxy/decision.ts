@@ -63,6 +63,8 @@ const qualifierBoundary = /(?:^|\s)(?:a|an|the|of|on|in|about|by|during|with|wit
 const choiceAbout = /^\s+(?:choices?|selections?|decisions?|reviews?|discussions?|documentation)\b/iu;
 const sentenceBoundary = /[.!?;](?=\s|$)/u;
 const choiceLeadBoundary = /[.!?;](?=\s|$)|,\s+(?:so|therefore|thus|hence)\b/iu;
+const leadingExplanation = /^\s*because\s+[^,]+,\s*/iu;
+const trailingExplanation = /,?\s+because\s+/iu;
 const quotedPrompt = /(?:^|(?<=[\r\n]))[^\S\r\n]*>[^\r\n]*|(?<!`)(`+)(?!`)[\s\S]*?(?:(?<!`)\1(?!`)|$)|"(?:\\[\s\S]?|[^"\\])*(?:"|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|(?<![\p{L}\p{N}_])'(?=\S)(?:[^']|'(?=[\p{L}\p{N}_]))*(?:'|$)/gu;
 const indirectLead = /["“”‘`>]|(?<![\p{L}\p{N}_])'|\b(?:no|ask(?:s|ed|ing)?|tell|tells|told|say|says|said|wrote|written|read|reads|quot\w*|examples?|report(?:ed|ing)|mention\w*|instruct\w*|discuss\w*|suggested|recommended|wants|whether|why|how|should\s+(?:i|we))\b/iu;
 const uncertainChoice = /\b(?:not|never|avoid|unless|after|before|following|once|when|while|until)\b|\b[\p{L}]+n['’]t\b|\bnon[- ](?:sort|order|arrang|rank)/iu;
@@ -99,18 +101,22 @@ function asksForSorting(prompt: string): boolean {
     clauseWord.test(choice[1]) || qualifierBoundary.test(choice[1])) return false;
   const prefix = prose.slice(0, choice.index);
   const before = prefix.split(choiceLeadBoundary);
-  const leadStart = prefix.length - before.pop()!.length;
+  const lead = before.pop()!;
+  const explanation = leadingExplanation.exec(lead)?.[0] ?? "";
+  if (explanation) before.push(explanation.replace(/^\s*because\s+/iu, ""));
+  const leadStart = prefix.length - lead.length + explanation.length;
   const leadIn = prompt.slice(leadStart, choice.index);
   const tailStart = choice.index + choice[0].length;
   const rest = prose.slice(tailStart);
-  const [choiceTail, ...after] = rest.split(sentenceBoundary);
+  const [sentenceTail, ...after] = rest.split(sentenceBoundary);
+  const [choiceTail, ...reasons] = sentenceTail.split(trailingExplanation);
   const tail = prompt.slice(tailStart, tailStart + choiceTail.length);
   if (indirectLead.test(leadIn) || choiceAbout.test(tail) || choiceCue.test(rest) ||
     uncertainChoice.test(prose.slice(leadStart, tailStart) + choiceTail) ||
     conditionWord.test(choiceTail) || conditionWord.test(leadIn.replace(politeConditional, ""))) return false;
   // Detached facts do not qualify the choice. Separate instructions and
   // conditions that refer back to the decision still constrain it.
-  if ([...before, ...after].some(sentence => separateReservation.test(sentence) || detachedCondition.test(sentence) ||
+  if ([...before, ...reasons, ...after].some(sentence => separateReservation.test(sentence) || detachedCondition.test(sentence) ||
     decisionReference.test(sentence) && (uncertainChoice.test(sentence) || /\b(?:if|whether|depends?)\b/iu.test(sentence)))) return false;
   // Use the decision's modifiers or its purpose. A later step or an
   // incidental mention in another clause cannot disambiguate a name.
@@ -246,8 +252,14 @@ function authorityText(value: string): string {
   return value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
 }
 
+const credentialText = /\b(?:credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (?:code|password)|verification code|log ?in|sign ?in)\b|密码|密钥|令牌|验证[码器]|口令|登录/iu;
+
+export function credentialQuestion(serialized: string): boolean {
+  return credentialText.test(authorityText(serialized));
+}
+
 function mandatoryRestriction(content: string): boolean {
-  return /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (code|password)|verification code|log ?in|sign ?in|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|密码|密钥|令牌|验证[码器]|口令|登录|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
+  return credentialText.test(content) || /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
     mergeWord.test(content) && repositoryContext.test(content);
 }
 

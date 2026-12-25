@@ -1020,8 +1020,10 @@ for (const scenario of automaticCases) test(`Auto delivers ${scenario.name} thro
 const escalation = decision("escalate", "The user must confirm the report's paging preference.");
 for (const [location, questions] of [
   ["question", [{ ...question, question: `${question.question} Leave the final choice to me.` }]],
+  ["third-person question", [{ ...question, question: `${question.question} The user will make the final decision.` }]],
   ["option description", [{ ...question, options: [{ ...question.options[0], description: "Keep the final paging decision for me." }, question.options[1]] }]],
   ["option preview", [{ ...question, options: [{ ...question.options[0], preview: "The final selection is mine." }, question.options[1]] }]],
+  ["passive preview", [{ ...question, options: [{ ...question.options[0], preview: "The final choice will be made by the user." }, question.options[1]] }]],
   ["second question", [question, { ...question, header: "Layout", question: "Which layout should the report use? The final choice is up to the user." }]],
   ["user intent", [question]],
   ["preferences", [question]],
@@ -1036,15 +1038,42 @@ for (const [location, questions] of [
   const audit = await owner.waitForAudit();
   assert.equal(audit.receipt, "manual", audit.reason);
   assert.equal(audit.reason, "Decision requires the user");
+  assert.equal(audit.source, "User Proxy");
+  assert.equal(audit.decision, undefined);
+  assert.deepEqual(audit.questions, questions.map(q => ({ ...q, multiSelect: false, recommendedIndex: 0 })));
+  const notice = owner.notifications.find(message => message.includes("User Proxy (auto, session)"));
+  assert.ok(notice?.includes(questions[0].question));
+  assert.ok(notice.includes("Recommended: Keyset (Recommended)"));
+  assert.ok(notice.includes("Decision requires the user"));
   owner.assertPending();
   await owner.manualAnswer(questions.length === 1 ? undefined : ["\x1b[B", "\r", "\x1b[B", "\r", "\r"]);
-  const { result } = await owner.finish(questions.map((_, questionIndex) => ({ ...offset, questionIndex })));
+  const { result, audit: stored } = await owner.finish(questions.map((_, questionIndex) => ({ ...offset, questionIndex })));
+  assert.deepEqual(stored, [audit]);
   assert.equal(owner.prompts.length, 0);
   assert.deepEqual(owner.receipts, []);
   assert.equal(result.details.userProxy, undefined);
 });
 
 const ambiguous = { ...question, options: [question.options[0], { ...question.options[1], label: "Offset (Recommended)" }] };
+for (const [name, questions, reason, hidden] of [
+  ["a secret assignment in a preview", [{ ...question, options: [{ ...question.options[0], preview: "api_key = fixture-private" }, question.options[1]] }], "Sensitive question", "fixture-private"],
+  ["a credential request in a preview", [{ ...question, options: [{ ...question.options[0], preview: "Ask for the login password." }, question.options[1]] }], "Sensitive question", "Ask for the login password"],
+  ["invalid normalized recommendations", [ambiguous], "Ambiguous recommendation", "Offset (Recommended)"],
+]) test(`manual review excludes context for ${name}`, { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", questions });
+  owner.start();
+  await owner.pending();
+  const audit = await owner.waitForAudit();
+  assert.equal(audit.receipt, "manual");
+  assert.equal(audit.reason, reason);
+  assert.equal(audit.questions, undefined);
+  assert.ok(!owner.notifications.some(message => message.includes(hidden) || message.includes(question.question)));
+  owner.assertPending();
+  await owner.manualAnswer();
+  const { audit: stored } = await owner.finish([{ ...offset, answer: questions[0].options[1].label }]);
+  assert.deepEqual(stored, [audit]);
+  assert.equal(owner.prompts.length, 0);
+});
 const manualCases = [
   ...[
     ["a sorting topic written as a command", { ...sortingQuestion, header: "Merge sort now" }, sortOptions],

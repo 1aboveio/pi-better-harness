@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { matchesKey, Text } from "@earendil-works/pi-tui";
-import { check, decisionPrompt, Manual, normalizeQuestions, reservedQuestion, validateDecision, type Decision, type Question } from "./decision.ts";
+import { check, credentialQuestion, decisionPrompt, Manual, normalizeQuestions, reservedQuestion, validateDecision, type Decision, type Question } from "./decision.ts";
 import { capture, ENTRY, respectReservation, sensitive } from "./evidence.ts";
 import { resolveProxy, type ResolvedProxy } from "./model.ts";
 import { readAutoMode, setAutoMode, type EffectiveAutoMode } from "./settings.ts";
@@ -96,7 +96,8 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
       check(p.provider, "Requires @juicesharp/rpiv-ask-user-question 2.16.0");
       p.questions = normalizeQuestions(event.input.questions);
       const serialized = JSON.stringify(p.questions);
-      check(!sensitive(serialized), "Sensitive question");
+      check(!sensitive(serialized) && !credentialQuestion(serialized), "Sensitive question");
+      p.review.questions = p.questions;
       for (const { header, question, options } of p.questions) {
         respectReservation(header);
         respectReservation(question);
@@ -107,7 +108,6 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
         }
       }
       check(!reservedQuestion(p.questions, serialized), "Decision requires the user");
-      p.review.questions = p.questions;
     } catch (error) { record(p, "manual", error instanceof Manual ? error.message : "Unsupported question"); }
   });
 

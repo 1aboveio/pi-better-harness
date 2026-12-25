@@ -14,6 +14,9 @@ import { registerLocalSessions } from "../lib/local-session-terminal.mjs";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
 import { localSessionDirectory } from "../lib/local-session-discovery.mjs";
 import { Interaction } from "../../pi-better-ui/src/interaction.ts";
+import userProxy from "../extensions/user-proxy/index.ts";
+import { setAutoMode } from "../extensions/user-proxy/settings.ts";
+import { nativeQuestionSession, question } from "./fixtures/user-proxy-native.mjs";
 
 async function until(get) {
   for (let n = 0; n < 250; n++) {
@@ -451,6 +454,54 @@ test("browser opens a live Shadow review while the question is still pending", {
     await browser("wait", "--text", "Both paths changed.");
     await browser("wait", "--text", "role-42");
     assert.equal(await browser("eval", "document.querySelector('[data-role=user] h3')?.textContent"), '"You"');
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    await browser("close").catch(error => {
+      if (!failure) throw error;
+      t.diagnostic(`Browser cleanup failed: ${error.message}`);
+    });
+  }
+});
+
+test("browser shows a native reserved decision with its question and recommendation", {
+  skip: process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout: 45_000
+}, async t => {
+  const { dir, web } = await startWeb(t);
+  const list = await viewer(t, web, "list");
+  await until(() => readdirSync(localSessionDirectory(dir)).some(name => name.endsWith(".json")));
+  const text = "Which paging method fits the report? The user will make the final decision.";
+  const owner = await nativeQuestionSession(t, { questions: [{ ...question, question: text }], mirrorTerminal: true, extensions: [
+    pi => registerLocalSessions(pi, dir), pi => userProxy(pi, { resolveProxy: () => assert.fail("Reserved question reached inference") }),
+  ] });
+  setAutoMode(owner.ctx, "auto");
+  owner.start();
+  await owner.pending();
+  const audit = await owner.waitForAudit();
+  assert.equal(audit.receipt, "manual");
+  assert.equal(audit.reason, "Decision requires the user");
+  const { row } = await until(() => list.frames.find(f => f.row?.sessionId === owner.manager.getSessionId()));
+  const config = join(dir, "browser.json");
+  writeFileSync(config, "{}");
+  const browser = async (...args) => (await promisify(execFile)("agent-browser",
+    ["--config", config, "--session", `manual-proxy-review-${process.pid}`, ...args], { timeout: 12000 })).stdout.trim();
+  const url = new URL(web.url);
+  let failure;
+  try {
+    await browser("open", `${url.origin}/sessions/local-${row.id}${url.hash}`);
+    await browser("wait", "--text", "Conversation");
+    await browser("find", "role", "button", "click", "--name", "Conversation", "--exact");
+    await browser("wait", ".chat-proxy button");
+    await browser("find", "role", "button", "click", "--name", "User Proxy Auto Manual", "--exact");
+    const panel = await browser("get", "text", ".chat-proxy .chat-tool-panel");
+    assert.ok(panel.includes(text), panel);
+    assert.match(panel, /Keyset \(Recommended\) \(recommended\)/);
+    assert.match(panel, /Decision requires the user/);
+    owner.assertPending();
+    await owner.manualAnswer();
+    const { result } = await owner.finish([{ questionIndex: 0, kind: "option", answer: "Offset" }]);
+    assert.equal(result.details.userProxy, undefined);
   } catch (error) {
     failure = error;
     throw error;
