@@ -1,7 +1,9 @@
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
 import { MessageScroller as Scroller } from "@shadcn/react/message-scroller";
 import { Collapsible } from "@base-ui/react/collapsible";
 import { ArrowDown, ChevronRight, FilePenLine, FileText, GitBranch, Globe, Network, Search, SquareTerminal, UserRound, Wrench } from "lucide-react";
+import { InteractiveSelection } from "./interactive-selection.jsx";
 
 export { mountThemeMenu } from "./theme-menu.jsx";
 
@@ -92,8 +94,18 @@ function Chat({ entries, limited, selectedEntry }) {
 
 export function mountSessionChat(target) {
   const root = createRoot(target);
+  let frame = {}, selection;
+  const render = () => root.render(<>
+    <Chat entries={frame.entries} limited={frame.limited} selectedEntry={frame.selectedEntry} />
+    <InteractiveSelection selection={selection} />
+  </>);
   return {
-    draw(frame = {}) { root.render(<Chat entries={frame.entries} limited={frame.limited} selectedEntry={frame.selectedEntry} />); },
+    draw(next = {}) { frame = next; render(); },
+    drawSelection(next, immediately = false) {
+      selection = next;
+      if (immediately) flushSync(render);
+      else render();
+    },
     close() { root.unmount(); },
   };
 }

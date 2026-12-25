@@ -455,6 +455,24 @@ draft. **Settings → Appearance** sets the console theme to Light, Dark or Syst
 Closing the last console tab releases the web connections. The terminals and
 their current work continue.
 
+<a id="local-conversation-selection"></a>
+
+To browse interactive MCP results in Conversation, install [pi-better-ui](../pi-better-ui/README.md)
+in the same Pi and open the connected session from **Sessions**. When a live
+selection is available, select **Choose here** to open it in this tab. Search,
+sort, or inspect details locally, then choose a row and any fields. **Use selection**
+adds the choice to the waiting tool result for your next question. It preserves
+both drafts and leaves query or export for an explicit request. **Cancel** or
+Escape returns without a selection or a new model request.
+
+Only the claiming Conversation tab receives the projected rows. Switch back to
+Terminal, close the tab, or press **R** in Pi to return control to Pi. If the
+selection receipt is lost, check the conversation before trying again. The
+terminal remains available when browser projection is too large or the installed
+packages cannot agree on the protocol. Hosted sessions and history are read-only.
+Existing MCP permissions still apply. Pi may save oversized source output in its
+own temporary directory even though the browser selection itself stays in memory.
+
 Each bundled module retains its package original and position. Edit its local
 override, toggle inclusion, or use **Reset to original**. Turning a slot off
 retains its override for the next time it is enabled.

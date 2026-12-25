@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import { WebSocket } from "ws";
 import { registerLocalSessions } from "../lib/local-session-terminal.mjs";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
 import { localSessionDirectory } from "../lib/local-session-discovery.mjs";
+import { Interaction } from "../../pi-better-ui/src/interaction.ts";
 
 async function until(get) {
   for (let n = 0; n < 250; n++) {
@@ -24,6 +26,15 @@ async function until(get) {
 
 function terminal(t, dir, name) {
   const events = new Map(), sent = [];
+  const bus = new EventEmitter();
+  let interaction;
+  const handle = {
+    current: () => interaction?.availability() ?? null,
+    subscribe(fn) { bus.on("selection", fn); return () => bus.off("selection", fn); },
+    claim: (...args) => interaction.claim(...args),
+    answer: (...args) => interaction.answer(...args),
+    release: (...args) => interaction.release(...args)
+  };
   const history = new Map();
   let leaf;
   function add(id, message) {
@@ -36,9 +47,11 @@ function terminal(t, dir, name) {
   let entryReads = 0, nameReads = 0;
   const tui = {terminal:{columns:80,rows:24},extractCursorPosition(){return null;},doRender(){},
     getScreenLines(){reads++; return [line];},handleInput(key){sent.push(key);line+=key;this.doRender();}};
-  registerLocalSessions({ on(event, cb) { events.set(event, cb); }, sendUserMessage(text) { sent.push(text); } }, dir);
+  registerLocalSessions({ events: bus, on(event, cb) { events.set(event, cb); }, sendUserMessage(text) { sent.push(text); } }, dir);
+  bus.emit("pi-ui/1:register", { version: "pi-ui/1", handle });
   events.get("session_start")({}, { mode: "tui", hasUI: true, cwd: dir, isIdle: () => true,
     ui:{setWidget(_id,factory){factory?.(tui);}}, sessionManager: {
+    getSessionId: () => "same-session-file",
     getSessionName: () => { nameReads++; return name; },
     getBranch: () => assert.fail("Conversation must not enumerate the whole branch"),
     getLeafEntry: () => { entryReads++; return leaf; },
@@ -46,6 +59,15 @@ function terminal(t, dir, name) {
   } });
   t.after(() => events.get("session_shutdown")());
   return {
+    selection(title, complete, cell = title) {
+      const view = randomUUID();
+      interaction = new Interaction({ view, title, source: "fixture", readAt: "2026-01-01T00:00:00Z",
+        columns: [{ field: "title", label: "Title" }], details: [], selectable: true,
+        rows: [{ key: 92, cells: [cell], details: [], fields: ["state"] }] }, () => true, complete,
+        () => bus.emit("selection", handle.current()));
+      bus.emit("selection", handle.current());
+      return interaction;
+    },
     render(text) {line=text;tui.doRender();}, sent, reads: () => reads,
     entryReads: () => entryReads,
     nameReads: () => nameReads,
@@ -61,7 +83,7 @@ function terminal(t, dir, name) {
   };
 }
 
-async function viewer(t, web, focus) {
+async function viewer(t, web, focus, options = {}) {
   const url = new URL(web.url), frames = [];
   const sizes = new WeakMap();
   const ws = new WebSocket("ws://" + url.host + "/local-viewer", { origin: url.origin });
@@ -72,7 +94,7 @@ async function viewer(t, web, focus) {
   });
   await once(ws, "open");
   const send = msg => ws.send(JSON.stringify(msg));
-  send({ token: web.token, focus });
+  send({ token: web.token, focus, ...options });
   t.after(() => ws.terminate());
   return { frames, send, ws, bytes: frame => sizes.get(frame) };
 }
@@ -145,6 +167,33 @@ for (const others of [1, 16]) test(`last tab releases sessions; updating one ter
   assert.ok(unrelated.every(peer => peer.reads() === 0));
   assert.ok(!list.frames.some(f => f.type === "conversation"));
 
+  const compatible = { view: "conversation", ui: "pi-ui/1" };
+  const focused = await viewer(t, web, row.row.id, compatible);
+  await until(() => focused.frames.some(f => f.type === "conversation"));
+  const unrelatedViewers = await Promise.all(list.frames.filter(f => f.type === "row" && f.row.id !== row.row.id)
+    .map(f => viewer(t, web, f.row.id, compatible)));
+  await until(() => unrelatedViewers.every(other => other.frames.some(f => f.type === "conversation")));
+  const budgets = unrelated.map(peer => [peer.entryReads(), peer.reads()]);
+  const histories = owner.entryReads();
+  const framesBefore = unrelatedViewers.map(other => other.frames.length);
+  let selection;
+  const view = owner.selection("Only on the focused terminal", value => { selection = value; }).view.view;
+  await until(() => focused.frames.some(f => f.available?.view === view));
+  focused.send({ type: "ui.open", view });
+  const { present } = await until(() => focused.frames.find(f => f.type === "ui.present"));
+  focused.send({ type: "ui.answer", view, epoch: present.epoch, action: "continue", ids: [92], fields: ["state"] });
+  await until(() => focused.frames.some(f => f.type === "ui.closed"));
+  assert.deepEqual(selection, { view, action: "continue", ids: [92], fields: ["state"] });
+  assert.equal(owner.entryReads(), histories);
+  assert.deepEqual(unrelated.map(peer => [peer.entryReads(), peer.reads()]), budgets);
+  assert.deepEqual(unrelatedViewers.map(other => other.frames.length), framesBefore);
+  assert.deepEqual(focused.frames.filter(f => f.type === "ui.present").map(f => f.present.rows[0].key), [92]);
+  assert.ok(!list.frames.some(f => f.type.startsWith("ui.")));
+  for (const other of [focused, ...unrelatedViewers]) {
+    const closed = once(other.ws, "close");
+    other.ws.close(); await closed;
+  }
+
   owner.rename("Renamed conversation");
   await until(() => detail.frames.some(f => f.type === "conversation" && f.row.name === "Renamed conversation"));
   assert.equal(owner.nameReads(), namesBeforeRefresh);
@@ -175,6 +224,81 @@ for (const others of [1, 16]) test(`last tab releases sessions; updating one ter
   await until(() => again.frames.some(f => f.row?.name === "Renamed conversation"));
   again.ws.close(); await once(again.ws, "close");
   await until(() => markers().length === 0);
+});
+
+test("selection scopes projection and receipts to a compatible claimed terminal connection", async t => {
+  const { dir, web } = await startWeb(t);
+  const list = await viewer(t, web, "list", { view: "conversation", ui: "pi-ui/1" });
+  await until(() => readdirSync(localSessionDirectory(dir)).some(name => name.endsWith(".json")));
+  const owner = terminal(t, dir, "owner"), other = terminal(t, dir, "other");
+  const [{ row: a }, { row: b }] = await Promise.all(["owner", "other"].map(name => until(() => list.frames.find(f => f.row?.name === name))));
+  assert.equal(a.sessionId, b.sessionId);
+  assert.notEqual(a.id, b.id);
+  const options = { view: "conversation", ui: "pi-ui/1" };
+  const first = await viewer(t, web, a.id, options), second = await viewer(t, web, a.id, options);
+  const unrelated = await viewer(t, web, b.id, options);
+  const legacy = await viewer(t, web, a.id, { ...options, ui: "pi-ui/2" });
+  const wrongToken = await viewer(t, web, a.id, { ...options, token: "fixture-unauthorized" });
+  assert.equal((await once(wrongToken.ws, "close"))[0], 1008);
+  for (const headers of [{ origin: "http://localhost" }, { origin: new URL(web.url).origin, headers: { Host: "localhost" } }]) {
+    const rejected = new WebSocket(`ws://127.0.0.1:${web.port}/local-viewer`, headers);
+    await assert.rejects(once(rejected, "open"), /socket hang up/);
+  }
+  const completions = [];
+  const pending = owner.selection("Projection belongs to owner", value => completions.push(value));
+  const view = pending.view.view;
+  const otherView = other.selection("Different live terminal", value => completions.push(value)).view.view;
+  await until(() => first.frames.some(f => f.available?.view === view) && second.frames.some(f => f.available?.view === view) &&
+    unrelated.frames.some(f => f.available?.view === otherView));
+  const next = (tab, type, after = 0) => until(() => tab.frames.slice(after).find(f => f.type === type));
+  unrelated.send({ type: "ui.open", view, focus: a.id });
+  assert.match((await next(unrelated, "ui.error")).error, /no longer available/);
+  first.send({ type: "ui.open", view });
+  const { present } = await next(first, "ui.present");
+  second.send({ type: "ui.open", view });
+  assert.match((await next(second, "ui.error")).error, /another window/);
+  legacy.send({ type: "ui.open", view });
+  const answer = { type: "ui.answer", view, epoch: present.epoch, action: "continue", ids: [92], fields: ["state"] };
+  const expectError = async (tab, command, error) => {
+    const count = tab.frames.length;
+    tab.send(command);
+    assert.match((await next(tab, "ui.error", count)).error, error);
+  };
+  await expectError(second, answer, /no longer available/);
+  await expectError(first, { ...answer, ids: ["92"] }, /available fields/);
+  await expectError(first, { ...answer, fields: ["hidden"] }, /available fields/);
+  await expectError(first, { ...answer, fields: ["你".repeat(6000)] }, /too large/);
+  assert.deepEqual(completions, []);
+  pending.reclaim();
+  await until(() => first.frames.filter(f => f.available?.status === "available").length === 2);
+  await expectError(first, answer, /no longer available/);
+
+  second.send({ type: "ui.open", view });
+  const secondClaim = (await next(second, "ui.present")).present;
+  assert.notEqual(secondClaim.epoch, present.epoch);
+  second.ws.terminate();
+  await until(() => first.frames.filter(f => f.available?.status === "available").length === 3);
+  const reopened = first.frames.length;
+  first.send({ type: "ui.open", view });
+  const thirdClaim = (await next(first, "ui.present", reopened)).present;
+  await expectError(first, { ...answer, epoch: secondClaim.epoch }, /no longer available/);
+  first.send({ ...answer, epoch: thirdClaim.epoch });
+  first.send({ ...answer, epoch: thirdClaim.epoch });
+  const closed = await next(first, "ui.closed");
+  assert.deepEqual(closed, { type: "ui.closed", view, epoch: thirdClaim.epoch, action: "continue" });
+  await until(() => first.frames.at(-1)?.available === null);
+  assert.deepEqual(completions, [{ view, action: "continue", ids: [92], fields: ["state"] }]);
+  assert.deepEqual(owner.sent, []);
+  assert.ok(!legacy.frames.some(f => f.type.startsWith("ui.")));
+  assert.ok(!list.frames.some(f => f.type.startsWith("ui.")));
+  assert.ok(!unrelated.frames.some(f => JSON.stringify(f).includes(pending.view.title)));
+  assert.ok(!first.frames.some(f => JSON.stringify(f).includes("Different live terminal")));
+  assert.ok(!first.frames.some(f => Object.hasOwn(f, "route")));
+
+  const large = owner.selection("Large projection", value => completions.push(value), "你".repeat(200000)).view.view;
+  await until(() => first.frames.some(f => f.available?.view === large));
+  await expectError(first, { type: "ui.open", view: large }, /size limit/);
+  assert.equal(completions.length, 1);
 });
 
 test("conversation bounds tool previews and JSON-escaped WebSocket payloads", async t => {

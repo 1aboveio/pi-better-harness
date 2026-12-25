@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, rmSync, watch } from "node:fs";
 import { join } from "node:path";
 import { localSessionDirectory, viewerFile } from "./local-session-discovery.mjs";
+import { ANSWER_BYTES, PRESENT_BYTES, UI_VERSION, fits, staleSelection, uiId } from "./local-selection.mjs";
 
 import { mirrorTui } from "./local-tui.mjs";
 
@@ -213,7 +214,18 @@ function conversationEntries(manager, pending, turnStart) {
 const boundedEntryId = id => id.length <= 64 ? id : `#${createHash("sha256").update(id).digest("hex")}`;
 
 export function registerLocalSessions(pi, agentDir) {
-  let current;
+  let current, selectionHandle;
+  pi.events?.on(`${UI_VERSION}:register`, registration => {
+    if (registration?.version !== UI_VERSION || selectionHandle === registration.handle) return;
+    selectionHandle = registration.handle;
+    current?.setSelectionHandle(selectionHandle);
+  });
+  pi.events?.on(`${UI_VERSION}:unregister`, registration => {
+    if (registration?.version !== UI_VERSION || selectionHandle !== registration.handle) return;
+    selectionHandle = undefined;
+    current?.setSelectionHandle(undefined);
+  });
+  pi.events?.emit(`${UI_VERSION}:discover`, undefined);
   pi.on("session_start", (_event, ctx) => {
     current?.close(); current = undefined;
     if (!ctx.hasUI || (ctx.mode && ctx.mode !== "tui")) return;
@@ -221,6 +233,7 @@ export function registerLocalSessions(pi, agentDir) {
     const id = randomUUID(), sockets = new Map();
     const manager = ctx.sessionManager;
     const canReadConversation = typeof manager.getLeafEntry === "function" && typeof manager.getEntry === "function";
+    const selection = localSelectionOwner();
     let closed = false, running = !ctx.isIdle(), updatedAt = Date.now(), mirror, conversationRefresh, turnStart;
     function releaseMirror() {
       if ([...sockets.values()].some(peer => peer.observed)) return;
@@ -271,16 +284,21 @@ export function registerLocalSessions(pi, agentDir) {
       if (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535 || !/^[a-f0-9]{64}$/.test(info.key) || !/^[a-f0-9]{64}$/.test(info.proof)) return;
       const peer = { observed: false, verified: false };
       let ws, retry;
-      peer.stop = () => { sockets.delete(file); releaseMirror(); clearTimeout(retry); ws?.terminate(); };
+      peer.stop = () => { sockets.delete(file); selection.observe(peer, false); releaseMirror(); clearTimeout(retry); ws?.terminate(); };
       sockets.set(file, peer);
       import("ws").then(({ WebSocket }) => {
         if (sockets.get(file) !== peer) return;
         ws = new WebSocket(`ws://127.0.0.1:${info.port}/local-terminal`, { handshakeTimeout: 2500, maxPayload: 256 * 1024 });
         ws.on("open", () => push(ws, { key: info.key }));
-        peer.send = value => { if (peer.verified && ws.readyState === WebSocket.OPEN) push(ws, value); };
+        peer.send = value => {
+          if (!peer.verified || ws.readyState !== WebSocket.OPEN) return false;
+          push(ws, value);
+          return true;
+        };
         ws.on("error", () => ws.terminate());
         ws.on("close", () => {
           peer.verified = false; peer.observed = false; peer.conversation = false;
+          selection.observe(peer, false);
           releaseMirror();
           if (sockets.get(file) !== peer) return;
           retry = setTimeout(() => { sockets.delete(file); sync(file); }, 1000);
@@ -298,6 +316,7 @@ export function registerLocalSessions(pi, agentDir) {
               const wasObserved = peer.observed, hadConversation = peer.conversation;
               peer.observed = msg.active === true;
               peer.conversation = canReadConversation && msg.conversation === true;
+              selection.observe(peer, peer.conversation && msg.ui === UI_VERSION);
               if (peer.observed && ctx.ui?.setWidget) {
                 mirror ??= mirrorTui(ctx.ui,screen => {
                   for (const observer of sockets.values()) if (observer.observed) observer.send({type:"tui",row:row(),screen});
@@ -309,6 +328,8 @@ export function registerLocalSessions(pi, agentDir) {
               } else if (peer.observed) peer.send({ type: "frame", row: row(), messages: conversation(ctx) });
               else releaseMirror();
               if (peer.conversation && (!hadConversation || msg.refresh === "conversation")) peer.send(conversationFrame());
+            } else if (["ui.open", "ui.answer", "ui.release"].includes(msg.type)) {
+              selection.receive(peer, msg, bytes.length);
             } else if (msg.type === "input" && peer.observed && typeof msg.data === "string" && msg.data.length <= 65536) {
               mirror?.input(msg.data);
             } else if (msg.type === "send" && typeof msg.text === "string" && msg.text.trim() && msg.text.length <= 32000) {
@@ -331,6 +352,7 @@ export function registerLocalSessions(pi, agentDir) {
       proxyRecorded(sessionId) {
         if (sessionId && sessionId === manager.getSessionId?.()) refreshConversation();
       },
+      setSelectionHandle: selection.setHandle,
       rename(name) {
         sessionName = name || "";
         updatedAt = Date.now();
@@ -358,8 +380,13 @@ export function registerLocalSessions(pi, agentDir) {
         }
         refreshConversation();
       },
-      close() { closed = true; clearImmediate(conversationRefresh); watcher.close(); for (const peer of sockets.values()) peer.stop(); }
+      close() {
+        closed = true; clearImmediate(conversationRefresh); watcher.close();
+        selection.setHandle(undefined);
+        for (const peer of sockets.values()) peer.stop();
+      }
     };
+    current.setSelectionHandle(selectionHandle);
   });
   pi.on("agent_start", () => current?.update(true));
   pi.on("agent_end", () => current?.update(false));
@@ -371,4 +398,71 @@ export function registerLocalSessions(pi, agentDir) {
   pi.on("session_tree", () => current?.update());
   pi.on("session_shutdown", () => { current?.close(); current = undefined; });
   pi.events?.on("harness-user-proxy:recorded", notice => current?.proxyRecorded(notice?.sessionId));
+}
+
+function localSelectionOwner() {
+  const subscribers = new Set();
+  let handle, unsubscribe, available, claim, responding = false;
+  function publish(value) {
+    if (value?.view === available?.view && value?.status === available?.status) return;
+    available = value;
+    if (claim && (claim.view !== value?.view || value.status !== "claimed")) claim = undefined;
+    for (const peer of subscribers) peer.send({ type: "ui.available", available: value });
+  }
+  function release() {
+    if (!claim) return;
+    const { view, epoch, route } = claim;
+    claim = undefined;
+    handle.release(view, epoch, route);
+  }
+  return {
+    setHandle(next) {
+      if (next === handle) return;
+      release();
+      unsubscribe?.();
+      handle = next;
+      unsubscribe = handle?.subscribe(value => { if (!responding) publish(value); });
+      publish(handle?.current() ?? null);
+    },
+    observe(peer, enabled) {
+      if (enabled && !subscribers.has(peer)) {
+        subscribers.add(peer);
+        peer.send({ type: "ui.available", available: available ?? null });
+      } else if (!enabled && subscribers.delete(peer) && claim?.peer === peer) release();
+    },
+    receive(peer, msg, bytes) {
+      const { type, route } = msg;
+      if (!subscribers.has(peer) || !uiId(route)) return;
+      if (type === "ui.release") {
+        if (claim?.peer === peer && claim.route === route) release();
+        return;
+      }
+      const reject = error => peer.send({ type: "ui.error", route, error });
+      // Pi can withdraw availability synchronously. Send the result on the
+      // originating route before publishing that transition to subscribers.
+      responding = true;
+      try {
+        if (type === "ui.open") {
+          if (!handle || claim || !uiId(msg.view)) return reject(staleSelection);
+          const result = handle.claim(msg.view, route);
+          if (!result.ok) return reject(result.reason);
+          const { present } = result;
+          claim = { peer, route, view: present.view, epoch: present.epoch };
+          const frame = { type: "ui.present", route, present };
+          if (fits(frame, PRESENT_BYTES) && peer.send(frame)) return;
+          release();
+          reject("View exceeds the web size limit or the connection closed. Continue in the terminal.");
+        } else {
+          if (!claim || claim.peer !== peer || claim.route !== route || bytes > ANSWER_BYTES) return reject(staleSelection);
+          const result = handle.answer(route, msg.answer);
+          if (!result.ok) return reject(result.reason);
+          claim = undefined;
+          peer.send({ type: "ui.closed", route, action: msg.answer.action });
+        }
+      } finally {
+        responding = false;
+        publish(handle?.current() ?? null);
+      }
+    }
+  };
 }

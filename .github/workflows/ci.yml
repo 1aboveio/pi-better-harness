@@ -765,6 +765,31 @@ jobs:
           path: ${{ runner.temp }}/supervisor-console
           if-no-files-found: warn
 
+      - name: Packaged local Conversation selection
+        if: matrix.lane == 'browser'
+        timeout-minutes: 3
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          export PATH="$RUNNER_TEMP/supervisor-browser/node_modules/.bin:$PATH"
+          # Use Ubuntu's packaged Chrome with its installed sandbox helper.
+          chrome=/usr/bin/google-chrome
+          test -x "$chrome"
+          "$chrome" --version
+          python3 packages/pi-better-harness/test/interactive-selection.browser.py --evidence "$RUNNER_TEMP/local-conversation" --browser-executable "$chrome"
+
+      - name: Upload local Conversation browser evidence
+        if: ${{ always() && matrix.lane == 'browser' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-conversation-browser
+          path: |
+            ${{ runner.temp }}/local-conversation/*.png
+            ${{ runner.temp }}/local-conversation/*/trace.jsonl
+            ${{ runner.temp }}/local-conversation/*/snapshot.txt
+            ${{ runner.temp }}/local-conversation/*/console.log
+          if-no-files-found: warn
+
       - name: Fetch pinned production runtime for compatibility tests
         if: matrix.lane == 'workspaces-6'
         run: git fetch --no-tags --depth=1 origin 675852f9e740db1d3e0fa2dbd91b401baa27461a
