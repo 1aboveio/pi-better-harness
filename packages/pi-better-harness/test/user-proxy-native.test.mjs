@@ -920,7 +920,7 @@ const automaticCases = [
     decision: decision(disposition, "Preserve the report order.", [reply(0, text)]),
     expected: [{ questionIndex: 0, kind: "custom", answer: text }],
   })),
-  ...["rows[start:end]", 'report.rows["row:id"][index]'].map(expression => ({
+  ...["rows[start:end]", 'report.rows["row:id"][index]', "pages[page * pageSize]"].map(expression => ({
     name: `the local data expression option ${expression}`, instruction: sortingIntent,
     questions: [{ ...sortingQuestion, options: [{ label: "Merge sort (Recommended)", description: `Use merge sort to sort and group \`${expression}\`.` }, sortOptions[0]] }],
     decision: recommendation, expected: [{ ...keyset, answer: "Merge sort (Recommended)" }],
@@ -928,6 +928,13 @@ const automaticCases = [
   ...[["respond", "Use merge sort to sort and group `rows[start:end]`."],
     ["investigate", "Check whether using merge sort to sort and group `rows[start:end]` preserves tied rows."]].map(([disposition, text]) => ({
     name: `a local data expression ${disposition} answer`, instruction: sortingIntent,
+    questions: [{ ...sortingQuestion, options: sortOptions }],
+    decision: decision(disposition, "Preserve the report order.", [reply(0, text)]),
+    expected: [{ questionIndex: 0, kind: "custom", answer: text }],
+  })),
+  ...[["respond", "Use merge sort to sort and group `pages[page * pageSize]`."],
+    ["investigate", "Check whether using merge sort to sort and group `pages[page * pageSize]` preserves tied rows."]].map(([disposition, text]) => ({
+    name: `a calculated index ${disposition} answer`, instruction: sortingIntent,
     questions: [{ ...sortingQuestion, options: sortOptions }],
     decision: decision(disposition, "Preserve the report order.", [reply(0, text)]),
     expected: [{ questionIndex: 0, kind: "custom", answer: text }],

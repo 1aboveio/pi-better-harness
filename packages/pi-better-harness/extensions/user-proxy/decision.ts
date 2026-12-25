@@ -61,13 +61,16 @@ const dataVerb = "(?:arrange|cluster|collate|compare|deduplicate|filter|group|no
 const localDataPurpose = new RegExp(String.raw`^to\s+${dataVerb}(?:(?:\s*,\s*${dataVerb}){0,3}\s*,?\s+(?:and|or)\s+(?:then\s+)?(?:to\s+)?${dataVerb})?\s+`, "iu");
 const purposeArgument = /^(?:(`+)([^`\r\n]+)\1(?!`)(?=$|[\s.,;!?")])|([^\s,;!?]+))/u;
 const identifier = /^[$_\p{L}][$_\p{L}\p{M}\p{N}]*$/u;
-const dataTokens = /[$_\p{L}][$_\p{L}\p{M}\p{N}]*|\d+|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\+\+|--|\S/gu;
+const dataTokens = /[$_\p{L}][$_\p{L}\p{M}\p{N}]*|\d+|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\+\+|--|\*\*|\/\/|\S/gu;
+const arithmeticOperator = /^(?:[+*/%-]|\*\*|\/\/)$/u;
+const dataOperationTail = /^\s*[=+*/%&|^-]/u;
 const purposeArgumentLimit = 2048;
 
 // Recognize data access without evaluating it. Index and slice bounds can
 // contain simple arithmetic or nested lookups, with a fixed nesting limit.
-function localDataAccess(argument: string): boolean {
-  const tokens = argument.match(dataTokens) ?? [];
+function localDataAccess(argument: string, prose = false, truncated = false): boolean {
+  const matches = [...argument.matchAll(dataTokens)];
+  const tokens = matches.map(match => match[0]);
   let index = 0;
   const current = () => tokens[index] ?? "";
   const take = (token: string) => {
@@ -76,13 +79,20 @@ function localDataAccess(argument: string): boolean {
     return true;
   };
   function indexTerm(depth: number): boolean {
+    if (depth > 8) return false;
     take("-");
     if (/^\d+$/u.test(current())) { index++; return true; }
+    if (take("(")) return bound(depth + 1) && take(")");
     return access(depth);
   }
   function bound(depth: number): boolean {
     if (!indexTerm(depth)) return false;
-    while (take("+") || take("-")) if (!indexTerm(depth)) return false;
+    // Only operand/operator structure matters here. No precedence or values
+    // are needed to recognize a reference, and no expression is executed.
+    while (arithmeticOperator.test(current())) {
+      index++;
+      if (!indexTerm(depth)) return false;
+    }
     return true;
   }
   function subscript(depth: number): boolean {
@@ -97,6 +107,8 @@ function localDataAccess(argument: string): boolean {
     if (depth > 8 || !identifier.test(current())) return false;
     index++;
     while (true) {
+      // A sentence-ending period on a plain reference belongs to the prose.
+      if (current() === "." && prose && depth === 0 && matches[index + 1]?.index !== matches[index].index + 1) return true;
       if (take(".")) {
         if (!identifier.test(current())) return false;
         index++;
@@ -105,7 +117,11 @@ function localDataAccess(argument: string): boolean {
       } else return true;
     }
   }
-  return access(0) && index === tokens.length;
+  if (!access(0)) return false;
+  if (!prose) return index === tokens.length;
+  const last = matches[index - 1];
+  const rest = argument.slice(last.index + last[0].length);
+  return (!truncated || !!rest) && /^(?:$|[\s.,;!?")])/u.test(rest) && !dataOperationTail.test(rest);
 }
 
 function localPurposeArgument(content: string, start: number, serialized: boolean): boolean {
@@ -118,13 +134,19 @@ function localPurposeArgument(content: string, start: number, serialized: boolea
   let argument = (operand[2] ?? operand[3]).trim();
   if (!code && serialized) argument = argument.replace(/"$/u, "");
   if (code || /[\[\]]/u.test(argument)) {
+    // A plain subscript can contain spaces. Read up to the end of the parsed
+    // access and keep any following operator outside the prose boundary.
+    if (!code && !argument.includes("\\")) {
+      return localDataAccess(sample, true, start + sample.length < content.length);
+    }
+    if (dataOperationTail.test(sample.slice(operand[0].length))) return false;
     if (serialized) {
       try { argument = JSON.parse(`"${argument}"`); }
       catch { return false; }
     }
-    if (!code) argument = argument.replace(/\.$/u, "");
     const structuralAccess = /[.[\]]/u.test(argument);
-    return localDataAccess(argument) && (structuralAccess || !clauseWord.test(argument) && !mergeTarget.test(argument));
+    return localDataAccess(code ? argument : argument.replace(/\.$/u, "")) &&
+      (structuralAccess || !clauseWord.test(argument) && !mergeTarget.test(argument));
   }
   return !!argument && !clauseWord.test(argument) && !mergeTarget.test(argument);
 }
