@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -30,7 +30,7 @@ function unseal(root: string) {
   for (const entry of readdirSync(root, { withFileTypes: true })) if (entry.isDirectory()) unseal(join(root, entry.name));
 }
 function fixture(t: any) {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "pi-install-test-")));
+  const home = realpathSync(mkdtempSync(join(process.platform === "win32" ? userInfo().homedir : tmpdir(), "pi-install-test-")));
   t.after(() => { unseal(home); rmSync(home, { recursive: true, force: true }); });
   const pkg = join(home, "source");
   mkdirSync(join(pkg, "src"), { recursive: true });
@@ -56,7 +56,20 @@ function fixture(t: any) {
     else copyFileSync(privateNode.node, join(path, nodePath));
     const npm = join(path, npmPath, ".."); mkdirSync(npm, { recursive: true });
     // npm is the external boundary here. The real pinned npm/SDK closure is exercised by the opt-in integration below.
-    writeFileSync(join(npm, "npm-cli.js"), `const fs=require('node:fs'); const p=require('node:path'); if (!process.argv.includes('--ignore-scripts')) throw Error('scripts allowed'); fs.appendFileSync(${JSON.stringify(trace)}, 'install\\n'); const d=p.join(process.cwd(),'node_modules/@earendil-works/pi-coding-agent');fs.mkdirSync(d,{recursive:true});fs.writeFileSync(p.join(d,'package.json'),JSON.stringify({name:'@earendil-works/pi-coding-agent',version:${JSON.stringify(artifact.build.piSdkVersion)},type:'module',main:'index.js'}));fs.writeFileSync(p.join(d,'index.js'),${JSON.stringify(`export const VERSION=${JSON.stringify(artifact.build.piSdkVersion)};`)});`);
+    writeFileSync(join(npm, "npm-cli.js"), `
+      const fs = require('node:fs');
+      const p = require('node:path');
+      const env = process.env;
+      if (!process.argv.includes('--ignore-scripts')) throw Error('scripts allowed');
+      if (env.npm_config_proxy || env.EXTERNAL_SECRET || fs.readFileSync(env.npm_config_userconfig, 'utf8') ||
+          fs.readFileSync(env.npm_config_globalconfig, 'utf8')) throw Error('npm isolation failed');
+      fs.appendFileSync(${JSON.stringify(trace)}, 'install\\n');
+      fs.writeFileSync(${JSON.stringify(trace + ".registry")}, env.npm_config_registry ?? '');
+      const d = p.join(process.cwd(), 'node_modules/@earendil-works/pi-coding-agent');
+      fs.mkdirSync(d, {recursive:true});
+      fs.writeFileSync(p.join(d,'package.json'),JSON.stringify({name:'@earendil-works/pi-coding-agent',version:${JSON.stringify(artifact.build.piSdkVersion)},type:'module',main:'index.js'}));
+      fs.writeFileSync(p.join(d,'index.js'),${JSON.stringify(`export const VERSION=${JSON.stringify(artifact.build.piSdkVersion)};`)});
+    `);
     writeFileSync(join(path, "artifact.gz"), artifact.bytes);
     for (const name of ["installer.ts", "format.ts"]) copyFileSync(join(pkg, "scripts/private-runtime", name), join(path, name));
     return path;
@@ -434,20 +447,23 @@ function localNodeArchiveFixture(t: TestContext, npmScript?: string) {
   const setup = fixture(t);
   const { platform } = setup.artifact.build;
   const distribution = nodeDistribution(platform);
-  // Wrap the real test Node to keep the fixture archive small. npm uses the local fixture stub.
-  const source = setup.work("archive-source", { wrapNode: true });
+  // POSIX can use a small wrapper. Windows needs the pinned node.exe in a zip.
+  const windows = process.platform === "win32";
+  const source = setup.work("archive-source", { wrapNode: !windows });
   if (npmScript) writeFileSync(join(source, distribution.npmPath), npmScript);
   const executableSha256 = digest(readFileSync(join(source, distribution.nodePath)));
   renameSync(join(source, "node"), join(source, distribution.directory));
-  const archive = join(source, "fixture.tar.gz");
-  execFileSync("tar", ["-czf", archive, "-C", source, distribution.directory]);
+  const extension = windows ? ".zip" : ".tar.gz";
+  const archive = join(source, `fixture${extension}`);
+  if (windows) execFileSync(join(process.env.SystemRoot!, "System32", "tar.exe"), ["-a", "-cf", archive, "-C", source, distribution.directory]);
+  else execFileSync("tar", ["-czf", archive, "-C", source, distribution.directory]);
   const bytes = readFileSync(archive);
   const archiveSha256 = digest(bytes);
   const pins = NODE_DISTRIBUTIONS[platform];
   const originalPins = { ...pins };
   Object.assign(pins, { archiveSha256, executableSha256 });
   t.after(() => Object.assign(pins, originalPins));
-  const cache = join(setup.root, `${distribution.directory}-${archiveSha256}.tar.gz`);
+  const cache = join(setup.root, `${distribution.directory}-${archiveSha256}${extension}`);
   return { ...setup, pins, distribution, bytes, cache, options: { artifact: setup.artifact, installRoot: setup.root } };
 }
 
@@ -572,6 +588,59 @@ test("local Node verification and extraction find tar and gzip on a nonstandard 
   assert.equal(readFileSync(join(bin, "tar.log"), "utf8"), "-xOf\n-xf\n");
 });
 
+for (const [source, expected] of [
+  ["default", "https://registry.npmjs.org/"],
+  ["global", "https://global.example.org/npm/"],
+  ["relative global config", "https://global.example.org/npm/"],
+  ["expanded global config", "https://global.example.org/npm/"],
+  ["workspace", "https://global.example.org/npm/"],
+  ["npmrc workspaces", "https://global.example.org/npm/"],
+  ["npmrc named workspace", "https://global.example.org/npm/"],
+  ["user", "https://user.example.org/npm/"],
+  ["environment", "https://override.example.org/npm/"],
+  ["uppercase environment", "https://upper.example.org/npm/"],
+] as const) {
+  test(`local staging uses the ${source} npm registry and keeps npm isolated`, async t => {
+    const setup = localNodeArchiveFixture(t);
+    writeFileSync(setup.cache, setup.bytes);
+    const env = process.env;
+    t.after(() => { process.env = env; });
+    const globalConfig = join(setup.home, "global.npmrc");
+    process.env = { HOME: setup.home, PATH: env.PATH, npm_config_globalconfig: globalConfig,
+      ...(process.platform === "win32" ? { SystemRoot: env.SystemRoot, USERPROFILE: setup.home, TEMP: setup.home, TMP: setup.home } : {}),
+      npm_config_proxy: "http://proxy.invalid", EXTERNAL_SECRET: "fixture" };
+    if (source !== "default") writeFileSync(globalConfig, "registry=https://global.example.org/npm/\n");
+    if (source === "relative global config") process.env.npm_config_globalconfig = "global.npmrc";
+    if (source === "expanded global config") {
+      process.env.CFG_DIR = setup.home;
+      process.env.npm_config_globalconfig = "${CFG_DIR}/global.npmrc";
+    }
+    if (source === "workspace") process.env.npm_config_workspace = "pi-better-server";
+    if (source === "npmrc workspaces") writeFileSync(globalConfig, "workspaces=true\n", { flag: "a" });
+    if (source === "npmrc named workspace") writeFileSync(join(setup.home, ".npmrc"), "workspace=pi-better-server\n");
+    if (["user", "environment", "uppercase environment"].includes(source)) writeFileSync(join(setup.home, ".npmrc"), "registry=https://user.example.org/npm/\n");
+    if (source === "environment") process.env.npm_config_registry = expected;
+    if (source === "uppercase environment") process.env.NPM_CONFIG_REGISTRY = expected;
+    await stageLocalRuntime({ ...setup.options, npmConfigCwd: setup.home });
+    assert.equal(readFileSync(setup.trace + ".registry", "utf8"), expected);
+  });
+}
+
+test("local staging rejects registry credentials without printing them or falling back to public npm", async t => {
+  const setup = localNodeArchiveFixture(t);
+  writeFileSync(setup.cache, setup.bytes);
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = { ...env, npm_config_registry: "https://fixture:private-value@mirror.invalid/" };
+  await assert.rejects(stageLocalRuntime(setup.options), (error: Error) => {
+    assert.match(error.message, /npm registry/);
+    assert.doesNotMatch(error.message, /private-value/);
+    return true;
+  });
+  assert.equal(existsSync(setup.trace), false);
+  assert.deepEqual(readdirSync(setup.root).filter(name => name.startsWith(".stage-")), []);
+});
+
 test("local staging uses a verified pinned Node archive before network", async t => {
   const setup = localNodeArchiveFixture(t);
   writeFileSync(setup.cache, setup.bytes);
@@ -579,6 +648,10 @@ test("local staging uses a verified pinned Node archive before network", async t
   const phases: string[] = [];
   const runtime = await stageLocalRuntime({ ...setup.options, onProgress: phase => phases.push(phase) });
   assert.deepEqual(readStagedRuntime(runtime.manifestPath), runtime);
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = { ...env, npm_config_registry: "invalid registry must not affect reuse" };
+  assert.deepEqual(await stageLocalRuntime({ ...setup.options, offline: true }), runtime);
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal(phases.includes("node-download"), false);
   assert.equal(readFileSync(setup.trace, "utf8"), "install\n");

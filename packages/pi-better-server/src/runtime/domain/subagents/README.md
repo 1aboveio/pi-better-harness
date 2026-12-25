@@ -15,6 +15,7 @@ the foreground startup profile and Direct preflight diagnostics.
 The package pins its `pi-better-server` dependency and verifies the shared runtime archive against its own manifest.
 At startup, Subagents shares one Managed attempt with Background Tasks when either loaded component requests it. Start a new Pi process to apply execution mode changes.
 On a cold start, a worker verifies the archive and installs the private Node 24 runtime and locked server dependencies.
+Local dependency downloads use `npm_config_registry` or your [user or global npm registry](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-server#npm-mirrors). The installer does not forward npm credentials.
 Pi can accept input during startup. A task requested before the server is ready waits for that same startup.
 A fresh session subscribes to task updates when a tool, assignment or Navigator needs them.
 Set `PI_OFFLINE=1` to require the cached runtime without downloads.

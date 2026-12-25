@@ -49,7 +49,7 @@ export function preparedServerRoot(packageDir: string, agentDir: string, serverV
 
 /** Prewarm immutable files only. A slow hook from a previous npm update must
  * never activate its daemon or change the active runtime pointer. */
-export async function prepareInstalledRuntime(packageDir: string, agentDir: string) {
+export async function prepareInstalledRuntime(packageDir: string, agentDir: string, npmConfigCwd?: string) {
   const platform = `${process.platform}-${process.arch}` as RuntimePlatform;
   const selectedAgent = process.env.PI_CODING_AGENT_DIR || registeredRuntime()?.agentDir || agentDir;
   const serverVersion = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")).version;
@@ -58,7 +58,7 @@ export async function prepareInstalledRuntime(packageDir: string, agentDir: stri
   const bytes = readPackagedServerArchive(packageDir, platform, undefined, version);
   const { build } = decodeServerArchive(bytes);
   if (build.platform !== platform || build.nodeVersion !== version || build.serverVersion !== serverVersion) throw new Error("Unexpected packaged Server build");
-  return stageLocalRuntime({ artifact: { build, bytes, sha256: digest(bytes) }, agentDir: selectedAgent,
+  return stageLocalRuntime({ artifact: { build, bytes, sha256: digest(bytes) }, agentDir: selectedAgent, npmConfigCwd,
     // Windows can spend up to four minutes installing dependencies after
     // extracting Node. Keep this detached warmup separate from client timeouts.
     signal: AbortSignal.timeout(process.platform === "win32" ? 360_000 : 120_000) });

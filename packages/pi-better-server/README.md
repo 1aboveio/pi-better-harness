@@ -17,6 +17,12 @@ Start or restart Pi to load the commands.
 
 The installer returns `ready` after verifying the live socket, or `deferred` while the activation worker waits for work to finish. If another upgrade is already running, the local installer queues the installed build. When that upgrade releases the daemon, the latest queued install proceeds automatically. An installed package version can therefore be newer than the serving version. The active build and upgrade phase are recorded in `server/active-runtime.json` and `server/activation.json` under the selected agent directory.
 
+### npm mirrors
+
+For local runtime dependencies, the installer uses `npm_config_registry` or `NPM_CONFIG_REGISTRY` when set. Otherwise it asks npm for the registry from your user or global configuration. For example, set `npm_config_registry=https://mirror.example.org/npm/` before installing or starting Pi.
+
+The private install receives only the registry URL. It ignores project `.npmrc` files and does not forward npm credentials, proxy settings or custom CA settings. Use a mirror accessible without authentication. The installer still verifies locked package integrity and downloads Node separately from `nodejs.org` when needed.
+
 ### Shared Embedded Background execution
 
 `startSharedEmbeddedBackground` is an opt-in Server API for cooperating Pi processes on macOS and Linux. The hosts keep their own in-memory transport and use a common private Pi agent directory under a private temporary directory. The API supports authenticated local Background launch, exact cancellation, result observation, and terminal notification. Each shared launch reserves a slot in the coordinator until the operation settles. Direct and Daemon continue to use their own admission paths.

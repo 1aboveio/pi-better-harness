@@ -43,23 +43,24 @@ test("npm postinstall detaches preparation, tolerates failure and leaves activat
     import { existsSync, writeFileSync } from "node:fs";
     import { setTimeout } from "node:timers/promises";
     import { createRequire } from "node:module";
-    export async function prepareInstalledRuntime(pkg, agent) {
+    export async function prepareInstalledRuntime(pkg, agent, npmConfigCwd) {
       if (process.platform === "win32") createRequire(import.meta.url)("@koromix/koffi-win32-x64");
-      writeFileSync(${JSON.stringify(entered)}, JSON.stringify({ pkg, agent }));
+      writeFileSync(${JSON.stringify(entered)}, JSON.stringify({ pkg, agent, npmConfigCwd, config: process.env.npm_config_globalconfig }));
       for (let i = 0; i < 500 && !existsSync(${JSON.stringify(release)}); i++) await setTimeout(20);
       writeFileSync(${JSON.stringify(done)}, "");
       throw new Error("offline");
     }`);
-  const env = { ...process.env, ...vars, PI_OFFLINE: "0", PI_SERVER_COMMAND: "", npm_config_offline: "false" };
+  const config = "${CFG_DIR}/company.npmrc";
+  const env = { ...process.env, ...vars, PI_OFFLINE: "0", PI_SERVER_COMMAND: "", npm_config_offline: "false", npm_config_globalconfig: config, CFG_DIR: pkg };
   try {
-    await promisify(execFile)(process.execPath, [hook], { env, timeout: 5000 });
+    await promisify(execFile)(process.execPath, [hook], { cwd: pkg, env, timeout: 5000 });
     await waitFor("detached preparation", () => existsSync(entered) || undefined);
-    assert.deepEqual(JSON.parse(readFileSync(entered, "utf8")), { pkg, agent: agentDir });
+    assert.deepEqual(JSON.parse(readFileSync(entered, "utf8")), { pkg, agent: agentDir, npmConfigCwd: pkg, config });
     assert.equal(existsSync(done), false);
     if (process.platform === "win32") unlinkSync(addon);
   } finally { writeFileSync(release, ""); }
   await waitFor("failed preparation", () => existsSync(done) || undefined);
-  await promisify(execFile)(process.execPath, [hook, "--prepare"], { env, timeout: 5000 });
+  await promisify(execFile)(process.execPath, [hook, "--prepare"], { cwd: pkg, env, timeout: 5000 });
 });
 
 // Seed a private release for the explicit installer to verify and reuse. Resolve
