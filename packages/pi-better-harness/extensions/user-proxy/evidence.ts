@@ -36,6 +36,12 @@ const decisionNoun = String.raw`(?:choice|decision|selection|say|call)s?`;
 const modifiers = String.raw`(?:(?!(?:that|which|who|while|and|but)\b)[\w-]+ ){0,5}`;
 const decisionAction = String.raw`(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|mak(?:e|es|ing) ${modifiers}${decisionNoun})`;
 const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
+const delegationStatement = new RegExp(String.raw`^i (?:delegate|entrust|assign) ${modifiers}${decisionNoun} to (?:you|(?:the |my )?(?:user )?proxy|auto mode)\b`, "i");
+const consent = String.raw`(?:consent|approval|confirmation|permissions?|authori[sz]ation|sign[ -]?off|go[ -]?ahead)`;
+const humanPermission = new RegExp([
+  String.raw`\b(?:my|our|the user's|human) (?:explicit |prior |direct )?${consent}\b`,
+  String.raw`\b(?:subject to|only (?:after|when|if|once)|until|unless|pending|requires?)\b[^.!?;\n]{0,80}\b(?:${consent}|(?:i|we) (?:approve|authori[sz]e|confirm|consent|sign off|agree))\b`,
+].join("|"), "iu");
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
   String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to me|for me to (?:make|${decisionAction}))\b`,
@@ -51,7 +57,9 @@ export function respectReservation(text: string) {
   for (const clause of normalized.trim().split(/(?<=[.!?。！？;；])\s+|,?\s+(?:but|however)\s+/iu)) {
     // An imperative assigns its direct object to the addressee. Only that
     // possessive is exempt; independent claims of authority still apply.
-    const authority = clause.replace(delegatedDecision, match => match.replace(/\bmy /i, ""));
+    check(!humanPermission.test(clause), "Decision requires the user");
+    const delegation = delegatedDecision.exec(clause) ?? delegationStatement.exec(clause);
+    const authority = delegation ? delegation[0].replace(/\bmy /i, "") + clause.slice(delegation[0].length) : clause;
     check(!personalDecision.test(authority), "Decision requires the user");
   }
 }
@@ -83,13 +91,14 @@ function startsSeparateTask(text: string) {
   // Recognize the opening declaration before interpreting its separator or title.
   const afterClose = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+/iu, "");
   const command = taskCommand.exec(afterClose);
-  const opening = command ? afterClose.slice(command[0].length) : instruction;
+  const opening = afterClose.slice(command?.[0].length ?? 0);
+  const transitionContext = heading || !!command || afterClose !== instruction;
   const label = taskLabel.exec(opening);
   if (!label) {
     // An explicit command or heading with a different task descriptor has
     // uncertain scope. Ordinary prose and literal examples bypass this check.
     const taskLike = /^(?:(?:a|an|the) )?(?:[\p{L}-]+ ){0,3}(?:task|request|assignment)(?![\p{L}\p{N}_])/iu.test(opening);
-    check(!(command || heading) || !taskLike, "Ambiguous task heading");
+    check(!transitionContext || !taskLike, "Ambiguous task heading");
     return false;
   }
   const title = opening.slice(label[0].length);
@@ -97,7 +106,7 @@ function startsSeparateTask(text: string) {
   if (!title.trim() || /^[ \t]*(?:[\p{P}\p{S}]| \p{Lu})/u.test(title) || /^[ \t]+(?:is[ \t]+)?to[ \t]+\S/iu.test(title)) return true;
   // A bare noun phrase can name a field. A heading or command makes the
   // intent to switch plausible, so withhold context until it is clear.
-  check(!heading && !command, "Ambiguous task heading");
+  check(!transitionContext, "Ambiguous task heading");
   return false;
 }
 
@@ -123,7 +132,9 @@ function checkCurrentNote(text: string) {
     const directive = /^(?:please\s+)?(?:use|keep|preserve|prefer|apply|format|show|include|omit|round|choose|decide|determine|pick|select|make)\s+\S/iu.test(clause);
     const field = /^[\p{L}\p{N}_-]+(?: [\p{L}\p{N}_-]+){0,4}:\s*[\p{L}\p{N}_+-]+(?: [\p{L}\p{N}_+-]+){0,4}[.!]?$/iu.test(clause)
       && !widerScope.test(clause) && !/\b(?:owner|authority|discretion|control|final say|final call)\b/iu.test(clause);
-    check((directive || field) && !/\b(?:i|we|myself|ourselves)\b/iu.test(clause), "Decision requires the user");
+    const delegation = delegationStatement.exec(clause);
+    const remaining = clause.slice(delegation?.[0].length ?? 0);
+    check((directive || field || delegation) && !/\b(?:i|we|myself|ourselves)\b/iu.test(remaining), "Decision requires the user");
   }
 }
 
