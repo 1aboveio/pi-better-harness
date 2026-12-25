@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import userProxy from "../extensions/user-proxy/index.ts";
+import { OUTCOME_ENTRY, prepareOutcome } from "../extensions/task-context/outcome-state.ts";
 import { setAutoMode, setAutoModeForScope } from "../extensions/user-proxy/settings.ts";
 import { callbackQuestionCompletion, goalQuestionCompletion, intent, nativeQuestionSession, question,
   questionCallId } from "./fixtures/user-proxy-native.mjs";
@@ -76,6 +77,23 @@ for (const [name, prior, instruction] of [
   owner.assertPending();
   await owner.manualAnswer();
   await owner.finish([offset]);
+});
+
+test("a delayed newTask record cannot discard the initiating reservation", { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", instruction: "Continue with the local report." });
+  const say = content => owner.manager.appendMessage({ role: "user", content, timestamp: Date.now() });
+  say("Fix the help text.");
+  owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, { objective: "Fix help text", status: "complete" }) });
+  say(`${intent} ${reservation}`);
+  say("Also keep the existing response shape.");
+  owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: true, outcome: prepareOutcome(null, { objective: intent }, true) });
+  owner.resolve(recommendation);
+  owner.start();
+  await owner.pending();
+  assert.equal((await owner.waitForAudit()).receipt, "manual");
+  assert.deepEqual(owner.prompts, []);
+  owner.assertPending();
+  await owner.manualAnswer();
 });
 
 test("a manual answer wins and cancels pending inference without a second result", { timeout }, async t => {

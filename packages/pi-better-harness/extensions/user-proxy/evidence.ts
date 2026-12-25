@@ -23,36 +23,44 @@ function transcript(ctx: ExtensionContext) {
   return [file, dev, ino, size, mtimeNs].join(":");
 }
 
-// A new message can clarify the existing task. Only an explicit task boundary can
-// release prior instructions. The shared subject's display excerpts are not authority.
+function respectReservation(text: string) {
+  const normalized = text.normalize("NFKC").replace(/\s+/g, " ");
+  check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
+}
+
+// An Outcome can be recorded after several clarifications. It scopes what is sent to
+// the model, but cannot revoke reservations in earlier messages on this branch.
 function instructions(branch: SessionEntry[]) {
   let start = 0;
+  let newTask = false;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
     const data = entry.data as { version?: number; newTask?: boolean; outcome?: { status?: string } } | undefined;
     if (data?.version !== 1 || !data.outcome) continue;
-    if (data.newTask === true) {
-      // The task entry follows the user instruction that started it.
-      start = i;
-      while (start > 0) {
-        const previous = branch[--start];
-        if (previous.type === "message" && previous.message.role === "user") break;
-      }
+    if (newTask) {
+      start = i + 1;
       break;
     }
+    newTask = data.newTask === true;
   }
   const messages: string[] = [];
   let remaining = 12000;
-  for (let i = start; i < branch.length; i++) {
+  for (let i = 0; i < branch.length; i++) {
     const entry = branch[i];
     check((entry.type as string) !== "context_edit", "Edited task context");
+    if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask_user_question") {
+      const details = entry.message.details as { userProxy?: unknown; answers?: unknown; globalNote?: string } | undefined;
+      if (details && !details.userProxy) respectReservation(JSON.stringify([details.answers, details.globalNote]));
+    }
     if (entry.type !== "message" || entry.message.role !== "user") continue;
     const content = entry.message.content;
     const text = typeof content === "string" ? content : content.map(block => {
       check(block.type === "text", "Non-text user instruction");
       return block.text;
     }).join("\n");
+    respectReservation(text);
+    if (i < start) continue;
     remaining -= Buffer.byteLength(text);
     check(text.trim() && remaining >= 0 && messages.length < 16, "Incomplete or oversized task instructions");
     messages.push(text);
@@ -103,8 +111,7 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
   }
   if (recent.length) evidence.execution = recent.reverse().join("\n");
   check(!sensitive(JSON.stringify(evidence)) && !sensitive(JSON.stringify(questions)), "Sensitive context");
-  check(!/\b(ask me|wait for me|do not decide|only i (can|will)|my (explicit )?(consent|approval)|manual only)\b|问我|等我|由我决定|手动确认/i.test(
-    [intent, ...clarifications, evidence.criteria, evidence.goal, rules].join(" ")), "Decision requires the user");
+  respectReservation([evidence.criteria, evidence.goal, rules].join(" "));
   const identity = { sessionId: owner.sessionId, owner: digest(owner), branch: scope.branchAnchor, turn: turn.id,
     scopeRevision: scope.revision, questionRevision: digest(questions), toolCallId };
   return { identity, evidence, revision: digest([identity, session.getLeafId(), transcript(ctx), evidence]) };
