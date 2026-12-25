@@ -72,10 +72,16 @@ const operandPart = /("[^"\r\n]+"|'[^'\r\n]+'|[()]|,(?= |$)| +)/u;
 const quotedOperand = /^(?:"([^"]+)"|'([^']+)')$/u;
 const determiner = /^(?:a|an|the|any|each|no)$/iu;
 const descriptorPreamble = /^(?:explicit(?:ly)?|optional(?:ly)?|exactly|approximately|roughly|strictly)$/iu;
-const descriptiveModifier = /^(?:compact|strict|fixed|leading|trailing|(?:un)?signed|(?:nano|micro|milli|sub)(?:seconds?|bytes?|meters?)|[\p{L}\p{M}-]+(?:al|ive|ic|ary|able|ible|less|-aware|-based|-padded))$/iu;
-const proseWord = /^\p{Ll}[\p{Ll}\p{M}-]*$/u;
-// These established unmarked phrases have no value or adjective to anchor them.
-const unmarkedDescriptor = /^(?:(?:time[ -]?zone )?offsets?|padding)$/iu;
+const measurement = /^(?:(?:nano|micro|milli|sub)?(?:seconds?|bytes?|meters?)|minutes?|hours?|days?|bits?|digits?|decimals?|places?|characters?|samples?|ns|us|ms)$/iu;
+const formatProperty = /^(?:dates?|timestamps?|strings?|formats?|modes?|years?|months?|days?|abbreviations?|delimiters?|separators?|joiners?|prefix(?:es)?|suffix(?:es)?|terminators?|markers?|offsets?|displacements?|locales?|whitespace|padding|precisions?|granularit(?:y|ies)|zero(?:e)?s)$/iu;
+const propertyModifier = /^(?:compact|strict|fixed|variable|leading|trailing|(?:un)?signed|time|zone|time-zone|timezone|display|local|locale-(?:specific|aware|independent)|extended|fractional|decimal|significant|binary|hexadecimal|numeric|alphabetic|zero-padded|positive|negative)$/iu;
+const numericQuantity = /^\d+(?:\.\d+)?$/u;
+// Parse the quantity span before checking the head. An "and" inside a
+// hundreds group is part of the count; other conjunctions keep their scope.
+const numberUnit = "(?:one|two|three|four|five|six|seven|eight|nine)";
+const underHundred = `(?:${numberUnit}|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -]${numberUnit})?)`;
+const hundreds = `(?:${numberUnit} hundred(?: (?:and )?${underHundred})?|${underHundred})`;
+const writtenQuantity = new RegExp(`^(?:zero|${hundreds}(?: (?:thousand|million|billion)(?: (?:and )?${hundreds})?)?)(?= |$)`, "iu");
 
 function operandValue(token: string): string {
   const quoted = quotedOperand.exec(token);
@@ -91,20 +97,30 @@ function isOperandWord(token: string, previous: string): boolean {
     (!/^i$/iu.test(value) || /^literal$/iu.test(previous)));
 }
 
-function checkableDescriptor(tokens: string[]): boolean {
-  const words = tokens.map(operandValue);
-  const first = words.findIndex(word => !determiner.test(word) && !descriptorPreamble.test(word));
-  if (first < 0) return false;
-  const data = words.slice(first);
-  const [lead, ...tail] = data;
-  // Each group needs a value or a grammatical description of a property.
-  // Quoting a bare participant or appending a value to their name is ambiguous.
-  if (unmarkedDescriptor.test(data.join(" "))) return true;
-  if (/^literal$/iu.test(lead)) return tail.length > 0 && tail.slice(1).every(word => proseWord.test(word));
-  if (!tail.every(word => proseWord.test(word) || literalToken.test(word))) return false;
-  if (literalToken.test(lead)) return true;
-  if (tail.length > 0 && (/^zero$/iu.test(lead) || descriptiveModifier.test(lead))) return true;
-  return first > 0 && determiner.test(words[0]) && data.length === 2 && literalToken.test(data[1]);
+function checkableProperty(words: string[], role = false): boolean {
+  const head = words.at(-1) ?? "";
+  return (measurement.test(head) || formatProperty.test(head) || role && /^basis$/iu.test(head)) &&
+    words.slice(0, -1).every(word => propertyModifier.test(word) || measurement.test(word) || formatProperty.test(word));
+}
+
+function checkableDescriptor(tokens: string[], quantityLength: number): boolean {
+  const [lead, ...tail] = tokens.map(operandValue);
+  if (quantityLength) return checkableProperty([lead, ...tail].slice(quantityLength));
+  const declared = /^literal$/iu.test(lead);
+  const value = declared ? tail[0] : lead;
+  if (value && (literalToken.test(value) || declared && quotedOperand.test(tokens[1]))) {
+    const property = declared ? tail.slice(1) : tail;
+    if (!property.length) return true;
+    if (/^as$/iu.test(property[0])) return checkableProperty(property.slice(determiner.test(property[1]) ? 2 : 1), true);
+    return checkableProperty(property);
+  }
+  // A trailing literal can supply a value for a known property or for a
+  // modifier such as "trailing". An unresolved name cannot supply a value.
+  if (tail.length && literalToken.test(tail.at(-1)!)) {
+    const property = [lead, ...tail.slice(0, -1)];
+    return checkableProperty(property) || property.length === 1 && /^(?:leading|trailing)$/iu.test(lead);
+  }
+  return checkableProperty([lead, ...tail]);
 }
 
 // Once a machine predicate is established, its modifiers can describe values,
@@ -118,9 +134,17 @@ function checkableOperand(text: string): boolean {
   const current = () => tokens[index] ?? "";
   function phrase(descriptor: boolean): boolean {
     const start = index;
-    while (current() && isOperandWord(current(), index > start ? tokens[index - 1] : "")) index++;
+    let content = start;
+    while (determiner.test(tokens[content] ?? "") || descriptorPreamble.test(tokens[content] ?? "")) content++;
+    const quantity = writtenQuantity.exec(tokens.slice(content, start + 12).join(" "));
+    const writtenLength = quantity ? quantity[0].split(" ").length : 0;
+    const quantityLength = writtenLength || Number(numericQuantity.test(tokens[content] ?? ""));
+    while (current() && (index < content + writtenLength || isOperandWord(current(), index > start ? tokens[index - 1] : ""))) index++;
     if (index === start || index - start > 12) return false;
-    return !descriptor || checkableDescriptor(tokens.slice(start, index));
+    const descriptiveBase = content > start || index > content + 1 &&
+      (quantityLength > 0 || propertyModifier.test(tokens[content]));
+    if (!descriptor && !descriptiveBase) return true;
+    return content < index && checkableDescriptor(tokens.slice(content, index), quantityLength);
   }
   function qualifiers(inParens: boolean): boolean {
     while (current() && current() !== ")") {
