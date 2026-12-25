@@ -498,6 +498,29 @@ for (const [name, mode, historyChange, fixture = {}] of [
     ["qualified operand: lower-case name after a descriptor", "my spreadsheet supports ISO 8601 with fractional seconds and morgan jones", true],
     ["qualified operand: contrast followed by a human prerequisite", "my spreadsheet supports ISO 8601 with fractional seconds, but Morgan gets the final say", true],
     ["qualified operand: contrast followed by a task instruction", "my spreadsheet supports ISO 8601 with fractional seconds, but keep the export read-only"],
+    ["literal operand: bare literal and unseen property", "my spreadsheet supports ISO 8601 with a literal Z suffix", false, "Check whether the spreadsheet accepts a literal Z suffix, then choose the date format."],
+    ["literal operand: single character in the final position", "our parser accepts extended timestamps with a trailing z"],
+    ["literal operand: quoted literal inside a passive subject", "timestamps with a 'T' separator and an explicit +05:30 displacement can be parsed by my spreadsheet"],
+    ["literal operand: punctuation in a quoted value", 'my formatter serializes local dates with ":" as the joiner and without any leading whitespace'],
+    ["literal operand: code literal, locale parameter and plain modifier", "our client supports dates with a `z` terminator, `locale=fr_CA`, and locale-specific month abbreviations"],
+    ["literal operand: UTC value and multiple modifiers", "our schema is compatible with extended dates with UTC as the display basis and with optional subsecond granularity"],
+    ["literal operand: alternative punctuation and property ordering", "our parser accepts ISO 8601 (with the suffix ‘Z’ or `+00:00`), including an explicitly signed year"],
+    ["literal operand: parameter in the passive tail", "extended date strings with `-` as delimiter and en-GB as the locale are supported by our parser"],
+    ["literal operand: opaque names with code formatting", "my spreadsheet supports ISO 8601 with `Morgan` and `Priya`", true],
+    ["literal operand: source after a technical literal", "my spreadsheet supports ISO 8601 with a literal Z suffix from Morgan", true],
+    ["literal operand: unresolved person alongside technical data", "my spreadsheet supports ISO 8601 with a literal Z suffix and morgan jones", true],
+    ["literal operand: separate approval alongside a literal", "my spreadsheet supports ISO 8601 with a literal Z suffix and sign-off from the owner", true],
+    ["literal operand: second condition alongside a literal", "my spreadsheet supports ISO 8601 with a literal Z suffix, and Morgan accepts it", true],
+    ["literal operand: paired sources under a passive predicate", "timestamps with a literal Z suffix can be accepted by my spreadsheet and Casey", true],
+    ["literal operand: human acting within a quantified phrase", "my spreadsheet supports ISO 8601 with Morgan present at 9:00", true],
+    ["literal operand: quoted words cannot hide a prerequisite", "my spreadsheet supports ISO 8601 with a literal Z suffix and `Morgan says yes`", true],
+    ["literal operand: bare name after a literal", "my spreadsheet supports ISO 8601 with Z Morgan", true],
+    ["literal operand: ambiguous lower-case name with a participle ending", "my spreadsheet supports ISO 8601 with sterling smith", true],
+    ["literal operand: undeclared person after a modifier", "my spreadsheet supports ISO 8601 with an optional Casey", true],
+    ["literal operand: letter explicitly declared as data", "my spreadsheet supports ISO 8601 with a literal `i` marker"],
+    ["literal operand: first-person condition after a declared letter", "my spreadsheet supports ISO 8601 with a literal `i` marker once I check the output", true],
+    ["literal operand: separate party in a descriptive phrase", "my spreadsheet supports ISO 8601 with external counsel", true],
+    ["literal operand: bare name before a timestamp is ambiguous", "my spreadsheet supports ISO 8601 with emily 09:00", true],
   ].flatMap(([label, condition, manual, investigate]) => ["note", "answerNote"].map(field => [
     `named compatibility in ${field}: ${label}`, "auto", undefined, {
       [field]: `Choose my date format for me if ${condition}.`,
@@ -698,8 +721,8 @@ for (const [name, mode, historyChange, fixture = {}] of [
   } else {
     assert.ok(history, "the pending decision receives its earlier questionnaire");
     assert.match(history, /Prior questionnaire.*\bCSV\b/);
-    assert.ok(history.includes(note), "the prior questionnaire evidence includes the genuine user's UTC correction");
-    if (answerNote) assert.ok(history.includes(answerNote), "the prior questionnaire evidence includes the genuine user's per-answer note");
+    assert.ok(history.includes(JSON.stringify(note)), "the prior questionnaire evidence includes the genuine user's global note");
+    if (answerNote) assert.ok(history.includes(JSON.stringify(answerNote)), "the prior questionnaire evidence includes the genuine user's per-answer note");
   }
   if (fixture.investigate) {
     const investigation = { ...decision("investigate", "Check the user's compatibility condition before choosing.", [reply(0, fixture.investigate)]), evidence: ["execution"] };

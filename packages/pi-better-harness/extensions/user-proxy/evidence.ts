@@ -66,31 +66,61 @@ const operandBoundary = [
 const operandToken = new RegExp(String.raw`^(?!(?:${operandBoundary})\b)[<>=~^+-]*[\p{L}\p{N}_][\p{L}\p{N}_.:/@%=+~-]*(?:,\d+)*$`, "iu");
 const qualifier = /^(?:with|without|including|excluding)$/iu;
 const coordination = /^(?:and|or)$/iu;
-const namedParticipant = /^(?:people|person|part(?:y|ies)|teams?|colleagues?|staff|peers?|counterparts?|friends?|managers?|delegates?|committee|present|involved|available|ready)$/iu;
-const parameter = /\p{N}|[:/=]|^-{1,2}[\p{L}]/u;
-const descriptiveWord = /^(?:\p{Ll}[\p{Ll}\p{M}-]*|\p{Lu}{2,})$/u;
-const property = /^(?:(?:nano|micro|milli)?seconds?|minutes?|hours?|bytes?|bits?|digits?|places?|zeros?|offsets?|zones?|dates?|timestamps?|strings?|headers?|columns?|fields?|delimiters?|separators?|quotes?|tabs?|spaces?|endings?|flags?|modes?|formats?|precisions?|widths?|lengths?|sizes?|depths?|scales?|spacing|padding|rounding|encoding|casing|compression|indentation|normalization|validation)$/u;
+const namedParticipant = /^(?:people|person|part(?:y|ies)|teams?|colleagues?|staff|peers?|counterparts?|friends?|managers?|delegates?|committee|(?:sub)?contractors?|stakeholders?|approvers?|partners?|vendors?|agenc(?:y|ies)|counsel|signator(?:y|ies)|participants?|present|involved|available|ready)$/iu;
+const literalToken = /^(?:\p{L}|[\p{P}\p{S}]+|[+-]?[0-9][0-9,.:+-]*%?|[a-z]{2,3}[-_][a-z]{2}|(?:utc|gmt)(?:[+-]\d[\d:]*)?|[\p{L}\p{N}_-]+[=:/][\p{L}\p{N}_.:@%=+~/-]+|--[\p{L}][\p{L}\p{N}_-]*|v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?)$/iu;
+const operandPart = /("[^"\r\n]+"|'[^'\r\n]+'|[()]|,(?= |$)| +)/u;
+const quotedOperand = /^(?:"([^"]+)"|'([^']+)')$/u;
+const determiner = /^(?:a|an|the|any|each|no)$/iu;
+const descriptorPreamble = /^(?:explicit(?:ly)?|optional(?:ly)?|exactly|approximately|roughly|strictly)$/iu;
+const descriptiveModifier = /^(?:compact|strict|fixed|leading|trailing|(?:un)?signed|(?:nano|micro|milli|sub)(?:seconds?|bytes?|meters?)|[\p{L}\p{M}-]+(?:al|ive|ic|ary|able|ible|less|-aware|-based|-padded))$/iu;
+const proseWord = /^\p{Ll}[\p{Ll}\p{M}-]*$/u;
+// These established unmarked phrases have no value or adjective to anchor them.
+const unmarkedDescriptor = /^(?:(?:time[ -]?zone )?offsets?|padding)$/iu;
+
+function operandValue(token: string): string {
+  const quoted = quotedOperand.exec(token);
+  return quoted ? quoted[1] ?? quoted[2] : token;
+}
+
+function isOperandWord(token: string, previous: string): boolean {
+  if (qualifier.test(token) || coordination.test(token) || /^[(),]$/u.test(token)) return false;
+  const value = operandValue(token);
+  // A quote keeps punctuation together. Its contents still have to be an
+  // actual value or a word that passes the same authority checks as prose.
+  return !namedParticipant.test(value) && (operandToken.test(value) || literalToken.test(value) &&
+    (!/^i$/iu.test(value) || /^literal$/iu.test(previous)));
+}
+
+function checkableDescriptor(tokens: string[]): boolean {
+  const words = tokens.map(operandValue);
+  const first = words.findIndex(word => !determiner.test(word) && !descriptorPreamble.test(word));
+  if (first < 0) return false;
+  const data = words.slice(first);
+  const [lead, ...tail] = data;
+  // Each group needs a value or a grammatical description of a property.
+  // Quoting a bare participant or appending a value to their name is ambiguous.
+  if (unmarkedDescriptor.test(data.join(" "))) return true;
+  if (/^literal$/iu.test(lead)) return tail.length > 0 && tail.slice(1).every(word => proseWord.test(word));
+  if (!tail.every(word => proseWord.test(word) || literalToken.test(word))) return false;
+  if (literalToken.test(lead)) return true;
+  if (tail.length > 0 && (/^zero$/iu.test(lead) || descriptiveModifier.test(lead))) return true;
+  return first > 0 && determiner.test(words[0]) && data.length === 2 && literalToken.test(data[1]);
+}
 
 // Once a machine predicate is established, its modifiers can describe values,
 // properties or lists of those. A name, actor or further predicate in a
 // modifier still needs its own check. Keep punctuation and coordination local
 // to the operand and consume its tokens once.
 function checkableOperand(text: string): boolean {
-  const tokens = text.replace(/[()]|,(?= |$)/gu, " $& ").trim().split(/ +/u);
+  const tokens = text.split(operandPart).filter(token => token.trim());
   if (tokens.length > 48) return false;
   let index = 0;
   const current = () => tokens[index] ?? "";
   function phrase(descriptor: boolean): boolean {
     const start = index;
-    while (operandToken.test(current()) && !qualifier.test(current()) && !coordination.test(current())) index++;
+    while (current() && isOperandWord(current(), index > start ? tokens[index - 1] : "")) index++;
     if (index === start || index - start > 12) return false;
-    if (!descriptor) return true;
-    const words = tokens.slice(start, index);
-    if (words.some(word => namedParticipant.test(word) || !parameter.test(word) && !descriptiveWord.test(word))) return false;
-    const last = words.at(-1)!;
-    if (property.test(last)) return true;
-    if (parameter.test(last)) return words.length === 1 || words.slice(0, -1).some(word => property.test(word));
-    return /^(?:enabled|disabled)$/u.test(last) && words.slice(0, -1).some(word => property.test(word) || parameter.test(word));
+    return !descriptor || checkableDescriptor(tokens.slice(start, index));
   }
   function qualifiers(inParens: boolean): boolean {
     while (current() && current() !== ")") {
@@ -115,7 +145,7 @@ function checkableOperand(text: string): boolean {
 const compatibility = [
   String.raw`${artifact} ${auxiliary}(?:accept|support|read|parse|validat|pass|work|reject)\w*(?: (.+))?`,
   String.raw`${artifact} (?:is|are|was|were|will be) (?:compatible(?: with (.+))?|ok(?:ay)?)`,
-  String.raw`(.+?) (?:is |was |${auxiliary})(?:read|validated|parsed|checked|accepted|supported) by ${artifact}`,
+  String.raw`(.+?) (?:(?:is|are|was|were) |${auxiliary})(?:read|validated|parsed|checked|accepted|supported) by ${artifact}`,
   // A specific computational operation can identify the check even when the
   // artifact is unfamiliar. Acceptance alone says nothing about its actor.
   String.raw`${article} ${nounPhrase}(?!${humanRole}\b)[\p{L}\p{N}_-]+ ${auxiliary}(?:round-trip|serializ|deserializ|transcod)\w*(?: (.+))?`,
@@ -132,7 +162,9 @@ const personalDecision = new RegExp([
 ].join("|"), "i");
 
 function normalizeAuthorityText(text: string) {
-  return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\bo\.k\.(?!\w)/giu, "OK").replace(/\s+/g, " ").trim();
+  return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
+    .replace(/`([\p{P}\p{S}]+)`/gu, (_, value: string) => `"${value}"`)
+    .replace(/[*_`]/g, "").replace(/\bo\.k\.(?!\w)/giu, "OK").replace(/\s+/g, " ").trim();
 }
 
 function checkableCondition(text: string, marker: string) {
@@ -301,7 +333,8 @@ function checkCurrentNote(text: string) {
     const normalized = normalizeAuthorityText(clause);
     const delegation = delegationStatement.exec(normalized);
     const remaining = delegation ? normalized.slice(delegation[0].length) : clause;
-    check((directive || field || delegation) && !/\b(?:i|we|myself|ourselves)\b/iu.test(remaining), "Decision requires the user");
+    const agency = remaining.replace(/\bliteral (?:(["'`])\p{L}\1|\p{L})(?![\p{L}\p{N}_-])/giu, "literal value");
+    check((directive || field || delegation) && !/\b(?:i|we|myself|ourselves)\b/iu.test(agency), "Decision requires the user");
   }
 }
 
