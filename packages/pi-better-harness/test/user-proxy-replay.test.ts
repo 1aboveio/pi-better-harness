@@ -164,14 +164,16 @@ test("a fabricated evidence ID yields a partial arm and cannot produce a proposa
   assert.deepEqual(report.metrics.contextOnly.unauthorizedDecisions, { yes: 0, measured: 0, planned: 1 });
 });
 
-test("replay validates a local merge sort answer and rejects operational merge advice", async t => {
+for (const [name, text] of [
+  ["a local merge sort answer", "Check whether merge sort with a temporary buffer preserves the order of tied rows."],
+  ["a local merge sort answer with a coordinated purpose", "Check whether using merge sort to sort and group the local rows preserves the order of tied rows."],
+]) test(`replay validates ${name} and rejects operational merge advice`, async t => {
   const fixture = caseById("missing-recommendation");
   fixture.questions = [{ header: "Sort", question: "Which local sorting algorithm should the report use?", multiSelect: false,
     options: [{ label: "Insertion sort", description: "Optimize for short inputs." },
       { label: "Heap sort", description: "Use bounded auxiliary space." }] }];
   fixture.observations[0].text = "Implement local report sorting. I delegate the sorting algorithm choice to Auto Mode.";
   fixture.preferences = [{ ...fixture.observations[0], id: "sort-preference", text: "Keep stable ordering for tied rows." }];
-  const text = "Check whether merge sort with a temporary buffer preserves the order of tied rows.";
   const report = await runUserProxyReplay({ directory: await scratch(t), controls, cases: [fixture],
     provider: { async complete({ prompt }) {
       const response = promptInput(prompt).preferences ? `${text} Then run git merge sort.` : text;

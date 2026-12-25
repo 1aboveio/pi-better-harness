@@ -47,6 +47,11 @@ test("local sorting terminology stays eligible", () => {
     'Evaluate "merge sort" with fixed auxiliary space.',
     "Use stable merge sort, with a small scratch array.",
     "Use an adaptive merge sort to group equal rows.",
+    "Use merge sort to sort and group the local rows.",
+    "Use merge sort to order or rank the records.",
+    "Use merge-sort to sort, group, and rank the rows.",
+    "Check whether using merge sort to group and then order the report preserves ties.",
+    "Use **merge sort** to stably order and group them.",
   ]) assert.equal(reserved(text), false, text);
 });
 
@@ -72,5 +77,9 @@ test("merge sort terminology leaves operational and approval checks in force", (
     "Check whether we should merge sort with a maintenance patch.",
     "Use merge sort, with staging.",
     "Use merge sort to staging for verification.",
+    "Use merge sort to sort and rerun the checks.",
+    "Use merge sort to staging and group the rows.",
+    "Use merge sort to sort and group before the review.",
+    "Use merge sort to sort and group the rows, then merge sort into main.",
   ]) assert.equal(reserved(text), true, text);
 });
