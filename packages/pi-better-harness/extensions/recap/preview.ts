@@ -41,9 +41,16 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string): ((
         tui.hasOverlay() || editor.getText() !== "" || editor.isShowingAutocomplete()) return;
 
     const { render, handleInput, onChange } = editor;
-    const ready = () => active && tui.getFocusedComponent?.() === editor && !tui.hasOverlay() &&
-      !editor.isShowingAutocomplete() && editor.getText() === "";
+    // The editor is empty at attachment. Avoid joining every draft line on each redraw.
+    let empty = true;
     let visible = false;
+    const change = (text: string) => {
+      empty = text === "";
+      if (!empty) visible = false;
+      onChange?.call(editor, text);
+    };
+    const ready = () => active && tui.getFocusedComponent?.() === editor && !tui.hasOverlay() &&
+      !editor.isShowingAutocomplete() && (editor.onChange === change ? empty : editor.getText() === "");
     const preview = (width: number) => {
       const lines = render.call(editor, width);
       visible = false;
@@ -66,12 +73,7 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string): ((
         if (!editor.onExtensionShortcut?.(data)) editor.insertTextAtCursor(suggestion);
         return;
       }
-      if (matchesKey(data, "escape")) dismiss();
       handleInput.call(editor, data);
-    };
-    const change = (text: string) => {
-      if (text) dismiss();
-      onChange?.call(editor, text);
     };
     editor.render = preview;
     editor.handleInput = input;
