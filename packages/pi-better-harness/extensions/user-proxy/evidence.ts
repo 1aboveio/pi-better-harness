@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { getAgentDir, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { Lexer, type Token } from "marked";
+import { Lexer, type Token, type Tokens } from "marked";
 import { currentContinuationState, reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { supervisorSubject, supervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
@@ -45,16 +45,27 @@ const consentTerm = new RegExp(String.raw`\b${consent}\b`, "iu");
 const consentData = new RegExp(String.raw`\b(?:add|copy|display|format|include|keep|omit|preserve|read|rename|report|show|update|use) (?:(?:the|a|an) )?${consent} (?:columns?|fields?|labels?|status(?:es)?)\b`, "giu");
 const consentAction = /\b(?:approv(?:e[ds]?|ing)|authori[sz](?:e[ds]?|ing)|sign(?:s|ed|ing)? off|ok(?:ay)?(?:s|'d|ed|ing)|ok(?:ay)? (?=it\b|this\b|the (?:choice|decision)\b))\b/iu;
 const okObject = /\b(?:my|our|your|his|her|their|the|a|an) (?:(?!(?:is|are|was|were|be|been|says?|reports?|returns?|looks?|that|if|when|and|but)\b)[\p{L}-]+ ){0,5}ok(?:ay)?\b(?! (?:status|value|field|column)\b)/iu;
-const dependency = /\b(?:only (?:with|on)|subject to|contingent on|depend(?:s|ing)? on|provided|as long as|before|after|when|if|once|until|unless|pending|requires?|upon|await(?:s|ed|ing)?|wait(?:s|ed|ing)? for|on receipt of)\b/iu;
-const humanRole = String.raw`(?:a|the) (?:[\p{L}\p{N}-]+ ){0,3}(?:user|human|owner|maintainer|reviewer|operator|administrator)`;
-const personalSource = new RegExp(String.raw`\b(?:from|by|with|past) (?:me|us|${humanRole})\b`, "iu");
+const dependency = /\b(?:only (?:with|on)|subject to|contingent on|depend(?:s|ing)? on|provided(?: that)?|as long as|before|after|when|if|once|until|unless|pending|requires?|upon|await(?:s|ed|ing)?|wait(?:s|ed|ing)? for|on receipt of)\b/giu;
+const humanRole = String.raw`(?:user|human|owner|maintainer|reviewer|operator|administrator)`;
+const humanActor = new RegExp(String.raw`\b${humanRole}\b`, "iu");
+const personalSource = new RegExp(String.raw`\b(?:from|by|with|past) (?:me|us|(?:a|the) (?:[\p{L}\p{N}-]+ ){0,3}${humanRole})\b`, "iu");
 const humanResponse = new RegExp(String.raw`\b(?:${humanRole}|i|we) (?:says?|responds?|repl(?:y|ies)|signals?|confirms?|agrees?)\b|\bhear back\b`, "iu");
 const receivedFrom = /\b(?:get(?:s|ting)?|receiv(?:e[ds]?|ing)|obtain(?:s|ed|ing)?|hear(?:s|ing)?)\b[^.!?;]*\bfrom\b/iu;
-// Keep possessive modifiers within one noun phrase, including in predicates
-// shared by a human and a separate artifact.
-const artifact = String.raw`(?:(?!(?:and|or|nor|but|if|when|who|which|that)\b)[\p{L}\p{N}_-]+ ){0,3}(?:report|preview|export|output|template|converter|formatter|parser|schema|build|runtime|client|tool|tests?|suite|status|pipeline|validator|renderer|compiler|service|api)`;
-const artifactSubject = new RegExp(String.raw`\b(?:my|our) (?=${artifact} (?:(?:can|could|will|would|must|has|have|had|still) )*(?:accept|support|read|parse|validat|pass|work|reject)\w*\b|${artifact} (?:is|are|was|were|will be) (?:compatible|ok(?:ay)?)\b)`, "giu");
-const artifactReference = new RegExp(String.raw`\b(?:(?:in|for) |(?:read|validated|parsed|checked|accepted|supported) by )(?:my|our) (?=${artifact}\b)`, "giu");
+const taskDirective = /^(?:please\s+)?(?:use|keep|preserve|prefer|apply|format|show|include|omit|round|choose|decide|determine|pick|select|make)\s+\S/iu;
+const article = String.raw`(?:a|an|the|my|our|your|its|their|his|her)`;
+const nounPhrase = String.raw`(?:(?!${humanRole}\b)[\p{L}\p{N}_-]+ ){0,3}`;
+const artifact = String.raw`(?:${article} )?${nounPhrase}(?:report|preview|export|output|template|converter|formatter|parser|schema|build|runtime|client|tool|tests?|suite|status|pipeline|validator|renderer|compiler|service|api|[\w-]*(?:file|sheet|workbook))`;
+const auxiliary = String.raw`(?:(?:can|could|will|would|must|has|have|had|still|be|been) ){0,3}`;
+const operand = String.raw`(?: (?:it|this|that|(?:the|this|that) [\p{L}\p{N}_-]+(?: [\p{L}\p{N}_-]+){0,3}))?`;
+const compatibility = new RegExp([
+  String.raw`${artifact} (?:${auxiliary}(?:accept|support|read|parse|validat|pass|work|reject)\w*${operand}|(?:is|are|was|were|will be) (?:compatible(?: with it)?|ok(?:ay)?))`,
+  String.raw`(?:it|(?:the|this|that) [\p{L}\p{N}_-]+) (?:is |was |${auxiliary})(?:read|validated|parsed|checked|accepted|supported) by ${artifact}`,
+  // A specific computational operation can identify the check even when the
+  // artifact is unfamiliar. Acceptance alone says nothing about its actor.
+  String.raw`${article} ${nounPhrase}[\p{L}\p{N}_-]+ ${auxiliary}(?:round-trip|serializ|deserializ|transcod)\w*${operand}`,
+].map(pattern => `^(?:${pattern})$`).join("|"), "iu");
+const taskOperation = new RegExp(String.raw`^(?:rendering|formatting|generating|reading|parsing|writing) ${artifact}(?: (?:in|for) ${artifact})?$`, "iu");
+const inputArtifact = new RegExp(String.raw`^${artifact}$`, "iu");
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
   String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to me|for me to (?:make|${decisionAction}))\b`,
@@ -68,28 +79,43 @@ function normalizeAuthorityText(text: string) {
   return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\bo\.k\.(?!\w)/giu, "OK").replace(/\s+/g, " ").trim();
 }
 
-function requiresConsent(clause: string) {
+function checkableCondition(text: string, marker: string) {
+  const condition = text.trim().replace(/^[,\s]+|[,.!?\s]+$/g, "").replace(/^you (?:confirm|verify|check) (?:that )?/iu, "");
+  if (compatibility.test(condition)) return true;
+  if (/^(?:before|after|when|once|upon)$/iu.test(marker) && taskOperation.test(condition)) return true;
+  return /^only (?:with|on)$/iu.test(marker) && inputArtifact.test(condition);
+}
+
+function requiresConsent(clause: string, decisionDirective: boolean) {
   // A named data field can be used within the task. Other consent references
   // can reserve authority even when the source or condition is unstated.
   const authority = clause.replace(consentData, "");
   if (consentTerm.test(authority) || consentAction.test(authority) || okObject.test(authority) || humanResponse.test(authority)) return true;
-  if (receivedFrom.test(authority) && personalSource.test(authority)) return true;
-  // Exempt only possessives tied to an independently checkable artifact.
-  // A separate human prerequisite in the same clause still applies.
-  const marker = dependency.exec(authority);
-  if (!marker) return false;
-  const dependent = authority.slice(marker.index + marker[0].length);
-  return personalSource.test(dependent) || /\b(?:i|we|my|our|mine|ours)\b/iu.test(dependent.replace(artifactSubject, "").replace(artifactReference, ""));
+  const transfer = receivedFrom.exec(authority);
+  if (transfer && (personalSource.test(authority) || decisionDirective &&
+      !inputArtifact.test(authority.slice(transfer.index + transfer[0].length).trim().replace(/[.!?]+$/u, "")))) return true;
+  // Each condition needs its own evidence. A machine check in one branch
+  // cannot resolve a second prerequisite attached by a conjunction or marker.
+  const markers = [...authority.matchAll(dependency)];
+  return markers.some((marker, index) => {
+    const dependent = authority.slice(marker.index + marker[0].length, markers[index + 1]?.index);
+    return dependent.split(/\s+(?:and|or|nor|but)\s+/iu).some(part => {
+      if (!part.trim() || /^(?:and|or|but)[,\s]*$/iu.test(part.trim()) || checkableCondition(part, marker[0])) return false;
+      return decisionDirective || personalSource.test(part) ||
+        /\b(?:i|we|my|our|mine|ours|he|she|they|him|her|them)\b/iu.test(part) ||
+        humanActor.test(part);
+    });
+  });
 }
 
-export function respectReservation(text: string) {
+export function respectReservation(text: string, questionnaireNote = false) {
   const normalized = normalizeAuthorityText(text);
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
   for (const clause of normalized.split(/(?<=[.!?。！？;；])\s+|,?\s+(?:but|however)\s+/iu)) {
-    check(!requiresConsent(clause), "Decision requires the user");
     // An imperative assigns its direct object to the addressee. Only that
     // possessive is exempt; independent claims of authority still apply.
     const delegation = delegatedDecision.exec(clause) ?? delegationStatement.exec(clause);
+    check(!requiresConsent(clause, questionnaireNote || !!delegation || taskDirective.test(clause)), "Decision requires the user");
     const authority = delegation ? delegation[0].replace(/\bmy /i, "") + clause.slice(delegation[0].length) : clause;
     check(!personalDecision.test(authority), "Decision requires the user");
   }
@@ -135,8 +161,22 @@ function isTaskOpening(text: string, heading: boolean) {
 function startsSeparateTask(text: string) {
   if (!taskWord.test(text)) return false;
   check(text.length <= 12000, "Incomplete or oversized task instructions");
-  for (const block of Lexer.lex(text)) {
-    if (block.type !== "heading" && block.type !== "paragraph") continue;
+  return containsTaskOpening(Lexer.lex(text));
+}
+
+function containsTaskOpening(blocks: Token[], depth = 0): boolean {
+  check(depth <= 32, "Ambiguous task heading");
+  for (const block of blocks) {
+    if (block.type === "list") {
+      for (const item of (block as Tokens.List).items) {
+        // Completed checklist prose is history, but nested open items can
+        // still introduce a new task.
+        const children = item.checked ? item.tokens.filter(token => token.type === "list") : item.tokens;
+        if (containsTaskOpening(children, depth + 1)) return true;
+      }
+      continue;
+    }
+    if (block.type !== "heading" && block.type !== "paragraph" && block.type !== "text") continue;
     // Punctuation in examples and literal Markdown cannot open a task.
     const prose = openingText(block.tokens ?? []).replace(quotedText, "\0").replace(/[^\S\r\n]+/gu, " ");
     const heading = block.type === "heading";
@@ -162,13 +202,13 @@ const widerScope = /\b(?:i|me|my|mine|myself|we|us|our|ours|all|every|always|fut
 const instructionBreak = /(?<=[.!?。！？;；])\s+|[\r\n]+/u;
 
 function checkCurrentNote(text: string) {
-  respectReservation(text);
+  respectReservation(text, true);
   for (const part of text.trim().split(instructionBreak)) {
     const clause = part.trim();
     if (!clause) continue;
     // Free-form answers can contain instructions. Admit a field value or a
     // direct task instruction, and keep unexplained agency with the user.
-    const directive = /^(?:please\s+)?(?:use|keep|preserve|prefer|apply|format|show|include|omit|round|choose|decide|determine|pick|select|make)\s+\S/iu.test(clause);
+    const directive = taskDirective.test(clause);
     const field = /^[\p{L}\p{N}_-]+(?: [\p{L}\p{N}_-]+){0,4}:\s*[\p{L}\p{N}_+-]+(?: [\p{L}\p{N}_+-]+){0,4}[.!]?$/iu.test(clause)
       && !widerScope.test(clause) && !/\b(?:owner|authority|discretion|control|final say|final call)\b/iu.test(clause);
     const normalized = normalizeAuthorityText(clause);

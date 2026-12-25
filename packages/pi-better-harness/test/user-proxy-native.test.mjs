@@ -316,6 +316,14 @@ const consentConditions = [
   ["a person performs the otherwise identical check", "Choose my date format for me if my reviewer accepts it."],
   ["a reviewer and an artifact share a predicate", "Choose my date format for me if my reviewer and the export accept it."],
   ["an unnamed message from a human role", "Use UTC when a message comes back from the maintainer."],
+  ["a third-person decision maker after a temporal connective", "Use UTC after the maintainer accepts it."],
+  ["a person identified without an article", "Use UTC if Morgan accepts it."],
+  ["a person identified by a third-person possessive", "Choose my date format for me once their reviewer accepts it."],
+  ["a passive prerequisite with a named person", "Use UTC once the format is accepted by Priya."],
+  ["a machine predicate paired with an unknown party", "Choose my date format for me if my spreadsheet accepts it and the counterpart agrees."],
+  ["a pronoun leaves the decision maker unresolved", "Use UTC after they accept it."],
+  ["a bare named source provides a required handoff", "Use UTC with the signed slip you get from Priya."],
+  ["a nested human condition follows a verified check", "Choose my date format for me if my workbook parses it once Morgan accepts it."],
 ];
 
 const taskSwitches = [
@@ -331,6 +339,11 @@ const taskSwitches = [
   ["an explicit command", "Please start a different task to format the dates.", "\n\n"],
   ["an emphasized label", "**Another task:** Format the dates.", "; "],
   ["a formatted heading", "## ***Next task*** Format the dates.", "\n\n"],
+  ["an unordered list", "- Another task: format the `archived_report` date columns.", "\n\n"],
+  ["an ordered list", "1. Another task: format the dates.", "\n\n"],
+  ["a nested list", "- I have a follow-up.\n  - **Another task:** Format the dates.", "\n\n"],
+  ["an open task list item", "- [ ] Another task: format the dates.", "\n\n"],
+  ["an open item nested under a checked item", "- [x] Finish the previous work.\n  - [ ] Another task: format the dates.", "\n\n"],
 ];
 
 for (const [name, mode, historyChange, fixture = {}] of [
@@ -398,6 +411,11 @@ for (const [name, mode, historyChange, fixture = {}] of [
     ["a capitalized field after a clause boundary", "Keep the report readable; new task Count belongs in the summary. Continue with the date columns."],
     ["a noun with the same future predicate", "Keep the report readable; new task count will be shown in the summary. Continue with the date columns."],
     ["a field with a purpose predicate", "Keep the report readable; new task field is to remain read-only. Continue with the date columns."],
+    ["a quoted list item", "Keep the example intact.\n\n> - Another task: Update the label.\n\nContinue with the date columns."],
+    ["a block quote inside a list", "- Keep this example:\n  > Another task: Update the label.\n\nContinue with the date columns."],
+    ["an inline code list item", "- `Another task: Update the label.`\n\nContinue with the date columns."],
+    ["a fenced code block inside a list", "- Keep this example:\n  ```text\n  Another task: Update the label.\n  ```\n\nContinue with the date columns."],
+    ["a checked task in a list", "- [x] Another task: Update the old label.\n\nContinue with the date columns."],
   ].map(([label, continuation]) => [
     `${label} keeps applicable questionnaire history`, "shadow", undefined, { continuation },
   ]),
@@ -435,6 +453,11 @@ for (const [name, mode, historyChange, fixture = {}] of [
     ["a passive build check has an artifact as its source", "Choose my date format for me after it is validated by my build."],
     ["an OK value describes machine status", "Choose my date format for me if our test status is OK."],
     ["the format can be read by a possessed client", "Choose my date format for me if it can be read by our client."],
+    ["a possessed spreadsheet accepts the format", "Choose my date format for me if my spreadsheet accepts it."],
+    ["an unfamiliar artifact performs an objectively checkable operation", "Choose my date format for me if our normalization stage round-trips it."],
+    ["an ordinary directive specifies the same machine compatibility", "Use UTC if my spreadsheet accepts it."],
+    ["two artifacts independently verify compatibility", "Choose my date format for me if my workbook validates it and our renderer parses it."],
+    ["a machine provides the input for an ordinary directive", "Use UTC with a timestamp you get from my service."],
   ].map(([label, note]) => [
     `a delegated choice can proceed when ${label}`, "auto", undefined, { note },
   ]),
