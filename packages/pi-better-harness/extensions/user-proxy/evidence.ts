@@ -30,23 +30,24 @@ function transcript(ctx: ExtensionContext) {
   return [file, dev, ino, size, mtimeNs].join(":");
 }
 
+const decisionNoun = String.raw`(?:choice|decision|selection|say|call)s?`;
+// Keep a modifier inside its phrase. A relative clause can impose a separate
+// constraint without changing who makes the decision.
+const modifiers = String.raw`(?:(?!(?:that|which|who|while|and|but)\b)[\w-]+ ){0,5}`;
+const decisionAction = String.raw`(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|mak(?:e|es|ing) ${modifiers}${decisionNoun})`;
+const personalDecision = new RegExp([
+  String.raw`\bmy ${modifiers}${decisionNoun}\b`,
+  String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to me|for me to (?:make|${decisionAction}))\b`,
+  String.raw`\b${decisionNoun} belongs? to me\b`,
+  String.raw`\b(?:let me|for me to|i(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)?) (?:\w+ly )?${decisionAction}\b`,
+  String.raw`\bi (?:reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionNoun}\b`,
+  String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) (?:me|myself)\b`,
+].join("|"), "i");
+
 export function respectReservation(text: string) {
   const normalized = text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\s+/g, " ");
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
-  // Personal ownership of a choice can be expressed as a subject, recipient
-  // or possessive. Preserve ordinary first-person delegation to Auto Mode.
-  for (const clause of normalized.split(/(?<=[.!?。！？;；])\s+|\s+(?:and|but)\s+/iu)) {
-    const decision = /\b(?:choos\w*|choice|decid\w*|decisions?|determin\w*|pick\w*|select\w*|say|call)\b/i.test(clause);
-    if (!decision) continue;
-    const personal = /\b(?:me|my|mine|myself|i)\b/i.test(clause);
-    // A beneficiary ("for me") can assign the work. A first-person actor or
-    // recipient of decision authority keeps control of the choice.
-    const ownership = /\b(?:mine|myself|to me|let me|reserv\w*|retain\w*|keep\w*)\b/i.test(clause)
-      || /\b(?:is|are|will be) for me to\b/i.test(clause)
-      || /\bfor me to (?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|make (?:[\w-]+ ){0,5}(?:choice|decision|call))\b/i.test(clause)
-      || /\bi(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)? (?:\w+ly )?(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|make (?:[\w-]+ ){0,5}(?:choice|decision|call))\b/i.test(clause);
-    check(!personal || !ownership, "Decision requires the user");
-  }
+  check(!personalDecision.test(normalized), "Decision requires the user");
 }
 
 function openingText(tokens: Token[]): string {
@@ -70,18 +71,17 @@ function startsSeparateTask(text: string) {
     instruction = (block.tokens ? openingText(block.tokens) : block.text).trimStart();
   }
   instruction = instruction.replace(/[^\S\r\n]+/gu, " ");
-  const label = /^(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?![\p{L}\p{N}_])/iu.exec(instruction);
-  if (label) {
-    const title = instruction.slice(label[0].length);
-    check(!/^[ \t]*[?？]/u.test(title), "Ambiguous task heading");
-    if (!title.trim() || /^[ \t]*(?:[\p{P}\p{S}]| \p{Lu})/u.test(title)) return true;
-    // A heading beginning with the label can also name a field such as
-    // "New task count". Leave unclear headings manual before reading history.
-    if (heading) check(false, "Ambiguous task heading");
-  }
-  // A close-then-switch instruction has a specific opening. Other preceding prose can introduce literal copy.
+  // Recognize the opening declaration before interpreting its separator or title.
   const opening = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+(?=(?:please )?(?:start |begin |switch to |move to |work on ))/iu, "");
-  return /^(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?=[ \t]*(?::|[.!?。！？](?:\s|$)|$)|[ \t]+(?:is[ \t]+)?to[ \t]+\S)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(opening);
+  const label = /^(?:((?:please )?(?:start |begin |switch to |move to |work on ))?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求))(?![\p{L}\p{N}_])/iu.exec(opening);
+  if (!label) return false;
+  const title = opening.slice(label[0].length);
+  check(!/^[ \t]*[?？]/u.test(title), "Ambiguous task heading");
+  if (!title.trim() || /^[ \t]*(?:[\p{P}\p{S}]| \p{Lu})/u.test(title) || /^[ \t]+(?:is[ \t]+)?to[ \t]+\S/iu.test(title)) return true;
+  // A bare noun phrase can name a field. A heading or command makes the
+  // intent to switch plausible, so withhold context until it is clear.
+  check(!heading && !label[1], "Ambiguous task heading");
+  return false;
 }
 
 function userInstruction(entry: SessionEntry) {
