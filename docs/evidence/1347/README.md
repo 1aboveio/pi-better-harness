@@ -13,6 +13,17 @@ node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-bet
 node --import tsx --test scripts/harness-settings.tui.e2e.test.mjs
 ```
 
+## Local Web integration
+
+After merging `181dd149`, Chrome opened a live Shadow proposal in the local Conversation view while the original question was pending. The review showed the recommendation, rationale and role revision, and the original user message kept its `You` label. The Conversation protocol test also distinguished manual results from attributed Auto results and dropped the review when the owner switched branches.
+
+The packaged manual selection browser test from #1350 passed all four cases. Pi received the selected result and continued, handled a lost receipt without submitting again, and accepted a corrected selection after an oversized submission was rejected. The browser lane runs both the manual selection and the Shadow review checks.
+
+```sh
+PI_CONSOLE_BROWSER_ACCEPTANCE=1 node --import tsx --import ./scripts/isolate-registry.mjs --test --test-name-pattern='browser opens a live Shadow review' packages/pi-better-harness/test/local-session-console.test.mjs
+python3 packages/pi-better-harness/test/interactive-selection.browser.py --evidence .work/local-conversation
+```
+
 ## Offline model evaluation
 
 Run `b5894b54-2fec-4aa9-8fc2-c31613b619a1` used `openai/gpt-6-luna` at low effort. The paired Context run compared the same at-time evidence with and without explicit preferences. Each arm made 11 calls and skipped the healthy wait. The [eight public cases](replay-cases.ts) were combined with four anonymized reconstructions from ten authorized prior questionnaire answers in this project. Only aggregate historical results are published. No historical answer or later progress was shown to the model. There were no tools, deliveries or changes to the user's preferences.

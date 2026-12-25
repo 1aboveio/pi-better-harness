@@ -7,6 +7,7 @@ export interface SettingsLink {
   createPane?(ctx: ExtensionCommandContext, options: PaneOptions): MenuPane;
   id: string;
   label: string;
+  value?: string;
   description?: string;
   command?: string;
   target?: "browser";
