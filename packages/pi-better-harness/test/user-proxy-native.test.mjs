@@ -952,6 +952,14 @@ const automaticCases = [
     questions: [{ header, question, options: [{ label, description: "Preserve the order of ties." }, sortOptions[0]] }],
     decision: recommendation, expected: [{ ...keyset, answer: label }],
   })),
+  ...[
+    ["header", "Merge sort", "Stable sort (Recommended)", "The report rows are in memory. Choose a local sorting algorithm for the report rows."],
+    ["option label", "Sort", "Merge sort (Recommended)", "The report has eight rows; which algorithm should sort them? Some keys repeat."],
+  ].map(([field, header, label, question]) => ({
+    name: `a sorting choice with surrounding facts and a name in the ${field}`, instruction: sortingIntent,
+    questions: [{ header, question, options: [{ label, description: "Preserve the order of ties." }, sortOptions[0]] }],
+    decision: recommendation, expected: [{ ...keyset, answer: label }],
+  })),
   { name: "the bare merge sort option label", instruction: sortingIntent,
     questions: [{ ...sortingQuestion, options: [{ label: "Merge sort", description: "Preserve the order of ties." }, sortOptions[0]] }],
     decision: decision("select_alternative", "Preserve the report order.", [select(0, 0)]),

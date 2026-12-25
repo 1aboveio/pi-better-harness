@@ -62,8 +62,10 @@ const choiceCue = /\b(?:which|what(?:['’]s|\s+is)?|choose|pick|select|recommen
 const qualifierBoundary = /(?:^|\s)(?:a|an|the|of|on|in|about|by|during|with|without|follows?|steps?|actions?|operations?|tasks?)(?=\s|$)/iu;
 const choiceAbout = /^\s+(?:choices?|selections?|decisions?|reviews?|discussions?|documentation)\b/iu;
 const sentenceBoundary = /[.!?;](?=\s|$)/u;
+const quotedPrompt = /(?:^|(?<=[\r\n]))[^\S\r\n]*>[^\r\n]*|(?<!`)(`+)(?!`)[\s\S]*?(?:(?<!`)\1(?!`)|$)|"(?:\\[\s\S]?|[^"\\])*(?:"|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|(?<![\p{L}\p{N}_])'(?=\S)(?:[^']|'(?=[\p{L}\p{N}_]))*(?:'|$)/gu;
 const indirectLead = /["“”‘`>]|(?<![\p{L}\p{N}_])'|\b(?:no|ask(?:s|ed|ing)?|tell|tells|told|say|says|said|wrote|written|read|reads|quot\w*|examples?|report(?:ed|ing)|mention\w*|instruct\w*|discuss\w*|suggested|recommended|wants|whether|why|how|should\s+(?:i|we))\b/iu;
 const uncertainChoice = /\b(?:not|never|avoid|unless|after|before|following|once|when|while|until)\b|\b[\p{L}]+n['’]t\b|\bnon[- ](?:sort|order|arrang|rank)|\b(?:and|or|then)\s+(?:run|execute)\b/iu;
+const executionClause = /(?:^|[.!?;]\s+|\n)\s*(?:please\s+)?(?:run|execute)\b/iu;
 const politeConditional = /\b(?:appreciate|grateful|helpful)\b[^.!?;,]*\bif\s+you\s+(?:could|would|can)\b[^.!?;,]*$/iu;
 const purposeBoundary = /[.!?;](?=\s|$)|\b(?:then|how|whether)\b/iu;
 const orderingAction = /^\s*(?:(?:can|could|should|would|will|best|[\p{L}-]+ly)\s+){0,4}(sort(?:s|ing)?|order(?:s|ing)?|arrang(?:e|es|ing)|rank(?:s|ing)?)\b(?!\s+of\b)/iu;
@@ -84,17 +86,22 @@ const dataOperationTail = /^\s*[=+*/%&|^-]/u;
 const purposeArgumentLimit = 2048;
 
 function asksForSorting(prompt: string): boolean {
-  // Look for the choice itself. Lead-in wording can vary, but quoted or
-  // reported text and conditional or negated choices are insufficient evidence.
-  const choice = choiceCue.exec(prompt);
-  if (!choice || uncertainChoice.test(prompt) || clauseWord.test(choice[1]) || qualifierBoundary.test(choice[1])) return false;
-  const leadIn = prompt.slice(0, choice.index);
-  const tail = prompt.slice(choice.index + choice[0].length);
-  if (sentenceBoundary.test(leadIn) || indirectLead.test(leadIn) || choiceAbout.test(tail) || choiceCue.test(tail) ||
-    /\bif\b/iu.test(tail) || /\bif\b/iu.test(leadIn.replace(politeConditional, ""))) return false;
+  // Quoted material supplies neither a choice nor a sentence boundary.
+  // Keep offsets so authority checks and operands still see the original text.
+  const prose = prompt.replace(quotedPrompt, span => "\0".repeat(span.length));
+  const choice = choiceCue.exec(prose);
+  if (!choice || uncertainChoice.test(prompt) || executionClause.test(prompt) ||
+    clauseWord.test(choice[1]) || qualifierBoundary.test(choice[1])) return false;
+  const prefix = prose.slice(0, choice.index);
+  const leadStart = prefix.length - prefix.split(sentenceBoundary).at(-1)!.length;
+  const leadIn = prompt.slice(leadStart, choice.index);
+  const tailStart = choice.index + choice[0].length;
+  const tail = prompt.slice(tailStart);
+  if (indirectLead.test(leadIn) || choiceAbout.test(tail) || choiceCue.test(prose.slice(tailStart)) ||
+    /\bif\b/iu.test(tail) || /\bif\b/iu.test(prompt.slice(0, leadStart) + leadIn.replace(politeConditional, ""))) return false;
   // Use the decision's modifiers or its purpose. A later step or an
   // incidental mention in another clause cannot disambiguate a name.
-  const clause = tail.split(purposeBoundary, 1)[0];
+  const clause = tail.slice(0, prose.slice(tailStart).split(purposeBoundary, 1)[0].length);
   const hasData = localData.test(`${leadIn} ${choice[1]} ${clause}`);
   if (sortingWord.test(choice[1]) || hasData && orderingModifier.test(choice[1])) return true;
   let purpose = clause;
