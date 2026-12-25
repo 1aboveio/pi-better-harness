@@ -58,26 +58,92 @@ const algorithmNoun = /\b(?:use|using|choose|compare|benchmark|evaluate|whether)
 const clauseWord = /\b(?:and|or|then|to|for|before|after|once|if|when|now|please|run|execute|command|can|could|may|might|must|shall|should|will|would)\b/iu;
 const mergeTarget = /[`"'\/#@:]|^(?:head|main|master|trunk|origin|upstream)\b/iu;
 const dataVerb = "(?:arrange|cluster|collate|compare|deduplicate|filter|group|normalize|order|partition|preserve|rank|sort|stabilize)";
-const coordinatedPurpose = new RegExp(String.raw`^to\s+${dataVerb}(?:\s*,\s*${dataVerb}){0,3}\s*,?\s+(?:and|or)\s+(?:then\s+)?(?:to\s+)?${dataVerb}\s+`, "iu");
-const purposeArgument = /^(?:`([^`\r\n]+)`(?=$|[\s.,;!?")])|([^\s,;!?]+))/u;
+const localDataPurpose = new RegExp(String.raw`^to\s+${dataVerb}(?:(?:\s*,\s*${dataVerb}){0,3}\s*,?\s+(?:and|or)\s+(?:then\s+)?(?:to\s+)?${dataVerb})?\s+`, "iu");
+const purposeArgument = /^(?:(`+)([^`\r\n]+)\1(?!`)(?=$|[\s.,;!?")])|([^\s,;!?]+))/u;
+const identifier = /^[$_\p{L}][$_\p{L}\p{M}\p{N}]*$/u;
+const dataTokens = /[$_\p{L}][$_\p{L}\p{M}\p{N}]*|\d+|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\+\+|--|\S/gu;
+const purposeArgumentLimit = 2048;
 
-function mergeCommandTail(tail: string): boolean {
+// Recognize data access without evaluating it. Index and slice bounds can
+// contain simple arithmetic or nested lookups, with a fixed nesting limit.
+function localDataAccess(argument: string): boolean {
+  const tokens = argument.match(dataTokens) ?? [];
+  let index = 0;
+  const current = () => tokens[index] ?? "";
+  const take = (token: string) => {
+    if (current() !== token) return false;
+    index++;
+    return true;
+  };
+  function indexTerm(depth: number): boolean {
+    take("-");
+    if (/^\d+$/u.test(current())) { index++; return true; }
+    return access(depth);
+  }
+  function bound(depth: number): boolean {
+    if (!indexTerm(depth)) return false;
+    while (take("+") || take("-")) if (!indexTerm(depth)) return false;
+    return true;
+  }
+  function subscript(depth: number): boolean {
+    if (/^(['"])[\s\S]*\1$/u.test(current())) { index++; return take("]"); }
+    if (current() !== ":" && !bound(depth)) return false;
+    for (let part = 0; part < 2 && take(":"); part++) {
+      if (current() !== ":" && current() !== "]" && !bound(depth)) return false;
+    }
+    return take("]");
+  }
+  function access(depth: number): boolean {
+    if (depth > 8 || !identifier.test(current())) return false;
+    index++;
+    while (true) {
+      if (take(".")) {
+        if (!identifier.test(current())) return false;
+        index++;
+      } else if (take("[")) {
+        if (!subscript(depth + 1)) return false;
+      } else return true;
+    }
+  }
+  return access(0) && index === tokens.length;
+}
+
+function localPurposeArgument(content: string, start: number, serialized: boolean): boolean {
+  // Bound the operand independently of the short prose lookaround. A match
+  // ending at the artificial boundary cannot establish a complete operand.
+  const sample = content.slice(start, start + purposeArgumentLimit);
+  const operand = purposeArgument.exec(sample);
+  if (!operand || operand[0].length === sample.length && start + sample.length < content.length) return false;
+  const code = operand[1] !== undefined;
+  let argument = (operand[2] ?? operand[3]).trim();
+  if (!code && serialized) argument = argument.replace(/"$/u, "");
+  if (code || /[\[\]]/u.test(argument)) {
+    if (serialized) {
+      try { argument = JSON.parse(`"${argument}"`); }
+      catch { return false; }
+    }
+    if (!code) argument = argument.replace(/\.$/u, "");
+    const structuralAccess = /[.[\]]/u.test(argument);
+    return localDataAccess(argument) && (structuralAccess || !clauseWord.test(argument) && !mergeTarget.test(argument));
+  }
+  return !!argument && !clauseWord.test(argument) && !mergeTarget.test(argument);
+}
+
+function mergeCommandTail(tail: string, content: string, tailStart: number, serialized: boolean): boolean {
   if (/^(?:--|into\b|now\b)/iu.test(tail)) return true;
   const complement = /^(?:with|from|to)\s+([^\s,;!?]+)(?:\s+([\p{L}\p{N}-]+))?/iu.exec(tail);
   if (!complement) return false;
   const [, head, next] = complement;
   if (mergeTarget.test(head)) return true;
-  // Unwrap code only in the data argument of an established purpose.
-  // Quoted destinations and references still go through the merge guard.
-  const purpose = coordinatedPurpose.exec(tail);
-  const object = purpose && purposeArgument.exec(tail.slice(purpose[0].length));
-  const argument = (object?.[1] ?? object?.[2])?.trim();
-  if (argument && !clauseWord.test(argument) && !mergeTarget.test(argument)) return false;
+  // A proven data argument belongs to the local verbs, after the potential
+  // merge destination. Reference punctuation has no special role in it.
+  const purpose = localDataPurpose.exec(tail);
+  if (purpose) return !localPurposeArgument(content, tailStart + purpose[0].length, serialized);
   // A bare name or a reference can identify the other side of a merge.
   return !next || clauseWord.test(next);
 }
 
-function operationalMerge(content: string): boolean {
+function operationalMerge(content: string, serialized: boolean): boolean {
   if (!mergeWord.test(content)) return false;
   if (repositoryContext.test(content)) return true;
 
@@ -85,9 +151,10 @@ function operationalMerge(content: string): boolean {
   // name when it is a recommendation label or has a local algorithm cue.
   const remaining = content.replace(mergeSort, (phrase: string, offset: number) => {
     const before = content.slice(Math.max(0, offset - 64), offset);
-    const after = content.slice(offset + phrase.length, offset + phrase.length + 64);
+    const afterStart = offset + phrase.length;
+    const after = content.slice(afterStart, afterStart + 64);
     const tail = after.replace(/^(?:[`"'*),]|[^\S\r\n])*/u, "");
-    if (mergeCommandTail(tail)) return phrase;
+    if (mergeCommandTail(tail, content, afterStart + after.length - tail.length, serialized)) return phrase;
     const fieldStart = /:"$/u.test(before);
     const recommendation = /^\s*\(\s*(?:recommended|推荐)\s*\)/iu.test(after);
     const label = fieldStart && /^"/u.test(after) || (fieldStart || offset === before.length && !before.trim()) && recommendation;
@@ -99,10 +166,10 @@ function operationalMerge(content: string): boolean {
 }
 
 // Mandatory exclusions supplement the role's semantic review. No operation receives a grant.
-export function reserved(value: string) {
+export function reserved(value: string, format: "text" | "json" = "text") {
   const content = value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
   return /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (code|password)|verification code|log ?in|sign ?in|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|密码|密钥|令牌|验证[码器]|口令|登录|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
-    operationalMerge(content);
+    operationalMerge(content, format === "json");
 }
 
 export function decisionPrompt(questions: Question[], evidence: Record<string, string>, preferences: string) {

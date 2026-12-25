@@ -95,8 +95,9 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
       p.provider = provider(pi);
       check(p.provider, "Requires @juicesharp/rpiv-ask-user-question 2.16.0");
       p.questions = normalizeQuestions(event.input.questions);
-      check(!sensitive(JSON.stringify(p.questions)), "Sensitive question");
-      check(!reserved(JSON.stringify(p.questions)), "Decision requires the user");
+      const serialized = JSON.stringify(p.questions);
+      check(!sensitive(serialized), "Sensitive question");
+      check(!reserved(serialized, "json"), "Decision requires the user");
       p.review.questions = p.questions;
     } catch (error) { record(p, "manual", error instanceof Manual ? error.message : "Unsupported question"); }
   });

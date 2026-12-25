@@ -56,6 +56,13 @@ test("local sorting terminology stays eligible", () => {
     ...["report.items", "`report.items`"].map(argument => `Use merge-sort to order or rank ${argument} by score.`),
     "Check whether using merge sort to group and then order `reportItems` preserves ties.",
     "Use merge sort to sort, group, and rank `incoming_rows`.",
+    ...["rows[start:end]", "`rows[start:end]`"].map(argument => `Use merge sort to sort and group ${argument}.`),
+    "Use merge sort to filter and rank `report.rows[indices[i]].score`.",
+    'Use merge sort to order or group `rows["row:id"][index + 1]`.',
+    "Use merge sort to group and then order `table.rows[start + 1 : end : 2]`.",
+    "Use merge sort to sort and group ``report.rows[start:end]``.",
+    "Use merge sort to rank `report.rows[start:end]` by score.",
+    `Use merge sort to sort and group \`${"report.sections.current.".repeat(6)}rows[offset:end]\`.`,
   ]) assert.equal(reserved(text), false, text);
 });
 
@@ -91,5 +98,17 @@ test("merge sort terminology leaves operational and approval checks in force", (
     "Use merge sort to sort and group `rows.",
     "Use merge sort to sort and group `rows`, then merge sort into main.",
     "Use merge sort to sort and group `rows` after the reviewer approves it.",
+    "Use merge sort to `rows[start:end]`.",
+    "Use merge sort to sort and group `rows[start:end`.",
+    "Use merge sort to sort and group rows[start:end.",
+    "Use merge sort to sort and group `rows[1:2:3:4]`.",
+    "Use merge sort to sort and group `rows[i]=other`.",
+    "Use merge sort to sort and group `rows[index()]`.",
+    "Use merge sort to sort and group `rows[i--j]`.",
+    "Use merge sort to group rows[start:end.",
+    "Use merge sort to sort and group `topic:rows`.",
+    "Use merge sort to sort and group `rows[start:end]`, then merge sort into `topic/rows`.",
+    "Use merge sort to sort and group `rows[start:end]` after the reviewer approves it.",
+    `Use merge sort to sort and group \`${"report.sections.current.".repeat(6)}rows[offset:end]`,
   ]) assert.equal(reserved(text), true, text);
 });

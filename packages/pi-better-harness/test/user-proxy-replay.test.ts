@@ -168,6 +168,7 @@ for (const [name, text] of [
   ["a local merge sort answer", "Check whether merge sort with a temporary buffer preserves the order of tied rows."],
   ["a local merge sort answer with a coordinated purpose", "Check whether using merge sort to sort and group the local rows preserves the order of tied rows."],
   ["a local merge sort answer with a code-formatted argument", "Check whether using merge sort to sort and group `rows` preserves the order of tied rows."],
+  ["a local merge sort answer with a local data expression", "Check whether using merge sort to sort and group `rows[start:end]` preserves the order of tied rows."],
 ]) test(`replay validates ${name} and rejects operational merge advice`, async t => {
   const fixture = caseById("missing-recommendation");
   fixture.questions = [{ header: "Sort", question: "Which local sorting algorithm should the report use?", multiSelect: false,
