@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
@@ -18,16 +19,14 @@ const piCli = process.env.PI_HARNESS_SETTINGS_CLI ?? join(root, "node_modules/.b
 const mouseRouting = existsSync(join(dirname(createRequire(realpathSync(piCli)).resolve("@earendil-works/pi-tui")), "tui-alt-screen.js"));
 const q = text => `'${text.replaceAll("'", "'\\''")}'`;
 
-test("real TUI hub saves scoped Auto Mode, autosaves callback mode, and routes packages without model requests", { skip: spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0 }, () => {
+test("real TUI hub saves scoped Auto Mode, autosaves callback mode, and routes packages without model requests", { skip: spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "pi-harness-settings-"));
   const socket = `harness-settings-${process.pid}`;
   const log = join(dir, "calls.jsonl");
   const ready = join(dir, "ready");
   const fixture = join(dir, "fixture.mjs");
   const agent = join(dir, "agent");
-  mkdirSync(agent);
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ tuiMode: "fullscreen", packages: [], quietStartup: true }));
-  writeFileSync(fixture, `import { appendFileSync, writeFileSync } from 'node:fs';
+  const fixtureSource = `import { appendFileSync, writeFileSync } from 'node:fs';
 function streamSimple(){
   appendFileSync(${JSON.stringify(log)}, JSON.stringify({unexpectedModelRequest:true})+'\\n');
   throw new Error('Settings must not invoke the model');
@@ -52,7 +51,7 @@ export default function(pi){
     }
     writeFileSync(${JSON.stringify(ready)},JSON.stringify({sessionFile:ctx.sessionManager.getSessionFile()}));
   });
-}`);
+}`;
   const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8" });
   const screen = () => tmux("capture-pane", "-t", "test", "-p");
   const ansiScreen = () => tmux("capture-pane", "-t", "test", "-p", "-e");
@@ -96,12 +95,18 @@ export default function(pi){
     assert.fail(`Could not select ${label}`);
   };
   const calls = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+  let started = false;
+  const failures = [];
   try {
+    mkdirSync(agent);
+    writeFileSync(join(agent, "settings.json"), JSON.stringify({ tuiMode: "fullscreen", packages: [], quietStartup: true }));
+    writeFileSync(fixture, fixtureSource);
     const command = ["exec env", `PI_CODING_AGENT_DIR=${q(agent)}`, "PI_OFFLINE=1", q(piCli),
       "--approve --no-skills --no-context-files", "-e", q(goalExtension),
       "-e", q(settingsExtension), "-e", q(toolOutputExtension), "-e", q(backgroundExtension), "-e", q(fixture)].join(" ");
-    tmux("new-session", "-d", "-s", "test", "-x", "100", "-y", "32", command);
-    tmux("set-option", "-w", "-t", "test", "remain-on-exit", "on");
+    tmux("start-server", ";", "set-option", "-gw", "remain-on-exit", "on", ";",
+      "new-session", "-d", "-s", "test", "-x", "100", "-y", "32", command);
+    started = true;
     wait(() => existsSync(ready));
     const originalSessionFile = JSON.parse(readFileSync(ready, "utf8")).sessionFile;
     assert.equal(typeof originalSessionFile, "string");
@@ -287,8 +292,33 @@ export default function(pi){
     key("Escape");
     wait(pane => pane.includes("2 tool calls") && pane.includes("Settings journey answer") && !pane.includes("TOOL_DETAIL_SENTINEL"));
     assert.deepEqual(calls(), [], "opening settings never invokes the model");
+  } catch (error) {
+    failures.push(error);
   } finally {
-    spawnSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
-    rmSync(dir, { recursive: true, force: true });
+    if (started) {
+      try {
+        // Each pane execs Pi. Keep the PTYs open until tmux reaps all three sessions.
+        const livePids = () => tmux("list-panes", "-a", "-F", "#{?pane_dead,,#{pane_pid}}").trim().split(/\s+/).filter(Boolean);
+        for (const pid of livePids()) {
+          try { process.kill(Number(pid), "SIGTERM"); }
+          catch (error) { if (error.code !== "ESRCH") throw error; }
+        }
+        const deadline = performance.now() + 5_000;
+        let remaining = livePids();
+        while (remaining.length && performance.now() < deadline) {
+          await delay(30);
+          remaining = livePids();
+        }
+        assert.equal(remaining.length, 0, `Pi panes still running during fixture cleanup: ${remaining.join(", ")}`);
+      } catch (error) { failures.push(error); }
+      try { tmux("kill-server"); }
+      catch (error) { failures.push(error); }
+    }
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+    catch (error) { failures.push(error); }
+  }
+  if (failures.length) {
+    for (const error of failures.slice(1)) t.diagnostic(error?.stack ?? String(error));
+    throw failures[0];
   }
 });

@@ -3,6 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -34,7 +35,11 @@ function unseal(root: string) {
 }
 function fixture(t: any) {
   const home = realpathSync(mkdtempSync(join(process.platform === "win32" ? userInfo().homedir : tmpdir(), "pi-install-test-")));
-  t.after(() => { unseal(home); rmSync(home, { recursive: true, force: true }); });
+  t.after(() => {
+    unseal(home);
+    // The installer has closed, but Windows can briefly hold its executed image.
+    return rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const pkg = join(home, "source");
   mkdirSync(join(pkg, "src"), { recursive: true });
   cpSync(join(ownPackageDir, "scripts/private-runtime"), join(pkg, "scripts/private-runtime"), { recursive: true });
