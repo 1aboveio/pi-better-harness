@@ -5,8 +5,8 @@
  *
  * Pins the integrated-review finding: reload cleanup must not be source-scan-
  * only. A second registered session_start must dispose live overlay timers,
- * clear close-confirm status, avoid stacking the editor wrapper, and republish
- * the navigator count footer.
+ * clear close confirmation, avoid stacking the editor wrapper, and keep the
+ * retired navigator footer clear.
  *
  * // @covers navigator.hardening
  * // @level integration
@@ -23,6 +23,7 @@ import {
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as setTestTimeout, clearTimeout as clearTestTimeout } from "node:timers";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
@@ -42,7 +43,7 @@ async function eventually(predicate) {
     const deadline = Date.now() + 5000;
     while (!predicate()) {
         assert.ok(Date.now() < deadline, "shared runtime detail did not arrive");
-        await new Promise(resolve => setTimeout(resolve, 10));
+        await new Promise(resolve => setTestTimeout(resolve, 10));
     }
 }
 
@@ -184,6 +185,7 @@ function assertCheckoutNodeModulesUntouched() {
  */
 function installTimerSpies() {
     const liveTimeouts = new Set();
+    const clearedTimeouts = new Set();
     const liveIntervals = new Set();
     const realSetTimeout = globalThis.setTimeout.bind(globalThis);
     const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
@@ -199,7 +201,7 @@ function installTimerSpies() {
         return id;
     };
     globalThis.clearTimeout = (id) => {
-        liveTimeouts.delete(id);
+        if (liveTimeouts.delete(id)) clearedTimeouts.add(id);
         return realClearTimeout(id);
     };
     globalThis.setInterval = (fn, ms, ...args) => {
@@ -215,8 +217,8 @@ function installTimerSpies() {
     return {
         pendingTimeouts: () => liveTimeouts.size,
         timeoutIds: () => [...liveTimeouts],
+        wasTimeoutCleared: (id) => clearedTimeouts.has(id),
         pendingIntervals: () => liveIntervals.size,
-        intervalIds: () => [...liveIntervals],
         restore() {
             globalThis.setTimeout = realSetTimeout;
             globalThis.clearTimeout = realClearTimeout;
@@ -260,7 +262,10 @@ function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
             return new Promise((resolve) => {
                 const tui = { requestRender() {} };
                 const theme = { fg: (_c, s) => s };
-                const component = factory(tui, theme, {}, (v) => resolve(v));
+                const component = factory(tui, theme, {}, (v) => {
+                    overlayComponent = undefined;
+                    resolve(v);
+                });
                 overlayComponent = component;
                 resolveOverlay(component);
             });
@@ -317,10 +322,8 @@ function bootRegisteredNavigator(mod, { writeMeta, metaBase }) {
             const component = await Promise.race([
                 overlayReady,
                 new Promise((_, rej) => {
-                    const t = setTimeout(() => rej(new Error("overlay did not open")), 1000);
-                    // Ensure the wait timer is not counted as an overlay arm timer
-                    // after the race settles — clear on either path.
-                    overlayReady.then(() => clearTimeout(t), () => clearTimeout(t));
+                    const t = setTestTimeout(() => rej(new Error("overlay did not open")), 1000);
+                    overlayReady.then(() => clearTestTimeout(t), () => clearTestTimeout(t));
                 }),
             ]);
             assert.ok(component, "enter must open the shared detail overlay");
@@ -458,17 +461,14 @@ describe("registered extension path: session_start reload cleanup", () => {
         // 2) Open the shared overlay via the registered empty-editor Left path.
         nav.focusViaLeftKey();
 
-        // 3) Main is selected by default; Down selects the run, then Enter opens
-        // detail and x arms close confirmation. Domain health and assignment
-        // reconciliation have intervals; UI deadlines remain one-shots.
+        // 3) Down selects the run, Enter opens detail, and x arms close confirmation.
         nav.pressEditor("down");
         const component = await nav.openDetailViaEnter();
         nav.press("x");
-        assert.equal(timerSpies.pendingIntervals(), 1, "foreground retains only recipient reconciliation");
-        const intervalsBeforeReload = new Set(timerSpies.intervalIds());
         await eventually(() => timerSpies.pendingTimeouts() <= 3);
+        assert.equal(timerSpies.pendingIntervals(), 0, "foreground has no recurring timer without pending recipient recovery");
         assert.equal(timerSpies.pendingTimeouts(), 3, "main-list polling, detail refresh and close-arm deadlines are live");
-        const deadlinesBeforeReload = new Set(timerSpies.timeoutIds());
+        const deadlinesBeforeReload = timerSpies.timeoutIds();
         assert.match(component.render(120).join("\n"), /x again to stop reload-job/);
         assert.deepEqual(nav.statusCalls, []);
 
@@ -480,16 +480,12 @@ describe("registered extension path: session_start reload cleanup", () => {
 
         // 5a) Prior overlay timers + confirmation cleared by the registered
         // session_start path (disposeBackgroundWorkNavigator).
-        assert.equal(timerSpies.pendingIntervals(), 1, "reload keeps exactly recipient reconciliation");
-        assert.equal(timerSpies.intervalIds().filter((id) => intervalsBeforeReload.has(id)).length, 0,
-            "reload replaces the prior recipient reconciliation interval");
+        assert.equal(timerSpies.pendingIntervals(), 0, "reload does not start a recurring timer without pending recipient recovery");
         assert.equal(timerSpies.pendingTimeouts(), 1, "reload keeps only the new session's main-list poll");
-        assert.ok(timerSpies.timeoutIds().every(id => !deadlinesBeforeReload.has(id)), "reload clears every old session deadline");
+        assert.ok(deadlinesBeforeReload.every(id => timerSpies.wasTimeoutCleared(id)), "reload cancels every old session deadline");
         assert.deepEqual(nav.statusCalls, []);
-        // Dispose clears arm/detail state; the host would drop the focused
-        // overlay on session switch. We only assert the production cleanup
-        // side effects above (timers + confirm), not host focus teardown.
-        assert.equal(typeof component.handleInput, "function");
+        assert.equal(nav.overlayComponent, undefined, "reload dismisses the old detail overlay");
+        assert.doesNotMatch(component.render(120).join("\n"), /x again to stop reload-job/, "reload clears the old close confirmation");
 
         // 5b) Editor wrapper does not stack.
         assert.equal(nav.setEditorCount, 1, "reload must not call setEditorComponent again");
