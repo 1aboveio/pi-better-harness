@@ -58,7 +58,8 @@ const algorithmNoun = /\b(?:use|using|choose|compare|benchmark|evaluate|whether)
 const clauseWord = /\b(?:and|or|then|to|for|before|after|once|if|when|now|please|run|execute|command|can|could|may|might|must|shall|should|will|would)\b/iu;
 const mergeTarget = /[`"'\/#@:]|^(?:head|main|master|trunk|origin|upstream)\b/iu;
 const dataVerb = "(?:arrange|cluster|collate|compare|deduplicate|filter|group|normalize|order|partition|preserve|rank|sort|stabilize)";
-const coordinatedPurpose = new RegExp(String.raw`^to\s+${dataVerb}(?:\s*,\s*${dataVerb}){0,3}\s*,?\s+(?:and|or)\s+(?:then\s+)?(?:to\s+)?${dataVerb}\s+([^\s,;!?]+)`, "iu");
+const coordinatedPurpose = new RegExp(String.raw`^to\s+${dataVerb}(?:\s*,\s*${dataVerb}){0,3}\s*,?\s+(?:and|or)\s+(?:then\s+)?(?:to\s+)?${dataVerb}\s+`, "iu");
+const purposeArgument = /^(?:`([^`\r\n]+)`(?=$|[\s.,;!?")])|([^\s,;!?]+))/u;
 
 function mergeCommandTail(tail: string): boolean {
   if (/^(?:--|into\b|now\b)/iu.test(tail)) return true;
@@ -66,9 +67,11 @@ function mergeCommandTail(tail: string): boolean {
   if (!complement) return false;
   const [, head, next] = complement;
   if (mergeTarget.test(head)) return true;
-  // A coordinated infinitive with an argument describes what the sort does.
-  // A bare destination followed by a separate action still falls through.
-  const argument = coordinatedPurpose.exec(tail)?.[1];
+  // Unwrap code only in the data argument of an established purpose.
+  // Quoted destinations and references still go through the merge guard.
+  const purpose = coordinatedPurpose.exec(tail);
+  const object = purpose && purposeArgument.exec(tail.slice(purpose[0].length));
+  const argument = (object?.[1] ?? object?.[2])?.trim();
   if (argument && !clauseWord.test(argument) && !mergeTarget.test(argument)) return false;
   // A bare name or a reference can identify the other side of a merge.
   return !next || clauseWord.test(next);

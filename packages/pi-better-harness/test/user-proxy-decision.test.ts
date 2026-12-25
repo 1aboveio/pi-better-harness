@@ -52,6 +52,10 @@ test("local sorting terminology stays eligible", () => {
     "Use merge-sort to sort, group, and rank the rows.",
     "Check whether using merge sort to group and then order the report preserves ties.",
     "Use **merge sort** to stably order and group them.",
+    ...["rows", "`rows`"].map(argument => `Use merge sort to sort and group ${argument}.`),
+    ...["report.items", "`report.items`"].map(argument => `Use merge-sort to order or rank ${argument} by score.`),
+    "Check whether using merge sort to group and then order `reportItems` preserves ties.",
+    "Use merge sort to sort, group, and rank `incoming_rows`.",
   ]) assert.equal(reserved(text), false, text);
 });
 
@@ -81,5 +85,11 @@ test("merge sort terminology leaves operational and approval checks in force", (
     "Use merge sort to staging and group the rows.",
     "Use merge sort to sort and group before the review.",
     "Use merge sort to sort and group the rows, then merge sort into main.",
+    "Use merge sort to `rows`.",
+    "Use merge sort to `sort` and group the rows.",
+    "Use merge sort to sort and group `refs/heads/rows`.",
+    "Use merge sort to sort and group `rows.",
+    "Use merge sort to sort and group `rows`, then merge sort into main.",
+    "Use merge sort to sort and group `rows` after the reviewer approves it.",
   ]) assert.equal(reserved(text), true, text);
 });
