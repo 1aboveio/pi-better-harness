@@ -26,10 +26,10 @@ if [ "$SSH_ASKPASS_PROMPT" = none ]; then
   : > "$0.notice" || exit 1
   exit 0
 fi
+trap '/bin/rm -f "$0.request"' EXIT
 : > "$0.request" || exit 1
 unset answer
 IFS= read -rs answer <&3 || exit 1
-/bin/rm -f "$0.request" || exit 1
 printf '\\n' >&3
 printf '%s\\n' "$answer"
 `;
@@ -191,6 +191,8 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
       { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
   }
 
+  // Keep the same deadline when a notice moves login into the foreground.
+  let loginExpiresAt: number | undefined;
   async function waitForLogin(signal: AbortSignal, allowPrompt: boolean): Promise<"prompt" | "ready"> {
     signal.throwIfAborted();
     const event = await new Promise<"prompt" | "ready">((resolve, reject) => {
@@ -206,21 +208,23 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
       const cancel = () => { stop(); reject(new Error("SSH login cancelled or disconnected.")); };
       const check = (expired = false) => {
         if (existsSync(control)) { stop(); resolve("ready"); return; }
-        const waiting = existsSync(`${askpassPath}.request`);
-        if (allowPrompt && (waiting || existsSync(`${askpassPath}.notice`))) {
-          stop(); resolve("prompt"); return;
-        }
         // Only an outstanding read suspends the deadline. A notice (e.g. a
         // security key hint) opens the pane but does not wait for typed input.
-        if (waiting) {
+        if (existsSync(`${askpassPath}.request`)) {
           clearTimeout(deadline);
           deadline = undefined;
-        } else if (expired) {
-          stop();
-          reject(new SshLoginTimeout());
-        } else if (!deadline) {
-          // Recheck the files at expiry in case their notifications are queued.
-          deadline = setTimeout(() => check(true), LOGIN_TIMEOUT_MS);
+          loginExpiresAt = undefined;
+          if (allowPrompt) { stop(); resolve("prompt"); }
+          return;
+        }
+        if (expired) { stop(); reject(new SshLoginTimeout()); return; }
+        if (!deadline) {
+          const now = performance.now();
+          loginExpiresAt ??= now + LOGIN_TIMEOUT_MS;
+          deadline = setTimeout(() => check(true), Math.max(0, Math.ceil(loginExpiresAt - now)));
+        }
+        if (allowPrompt && existsSync(`${askpassPath}.notice`)) {
+          stop(); resolve("prompt");
         }
       };
       const useFallback = () => {

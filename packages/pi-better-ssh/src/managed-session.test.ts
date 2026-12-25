@@ -44,7 +44,7 @@ it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any 
   }
 });
 
-it.skipIf(!hasTmux)("waits for password input indefinitely but times out if login stalls after the answer", async () => {
+it.skipIf(!hasTmux).each(["answer", "eof", "notice"])("only a password read pauses the login timeout (%s)", async mode => {
   const root = mkdtempSync("/tmp/pi-ssh-prompt-");
   const tmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
   try {
@@ -57,21 +57,45 @@ if [ "$5" = attach-session ]; then exec "${tmux}" -S "$2" wait-for detach; fi
 exec "${tmux}" "$@"
 `, { mode: 0o700 });
     writeFileSync(join(root, "ssh"), `#!/bin/sh
-answer=$("$SSH_ASKPASS" 'Fixture password: ') || exit 1
-[ "$answer" = '${fixtureKey}' ] || exit 1
+case '${mode}' in
+  notice)
+    tmux wait-for show-notice || exit 1
+    SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'Fixture notice' || exit 1 ;;
+  eof) "$SSH_ASKPASS" 'Fixture password: ' && exit 1 ;;
+  answer)
+    answer=$("$SSH_ASKPASS" 'Fixture password: ') || exit 1
+    [ "$answer" = '${fixtureKey}' ] || exit 1 ;;
+esac
+touch '${root}/finished'
 exec tmux wait-for stalled-login
 `, { mode: 0o700 });
     const terminal = await startManagedTerminal("password.invalid", root, () => {});
     try {
-      expect(await terminal.needsLoginInput()).toBe(true);
       const socket = join(root, readdirSync(root).find(name => name.startsWith("pi-ssh-"))!, "socket");
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const opening = terminal.needsLoginInput();
+      if (mode === "notice") {
+        await vi.advanceTimersByTimeAsync(20_000);
+        execFileSync(tmux, ["-S", socket, "wait-for", "-S", "show-notice"]);
+      }
+      expect(await opening).toBe(true);
       const outcome = terminal.login().catch(error => error.message);
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(await Promise.race([outcome, "pending"])).toBe("pending");
-      execFileSync(tmux, ["-S", socket, "send-keys", "-t", "ssh", fixtureKey, "Enter"]);
-      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1), { timeout: 2000 });
-      await vi.advanceTimersByTimeAsync(30_000);
+      if (mode === "notice") {
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(await Promise.race([outcome, "pending"])).toBe("pending");
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(await Promise.race([outcome, "pending"])).toBe("pending");
+        const keys = mode === "eof" ? ["C-d"] : [fixtureKey, "Enter"];
+        execFileSync(tmux, ["-S", socket, "send-keys", "-t", "ssh", ...keys]);
+        await vi.waitFor(() => {
+          expect(existsSync(join(root, "finished"))).toBe(true);
+          expect(vi.getTimerCount()).toBe(1);
+        }, { timeout: 2000 });
+        await vi.advanceTimersByTimeAsync(30_000);
+      }
+      expect(vi.getTimerCount()).toBe(0);
       expect(await outcome).toMatch(/SSH login timed out/);
     } finally {
       vi.useRealTimers();
