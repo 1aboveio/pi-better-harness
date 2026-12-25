@@ -1,10 +1,55 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { WebSocket } from "ws";
+import { Interaction } from "../../pi-better-ui/src/interaction.ts";
+import { registerLocalSessions } from "../lib/local-session-terminal.mjs";
+import { localSessionDirectory } from "../lib/local-session-discovery.mjs";
+import { startPromptWeb } from "../lib/prompt-web.mjs";
 import "../../pi-better-subagents/tests/isolate-registry.mjs";
+
+async function localConversation(t, cwd) {
+    const flag = process.env.PI_HARNESS_WEB_UI;
+    process.env.PI_HARNESS_WEB_UI = "1";
+    const web = await startPromptWeb(cwd);
+    t.after(() => {
+        web.close();
+        if (flag === undefined) delete process.env.PI_HARNESS_WEB_UI;
+        else process.env.PI_HARNESS_WEB_UI = flag;
+    });
+    const origin = new URL(web.url).origin;
+    async function viewer(focus, view) {
+        const socket = new WebSocket(origin.replace("http", "ws") + "/local-viewer", { origin });
+        t.after(() => socket.terminate());
+        const frames = [];
+        socket.on("message", bytes => frames.push(JSON.parse(bytes)));
+        await once(socket, "open", { signal: AbortSignal.timeout(5000) });
+        const send = value => socket.send(JSON.stringify(value));
+        send({ token: web.token, focus, view, ui: "pi-ui/1" });
+        return { frames, send };
+    }
+    async function wait(get) {
+        const start = performance.now();
+        let value;
+        while (!(value = get())) {
+            assert.ok(performance.now() - start < 5000, "Timed out waiting for the local Conversation frame");
+            await delay(10);
+        }
+        return value;
+    }
+    const list = await viewer("list");
+    await wait(() => readdirSync(localSessionDirectory(cwd)).some(name => name.endsWith(".json")));
+    return async function connect() {
+        const { row } = await wait(() => list.frames.find(frame => frame.type === "row"));
+        const conversation = await viewer(row.id, "conversation");
+        const receive = (type, match = () => true, after = 0) => wait(() => conversation.frames.slice(after).find(f => f.type === type && match(f)));
+        return { ...conversation, receive };
+    };
+}
 
 for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates worker usage and waits for both work providers while showing Todo and Goal`, async t => {
     const cwd = join(process.env.PI_SUBAGENTS_TEST_ISOLATED_TMPDIR, mode);
@@ -101,11 +146,17 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const activity = async () => (await tools.get("get_background_activity").execute("check", {}, undefined, undefined, ctx)).details;
     const render = () => widgets.get("background-work-list")({ requestRender() {} }, theme).render(160).join("\n");
     for (const install of [subagents, background, goal, todo]) install(pi);
+    const connectConversation = await localConversation(t, cwd);
+    registerLocalSessions(pi, cwd);
     t.after(async () => {
         try { await emit("session_shutdown"); }
         finally { await stopDaemon?.(); }
     });
     await emit("session_start");
+    const conversation = await connectConversation();
+    const initialConversation = await conversation.receive("conversation");
+    assert.equal(initialConversation.row.sessionId, sessionId);
+    await conversation.receive("ui.available", frame => frame.available === null);
     const { writeMeta, logPathFor } = await import("../../pi-better-subagents/registry.ts");
     let owner;
     const execute = (name, params) => tools.get(name).execute(name, params, new AbortController().signal, undefined, ctx);
@@ -179,6 +230,27 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         assert.ok(line.includes(toolName) && line.includes(`${total} tok`), line);
     };
     await appendUsage("read", 42);
+    // The foreground's local Pi owner can announce and accept a live view under this provider.
+    const view = randomUUID();
+    let completion;
+    const selection = new Interaction({ view, title: "Live result", readAt: "2026-01-01T00:00:00Z", source: "fixture",
+        columns: [{ field: "name", label: "Name" }], details: [], selectable: true,
+        rows: [{ key: 92, cells: ["Ready"], details: [], fields: [] }] }, () => true, value => { completion = value; },
+        () => bus.emit("choice", selection.availability()));
+    const handle = {
+        current: () => selection.availability(),
+        subscribe(fn) { bus.on("choice", fn); return () => bus.off("choice", fn); },
+        claim: (...args) => selection.claim(...args), answer: (...args) => selection.answer(...args),
+        release: (...args) => selection.release(...args),
+    };
+    bus.emit("pi-ui/1:register", { version: "pi-ui/1", handle });
+    await conversation.receive("ui.available", frame => frame.available?.view === view);
+    conversation.send({ type: "ui.open", view });
+    const { present } = await conversation.receive("ui.present");
+    assert.deepEqual(present.rows.map(row => row.cells), [["Ready"]]);
+    conversation.send({ type: "ui.answer", action: "continue", view, epoch: present.epoch, ids: [92], fields: [] });
+    await conversation.receive("ui.closed", frame => frame.action === "continue");
+    assert.deepEqual(completion, { view, action: "continue", ids: [92], fields: [] });
     await appendUsage("bash", 84);
     const provider = globalThis[Symbol.for("pi-better-harness.navigator.state")].providers.get("subagents");
     if (!daemon) assert.equal(provider.detail(id, Date.now()).title, "Worker");

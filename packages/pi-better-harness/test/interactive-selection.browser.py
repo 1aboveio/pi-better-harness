@@ -1,0 +1,309 @@
+"""Drive packaged local Conversation against installed Pi and two synthetic MCP sources."""
+import argparse
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import tarfile
+import tempfile
+import termios
+import time
+
+HARNESS = Path(__file__).resolve().parents[1]
+ROOT = HARNESS.parents[1]
+STANDALONE = HARNESS.parent / "pi-better-ui"
+SPEC = importlib.util.spec_from_file_location("installed_ui", STANDALONE / "test/installed.py")
+FIXTURE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(FIXTURE)
+
+
+def pack(package, dest):
+    dest.mkdir()
+    log = dest / "pack.log"
+    result = subprocess.run(["npm", "pack", "--workspaces=false", "--json", "--pack-destination", str(dest)],
+                            cwd=package, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40)
+    log.write_bytes(result.stderr)
+    assert result.returncode == 0, f"npm pack failed: {log}"
+    with tarfile.open(dest / json.loads(result.stdout)[0]["filename"]) as archive:
+        archive.extractall(dest, filter="data")
+    return dest / "package"
+
+
+def until(check, label):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = check()
+        if result:
+            return result
+        time.sleep(.05)
+    raise AssertionError(f"Timed out waiting for {label}")
+
+
+def stop(proc):
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3)
+
+
+def run(root, harness, standalone, pi, case, screenshots, executable):
+    env, cmd = FIXTURE.prepare(root, standalone, pi, "reuse" if case == "lost" else case)
+    refresh = root / "refresh"
+    refresh.touch()
+    env.update(UI_WEB_TEST="1", PI_HARNESS_WEB_UI="1", PYTHONDONTWRITEBYTECODE="1", UI_WEB_REFRESH=str(refresh))
+    # Serve the packed bundle with regular workspace dependencies.
+    console = subprocess.Popen(["node", "--input-type=module", "-e", """
+const {startPromptWeb} = await import(process.argv[1]);
+const web = await startPromptWeb(process.env.PI_CODING_AGENT_DIR);
+console.log(web.url);
+process.on('SIGTERM', () => { web.close(); });
+""", (harness / "lib/prompt-web.mjs").as_uri()], cwd=root, env=env, text=True, stdout=subprocess.PIPE,
+        stderr=(root / "console.log").open("w"), start_new_session=True)
+    terminal = drain = None
+    control, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 110, 0, 0))
+    config = root / "browser.json"
+    config.write_text("{}")
+    # Keep CI out of this environment: agent-browser 0.41.0 uses it to disable Chrome's sandbox.
+    browser_env = dict(env, AGENT_BROWSER_SOCKET_DIR="browser-socket")
+    # Keep the tool's installed Chromium discoverable on CI while isolating session state.
+    browser_env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / ".cache/ms-playwright"))
+    browser_home = os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH") or executable
+    if browser_home:
+        browser_env["AGENT_BROWSER_EXECUTABLE_PATH"] = browser_home
+    failures = []
+
+    def browser(*args):
+        result = subprocess.run(["agent-browser", "--config", str(config), *args], cwd=root, env=browser_env,
+                                capture_output=True, text=True, timeout=20)
+        if result.returncode:
+            # Navigation contains an ephemeral synthetic token, so keep failed URL output private.
+            raise AssertionError(f"Browser {args[0]} failed: " + re.sub(r"#[a-f0-9]{64}", "#[redacted]", result.stderr or result.stdout))
+        return result.stdout.strip()
+
+    def click(role, name):
+        browser("find", "role", role, "click", "--name", name, "--exact")
+
+    def wait(text):
+        browser("wait", "--text", text)
+
+    def evaluate(js):
+        return json.loads(browser("eval", js))
+
+    def submit(text):
+        browser("fill", '[aria-label="Message Pi"]', text)
+        click("button", "Send")
+
+    try:
+        origin, token = console.stdout.readline().strip().split("/#")
+        browser("open", f"{origin}/sessions#{token}")
+        terminal = subprocess.Popen(cmd + ["-e", str(harness / "lib/prompt-tools.mjs"), "--model", "synthetic-ui/fixture"],
+                                    env=env, cwd=root, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        # Drain the PTY into a synthetic evidence file while the browser drives the terminal.
+        drain = subprocess.Popen(["head", "-c", "1048576"], stdin=control, stdout=(root / "terminal.ansi").open("wb"))
+        os.close(slave)
+        link = until(lambda: evaluate("document.querySelector('a[href^=\"/sessions/local-\"]')?.href || ''"), "live session link")
+        browser("open", link)
+        browser("wait", "--fn", "[...document.querySelectorAll('button')].some(b => b.textContent === 'Conversation' && b.offsetWidth)")
+        click("button", "Conversation")
+        browser("wait", '[aria-label="Conversation transcript"]')
+        evaluate("""(() => { const send = WebSocket.prototype.send; window.uiFrames = [];
+          WebSocket.prototype.send = function (data) { const f = JSON.parse(data); if (f.type?.startsWith('ui.')) window.uiFrames.push(f.type);
+            if (f.type === 'ui.answer' && window.dropReceipt) {
+              const receive = this.onmessage;
+              this.onmessage = event => { if (JSON.parse(event.data).type !== 'ui.closed') receive(event); };
+            }
+            return send.call(this, data);
+          };
+          return true; })()""")
+        browser("set", "viewport", "1280", "900")
+        browser("set", "media", "light")
+        submit("Browse fixture results")
+        wait("Choose here")
+        browser("fill", '[aria-label="Message Pi"]', "browser draft")
+        assert evaluate("document.querySelector('.selection-panel') === null")
+        click("button", "Choose here")
+        wait("Browse issues" if case == "issues" else "Browse catalog")
+        term = "Searchable" if case == "issues" else FIXTURE.MARKER
+        browser("fill", '[aria-label="Search results"]', term)
+        wait("1 of 2" if case == "issues" else "1 of 17")
+        radio = '[role="radio"]'
+        browser("focus", radio)
+        browser("press", "Space")
+        assert evaluate(f"document.querySelector('{radio}').getAttribute('aria-checked') === 'true'")
+        if case == "reuse":
+            browser("click", '[aria-label="Details for Ledger"]')
+            browser("find", "text", "net", "click", "--exact")
+            browser("find", "text", "posted", "click", "--exact")
+            wait("d8 · net · posted")
+            click("button", "Sort by Name")
+            browser("fill", '[aria-label="Search results"]', "no such fixture")
+            wait("Clear the filter to use your selected row.")
+            assert evaluate("[...document.querySelectorAll('button')].find(b => b.textContent === 'Use selection').disabled")
+            browser("fill", '[aria-label="Search results"]', term)
+            wait("d8 · net · posted")
+            refresh.write_text("refresh")
+            wait("Fixture conversation updated")
+            assert evaluate("document.activeElement.getAttribute('aria-label')") == "Search results"
+            assert evaluate("document.activeElement.value") == term
+            wait("d8 · net · posted")
+        assert evaluate("window.uiFrames") == ["ui.open"]
+        assert evaluate(f"!JSON.stringify([localStorage, sessionStorage, location.href]).includes({json.dumps(term)})")
+        assert evaluate("document.querySelector('[aria-label=\"Message Pi\"]').value") == "browser draft"
+        if screenshots and case == "reuse":
+            browser("screenshot", str(screenshots / "catalog-desktop-light.png"))
+        if case == "lost":
+            evaluate("window.dropReceipt = true")
+        expected_draft = "browser draft"
+        expected_fields = ["net", "posted"] if case == "reuse" else []
+        if case == "oversized":
+            fields = ["界" * 100 + str(i) for i in range(64)]
+            # Toggle real checkboxes, allowing React to commit each update before the next click.
+            toggle = """async (start) => {
+                const options = [...document.querySelectorAll('.selection-fields [role="checkbox"]')];
+                for (const option of options.slice(start)) {
+                    option.click();
+                    await new Promise(requestAnimationFrame);
+                }
+                return options.filter(option => option.getAttribute('aria-checked') === 'true')
+                    .map(option => option.parentElement.querySelector('label').textContent);
+            }"""
+            assert evaluate(f"({toggle})(0)") == fields
+            click("button", "Use selection")
+            assert evaluate("window.uiFrames") == ["ui.open"], "Oversized answer reached WebSocket.send"
+            wait("Selection is too large. Choose fewer fields and try again.")
+            assert evaluate("document.querySelector('.selection-panel').getAttribute('aria-busy')") == "false"
+            assert evaluate(f"document.querySelector('{radio}').getAttribute('aria-checked') === 'true'")
+            assert evaluate("document.querySelector('[aria-label=\"Search results\"]').value") == term
+            assert evaluate("document.querySelectorAll('.selection-fields [aria-checked=true]').length") == 64
+            assert evaluate("!document.body.innerText.includes('Selection unconfirmed.')")
+            assert evaluate("document.querySelector('[aria-label=\"Message Pi\"]').value") == expected_draft
+            assert not any(e["kind"] == "render" for e in FIXTURE.trace(root))
+            expected_draft = "edited browser draft"
+            browser("fill", '[aria-label="Message Pi"]', expected_draft)
+            expected_fields = fields[:52]
+            assert evaluate(f"({toggle})(52)") == expected_fields
+        click("button", "Use selection")
+        assert evaluate("window.uiFrames") == ["ui.open", "ui.answer"]
+        if case == "lost":
+            wait("Selection unconfirmed.")
+            assert evaluate("document.querySelector('.selection-panel') === null")
+            assert evaluate("window.uiFrames") == ["ui.open", "ui.answer"]
+        else:
+            wait("Selected ")
+            assert evaluate("document.activeElement.getAttribute('aria-label')") == "Message Pi"
+            assert evaluate("document.activeElement.value") == expected_draft
+        result = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "render"), None), "Pi tool result")
+        assert result["draft"] == "DRAFT_IN_PROGRESS" and result["closed"], result
+        expected = [92] if case in ("issues", "oversized") else ["d8"]
+        action = json.loads(result["text"])
+        assert (action["ids"], action["fields"]) == (expected, expected_fields), action
+        assert len([e for e in FIXTURE.trace(root) if e["kind"] == "request"]) == 2
+        if case == "lost":
+            browser("reload")
+            browser("wait", "--fn", "[...document.querySelectorAll('button')].some(b => b.textContent === 'Conversation' && b.offsetWidth)")
+            click("button", "Conversation")
+            wait("Browse fixture results")
+            assert evaluate("!document.body.innerText.includes('Choose here')")
+            assert len([e for e in FIXTURE.trace(root) if e["kind"] == "render"]) == 1
+            print("PASS lost: Pi accepted once and Conversation did not retry without a receipt", flush=True)
+            return
+        submit({"reuse": "Where do I find fees?", "issues": "Use my issue selection"}.get(case, "Use my selection"))
+        if case == "reuse":
+            wait("Choose here")
+            browser("set", "viewport", "390", "844")
+            browser("set", "media", "dark")
+            click("button", "Choose here")
+            wait("Compare fee sources")
+            wait("Posting date")
+            assert evaluate("document.documentElement.scrollWidth === innerWidth")
+            if screenshots:
+                browser("screenshot", str(screenshots / "compare-narrow-dark.png"))
+            browser("press", "Escape")
+            wait("Selection cancelled.")
+            until(lambda: len([e for e in FIXTURE.trace(root) if e["kind"] == "turn"]) == 2, "cancelled turn")
+            assert json.loads([e for e in FIXTURE.trace(root) if e["kind"] == "render"][-1]["text"]) == {"cancelled": True}
+        else:
+            wait("Follow-up received")
+        events = FIXTURE.trace(root)
+        requests = [e for e in events if e["kind"] == "request"]
+        assert [e["actions"] for e in requests] == [0, 0, 1], requests
+        assert all(not e["marker"] and not e["padding"] for e in requests), requests
+        assert len([e for e in events if e["kind"] == "capture"]) == 1, events
+        if case == "reuse":
+            capture = next(e for e in events if e["kind"] == "capture")
+            assert not capture["markerText"] and capture["markerStructured"], capture
+        if case == "oversized":
+            print("PASS oversized: no frame sent for 64 fields, 52 fields submitted once after correction", flush=True)
+        else:
+            print(f"PASS {case}: packaged Conversation selection, Pi result and next prompt", flush=True)
+    except BaseException as error:
+        failures.append(error)
+        try:
+            (root / "snapshot.txt").write_text(browser("snapshot"))
+        except Exception as snapshot_error:
+            error.add_note(f"Snapshot failed: {snapshot_error}")
+        raise
+    finally:
+        cleanup_errors = []
+
+        def cleanup(label, action):
+            try:
+                action()
+            except Exception as error:
+                cleanup_errors.append(f"{label}: {error}")
+
+        def close_terminal():
+            if terminal.poll() is not None:
+                return
+            refresh.write_text("quit")
+            try:
+                terminal.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                stop(terminal)
+
+        cleanup("Browser", lambda: browser("close"))
+        if terminal is not None:
+            cleanup("Pi", close_terminal)
+        cleanup("PTY", lambda: os.close(control))
+        if drain is not None:
+            cleanup("PTY capture", lambda: drain.wait(timeout=5))
+        cleanup("Console", lambda: stop(console))
+        if failures:
+            for error in cleanup_errors:
+                failures[0].add_note(error)
+        elif cleanup_errors:
+            raise RuntimeError("Fixture cleanup failed: " + "\n".join(cleanup_errors))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--case", choices=["reuse", "issues", "lost", "oversized"], action="append")
+    parser.add_argument("--browser-executable")
+    args = parser.parse_args()
+    args.evidence.mkdir(parents=True, exist_ok=True)
+    evidence = args.evidence.resolve()
+    with tempfile.TemporaryDirectory(dir=evidence, prefix="pack-") as temp:
+        base = Path(temp)
+        harness = pack(HARNESS, base / "harness")
+        standalone = pack(STANDALONE, base / "standalone")
+        (harness.parent / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
+        assert (harness / "lib/session-chat.bundle.mjs").is_file()
+        for case in args.case or ["reuse", "issues", "lost", "oversized"]:
+            run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable)
+
+
+if __name__ == "__main__":
+    main()

@@ -34,6 +34,16 @@ test("the standalone UI runtime, skill and packaged fixture select Pi compatibil
   }
 });
 
+test("local selection sockets, bundle, styles and browser fixture select workspace CI", () => {
+  for (const path of ["lib/local-selection.mjs", "lib/local-session-console.mjs", "lib/local-session-terminal.mjs",
+    "lib/local-session-ui.mjs", "lib/session-chat.css", "lib/build-session-chat.mjs", "web/session-chat.jsx",
+    "web/interactive-selection.jsx", "web/ui/selection-controls.jsx", "test/interactive-selection.browser.py",
+    "test/local-session-console.test.mjs", "test/navigator-hosts.test.mjs"]) {
+    assert.equal(selectAreas([`packages/pi-better-harness/${path}`]).workspace, true, path);
+  }
+  assert.equal(selectAreas(["packages/pi-better-ui/test/fixtures/driver.ts"]).workspace, true);
+});
+
 test("Navigator sources, hosts, and providers each select workspace CI", () => {
   for (const path of [
     "packages/navigator/index.ts",

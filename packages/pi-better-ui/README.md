@@ -12,6 +12,8 @@ Type in Search. Enter or Tab moves to the rows. Use the arrows to move and Space
 
 Each submission puts only the row ID and checked field IDs in the tool result. The user supplies the next question and decides whether to request a query or export. Esc preserves the draft and previous submissions. Print, JSON and RPC return a bounded text preview and let the assistant finish its response. The [optional in-process handoff](PROTOCOL.md) serves compatible local Conversation presenters.
 
+With a compatible Harness installed in the same Pi, opt into the [local web console](../pi-better-harness/README.md#try-a-prompt-edit) and use **Choose here** in Conversation to take over the pending selection. Pi remains the selection owner. Press **R** in Pi to reclaim it or **Esc** to cancel it. Plain Pi continues to provide the keyboard view without Harness.
+
 ## Data and permissions
 
 The snapshot is a copy of one explicitly bound MCP result after Pi's tool-result hooks. The UI does not call the source. Source reads still pass through Pi and the business plugin's authorization. Only the latest valid binding is kept, up to 1 MiB of JSON. Each view can show up to 2,000 rows and 12 columns. Rows are selected by unique strings or safe integers. Views without a stable key are read-only.

@@ -90,7 +90,7 @@ export function sessionDetail(interactive, observeSession) {
   return { screen, panel, foot, status, describe, meta, observe, back, grid, info, expand, resize };
 }
 
-function conversationView(view, subscribe) {
+function conversationView(view, subscribe, send) {
   const switcher = element("div"), terminal = element("button", "Terminal"), conversation = element("button", "Conversation");
   switcher.className = "detail-view-switch";
   switcher.setAttribute("role", "group"); switcher.setAttribute("aria-label", "Session view");
@@ -124,6 +124,74 @@ function conversationView(view, subscribe) {
   const form = view.foot.previousElementSibling;
 
   let selected, instance, loading, frame, closed;
+  let available, present, opening, pending, notice, error;
+  const drawSelection = immediately => instance?.drawSelection(selected === "conversation"
+    ? { available, present, opening, pending: !!pending, notice, error, open, answer, failed }
+    : undefined, immediately);
+  const unconfirmed = "Selection unconfirmed. Check the conversation before trying again.";
+  function clearSelection(immediately = false) {
+    notice = pending || notice === unconfirmed ? unconfirmed : undefined;
+    available = present = opening = pending = error = undefined;
+    drawSelection(immediately);
+  }
+  function open() {
+    if (opening || available?.status !== "available") return;
+    if (!send({ type: "ui.open", view: available.view })) return;
+    opening = available.view;
+    notice = error = undefined;
+    drawSelection();
+  }
+  function answer(action, row, fields) {
+    if (!present || pending) return;
+    const { view, epoch } = present;
+    const message = { type: "ui.answer", view, epoch, action };
+    if (action === "continue") Object.assign(message, { ids: [row.key], fields });
+    const sent = send(message);
+    if (sent === "too-large") {
+      error = "Selection is too large. Choose fewer fields and try again.";
+      drawSelection();
+      return;
+    }
+    if (!sent) { clearSelection(); return; }
+    pending = { action, summary: row && [row.cells[0], row.key, ...fields].join(" · ") };
+    error = undefined;
+    drawSelection();
+  }
+  function failed() {
+    if (!present) return;
+    send({ type: "ui.release", view: present.view, epoch: present.epoch });
+    clearSelection();
+    error = "Could not display the selection. Continue in the terminal.";
+    drawSelection();
+  }
+  function receiveSelection(msg) {
+    if (selected !== "conversation") return;
+    if (msg.type === "ui.available") {
+      available = msg.available?.version === "pi-ui/1" ? msg.available : undefined;
+      if (opening && opening !== available?.view) opening = undefined;
+      if (present && (available?.view !== present.view || available.status !== "claimed")) {
+        notice = pending ? unconfirmed : "Pi closed or reclaimed this selection.";
+        present = pending = error = undefined;
+      }
+    } else if (msg.type === "ui.present") {
+      if (msg.present?.version !== "pi-ui/1" || msg.present.view !== opening) {
+        if (msg.present) send({ type: "ui.release", view: msg.present.view, epoch: msg.present.epoch });
+        return;
+      }
+      present = msg.present;
+      opening = undefined;
+    } else if (msg.type === "ui.error") {
+      if (msg.epoch ? present?.epoch !== msg.epoch || present.view !== msg.view : opening !== msg.view) return;
+      opening = pending = undefined;
+      error = msg.error;
+    } else if (msg.type === "ui.closed") {
+      if (present?.view !== msg.view || present.epoch !== msg.epoch || pending?.action !== msg.action) return;
+      notice = msg.action === "cancel" ? "Selection cancelled." : `Selected ${pending.summary}`;
+      present = pending = available = error = undefined;
+      form.querySelector("textarea").focus();
+    }
+    drawSelection();
+  }
   function loadChat() {
     if (loading) return;
     const css = element("link"); css.rel = "stylesheet"; css.href = "/session-chat.css";
@@ -134,12 +202,14 @@ function conversationView(view, subscribe) {
       transcript.replaceChildren();
       instance = mountSessionChat(transcript);
       instance.draw(frame);
+      drawSelection();
     }).catch(() => { transcript.textContent = "Could not load the conversation. Reload the page to try again."; });
   }
   function select(mode) {
     if (selected === mode) return;
     selected = mode;
     const chatting = mode === "conversation";
+    if (!chatting) clearSelection(true);
     page.classList.toggle("conversation-page", chatting);
     terminal.setAttribute("aria-pressed", String(!chatting));
     conversation.setAttribute("aria-pressed", String(chatting));
@@ -157,6 +227,8 @@ function conversationView(view, subscribe) {
 
   return {
     draw(value) { frame = value; instance?.draw(frame); },
+    receiveSelection,
+    clearSelection,
     close() { closed = true; instance?.close(); },
     setAvailable(value) { switcher.hidden = !value; if (!value) select("terminal"); },
     get selected() { return selected; }
@@ -219,9 +291,17 @@ export function mountLocalSessions(list, observeSession) {
     socket.send(JSON.stringify({type:"send",text}));
     return true;
   });
+  function sendSelection(frame) {
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    const serialized = JSON.stringify(frame);
+    // pi-ui/1 caps the complete UTF-8 answer frame at 16 KiB.
+    if (frame.type === "ui.answer" && new TextEncoder().encode(serialized).byteLength > 16 * 1024) return "too-large";
+    socket.send(serialized);
+    return true;
+  }
   const chat = view && conversationView(view, mode => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "view", view: mode }));
-  });
+  }, sendSelection);
   const status = view?.status || element("p");
   if (detail) {
     const css = document.createElement("link");
@@ -264,8 +344,11 @@ export function mountLocalSessions(list, observeSession) {
       updateDetail(msg.row); status.textContent = "Run /reload in this Pi terminal to share its screen.";
     } else if (detail && msg.type === "result") {
       composer.finish(msg.error);
+    } else if (detail && ["ui.available", "ui.present", "ui.closed", "ui.error"].includes(msg.type)) {
+      chat.receiveSelection(msg);
     } else if (detail && msg.type === "remove") {
       composer.setConnected(false);
+      chat.clearSelection();
       view.observe?.();
       status.textContent = "Local terminal disconnected.";
     }
@@ -274,13 +357,14 @@ export function mountLocalSessions(list, observeSession) {
     if (!active || socket) return;
     const ws = new WebSocket("ws://" + location.host + "/local-viewer");
     socket = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ token, focus, view: chat?.selected }));
-    ws.onmessage = event => receive(JSON.parse(event.data));
+    ws.onopen = () => ws.send(JSON.stringify({ token, focus, view: chat?.selected, ui: chat ? "pi-ui/1" : undefined }));
+    ws.onmessage = event => { if (active && socket === ws) receive(JSON.parse(event.data)); };
     ws.onclose = event => {
       if (socket !== ws) return;
-    socket = undefined;
-    composer?.setConnected(false);
-    view?.observe?.();
+      socket = undefined;
+      composer?.setConnected(false);
+      if (active) chat?.clearSelection();
+      view?.observe?.();
       list?.clearLocal();
       status.textContent = "Disconnected";
       if (active && event.code !== 1008) retry = setTimeout(connect, 1000);
@@ -288,6 +372,7 @@ export function mountLocalSessions(list, observeSession) {
   }
   window.addEventListener("pagehide", event => {
     active = false; clearTimeout(retry); socket?.close();
+    chat?.clearSelection(true);
     if (!event.persisted) { terminal?.close(); chat?.close(); }
   });
   window.addEventListener("pageshow", () => { active = true; connect(); });

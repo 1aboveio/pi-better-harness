@@ -1,10 +1,11 @@
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { PiUiHandle } from "../../src/interaction.ts";
 
 const scenario = process.env.UI_TEST_CASE;
+const web = process.env.UI_WEB_TEST === "1";
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -43,6 +44,18 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify("NEW_SESSION", "info");
     }
   });
+  if (web && process.env.UI_WEB_REFRESH) {
+    const path = process.env.UI_WEB_REFRESH;
+    let watcher: ReturnType<typeof watch> | undefined;
+    pi.on("session_start", (_event, ctx) => {
+      watcher = watch(path, { persistent: false }, () => {
+        const command = readFileSync(path, "utf8");
+        if (command === "refresh") pi.setSessionName("Fixture conversation updated");
+        if (command === "quit") ctx.shutdown();
+      });
+    });
+    pi.on("session_shutdown", () => watcher?.close());
+  }
   if (scenario === "branch") {
     pi.registerCommand("redirect-fixture", {
       description: "Move to the initial user message for the isolation check",
@@ -59,7 +72,7 @@ export default function (pi: ExtensionAPI) {
     if (scenario === "deny" && event.toolName === source) return { block: true, reason: "Synthetic permission denied" };
     if (event.toolName === "ui_render") {
       log("declaration", { id: event.toolCallId, input: event.input });
-      if ((scenario === "cancel" || (scenario === "reuse" && requests === 2)) && ctx.hasUI) ctx.ui.setEditorText("DRAFT_IN_PROGRESS");
+      if ((web || scenario === "cancel" || (scenario === "reuse" && requests === 2)) && ctx.hasUI) ctx.ui.setEditorText("DRAFT_IN_PROGRESS");
       if (scenario === "revoked") pi.events.emit("pi-ui/1:invalidate", undefined);
     }
   });
@@ -100,7 +113,7 @@ export default function (pi: ExtensionAPI) {
     const waitsForInput = ((scenario === "reuse" || scenario === "live") && turns < 3) ||
       ((scenario === "branch" || scenario === "refresh" || (scenario === "session" && boundRef)) && turns === 1);
     if (waitsForInput) ctx.ui.notify(`READY_${turns}`, "info");
-    else if (ctx.mode === "tui") ctx.shutdown();
+    else if (ctx.mode === "tui" && !web) ctx.shutdown();
   });
 
   if (scenario === "live") {

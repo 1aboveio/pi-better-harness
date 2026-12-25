@@ -3,6 +3,8 @@ import { createInterface } from "node:readline";
 
 const issues = process.argv[2] === "issues";
 const holdForPair = !issues && process.env.UI_TEST_CASE === "concurrent";
+const oversizedAnswer = process.env.UI_TEST_CASE === "oversized";
+const ledgerFields = oversizedAnswer ? Array.from({ length: 64 }, (_, i) => "界".repeat(100) + i) : ["net", "posted"];
 const pending = [];
 const marker = "中段_81X";
 const result = issues ? { nodes: [
@@ -10,7 +12,7 @@ const result = issues ? { nodes: [
   { number: 92, title: "Searchable issue list", state: "closed" },
 ] } : {
   items: Array.from({ length: 17 }, (_, i) => ({
-    id: `d${i}`,
+    id: oversizedAnswer && i === 8 ? 92 : `d${i}`,
     name: i === 8 ? "Ledger" : i === 7 ? "Orders" : `Source ${i}`,
     question: i === 8 ? `Actual fees ${marker}` : i === 7 ? "Order fees" : "Available observations",
     unit: i === 8 ? "One posting" : i === 7 ? "One order" : "One event",
@@ -18,7 +20,7 @@ const result = issues ? { nodes: [
     date: i === 8 ? "Posting date" : i === 7 ? "Transaction date" : "Unknown",
     description: "Discovery fixture with no real business records",
     capabilities: ["inspect"],
-    fields: i === 8 ? ["net", "posted"] : ["gross"],
+    fields: i === 8 ? ledgerFields : ["gross"],
     unused: "z".repeat(2400),
   })),
 };
