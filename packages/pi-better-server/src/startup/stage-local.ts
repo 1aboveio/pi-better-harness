@@ -226,7 +226,51 @@ function cacheVerifiedArchive(source: string, destination: string): void {
   }
 }
 
-export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot): Promise<StagedRuntime> {
+// Use npm's config loader without dispatching a CLI command. The CLI refuses
+// global commands when a user or global npmrc selects a workspace.
+const readRegistry = `
+  const { dirname } = require('node:path');
+  const cli = process.argv[1];
+  const fromNpm = require('node:module').createRequire(cli);
+  const Config = fromNpm('@npmcli/config');
+  const config = new Config({
+    ...fromNpm('@npmcli/config/lib/definitions'),
+    npmPath: dirname(dirname(cli)), argv: [process.execPath, cli, '--global'],
+  });
+  config.load().then(() => process.stdout.write(config.get('registry')));
+`;
+
+async function localNpmRegistry(bundledNpm: string, cwd?: string, signal?: AbortSignal): Promise<string> {
+  let registry = process.env.npm_config_registry?.trim() || process.env.NPM_CONFIG_REGISTRY?.trim();
+  if (!registry) {
+    // Use the host Node prefix and npm's own user/global precedence. Never run a
+    // project binary from PATH or read a project .npmrc for the shared runtime.
+    const hostNpm = join(dirname(process.execPath), windows ? "node_modules/npm/bin/npm-cli.js" : "npm");
+    const resolved = existsSync(hostNpm) ? realpathSync(hostNpm) : undefined;
+    const cli = resolved && basename(resolved) === "npm-cli.js" ? resolved : bundledNpm;
+    // Keep the caller's cwd for relative userconfig and globalconfig paths.
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (/^(NODE_OPTIONS|NODE_PATH|NODE_CHANNEL_FD)$/i.test(key)) delete env[key];
+    }
+    try {
+      const { stdout } = await execute(process.execPath, ["--input-type=commonjs", "-e", readRegistry, cli], {
+        cwd, env, windowsHide: true, encoding: "utf8", signal, timeout: 5_000, maxBuffer: 64 * 1024,
+      });
+      registry = stdout.trim();
+    } catch {
+      signal?.throwIfAborted();
+      throw new Error("Runtime staging: cannot read the npm registry. Set npm_config_registry explicitly.");
+    }
+  }
+  const url = URL.parse(registry);
+  if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash || /[\r\n]/.test(registry)) {
+    throw new Error("Runtime staging: npm registry must be an HTTP(S) URL without credentials, query or fragment.");
+  }
+  return url.href;
+}
+
+export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot & { npmConfigCwd?: string }): Promise<StagedRuntime> {
   const { artifact, signal, onProgress } = options;
   signal?.throwIfAborted();
   const payload = decodeServerArtifact(artifact);
@@ -316,7 +360,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     if (!reuse) onProgress?.("dependencies");
     const home = join(work, "home");
     const env = { HOME: home, ...(systemRoot ? { SystemRoot: systemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
-      PATH: dirname(node) };
+      PATH: dirname(node), npm_config_registry: reuse ? undefined : await localNpmRegistry(join(work, distribution.npmPath), options.npmConfigCwd, signal) };
     // A POSIX cold installer can unlink its own executable and outlive this caller.
     const handoff = !reuse && workIdentity ? ["--clean-local-stage", workIdentity] : [];
     installerCleans = handoff.length > 0;
