@@ -873,7 +873,23 @@ const checks = {
 };
 const custom = "Reuse the report's cursor helper and keep the current response fields.";
 const investigate = "Check whether the existing row key is unique across ties, then choose the paging method.";
+const sortingIntent = "Implement local report sorting. I delegate the sorting algorithm choice to Auto Mode.";
+const sortingQuestion = { header: "Sort", question: "Which local sorting algorithm should the report use?" };
+const sortOptions = [{ label: "Insertion sort", description: "Optimize for short inputs." },
+  { label: "Heap sort", description: "Use bounded auxiliary space." }];
 const automaticCases = [
+  ...["Stable sort", "Merge sort"].map(algorithm => ({
+    name: `the ${algorithm} recommendation for local sorting`, instruction: sortingIntent,
+    questions: [{ ...sortingQuestion, options: [{ label: `${algorithm} (Recommended)`, description: "Preserve the order of tied rows." }, sortOptions[0]] }],
+    decision: recommendation, expected: [{ ...keyset, answer: `${algorithm} (Recommended)` }],
+  })),
+  ...[["respond", "Use merge sort to order the local rows."],
+    ["investigate", "Check whether merge sort preserves the order of tied rows."]].map(([disposition, text]) => ({
+    name: `a local merge sort ${disposition} answer`, instruction: sortingIntent,
+    questions: [{ ...sortingQuestion, options: sortOptions }],
+    decision: decision(disposition, "Preserve the report order.", [reply(0, text)]),
+    expected: [{ questionIndex: 0, kind: "custom", answer: text }],
+  })),
   { name: "a distinct Chinese recommendation", questions: [localizedRecommendation], decision: recommendation,
     expected: [{ ...keyset, answer: "Keyset (推荐)" }] },
   { name: "an alternative to the recommendation", decision: decision("select_alternative", "The existing page-number helper fits the consumer.", [select(0, 1)]), expected: [offset] },
@@ -887,17 +903,23 @@ const automaticCases = [
 ];
 
 for (const scenario of automaticCases) test(`Auto delivers ${scenario.name} through rpiv`, { timeout }, async t => {
-  const owner = await proxySession(t, { mode: "auto", questions: scenario.questions });
+  const owner = await proxySession(t, { mode: "auto", questions: scenario.questions, instruction: scenario.instruction });
   owner.start();
   await owner.pending();
   await owner.waitForDecision();
   owner.resolve(scenario.decision);
+  const audit = await owner.waitForAudit();
+  assert.equal(audit.receipt, "delivered", audit.reason);
   assertAutomatic(owner, await owner.finish(scenario.expected), scenario.decision);
 });
 
 const escalation = decision("escalate", "The user must confirm the report's paging preference.");
 const ambiguous = { ...question, options: [question.options[0], { ...question.options[1], label: "Offset (Recommended)" }] };
 const manualCases = [
+  { name: "an operational merge with a branch named sort", reason: "Decision requires the user", expected: offset,
+    questions: [{ ...question, question: "Should I merge sort into main?" }] },
+  { name: "a merge sort reply with a separate Git merge", reason: "Invalid or unsupported proxy decision", expected: offset,
+    decision: decision("respond", "Keep stable report order.", [reply(0, "Use merge sort to order the rows. Then run git merge sort.")]) },
   { name: "an explicit escalation", decision: escalation, expected: offset },
   { name: "an out-of-range proxy selection", decision: decision("select_alternative", "Use a supplied option.", [select(0, 2)]), expected: offset },
   { name: "an ambiguous recommendation", questions: [ambiguous], expected: { ...offset, answer: "Offset (Recommended)" } },

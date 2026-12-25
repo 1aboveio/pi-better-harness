@@ -51,10 +51,35 @@ export function normalizeQuestions(input: unknown): Question[] {
   return questions;
 }
 
+const mergeWord = /\bmerge\b/iu;
+const mergeSort = /(?<![\p{L}\p{N}_./@#-])merge(?:[^\S\r\n]+|-)sort(?![\p{L}\p{N}_./@#-])/giu;
+const repositoryContext = /\b(?:git|gh|branches?|commits?|pull[ -]+requests?|prs?|refs\/)\b/iu;
+
+function operationalMerge(content: string): boolean {
+  if (!mergeWord.test(content)) return false;
+  if (repositoryContext.test(content)) return true;
+
+  // Keep the guard on bare merge verbs. Only discount an individual sort
+  // name when it is a recommendation label or has a local algorithm cue.
+  const remaining = content.replace(mergeSort, (phrase: string, offset: number) => {
+    const before = content.slice(Math.max(0, offset - 64), offset);
+    const after = content.slice(offset + phrase.length, offset + phrase.length + 64);
+    if (/^[`"']?[^\S\r\n]*(?:--|(?:into|from|with|now)\b|to\s+(?!(?:sort|order|preserve)\s))/iu.test(after)) return phrase;
+    const fieldStart = /:"$/u.test(before);
+    const recommendation = /^\s*\(\s*(?:recommended|推荐)\s*\)/iu.test(after);
+    const label = fieldStart && /^"/u.test(after) || (fieldStart || offset === before.length && !before.trim()) && recommendation;
+    const algorithm = /\b(?:use|using|choose|compare|benchmark|whether)\s+(?:the\s+)?[`"']?$/iu.test(before) ||
+      /^[`"']?\s+(?:algorithm|implementation)\b/iu.test(after);
+    return label || algorithm ? "sort" : phrase;
+  });
+  return mergeWord.test(remaining);
+}
+
 // Mandatory exclusions supplement the role's semantic review. No operation receives a grant.
 export function reserved(value: string) {
   const content = value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
-  return /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (code|password)|verification code|log ?in|sign ?in|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|merge|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|密码|密钥|令牌|验证[码器]|口令|登录|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content);
+  return /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (code|password)|verification code|log ?in|sign ?in|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|密码|密钥|令牌|验证[码器]|口令|登录|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
+    operationalMerge(content);
 }
 
 export function decisionPrompt(questions: Question[], evidence: Record<string, string>, preferences: string) {

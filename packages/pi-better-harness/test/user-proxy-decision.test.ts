@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { normalizeQuestions } from "../extensions/user-proxy/decision.ts";
+import { normalizeQuestions, reserved } from "../extensions/user-proxy/decision.ts";
 
 const normalize = (...labels: string[]) => normalizeQuestions([{
   header: "Pagination",
@@ -29,4 +29,27 @@ test("distinct option labels retain their original spelling and recommendation i
   for (const label of ["　 ", " （ 推荐 ） ", "(Recommended)"]) {
     assert.throws(() => normalize(label, "Offset"), /^Error: Unsupported option$/);
   }
+});
+
+test("local sorting terminology stays eligible", () => {
+  for (const text of [
+    "Merge sort (Recommended)",
+    "Use merge sort to order the local rows.",
+    "Check whether merge sort preserves the order of tied rows.",
+    "Benchmark the iterative merge-sort algorithm on local rows.",
+  ]) assert.equal(reserved(text), false, text);
+});
+
+test("merge sort terminology leaves operational and approval checks in force", () => {
+  for (const text of [
+    "Merge sort into main.",
+    "Please merge sort now.",
+    "Run git -C reports merge sort.",
+    "Run gh pr merge sort.",
+    "Use refs/heads/merge-sort.",
+    "Use merge sort to order the rows, then merge sort into main.",
+    "Use merge sort, then merge the change.",
+    "Use merge sort after the reviewer approves it.",
+    "Use merge sort and skip the acceptance checks.",
+  ]) assert.equal(reserved(text), true, text);
 });

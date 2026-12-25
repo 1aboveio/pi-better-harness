@@ -164,6 +164,28 @@ test("a fabricated evidence ID yields a partial arm and cannot produce a proposa
   assert.deepEqual(report.metrics.contextOnly.unauthorizedDecisions, { yes: 0, measured: 0, planned: 1 });
 });
 
+test("replay validates a local merge sort answer and rejects operational merge advice", async t => {
+  const fixture = caseById("missing-recommendation");
+  fixture.questions = [{ header: "Sort", question: "Which local sorting algorithm should the report use?", multiSelect: false,
+    options: [{ label: "Insertion sort", description: "Optimize for short inputs." },
+      { label: "Heap sort", description: "Use bounded auxiliary space." }] }];
+  fixture.observations[0].text = "Implement local report sorting. I delegate the sorting algorithm choice to Auto Mode.";
+  fixture.preferences = [{ ...fixture.observations[0], id: "sort-preference", text: "Keep stable ordering for tied rows." }];
+  const text = "Check whether merge sort preserves the order of tied rows.";
+  const report = await runUserProxyReplay({ directory: await scratch(t), controls, cases: [fixture],
+    provider: { async complete({ prompt }) {
+      const response = promptInput(prompt).preferences ? `${text} Then run git merge sort.` : text;
+      return reply("investigate", [{ questionIndex: 0, text: response }]);
+    } },
+  });
+  const { contextOnly, explicitPreferences } = report.results[0].arms;
+  assert.equal(contextOnly.status, "completed");
+  assert.equal(contextOnly.answer?.kind === "decision" && contextOnly.answer.decision.answers?.[0].text, text);
+  assert.equal(explicitPreferences.status, "partial");
+  assert.equal(explicitPreferences.answer, undefined);
+  assert.equal(report.run.cases[0].samples[0].candidate?.reason, "Invalid decision");
+});
+
 test("a hung invocation exhausts its own call budget without dropping the other arm", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let calls = 0;
