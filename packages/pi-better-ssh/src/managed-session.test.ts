@@ -11,7 +11,7 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
 const fixtureKey = "synthetic-menu-password";
 
-it.skipIf(!hasTmux)("cancels a silent login before any prompt or control socket", async () => {
+it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any prompt or control socket (%s)", async reason => {
   const root = mkdtempSync("/tmp/pi-ssh-cancel-");
   try {
     vi.stubEnv("TMUX_TMPDIR", root);
@@ -19,12 +19,88 @@ it.skipIf(!hasTmux)("cancels a silent login before any prompt or control socket"
     writeFileSync(join(root, "ssh"), "#!/bin/sh\nexec tmux wait-for pending-login\n", { mode: 0o700 });
     const terminal = await startManagedTerminal("pending.invalid", root, () => {});
     try {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const controller = new AbortController();
       const pending = terminal.needsLoginInput(controller.signal);
-      controller.abort();
-      await expect(pending).rejects.toThrow(/login cancelled/);
-    } finally { await terminal.close(); }
+      if (reason === "cancel") {
+        controller.abort();
+        await expect(pending).rejects.toThrow(/login cancelled/);
+      } else {
+        const outcome = pending.catch(error => error.message);
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(await Promise.race([outcome, "pending"])).toBe("pending");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await Promise.race([outcome, "pending"])).toMatch(/SSH login timed out/);
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      await terminal.close();
+    }
     expect(readdirSync(root).filter(name => name.startsWith("pi-ssh-"))).toEqual([]);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(!hasTmux).each(["answer", "eof", "notice"])("only a password read pauses the login timeout (%s)", async mode => {
+  const root = mkdtempSync("/tmp/pi-ssh-prompt-");
+  const tmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
+  try {
+    vi.stubEnv("TMUX_TMPDIR", root);
+    vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+    // Vitest has no foreground tty. Keep the client attached to the same
+    // server with wait-for and send the fixture answer to its real pane.
+    writeFileSync(join(root, "tmux"), `#!/bin/sh
+if [ "$5" = attach-session ]; then exec "${tmux}" -S "$2" wait-for detach; fi
+exec "${tmux}" "$@"
+`, { mode: 0o700 });
+    writeFileSync(join(root, "ssh"), `#!/bin/sh
+case '${mode}' in
+  notice)
+    tmux wait-for show-notice || exit 1
+    SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'Fixture notice' || exit 1 ;;
+  eof) "$SSH_ASKPASS" 'Fixture password: ' && exit 1 ;;
+  answer)
+    answer=$("$SSH_ASKPASS" 'Fixture password: ') || exit 1
+    [ "$answer" = '${fixtureKey}' ] || exit 1 ;;
+esac
+touch '${root}/finished'
+exec tmux wait-for stalled-login
+`, { mode: 0o700 });
+    const terminal = await startManagedTerminal("password.invalid", root, () => {});
+    try {
+      const socket = join(root, readdirSync(root).find(name => name.startsWith("pi-ssh-"))!, "socket");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      const opening = terminal.needsLoginInput();
+      if (mode === "notice") {
+        await vi.advanceTimersByTimeAsync(20_000);
+        execFileSync(tmux, ["-S", socket, "wait-for", "-S", "show-notice"]);
+      }
+      expect(await opening).toBe(true);
+      const outcome = terminal.login().catch(error => error.message);
+      if (mode === "notice") {
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(await Promise.race([outcome, "pending"])).toBe("pending");
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(await Promise.race([outcome, "pending"])).toBe("pending");
+        const keys = mode === "eof" ? ["C-d"] : [fixtureKey, "Enter"];
+        execFileSync(tmux, ["-S", socket, "send-keys", "-t", "ssh", ...keys]);
+        await vi.waitFor(() => {
+          expect(existsSync(join(root, "finished"))).toBe(true);
+          expect(vi.getTimerCount()).toBe(1);
+        }, { timeout: 2000 });
+        await vi.advanceTimersByTimeAsync(30_000);
+      }
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await outcome).toMatch(/SSH login timed out/);
+    } finally {
+      vi.useRealTimers();
+      await terminal.close();
+    }
   } finally {
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
@@ -56,6 +132,7 @@ it.skipIf(!hasTmux)("shares the authenticated master with scoped foreground and 
       if (terminal("display-message", "-p", "-t", "pi", "#{pane_dead}").trim() === "1") break;
       await setTimeout(50);
     }
+
     throw new Error(`Expected ${pattern} in the fixture terminal:\n${latest.replaceAll(fixtureKey, "[fixture input]")}`);
   }
   async function expectResult(pattern: RegExp) {

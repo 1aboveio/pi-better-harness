@@ -10,16 +10,24 @@ import type { CommandResult, CommandSpec } from "./shared-ssh-core/index.js";
 const exec = promisify(execFile);
 const backgroundRunner = createProcessRemoteRunner({ retainFullOutput: false });
 const BACKGROUND_CHANNEL_TIMEOUT_MS = 30_000;
+const LOGIN_TIMEOUT_MS = 30_000;
+
+export class SshLoginTimeout extends Error {
+  constructor() { super(`SSH login timed out after ${LOGIN_TIMEOUT_MS / 1000} seconds without an input prompt.`); }
+}
+
 // Only an empty marker reaches Pi. The private pane supplies the answer
 // directly to OpenSSH via its askpass pipe, including for ProxyJump.
 const askpass = `#!/bin/bash -p
 exec 3<>/dev/tty || exit 1
-: > "$0.request" || exit 1
-printf '%s' "$1" >&3
+printf '%s' "$1" >&3 || exit 1
 if [ "$SSH_ASKPASS_PROMPT" = none ]; then
   printf '\\n' >&3
+  : > "$0.notice" || exit 1
   exit 0
 fi
+trap '/bin/rm -f "$0.request"' EXIT
+: > "$0.request" || exit 1
 unset answer
 IFS= read -rs answer <&3 || exit 1
 printf '\\n' >&3
@@ -41,7 +49,11 @@ wait %1
 status=$?
 case $status in
   $((128 + $(kill -l TTIN)))|$((128 + $(kill -l TTOU))))
-    if [ ! -e "$control" ]; then : > "$SSH_ASKPASS.request"; fi
+    if [ ! -e "$control" ]; then
+      # Only a read (TTIN) is evidence that the proxy needs user input.
+      if [ "$status" -eq $((128 + $(kill -l TTIN))) ]; then : > "$SSH_ASKPASS.request"
+      else : > "$SSH_ASKPASS.notice"; fi
+    fi
     fg %1 >/dev/null 2>&1 ;;
   *) exit "$status" ;;
 esac
@@ -179,28 +191,53 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
       { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
   }
 
+  // Keep the same deadline when a notice moves login into the foreground.
+  let loginExpiresAt: number | undefined;
   async function waitForLogin(signal: AbortSignal, allowPrompt: boolean): Promise<"prompt" | "ready"> {
     signal.throwIfAborted();
     const event = await new Promise<"prompt" | "ready">((resolve, reject) => {
       let watcher: FSWatcher | undefined;
       let fallback: NodeJS.Timeout | undefined;
+      let deadline: NodeJS.Timeout | undefined;
       const stop = () => {
         watcher?.close();
         clearInterval(fallback);
+        clearTimeout(deadline);
         signal.removeEventListener("abort", cancel);
       };
       const cancel = () => { stop(); reject(new Error("SSH login cancelled or disconnected.")); };
-      const check = () => {
-        if (existsSync(control)) { stop(); resolve("ready"); }
-        else if (allowPrompt && existsSync(`${askpassPath}.request`)) { stop(); resolve("prompt"); }
+      const check = (expired = false) => {
+        if (existsSync(control)) { stop(); resolve("ready"); return; }
+        // Only an outstanding read suspends the deadline. A notice (e.g. a
+        // security key hint) opens the pane but does not wait for typed input.
+        if (existsSync(`${askpassPath}.request`)) {
+          clearTimeout(deadline);
+          deadline = undefined;
+          loginExpiresAt = undefined;
+          if (allowPrompt) { stop(); resolve("prompt"); }
+          return;
+        }
+        if (expired) { stop(); reject(new SshLoginTimeout()); return; }
+        if (!deadline) {
+          const now = performance.now();
+          loginExpiresAt ??= now + LOGIN_TIMEOUT_MS;
+          deadline = setTimeout(() => check(true), Math.max(0, Math.ceil(loginExpiresAt - now)));
+        }
+        if (allowPrompt && existsSync(`${askpassPath}.notice`)) {
+          stop(); resolve("prompt");
+        }
       };
       const useFallback = () => {
         watcher?.close();
-        fallback = setInterval(check, 250);
+        fallback ??= setInterval(check, 250);
       };
       signal.addEventListener("abort", cancel, { once: true });
-      try { watcher = watch(directory, check).once("error", useFallback); }
-      catch { useFallback(); }
+      // FSEvents can miss the first marker in a newly created tmux directory.
+      if (process.platform === "darwin") useFallback();
+      else {
+        try { watcher = watch(directory, () => check()).once("error", useFallback); }
+        catch { useFallback(); }
+      }
       check();
     });
     if (event === "prompt") return event;
@@ -261,12 +298,19 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
       await new Promise<void>((resolve, reject) => {
         // Abort can emit error before tmux has released the real terminal.
         let failed = false;
+        let loginFailure: SshLoginTimeout | undefined;
         client.on("error", () => { failed = true; });
         client.once("close", code => {
-          if (failed || code !== 0) reject(new Error("Could not attach to the local SSH terminal."));
+          if (loginFailure) reject(loginFailure);
+          else if (failed || code !== 0) reject(new Error("Could not attach to the local SSH terminal."));
           else resolve();
         });
-        if (mode === "login") void returnAfterLogin(client, checkSignal).catch(() => undefined);
+        if (mode === "login") void returnAfterLogin(client, checkSignal).catch(error => {
+          if (checkSignal.aborted || authenticated) return;
+          if (error instanceof SshLoginTimeout) loginFailure = error;
+          else failed = true;
+          client.kill();
+        });
       });
     } finally {
       lifetime.abort();

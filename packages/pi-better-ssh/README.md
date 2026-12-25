@@ -58,6 +58,10 @@ Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and a
 2. Pi stays on screen when your SSH key works without input. If OpenSSH asks you to verify a host key, enter a passphrase, password or MFA code, or touch a security key, Pi opens the private tmux terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
 3. Once Pi is idle, press **Left** in an empty editor, select the SSH row and press **Enter**. The live terminal opens read-only. Keystrokes never reach the remote shell in this view. Press **Esc** to return to Pi and keep the connection open. Press **x** twice on the navigator row to disconnect.
 
+Pi allows 30 seconds for login, including silent SSH key authentication. When OpenSSH prompts you to type a password, passphrase, verification code or host key confirmation, Pi waits for your input without a time limit. After you answer, Pi allows another 30 seconds for login. A security key notice alone does not pause the timer. The login timeout ends once you connect. OpenSSH and the server can still enforce their own limits.
+
+If a `ProxyCommand` reads directly from the terminal, Pi can detect the read but cannot tell when you finish typing. In that case the timer can stay paused until login completes or you cancel.
+
 The agent reuses the connection across turns while it waits for background jobs, monitors progress and verifies results. Once all related work is complete, it can disconnect a login it opened for the task without asking. If you only asked to connect, requested that the connection stay open or already had it open, the agent leaves it open until you ask to disconnect.
 
 The `disconnect` action keeps the login open while a background job or watch uses it, even between checks. You can still disconnect manually in Work Navigator. A running remote tmux job continues, but Pi needs a new login to resume monitoring it.
