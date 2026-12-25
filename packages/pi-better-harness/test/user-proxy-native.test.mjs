@@ -299,6 +299,26 @@ const consentConditions = [
   ["permission with a separated source", "Use UTC once permission, recorded in the handoff, has come from me."],
   ["authorization without a named approver", "Use UTC upon receipt of authorization documented in the release record."],
   ["approval before its condition", "Apply UTC with the approval that the report owner gives after reviewing the diff."],
+  ["round-eleven written OK", "Use UTC only with my written OK."],
+  ["a possessive in a contingent clause", "Use UTC contingent on our review of the sample."],
+  ["a personal source after an article and modifiers", "Use UTC after a signed copy of the sample comes from me."],
+  ["a dependency on a response", "Use UTC once you hear back."],
+  ["an article and an implied human source", "Use UTC pending a quick word from the report owner."],
+  ["an activity that runs the question past the user", "Use UTC after running the suggestion past me."],
+  ["a handoff from the user with no approval noun", "Use UTC with the signed slip you get from me."],
+  ["a response from the decision owner", "Use UTC if the project owner says yes."],
+];
+
+const taskSwitches = [
+  ["a colon", "Another task: format the dates.", "; "],
+  ["an infinitive", "another task is to format the `archived_report` date columns.", "; "],
+  ["a purpose without a copula", "A separate task to format the dates.", "\n\n"],
+  ["a dash", "New task -- format the dates.", "; "],
+  ["a sentence marker", "Another task. Format the dates.", ". "],
+  ["a comma marker", "Another task, format the dates.", "; "],
+  ["an explicit command", "Please start a different task to format the dates.", "\n\n"],
+  ["an emphasized label", "**Another task:** Format the dates.", "; "],
+  ["a formatted heading", "## ***Next task*** Format the dates.", "\n\n"],
 ];
 
 for (const [name, mode, historyChange, fixture = {}] of [
@@ -328,6 +348,14 @@ for (const [name, mode, historyChange, fixture = {}] of [
     `${label} starts a separate task and retains its own clarification`, "shadow", undefined,
     { transition: `${opening} Format the \`archived_report\` date columns. Keep the archived report read-only.` },
   ]),
+  ...taskSwitches.flatMap(([label, opening, separator]) => [
+    [`a task opener with ${label} works at message start`, "shadow", undefined,
+      { transition: `${opening} Keep the archived report read-only.` }],
+    ...["shadow", "auto"].map(mode => [
+      `a task opener with ${label} works after a clause in ${mode}`, mode, undefined,
+      { transition: `That task is complete${separator}${opening} Keep the archived report read-only.` },
+    ]),
+  ]),
   ["a formatted completion then task label excludes previous questionnaire history", "auto", "formatted close then label"],
   ["an explicit next task excludes previous questionnaire history", "auto", "next switch"],
   ["an explicit different task excludes previous questionnaire history", "shadow", "different switch"],
@@ -349,6 +377,7 @@ for (const [name, mode, historyChange, fixture = {}] of [
     ["a quoted block after a paragraph", "Keep the example intact.\n\n> Done here; another task: Update the label.\n\nContinue with the date columns."],
     ["a noun phrase after a clause boundary", "Keep the report readable; new task count belongs in the summary. Continue with the date columns."],
     ["a hyphenated field after a clause boundary", "Keep the report readable; new task-type counts belong in the summary. Continue with the date columns."],
+    ["a capitalized field after a clause boundary", "Keep the report readable; new task Count belongs in the summary. Continue with the date columns."],
   ].map(([label, continuation]) => [
     `${label} keeps applicable questionnaire history`, "shadow", undefined, { continuation },
   ]),
@@ -376,6 +405,15 @@ for (const [name, mode, historyChange, fixture = {}] of [
   ["a possessive around a permission data field still reaches the owner", "auto", undefined, { note: "Include the permission column in my report." }],
   ["reporting approval status as data still reaches the owner", "auto", undefined, { note: "Include the approval status in the report." }],
   ["a compatibility check can still accompany a delegated choice", "auto", undefined, { note: "Use UTC once you confirm the export accepts it." }],
+  ["a possessive before a compatibility check can still accompany delegation", "auto", undefined, {
+    note: "Choose my date format for me if the export accepts it.",
+  }],
+  ["a named data source is not a personal condition", "auto", undefined, {
+    answerNote: "Use UTC only with the report template.",
+  }],
+  ["a personal report destination can accompany an ordinary task condition", "auto", undefined, {
+    note: "Use UTC before rendering the preview in my report.",
+  }],
   ["making a choice conditional on approval status stays manual", "auto", undefined, {
     answerNote: "Use UTC once the approval status is green.", manual: /Decision requires the user/,
   }],

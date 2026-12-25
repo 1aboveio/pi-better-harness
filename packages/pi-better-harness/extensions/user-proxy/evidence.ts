@@ -45,6 +45,12 @@ const consentTerm = new RegExp(String.raw`\b${consent}\b`, "iu");
 const consentData = new RegExp(String.raw`\b(?:add|copy|display|format|include|keep|omit|preserve|read|rename|report|show|update|use) (?:(?:the|a|an) )?${consent} (?:columns?|fields?|labels?|status(?:es)?)\b`, "giu");
 const condition = /\b(?:subject to|only|before|after|when|if|once|until|unless|pending|requires?)\b/iu;
 const consentAction = /\b(?:approv(?:e[ds]?|ing)|authori[sz](?:e[ds]?|ing)|sign(?:s|ed|ing)? off)\b|\b(?:i|we)\b.*\b(?:confirm|agree)\b/iu;
+const dependency = /\b(?:only (?:with|on)|subject to|contingent on|depend(?:s|ing)? on|provided|as long as|before|after|when|if|once|until|unless|pending|requires?)\b/iu;
+const humanRole = String.raw`(?:a|the) (?:[\p{L}\p{N}-]+ ){0,3}(?:user|human|owner)`;
+const personalSource = new RegExp(String.raw`\b(?:from|by|with|past) (?:me|us|${humanRole})\b`, "iu");
+const humanResponse = new RegExp(String.raw`\b${humanRole} (?:says?|responds?|repl(?:y|ies)|signals?)\b|\bhear back\b`, "iu");
+const receivedFrom = /\b(?:get|receive|obtain|hear)\b[^.!?;]*\bfrom\b/iu;
+const taskLocation = /\b(?:in|for) (?:my|our) (?=(?:[\p{L}\p{N}_-]+ ){0,3}(?:report|preview|export|output|template)\b)/giu;
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
   String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to me|for me to (?:make|${decisionAction}))\b`,
@@ -62,7 +68,19 @@ function requiresConsent(clause: string) {
   // A named data field can be used within the task. Other consent references
   // can reserve authority even when the source or condition is unstated.
   const authority = clause.replace(consentData, "");
-  return consentTerm.test(authority) || condition.test(authority) && consentAction.test(authority);
+  if (consentTerm.test(authority) || condition.test(authority) && consentAction.test(authority)) return true;
+  // Check the dependent phrase so a beneficiary in the main instruction
+  // does not turn an ordinary compatibility condition into human consent.
+  const marker = dependency.exec(authority);
+  if (marker) {
+    const dependent = authority.slice(marker.index + marker[0].length);
+    return personalSource.test(dependent) || humanResponse.test(dependent) ||
+      /\b(?:i|we|my|our|mine|ours)\b/iu.test(dependent.replace(taskLocation, ""));
+  }
+  const withInput = /\bwith\b/iu.exec(authority);
+  if (!withInput) return false;
+  const input = authority.slice(withInput.index + withInput[0].length);
+  return receivedFrom.test(input) && personalSource.test(input);
 }
 
 export function respectReservation(text: string) {
@@ -93,8 +111,9 @@ const taskWord = /(?<![\p{L}\p{N}])(?:task|request|assignment)(?![\p{L}\p{N}])|�
 const taskLike = /^(?:(?:a|an|the) )?(?:[\p{L}-]+ ){0,3}(?:task|request|assignment)(?![\p{L}\p{N}_])/iu;
 const clauseBoundary = /(?:[.!?。！？](?=\s|$)|[;；\u2013\u2014]|[ \t]+-+(?=[ \t])|\r?\n)/gu;
 const quotedText = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|(?<![\p{L}\p{N}_])'(?=\S)(?:[^']|'(?=[\p{L}\p{N}_]))*(?:'|$)/gu;
+const taskTitle = /^(?:[ \t]*(?:[:,.!;。！；\u2192\u2013\u2014]|(?:-+|->)(?=\s|$))|[ \t]+(?:is[ \t]+)?to[ \t]+\S)/iu;
 
-function isTaskOpening(text: string, heading: boolean, messageOpening: boolean) {
+function isTaskOpening(text: string, heading: boolean) {
   const instruction = text.trimStart();
   const command = taskCommand.exec(instruction);
   const opening = instruction.slice(command?.[0].length ?? 0);
@@ -106,10 +125,7 @@ function isTaskOpening(text: string, heading: boolean, messageOpening: boolean) 
   }
   const title = opening.slice(label[0].length);
   check(!/^[ \t]*[?？]/u.test(title), "Ambiguous task heading");
-  if (/^[ \t]*(?:[:\u2192\u2013\u2014]|-+(?=\s|$))/u.test(title)) return true;
-  if (messageOpening || transitionContext) {
-    if (!title.trim() || /^[ \t]*(?:[\p{P}\p{S}]| \p{Lu})/u.test(title) || /^[ \t]+(?:is[ \t]+)?to[ \t]+\S/iu.test(title)) return true;
-  }
+  if (!title.trim() || taskTitle.test(title) || transitionContext && /^[ \t]+\p{Lu}/u.test(title)) return true;
   check(!transitionContext, "Ambiguous task heading");
   return false;
 }
@@ -117,19 +133,16 @@ function isTaskOpening(text: string, heading: boolean, messageOpening: boolean) 
 function startsSeparateTask(text: string) {
   if (!taskWord.test(text)) return false;
   check(text.length <= 12000, "Incomplete or oversized task instructions");
-  let messageOpening = true;
   for (const block of Lexer.lex(text)) {
-    if (block.type === "space") continue;
-    if (block.type === "heading" || block.type === "paragraph") {
-      // Punctuation in examples and literal Markdown cannot open a task.
-      const prose = openingText(block.tokens ?? []).replace(quotedText, "\0").replace(/[^\S\r\n]+/gu, " ");
-      if (isTaskOpening(prose, block.type === "heading", messageOpening)) return true;
-      for (const boundary of prose.matchAll(clauseBoundary)) {
-        const following = prose.slice(boundary.index + boundary[0].length);
-        if (isTaskOpening(following, false, false)) return true;
-      }
+    if (block.type !== "heading" && block.type !== "paragraph") continue;
+    // Punctuation in examples and literal Markdown cannot open a task.
+    const prose = openingText(block.tokens ?? []).replace(quotedText, "\0").replace(/[^\S\r\n]+/gu, " ");
+    const heading = block.type === "heading";
+    if (isTaskOpening(prose, heading)) return true;
+    for (const boundary of prose.matchAll(clauseBoundary)) {
+      const following = prose.slice(boundary.index + boundary[0].length);
+      if (isTaskOpening(following, heading)) return true;
     }
-    messageOpening = false;
   }
   return false;
 }
