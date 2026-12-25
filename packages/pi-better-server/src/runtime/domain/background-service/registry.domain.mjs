@@ -438,14 +438,18 @@ function indexMeta(meta) {
             removeIndexEntry(activeDirectory, meta.id);
         const origin = originOf(meta), recentDirectory = recentPath(origin);
         mkdirSync(recentDirectory, { recursive: true });
-        const candidates = readdirSync(recentDirectory).filter(id => !id.startsWith("."));
-        const retained = new Set(recentEntries(origin).filter(entry => entry.id !== meta.id).slice(0, RECENT_LIMIT - 1).map(entry => entry.id));
-        for (const id of candidates)
-            if (id !== meta.id && !retained.has(id))
-                removeIndexEntry(recentDirectory, id);
+        const marker = join(recentDirectory, meta.id);
+        if (!statSync(marker, { throwIfNoEntry: false })) {
+            registryIo.indexDirectoryReads++;
+            const candidates = readdirSync(recentDirectory).filter(id => !id.startsWith("."));
+            const retained = new Set(recentEntries(origin).slice(0, RECENT_LIMIT - 1).map(entry => entry.id));
+            for (const id of candidates)
+                if (id !== meta.id && !retained.has(id))
+                    removeIndexEntry(recentDirectory, id);
+        }
         const temporary = join(recentDirectory, `.${meta.id}.${process.pid}.next`);
         writeFileSync(temporary, "");
-        renameSync(temporary, join(recentDirectory, meta.id));
+        renameSync(temporary, marker);
     }
     catch {
     }

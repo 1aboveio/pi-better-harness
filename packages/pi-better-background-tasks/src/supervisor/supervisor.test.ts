@@ -13,15 +13,16 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { stopProcessGroup } from "../process.ts";
 import { readProcessStartToken } from "../process-identity.ts";
-import { SupervisorFenceBusyError, withStateFence } from "./store.ts";
+import { readStopRequest, writeStopRequest, SupervisorFenceBusyError, withStateFence } from "./store.ts";
+import { SUPERVISOR_RECORD_VERSION } from "./types.ts";
 import {
   createLocalSupervisor,
   supervisorPaths,
@@ -40,6 +41,25 @@ function supervisorDirectory(name: string): string {
   directories.push(directory);
   return directory;
 }
+
+it("checks idle stops without opening files and sees the next durable request immediately", () => {
+  const directory = supervisorDirectory("idle-stop");
+  const taskId = supervisorTaskIdForToken("idle-stop");
+  const path = supervisorPaths(directory, taskId).stop;
+  const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const reads = vi.spyOn(fs, "readFileSync");
+  syncBuiltinESMExports();
+  try {
+    for (let tick = 0; tick < 100; tick++) expect(readStopRequest(directory, taskId)).toBeUndefined();
+    expect(reads.mock.calls.filter(([file]) => file === path)).toHaveLength(0);
+    const request = writeStopRequest(directory, { version: SUPERVISOR_RECORD_VERSION, taskId, token: "idle-stop", requestedAt: Date.now() });
+    expect(readStopRequest(directory, taskId)).toEqual(request);
+    expect(reads.mock.calls.filter(([file]) => file === path)).toHaveLength(1);
+  } finally {
+    reads.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
 
 function pidAlive(pid: number): boolean {
   try {

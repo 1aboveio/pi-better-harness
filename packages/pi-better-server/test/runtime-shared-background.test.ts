@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { RuntimeResultSupervision } from "../src/runtime/result-supervision.ts";
 import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
-import { executionOwnerAbsent, openSharedBackground, sharedRecoveryCheck, RESULT_OBSERVATION_INTERVAL_MS } from "../src/runtime/shared-background.ts";
+import { executionOwnerAbsent, openSharedBackground, sharedResultSupervisionPage, RESULT_OBSERVATION_INTERVAL_MS } from "../src/runtime/shared-background.ts";
 import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinator/index.ts";
 import { createLocalSupervisor, supervisorPaths } from "../../pi-better-background-tasks/src/supervisor/index.ts";
 // @ts-expect-error Generated admission identity implementation.
@@ -63,37 +62,53 @@ test("a second Embedded host starts while an initialized coordinator has a live 
   }
 });
 
-for (const peers of [1, 16]) test(`one live Background owner check for ${peers} peers without flushing the retry hint`, t => {
-  const directory = mkdtempSync(join(tmpdir(), "pi-recovery-hint-"));
-  const taskId = "bgs_0123456789abcdefabcd";
-  const path = join(supervisorPaths(directory, taskId).dir, "result-observation-v1");
-  t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
-  const flush = t.mock.method(fs, "fsyncSync");
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-    rmSync(directory, { recursive: true, force: true });
+for (const peers of [1, 16, 32]) test(`legacy discovery checks one live owner without writing task hints across ${peers} peers`, t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-recovery-hint-")));
+  const durable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  t.after(() => { if (durable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = durable; });
+  const admitting = openSharedBackground(agent, randomUUID());
+  admitting.activate();
+  const hosts = Array.from({ length: peers }, () => {
+    const shared = openSharedBackground(agent, randomUUID());
+    const store = openStore({ path: shared.database, sharedBackground: true });
+    const journal = store.backgroundRequests();
+    return { shared, store, journal, pages: t.mock.method(store, "activeResultSupervisionPage") };
   });
-  let checks = 0;
-  const live = () => { checks++; return false; };
-  for (let i = 0; i < peers; i++) {
-    assert.deepEqual(sharedRecoveryCheck(directory, taskId, live, true),
-      { due: Date.now() + RESULT_OBSERVATION_INTERVAL_MS, absent: false });
+  t.after(() => {
+    for (const host of hosts) host.store.close();
+    rmSync(agent, { recursive: true, force: true });
+  });
+  const { store, journal } = hosts[0]!;
+  const owner = { kind: "parent-session", workspace: agent, sessionId: "original" } as const;
+  const taskId = "bgs_0123456789abcdefabcd", operationId = "running", token = "token";
+  journal.accept(owner.sessionId, operationId, "digest", admitting.owner, { capacity: 4 });
+  journal.dispatch(owner.sessionId, operationId, admitting.owner);
+  journal.operation(owner.sessionId, operationId, { operationId, taskId, token }, admitting.owner);
+  store.registerOperation({ operationId, taskId, launchToken: token, owner,
+    observer: { kind: "local-supervisor", version: "1" }, supervision: { hostId: "admitting" } });
+  store.handoffResultSupervision({ operationId, expectedHostId: "admitting", hostId: `server:${admitting.owner.instance}`,
+    epoch: admitting.owner.instance, directory: admitting.supervisorDirectory,
+    capability: { adapter: "background-results-v1", captured: {}, current: {} } });
+  journal.finish(owner.sessionId, operationId, { taskId }, admitting.owner);
+  const paths = supervisorPaths(admitting.supervisorDirectory, taskId);
+  mkdirSync(paths.dir, { recursive: true });
+  writeFileSync(paths.launch, "{}");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const probes = t.mock.method(process, "kill");
+  for (let i = 0; i < 8; i++) {
+    for (const host of hosts) assert.deepEqual(sharedResultSupervisionPage(host.shared, host.store, host.journal, 0).eligible, []);
+    t.mock.timers.tick(RESULT_OBSERVATION_INTERVAL_MS);
   }
-  assert.equal(checks, 1);
-  assert.equal(Number(readFileSync(path, "utf8")), Date.now() + RESULT_OBSERVATION_INTERVAL_MS);
-  assert.equal(flush.mock.callCount(), 0);
-  // Missing, corrupt and stale hints require fresh evidence. None grants ownership.
-  rmSync(path);
-  sharedRecoveryCheck(directory, taskId, live, true);
-  writeFileSync(path, "partial");
-  sharedRecoveryCheck(directory, taskId, live, true);
-  assert.equal(checks, 3);
-  t.mock.timers.tick(RESULT_OBSERVATION_INTERVAL_MS);
-  assert.equal(sharedRecoveryCheck(directory, taskId, () => true, true).absent, true);
-  assert.equal(sharedRecoveryCheck(directory, taskId, live).absent, false);
-  assert.equal(checks, 4, "discovery must leave the supervisor's independent check due");
+  assert.equal(existsSync(join(paths.dir, "result-observation-v1")), false);
+  assert.equal(hosts.reduce((n, host) => n + host.pages.mock.callCount(), 0), 8);
+  assert.equal(probes.mock.calls.filter(call => call.arguments[0] === process.pid && call.arguments[1] === 0).length, 8);
+  if (peers > 1) {
+    const next = hosts[1]!;
+    t.mock.timers.tick(5_000);
+    sharedResultSupervisionPage(next.shared, next.store, next.journal, 0);
+    assert.equal(next.pages.mock.callCount(), 1, "a surviving peer resumes discovery after expiry");
+  }
 });
 
 test("an idle Embedded host leaves a live foreign result grant with its admitting owner", {
@@ -124,10 +139,11 @@ test("an idle Embedded host leaves a live foreign result grant with its admittin
 
     assert.equal(journal.hasPending(), false);
     assert.equal(journal.hasSharedRecoveryWork(), true, "a running grant still needs recovery after admission returns");
-    const observed = join(supervisorPaths(admitting.supervisorDirectory, taskId).dir, "result-observation-v1");
+    const paths = supervisorPaths(admitting.supervisorDirectory, taskId);
     const deadline = performance.now() + 5000;
-    while (!existsSync(observed) && performance.now() < deadline) await delay(20);
-    assert.ok(existsSync(observed), "the recovery pass considered the running grant");
+    while (!store.readDiscoveryClaim("background-result-discovery-v1") && performance.now() < deadline) await delay(20);
+    assert.ok(store.readDiscoveryClaim("background-result-discovery-v1"));
+    assert.equal(existsSync(paths.dir), false, "discovery must not create a missing task directory");
     assert.equal(host.capabilityActivity().resultSupervision.state, "prepared");
     assert.deepEqual(host.mutationMetrics(), { active: 1, leases: 1 });
     assert.equal(store.getOperation(operationId)?.terminalRevision, 0);
@@ -198,9 +214,9 @@ test("shared result recovery respects a live owner and the task fence, then reco
       assert.ok(observers.every(observer => observer.metrics.inspections === 0));
     } finally { fence.close(); }
 
-    assert.ok(Number(readFileSync(join(paths.dir, "result-observation-v1"), "utf8")) > Date.now());
+    assert.equal(existsSync(join(paths.dir, "result-observation-v1")), false);
     for (const observer of observers) observer.reconcile();
-    assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "maintenance respects the unexpired observation hint");
+    assert.equal(store.getOperation(operationId)?.terminalRevision, 0, "maintenance respects the next in-memory deadline");
     for (const observer of observers) observer.reconcile(operationId);
     const operation = store.getOperation(operationId);
     assert.equal(operation?.terminalRevision, 1);

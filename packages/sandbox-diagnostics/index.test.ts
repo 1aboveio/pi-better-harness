@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { createHash, createHmac } from "node:crypto";
@@ -177,6 +177,120 @@ test("only a causal prior denial in the same context/tool/operation permits reco
   assert.deepEqual(data.issues, []);
 });
 
+for (const count of [1, 16, 32]) {
+  test(`${count} unrelated successes share one journal read and lock acquisition`, t => {
+    const f = fixture(t);
+    f.collector().observe(denial("existing"));
+    const lock = `${f.journal}.lock`;
+    const key = join(f.dir, "installation.key");
+    const calls = { acquire: 0, release: 0, journalRead: 0, keyRead: 0, replace: 0, chmod: 0 };
+    const { mkdirSync, rmdirSync, openSync, renameSync, chmodSync } = fs;
+    t.mock.method(fs, "mkdirSync", (path: fs.PathLike, options?: fs.MakeDirectoryOptions | fs.Mode | null) => {
+      if (path === lock) calls.acquire++;
+      return mkdirSync(path, options);
+    });
+    t.mock.method(fs, "rmdirSync", (...args: Parameters<typeof rmdirSync>) => {
+      if (args[0] === lock) calls.release++;
+      return rmdirSync(...args);
+    });
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => {
+      if (args[0] === f.journal) calls.journalRead++;
+      if (args[0] === key) calls.keyRead++;
+      return openSync(...args);
+    });
+    t.mock.method(fs, "renameSync", (...args: Parameters<typeof renameSync>) => {
+      if (args[1] === f.journal) calls.replace++;
+      return renameSync(...args);
+    });
+    t.mock.method(fs, "chmodSync", (...args: Parameters<typeof chmodSync>) => {
+      if (args[0] === f.journal || args[0] === key) calls.chmod++;
+      return chmodSync(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      for (let i = 0; i < count; i++) f.collector("foreground", () => { throw new Error("unexpected policy read"); }).observe(success(i));
+      assert.deepEqual(calls, { acquire: 1, release: 1, journalRead: 1, keyRead: 1, replace: 0, chmod: 0 });
+      assert.deepEqual(f.errors, []);
+    } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+    assert.equal(readDiagnostics(f.seams).records.length, 1);
+  });
+}
+
+test("a cached miss detects a denial committed by another process on the next success", async t => {
+  const f = fixture(t);
+  const c = f.collector();
+  c.observe(denial("initial"));
+  c.observe(success("external"));
+  await child(`
+    import {SandboxDiagnostics} from ${JSON.stringify(new URL("./index.ts", import.meta.url).href)};
+    const d = new SandboxDiagnostics({context:'foreground',version:'1',agentDir:()=>${JSON.stringify(f.root)},
+      policy:()=>({}),backend:()=> 'unknown',now:()=>${NOW},onError:e=>{console.error(e);process.exitCode=1;}});
+    d.observe({tool:'read',operation:'external',resource:'tool-admission',basis:'policy-refusal',outcome:'denied'});
+  `);
+  c.observe(success("external"));
+  const data = readDiagnostics(f.seams);
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(data.issues, []);
+  assert.equal(data.records.length, 3);
+  assert.equal(data.records[2].recoveryOf, data.records[1].fingerprint);
+  assert.equal(data.records[2].resource, "tool-admission");
+});
+
+test("a cached miss revalidates an in-place key edit with the same size and modification time", async t => {
+  const f = fixture(t);
+  const c = f.collector();
+  c.observe(denial());
+  const key = join(f.dir, "installation.key");
+  const time = Math.floor(NOW / 1000) - 1;
+  utimesSync(key, time, time);
+  const before = statSync(key, { bigint: true });
+  c.observe(success("unrelated"));
+  const journal = readFileSync(f.journal, "utf8");
+  await child(`
+    import { writeFileSync, utimesSync } from 'node:fs';
+    const key = ${JSON.stringify(key)};
+    writeFileSync(key, ${JSON.stringify("z".repeat(64) + "\n")});
+    utimesSync(key, ${time}, ${time});
+  `);
+  const after = statSync(key, { bigint: true });
+  assert.equal(after.ino, before.ino);
+  assert.equal(after.size, before.size);
+  assert.equal(after.mtimeNs, before.mtimeNs);
+  c.observe(success("unrelated"));
+  assert.deepEqual(f.errors.map(e => (e as Error).message), ["Invalid diagnostics installation key."]);
+  assert.equal(readFileSync(f.journal, "utf8"), journal);
+});
+
+test("a cached miss still restores private storage modes", { skip: process.platform === "win32" }, t => {
+  const f = fixture(t);
+  const c = f.collector();
+  c.observe(denial());
+  c.observe(success("unrelated"));
+  const paths = [f.journal, join(f.dir, "installation.key")];
+  for (const path of paths) chmodSync(path, 0o644);
+  c.observe(success("unrelated"));
+  for (const path of paths) assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a clock rollback can recover an older denial after the index has seen a later one", t => {
+  const f = fixture(t);
+  const c = f.collector();
+  c.observe(denial());
+  f.tick(NOW + 2);
+  c.observe(denial());
+  c.observe(success());
+  c.observe(success("unrelated"));
+  f.tick(NOW + 1);
+  c.observe(success());
+  const data = readDiagnostics(f.seams);
+  assert.deepEqual(data.issues, []);
+  assert.deepEqual(f.errors, []);
+  assert.equal(data.records.length, 4);
+  assert.equal(data.records[2].recoveryOf, data.records[1].fingerprint);
+  assert.equal(data.records[3].recoveryOf, data.records[0].fingerprint);
+});
+
 test("different extension tools with identical inputs cannot recover each other's failures", t => {
   const f = fixture(t);
   const c = f.collector();
@@ -243,8 +357,9 @@ test("age eviction removes dependent recovery evidence and losses persist in sum
   c.observe(denial("old"));
   f.tick(NOW);
   c.observe(success("old"));
+  c.observe(success("unrelated"));
   f.tick(NOW + 2 * DAY);
-  c.observe(success("old"));
+  c.observe(success("unrelated"));
   const data = readDiagnostics(f.seams);
   assert.deepEqual(data.records, []);
   assert.equal(data.losses.age, 2);
@@ -327,6 +442,7 @@ test("malformed and tampered records are excluded, reported, and remain visible 
   const c = f.collector();
   c.observe(denial("a"));
   c.observe(denial("b"));
+  c.observe(success("unrelated"));
   const lines = readFileSync(f.journal, "utf8").trimEnd().split("\n");
   const tampered = JSON.parse(lines[2]);
   tampered.outcome = "denied";
@@ -337,6 +453,7 @@ test("malformed and tampered records are excluded, reported, and remain visible 
   assert.equal(data.losses.malformed, 1);
   assert.ok(data.losses.tampered > 0);
   assert.deepEqual(data.issues, ["malformed-data", "tampered-data"]);
+  c.observe(success("unrelated"));
   c.observe(denial("new"));
   data = readDiagnostics(f.seams);
   assert.equal(data.records.length, 2);
@@ -378,15 +495,18 @@ test("record removal, replay, unknown fields, invalid headers, and missing keys 
 test("symlink journal, key, lock, export, and diagnostic directories cannot overwrite external targets", t => {
   for (const name of ["events.jsonl", "installation.key", "events.jsonl.lock", "export.json", "diagnostics", "sandbox"] as const) {
     const f = fixture(t);
-    f.collector().observe(denial("initial"));
+    const c = f.collector();
+    c.observe(denial("initial"));
+    c.observe(success("unrelated"));
     const target = join(f.root, `outside-${name.replaceAll(".", "-")}`);
     const isDir = ["diagnostics", "sandbox", "events.jsonl.lock"].includes(name);
     if (isDir) mkdirSync(target); else writeFileSync(target, "EXTERNAL FILE CANARY");
     const path = name === "diagnostics" ? join(f.root, name) : join(name === "sandbox" ? join(f.root, "diagnostics") : f.dir, name);
     rmSync(path, { recursive: true, force: true });
     symlinkSync(target, path, isDir ? "dir" : "file");
-    assert.doesNotThrow(() => f.collector().observe(denial("next")));
-    assert.equal(f.errors.length, 1, name);
+    assert.doesNotThrow(() => c.observe(success("unrelated")));
+    assert.doesNotThrow(() => c.observe(denial("next")));
+    assert.equal(f.errors.length, 2, name);
     assert.deepEqual(readDiagnostics(f.seams).issues, ["unsafe-storage"], name);
     assert.throws(() => exportDiagnostics(f.seams), /Unsafe diagnostics storage/);
     assert.equal(lstatSync(path).isSymbolicLink(), true);
@@ -444,11 +564,12 @@ test("a proper-lockfile owner blocks collection without writing or altering its 
   const f = fixture(t);
   const c = f.collector();
   c.observe(denial());
+  c.observe(success("unrelated"));
   const lockfile = createRequire(import.meta.url)("proper-lockfile");
   const release = lockfile.lockSync(f.journal, { realpath: false });
   const before = readFileSync(f.journal, "utf8");
   try {
-    c.observe(denial("blocked"));
+    c.observe(success("unrelated"));
     assert.equal(f.errors.length, 1);
     assert.equal((f.errors[0] as NodeJS.ErrnoException).code, "ELOCKED");
     assert.equal(readFileSync(f.journal, "utf8"), before);

@@ -72,10 +72,9 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
       if (trigger === outcomeRecoveryScenario) return recoveryFresh(ctx, id, branch);
       return trigger && isOwnerReviewScenario(trigger) ? ownerReviewFresh(ctx, id, trigger, branch) : stallFresh(ctx, id) || handoffFresh(ctx, id, branch);
     },
-    settingsChanged(ctx) {
-      const revision = scenarioRevision(stall, ctx.sessionManager.getSessionId());
-      if (revision === observedSettingsRevision) return;
-      armDeadline(ctx);
+    settingsChanged(ctx, setting) {
+      if (setting?.revision === observedSettingsRevision) return;
+      armDeadline(ctx, setting);
     },
     async requested(ctx, rows) {
       for (const row of rows) await runStall(ctx, row);
@@ -562,10 +561,9 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     }
   }
 
-  function armDeadline(ctx: ExtensionContext) {
+  function armDeadline(ctx: ExtensionContext, setting: ReturnType<typeof observationSettings>) {
     clearTimeout(deadlineTimer);
     const sessionId = ctx.sessionManager.getSessionId();
-    const setting = observationSettings(sessionId);
     observedSettingsRevision = setting?.revision;
     const branch = ctx.sessionManager.getLeafId();
     if (!turnActive || !setting?.gate.conditions.includes("no-progress") || !branch) return;
@@ -598,7 +596,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
         if (previous && previous !== next) {
           supersede();
           clearStall(ctx);
-          armDeadline(ctx);
+          armDeadline(ctx, setting);
           void observe(ctx, { trigger: "commit-change", identity: [ctx.sessionManager.getLeafId(), previous, next],
             evidence: `Workspace HEAD changed from ${previous} to ${next}.`, timing: "Observed at an owner turn boundary.",
             ruleSkip: "A commit change is recorded as workspace progress." }, setting);
@@ -613,7 +611,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   pi.on("agent_start", async (_event, ctx) => {
     turnActive = true;
     await observeHead(ctx);
-    armDeadline(ctx);
+    armDeadline(ctx, observationSettings(ctx.sessionManager.getSessionId()));
   });
   pi.on("agent_settled", async (_event, ctx) => {
     stopTurn();
@@ -681,15 +679,15 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
   });
   pi.on("tool_result", (event, ctx) => {
     if (event.toolName.startsWith("supervisor_")) return;
+    const setting = observationSettings(ctx.sessionManager.getSessionId());
     if (event.toolName === "update_todo" && !event.isError) {
       supersede();
       clearStall(ctx);
       reset();
-      armDeadline(ctx);
+      armDeadline(ctx, setting);
       recordProgress(ctx);
       if (event.input.todo || event.input.goal || event.input.outcome) reviewPlan(ctx);
     }
-    const setting = observationSettings(ctx.sessionManager.getSessionId());
     if (readSettingsRevision !== setting?.revision) {
       readSettingsRevision = setting?.revision;
       repeats.reset();
@@ -726,7 +724,7 @@ export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervis
     if (!event.isError && ["edit", "write"].includes(event.toolName)) {
       supersede();
       clearStall(ctx);
-      armDeadline(ctx);
+      armDeadline(ctx, setting);
     }
     if (!event.isError && (gateTool === event.toolName || activeMarker?.tool === event.toolName)) {
       supersede();

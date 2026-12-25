@@ -7,7 +7,7 @@
  * synchronous and transactional; a refusal throws `StoreError` with a typed code
  * and leaves no partial record.
  */
-import { expireWaits, overdueOperations } from "./expiry.mjs";
+import { expireWaits, overdueOperationPage, overdueOperations } from "./expiry.mjs";
 import { setUpgradeFence } from "./upgrade.mjs";
 import { ensureSharedCallbackClaims, parentRecoveryRevision, setParentCallbackPending, listPendingParentCallbacks, listRecentBackgroundTerminals, seedPendingParentCallbacks, claimSharedParentCallbacks, receiptSharedParentCallback } from './background-parent-callbacks.mjs';
 import { BackgroundRequests, ensureBackgroundRequestIndex } from "./background-requests.mjs";
@@ -57,7 +57,8 @@ function sharedBackgroundStartupStamp(ctx) {
 }
 function sharedBackgroundStartupCurrent(ctx) {
     const recorded = getRow(ctx, `SELECT value FROM schema_meta WHERE key=?
-        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_callback_claims')`, SHARED_BACKGROUND_STARTUP)?.value;
+        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_callback_claims')
+        AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='operations_local_expiry')`, SHARED_BACKGROUND_STARTUP)?.value;
     return typeof recorded === "string" && recorded === sharedBackgroundStartupStamp(ctx);
 }
 export function openStore(options) {
@@ -203,6 +204,7 @@ export function openStore(options) {
         reserveBackgroundHistory(...args) { alive(); return reserveBackgroundHistory(ctx, ...args); },
         removeBackgroundHistory(...args) { alive(); return removeBackgroundHistory(ctx, ...args); },
         overdueOperations() { alive(); return overdueOperations(ctx); },
+        overdueOperationPage(options) { alive(); return overdueOperationPage(ctx, options); },
         expireWaits() { alive(); return expireWaits(ctx); },
         subagentLaunchJournal(instance) {
             if (options.sharedBackground || coordinationStatus().storageSchema !== SCHEMA_VERSION) {
@@ -345,6 +347,23 @@ export function openStore(options) {
         recordTerminalOutcome(input) {
             alive();
             return writeTerminalOutcome(ctx, input);
+        },
+        tryPublishExpiry(input) {
+            alive();
+            if (!ctx.transactionDepth)
+                throw new StoreError("validation", "Expiry publication requires an observation transaction.");
+            // Nested coordinator calls normally share the whole transaction.
+            // Preserve the outer lease check while isolating evidence, waits and
+            // outbox mutations belonging to a single rejected publication.
+            ctx.db.exec("SAVEPOINT expiry_item");
+            try {
+                writeTerminalOutcome(ctx, input);
+            }
+            catch (error) {
+                ctx.db.exec("ROLLBACK TO expiry_item; RELEASE expiry_item");
+                return { error };
+            }
+            ctx.db.exec("RELEASE expiry_item");
         },
         getOperation(operationId) {
             alive();

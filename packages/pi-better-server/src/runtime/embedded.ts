@@ -16,7 +16,7 @@ import type { RuntimeResultSupervision } from "./result-supervision.ts";
 import { runtimeTemporaryNames } from "./root.ts";
 import { isPrivateRuntimePath } from "./windows-native.ts";
 import { ensureWindowsDirectory } from "./windows-directory.ts";
-import { executionOwnerStatus, openSharedBackground, recoverSharedBackgroundReservations, sharedResultSupervisionPage, type ExecutionOwner, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
+import { executionOwnerStatus, openSharedBackground, peerScanningResults, recoverSharedBackgroundReservations, sharedResultSupervisionPage, type ExecutionOwner, type SharedBackground, type SharedBackgroundStage } from "./shared-background.ts";
 import { CatalogAdmission } from "./catalog-admission.ts";
 import { SUPERVISOR_RECIPIENT_COMMAND, SupervisorRecipientRuntime, type CurrentSupervisorReview, type SupervisorWake } from "./supervisor-recipient.ts";
 import { supervisorEventRuntime } from "./supervisor-events.ts";
@@ -106,7 +106,7 @@ async function openSharedEmbedded(agentDirectory: string, options: SharedEmbedde
     }
   }
   const instance = randomUUID();
-  const shared = openSharedBackground(agentDir, instance, options.onStage);
+  const shared = openSharedBackground(agentDir, instance, options.onStage, options.log);
   const deadline = performance.now() + 1000;
   const startupBusy = (error: unknown) => (error as NodeJS.ErrnoException).code === "store-busy" || /database is locked/.test(String(error));
   for (;;) {
@@ -266,8 +266,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     return { hostId: opened.hostId, epoch: opened.epoch, reason: opened.reason };
   } };
   let recoveryTimer: NodeJS.Timeout | undefined;
-  let resultRecoveryCursor = 0;
-  let idleChecks = 0;
+  let resultRecoveryCursor: number | string = 0;
   const backgroundRequests = shared && lease.store.backgroundRequests();
   function discoverSharedBackground() {
     return phase === "serving" && !stopping && !observationRequired && (!observationCoverage || !observation?.participates("background"));
@@ -276,21 +275,17 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     if (!shared || stopping || phase === "staged") return;
     const batch = observation?.run();
     try {
-      // Keep the one-second eligibility and recipient deadlines. While Background is
-      // quiescent only the full maintenance pass backs off. A failed pass retries
-      // immediately on the next tick. Subagent claims and receipts verify independently.
       const discover = discoverSharedBackground();
-      const idle = !supervision && !openingSupervision && !openedBackground && (!discover || !resultRecoveryCursor)
-        && !recoveryFailure && (!discover || !backgroundRequests.hasSharedRecoveryWork());
-      if (!idle || discover && idleChecks === 0) {
+      if (supervision || openingSupervision || openedBackground || recoveryFailure) {
         shared.verify();
         if (phase === "serving" || supervision || openingSupervision) recoverBackground(shared, discover);
+      } else if (discover && (resultRecoveryCursor || backgroundRequests.hasSharedRecoveryWork())) {
+        recoverIdleBackground(shared);
       }
       if (phase === "retained" && retirable && canRetire()) {
         retirable();
         return;
       }
-      idleChecks = idle ? (idleChecks + 1) % 5 : 0;
       if (phase === "serving") {
         try { if (subagents && !observationRequired && !observation?.participates("subagents")) subagents.inspectShared(); }
         finally { subagents?.pollRecipient(); }
@@ -314,6 +309,20 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     if (batch) void batch.then(schedule, schedule);
     else schedule();
   };
+  function recoverIdleBackground(namespace: SharedBackground) {
+    // Mirror the legacy result-discovery hint. The page still checks it before
+    // scanning, and pending reservations have their own recovery path.
+    if (peerScanningResults(namespace, lease.store)) {
+      resultRecoveryCursor = 0;
+      if (backgroundRequests.hasPending()) {
+        namespace.verify();
+        recoverSharedBackgroundReservations(backgroundRequests, ENTITY_BUDGET);
+      }
+      return;
+    }
+    namespace.verify();
+    recoverBackground(namespace, true);
+  }
   function recoverBackground(namespace: SharedBackground, discover: boolean) {
     if (supervision?.idle) {
       void supervision.close();

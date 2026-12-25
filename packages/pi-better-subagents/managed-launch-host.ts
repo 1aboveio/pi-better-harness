@@ -15,7 +15,7 @@ import extension from "./index.ts";
 import { bindRuntimeOutcomeStore } from "./assignment-outcomes.ts";
 import { catalogSnapshotFromWire } from "./catalog-store.ts";
 import { openLaunchJournal, launchDigest } from "./managed-launch-journal.mjs";
-import { baseDir, nextRunId, processStartToken, listMetas, notifyRunRemoved, writeMeta, listActiveMetasForParent, effectiveStatus, readMeta, readParkRecord, runDir, updateParkRecord, type RunMeta } from "./registry.ts";
+import { baseDir, nextRunId, processStartToken, listMetas, notifyRunRemoved, writeMeta, listActiveMetasForParent, effectiveStatus, readMeta, readParkRecord, runDir, updateParkRecord, isRunStorageBusy, type RunMeta } from "./registry.ts";
 import { recoverLaunchMetadata } from "./managed-launch-recovery.ts";
 import { assertSubagentHandoff } from "./managed-launch-ownership.ts";
 import { createOwnerCapacityGates } from "./capacity.mjs";
@@ -110,42 +110,71 @@ export class ManagedSubagentHost {
     }
     private observeHealth(reconcile: (ids: readonly string[]) => void) {
         this.healthClose?.();
-        let closed = false, scheduled = false;
+        let closed = false, scheduled = false, controlRetry = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const watchers: FSWatcher[] = [], dirty = new Set(this.known.keys()), signatures = new Map<string, string>();
-        const signature = (meta: any) => {
+        const retryAt = new Map<string, number>();
+        const signature = (meta: RunMeta) => {
             let log = "missing";
             try { const info = statSync(meta.logPath, { bigint: true }); log = `${info.ino}:${info.size}:${info.mtimeNs}`; } catch { /* No log yet. */ }
             return JSON.stringify(meta) + log;
         };
         const schedule = () => {
-            if (closed || scheduled) return;
+            if (closed || scheduled || controlRetry) return;
             scheduled = true;
             setImmediate(() => { scheduled = false; if (!closed) pass(); });
         };
         const hint = (id: string) => {
-            const meta = readMeta(id);
-            if (meta?.management?.root === this.root && meta.management.instance === this.instance && meta.management.epoch === this.epoch) {
-                if (signatures.get(id) === signature(meta)) return;
-                if (!this.writerProofs.has(id)) this.writerProofs.set(id, { verified: false, checkedAt: Date.now(), unknownSince: Date.now() });
-                this.known.set(id, meta); dirty.add(id); schedule();
-            }
+            if (closed || dirty.has(id) || retryAt.has(id)) return;
+            dirty.add(id);
+            schedule();
         };
         this.healthChanged = hint;
         const pass = () => {
             const now = Date.now();
-            for (const [id, due] of this.healthDue) if (due <= now) dirty.add(id);
-            const ids = [...dirty].slice(0, 32);
-            ids.forEach(id => dirty.delete(id));
-            if (ids.length) {
+            if (timer) clearTimeout(timer);
+            for (const [id, due] of this.healthDue) if (due <= now && !retryAt.has(id)) dirty.add(id);
+            for (const [id, due] of retryAt) if (due <= now) dirty.add(id);
+            const batch = [...dirty].slice(0, 32);
+            if (batch.length) {
                 const release = this.enterControl?.();
                 if (this.enterControl && !release) {
-                    ids.forEach(id => dirty.add(id));
-                    timer = setTimeout(schedule, 1000); timer.unref(); return;
+                    controlRetry = true;
+                    timer = setTimeout(() => { controlRetry = false; schedule(); }, 1000);
+                    timer.unref();
+                    return;
                 }
-                this.lifecycleMetrics.passes++; this.lifecycleMetrics.entities += ids.length;
-                for (const id of ids) this.lifecycleMetrics.deadlineLatenessMs = Math.max(this.lifecycleMetrics.deadlineLatenessMs, now - (this.healthDue.get(id) ?? now));
-                try { reconcile(ids); } finally { release?.(); }
+                const ids: string[] = [];
+                try {
+                    for (const id of batch) {
+                        dirty.delete(id);
+                        const retry = retryAt.delete(id);
+                        const meta = readMeta(id);
+                        if (meta?.management?.root !== this.root || meta.management.instance !== this.instance || meta.management.epoch !== this.epoch) {
+                            this.known.delete(id);
+                            this.writerProofs.delete(id);
+                            this.healthDue.delete(id);
+                            signatures.delete(id);
+                            continue;
+                        }
+                        if (!retry && (this.healthDue.get(id) ?? Infinity) > now && signatures.get(id) === signature(meta)) continue;
+                        if (!this.writerProofs.has(id)) this.writerProofs.set(id, { verified: false, checkedAt: now, unknownSince: now });
+                        this.known.set(id, meta);
+                        ids.push(id);
+                    }
+                    if (ids.length) {
+                        this.lifecycleMetrics.passes++;
+                        this.lifecycleMetrics.entities += ids.length;
+                        for (const id of ids) {
+                            this.lifecycleMetrics.deadlineLatenessMs = Math.max(this.lifecycleMetrics.deadlineLatenessMs, now - (this.healthDue.get(id) ?? now));
+                        }
+                        reconcile(ids);
+                    }
+                } catch (error) {
+                    if (!isRunStorageBusy(error)) throw error;
+                    for (const id of ids) retryAt.set(id, Date.now() + 1000);
+                    ids.length = 0;
+                } finally { release?.(); }
                 for (const id of ids) {
                     const meta = readMeta(id);
                     if (meta) this.known.set(id, meta); else this.known.delete(id);
@@ -169,9 +198,10 @@ export class ManagedSubagentHost {
                 }
             }
             if (dirty.size) schedule();
-            if (timer) clearTimeout(timer);
-            if (this.healthDue.size) {
-                const next = [...this.healthDue.values()].reduce((a, b) => Math.min(a, b), Infinity);
+            let next = Infinity;
+            for (const [id, due] of this.healthDue) if (!retryAt.has(id)) next = Math.min(next, due);
+            for (const due of retryAt.values()) next = Math.min(next, due);
+            if (next < Infinity) {
                 timer = setTimeout(schedule, Math.max(1, next - Date.now())); timer.unref();
             }
         };

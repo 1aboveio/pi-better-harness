@@ -32,7 +32,7 @@ export interface ResultSupervision {
 
 const activePages = new WeakMap<StoreContext, StatementLike>();
 
-export function activeResultSupervisionPage(ctx: StoreContext, limit: number, after = 0) {
+export function activeResultSupervisionPage(ctx: StoreContext, limit: number, after: number | string = 0) {
     // Page the running index before looking up grants. Rows without grants still
     // advance the cursor, so pending admissions cannot starve later recovery.
     const pageSize = Math.min(128, requireCounter("limit", limit));
@@ -40,15 +40,20 @@ export function activeResultSupervisionPage(ctx: StoreContext, limit: number, af
     if (!statement) {
         statement = ctx.db.prepare(`WITH page AS MATERIALIZED (
             SELECT rowid, operation_id, task_id FROM operations INDEXED BY operations_phase
-            WHERE phase = 'running' AND rowid > ? ORDER BY rowid LIMIT ?
-        ) SELECT p.rowid, p.task_id, s.value FROM page p
+            WHERE phase = 'running' AND rowid > CAST(? AS INTEGER) ORDER BY rowid LIMIT ?
+        ) SELECT CAST(p.rowid AS TEXT) AS cursor_id, p.task_id, s.value FROM page p
           LEFT JOIN coordinator_state s ON s.key = ? || p.operation_id ORDER BY p.rowid`);
         activePages.set(ctx, statement);
     }
-    const rows = statement.all(requireCounter("after", after), pageSize, PREFIX);
+    // SQLite rowids can exceed Number.MAX_SAFE_INTEGER. Return those cursors
+    // as decimal text, keeping numeric cursors and the zero sentinel unchanged.
+    const cursor = typeof after === "string" && /^[1-9]\d{0,18}$/.test(after) && BigInt(after) <= 9223372036854775807n
+        ? after : requireCounter("after", after);
+    const rows = statement.all(cursor, pageSize, PREFIX);
+    const last = rows.length === pageSize ? String(rows.at(-1)?.cursor_id ?? 0) : "0";
     return {
         grants: rows.flatMap(row => row.value === null ? [] : [{ taskId: String(row.task_id), grant: JSON.parse(String(row.value)) as ResultSupervision }]),
-        next: rows.length === pageSize ? Number(rows.at(-1)?.rowid ?? 0) : 0,
+        next: Number.isSafeInteger(Number(last)) ? Number(last) : last,
     };
 }
 

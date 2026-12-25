@@ -101,6 +101,8 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
     const HANDOFF_LOST_GRACE_MS = 5_000;
     let scheduledWorkSuspended = false;
     const REMOTE_SESSION_POLL_MS = 100;
+    const REMOTE_SESSION_IDLE_MAX_MS = 1_000;
+    const REMOTE_SESSION_HEARTBEAT_MS = 10_000;
     const BLIND_OPERATION = "watch-blind";
     const firstCheckWaiters = new Map();
     async function awaitFirstWatchCheck(id, timeoutMs = FIRST_WATCH_CHECK_WAIT_MS, signal) {
@@ -470,7 +472,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         if (scheduledWorkSuspended)
             return;
         const dueAt = Date.now() + delayMs;
-        const timer = setTimeout(() => void sourceWork("remote-poll", id, () => scheduledWorkSuspended ? undefined : pollRemoteSession(pi, id, getActiveSession), dueAt), delayMs);
+        const timer = setTimeout(() => void sourceWork("remote-poll", id, () => scheduledWorkSuspended ? undefined : pollRemoteSession(pi, id, getActiveSession, delayMs), dueAt), delayMs);
         timer.unref();
         remoteSessionTimers.set(id, timer);
     }
@@ -489,7 +491,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
         delete binding.pendingLogStart;
         checkpointSshMeta(meta);
     }
-    async function pollRemoteSession(pi, id, getActiveSession) {
+    async function pollRemoteSession(pi, id, getActiveSession, previousDelayMs = 0) {
         if (activePolls.has(id))
             return;
         activePolls.add(id);
@@ -517,6 +519,16 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             const latest = readMeta(id);
             if (!latest || latest.status !== "running")
                 return;
+            if (poll.status === "running" && !poll.output && !poll.moreOutput &&
+                poll.logSize === latest.remote?.logOffset && !latest.stopRequestedAt && !latest.remote?.managed?.pendingStop) {
+                if (latest.lastCheckedAt === undefined || poll.commandResult.endedAt - latest.lastCheckedAt >= REMOTE_SESSION_HEARTBEAT_MS) {
+                    latest.lastCheckedAt = poll.commandResult.endedAt;
+                    writeMeta(latest);
+                }
+                const nextDelay = Math.min(REMOTE_SESSION_IDLE_MAX_MS, Math.max(REMOTE_SESSION_POLL_MS, previousDelayMs * 2));
+                scheduleRemoteSessionPoll(pi, id, nextDelay, getActiveSession);
+                return;
+            }
             if (latest.remote?.managed && poll.output) {
                 latest.remote.managed.pendingLogStart = statSync(latest.logPath).size;
                 checkpointSshMeta(latest);
@@ -549,7 +561,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             }
             if (poll.status === "running") {
                 writeMeta(latest);
-                scheduleRemoteSessionPoll(pi, id, REMOTE_SESSION_POLL_MS, getActiveSession);
+                scheduleRemoteSessionPoll(pi, id, poll.moreOutput ? 0 : REMOTE_SESSION_POLL_MS, getActiveSession);
                 return;
             }
             if (poll.status === "missing") {

@@ -49,6 +49,7 @@
     "test:live-ssh": "PI_LIVE_SSH_REQUIRED=1 node --import tsx --import ./scripts/isolate-registry.mjs --test --test-name-pattern \"live SSH\" scripts/reload-ssh-durability.e2e.test.mjs",
     "test:golden:navigator": "PI_NAVIGATOR_REQUIRE_TMUX=1 node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/navigator-detail.tui.e2e.test.mjs",
     "test:performance": "node --import tsx scripts/performance/assignment-projection-stress.mjs",
+    "test:runtime-io": "node --import tsx --import ./scripts/isolate-registry.mjs --test --test-concurrency=1 packages/pi-better-server/test/runtime-embedded-background-observation.test.ts packages/pi-better-server/test/runtime-embedded-observation-io.test.ts packages/pi-better-server/test/runtime-expiry-budget.test.ts packages/operation-coordinator/tests/background-parent-callbacks.test.ts packages/callback-batcher/index.test.ts packages/sandbox-diagnostics/index.test.ts",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test:root": "node --import tsx scripts/run-root-tests.mjs",
     "test": "npm run test:root && npm run test --workspaces --if-present",

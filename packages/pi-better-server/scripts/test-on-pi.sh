@@ -102,4 +102,6 @@ if [ "${#tests[@]}" -eq 0 ]; then tests=(test/*.test.ts); fi
 if [ -n "${TEST_SHARD:-}" ]; then
   tests=("--test-shard=$TEST_SHARD" "${tests[@]}")
 fi
-PI_RUNTIME_PACK_WORKSPACE="$ROOT_DIR" node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 "${tests[@]}"
+concurrency=4
+if [[ ${TEST_PARTITION:-} == standalone ]]; then concurrency=1; fi
+PI_RUNTIME_PACK_WORKSPACE="$ROOT_DIR" node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency="$concurrency" "${tests[@]}"

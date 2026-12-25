@@ -2,6 +2,7 @@
 import {
   chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync,
   readFileSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync,
+  type BigIntStats, type Stats,
 } from "node:fs";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
@@ -150,9 +151,13 @@ export function setDiagnosticsEnabled(enabled: boolean, seams: DiagnosticsSeams 
 function stat(path: string) {
   try { return lstatSync(path); } catch (error) { if (missing(error)) return undefined; throw error; }
 }
-function safeFile(path: string): void {
+function unsafeFile(s: Stats | undefined): boolean {
+  return !!s && (!s.isFile() || s.nlink !== 1);
+}
+function safeFile(path: string): Stats | undefined {
   const s = stat(path);
-  if (s && (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1)) throw new UnsafeStorage();
+  if (unsafeFile(s)) throw new UnsafeStorage();
+  return s;
 }
 function directory(seams: DiagnosticsSeams, create: boolean): string | undefined {
   let root = (seams.agentDir ?? getAgentDir)();
@@ -218,14 +223,14 @@ function locked<T>(dir: string, action: () => T): T {
 }
 function installationKey(dir: string, create: boolean): Buffer {
   const path = join(dir, "installation.key");
-  safeFile(path);
-  if (!stat(path)) {
+  const existing = safeFile(path);
+  if (!existing) {
     if (!create || stat(join(dir, "events.jsonl"))) throw new Error("Missing diagnostics installation key.");
     atomic(path, `${randomBytes(32).toString("hex")}\n`);
   }
   const raw = readSafe(path, 65);
   if (!/^[a-f0-9]{64}\n$/.test(raw)) throw new Error("Invalid diagnostics installation key.");
-  chmodSync(path, 0o600);
+  if (!existing || (existing.mode & 0o7777) !== 0o600) chmodSync(path, 0o600);
   return Buffer.from(raw.trim(), "hex");
 }
 function selectRecord(v: Record<string, unknown>): DiagnosticRecord | undefined {
@@ -251,8 +256,9 @@ function sameOperation(a: DiagnosticRecord, b: DiagnosticRecord): boolean {
 interface Journal { records: DiagnosticRecord[]; losses: DiagnosticLosses }
 function load(dir: string, key: Buffer): Journal & { needsRepair: boolean } {
   const path = join(dir, "events.jsonl");
-  if (!stat(path)) return { records: [], losses: emptyLosses(), needsRepair: false };
-  chmodSync(path, 0o600);
+  const existing = stat(path);
+  if (!existing) return { records: [], losses: emptyLosses(), needsRepair: false };
+  if ((existing.mode & 0o7777) !== 0o600) chmodSync(path, 0o600);
   const raw = readSafe(path, MAX_BYTES);
   const lines = raw.split("\n");
   if (lines.at(-1) === "") lines.pop();
@@ -322,6 +328,65 @@ function retain(journal: Journal, key: Buffer, now: number): boolean {
   while (Buffer.byteLength(encode(journal, key)) > MAX_BYTES && journal.records.length) remove(0, "bytes");
   return changed;
 }
+
+interface JournalVersion { journal: BigIntStats; key: BigIntStats }
+interface RecoverySnapshot {
+  dir: string;
+  version: JournalVersion;
+  key: Buffer;
+  oldest: number;
+  latest: Map<string, { timestamp: number; recovered: boolean }>;
+}
+// Background callers can create a collector per operation. Share just one bounded snapshot per module.
+let recoverySnapshot: RecoverySnapshot | undefined;
+
+function fileVersion(path: string): BigIntStats | undefined {
+  try {
+    const s = lstatSync(path, { bigint: true });
+    if (s.isFile() && s.nlink === 1n && s.ino !== 0n) return s;
+  } catch (error) { if (!missing(error)) throw error; }
+}
+function journalVersion(dir: string): JournalVersion | undefined {
+  const journal = fileVersion(join(dir, "events.jsonl"));
+  const key = fileVersion(join(dir, "installation.key"));
+  if (journal && key) return { journal, key };
+}
+function sameFileVersion(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.size === b.size &&
+    a.uid === b.uid && a.gid === b.gid &&
+    a.birthtimeNs === b.birthtimeNs && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+function sameJournalVersion(a: JournalVersion, b: JournalVersion | undefined): boolean {
+  return !!b && sameFileVersion(a.journal, b.journal) && sameFileVersion(a.key, b.key);
+}
+function recoveryKey(context: DiagnosticContext, tool: string, operationFingerprint: string): string {
+  return `${context}:${tool}:${operationFingerprint}`;
+}
+function rememberRecoveries(dir: string, version: JournalVersion, key: Buffer, journal: Journal, recovered: Set<string>): void {
+  const latest: RecoverySnapshot["latest"] = new Map();
+  let oldest = Infinity;
+  for (const record of journal.records) {
+    oldest = Math.min(oldest, record.timestamp);
+    if (record.outcome === "denied") {
+      latest.set(recoveryKey(record.context, record.tool, record.operationFingerprint), {
+        timestamp: record.timestamp, recovered: recovered.has(record.fingerprint),
+      });
+    }
+  }
+  recoverySnapshot = { dir, version, key, oldest, latest };
+}
+function canSkipSuccess(dir: string, context: DiagnosticContext, tool: string, operation: string, now: number): boolean {
+  const snapshot = recoverySnapshot;
+  if (snapshot?.dir !== dir || snapshot.oldest < now - MAX_AGE) return false;
+  const prior = snapshot.latest.get(recoveryKey(context, tool, digest(snapshot.key, "operation", operation)));
+  // A future-dated latest denial can mask an earlier eligible denial in the index.
+  if (prior && (prior.timestamp > now || !prior.recovered)) return false;
+  // Honor existing locks. A writer starting after this check either changes the
+  // observed version or overlaps a no-op that can be ordered before its commit.
+  return !stat(join(dir, "events.jsonl.lock")) && sameJournalVersion(snapshot.version, journalVersion(dir)) &&
+    !unsafeFile(stat(join(dir, "export.json")));
+}
+
 function issues(losses: DiagnosticLosses): DiagnosticIssue[] {
   const result: DiagnosticIssue[] = [];
   if (losses.age || losses.count || losses.bytes) result.push("retention-loss");
@@ -388,21 +453,26 @@ export class SandboxDiagnostics {
       // Unrelated successes must not initialize diagnostics storage or evaluate policy.
       const dir = directory(this.options, input.outcome === "denied");
       if (!dir) return;
-      if (input.outcome === "succeeded" && !stat(join(dir, "events.jsonl"))) return;
+      if (input.outcome === "succeeded" &&
+        (canSkipSuccess(dir, this.options.context, tool, operation, now) || !stat(join(dir, "events.jsonl")))) return;
       const repaired = locked(dir, () => {
+        const versionBeforeRead = input.outcome === "succeeded" ? journalVersion(dir) : undefined;
         const key = installationKey(dir, input.outcome === "denied");
         const journal = load(dir, key);
         const pruned = retain(journal, key, now);
-        const fingerprint = imported ? digest(key, "relay-event-identity", identity([imported.runIdentity, imported.value.idFingerprint])) :
-          digest(key, "event-identity", randomBytes(32).toString("hex"));
+        const importedFingerprint = imported &&
+          digest(key, "relay-event-identity", identity([imported.runIdentity, imported.value.idFingerprint]));
         // Signed record identities survive parent reloads and full log rescans.
-        const duplicate = imported && journal.records.some(r => r.fingerprint === fingerprint);
+        const duplicate = importedFingerprint !== undefined && journal.records.some(r => r.fingerprint === importedFingerprint);
         const operationFingerprint = digest(key, "operation", operation);
         const recovered = new Set(journal.records.flatMap(r => r.recoveryOf ? [r.recoveryOf] : []));
         const prior = [...journal.records].reverse().find(r => r.outcome === "denied" && r.context === this.options.context &&
           r.tool === tool && r.operationFingerprint === operationFingerprint && r.timestamp <= now);
         if (duplicate || (input.outcome === "succeeded" && (!prior || recovered.has(prior.fingerprint)))) {
           if (pruned || journal.needsRepair) atomic(join(dir, "events.jsonl"), encode(journal, key));
+          else if (versionBeforeRead && sameJournalVersion(versionBeforeRead, journalVersion(dir))) {
+            rememberRecoveries(dir, versionBeforeRead, key, journal, recovered);
+          }
           return journal.needsRepair;
         }
         const backend = imported?.value.backend ?? this.options.backend();
@@ -417,7 +487,7 @@ export class SandboxDiagnostics {
           outcome: input.outcome, context: this.options.context,
           operationFingerprint, policyFingerprint: imported ? digest(key, "relay-policy", identity([imported.runIdentity, imported.value.policyFingerprint])) :
             digest(key, "policy", identity(this.options.policy())),
-          fingerprint,
+          fingerprint: importedFingerprint ?? digest(key, "event-identity", randomBytes(32).toString("hex")),
         };
         if (prior && input.outcome === "succeeded") record.recoveryOf = prior.fingerprint;
         journal.records.push(record);
