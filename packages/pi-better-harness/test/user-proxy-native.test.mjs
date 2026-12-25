@@ -930,6 +930,12 @@ const automaticCases = [
     questions: [{ ...sortingQuestion, options: [{ label: "Merge sort (Recommended)", description: `Use merge sort to sort and group ${argument}` }, sortOptions[0]] }],
     decision: recommendation, expected: [{ ...keyset, answer: "Merge sort (Recommended)" }],
   })),
+  ...[["Merge sort", "Merge sort (Recommended)", "Use merge sort to sort and group pages[0]."],
+    ["**Merge-sort**", "Merge-sort (推荐)", "Preserve the order of ties."]].map(([header, label, description]) => ({
+    name: `a sorting topic named ${JSON.stringify(header)}`, instruction: sortingIntent,
+    questions: [{ ...sortingQuestion, header, options: [{ label, description }, sortOptions[0]] }],
+    decision: recommendation, expected: [{ ...keyset, answer: label }],
+  })),
   { name: "the bare merge sort option label", instruction: sortingIntent,
     questions: [{ ...sortingQuestion, options: [{ label: "Merge sort", description: "Preserve the order of ties." }, sortOptions[0]] }],
     decision: decision("select_alternative", "Preserve the report order.", [select(0, 0)]),
@@ -974,6 +980,15 @@ for (const scenario of automaticCases) test(`Auto delivers ${scenario.name} thro
 const escalation = decision("escalate", "The user must confirm the report's paging preference.");
 const ambiguous = { ...question, options: [question.options[0], { ...question.options[1], label: "Offset (Recommended)" }] };
 const manualCases = [
+  ...[
+    ["a sorting topic written as a command", { ...sortingQuestion, header: "Merge sort now" }, sortOptions],
+    ["an ambiguous sorting topic without sorting context", { ...question, header: "Merge sort" }, question.options],
+    ["a sorting label with a command after its marker", sortingQuestion,
+      [{ label: "Merge sort (Recommended) into staging", description: "Preserve the order of ties." }, sortOptions[0]]],
+  ].map(([name, prompt, options]) => ({
+    name, reason: "Decision requires the user", expected: { ...offset, answer: options[1].label },
+    questions: [{ ...prompt, options }],
+  })),
   ...[
     ["a malformed sorting expression", sortingQuestion.question, { description: "Use merge sort to sort and group pages[0].2" }, "Decision requires the user"],
     ["a malformed sorting expression across fields", sortingQuestion.question, { description: "Use merge sort to sort and group `pages[0]", preview: "`" }, "Decision requires the user"],

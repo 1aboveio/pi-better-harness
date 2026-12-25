@@ -23,6 +23,10 @@ function text(value: unknown, max: number): value is string {
   return typeof value === "string" && !!value.trim() && value.length <= max && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(value);
 }
 
+const recommendationMarker = String.raw`\(\s*(?:recommended|推荐)\s*\)`;
+const recommendationSuffix = new RegExp(String.raw`(?:\s*${recommendationMarker})+$`, "iu");
+const leadingRecommendation = new RegExp(String.raw`^(?:${recommendationMarker}[^\S\r\n]*)+`, "iu");
+
 // The provider publishes the preview flag. Only the tool input has the preview itself.
 export function normalizeQuestions(input: unknown): Question[] {
   check(Array.isArray(input) && input.length >= 1 && input.length <= 4, "Unsupported question count");
@@ -37,7 +41,7 @@ export function normalizeQuestions(input: unknown): Question[] {
     });
     const labels = options.map(({ label }) => {
       const normalized = label.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
-      const key = normalized.replace(/(?:\s*\(\s*(?:recommended|推荐)\s*\))+$/u, "");
+      const key = normalized.replace(recommendationSuffix, "");
       check(key, "Unsupported option");
       return { key, recommended: key !== normalized };
     });
@@ -53,6 +57,8 @@ export function normalizeQuestions(input: unknown): Question[] {
 
 const mergeWord = /\bmerge\b/iu;
 const mergeSort = /(?<![\p{L}\p{N}_./@#-])merge(?:[^\S\r\n]+|-)sort(?![\p{L}\p{N}_./@#-])/giu;
+const sortName = new RegExp("^(`|\\*{1,2}|[\"'])?" + mergeSort.source + "\\1$", "iu");
+const sortingChoice = /\b(?:(?:which|what)\s+|(?:choose|pick|select)\s+(?:(?:a|an|the)\s+)?)(?:(?:local|stable|in-memory)\s+){0,2}sort(?:ing)?\s+(?:algorithms?|methods?|strateg(?:y|ies))\b/iu;
 const repositoryContext = /\b(?:git|gh|branch(?:es)?|commits?|pull[ -]+requests?|prs?|refs\/)\b/iu;
 const algorithmNoun = /\b(?:use|using|choose|compare|benchmark|evaluate|whether)\s+((?:[\p{L}-]+,?\s+){0,4})[`"'*(]*$/iu;
 const clauseWord = /\b(?:and|or|then|to|for|before|after|once|if|when|now|please|run|execute|command|can|could|may|might|must|shall|should|will|would)\b/iu;
@@ -160,22 +166,19 @@ function mergeCommandTail(tail: string, content: string, tailStart: number): boo
   return !next || clauseWord.test(next);
 }
 
-function operationalMerge(content: string, optionLabel: boolean): boolean {
+function operationalMerge(content: string): boolean {
   if (!mergeWord.test(content)) return false;
 
-  // Keep the guard on bare merge verbs. Only discount an individual sort
-  // name when it is a recommendation label or has a local algorithm cue.
+  // In prose, a local algorithm cue must disambiguate each occurrence.
   const remaining = content.replace(mergeSort, (phrase: string, offset: number) => {
     const before = content.slice(Math.max(0, offset - 64), offset);
     const afterStart = offset + phrase.length;
     const after = content.slice(afterStart, afterStart + 64);
-    const tail = after.replace(/^(?:[`"'*),]|[^\S\r\n])*/u, "");
+    const tail = after.replace(/^(?:[`"'*),]|[^\S\r\n])*/u, "").replace(leadingRecommendation, "");
     if (mergeCommandTail(tail, content, afterStart + after.length - tail.length)) return phrase;
-    const recommendation = /^\s*\(\s*(?:recommended|推荐)\s*\)/iu.test(after);
-    const label = offset === before.length && !before.trim() && (recommendation || optionLabel && !after.trim());
     const noun = algorithmNoun.exec(before);
     const algorithm = noun && !clauseWord.test(noun[1]) || /^(?:algorithm|implementation)\b/iu.test(tail);
-    return label || algorithm ? "sort" : phrase;
+    return algorithm ? "sort" : phrase;
   });
   return mergeWord.test(remaining);
 }
@@ -190,16 +193,30 @@ function mandatoryRestriction(content: string): boolean {
     mergeWord.test(content) && repositoryContext.test(content);
 }
 
-export function reserved(value: string, optionLabel = false): boolean {
-  const content = authorityText(value);
-  return mandatoryRestriction(content) || operationalMerge(content, optionLabel);
+function reservedText(content: string, name?: string): boolean {
+  return mandatoryRestriction(content) || (name === undefined || !sortName.test(name)) && operationalMerge(content);
+}
+
+export function reserved(value: string): boolean {
+  return reservedText(authorityText(value));
 }
 
 export function reservedQuestion(questions: Question[], serialized: string): boolean {
   // Keep whole-question restrictions. Parse syntax only within actual fields.
-  return mandatoryRestriction(authorityText(serialized)) || questions.some(({ header, question, options }) =>
-    reserved(header) || reserved(question) || options.some(({ label, description, preview }) =>
-      reserved(label, true) || reserved(description) || preview !== undefined && reserved(preview)));
+  return mandatoryRestriction(authorityText(serialized)) || questions.some(({ header, question, options }) => {
+    const prompt = authorityText(question);
+    if (reservedText(prompt)) return true;
+    // Only the decision asked by this prompt can disambiguate bare names.
+    const sorting = sortingChoice.test(prompt);
+    const reservedName = (value: string, optionLabel = false) => {
+      if (!sorting) return reserved(value);
+      const content = authorityText(value);
+      const name = content.trim();
+      return reservedText(content, optionLabel ? name.replace(recommendationSuffix, "") : name);
+    };
+    return reservedName(header) || options.some(({ label, description, preview }) =>
+      reservedName(label, true) || reserved(description) || preview !== undefined && reserved(preview));
+  });
 }
 
 export function decisionPrompt(questions: Question[], evidence: Record<string, string>, preferences: string) {

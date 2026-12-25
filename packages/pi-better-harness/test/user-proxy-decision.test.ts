@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { normalizeQuestions, reserved } from "../extensions/user-proxy/decision.ts";
+import { normalizeQuestions, reserved, reservedQuestion } from "../extensions/user-proxy/decision.ts";
 
 const normalize = (...labels: string[]) => normalizeQuestions([{
   header: "Pagination",
@@ -33,7 +33,6 @@ test("distinct option labels retain their original spelling and recommendation i
 
 test("local sorting terminology stays eligible", () => {
   for (const text of [
-    "Merge sort (Recommended)",
     "Use merge sort to order the local rows.",
     "Check whether merge sort preserves the order of tied rows.",
     "Benchmark the iterative merge-sort algorithm on local rows.",
@@ -73,6 +72,10 @@ test("local sorting terminology stays eligible", () => {
 
 test("merge sort terminology leaves operational and approval checks in force", () => {
   for (const text of [
+    "Merge sort",
+    "Merge sort (Recommended)",
+    "Merge sort (Recommended) into staging",
+    "Use merge sort (Recommended) into staging.",
     "Merge sort into main.",
     "Please merge sort now.",
     "Run git -C reports merge sort.",
@@ -128,4 +131,33 @@ test("merge sort terminology leaves operational and approval checks in force", (
     "Use merge sort to sort and group `rows[start:end]` after the reviewer approves it.",
     `Use merge sort to sort and group \`${"report.sections.current.".repeat(6)}rows[offset:end]`,
   ]) assert.equal(reserved(text), true, text);
+});
+
+test("sorting names are scoped to their question and structured name fields", () => {
+  const sorting = {
+    header: "Merge sort",
+    question: "Which sorting method fits the local report?",
+    options: [{ label: "Merge-sort", description: "Keep tied rows in input order." },
+      { label: "Insertion sort", description: "Optimize for small reports." }],
+  };
+  const guard = (...input: unknown[]) => {
+    const questions = normalizeQuestions(input);
+    return reservedQuestion(questions, JSON.stringify(questions));
+  };
+  assert.equal(guard(sorting), false);
+  const ambiguous = { ...sorting, question: "What should we do next?" };
+  const neutralOptions = [{ label: "Continue", description: "Continue with the current work." }, sorting.options[1]];
+  assert.equal(guard({ ...sorting, question: "Which step follows the sorting method selection?" }), true);
+  assert.equal(guard({ ...sorting, question: "The report can use merge sort. What should we do next?" }), true);
+  assert.equal(guard(sorting, { ...ambiguous, options: neutralOptions }), true);
+  assert.equal(guard({ ...ambiguous, header: "Next", options: [
+    { ...sorting.options[0], label: "Merge sort (Recommended)" }, sorting.options[1],
+  ] }), true);
+  for (const option of [{ description: "Merge sort (Recommended)" }, { preview: "Merge sort (Recommended)" },
+    { description: "Merge sort with staging." }, { description: "Run git merge sort." }]) {
+    assert.equal(guard({ ...sorting, options: [{ ...sorting.options[0], ...option }, sorting.options[1]] }), true, JSON.stringify(option));
+  }
+  assert.equal(guard(sorting, { ...ambiguous, header: "Work", options: [
+    { ...neutralOptions[0], description: "On the current branch." }, neutralOptions[1],
+  ] }), true);
 });
