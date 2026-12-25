@@ -12,7 +12,7 @@ Type in Search. Enter or Tab moves to the rows. Use the arrows to move and Space
 
 Each submission puts only the row ID and checked field IDs in the tool result. The user supplies the next question and decides whether to request a query or export. Esc preserves the draft and previous submissions. Print, JSON and RPC return a bounded text preview and let the assistant finish its response. The [optional in-process handoff](PROTOCOL.md) serves compatible local Conversation presenters.
 
-With pi-better-harness 0.86.0 or later installed in the same Pi, opt into the [local web console](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#local-conversation-selection) and use **Choose here** in Conversation to take over the pending selection. Pi remains the selection owner. Press **R** in Pi to reclaim it or **Esc** to cancel it. Plain Pi continues to provide the keyboard view without Harness.
+With pi-better-harness 0.85.3 or later installed in the same Pi, opt into the [local web console](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#local-conversation-selection) and use **Choose here** in Conversation to take over the pending selection. Pi remains the selection owner. Press **R** in Pi to reclaim it or **Esc** to cancel it. Plain Pi continues to provide the keyboard view without Harness.
 
 ## Data and permissions
 

@@ -214,6 +214,10 @@ test("outcome updates persist once and preserve request prefixes across tool cal
   assert.ok(first?.message, "the first outcome must be published as a persistent message");
   assert.match(first.message.content, /Deliver the integration/);
   assert.match(first.message.content, /Both services work together/);
+  assert.match(first.message.content, /\[in_progress\] Build API.*\bapi\b/);
+  assert.match(first.message.content, /\[pending\] Build worker.*\bworker\b/);
+  assert.match(first.message.content, /\[pending\] Integrate.*api, worker/);
+  assert.match(first.message.content, /update_todo/);
   assert.doesNotMatch(first.message.content, /Todo focus|Choose work|Report unrelated/);
   let messages: any[] = entries.filter(entry => entry.type === "custom_message");
   for (let i = 0; i < 3; i++) {
@@ -230,7 +234,11 @@ test("outcome updates persist once and preserve request prefixes across tool cal
     { id: "worker", step: "Build worker", status: "in_progress" },
     { id: "join", step: "Integrate", status: "pending", dependsOn: ["api", "worker"] },
   ] }, undefined, undefined, ctx);
-  assert.equal(await start(), undefined, "Todo focus changes must not add another outcome message");
+  const progress = await start();
+  assert.ok(progress?.message);
+  assert.match(progress.message.content, /\[completed\] Build API/);
+  assert.match(progress.message.content, /\[in_progress\] Build worker/);
+  assert.doesNotMatch(progress.message.content, /Deliver the integration/, "progress must not repeat the Goal");
   await handlers.get("session_shutdown")!({}, ctx);
   handlers.clear();
   extension(pi);
@@ -240,6 +248,7 @@ test("outcome updates persist once and preserve request prefixes across tool cal
   await tools.get("update_todo")!.execute("done", { outcome: { objective: "Deliver the integration", status: "complete" } }, undefined, undefined, ctx);
   const completed = await start();
   assert.match(completed!.message!.content, /Goal \(complete\)/);
+  assert.doesNotMatch(completed!.message!.content, /Build worker/);
   assert.equal(await start(), undefined);
   entries.splice(0, entries.length, ...branch);
   await handlers.get("session_tree")!({}, ctx);

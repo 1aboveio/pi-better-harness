@@ -10,9 +10,9 @@ All notable changes to this project are documented in this file. The format is b
 
 - Use `/skill:gen-ui` in Pi to browse and compare an authorized MCP result. Search, inspect details and select a row and fields for the next question without reading the source again.
 
-## [pi-better-harness@0.86.0] - 2026-12-25
+## [pi-better-harness@0.85.3] - 2026-12-25
 
-- With `pi-better-ui` installed, choose **Choose here** in a local Conversation to continue a terminal selection in the browser. Press **R** in Pi to take it back or **Esc** to cancel. Both editors keep their drafts.
+- Restore unfinished Todo steps at the next prompt after compaction. Progress updates keep dependency IDs and avoid repeating an unchanged Goal. Workflow-owned plans keep their own reminders.
 
 ## [pi-better-harness@0.85.2] - 2026-12-25
 
