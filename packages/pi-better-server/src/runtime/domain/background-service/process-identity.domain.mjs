@@ -42,15 +42,15 @@ export function readLinuxStartToken(pid) {
     if (process.platform !== "linux")
         return undefined;
     const ticks = readAdmissionStartToken(pid);
-    if (!ticks)
-        return undefined;
-    try {
-        linuxBootId ??= readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
-        return linuxBootId && `${linuxBootId}:${ticks}`;
+    if (!linuxBootId) {
+        try {
+            const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+            if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))
+                linuxBootId = id;
+        }
+        catch { }
     }
-    catch {
-        return undefined;
-    }
+    return `${linuxBootId ?? "?"}:${ticks ?? "?"}`;
 }
 function remember(pid, token, now) {
     if (tokenMemo.size >= TOKEN_MEMO_MAX_ENTRIES) {

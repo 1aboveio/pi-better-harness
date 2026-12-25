@@ -44,9 +44,9 @@ evidence into a different outcome.
   records say `"environment": "inherited"`.
 - **No relaunch of ambiguous execution.** A launch without a claim is reported (`starting`, then
   `lost`), never retried. A runner that disappears without a terminal record is `lost`.
-  On Linux, new claims record the boot ID and process start ticks when `/proc` is available.
-  Clock corrections cannot change this identity. If a later read fails, the supervisor keeps
-  the task pending until it can verify a mismatch, confirm exit, or read a terminal result.
+  On Linux, new claims record the boot ID and process start ticks, with `?` for each unreadable
+  value. Clock corrections cannot change this identity. Partial evidence cannot authorize handoff.
+  The supervisor keeps the task pending until it can verify a mismatch, confirm exit, or read a terminal result.
   Older claims continue to use their recorded `ps` start time.
 - **Identity gates every signal.** The caller signals a process only when the recorded start token
   verifies against the live pid. `created but no token` means `unknown`, and an unknown identity is

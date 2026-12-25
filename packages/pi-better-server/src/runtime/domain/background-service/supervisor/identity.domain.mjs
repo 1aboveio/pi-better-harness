@@ -35,8 +35,16 @@ export function verifyRunnerIdentity(claim) {
     if (!claim.linuxStartToken)
         return verifyProcessIdentity(claim.pid, claim.pidStartTime);
     const current = readLinuxStartToken(claim.pid);
-    if (current !== undefined)
-        return current === claim.linuxStartToken ? "verified" : "mismatched";
+    if (current !== undefined) {
+        const [boot, ticks] = claim.linuxStartToken.split(":");
+        const [liveBoot, liveTicks] = current.split(":");
+        if (boot !== "?" && liveBoot !== "?" && boot !== liveBoot)
+            return "mismatched";
+        if (ticks !== "?" && liveTicks !== "?" && ticks !== liveTicks)
+            return "mismatched";
+        if (liveTicks !== "?")
+            return current === claim.linuxStartToken && boot !== "?" ? "verified" : "unknown";
+    }
     try {
         process.kill(claim.pid, 0);
     }

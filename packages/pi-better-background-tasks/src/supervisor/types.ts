@@ -139,7 +139,7 @@ export interface SupervisorClaimRecord {
   /** Runner process identity. */
   pid: number;
   pidStartTime?: string;
-  /** Boot ID and /proc start ticks. Keep pidStartTime for older readers. */
+  /** Linux boot ID and start ticks, each `?` if unavailable. Older readers use pidStartTime. */
   linuxStartToken?: string;
   claimedAt: number;
 }

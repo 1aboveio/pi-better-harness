@@ -635,6 +635,40 @@ describe("lost execution evidence", () => {
     expect(await waitForTerminal(observer, taskId)).toMatchObject({ status: "succeeded", result: { attestedBy: "runner" } });
   }, 30_000);
 
+  it.each(["boot_id", "stat"])("does not fall back to the wall clock when %s is unavailable at claim time", (missing) => {
+    // Isolate the simulated Linux procfs in a child so it cannot affect other tasks.
+    const script = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      const read = fs.readFileSync;
+      let hidden = ${JSON.stringify(missing)};
+      let ticks = '12345';
+      fs.readFileSync = (path, ...args) => {
+        if (path === '/proc/sys/kernel/random/boot_id' || path === '/proc/' + process.pid + '/stat') {
+          if (hidden && path.endsWith(hidden)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+          if (path.endsWith('boot_id')) return '01234567-89ab-4cde-8012-3456789abcde';
+          return process.pid + ' (runner) S ' + '0 '.repeat(18) + ticks + ' 0';
+        }
+        return read(path, ...args);
+      };
+      syncBuiltinESMExports();
+      const { readLinuxStartToken } = await import(${JSON.stringify(new URL("./generated/process-identity.mjs", import.meta.url).href)});
+      const { runnerAlive, verifyRunnerIdentity } = await import(${JSON.stringify(new URL("./generated/identity.mjs", import.meta.url).href)});
+      const pid = process.pid;
+      const claim = JSON.parse(JSON.stringify({ pid, linuxStartToken: readLinuxStartToken(pid), pidStartTime: 'Thu Dec 10 13:38:18 2026' }));
+      const alive = () => runnerAlive(claim, () => 'Thu Dec 10 13:38:22 2026');
+      const during = alive();
+      hidden = undefined;
+      const recovered = alive();
+      const proof = verifyRunnerIdentity(claim);
+      ticks = '12346';
+      console.log(JSON.stringify({ during, recovered, proof, afterReuse: alive() }));
+    `;
+    const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+    expect(JSON.parse(output)).toEqual({ during: true, recovered: true, proof: "unknown", afterReuse: missing === "stat" });
+  });
+
   it.runIf(process.platform === "linux")("detects a reused runner pid even when ps still matches", async () => {
     const directory = supervisorDirectory("pid-reuse");
     const supervisor = createLocalSupervisor({ directory });

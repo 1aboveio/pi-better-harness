@@ -67,13 +67,14 @@ let linuxBootId: string | undefined;
 export function readLinuxStartToken(pid: number): string | undefined {
     if (process.platform !== "linux") return undefined;
     const ticks = readAdmissionStartToken(pid);
-    if (!ticks) return undefined;
-    try {
-        linuxBootId ??= readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
-        return linuxBootId && `${linuxBootId}:${ticks}`;
-    } catch {
-        return undefined;
+    if (!linuxBootId) {
+        try {
+            const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+            if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) linuxBootId = id;
+        } catch { /* Retry a denied or unavailable boot ID on the next observation. */ }
     }
+    // A new claim with incomplete evidence must never look like a legacy ps claim.
+    return `${linuxBootId ?? "?"}:${ticks ?? "?"}`;
 }
 
 function remember(pid: number, token: string | undefined, now: number): void {

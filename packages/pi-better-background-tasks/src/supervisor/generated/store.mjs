@@ -471,7 +471,7 @@ function claimRecordProblem(taskId) {
         if (!Number.isInteger(value.pid) || value.pid <= 0)
             return "claim record runner pid is missing";
         if (value.linuxStartToken !== undefined && (typeof value.linuxStartToken !== "string" ||
-            !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:\d+$/.test(value.linuxStartToken))) {
+            !/^(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\?):(?:\d+|\?)$/.test(value.linuxStartToken))) {
             return "invalid Linux runner start token";
         }
         if (!isFiniteNumber(value.claimedAt))
