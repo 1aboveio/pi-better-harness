@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { matchesKey, Text } from "@earendil-works/pi-tui";
 import { check, decisionPrompt, Manual, normalizeQuestions, reserved, validateDecision, type Decision, type Question } from "./decision.ts";
-import { capture, ENTRY, sensitive } from "./evidence.ts";
+import { capture, ENTRY, respectReservation, sensitive } from "./evidence.ts";
 import { resolveProxy, type ResolvedProxy } from "./model.ts";
 import { readAutoMode, setAutoMode, type EffectiveAutoMode } from "./settings.ts";
 
@@ -109,6 +109,8 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
       ctx.mode === "tui" && !ctx.isIdle() && provider(pi) === p.provider &&
       isDeepStrictEqual(p.settings, settings) && event.toolName === TOOL && isDeepStrictEqual(normalizeQuestions(event.input.questions), p.questions),
     "Question, owner or settings changed");
+    check(!sensitive(settings.preferences), "Sensitive preferences");
+    respectReservation(settings.preferences);
     return capture(ctx, event.toolCallId, p.questions!);
   }
 
@@ -123,7 +125,6 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
     try {
       const snapshot = current(p);
       Object.assign(review, snapshot.identity, { authority: "Existing task scope only", evidenceRevision: snapshot.revision });
-      check(!sensitive(settings.preferences), "Sensitive preferences");
       const role = resolve(ctx);
       Object.assign(review, { model: role.model, thinking: role.thinking, roleRevision: role.revision });
       removeKey = ctx.ui.onTerminalInput?.(key => {

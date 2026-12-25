@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { getAgentDir, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { Lexer, type Token } from "marked";
 import { currentContinuationState, reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { supervisorSubject, supervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
@@ -28,15 +29,42 @@ function transcript(ctx: ExtensionContext) {
   return [file, dev, ino, size, mtimeNs].join(":");
 }
 
-function respectReservation(text: string) {
-  const normalized = text.normalize("NFKC").replace(/\s+/g, " ");
+export function respectReservation(text: string) {
+  const normalized = text.normalize("NFKC").replace(/[*_`]/g, "").replace(/\s+/g, " ");
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
+  // Personal ownership of a choice can be expressed as a subject, recipient
+  // or possessive. Preserve ordinary first-person delegation to Auto Mode.
+  for (const clause of normalized.split(/(?<=[.!?。！？;；])\s+/u)) {
+    const decision = /\b(?:choos\w*|choice|decid\w*|decisions?|determin\w*|pick\w*|select\w*|say|call)\b/i.test(clause);
+    if (!decision) continue;
+    const personal = /\b(?:me|my|mine|myself|i)\b/i.test(clause);
+    const ownership = /\b(?:mine|myself|to me|for me|let me|reserv\w*|retain\w*|keep\w*)\b/i.test(clause);
+    check(!personal || !ownership, "Decision requires the user");
+  }
+}
+
+function openingText(tokens: Token[]): string {
+  return tokens.map(token => {
+    if ((token.type === "em" || token.type === "strong") && "tokens" in token && token.tokens) return openingText(token.tokens);
+    return token.raw;
+  }).join("");
 }
 
 // Match the opening only. Markdown in the subject is payload, and a quote or
 // code block containing a transition does not begin with the transition itself.
 function startsSeparateTask(text: string) {
-  const instruction = text.trimStart();
+  let instruction = text.trimStart();
+  let heading = false;
+  if (/^(?:[ \t]*\r?\n)*(?: {4}| {0,3}\t)/.test(text)) return false;
+  if (/^[#*_]/.test(instruction) || /^[^\n]+\n[ \t]{0,3}(?:=+|-+)[ \t]*(?:\n|$)/.test(instruction)) {
+    check(instruction.length <= 12000, "Incomplete or oversized task instructions");
+    const block = Lexer.lex(text).find(token => token.type !== "space");
+    if (block?.type !== "heading" && block?.type !== "paragraph") return false;
+    heading = block.type === "heading";
+    instruction = (block.tokens ? openingText(block.tokens) : block.text).trimStart();
+  }
+  instruction = instruction.replace(/[^\S\r\n]+/gu, " ");
+  if (heading && /^(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)\s*$/i.test(instruction)) return true;
   // A close-then-switch instruction has a specific opening. Other preceding prose can introduce literal copy.
   const opening = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+(?=(?:please )?(?:start |begin |switch to |move to |work on ))/iu, "");
   return /^(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?=[ \t]*(?::|[.!?。！？](?:\s|$)|$)|[ \t]+(?:is[ \t]+)?to[ \t]+\S)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(opening);
@@ -57,9 +85,12 @@ function checkInstruction(text: string, earlierTask: boolean) {
   // sentences and compound instructions keep their reservation checks.
   for (const clause of text.split(/(?<=[.!?。！？;；])\s+/u)) {
     const local = /^\s*for (?:this|that) task only, (?:ask me|wait for me|check with me|confirm with me) before ([\p{L}\p{N} -]+)[.!]?\s*$/iu.exec(clause);
-    if (!local || /\b(?:and|or|but|then|also|for|unless|except|until|afterwards|next|always|subsequent|every|all)\b/i.test(local[1])) {
-      respectReservation(clause);
-    }
+    if (local && !/\b(?:and|or|but|then|also|for|unless|except|until|afterwards|next|always|subsequent|every|all)\b/i.test(local[1])) continue;
+    respectReservation(clause);
+    // Only discard plain deliverable instructions across a boundary. A
+    // directive whose duration or authority is unclear stays with the user.
+    const objective = /^\s*(?:add|build|continue with|create|fix|format|implement|update|write) ([\p{L}\p{N}_ -]+)[.!]?\s*$/iu.exec(clause);
+    check(objective && !/\b(?:i|me|my|mine|myself|we|us|our|ours|all|every|always|future|subsequent|next|forward|from|across|throughout|unless|until|while|but|that|if|only|choices?|decisions?|permissions?|approval|sign-off|rules?|policy)\b/i.test(objective[1]), "Decision requires the user");
   }
 }
 

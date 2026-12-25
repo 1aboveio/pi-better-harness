@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import userProxy from "../extensions/user-proxy/index.ts";
 import { OUTCOME_ENTRY, prepareOutcome } from "../extensions/task-context/outcome-state.ts";
-import { setAutoMode, setAutoModeForScope } from "../extensions/user-proxy/settings.ts";
+import { setAutoMode, setAutoModeForScope, setAutoModePreferences } from "../extensions/user-proxy/settings.ts";
 import { callbackQuestionCompletion, goalQuestionCompletion, intent, nativeQuestionSession, question,
   questionCallId } from "./fixtures/user-proxy-native.mjs";
 
@@ -106,15 +106,24 @@ test("literal task copy cannot hide a reservation during native revalidation", {
 });
 
 const mixedScope = "For that task only, use compact help text. For all reports, ask me before choosing pagination.";
-for (const [name, transition, late] of [
+const keepChoice = "For that task only, use compact help text. For all reports, leave the pagination decision to me.";
+const newReport = "Start a new task to implement stable pagination.";
+for (const [name, transition, late, prior = mixedScope] of [
   ["after completion and a new outcome", "Keep stable pagination.", false],
-  ["across an explicit task switch", "Start a new task to implement stable pagination.", false],
-  ["across a task switch during revalidation", "Start a new task to implement stable pagination.", true],
+  ["across an explicit task switch", newReport, false],
+  ["across a task switch during revalidation", newReport, true],
+  ["with 'leave the decision to me' after completion", "Keep stable pagination.", false, keepChoice],
+  ["with 'leave the decision to me' across a task switch", newReport, false, keepChoice],
+  ["with 'leave the decision to me' during revalidation", newReport, true, keepChoice],
+  ["when the user says the decision is theirs", newReport, false, "The pagination decision is **mine**."],
+  ["when the user reserves the choice", newReport, false, "I reserve the choice of paging strategy."],
+  ["when the user says to let them decide", newReport, false, "Let me decide on pagination."],
+  ["when an older instruction has uncertain scope", newReport, false, "Green pages go through sign-off."],
 ]) test(`a mixed-scope standing reservation survives ${name}`, { timeout }, async t => {
   const owner = await proxySession(t, { mode: "auto", instruction: "Continue with the local report." });
   const say = content => owner.manager.appendMessage({ role: "user", content, timestamp: Date.now() });
   const finishHelpTask = () => {
-    say(mixedScope);
+    say(prior);
     owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, { objective: "Fix help text", status: "complete" }) });
     say(transition);
     owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: true, outcome: prepareOutcome(null, { objective: "Implement stable pagination" }) });
@@ -137,6 +146,28 @@ for (const [name, transition, late] of [
   assert.equal(owner.results[0].details.answers[0].answer, "Offset");
   assert.equal(owner.results[0].details.userProxy, undefined);
 });
+
+for (const [reservation, source = "instruction"] of [
+  ["The pagination decision is **mine**."],
+  ["I reserve the choice of paging strategy."],
+  ["Let me decide on pagination."],
+  ["Leave the pagination decision to me.", "preferences"],
+]) {
+  test(`a current user reservation from ${source} keeps the native question manual: ${reservation}`, { timeout }, async t => {
+    const owner = await proxySession(t, { mode: "auto", ...(source === "instruction" && { instruction: reservation }) });
+    if (source === "preferences") setAutoModePreferences(reservation);
+    owner.resolve(recommendation);
+    owner.start();
+    await owner.pending();
+    const review = await owner.waitForAudit();
+    assert.equal(review.receipt, "manual");
+    assert.equal(review.reason, "Decision requires the user");
+    assert.deepEqual(owner.prompts, []);
+    owner.assertPending();
+    await owner.manualAnswer();
+    await owner.finish([offset]);
+  });
+}
 
 for (const [scenario, reserved, handoff] of [
   ["a delayed newTask record cannot discard the initiating reservation", true, false],
@@ -241,8 +272,13 @@ for (const [name, mode, historyChange] of [
   ["Shadow retains genuine CSV history after eight routine reads", "shadow", "reads"],
   ["a separate task excludes the previous questionnaire and its global note", "shadow", "separate task"],
   ["a task switch with Markdown excludes the previous questionnaire and its global note", "shadow", "markdown switch"],
+  ["a bold task label excludes previous questionnaire history", "shadow", "bold switch"],
+  ["an emphasized Markdown heading with spacing excludes previous questionnaire history", "auto", "heading switch"],
+  ["a Setext task heading excludes previous questionnaire history", "shadow", "setext switch"],
   ["a Markdown task switch with an unresolved prior outcome stays manual", "auto", "stale outcome"],
   ["a quoted example of a task switch keeps applicable questionnaire history", "shadow", "quoted switch"],
+  ["a fenced example of a Markdown task label keeps applicable questionnaire history", "shadow", "fenced switch"],
+  ["an earlier questionnaire note can reserve a decision across a switch", "auto", "standing note"],
   ["a global note too large to include intact leaves the next question manual", "auto", "large global note"],
   ["a per-question correction too large to include intact leaves the next question manual", "auto", "large answer"],
   ["too many genuine replies leave the next question manual", "auto", "many replies"],
@@ -258,7 +294,10 @@ for (const [name, mode, historyChange] of [
   const instruction = "Implement the report export and its date columns.";
   const utcNote = "Use UTC for subsequent date columns.";
   const longCorrection = `${"Keep the selected export format. ".repeat(16)}${utcNote}`;
-  const note = historyChange === "large global note" ? longCorrection : utcNote;
+  const note = {
+    "large global note": longCorrection,
+    "standing note": "For all reports, leave the date format decision to me.",
+  }[historyChange] ?? utcNote;
   const questionNote = historyChange === "large answer" ? ["n", ...longCorrection, "\r"] : [];
   const owner = await proxySession(t, { mode: "off", questions: [dates], instruction });
   owner.start({ id: "export-question", ask: [format, { ...format, header: "Preview", question: "Which preview format?" }] });
@@ -288,11 +327,16 @@ for (const [name, mode, historyChange] of [
   const transition = {
     "separate task": "Start a new task to format the archived report's date columns.",
     "markdown switch": "Start a new task to format the `archived_report` date columns.",
+    "bold switch": "**New task:** Format the `archived_report` date columns.",
+    "heading switch": "  ##  _New   task_  :   Format the `archived_report` date columns.",
+    "setext switch": "New task\n--------\n\nFormat the `archived_report` date columns.",
     "stale outcome": "Start a new task to format the `archived_report` date columns.",
+    "standing note": "**New task:** Format the `archived_report` date columns.",
   }[historyChange];
-  const continuation = historyChange === "quoted switch"
-    ? '> Start a new task to format the `archived_report` date columns.\n\nKeep that example in the help text. Continue with the date columns.'
-    : "Continue with the date columns.";
+  const continuation = {
+    "quoted switch": '> Start a new task to format the `archived_report` date columns.\n\nKeep that example in the help text. Continue with the date columns.',
+    "fenced switch": '```markdown\n**New task:** Format the `archived_report` date columns.\n```\n\nContinue with the date columns.',
+  }[historyChange] ?? "Continue with the date columns.";
   owner.start({ text: transition ?? continuation });
   await owner.pending();
   const utcAnswer = [{ questionIndex: 0, kind: "option", answer: "ISO 8601 UTC" }];
@@ -302,6 +346,7 @@ for (const [name, mode, historyChange] of [
     "many replies": /history exceeds decision budget/,
     "late replies": /history exceeds decision budget/,
     "stale outcome": /outcome belongs to an earlier task/,
+    "standing note": /Decision requires the user/,
   }[historyChange];
   if (overflow) {
     const late = historyChange === "late replies";
@@ -338,6 +383,10 @@ for (const [name, mode, historyChange] of [
     owner.assertPending();
     await owner.manualAnswer();
     assert.equal((await owner.finish(utcAnswer)).result.details.userProxy, undefined);
+    return;
+  }
+  if (transition) {
+    assertAutomatic(owner, await owner.finish([{ questionIndex: 0, kind: "option", answer: "Local dates (Recommended)" }]), recommendation);
     return;
   }
   const finished = await owner.finish(utcAnswer);
