@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-ui@0.1.1] - 2026-12-25
+
+- Publish `pi-better-ui` through GitHub Actions so npm can show which commit produced the package. The `/skill:gen-ui` behavior is unchanged.
+
 ## [pi-better-ui@0.1.0] - 2026-12-25
 
 - Use `/skill:gen-ui` in Pi to browse and compare an authorized MCP result. Search, inspect details and select a row and fields for the next question without reading the source again.
