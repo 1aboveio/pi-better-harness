@@ -461,6 +461,28 @@ for (const [name, mode, historyChange, fixture = {}] of [
   ].map(([label, note]) => [
     `a delegated choice can proceed when ${label}`, "auto", undefined, { note },
   ]),
+  ...[
+    ["a named standard", "my spreadsheet supports ISO 8601", false, "Check whether the spreadsheet supports ISO 8601, then choose the date format."],
+    ["a version and a mode", "our client supports v2.1-rc.3 in strict mode"],
+    ["inline code and a modifier", "our parser can read `date-time/utc+00:00` natively"],
+    ["a concrete value with a qualifier", "my converter accepts 2026-01-02T03:04:05+00:00, including fractional seconds"],
+    ["a named compatibility target", "our schema is compatible with RFC 3339 timestamps"],
+    ["a technical operand before a passive check", "ISO 8601 is supported by my spreadsheet"],
+    ["a named operand to a specific computational operation", "my timestamp adapter round-trips `YYYY-MM-DD`"],
+    ["a human subject checking a named operand", "the maintainer supports ISO 8601", true],
+    ["a human subject using a computational predicate", "my maintainer round-trips ISO 8601", true],
+    ["a second human condition", "my spreadsheet supports ISO 8601 and Morgan accepts it", true],
+    ["a nested human condition", "my spreadsheet supports ISO 8601 once Morgan accepts it", true],
+    ["a human condition separated by punctuation", "my spreadsheet supports ISO 8601, Morgan accepts it", true],
+    ["a human handoff after the named operand", "my spreadsheet accepts ISO 8601 from Morgan", true],
+    ["a human reservation inside a qualifier", "my spreadsheet supports ISO 8601, including my approval", true],
+  ].flatMap(([label, condition, manual, investigate]) => ["note", "answerNote"].map(field => [
+    `named compatibility in ${field}: ${label}`, "auto", undefined, {
+      [field]: `Choose my date format for me if ${condition}.`,
+      ...(manual ? { manual: /Decision requires the user/ } : {}),
+      investigate,
+    },
+  ])),
   ["a named data source is not a personal condition", "auto", undefined, {
     answerNote: "Use UTC only with the report template.",
   }],
@@ -656,6 +678,13 @@ for (const [name, mode, historyChange, fixture = {}] of [
     assert.match(history, /Prior questionnaire.*\bCSV\b/);
     assert.ok(history.includes(note), "the prior questionnaire evidence includes the genuine user's UTC correction");
     if (answerNote) assert.ok(history.includes(answerNote), "the prior questionnaire evidence includes the genuine user's per-answer note");
+  }
+  if (fixture.investigate) {
+    const investigation = { ...decision("investigate", "Check the user's compatibility condition before choosing.", [reply(0, fixture.investigate)]), evidence: ["execution"] };
+    owner.resolve(investigation);
+    const finished = await owner.finish([{ questionIndex: 0, kind: "custom", answer: fixture.investigate }]);
+    assertAutomatic(owner, finished, investigation);
+    return;
   }
   const utc = { ...decision("select_alternative", "Honor the user's UTC correction.", [select(0, 1)]), evidence: ["execution"] };
   owner.resolve(transition ? recommendation : utc);

@@ -56,13 +56,25 @@ const article = String.raw`(?:a|an|the|my|our|your|its|their|his|her)`;
 const nounPhrase = String.raw`(?:(?!${humanRole}\b)[\p{L}\p{N}_-]+ ){0,3}`;
 const artifact = String.raw`(?:${article} )?${nounPhrase}(?:report|preview|export|output|template|converter|formatter|parser|schema|build|runtime|client|tool|tests?|suite|status|pipeline|validator|renderer|compiler|service|api|[\w-]*(?:file|sheet|workbook))`;
 const auxiliary = String.raw`(?:(?:can|could|will|would|must|has|have|had|still|be|been) ){0,3}`;
-const operand = String.raw`(?: (?:it|this|that|(?:the|this|that) [\p{L}\p{N}_-]+(?: [\p{L}\p{N}_-]+){0,3}))?`;
+// A machine predicate may name its input. Keep the operand a phrase, with
+// technical punctuation inside values and separately introduced qualifiers.
+// Sources, actors and further predicates still need independent checks.
+const operandBoundary = [
+  humanRole,
+  "i|we|you|he|she|they|me|us|him|her|them|my|our|your|their|his",
+  "from|by|with|via|who|whose|which|where|then|plus|following|given|including|excluding",
+  "is|are|was|were|can|could|would|will|must|has|have|had",
+  "says?|agrees?|accepts?|supports?|reads?|parses?|validates?|rejects?|confirms?|decides?|chooses?|reviews?|allows?|clears?|releases?",
+].join("|");
+const operandToken = String.raw`(?!(?:${operandBoundary})\b)[<>=~^+-]*[\p{L}\p{N}_][\p{L}\p{N}_.:/@%+~-]*(?:,\d+)*`;
+const operandPhrase = String.raw`${operandToken}(?: ${operandToken}){0,11}`;
+const operand = String.raw`${operandPhrase}(?: \(${operandPhrase}\)|,? (?:including|excluding) ${operandPhrase})?`;
 const compatibility = new RegExp([
-  String.raw`${artifact} (?:${auxiliary}(?:accept|support|read|parse|validat|pass|work|reject)\w*${operand}|(?:is|are|was|were|will be) (?:compatible(?: with it)?|ok(?:ay)?))`,
-  String.raw`(?:it|(?:the|this|that) [\p{L}\p{N}_-]+) (?:is |was |${auxiliary})(?:read|validated|parsed|checked|accepted|supported) by ${artifact}`,
+  String.raw`${artifact} (?:${auxiliary}(?:accept|support|read|parse|validat|pass|work|reject)\w*(?: ${operand})?|(?:is|are|was|were|will be) (?:compatible(?: with ${operand})?|ok(?:ay)?))`,
+  String.raw`${operandPhrase} (?:is |was |${auxiliary})(?:read|validated|parsed|checked|accepted|supported) by ${artifact}`,
   // A specific computational operation can identify the check even when the
   // artifact is unfamiliar. Acceptance alone says nothing about its actor.
-  String.raw`${article} ${nounPhrase}[\p{L}\p{N}_-]+ ${auxiliary}(?:round-trip|serializ|deserializ|transcod)\w*${operand}`,
+  String.raw`${article} ${nounPhrase}(?!${humanRole}\b)[\p{L}\p{N}_-]+ ${auxiliary}(?:round-trip|serializ|deserializ|transcod)\w*(?: ${operand})?`,
 ].map(pattern => `^(?:${pattern})$`).join("|"), "iu");
 const taskOperation = new RegExp(String.raw`^(?:rendering|formatting|generating|reading|parsing|writing) ${artifact}(?: (?:in|for) ${artifact})?$`, "iu");
 const inputArtifact = new RegExp(String.raw`^${artifact}$`, "iu");
