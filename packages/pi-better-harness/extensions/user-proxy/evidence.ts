@@ -13,7 +13,8 @@ export const digest = (value: unknown) => createHash("sha256").update(JSON.strin
 
 const QUESTIONNAIRE_EXCERPT_LIMIT = 450;
 const EVIDENCE_ROW_LIMIT = 8;
-type QuestionnaireDetails = { userProxy?: unknown; cancelled?: boolean; answers?: unknown[]; globalNote?: unknown };
+type QuestionnaireAnswer = { kind?: unknown; answer?: unknown; selected?: unknown; notes?: unknown };
+type QuestionnaireDetails = { userProxy?: unknown; cancelled?: boolean; answers?: QuestionnaireAnswer[]; globalNote?: unknown };
 type EvidenceRow = [index: number, text: string];
 
 export function sensitive(text: string) {
@@ -30,15 +31,20 @@ function transcript(ctx: ExtensionContext) {
 }
 
 export function respectReservation(text: string) {
-  const normalized = text.normalize("NFKC").replace(/[*_`]/g, "").replace(/\s+/g, " ");
+  const normalized = text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\s+/g, " ");
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
   // Personal ownership of a choice can be expressed as a subject, recipient
   // or possessive. Preserve ordinary first-person delegation to Auto Mode.
-  for (const clause of normalized.split(/(?<=[.!?。！？;；])\s+/u)) {
+  for (const clause of normalized.split(/(?<=[.!?。！？;；])\s+|\s+(?:and|but)\s+/iu)) {
     const decision = /\b(?:choos\w*|choice|decid\w*|decisions?|determin\w*|pick\w*|select\w*|say|call)\b/i.test(clause);
     if (!decision) continue;
     const personal = /\b(?:me|my|mine|myself|i)\b/i.test(clause);
-    const ownership = /\b(?:mine|myself|to me|for me|let me|reserv\w*|retain\w*|keep\w*)\b/i.test(clause);
+    // A beneficiary ("for me") can assign the work. A first-person actor or
+    // recipient of decision authority keeps control of the choice.
+    const ownership = /\b(?:mine|myself|to me|let me|reserv\w*|retain\w*|keep\w*)\b/i.test(clause)
+      || /\b(?:is|are|will be) for me to\b/i.test(clause)
+      || /\bfor me to (?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|make (?:[\w-]+ ){0,5}(?:choice|decision|call))\b/i.test(clause)
+      || /\bi(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)? (?:\w+ly )?(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|make (?:[\w-]+ ){0,5}(?:choice|decision|call))\b/i.test(clause);
     check(!personal || !ownership, "Decision requires the user");
   }
 }
@@ -64,7 +70,15 @@ function startsSeparateTask(text: string) {
     instruction = (block.tokens ? openingText(block.tokens) : block.text).trimStart();
   }
   instruction = instruction.replace(/[^\S\r\n]+/gu, " ");
-  if (heading && /^(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)\s*$/i.test(instruction)) return true;
+  const label = /^(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?![\p{L}\p{N}_])/iu.exec(instruction);
+  if (label) {
+    const title = instruction.slice(label[0].length);
+    check(!/^[ \t]*[?？]/u.test(title), "Ambiguous task heading");
+    if (!title.trim() || /^[ \t]*(?:[\p{P}\p{S}]| \p{Lu})/u.test(title)) return true;
+    // A heading beginning with the label can also name a field such as
+    // "New task count". Leave unclear headings manual before reading history.
+    if (heading) check(false, "Ambiguous task heading");
+  }
   // A close-then-switch instruction has a specific opening. Other preceding prose can introduce literal copy.
   const opening = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+(?=(?:please )?(?:start |begin |switch to |move to |work on ))/iu, "");
   return /^(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?=[ \t]*(?::|[.!?。！？](?:\s|$)|$)|[ \t]+(?:is[ \t]+)?to[ \t]+\S)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(opening);
@@ -79,7 +93,9 @@ function userInstruction(entry: SessionEntry) {
   }).join("\n");
 }
 
-function checkInstruction(text: string, earlierTask: boolean) {
+const widerScope = /\b(?:i|me|my|mine|myself|we|us|our|ours|all|every|always|future|next|forward|from|across|throughout|unless|until|while|but|that|if|only|choices?|decisions?|permissions?|approval|sign-off|rules?|policy)\b/i;
+
+function checkInstruction(text: string, earlierTask: boolean, fromQuestionnaire = false) {
   if (!earlierTask) return respectReservation(text);
   // Expiry requires an explicitly limited, self-contained instruction. Other
   // sentences and compound instructions keep their reservation checks.
@@ -89,8 +105,38 @@ function checkInstruction(text: string, earlierTask: boolean) {
     respectReservation(clause);
     // Only discard plain deliverable instructions across a boundary. A
     // directive whose duration or authority is unclear stays with the user.
-    const objective = /^\s*(?:add|build|continue with|create|fix|format|implement|update|write) ([\p{L}\p{N}_ -]+)[.!]?\s*$/iu.exec(clause);
-    check(objective && !/\b(?:i|me|my|mine|myself|we|us|our|ours|all|every|always|future|subsequent|next|forward|from|across|throughout|unless|until|while|but|that|if|only|choices?|decisions?|permissions?|approval|sign-off|rules?|policy)\b/i.test(objective[1]), "Decision requires the user");
+    const objective = /^\s*(?:add|build|continue with|create|fix|format|implement|update|write) ([\p{L}\p{N}_ -]+)[.!]?\s*$/iu.test(clause);
+    // A simple value applied to a field of the earlier questionnaire is local.
+    // Arbitrary notes or unexplained scope do not qualify for expiry.
+    const fieldValue = fromQuestionnaire && /^\s*use [\p{L}\p{N}_-]+ for (?:subsequent |the )?[\p{L}\p{N}_-]+(?: [\p{L}\p{N}_-]+){0,3}[.!]?\s*$/iu.test(clause);
+    check((objective || fieldValue) && !widerScope.test(clause) && (fieldValue || !/\bsubsequent\b/i.test(clause)), "Decision requires the user");
+  }
+}
+
+function checkQuestionnaire(details: QuestionnaireDetails, earlierTask: boolean) {
+  const checkText = (value: unknown) => {
+    if (value == null || value === "") return;
+    check(typeof value === "string", "Unclear questionnaire reply");
+    checkInstruction(value.normalize("NFKC"), earlierTask, true);
+  };
+  const checkChoice = (value: unknown) => {
+    if (value == null) return;
+    check(typeof value === "string", "Unclear questionnaire reply");
+    respectReservation(value);
+    if (earlierTask) {
+      check(/^[\p{L}\p{N}_-]+(?: [\p{L}\p{N}_-]+){0,4}(?: \(recommended\))?$/iu.test(value) && !widerScope.test(value), "Decision requires the user");
+    }
+  };
+  checkText(details.globalNote);
+  for (const answer of details.answers ?? []) {
+    check(answer != null && typeof answer === "object", "Unclear questionnaire reply");
+    if (answer.kind === "option") checkChoice(answer.answer);
+    else checkText(answer.answer);
+    if (answer.selected !== undefined) {
+      check(Array.isArray(answer.selected), "Unclear questionnaire reply");
+      for (const choice of answer.selected) checkChoice(choice);
+    }
+    checkText(answer.notes);
   }
 }
 
@@ -139,7 +185,7 @@ function instructions(branch: SessionEntry[]) {
       const result = entry.message;
       const details = result.details as QuestionnaireDetails | undefined;
       if (details && !details.userProxy) {
-        respectReservation(JSON.stringify([details.answers, details.globalNote]));
+        checkQuestionnaire(details, i < start);
         if (i >= start && !result.isError && !details.cancelled && details.answers) {
           check(replies.length < EVIDENCE_ROW_LIMIT, "Questionnaire history exceeds decision budget");
           replies.push([i, `${entry.id} Prior questionnaire (user reply): ${questionnaireReply(details)}`]);

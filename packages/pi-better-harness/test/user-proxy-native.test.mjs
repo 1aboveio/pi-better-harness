@@ -151,6 +151,8 @@ for (const [reservation, source = "instruction"] of [
   ["The pagination decision is **mine**."],
   ["I reserve the choice of paging strategy."],
   ["Let me decide on pagination."],
+  ["The pagination choice is for me to make."],
+  ["Choose the default for me, but I will determine the pagination strategy."],
   ["Leave the pagination decision to me.", "preferences"],
 ]) {
   test(`a current user reservation from ${source} keeps the native question manual: ${reservation}`, { timeout }, async t => {
@@ -265,6 +267,22 @@ function assertAutomatic(owner, finished, expected) {
   assert.equal(finished.delivered.details.userProxy?.requestId, receipt.requestId);
 }
 
+for (const [source, delegation] of [
+  ["instruction", "Choose the pagination strategy for me."],
+  ["preferences", "Pick a reversible paging strategy for me."],
+  ["instruction", "Choose a pagination strategy for me to use and keep the output shape."],
+]) test(`a decision delegated for the user through ${source} reaches the native owner: ${delegation}`, { timeout }, async t => {
+  const instruction = `Implement stable pagination. ${delegation}`;
+  const owner = await proxySession(t, { mode: "auto", ...(source === "instruction" && { instruction }) });
+  if (source === "preferences") setAutoModePreferences(delegation);
+  owner.resolve(recommendation);
+  owner.start();
+  await owner.pending();
+  const record = await owner.waitForAudit();
+  assert.equal(record.receipt, "delivered", record.reason);
+  assertAutomatic(owner, await owner.finish([keyset]), recommendation);
+});
+
 for (const [name, mode, historyChange] of [
   ["Auto receives a user's CSV global note on the next native question", "auto"],
   ["Shadow receives a user's CSV global note on the next native question", "shadow"],
@@ -275,10 +293,18 @@ for (const [name, mode, historyChange] of [
   ["a bold task label excludes previous questionnaire history", "shadow", "bold switch"],
   ["an emphasized Markdown heading with spacing excludes previous questionnaire history", "auto", "heading switch"],
   ["a Setext task heading excludes previous questionnaire history", "shadow", "setext switch"],
+  ["a dash task heading excludes previous questionnaire history", "shadow", "dash switch"],
+  ["a nested emphasis task heading with a title and no punctuation excludes previous questionnaire history", "auto", "title switch"],
+  ["a normalized plain task label with a separator excludes previous questionnaire history", "shadow", "plain switch"],
+  ["an ambiguous task heading leaves questionnaire history and the decision manual", "shadow", "ambiguous switch"],
   ["a Markdown task switch with an unresolved prior outcome stays manual", "auto", "stale outcome"],
   ["a quoted example of a task switch keeps applicable questionnaire history", "shadow", "quoted switch"],
   ["a fenced example of a Markdown task label keeps applicable questionnaire history", "shadow", "fenced switch"],
   ["an earlier questionnaire note can reserve a decision across a switch", "auto", "standing note"],
+  ["a sole decision maker named in an earlier global note keeps the new task manual", "auto", "sole owner note"],
+  ["an ambiguous earlier answer note keeps the new task manual", "shadow", "ambiguous answer note"],
+  ["a genuine note can delegate a decision for the user in the current task", "auto", "delegate note"],
+  ["a genuine earlier reservation arriving during inference prevents delivery", "auto", "late standing note"],
   ["a global note too large to include intact leaves the next question manual", "auto", "large global note"],
   ["a per-question correction too large to include intact leaves the next question manual", "auto", "large answer"],
   ["too many genuine replies leave the next question manual", "auto", "many replies"],
@@ -297,8 +323,11 @@ for (const [name, mode, historyChange] of [
   const note = {
     "large global note": longCorrection,
     "standing note": "For all reports, leave the date format decision to me.",
+    "sole owner note": "For all reports, I alone will determine the date format.",
+    "delegate note": "Choose the date format for me.",
   }[historyChange] ?? utcNote;
-  const questionNote = historyChange === "large answer" ? ["n", ...longCorrection, "\r"] : [];
+  const answerNote = { "large answer": longCorrection, "ambiguous answer note": "Green pages go through sign-off." }[historyChange];
+  const questionNote = answerNote ? ["n", ...answerNote, "\r"] : [];
   const owner = await proxySession(t, { mode: "off", questions: [dates], instruction });
   owner.start({ id: "export-question", ask: [format, { ...format, header: "Preview", question: "Which preview format?" }] });
   await owner.pending();
@@ -308,11 +337,12 @@ for (const [name, mode, historyChange] of [
   ]);
   assert.equal(manual.result.details.globalNote, note);
   assert.equal(manual.result.details.userProxy, undefined);
-  if (questionNote.length) assert.equal(manual.result.details.answers[0].notes, longCorrection);
+  if (questionNote.length) assert.equal(manual.result.details.answers[0].notes, answerNote);
 
-  function appendReplies() {
+  function appendReplies(count = 8, globalNote) {
     const prior = manual.entries.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "export-question");
-    for (let i = 0; i < 8; i++) owner.manager.appendMessage({ ...prior.message, toolCallId: `related-reply-${i}` });
+    for (let i = 0; i < count; i++) owner.manager.appendMessage({ ...prior.message, toolCallId: `related-reply-${i}`,
+      details: globalNote ? { ...prior.message.details, globalNote } : prior.message.details });
   }
   if (historyChange === "many replies") appendReplies();
   if (historyChange === "stale outcome") {
@@ -330,8 +360,15 @@ for (const [name, mode, historyChange] of [
     "bold switch": "**New task:** Format the `archived_report` date columns.",
     "heading switch": "  ##  _New   task_  :   Format the `archived_report` date columns.",
     "setext switch": "New task\n--------\n\nFormat the `archived_report` date columns.",
+    "dash switch": "## New task \u2014 Format the `archived_report` date columns.",
+    "title switch": "## ***New task*** Format the `archived_report` date columns.",
+    "plain switch": "New\u00a0task \u2192 Format the `archived_report` date columns.",
+    "ambiguous switch": "## New task count\n\nFormat the `archived_report` date columns.",
     "stale outcome": "Start a new task to format the `archived_report` date columns.",
     "standing note": "**New task:** Format the `archived_report` date columns.",
+    "sole owner note": "**New task:** Format the `archived_report` date columns.",
+    "ambiguous answer note": "**New task:** Format the `archived_report` date columns.",
+    "late standing note": "**New task:** Format the `archived_report` date columns.",
   }[historyChange];
   const continuation = {
     "quoted switch": '> Start a new task to format the `archived_report` date columns.\n\nKeep that example in the help text. Continue with the date columns.',
@@ -347,12 +384,17 @@ for (const [name, mode, historyChange] of [
     "late replies": /history exceeds decision budget/,
     "stale outcome": /outcome belongs to an earlier task/,
     "standing note": /Decision requires the user/,
+    "sole owner note": /Decision requires the user/,
+    "ambiguous answer note": /Decision requires the user/,
+    "ambiguous switch": /Ambiguous task heading/,
+    "late standing note": /Decision requires the user/,
   }[historyChange];
   if (overflow) {
-    const late = historyChange === "late replies";
+    const late = historyChange === "late replies" || historyChange === "late standing note";
     if (late) {
       await owner.waitForDecision();
-      appendReplies();
+      if (historyChange === "late standing note") appendReplies(1, "I alone will determine the date format.");
+      else appendReplies();
     }
     owner.resolve(recommendation);
     const review = await owner.waitForAudit();
