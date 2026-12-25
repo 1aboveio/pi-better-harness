@@ -163,7 +163,37 @@ process.on('SIGTERM', () => { web.close(); });
             browser("screenshot", str(screenshots / "catalog-desktop-light.png"))
         if case == "lost":
             evaluate("window.dropReceipt = true")
+        expected_draft = "browser draft"
+        expected_fields = ["net", "posted"] if case == "reuse" else []
+        if case == "oversized":
+            fields = ["界" * 100 + str(i) for i in range(64)]
+            # Toggle real checkboxes, allowing React to commit each update before the next click.
+            toggle = """async (start) => {
+                const options = [...document.querySelectorAll('.selection-fields [role="checkbox"]')];
+                for (const option of options.slice(start)) {
+                    option.click();
+                    await new Promise(requestAnimationFrame);
+                }
+                return options.filter(option => option.getAttribute('aria-checked') === 'true')
+                    .map(option => option.parentElement.querySelector('label').textContent);
+            }"""
+            assert evaluate(f"({toggle})(0)") == fields
+            click("button", "Use selection")
+            assert evaluate("window.uiFrames") == ["ui.open"], "Oversized answer reached WebSocket.send"
+            wait("Selection is too large. Choose fewer fields and try again.")
+            assert evaluate("document.querySelector('.selection-panel').getAttribute('aria-busy')") == "false"
+            assert evaluate(f"document.querySelector('{radio}').getAttribute('aria-checked') === 'true'")
+            assert evaluate("document.querySelector('[aria-label=\"Search results\"]').value") == term
+            assert evaluate("document.querySelectorAll('.selection-fields [aria-checked=true]').length") == 64
+            assert evaluate("!document.body.innerText.includes('Selection unconfirmed.')")
+            assert evaluate("document.querySelector('[aria-label=\"Message Pi\"]').value") == expected_draft
+            assert not any(e["kind"] == "render" for e in FIXTURE.trace(root))
+            expected_draft = "edited browser draft"
+            browser("fill", '[aria-label="Message Pi"]', expected_draft)
+            expected_fields = fields[:52]
+            assert evaluate(f"({toggle})(52)") == expected_fields
         click("button", "Use selection")
+        assert evaluate("window.uiFrames") == ["ui.open", "ui.answer"]
         if case == "lost":
             wait("Selection unconfirmed.")
             assert evaluate("document.querySelector('.selection-panel') === null")
@@ -171,12 +201,12 @@ process.on('SIGTERM', () => { web.close(); });
         else:
             wait("Selected ")
             assert evaluate("document.activeElement.getAttribute('aria-label')") == "Message Pi"
-            assert evaluate("document.activeElement.value") == "browser draft"
+            assert evaluate("document.activeElement.value") == expected_draft
         result = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "render"), None), "Pi tool result")
         assert result["draft"] == "DRAFT_IN_PROGRESS" and result["closed"], result
-        expected = [92] if case == "issues" else ["d8"]
+        expected = [92] if case in ("issues", "oversized") else ["d8"]
         action = json.loads(result["text"])
-        assert (action["ids"], action["fields"]) == (expected, ["net", "posted"] if case == "reuse" else []), action
+        assert (action["ids"], action["fields"]) == (expected, expected_fields), action
         assert len([e for e in FIXTURE.trace(root) if e["kind"] == "request"]) == 2
         if case == "lost":
             browser("reload")
@@ -187,7 +217,7 @@ process.on('SIGTERM', () => { web.close(); });
             assert len([e for e in FIXTURE.trace(root) if e["kind"] == "render"]) == 1
             print("PASS lost: Pi accepted once and Conversation did not retry without a receipt", flush=True)
             return
-        submit("Where do I find fees?" if case == "reuse" else "Use my issue selection")
+        submit({"reuse": "Where do I find fees?", "issues": "Use my issue selection"}.get(case, "Use my selection"))
         if case == "reuse":
             wait("Choose here")
             browser("set", "viewport", "390", "844")
@@ -212,7 +242,10 @@ process.on('SIGTERM', () => { web.close(); });
         if case == "reuse":
             capture = next(e for e in events if e["kind"] == "capture")
             assert not capture["markerText"] and capture["markerStructured"], capture
-        print(f"PASS {case}: packaged Conversation selection, Pi result and next prompt", flush=True)
+        if case == "oversized":
+            print("PASS oversized: no frame sent for 64 fields, 52 fields submitted once after correction", flush=True)
+        else:
+            print(f"PASS {case}: packaged Conversation selection, Pi result and next prompt", flush=True)
     except BaseException as error:
         failures.append(error)
         try:
@@ -256,7 +289,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--case", choices=["reuse", "issues", "lost"], action="append")
+    parser.add_argument("--case", choices=["reuse", "issues", "lost", "oversized"], action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
     args.evidence.mkdir(parents=True, exist_ok=True)
@@ -267,7 +300,7 @@ def main():
         standalone = pack(STANDALONE, base / "standalone")
         (harness.parent / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
         assert (harness / "lib/session-chat.bundle.mjs").is_file()
-        for case in args.case or ["reuse", "issues", "lost"]:
+        for case in args.case or ["reuse", "issues", "lost", "oversized"]:
             run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable)
 
 

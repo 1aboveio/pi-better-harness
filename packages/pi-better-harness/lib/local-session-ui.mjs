@@ -146,7 +146,13 @@ function conversationView(view, subscribe, send) {
     const { view, epoch } = present;
     const message = { type: "ui.answer", view, epoch, action };
     if (action === "continue") Object.assign(message, { ids: [row.key], fields });
-    if (!send(message)) { clearSelection(); return; }
+    const sent = send(message);
+    if (sent === "too-large") {
+      error = "Selection is too large. Choose fewer fields and try again.";
+      drawSelection();
+      return;
+    }
+    if (!sent) { clearSelection(); return; }
     pending = { action, summary: row && [row.cells[0], row.key, ...fields].join(" · ") };
     error = undefined;
     drawSelection();
@@ -287,7 +293,10 @@ export function mountLocalSessions(list, observeSession) {
   });
   function sendSelection(frame) {
     if (socket?.readyState !== WebSocket.OPEN) return false;
-    socket.send(JSON.stringify(frame));
+    const serialized = JSON.stringify(frame);
+    // pi-ui/1 caps the complete UTF-8 answer frame at 16 KiB.
+    if (frame.type === "ui.answer" && new TextEncoder().encode(serialized).byteLength > 16 * 1024) return "too-large";
+    socket.send(serialized);
     return true;
   }
   const chat = view && conversationView(view, mode => {

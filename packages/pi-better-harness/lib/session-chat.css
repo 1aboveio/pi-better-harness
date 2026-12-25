@@ -52,6 +52,7 @@ body:has(.conversation-page) > .crumb { display: none }
 [data-session-theme] .session-chat .detail-footer { background: transparent; padding: 4px 2px 0; flex-wrap: wrap }
 .chat-selection { width: min(100% - 36px, 940px); min-width: 0; margin: 0 auto 8px; font: 13px/1.45 var(--sans); overflow-wrap: anywhere }
 .selection-entry { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--chat-muted) }
+.selection-entry > p, .selection-footer > p { min-width: 0; max-height: 4lh; overflow: auto }
 .selection-panel { display: flex; flex-direction: column; gap: 8px; max-height: 60dvh; overflow: auto; padding: 12px; border: 1px solid var(--chat-border); border-radius: 8px; background: var(--chat-surface) }
 .selection-header, .selection-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px 16px }
 .selection-header h2 { margin: 0; font: 600 15px/1.4 var(--sans); letter-spacing: 0 }
@@ -90,7 +91,7 @@ body:has(.conversation-page) > .crumb { display: none }
 .selection-fields { display: flex; flex-wrap: wrap; gap: 4px 14px }
 .selection-fields [data-slot=field] { display: flex; align-items: center; gap: 5px; min-height: 28px }
 .selection-fields label { cursor: pointer }
-.selection-footer > p { min-width: 0; color: var(--chat-muted) }
+.selection-footer > p { color: var(--chat-muted) }
 .selection-footer > p > span { display: block; font-size: 12px; font-weight: 600 }
 .selection-actions { display: flex; flex: none; gap: 6px }
 .chat-selection [data-slot=empty] { display: flex; align-items: center; justify-content: space-between; padding: 6px 4px; gap: 8px; color: var(--chat-muted) }
