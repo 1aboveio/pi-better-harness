@@ -1289,20 +1289,26 @@ function taskContextExtension(pi: ExtensionAPI): void {
       : "";
     if (!goal && !todo) return prompt;
 
-    // Pi persists these messages. Only compare what survived compaction, without rewriting the cached prefix.
-    const entries = activeSessionEntries(ctx);
+    // Pi applies context edits after compaction. Older hosts only expose the retained entries.
+    const entries = typeof ctx.sessionManager.buildSessionProjection === "function"
+      ? ctx.sessionManager.buildSessionProjection().messages : activeSessionEntries(ctx);
     let previousGoal = "";
     let previousTodo = "";
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i]!;
-      if (entry.type !== "custom_message" || typeof entry.content !== "string") continue;
+      if (!("customType" in entry)) continue;
+      if ("role" in entry ? entry.role !== "custom" : entry.type !== "custom_message") continue;
+      if (entry.customType !== TODO_UPDATE && entry.customType !== OUTCOME_UPDATE) continue;
+      const content = typeof entry.content === "string" ? entry.content
+        : entry.content?.map(block => block.type === "text" ? block.text : "").join("");
+      if (!content) continue;
       if (entry.customType === TODO_UPDATE) {
-        previousTodo ||= entry.content;
-      } else if (entry.customType === OUTCOME_UPDATE) {
+        previousTodo ||= content;
+      } else {
         // Older Goal messages contain only the Goal. Combined messages record the split in metadata.
         const length = (entry.details as { goalLength?: number } | undefined)?.goalLength;
-        previousGoal ||= entry.content.slice(0, length);
-        if (length !== undefined) previousTodo ||= entry.content.slice(length + 1);
+        previousGoal ||= content.slice(0, length);
+        if (length !== undefined) previousTodo ||= content.slice(length + 1);
       }
       if ((!goal || previousGoal) && (!todo || previousTodo)) break;
     }

@@ -62,6 +62,24 @@ test("the next prompt restores the unfinished Todo and Goal only when absent fro
   assert.doesNotMatch(f.reminder().content, /Verify payments/);
 });
 
+test("reminder deduplication follows the latest context edit on the current branch", async t => {
+  const f = await fixture(t);
+  f.start();
+  const goal = f.reminder();
+  await f.update({ todo: [{ step: "Verify payments", status: "in_progress" }] });
+  const first = f.reminder();
+  const id = f.manager.appendCustomMessageEntry(first.customType, first.content, first.display, first.details);
+  f.manager.appendContextEdit(id, null);
+  assert.equal(f.reminder()?.content, first.content, "an omitted reminder is absent from model context");
+  f.manager.appendContextEdit(id, { content: goal.content });
+  const restored = f.reminder();
+  assert.match(restored.content, /Verify payments/);
+  assert.doesNotMatch(restored.content, /Deliver checkout/);
+  f.manager.branch(id);
+  await f.restore();
+  assert.equal(f.reminder(), undefined, "another branch still sees the original reminder");
+});
+
 test("compaction that keeps a progress update restores only the missing Goal", async t => {
   const f = await fixture(t);
   f.start();
@@ -199,7 +217,7 @@ test("continuation and prompt reminders read only the matching owner's branch wi
         sessions.push(f);
       }
       const reads = sessions.map(f => t.mock.method(f.manager, "getBranch"));
-      const contexts = sessions.map(f => t.mock.method(f.manager, "buildContextEntries"));
+      const contexts = sessions.map(f => t.mock.method(f.manager, "buildSessionProjection"));
       const writes = sessions.map(f => t.mock.method(f.pi, "appendEntry"));
       for (let i = 0; i < 2; i++) assert.deepEqual(sessions[0]!.request().readyStepIds, ["verify-0"]);
       assert.match(sessions[0]!.reminder().content, /Verify checkout/);
