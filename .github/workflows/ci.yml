@@ -790,7 +790,7 @@ jobs:
           AGENT_BROWSER_EXECUTABLE_PATH: /usr/bin/google-chrome
         run: |
           export PATH="$RUNNER_TEMP/supervisor-browser/node_modules/.bin:$PATH"
-          node --import tsx --import ./scripts/isolate-registry.mjs --test --test-name-pattern='browser opens a live Shadow review' packages/pi-better-harness/test/local-session-console.test.mjs
+          node --import tsx --import ./scripts/isolate-registry.mjs --test --test-name-pattern='^browser (opens a live Shadow review while the question is still pending|shows a native reserved decision with its question and recommendation)$' packages/pi-better-harness/test/local-session-console.test.mjs
 
       - name: Upload local Conversation browser evidence
         if: ${{ always() && matrix.lane == 'browser' }}
