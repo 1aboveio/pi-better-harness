@@ -153,6 +153,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-model-router/**",
   ],
   extensions: [
+    "packages/pi-better-ui/**",
     "packages/pi-better-harness/extensions/runtime-doctor/**",
     ".github/workflows/sync-codex-model-prompts.yml",
     "packages/pi-better-harness/lib/codex-models/**",
@@ -220,6 +221,7 @@ function isCode(file) {
   // The catalog loads these Markdown files as agent definitions.
   if (file.startsWith("packages/pi-better-subagents/roles/")) return true;
   if (file.startsWith("packages/pi-better-harness/lib/codex-models/")) return true;
+  if (file.startsWith("packages/pi-better-ui/skills/") || file.startsWith("packages/pi-better-ui/test/fixtures/domain/")) return true;
   return EXPLICIT_CODE.has(file) || !NOT_CODE.some((pattern) => pattern.test(file));
 }
 
