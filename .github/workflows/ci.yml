@@ -958,7 +958,9 @@ jobs:
           set -euo pipefail
           files=$(node scripts/ci-test-partition.mjs server "$TEST_PARTITION")
           mapfile -t tests <<< "$files"
-          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency=4 "${tests[@]}"
+          concurrency=4
+          if [[ "$TEST_PARTITION" == standalone ]]; then concurrency=1; fi
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency="$concurrency" "${tests[@]}"
 
   # Keep the existing required check name. A lane may report skipped only when the
   # selector said its area did not change; any other skip, failure or cancellation
