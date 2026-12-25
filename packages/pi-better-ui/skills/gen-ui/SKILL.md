@@ -1,9 +1,9 @@
 ---
-name: interactive-results
+name: gen-ui
 description: Open a searchable Pi view when the user wants to browse or compare an MCP result, inspect options, or carry a row and fields into the next question. Use with ui_bind and ui_render.
 ---
 
-# Interactive results
+# Generative UI for MCP results
 
 Use the source's existing skill for domain definitions, access and read tools. A short factual question usually needs only a text answer. If Codemode, the source, or the UI tools are unavailable, answer through the normal authorized text flow.
 

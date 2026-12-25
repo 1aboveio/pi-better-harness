@@ -113,7 +113,7 @@ def run(case, root, packaged, pi):
     if case == "live":
         return live(root, env, base)
     base += ["--model", "synthetic-ui/fixture"]
-    prompt = "/skill:interactive-results Browse what I can use"
+    prompt = "/skill:gen-ui Browse what I can use"
     # Wait for each focus transition on the actual terminal before sending another key.
     redraws = [("> Use selection", "\x1b[Z"), ("> Fields: [x] net", "\t")] * REDRAW_PAIRS
     redraws[-1] = ("> Fields: [x] net", "\t\r\r")
@@ -272,7 +272,7 @@ def live(root, env, base):
              ("Search (2/2)", "\x1b"), ("READY_2", "Now open the whole unrelated issue registry in a searchable view so I can choose an issue. Read the list once and use the issue numbers from that read.\r"),
              ("Search (2/2)", "\t\x1b[B "), ("Selected: 92", "\x1b[Z\x1b[Z\r")]
     output = terminal(base + ["--model", f"fixture-live/{model}", "--thinking", "low",
-                                "/skill:interactive-results What data can I use? Use the synthetic-sources skill and open the whole catalog in a searchable view so I can choose a source and fields. Keep a compact index of source names and IDs so we can compare sources in the next question."],
+                                "/skill:gen-ui What data can I use? Use the synthetic-sources skill and open the whole catalog in a searchable view so I can choose a source and fields. Keep a compact index of source names and IDs so we can compare sources in the next question."],
                       root, env, steps, 150)
     entries = trace(root)
     requests = [event for event in entries if event["kind"] == "request"]
