@@ -217,7 +217,9 @@ export default function (pi: ExtensionAPI) {
       const cancel = () => active?.cancel();
       try {
         const completion = await ctx.ui.custom<Completion>((tui, theme, keys, done) => {
-          active = new Interaction(view, authorized, done, notify);
+          // Pi dispatches all keys in one terminal read synchronously. Keep that read in the
+          // closed view so a second Enter cannot reach the restored editor.
+          active = new Interaction(view, authorized, completion => queueMicrotask(() => done(completion)), notify);
           const component = terminalView(active, theme, keys, () => tui.requestRender(), () => tui.terminal.rows);
           draw = () => tui.requestRender();
           interaction = active;

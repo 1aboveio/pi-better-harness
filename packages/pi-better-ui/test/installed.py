@@ -20,7 +20,7 @@ import time
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
-CASES = ["reuse", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
+CASES = ["reuse", "reuse-single", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc"]
 
 
@@ -90,6 +90,9 @@ def trace(root):
 
 
 def run(case, root, packaged, pi):
+    label = case
+    if case == "reuse-single":
+        case = "reuse"
     env, base = prepare(root, packaged, pi, case)
     if case == "live":
         return live(root, env, base)
@@ -97,7 +100,10 @@ def run(case, root, packaged, pi):
     prompt = "/skill:interactive-results Browse what I can use"
     # Wait for each focus transition on the actual terminal before sending another key.
     redraws = [("> Use selection", "\x1b[Z"), ("> Fields: [x] net", "\t")] * REDRAW_PAIRS
-    redraws[-1] = ("> Fields: [x] net", "\t\r")
+    redraws[-1] = ("> Fields: [x] net", "\t\r\r")
+    if label == "reuse-single":
+        prompt_marker, _ = redraws[-1]
+        redraws[-1] = (prompt_marker, "\t\r")
     steps = {
         "reuse": [("Search (17/17)", MARKER), ("Search (1/17)", "\t "), ("Selected: d8", "\t\t\r\t "),
                   ("[x] net", "\t"), *redraws, ("READY_1", "\x15Where do I find fees?\r"),
@@ -157,10 +163,14 @@ def run(case, root, packaged, pi):
         assert b"DRAFT_IN_PROGRESS" in output[output.rindex(b"> Fields: [x] net"):]
         assert "DRAFT_IN_PROGRESS" not in history
         assert output.count(b"> Use selection") >= REDRAW_PAIRS and output.count(b"> Fields: [x] net") >= REDRAW_PAIRS
-        print(f"reuse: {len(redraws)} acknowledged PTY redraws before submit, one source read and two model requests", flush=True)
+        print(f"{label}: {len(redraws)} acknowledged PTY redraws before submit, one source read and two model requests", flush=True)
         assert json.loads(renders[1]["text"]) == {"cancelled": True}
         assert [line["requests"] for line in by("turn")] == [2, 3, 4]
         assert [line["actions"] for line in by("request")] == [0, 0, 1, 1]
+        user_messages = [entry["message"] for entry in map(json.loads, history.splitlines())
+                         if entry.get("message", {}).get("role") == "user"]
+        assert ["".join(block["text"] for block in message["content"]) for message in user_messages[1:]] == [
+            "Where do I find fees?", "Continue with my selection"]
         invoke(base + ["--session", str(sessions[0]), "-p", "Open again"], root, {**env, "UI_TEST_CASE": "resume"})
         extra = trace(root)[len(entries):]
         assert len([event for event in extra if event["kind"] == "mcp"]) == 0
@@ -218,7 +228,7 @@ def run(case, root, packaged, pi):
     else:
         assert b"17 rows" in output and "17 rows" in renders[0]["text"] and len(by("request")) == 3
     assert all(item["closed"] for item in renders)
-    print(f"{case}: PASS ({root})", flush=True)
+    print(f"{label}: PASS ({root})", flush=True)
 
 
 def live(root, env, base):
