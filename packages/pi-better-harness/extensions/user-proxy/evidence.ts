@@ -28,21 +28,32 @@ function respectReservation(text: string) {
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
 }
 
-// The new-task marker can follow several clarifications. Start after the prior
-// completed task so the model and the reservation check see the same instructions.
+// A user turn can close one task and start another. Keep the closing exchange
+// since the last active checkpoint, even if newTask follows more clarifications.
 function instructions(branch: SessionEntry[]) {
   let start = 0;
-  let newTask = false;
+  let newTask = -1;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
     const data = entry.data as { version?: number; newTask?: boolean; outcome?: { status?: string } } | undefined;
     if (data?.version !== 1 || !data.outcome) continue;
-    if (newTask && (data.outcome.status === "complete" || data.outcome.status === "cancelled")) {
+    if (newTask >= 0 && (data.outcome.status === "complete" || data.outcome.status === "cancelled")) {
       start = i + 1;
+      const hasInitiator = branch.slice(start, newTask).some(e => e.type === "message" && e.message.role === "user");
+      if (!hasInitiator) start = 0;
+      for (let j = i - 1; j >= 0; j--) {
+        const earlier = branch[j];
+        if (earlier.type !== "custom" || earlier.customType !== OUTCOME_ENTRY) continue;
+        const previous = (earlier.data as { outcome?: { status?: string } })?.outcome;
+        if (previous) {
+          if (previous.status === "active" || !hasInitiator) start = j + 1;
+          break;
+        }
+      }
       break;
     }
-    newTask ||= data.newTask === true;
+    if (data.newTask === true && newTask < 0) newTask = i;
   }
   const messages: string[] = [];
   let remaining = 12000;
