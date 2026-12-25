@@ -74,6 +74,7 @@ process.on('SIGTERM', () => { web.close(); });
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 110, 0, 0))
     config = root / "browser.json"
     config.write_text("{}")
+    # Keep CI out of this environment: agent-browser 0.41.0 uses it to disable Chrome's sandbox.
     browser_env = dict(env, AGENT_BROWSER_SOCKET_DIR="browser-socket")
     # Keep the tool's installed Chromium discoverable on CI while isolating session state.
     browser_env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / ".cache/ms-playwright"))

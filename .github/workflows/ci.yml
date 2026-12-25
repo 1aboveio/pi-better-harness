@@ -772,8 +772,10 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           export PATH="$RUNNER_TEMP/supervisor-browser/node_modules/.bin:$PATH"
-          chrome=$(find "$HOME/.agent-browser/browsers" -type f -name chrome -print -quit)
+          # Use Ubuntu's packaged Chrome with its installed sandbox helper.
+          chrome=/usr/bin/google-chrome
           test -x "$chrome"
+          "$chrome" --version
           python3 packages/pi-better-harness/test/interactive-selection.browser.py --evidence "$RUNNER_TEMP/local-conversation" --browser-executable "$chrome"
 
       - name: Upload local Conversation browser evidence
