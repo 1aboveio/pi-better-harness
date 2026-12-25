@@ -1,6 +1,6 @@
 {
   "name": "pi-better-ssh",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Pi extension for safe synchronous remote bash commands over reusable SSH connections.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",

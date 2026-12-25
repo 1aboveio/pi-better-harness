@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.85.1] - 2026-12-25
+
+- Managed SSH logins now time out after 30 seconds unless SSH is waiting for you to enter a password, verification code or other input. Established connections stay open.
+
+## [pi-better-ssh@0.7.2] - 2026-12-25
+
+- `ssh_session open` times out after 30 seconds during silent login. OpenSSH input prompts pause the timer. Answering or ending a prompt starts a fresh 30 seconds. A security key notice keeps the original deadline.
+
 ## [pi-better-harness@0.85.0] - 2026-12-24
 
 - Work Navigator shows each worker's model and reasoning effort once. Tool names and token usage update as workers run in Embedded, Direct and Managed modes.
