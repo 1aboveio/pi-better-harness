@@ -10,6 +10,10 @@ All notable changes to this project are documented in this file. The format is b
 
 - Use `/skill:gen-ui` in Pi to browse and compare an authorized MCP result. Search, inspect details and select a row and fields for the next question without reading the source again.
 
+## [pi-better-harness@0.85.4] - 2026-12-25
+
+- Load the light and dark README logos from jsDelivr so a GitHub image server error no longer pushes the title onto a second line on pi.dev.
+
 ## [pi-better-harness@0.85.3] - 2026-12-25
 
 - Restore unfinished Todo steps at the next prompt after compaction. Progress updates keep dependency IDs and avoid repeating an unchanged Goal. Workflow-owned plans keep their own reminders.
