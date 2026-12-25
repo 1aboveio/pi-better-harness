@@ -567,6 +567,8 @@ for (const [name, mode, historyChange, fixture = {}] of [
     ["punctuation property: unresolved dependency after a named value", "my spreadsheet supports ISO 8601 with a non-breaking space separator once Morgan accepts it", true],
     ["parenthetical annotation: equivalent separator reaches investigation", "my spreadsheet supports ISO 8601 with a colon (:) separator", false, "Check whether the spreadsheet accepts a colon (:) separator, then choose the date format."],
     ["parenthetical annotation: conflicting separator stays manual", "my spreadsheet supports ISO 8601 with a colon separator (;)", true],
+    ["measurement annotation: abbreviated precision reaches investigation", "my spreadsheet supports ISO 8601 with three fractional digits (3 digits)", false, "Check whether the spreadsheet accepts three fractional digits (3 digits), then choose the date format."],
+    ["measurement annotation: conflicting abbreviated precision stays manual", "my spreadsheet supports ISO 8601 with three fractional digits (4 digits)", true],
   ].flatMap(([label, condition, manual, investigate]) => ["note", "answerNote"].map(field => [
     `named compatibility in ${field}: ${label}`, "auto", undefined, {
       [field]: `Choose my date format for me if ${condition}.`,

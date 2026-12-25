@@ -207,9 +207,12 @@ function annotationParts(tokens: string[]): string[] {
       continue;
     }
     if (symbolCharacters.test(value) || whitespaceEscapes.has(value)) parts.push(`symbol:${whitespaceEscapes.get(value) ?? value}`);
-    else if (unitNames.has(value) || measurement.test(value)) parts.push(`unit:${unitNames.get(value) ?? value.replace(/s$/u, "")}`);
-    else if (propertyModifier.test(value) || formatProperty.test(value) || /^(?:as|a|an|the|basis)$/u.test(value)) parts.push(`property:${value}`);
-    else if (literalToken.test(words[index])) parts.push(`literal:${words[index]}`);
+    else if (unitNames.has(value) || measurement.test(value) && !(propertyModifier.test(value) &&
+      words.slice(index + 1).some(word => measurement.test(word) || formatProperty.test(word)))) {
+      parts.push(`unit:${unitNames.get(value) ?? value.replace(/s$/u, "")}`);
+    } else if (propertyModifier.test(value) || formatProperty.test(value) || /^(?:as|a|an|the|basis)$/u.test(value)) {
+      parts.push(`property:${value === "zeroes" ? "zeros" : value}`);
+    } else if (literalToken.test(words[index])) parts.push(`literal:${words[index]}`);
     else return [];
     index++;
   }
@@ -222,6 +225,38 @@ function annotationKind(part: string): string {
 
 function annotationNeighborWord(tokens: string[], index: number): boolean {
   return isOperandWord(tokens[index], "literal") || /^and$/iu.test(tokens[index]) && numberGroup.test(tokens[index - 1] ?? "");
+}
+
+function propertyPart(part: string, pattern: RegExp): boolean {
+  return part.startsWith("property:") && pattern.test(part.slice("property:".length));
+}
+
+function measurementHead(parts: string[]): number {
+  const unit = parts.findIndex(part => part.startsWith("unit:"));
+  if (unit >= 0) return unit;
+  // Counted format properties, such as trailing zeros, also have a single head.
+  return propertyPart(parts.at(-1) ?? "", formatProperty) ? parts.length - 1 : -1;
+}
+
+function quantifiedMeasurement(parts: string[]) {
+  const count = parts.findIndex(part => part.startsWith("count:"));
+  const head = measurementHead(parts);
+  if (count < 0 || head <= count) return;
+  const beforeHead = parts.slice(count + 1, head);
+  const afterHead = parts.slice(head + 1);
+  if (!beforeHead.every(part => propertyPart(part, propertyModifier)) ||
+      !afterHead.every(part => propertyPart(part, propertyModifier) || propertyPart(part, formatProperty))) return;
+  return { count: parts[count], head: parts[head], preamble: parts.slice(0, count).join(" "),
+    beforeHead: beforeHead.join(" "), afterHead: afterHead.join(" ") };
+}
+
+function matchesMeasurement(annotation: string[], neighbor: string[]): boolean {
+  const short = quantifiedMeasurement(annotation);
+  const full = quantifiedMeasurement(neighbor);
+  if (!short || !full || short.count !== full.count || short.head !== full.head || short.preamble !== full.preamble) return false;
+  // A bare count and unit can refer to the complete measurement. An
+  // annotation with descriptors must repeat them in full, in the same roles.
+  return !short.beforeHead && !short.afterHead || short.beforeHead === full.beforeHead && short.afterHead === full.afterHead;
 }
 
 function removeEquivalentAnnotations(tokens: string[]): boolean {
@@ -238,11 +273,14 @@ function removeEquivalentAnnotations(tokens: string[]): boolean {
     let left = start, right = end + 1;
     while (left > 0 && annotationNeighborWord(tokens, left - 1)) left--;
     while (right < tokens.length && annotationNeighborWord(tokens, right)) right++;
-    const before = annotationParts(tokens.slice(left, start));
-    const after = annotationParts(tokens.slice(end + 1, right));
     const sharesValueKind = (parts: string[]) => parts.some(part => kinds.has(annotationKind(part)));
-    const followsValue = sharesValueKind(before);
-    const neighbor = followsValue ? before : sharesValueKind(after) ? after : undefined;
+    const before = tokens.slice(left, start);
+    const after = tokens.slice(end + 1, right);
+    const counted = kinds.has("count") && measurementHead(annotation) >= 0;
+    // An inline annotation can interrupt the measurement it refers to.
+    // Inspect the adjacent phrase as a whole before comparing its value.
+    const candidates = counted ? [annotationParts([...before, ...after])] : [annotationParts(before), annotationParts(after)];
+    const neighbor = candidates.find(sharesValueKind);
     if (!neighbor) continue;
     // An explicit qualifier can add a different property. If it repeats the
     // same property, the value and the direction of the condition must agree.
@@ -253,7 +291,8 @@ function removeEquivalentAnnotations(tokens: string[]): boolean {
       const excludes = /^(?:without|excluding)$/u;
       if (excludes.test(marker) !== excludes.test(enclosing)) return false;
     }
-    const equivalent = neighbor.some((_, index) => annotation.every((part, offset) => neighbor[index + offset] === part));
+    const equivalent = counted ? matchesMeasurement(annotation, neighbor) :
+      neighbor.some((_, index) => annotation.every((part, offset) => neighbor[index + offset] === part));
     if (!equivalent) return false;
     tokens.splice(start, end - start + 1);
     end = start - 1;

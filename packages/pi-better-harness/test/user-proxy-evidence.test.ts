@@ -58,3 +58,44 @@ test("a parenthetical format annotation cannot hide a conflict or a human prereq
     "with a colon (:) separator and the maintainer clears it",
   ]) assert.throws(() => check(operand), /Decision requires the user/, operand);
 });
+
+test("an abbreviated annotation can refer to one qualified measurement", () => {
+  for (const operand of [
+    "with (3 digits) three fractional digits",
+    "with three (3 digits) fractional digits",
+    "with three fractional (3 digits) digits",
+    "with three decimal places (3 places)",
+    "with 2.50 fractional milliseconds (2.5 ms)",
+    "with one hundred and twenty-three trailing bits (123 bits)",
+    "with three trailing zeroes (3 zeros)",
+    "with three signed milliseconds (3 ms)",
+    "with a three millisecond precision (3 ms)",
+    "with three significant digits (with 3 digits)",
+    "without three leading digits (3 digits)",
+    "with approximately three fractional digits (approximately 3 digits)",
+    "with three fractional digits (3 digits) and two trailing characters",
+    "with three fractional digits (with two trailing bytes)",
+  ]) assert.doesNotThrow(() => check(operand), operand);
+});
+
+test("an abbreviated annotation cannot change the measurement or its conditions", () => {
+  for (const operand of [
+    "with three fractional digits (4 digits)",
+    "with three fractional digits (3 decimal places)",
+    "with three fractional digits (3 significant digits)",
+    "with three leading fractional digits (3 leading digits)",
+    "with three digits places (3 digits)",
+    "with three digits offsets (3 offsets)",
+    "with three trailing zeroes (4 zeros)",
+    "with two leading digits and three fractional places (2 places)",
+    "with three fractional digits (without 3 digits)",
+    "without three fractional digits (including 3 digits)",
+    "with three fractional digits (no 3 digits)",
+    "with approximately three digits (3 digits)",
+    "with three fractional digits (3 digits from Morgan)",
+    "with three fractional digits (3 digits and Morgan)",
+    "with three fractional digits (3 digits) and an external auditor",
+    "with three fractional digits (3 digits with written approval)",
+    "with three fractional digits (3 digits), and Morgan decides",
+  ]) assert.throws(() => check(operand), /Decision requires the user/, operand);
+});
