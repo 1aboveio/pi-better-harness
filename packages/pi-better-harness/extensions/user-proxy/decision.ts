@@ -35,9 +35,14 @@ export function normalizeQuestions(input: unknown): Question[] {
         (option.preview === undefined || text(option.preview, 2000)), "Unsupported option");
       return { label: option.label, description: option.description, ...(option.preview ? { preview: option.preview } : {}) };
     });
-    const labels = options.map(o => o.label.normalize("NFKC").trim().toLowerCase());
-    check(new Set(labels.map(l => l.replace(/\s*\(recommended\)$/, ""))).size === labels.length, "Ambiguous options");
-    const recommended = labels.flatMap((l, i) => /\((?:recommended|推荐)\)$/.test(l) ? [i] : []);
+    const labels = options.map(({ label }) => {
+      const normalized = label.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+      const key = normalized.replace(/(?:\s*\(\s*(?:recommended|推荐)\s*\))+$/u, "");
+      check(key, "Unsupported option");
+      return { key, recommended: key !== normalized };
+    });
+    check(new Set(labels.map(({ key }) => key)).size === labels.length, "Ambiguous options");
+    const recommended = labels.flatMap((label, index) => label.recommended ? [index] : []);
     check(recommended.length <= 1, "Ambiguous recommendation");
     return { question: q.question, header: q.header, multiSelect: q.multiSelect ?? false, options,
       ...(recommended.length ? { recommendedIndex: recommended[0] } : {}) };

@@ -864,6 +864,7 @@ for (const activeGoal of [false, true]) {
 }
 
 const noRecommendation = { ...question, options: [{ ...question.options[0], label: "Keyset" }, question.options[1]] };
+const localizedRecommendation = { ...question, options: [{ ...question.options[0], label: "Keyset (推荐)" }, question.options[1]] };
 const checks = {
   header: "Coverage", question: "Which existing report test cases should cover pagination?", multiSelect: true,
   options: [{ label: "Empty report", description: "Assert the first page is empty." },
@@ -873,6 +874,8 @@ const checks = {
 const custom = "Reuse the report's cursor helper and keep the current response fields.";
 const investigate = "Check whether the existing row key is unique across ties, then choose the paging method.";
 const automaticCases = [
+  { name: "a distinct Chinese recommendation", questions: [localizedRecommendation], decision: recommendation,
+    expected: [{ ...keyset, answer: "Keyset (推荐)" }] },
   { name: "an alternative to the recommendation", decision: decision("select_alternative", "The existing page-number helper fits the consumer.", [select(0, 1)]), expected: [offset] },
   { name: "multiple selections and a second question without a recommendation", questions: [checks, noRecommendation],
     decision: decision("select_alternative", "Empty reports and ties cover the relevant cases. Use the page-number helper.", [select(0, 0, 1), select(1, 1)]),
@@ -898,6 +901,12 @@ const manualCases = [
   { name: "an explicit escalation", decision: escalation, expected: offset },
   { name: "an out-of-range proxy selection", decision: decision("select_alternative", "Use a supplied option.", [select(0, 2)]), expected: offset },
   { name: "an ambiguous recommendation", questions: [ambiguous], expected: { ...offset, answer: "Offset (Recommended)" } },
+  ...[["English", question], ["Chinese", localizedRecommendation]].map(([language, recommended]) => ({
+    name: `duplicate ${language} recommendation labels`,
+    questions: [{ ...recommended, options: [recommended.options[0], { ...question.options[1], label: "Keyset" }] }],
+    reason: "Ambiguous options",
+    expected: { ...offset, answer: "Keyset" },
+  })),
 ];
 
 for (const scenario of manualCases) test(`Auto preserves manual handling for ${scenario.name}`, { timeout }, async t => {
@@ -910,7 +919,8 @@ for (const scenario of manualCases) test(`Auto preserves manual handling for ${s
   }
   const record = await owner.waitForAudit();
   assert.equal(record.mode, "auto");
-  assert.match(record.reason, /\S/);
+  if (scenario.reason) assert.equal(record.reason, scenario.reason);
+  else assert.match(record.reason, /\S/);
   assert.equal(record.receipt, "manual");
   if (scenario.decision === escalation) assertDecision(record, "auto", escalation);
   owner.assertPending();
@@ -918,5 +928,26 @@ for (const scenario of manualCases) test(`Auto preserves manual handling for ${s
   const { result } = await owner.finish([scenario.expected]);
   assert.equal(owner.prompts.length, scenario.decision ? 1 : 0);
   assert.deepEqual(owner.receipts, []);
+  assert.equal(result.details.userProxy, undefined);
+});
+
+test("Auto revalidates duplicate Chinese recommendation labels before delivery", { timeout }, async t => {
+  let pendingOptions;
+  const owner = await proxySession(t, { mode: "auto", questions: [localizedRecommendation], extensions: [pi => {
+    pi.on("tool_call", event => {
+      if (event.toolName === "ask_user_question") pendingOptions = event.input.questions[0].options;
+    });
+  }] });
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+  pendingOptions[1].label = "Keyset";
+  owner.resolve(recommendation);
+  const audit = await owner.waitForAudit();
+  assert.equal(audit.receipt, "manual");
+  assert.equal(audit.reason, "Ambiguous options");
+  owner.assertPending();
+  await owner.manualAnswer(["\r"]);
+  const { result } = await owner.finish([{ ...keyset, answer: "Keyset (推荐)" }]);
   assert.equal(result.details.userProxy, undefined);
 });
