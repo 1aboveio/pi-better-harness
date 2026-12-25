@@ -1302,13 +1302,16 @@ function taskContextExtension(pi: ExtensionAPI): void {
       const content = typeof entry.content === "string" ? entry.content
         : entry.content?.map(block => block.type === "text" ? block.text : "").join("");
       if (!content) continue;
-      if (entry.customType === TODO_UPDATE) {
+      // Context edits keep the original type and metadata even when only the Todo remains.
+      if (entry.customType === TODO_UPDATE || content === todo) {
         previousTodo ||= content;
       } else {
-        // Older Goal messages contain only the Goal. Combined messages record the split in metadata.
-        const length = (entry.details as { goalLength?: number } | undefined)?.goalLength;
-        previousGoal ||= content.slice(0, length);
-        if (length !== undefined) previousTodo ||= content.slice(length + 1);
+        // A rewritten Goal can move the start of an unchanged Todo.
+        const originalLength = (entry.details as { goalLength?: number } | undefined)?.goalLength;
+        const split = originalLength !== undefined && todo && content.endsWith(`\n${todo}`)
+          ? content.length - todo.length - 1 : originalLength;
+        previousGoal ||= content.slice(0, split);
+        if (split !== undefined) previousTodo ||= content.slice(split + 1);
       }
       if ((!goal || previousGoal) && (!todo || previousTodo)) break;
     }

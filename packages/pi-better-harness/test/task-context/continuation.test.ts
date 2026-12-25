@@ -75,6 +75,10 @@ test("reminder deduplication follows the latest context edit on the current bran
   const restored = f.reminder();
   assert.match(restored.content, /Verify payments/);
   assert.doesNotMatch(restored.content, /Deliver checkout/);
+  f.manager.appendContextEdit(id, { content: [{ type: "text", text: restored.content }] });
+  assert.equal(f.reminder()?.content, goal.content, "a retained Todo needs only its Goal restored");
+  f.manager.appendContextEdit(id, { content: `Shorter goal\n${restored.content}` });
+  assert.equal(f.reminder()?.content, goal.content, "a shorter Goal moves the Todo boundary");
   f.manager.branch(id);
   await f.restore();
   assert.equal(f.reminder(), undefined, "another branch still sees the original reminder");
