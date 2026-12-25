@@ -75,6 +75,7 @@ for (const urgent of [false, true]) for (const succeeds of [false, true]) {
     if (succeeds) accept(); else refuse(new Error("recipient refused"));
     assert.equal(await pending, succeeds);
     await completion;
+    assert.equal(batcher.pendingCount(), 0, "a late handoff must not restore cancelled work");
     assert.equal(quiescent, true);
     assert.equal(receipts, succeeds ? 1 : 0, "refused handoff cannot manufacture a receipt");
     batcher.cancel();
@@ -947,6 +948,90 @@ test("#425 opt-in leaves urgent health delivery on its immediate follow-up path"
     assert.equal(messages.length, 2);
     assert.deepEqual(messages[1]!.options, { deliverAs: "steer", triggerTurn: true });
   } finally { batcher.cancel(); }
+});
+
+for (const stage of ["isDelivered", "getSuppressionReason", "claimDelivery", "onDelivered", "sendMessage"] as const) {
+  test(`persistent ${stage} failures back off independently of new completions`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+    const timers = t.mock.method(globalThis, "setTimeout");
+    const attempts: number[] = [];
+    const accepted: string[] = [];
+    let failing = true;
+    const fail = () => {
+      attempts.push(Date.now());
+      if (failing) throw new Error(stage);
+    };
+    const batcher = createCallbackBatcher({
+      async sendMessage(message) {
+        if (stage === "sendMessage" && message.content.includes("id=bad")) fail();
+        accepted.push(message.content);
+      },
+    }, { windowMs: 25, retryMs: 1000 });
+    t.after(() => batcher.cancel());
+    const tick = async (ms: number) => {
+      t.mock.timers.tick(ms);
+      await batcher.settled();
+    };
+    batcher.enqueue(event("bad", {
+      isDelivered: () => { if (stage === "isDelivered") fail(); return false; },
+      getSuppressionReason: () => { if (stage === "getSuppressionReason") fail(); return undefined; },
+      claimDelivery: () => { if (stage === "claimDelivery") fail(); return true; },
+      onDelivered: () => { if (stage === "onDelivered") fail(); },
+    }));
+    await tick(25);
+    await tick(1000);
+    assert.equal(batcher.enqueue(event("bad")), false);
+    batcher.enqueue(event("new"));
+    await tick(25);
+    assert.equal(accepted.filter((text) => text.includes("id=new")).length, 1);
+    assert.deepEqual(attempts, [25, 1025]);
+    await tick(1975);
+    for (const delay of [4000, 8000, 16000, 30000, 30000]) await tick(delay);
+    assert.deepEqual(attempts, [25, 1025, 3025, 7025, 15025, 31025, 61025, 91025]);
+    assert.equal(batcher.pendingCount(), 1);
+    failing = false;
+    await tick(29999);
+    assert.equal(attempts.length, 8);
+    await tick(1);
+    assert.equal(batcher.pendingCount(), 0);
+    // Nine attempts, one new arrival and one replacement of the later retry timer.
+    assert.equal(timers.mock.callCount(), 11);
+    assert.equal(accepted.filter((text) => text.includes("id=bad")).length, 1);
+    assert.equal(accepted.length, 2);
+  });
+}
+
+test("backoff survives availability changes and stops on withdrawal or cancellation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  let available = true;
+  let attempts = 0;
+  const batcher = createCallbackBatcher({ sendMessage() { attempts++; throw new Error("offline"); } },
+    { windowMs: 10, retryMs: 100, isAvailable: () => available });
+  t.after(() => batcher.cancel());
+  const failed = event("failed");
+  batcher.enqueue(failed);
+  t.mock.timers.tick(10);
+  await batcher.settled();
+  available = false;
+  batcher.setAvailability(() => available);
+  t.mock.timers.tick(100);
+  await batcher.settled();
+  assert.equal(attempts, 1);
+  available = true;
+  batcher.setAvailability(() => available);
+  t.mock.timers.tick(10);
+  await batcher.settled();
+  assert.equal(attempts, 2);
+  batcher.withdraw!(failed);
+  t.mock.timers.tick(1000);
+  assert.equal(attempts, 2);
+  batcher.enqueue(failed);
+  t.mock.timers.tick(10);
+  await batcher.settled();
+  batcher.cancel();
+  t.mock.timers.tick(1000);
+  assert.equal(attempts, 3);
+  assert.equal(batcher.pendingCount(), 0);
 });
 
 test("successful handoffs retry failed receipt hooks without sending again", async () => {

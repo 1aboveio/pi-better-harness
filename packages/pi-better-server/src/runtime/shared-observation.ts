@@ -165,7 +165,6 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
 
   function eligibleSources() {
     if (closed || !isServing()) return;
-    shared.verify();
     const contract = store.coordinationStatus();
     let preferred: Set<string> | undefined;
     const peerSources = new Set<ObservationSourceId>();
@@ -198,6 +197,9 @@ export function sharedObservationRuntime(shared: SharedBackground, store: Store,
       lease ??= store.sharedObservationLease();
       const scheduled = selection.map(([id]) => id);
       const authorize = () => {
+        // Covered followers return from acquire's read-only probe before this
+        // boundary. A holder or a source requesting a turn needs fresh proof.
+        shared.verify();
         const current = eligibleSources();
         return current?.length === scheduled.length && current.every(([id]) => scheduled.includes(id));
       };

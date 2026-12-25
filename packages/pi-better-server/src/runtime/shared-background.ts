@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isPrivateRuntimePath, windowsExecutionOwnerStatus } from "./windows-native.ts";
 import { ensureWindowsDirectory, checkWindowsPrivateChild, checkWindowsContents } from "./windows-directory.ts";
 import type { BackgroundRequest, BackgroundRequests } from "../../../operation-coordinator/src/background-requests.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
+import { ExpirySweep } from "./task-expiry.ts";
 // @ts-expect-error Generated canonical task fence.
 import { SupervisorFenceBusyError, supervisorPaths, withStateFence } from "./domain/background/supervisor/store.mjs";
 // @ts-expect-error Generated canonical coordinator.
@@ -53,50 +54,54 @@ export function withSharedRecoveryFence<T>(directory: string, taskId: string, ch
   }
 }
 
-// Publish the one-second retry hint atomically for readers outside the fence.
-// Losing it on a crash only makes the next peer check sooner. Task evidence
-// still goes through the supervisor's durable writers.
-function publishObservationDeadline(path: string, due: number) {
-  const temporary = `${path}.tmp-${randomUUID()}`;
-  const fd = openSync(temporary, "wx", 0o600);
-  try {
-    try { writeFileSync(fd, String(due)); } finally { closeSync(fd); }
-    renameSync(temporary, path);
-  } catch (error) {
-    try { unlinkSync(temporary); } catch { /* Preserve the publication error. */ }
-    throw error;
-  }
+// Older layouts cannot exclude legacy writers. This hint only coalesces scans
+// among upgraded peers. It never authorizes inspection or publication.
+const discoveryScope = "background-result-discovery-v1";
+const discoveryLifetime = 5 * RESULT_OBSERVATION_INTERVAL_MS;
+
+export function peerScanningResults(shared: SharedBackground, store: Store) {
+  const claim = store.readDiscoveryClaim(discoveryScope);
+  if (!claim || claim.hostId === shared.owner.instance) return false;
+  const age = Date.now() - claim.updatedAt;
+  return age >= 0 && age < discoveryLifetime;
 }
 
-// A live owner's recheck is shared across peers. An absent owner found during
-// discovery leaves the fence available for the supervisor's own verification.
-export function sharedRecoveryCheck(directory: string, taskId: string, ownerAbsent: () => boolean, discovering = false, exactTerminal = false) {
-  const path = join(supervisorPaths(directory, taskId).dir, "result-observation-v1");
-  const pending = () => {
-    if (exactTerminal) return;
-    const now = Date.now();
-    let deadline: number;
-    try { deadline = Number(readFileSync(path, "utf8")); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
+function scansResults(shared: SharedBackground, store: Store) {
+  const current = store.readDiscoveryClaim(discoveryScope);
+  const hostId = shared.owner.instance;
+  if (current) {
+    const age = Date.now() - current.updatedAt;
+    if (age >= 0 && age < discoveryLifetime) {
+      if (current.hostId !== hostId) return false;
+      if (age < discoveryLifetime - RESULT_OBSERVATION_INTERVAL_MS) return true;
     }
-    return deadline > now && deadline <= now + RESULT_OBSERVATION_INTERVAL_MS ? { due: deadline, absent: false } : undefined;
-  };
-  const deferred = pending();
-  if (deferred) return deferred;
-  return withSharedRecoveryFence(directory, taskId, () => {
-      const deferred = pending();
-      if (deferred) return deferred;
-      const absent = ownerAbsent();
-      const due = Date.now() + RESULT_OBSERVATION_INTERVAL_MS;
-      if (!discovering || !absent) publishObservationDeadline(path, due);
-      return { due, absent };
-  }) ?? { due: Date.now() + RESULT_OBSERVATION_INTERVAL_MS, absent: false };
+  }
+  return !!store.tryClaimDiscovery({ scope: discoveryScope, hostId, token: randomUUID(), expected: current });
+}
+
+// A running coordinator row can outlive all its runner files. Opening the
+// state fence would recreate the task directory. Retry read-only so a late
+// launch is still discoverable, and never infer a result from its absence.
+const missingLaunches = new WeakMap<SharedBackground, Map<string, number>>();
+export function hasRecoveryLaunch(shared: SharedBackground, taskId: string) {
+  let missing = missingLaunches.get(shared);
+  const now = Date.now();
+  const retry = missing?.get(taskId);
+  if (retry && retry > now && retry <= now + 30_000) return false;
+  if (lstatSync(supervisorPaths(shared.supervisorDirectory, taskId).launch, { throwIfNoEntry: false })) {
+    missing?.delete(taskId);
+    return true;
+  }
+  if (!missing) missingLaunches.set(shared, missing = new Map());
+  if (missing.size >= ENTITY_BUDGET * 4) missing.delete(missing.keys().next().value!);
+  missing.set(taskId, now + 30_000);
+  return false;
 }
 
 export function sharedResultSupervisionPage(shared: SharedBackground, store: Store, journal: BackgroundRequests,
-    after: number, alreadyTracking?: (operationId: string) => boolean) {
+    after: number | string, alreadyTracking?: (operationId: string) => boolean) {
+  if (!journal.hasSharedRecoveryWork() || !scansResults(shared, store)) return { eligible: [], next: 0, scanning: false };
+  for (const op of shared.expiry.due(store, true, shared.log)) shared.expiry.run(store, op, shared.log, shared.supervisorDirectory);
   const page = store.activeResultSupervisionPage(ENTITY_BUDGET, after);
   const absentByOwner = new Map<string, boolean>();
   const eligible = page.grants.filter(({ grant, taskId }) => {
@@ -104,15 +109,14 @@ export function sharedResultSupervisionPage(shared: SharedBackground, store: Sto
     if (grant.epoch === shared.owner.instance && grant.hostId === `server:${shared.owner.instance}`) return true;
     if (grant.directory !== shared.supervisorDirectory || grant.capability?.adapter !== "background-results-v1"
         || !grant.capability.captured || !grant.capability.current) return false;
+    if (!hasRecoveryLaunch(shared, taskId)) return false;
     const owner = journal.executionOwner(grant.operationId);
-    if (!owner || grant.epoch !== owner.instance) return false;
+    if (!owner || grant.epoch !== owner.instance || grant.hostId !== `server:${owner.instance}`) return false;
     const key = JSON.stringify([owner.pid, owner.start]);
-    return sharedRecoveryCheck(grant.directory, taskId, () => {
-      if (!absentByOwner.has(key)) absentByOwner.set(key, executionOwnerAbsent(owner));
-      return absentByOwner.get(key)!;
-    }, true).absent;
+    if (!absentByOwner.has(key)) absentByOwner.set(key, executionOwnerAbsent(owner));
+    return absentByOwner.get(key)!;
   }).map(({ grant }) => grant);
-  return { eligible, next: page.next };
+  return { eligible, next: page.next, scanning: true };
 }
 
 export function sharedDirectoryIdentity(path: string, description = "shared Background requires private canonical directories", allowMissing = false) {
@@ -132,7 +136,8 @@ function createPrivateDirectory(path: string) {
 }
 
 /** Legacy task discovery never traverses this namespace. */
-export function openSharedBackground(agentDir: string, instance: string, onStage?: (stage: SharedBackgroundStage) => void) {
+export function openSharedBackground(agentDir: string, instance: string, onStage?: (stage: SharedBackgroundStage) => void,
+    log: (message: string) => void = () => {}) {
   const windows = process.platform === "win32" && process.arch === "x64";
   if (!windows && process.platform !== "darwin" && process.platform !== "linux") {
     throw Object.assign(new Error("Shared Embedded Background requires macOS, Linux, or Windows x64"), { code: "EMBEDDED_UNSUPPORTED" });
@@ -156,7 +161,7 @@ export function openSharedBackground(agentDir: string, instance: string, onStage
   const supervisorPresent = lstatSync(supervisorDirectory, { throwIfNoEntry: false });
   let supervisorIdentity = supervisorPresent ? sharedDirectoryIdentity(supervisorDirectory) : undefined;
   const owner: ExecutionOwner = { instance, pid: process.pid, start };
-  const shared = { agentDir, root, database, supervisorDirectory, owner, onStage, activate() {
+  const shared = { agentDir, root, database, supervisorDirectory, owner, onStage, log, expiry: new ExpirySweep(), activate() {
     this.verify();
     supervisorIdentity ??= createPrivateDirectory(supervisorDirectory);
   }, verify() {

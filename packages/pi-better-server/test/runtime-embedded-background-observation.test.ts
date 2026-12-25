@@ -14,7 +14,7 @@ import { readStartToken } from "../../pi-better-background-tasks/src/supervisor/
 import { claimLaunch, readLaunchRecord, writeLaunchRecord } from "../../pi-better-background-tasks/src/supervisor/store.ts";
 import { DEFAULT_CLAIM_GRACE_MS, SUPERVISOR_RECORD_VERSION } from "../../pi-better-background-tasks/src/supervisor/types.ts";
 import { startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
-import { openSharedBackground } from "../src/runtime/shared-background.ts";
+import { openSharedBackground, sharedResultSupervisionPage } from "../src/runtime/shared-background.ts";
 import { SHARED_OBSERVATION_CAPABILITY, type ObservationCoverageProvider, type ObservationWriter } from "../src/runtime/shared-observation.ts";
 import { withFixtureCleanup } from "./support/fixture-outcome.ts";
 
@@ -105,8 +105,8 @@ if (!isMainThread) {
     await host.observation?.run();
     port.postMessage(report());
   });
-} else test("Embedded recovery discovery has the same cost with 1 and 16 unrelated foregrounds", {
-  skip: !["darwin", "linux"].includes(process.platform), timeout: 30_000,
+} else test("Embedded recovery discovery has the same cost with 1, 16 and 32 unrelated foregrounds", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 60_000,
 }, async t => {
   const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-embedded-discovery-")));
   const previousAgent = process.env.PI_CODING_AGENT_DIR;
@@ -166,7 +166,7 @@ if (!isMainThread) {
       assert.deepEqual(await nextMessage(), count());
     }));
     await addForeground();
-    for (const peers of [1, 16]) {
+    for (const peers of [1, 16, 32]) {
       while (workers.length < peers) await Promise.all(Array.from({ length: Math.min(4, peers - workers.length) }, addForeground));
       t.mock.timers.tick(1000);
       await Promise.all([host.observation!.run(), runPeers()]);
@@ -208,6 +208,79 @@ if (!isMainThread) {
       }
     }
   });
+});
+
+if (isMainThread) for (const mode of ["legacy", "fenced"]) test(`Embedded ${mode} expires missing launches at 24 hours and keeps earlier results`, {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 15_000,
+}, async t => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-embedded-expiry-")));
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const durable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  const shared = openSharedBackground(agent, "admitting-host");
+  shared.activate();
+  const store = openStore({ path: shared.database, sharedBackground: true });
+  const peer = openSharedBackground(agent, "observer");
+  const owner = { kind: "parent-session", workspace: agent, sessionId: "owner" } as const;
+  let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+  const supervisor = createLocalSupervisor({ directory: shared.supervisorDirectory });
+  let running: string | undefined;
+  try {
+    const { taskId } = await supervisor.start({ token: "done-token", operationId: "done", cwd: agent,
+      argv: [process.execPath, "-e", "process.exit(0)"] });
+    running = (await supervisor.start({ token: "active-token", operationId: "active", cwd: agent, timeoutSeconds: 30,
+      argv: [process.execPath, "-e", "setInterval(() => {}, 1000)"] })).taskId;
+    const active = supervisorPaths(shared.supervisorDirectory, running);
+    const deadline = performance.now() + 5_000;
+    while ((!existsSync(active.command) || !supervisor.snapshot(taskId)?.terminal) && performance.now() < deadline) await delay(20);
+    assert.ok(existsSync(active.command));
+    assert.equal(supervisor.snapshot(taskId)?.status, "succeeded");
+    const missing = "bgs_0123456789abcdefabcd";
+    const paths = supervisorPaths(shared.supervisorDirectory, missing);
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    registerBackground(store, shared, owner, "done", taskId, "done-token");
+    registerBackground(store, shared, owner, "active", running, "active-token");
+    registerBackground(store, shared, owner, "missing", missing, "missing-token", { ...shared.owner, start: "exited" });
+    t.mock.timers.tick(24 * 60 * 60 * 1000 - 1);
+    if (mode === "fenced") {
+      host = await startSharedEmbeddedBackground(agent, { observationBuildId: build, observationCoverage: admission(agent, store.coordinationStatus()) });
+      await host.client.ready;
+    }
+    const check = async () => {
+      if (host) await host.observation!.run();
+      else sharedResultSupervisionPage(peer, store, store.backgroundRequests(), 0);
+    };
+    await check();
+    assert.equal(store.getOperation("missing")?.phase, "running");
+    assert.equal(store.getOperation("done")?.phase, "running");
+    assert.equal(existsSync(active.stop), false);
+    t.mock.timers.tick(1);
+    await check();
+    await check();
+    const expired = store.getOperation("missing")!;
+    assert.equal(expired.terminalRevision, 1);
+    assert.equal(expired.terminalOutcome, "failed");
+    assert.match(expired.terminalReason!, /24-hour/);
+    assert.equal(existsSync(paths.dir), false, "missing evidence never creates a task directory");
+    assert.equal(store.getOperation("done")?.terminalOutcome, "succeeded");
+    assert.equal(store.backgroundRequests().hasSharedRecoveryWork(), false);
+    assert.equal(JSON.parse(readFileSync(active.stop, "utf8")).token, "active-token");
+    assert.equal(store.getOperation("active")?.terminalOutcome, "failed");
+    const stopDeadline = performance.now() + 5_000;
+    while (!supervisor.snapshot(running)?.terminal && performance.now() < stopDeadline) await delay(20);
+    assert.equal(supervisor.snapshot(running)?.status, "cancelled");
+  } finally {
+    if (running) await supervisor.stop(running);
+    await host?.stop();
+    store.close();
+    t.mock.timers.reset();
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    if (durable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = durable;
+    rmSync(agent, { recursive: true, force: true });
+  }
 });
 
 if (isMainThread) test("Embedded takeover imports late exact Background evidence once and preserves owner delivery", {

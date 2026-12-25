@@ -85,6 +85,7 @@ export function changeCallbackSetting(host, ctx, mode) {
 const GLOBAL_STATE_KEY = Symbol.for("@1aboveio/pi-better-harness/callback-batcher");
 const DEFAULT_WINDOW_MS = 100;
 const DEFAULT_RETRY_MS = 1_000;
+const MAX_RETRY_MS = 30_000;
 const MAX_LABEL_BYTES = 160;
 const MAX_ID_BYTES = 200;
 const MAX_STATUS_BYTES = 160;
@@ -376,7 +377,7 @@ export function createCallbackRunBoundary() {
 }
 export function createCallbackBatcher(host, options = {}) {
     const windowMs = options.windowMs ?? resolveCallbackBatchWindowMs();
-    const retryMs = Math.max(0, options.retryMs ?? DEFAULT_RETRY_MS);
+    const retryMs = Math.max(1, options.retryMs ?? DEFAULT_RETRY_MS);
     let whileBusy = options.whileBusy ?? "hold";
     const maxBytes = callbackBatchBudget(options.maxBytes);
     const pending = new Map();
@@ -387,11 +388,13 @@ export function createCallbackBatcher(host, options = {}) {
     const boundary = createCallbackRunBoundary();
     let sequence = 0;
     let timer;
+    let timerDue = Infinity;
     let flushPromise;
     let isAvailable = options.isAvailable ?? (() => true);
     let gated = options.isAvailable !== undefined;
     let awaitingRun = false;
     let cancelled = false;
+    let generation = 0;
     const deliveryMode = () => {
         if (cancelled)
             return undefined;
@@ -410,16 +413,35 @@ export function createCallbackBatcher(host, options = {}) {
         if (timer)
             clearTimeout(timer);
         timer = undefined;
+        timerDue = Infinity;
     };
-    const schedule = (delayMs) => {
-        if (timer || pending.size === 0)
+    const schedule = (delayMs, retryOnly = false) => {
+        if (cancelled || pending.size === 0)
             return;
-        const delay = deliveryMode() ? delayMs : retryMs;
+        const delay = deliveryMode() ? delayMs : retryOnly ? Math.max(retryMs, delayMs) : retryMs;
+        const due = Date.now() + Math.max(1, delay);
+        if (timerDue <= due)
+            return;
+        cancelTimer();
+        timerDue = due;
         timer = setTimeout(() => {
             timer = undefined;
-            void api.flush();
+            timerDue = Infinity;
+            void drain(false);
         }, Math.max(1, delay));
         timer.unref?.();
+    };
+    const schedulePending = () => {
+        const now = Date.now();
+        let retryDelay = Infinity;
+        let fresh = false;
+        for (const item of pending.values()) {
+            if (item.retryAt === undefined)
+                fresh = true;
+            else
+                retryDelay = Math.min(retryDelay, item.retryAt - now);
+        }
+        schedule(fresh ? Math.min(windowMs, retryDelay) : retryDelay, !fresh);
     };
     const enqueue = (event) => {
         if (event.callback === false)
@@ -431,36 +453,52 @@ export function createCallbackBatcher(host, options = {}) {
         schedule(windowMs);
         return true;
     };
-    const performFlush = async () => {
+    const performFlush = async (force, toolBoundary) => {
         cancelTimer();
+        const started = generation;
         const mode = deliveryMode();
-        if (!mode) {
-            schedule(retryMs);
+        if (!mode)
             return false;
-        }
+        const now = Date.now();
         const snapshot = [...pending.entries()]
+            .filter(([, item]) => force || item.retryAt === undefined || item.retryAt <= now
+            || (toolBoundary && item.failures === 1))
             .sort((a, b) => a[1].sequence - b[1].sequence);
-        pending.clear();
-        for (const [key] of snapshot)
+        for (const [key] of snapshot) {
+            pending.delete(key);
             inFlight.add(key);
+        }
         const deliverable = [];
         let deferred = false;
+        const requeue = (key, item, failed) => {
+            inFlight.delete(key);
+            if (generation !== started)
+                return;
+            if (failed) {
+                deferred = true;
+                const cap = Math.max(retryMs, MAX_RETRY_MS);
+                item.failures = (item.failures ?? 0) + 1;
+                item.retryAt = Date.now() + Math.min(cap, retryMs * 2 ** (item.failures - 1));
+            }
+            else {
+                item.retryAt = undefined;
+            }
+            pending.set(key, item);
+        };
         for (const item of snapshot) {
             const [key, pendingEvent] = item;
             const priorHandoff = handedOff.get(key);
             if (priorHandoff !== undefined) {
                 if (!invokeDelivered(pendingEvent.event, priorHandoff)) {
-                    deferred = true;
-                    pending.set(key, pendingEvent);
+                    requeue(key, pendingEvent, true);
                 }
-                inFlight.delete(key);
+                else
+                    inFlight.delete(key);
                 continue;
             }
             const disposition = eventDisposition(pendingEvent.event);
             if (disposition.kind === "deferred") {
-                deferred = true;
-                pending.set(key, pendingEvent);
-                inFlight.delete(key);
+                requeue(key, pendingEvent, true);
                 continue;
             }
             if (disposition.kind === "delivered") {
@@ -474,11 +512,8 @@ export function createCallbackBatcher(host, options = {}) {
             }
             deliverable.push(item);
         }
-        if (deliverable.length === 0) {
-            if (pending.size > 0)
-                schedule(deferred ? retryMs : windowMs);
+        if (deliverable.length === 0)
             return !deferred;
-        }
         let packed = packCallbackBatch(deliverable.map(([, item]) => item.event), { maxBytes });
         const representedSet = new Set(packed.represented);
         const representedItems = deliverable.filter(([key, item]) => {
@@ -491,8 +526,8 @@ export function createCallbackBatcher(host, options = {}) {
                     return true;
             }
             catch {
-                pending.set(key, item);
-                deferred = true;
+                requeue(key, item, true);
+                return false;
             }
             inFlight.delete(key);
             return false;
@@ -502,12 +537,8 @@ export function createCallbackBatcher(host, options = {}) {
             packed = packCallbackBatch(representedItems.map(([, item]) => item.event), { maxBytes });
         }
         if (!representedItems.length) {
-            for (const [key, item] of overflowItems) {
-                pending.set(key, item);
-                inFlight.delete(key);
-            }
-            if (pending.size)
-                schedule(retryMs);
+            for (const [key, item] of overflowItems)
+                requeue(key, item, false);
             return false;
         }
         const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id) => Boolean(id)) };
@@ -523,40 +554,31 @@ export function createCallbackBatcher(host, options = {}) {
         catch {
             receiptDetails.completionEventIds.length = 0;
             awaitingRun = false;
-            for (const [key] of deliverable)
-                inFlight.delete(key);
-            const retryItems = [...representedItems, ...overflowItems, ...pending.entries()]
-                .sort((a, b) => a[1].sequence - b[1].sequence);
-            pending.clear();
-            for (const [key, item] of retryItems) {
-                if (!pending.has(key))
-                    pending.set(key, item);
-            }
-            schedule(retryMs);
+            for (const [key, item] of representedItems)
+                requeue(key, item, true);
+            for (const [key, item] of overflowItems)
+                requeue(key, item, false);
             return false;
         }
         const deliveredAt = Date.now();
         for (const [key, item] of representedItems) {
             handedOff.set(key, deliveredAt);
             if (!invokeDelivered(item.event, deliveredAt)) {
-                deferred = true;
-                pending.set(key, item);
+                requeue(key, item, true);
             }
-            inFlight.delete(key);
+            else
+                inFlight.delete(key);
         }
-        for (const [key, item] of overflowItems) {
-            pending.set(key, item);
-            inFlight.delete(key);
-        }
-        if (pending.size > 0)
-            schedule(deferred ? retryMs : windowMs);
+        for (const [key, item] of overflowItems)
+            requeue(key, item, false);
         return !deferred;
     };
-    const flush = () => {
+    const drain = (force, toolBoundary = false) => {
         if (flushPromise)
             return flushPromise;
-        flushPromise = performFlush().finally(() => {
+        flushPromise = performFlush(force, toolBoundary).finally(() => {
             flushPromise = undefined;
+            schedulePending();
         });
         return flushPromise;
     };
@@ -609,7 +631,7 @@ export function createCallbackBatcher(host, options = {}) {
             if (pending.size === 0)
                 cancelTimer();
         },
-        flush,
+        flush: () => drain(true),
         setHost(next) { host = next; },
         setAvailability(check) {
             gated = true;
@@ -617,19 +639,19 @@ export function createCallbackBatcher(host, options = {}) {
             cancelled = false;
             deliveryMode();
             cancelTimer();
-            schedule(windowMs);
+            schedulePending();
         },
         setWhileBusy(mode) {
             if (!isDeliveryMode(mode))
                 throw new Error("Invalid callback delivery mode. Nothing changed.");
             whileBusy = mode;
             cancelTimer();
-            schedule(windowMs);
+            schedulePending();
         },
         setForegroundRunning(running) {
             boundary.setForegroundRunning(running);
             cancelTimer();
-            schedule(windowMs);
+            schedulePending();
         },
         toolStarted(toolCallId) {
             boundary.toolStarted(toolCallId);
@@ -642,7 +664,7 @@ export function createCallbackBatcher(host, options = {}) {
                 return flushPromise ?? false;
             if (flushPromise)
                 await flushPromise;
-            return pending.size > 0 ? api.flush() : true;
+            return pending.size > 0 ? drain(false, true) : true;
         },
         deliverUrgent,
         async settled() {
@@ -650,6 +672,7 @@ export function createCallbackBatcher(host, options = {}) {
             await Promise.all([...urgentSettlements]);
         },
         cancel() {
+            generation++;
             cancelTimer();
             pending.clear();
             awaitingRun = false;

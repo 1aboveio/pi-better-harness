@@ -1,7 +1,7 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { baseDir, ensureTaskDir, taskDir, getRegistryIoMetrics, listPendingCallbackMetasForOrigin, listActiveMetasForOrigin, inspectMeta, listMetas, listMetasForOrigin, listTaskRecords, logPathFor, metaPathFor, readMeta, resetRegistryIoMetrics, writeMeta } from "./registry.js";
+import { baseDir, ensureTaskDir, taskDir, getRegistryIoMetrics, listPendingCallbackMetasForOrigin, listActiveMetasForOrigin, inspectMeta, listMetas, listMetasForOrigin, listTaskRecords, logPathFor, metaPathFor, readMeta, resetRegistryIoMetrics, writeMeta, observationRevisionForOrigin, observeOriginActivity } from "./registry.js";
 import type { BackgroundTaskMeta } from "./types.js";
 
 describe("registry meta sweep cache", () => {
@@ -70,6 +70,20 @@ function fixtureMeta(status: BackgroundTaskMeta["status"], name: string): Backgr
 }
 
 describe("session-owned registry index", () => {
+  it.each([1, 16, 32, 256])("refreshes a recent marker without scanning %i entries", (count) => {
+    const origin = { cwd: "/tmp/project", sessionId: `recent-${count}-${Date.now()}` };
+    const tasks = Array.from({ length: count }, (_, index) => ({ ...fixtureMeta("running", String(index)), callbackOrigin: origin }));
+    for (const task of tasks) writeMeta(task);
+    const revision = observationRevisionForOrigin(origin);
+    resetRegistryIoMetrics();
+    writeMeta({ ...tasks[0]!, name: "updated" });
+    expect(getRegistryIoMetrics()).toMatchObject({ indexDirectoryReads: 0, metadataFileReads: 0, fullDirectoryReads: 0 });
+    expect(observationRevisionForOrigin(origin)).not.toBe(revision);
+    expect(observeOriginActivity(origin, [], tasks[0]!.id).rows[0]?.name).toBe("updated");
+    writeMeta({ ...tasks[0]!, status: "succeeded", endedAt: Date.now() });
+    expect(observeOriginActivity(origin, [], tasks[0]!.id).rows[0]?.status).toBe("succeeded");
+  });
+
   it("lists only metadata owned by the requested session", () => {
     const sessionId = `session-a-${process.pid}-${Date.now()}`;
     const ours = fixtureMeta("running", "owned");

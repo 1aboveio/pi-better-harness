@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -293,4 +293,70 @@ test("one or sixteen concurrent scheduling hints use the same bounded source cal
     assert.deepEqual({ probes: probes - previous.probes, dueReads: dueReads - previous.dueReads }, { probes: 1, dueReads: 1 });
     assert.equal(host.activity()["observation-subagents"]?.state, "restart-required");
   } finally { host.close(); store.close(); }
+});
+
+test("a covered follower requires fresh namespace proof when taking, renewing, and committing a turn", { skip: !supported }, async t => {
+  const agent = mkdtempSync(join(realpathSync(tmpdir()), "embedded-observation-namespace-"));
+  const previousDurable = process.env.PI_SUBAGENT_DURABLE_DIR;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  t.after(() => {
+    if (previousDurable !== undefined) process.env.PI_SUBAGENT_DURABLE_DIR = previousDurable;
+    rmSync(agent, { recursive: true, force: true });
+  });
+  const shared = openSharedBackground(agent, "candidate");
+  const store = openStore({ path: shared.database, sharedBackground: true });
+  shared.activate();
+  const logs: string[] = [];
+  const host = sharedObservationRuntime(shared, store, createWorkBudget(), "build", message => logs.push(message));
+  const writer: ObservationWriter = { instanceId: shared.owner.instance, buildId: "build", role: "serving",
+    coordination: store.coordinationStatus(), sources: { background: "fenced" },
+    observationCapabilities: [SHARED_OBSERVATION_CAPABILITY], schedules: ["background"] };
+  const registration = join(shared.root, "server-registration-v1.json");
+  const replaceAuthority = () => writeFileSync(registration, "{}", { mode: 0o600, flag: "wx" });
+  let dueReads = 0, commits = 0, hints = 0;
+  let started!: () => void, resume!: () => void;
+  const observing = new Promise<void>(resolve => { started = resolve; });
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  host.register({ id: "background", coverage: () => ({ status: "verified", writers: [writer] }),
+    due: () => { dueReads++; return { revision: 1, items: [{ id: "due" }] }; }, revision: () => 1,
+    async observe() { started(); await paused; },
+    commit: () => { commits++; return true; }, committed: () => { hints++; },
+  });
+  try {
+    const lease = store.sharedObservationLease();
+    const incumbent = lease.acquire("incumbent", () => true, ["background"])!;
+    assert.ok(incumbent);
+    replaceAuthority();
+    await host.run();
+    assert.equal(host.activity()["observation-background"]?.state, "standby");
+    assert.deepEqual(logs, []);
+    assert.equal(lease.release(incumbent), true);
+
+    await host.run();
+    assert.match(logs.at(-1)!, /namespace changed or is registered to a daemon/);
+    assert.equal(store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY), null);
+    assert.equal(dueReads, 0);
+
+    rmSync(registration);
+    const batch = host.run()!;
+    await Promise.race([observing, batch.then(() => assert.fail("batch did not start observation"))]);
+    assert.equal(store.readDiscoveryClaim(SHARED_OBSERVATION_CAPABILITY)?.hostId, shared.owner.instance);
+    replaceAuthority();
+    resume();
+    await batch;
+    assert.equal(commits, 0);
+    assert.equal(hints, 0);
+    assert.equal(logs.length, 2);
+    assert.match(logs.at(-1)!, /namespace changed or is registered to a daemon/);
+
+    await host.run();
+    assert.equal(dueReads, 1, "renewal must verify before reading a new due page");
+    assert.equal(logs.length, 3);
+    assert.match(logs.at(-1)!, /namespace changed or is registered to a daemon/);
+
+    rmSync(registration);
+    await host.run();
+    assert.equal(commits, 1);
+    assert.equal(hints, 1);
+  } finally { resume(); host.close(); store.close(); }
 });

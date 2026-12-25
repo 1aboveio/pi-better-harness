@@ -55,34 +55,46 @@ function decode(raw: unknown) {
     gate: "gate" in raw ? gateSettings(raw.gate) : defaultGate, ...selection };
 }
 
-// Atomic settings writes replace the inode. Avoid locking and parsing on every observed tool.
-let cache: { stamp: string; scenarios: string[]; revision: string; gate: typeof defaultGate; selected?: Set<string> } | undefined;
-function settingsForSession(sessionId: string) {
-  try {
-    const path = harnessSettingsPath();
-    const file = statSync(path, { throwIfNoEntry: false });
-    if (!file) return;
-    const stamp = [path, file.dev, file.ino, file.ctimeMs, file.size].join("/");
-    if (cache?.stamp !== stamp) {
-      const setting = readSupervisorSettings();
-      cache = { stamp, revision: setting.revision ?? "initial", scenarios: setting.enabled ? setting.scenarios : [], gate: setting.gate,
-        selected: setting.scope === "selected" ? new Set(setting.sessionIds) : undefined };
-    }
-    if (!cache.selected || cache.selected.has(sessionId)) return cache;
-  } catch { /* Unreadable settings do not enable Supervisor. */ }
+type SupervisorSettingsSnapshot = { scenarios: string[]; revision: string; gate: typeof defaultGate; selected?: Set<string> };
+
+// Atomic settings writes replace the inode. Share one snapshot across sessions at a watched source.
+export function createSupervisorSettingsReader(seams?: HarnessSettingsSeams) {
+  let stamp: string | undefined;
+  let snapshot: SupervisorSettingsSnapshot | undefined;
+  return () => {
+    try {
+      const path = harnessSettingsPath(seams);
+      const file = statSync(path, { throwIfNoEntry: false });
+      if (file) {
+        const current = [path, file.dev, file.ino, file.ctimeMs, file.size].join("/");
+        if (stamp === current) return snapshot;
+        const setting = readSupervisorSettings(seams);
+        snapshot = { revision: setting.revision ?? "initial", scenarios: setting.enabled ? setting.scenarios : [], gate: setting.gate,
+          selected: setting.scope === "selected" ? new Set(setting.sessionIds) : undefined };
+        stamp = current;
+        return snapshot;
+      }
+    } catch { /* Unreadable settings do not enable Supervisor. */ }
+    stamp = snapshot = undefined;
+  };
+}
+
+const readSnapshot = createSupervisorSettingsReader();
+
+export function supervisorSettingsForSession(settings: SupervisorSettingsSnapshot | undefined, sessionId: string) {
+  if (settings && (!settings.selected || settings.selected.has(sessionId))) return settings;
 }
 
 export function enabledScenarios(sessionId: string): string[] {
-  return settingsForSession(sessionId)?.scenarios ?? [];
+  return supervisorSettingsForSession(readSnapshot(), sessionId)?.scenarios ?? [];
 }
 
 export function scenarioRevision(scenario: string, sessionId: string) {
-  const settings = settingsForSession(sessionId);
-  if (settings?.scenarios.includes(scenario)) return settings.revision;
+  return observationSettings(sessionId, scenario)?.revision;
 }
 
 export function observationSettings(sessionId: string, scenario = "stall-diagnosis") {
-  const settings = settingsForSession(sessionId);
+  const settings = supervisorSettingsForSession(readSnapshot(), sessionId);
   if (settings?.scenarios.includes(scenario)) return settings;
 }
 

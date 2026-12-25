@@ -19,7 +19,29 @@ the registered list-tool test bounds filtering, formatting and cursor reads.
 CPU time and wall time are diagnostic metrics, not fixed pass/fail thresholds on
 shared runners. Set `PI_PERF_REPORT` to an output file to retain the JSON report.
 
-## CI Selection
+## Runtime I/O
+
+`npm run test:runtime-io` runs in the `scripts-1` lane whenever `workspace-ci`
+is selected. Run it from the repository root after `npm ci`. The fixtures use
+temporary registries and databases. Compare counts from a single recovery tick
+after startup with 1, 16 and 32 unrelated Embedded hosts.
+
+| Workload | Regression check |
+| --- | --- |
+| One active task | One grant page, one owner lookup, one process probe and no deadline file reads across the group. |
+| Background-only followers with a current discovery holder | No namespace path checks, process probes or writes. Each follower still makes three SQLite reads per tick. |
+| 10,000 terminal records | Expiry searches the running index without a temporary sort. |
+| Repeated callback failure | Automatic retries back off independently. A fresh completion remains eligible within its own batch window. |
+| Unchanged diagnostics journal | A cold series of 1, 16 or 32 unrelated successes takes one journal read and one lock cycle. |
+| 24-hour deadline | Earlier results survive. A failed stop remains recoverable and malformed records cannot block later pages. |
+
+The session counts refer to independent Embedded hosts. The Supervisor recipient
+tests separately count attachments sharing a timer inside one process. The SSH
+tests vary the number of recent tasks in one origin. These dimensions exercise
+different sources of repeated work. The package suites also check cancellation,
+missed notifications and teardown.
+
+## Assignment projection CI selection
 
 The existing `workspace-ci` job runs the budget for PR changes to assignment
 projection, Navigator, Goal activity, shared coordinator observation, their

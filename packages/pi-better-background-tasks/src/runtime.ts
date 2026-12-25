@@ -191,6 +191,8 @@ const HANDOFF_MAX_CHECK_MS = 4_000;
 const HANDOFF_LOST_GRACE_MS = 5_000;
 let scheduledWorkSuspended = false;
 const REMOTE_SESSION_POLL_MS = 100;
+const REMOTE_SESSION_IDLE_MAX_MS = 1_000;
+const REMOTE_SESSION_HEARTBEAT_MS = 10_000;
 
 const BLIND_OPERATION = "watch-blind";
 
@@ -610,7 +612,7 @@ function scheduleRemoteSessionPoll(
   clearRemoteSessionTimer(id);
   if (scheduledWorkSuspended) return;
   const dueAt = Date.now() + delayMs;
-  const timer = setTimeout(() => void sourceWork("remote-poll", id, () => scheduledWorkSuspended ? undefined : pollRemoteSession(pi, id, getActiveSession), dueAt), delayMs);
+  const timer = setTimeout(() => void sourceWork("remote-poll", id, () => scheduledWorkSuspended ? undefined : pollRemoteSession(pi, id, getActiveSession, delayMs), dueAt), delayMs);
   timer.unref();
   remoteSessionTimers.set(id, timer);
 }
@@ -634,6 +636,7 @@ async function pollRemoteSession(
   pi: ExtensionAPI,
   id: string,
   getActiveSession?: ActiveSessionProvider,
+  previousDelayMs = 0,
 ): Promise<void> {
   if (activePolls.has(id)) return;
   activePolls.add(id);
@@ -656,6 +659,19 @@ async function pollRemoteSession(
     }
     const latest = readMeta(id);
     if (!latest || latest.status !== "running") return;
+    // Only the heartbeat can be deferred. Persist every offset change, including
+    // empty decoded chunks, and let pending stops and terminal results run below.
+    if (poll.status === "running" && !poll.output && !poll.moreOutput &&
+        poll.logSize === latest.remote?.logOffset && !latest.stopRequestedAt && !latest.remote?.managed?.pendingStop) {
+      if (latest.lastCheckedAt === undefined || poll.commandResult.endedAt - latest.lastCheckedAt >= REMOTE_SESSION_HEARTBEAT_MS) {
+        latest.lastCheckedAt = poll.commandResult.endedAt;
+        writeMeta(latest);
+      }
+      // The independent process deadline and explicit stop both interrupt this wait.
+      const nextDelay = Math.min(REMOTE_SESSION_IDLE_MAX_MS, Math.max(REMOTE_SESSION_POLL_MS, previousDelayMs * 2));
+      scheduleRemoteSessionPoll(pi, id, nextDelay, getActiveSession);
+      return;
+    }
     if (latest.remote?.managed && poll.output) {
       latest.remote.managed.pendingLogStart = statSync(latest.logPath).size;
       checkpointSshMeta(latest);
@@ -688,7 +704,7 @@ async function pollRemoteSession(
     }
     if (poll.status === "running") {
       writeMeta(latest);
-      scheduleRemoteSessionPoll(pi, id, REMOTE_SESSION_POLL_MS, getActiveSession);
+      scheduleRemoteSessionPoll(pi, id, poll.moreOutput ? 0 : REMOTE_SESSION_POLL_MS, getActiveSession);
       return;
     }
     if (poll.status === "missing") {

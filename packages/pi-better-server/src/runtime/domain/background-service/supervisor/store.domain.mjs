@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/supervisor/store.ts. Do not edit directly.
 import { createHash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { appendFileSync, closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync, } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync, } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { validateCondition } from "../conditions.domain.mjs";
 import { SUPERVISOR_FENCE_WAIT_MS, SUPERVISOR_RECORD_VERSION, SUPERVISOR_TASK_ID_PATTERN, SUPERVISOR_TASK_ID_PREFIX, } from "./types.domain.mjs";
@@ -424,7 +424,10 @@ function stopRequestProblem(taskId) {
     };
 }
 export function readStopRequest(directory, taskId) {
-    return readJsonRecord(supervisorPaths(directory, taskId).stop, stopRequestProblem(taskId)).value;
+    const path = supervisorPaths(directory, taskId).stop;
+    if (!existsSync(path))
+        return undefined;
+    return readJsonRecord(path, stopRequestProblem(taskId)).value;
 }
 export function writeStopRequest(directory, request) {
     const existing = readStopRequest(directory, request.taskId);

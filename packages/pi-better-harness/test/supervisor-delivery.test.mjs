@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -812,7 +813,9 @@ test("idle handoff records the exact approval once, without a model turn, and su
   const f = await fixture(t);
   const file = f.manager.getSessionFile();
   f.manager.appendCustomEntry(REVIEW_ENTRY, { deliveryId: f.delivery.deliveryId, advice: f.delivery.approvedText });
+  const reads = countTranscriptReads(t, file);
   const [first, duplicate] = await Promise.all([f.reconcile(), f.reconcile()]);
+  assert.equal(reads(), 3, "one initial read per attempt and one fresh receipt read after the send");
   assert.equal(first.status, "receipt");
   assert.deepEqual(duplicate, { status: "pending", reason: "claim-unavailable" });
   assert.equal(f.sends, 1);
@@ -833,6 +836,61 @@ test("idle handoff records the exact approval once, without a model turn, and su
   assert.deepEqual(await recovery.reconcile("in-flight", f.delivery), first);
   assert.equal(recovery.claims, 0);
   assert.equal(recovery.sends, 0);
+});
+
+function countTranscriptReads(t, file) {
+  let reads = 0;
+  const original = readFileSync;
+  const spy = t.mock.method(fs, "readFileSync", (path, ...args) => {
+    if (path === file) reads++;
+    return original(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return () => reads;
+}
+
+test("revalidates a same-length transcript replacement while the durable claim is outstanding", { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const file = f.manager.getSessionFile();
+  const original = readFileSync(file, "utf8");
+  const paused = original.replace('"status":"active"', '"status":"paused"');
+  assert.notEqual(paused, original);
+  assert.equal(Buffer.byteLength(paused), Buffer.byteLength(original));
+  const reads = countTranscriptReads(t, file);
+  let releases = 0;
+  f.recipient.claimPending = async () => {
+    assert.equal(reads(), 1);
+    writeFileSync(`${file}.replacement`, paused);
+    renameSync(`${file}.replacement`, file);
+    return true;
+  };
+  f.recipient.releaseUnsentClaim = async () => { releases++; };
+  assert.deepEqual(await f.reconcile(), { status: "pending", reason: "scope-changed" });
+  assert.equal(reads(), 2);
+  assert.equal(releases, 1);
+  assert.equal(f.sends, 0);
+});
+
+test("steering reservation and arm share only the unchanged transcript read", { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const finish = await f.startStreaming();
+  const reads = countTranscriptReads(t, f.manager.getSessionFile());
+  f.recipient.allowsSteer = () => true;
+  let arms = 0;
+  f.recipient.armSteering = async () => { arms++; return true; };
+  try {
+    assert.deepEqual(await f.reconcile(), { status: "in-flight" });
+    assert.equal(f.claims, 1);
+    assert.equal(arms, 1);
+    assert.equal(f.sends, 1);
+    assert.equal(reads(), 1);
+    assert.deepEqual(messages(f.manager), []);
+  } finally { await finish(); }
+  const receipt = await f.reconcile("in-flight");
+  assert.equal(receipt.status, "receipt");
+  assert.equal(receipt.entryId, messages(f.manager)[0].id);
+  assert.equal(reads(), 2);
 });
 
 test("validates exact owner, branch and Outcome, and leaves no-turn policy to the existing boundary", { timeout: 5000 }, async t => {

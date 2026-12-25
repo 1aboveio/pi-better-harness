@@ -35,6 +35,7 @@ import { createRequire } from "node:module";
 import {
   appendFileSync,
   closeSync,
+  existsSync,
   fsyncSync,
   linkSync,
   mkdirSync,
@@ -575,7 +576,10 @@ function stopRequestProblem(taskId: string): (value: unknown) => string | undefi
 }
 
 export function readStopRequest(directory: string, taskId: string): SupervisorStopRequest | undefined {
-  return readJsonRecord<SupervisorStopRequest>(supervisorPaths(directory, taskId).stop, stopRequestProblem(taskId)).value;
+  const path = supervisorPaths(directory, taskId).stop;
+  // Check on every tick, but avoid a failed open and exception for idle runners.
+  if (!existsSync(path)) return undefined;
+  return readJsonRecord<SupervisorStopRequest>(path, stopRequestProblem(taskId)).value;
 }
 
 /** Keep the earliest request time when a stop is repeated. */

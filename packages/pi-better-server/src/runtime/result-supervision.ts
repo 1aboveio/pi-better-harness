@@ -10,7 +10,7 @@ import type { BackgroundRequests } from "../../../operation-coordinator/src/back
 import type { ResultSupervision } from "../../../operation-coordinator/src/result-supervision.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
 import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
-import { executionOwnerAbsent, RESULT_OBSERVATION_INTERVAL_MS as verificationIntervalMs, sharedRecoveryCheck, sharedResultSupervisionPage, withSharedRecoveryFence, type ExecutionOwner, type SharedBackground } from "./shared-background.ts";
+import { executionOwnerAbsent, RESULT_OBSERVATION_INTERVAL_MS as verificationIntervalMs, hasRecoveryLaunch, sharedResultSupervisionPage, withSharedRecoveryFence, type ExecutionOwner, type SharedBackground } from "./shared-background.ts";
 // @ts-expect-error Generated canonical supervisor.
 import { createLocalSupervisor } from "./domain/background/supervisor/supervisor.mjs";
 // @ts-expect-error Generated canonical durable task records.
@@ -110,7 +110,8 @@ export class RuntimeResultSupervision {
   private readonly shared?: SharedBackground;
   private readonly sharedJournal?: any;
   private readonly discoverShared: () => boolean;
-  private sharedRecoveryCursor = 0;
+  private sharedRecoveryCursor: number | string = 0;
+  private scanning = false;
   private nextSharedRecovery = 0;
   constructor(root: string, epoch: string, verificationMs = 30_000, shared?: SharedBackground,
       discoverShared = () => true) {
@@ -229,6 +230,7 @@ export class RuntimeResultSupervision {
         try {
           const page = sharedResultSupervisionPage(this.shared!, this.store, this.sharedJournal, this.sharedRecoveryCursor, id => this.active.has(id));
           this.sharedRecoveryCursor = page.next;
+          this.scanning = page.scanning;
           for (const grant of page.eligible) this.retain(grant);
         } catch (error) { this.observationReason ??= String(error); }
       }
@@ -249,7 +251,9 @@ export class RuntimeResultSupervision {
         this.dirty.delete(id);
         const entry = this.active.get(id)!;
         let grant = entry.grant;
-        if (this.shared && !discoverShared && grant.epoch !== this.epoch) { this.forget(id); continue; }
+        if (this.shared && grant.epoch !== this.epoch && (!discoverShared || (!this.scanning && id !== exactOperationId))) {
+          this.forget(id); continue;
+        }
         this.metrics.deadlineLatenessMs = Math.max(this.metrics.deadlineLatenessMs, Math.max(0, now - entry.due));
         entry.due = now + verificationIntervalMs;
         const operation = this.store.getOperation(grant.operationId);
@@ -289,10 +293,9 @@ export class RuntimeResultSupervision {
           const owner = this.sharedJournal.executionOwner(operation.operationId);
           // The admitting host remains the execution owner. A peer only needs
           // publication authority once the exact runner has finished.
-          if (!owner || grant.epoch !== owner.instance) continue;
-          const check = sharedRecoveryCheck(grant.directory, operation.taskId, () => executionOwnerAbsent(owner), false, id === exactOperationId);
-          entry.due = check.due;
-          if (!check.absent) continue;
+          if (!owner || grant.epoch !== owner.instance || grant.hostId !== `server:${owner.instance}`) continue;
+          if (id !== exactOperationId && !hasRecoveryLaunch(this.shared!, operation.taskId)) { this.forget(id); continue; }
+          if (!withSharedRecoveryFence(grant.directory, operation.taskId, () => executionOwnerAbsent(owner))) continue;
         }
         this.metrics.inspections++;
         // Publication uses the fenced verdict, never the diagnostic alive flags.

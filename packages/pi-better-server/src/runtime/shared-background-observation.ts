@@ -1,6 +1,8 @@
 import type { BackgroundRequest, BackgroundRequests } from "../../../operation-coordinator/src/background-requests.ts";
 import type { ResultSupervision } from "../../../operation-coordinator/src/result-supervision.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
+import type { OperationRecord } from "../../../operation-coordinator/src/types.ts";
+import type { ExpirySweep } from "./task-expiry.ts";
 // @ts-expect-error Generated canonical request key.
 import { backgroundRequestStorageKey } from "./domain/coordinator/src/background-requests.mjs";
 import { executionOwnerAbsent, missingBackgroundReceipt, RESULT_OBSERVATION_INTERVAL_MS, type ExecutionOwner, type SharedBackground } from "./shared-background.ts";
@@ -9,8 +11,9 @@ import type { ObservationCoverage, SharedObservationSource } from "./shared-obse
 type ResultModule = typeof import("./result-supervision.ts");
 type Recovery = ReturnType<ResultModule["recoverSharedSupervisedResult"]>;
 type RecoveredDelivery = NonNullable<NonNullable<Recovery>["delivery"]>;
-type Item = { id: string; owner: ExecutionOwner } & ({ grant: ResultSupervision } | { request: BackgroundRequest });
-type Observation = { absent: boolean; recoverResult?: ResultModule["recoverSharedSupervisedResult"]; recovery?: Recovery };
+type Item = { id: string } & ({ expired: OperationRecord } | ({ owner: ExecutionOwner } & ({ grant: ResultSupervision } | { request: BackgroundRequest })));
+type Observation = { absent: boolean; recoverResult?: ResultModule["recoverSharedSupervisedResult"]; recovery?: Recovery;
+  expiry?: ReturnType<ExpirySweep["prepare"]> };
 
 function usableOwner(owner: ExecutionOwner | undefined): owner is ExecutionOwner {
   return !!owner && Number.isSafeInteger(owner.pid) && owner.pid > 0 && typeof owner.start === "string" && owner.start.length > 0;
@@ -18,7 +21,7 @@ function usableOwner(owner: ExecutionOwner | undefined): owner is ExecutionOwner
 
 export function backgroundObservationSource(shared: SharedBackground, store: Store, journal: BackgroundRequests,
     coverage: () => ObservationCoverage, deliver: (delivery: RecoveredDelivery) => void, log: (message: string) => void): SharedObservationSource<Item, Observation> {
-  let grantCursor: number | null = 0;
+  let grantCursor: number | string | null = 0;
   let reservationCursor: string | null = "";
   let nextDue = 0, seenRevision = -1, seenWork = false;
   let advance: () => void;
@@ -29,6 +32,13 @@ export function backgroundObservationSource(shared: SharedBackground, store: Sto
     revision,
     due(now, limit) {
       const current = revision();
+      // Crossing the lifetime limit does not change the journal revision.
+      // Include owner-local tasks and admissions that never wrote launch.json.
+      const expired = shared.expiry.due(store, true, log);
+      if (expired.length) {
+        advance = () => { nextDue = 0; };
+        return { revision: current, items: expired.slice(0, limit).map(op => ({ id: op.operationId, expired: op })) };
+      }
       if (current === seenRevision && now < nextDue) return { revision: current, items: [] };
 
       // Share the batch budget between grants and reservations, independently
@@ -69,6 +79,7 @@ export function backgroundObservationSource(shared: SharedBackground, store: Sto
       return { revision: current, items };
     },
     async observe(item, batch) {
+      if ("expired" in item) return { absent: false, expiry: shared.expiry.prepare(store, item.expired, log, shared.supervisorDirectory) };
       const absent = batch.observeProcess(item.owner, RESULT_OBSERVATION_INTERVAL_MS).status === "absent";
       if (!absent || "request" in item) return { absent };
       const { recoverSharedSupervisedResult: recoverResult } = await import("./result-supervision.ts");
@@ -76,6 +87,11 @@ export function backgroundObservationSource(shared: SharedBackground, store: Sto
     },
     commit(results) {
       for (const { item, observation } of results) {
+        if ("expired" in item) {
+          const plan = observation.expiry;
+          if (plan && !plan.stop) shared.expiry.publishFenced(store, item.expired, plan.publication, log);
+          continue;
+        }
         if (!observation.absent) continue;
         if ("request" in item) {
           journal.recoverShared(item.request, missingBackgroundReceipt(item.request, true), executionOwnerAbsent);
@@ -90,7 +106,8 @@ export function backgroundObservationSource(shared: SharedBackground, store: Sto
       advance();
       // The coordinator's terminal write feeds the existing scoped Background
       // change journal and callback queue atomically. Other effects follow commit.
-      for (const { observation } of results) {
+      for (const { item, observation } of results) {
+        if ("expired" in item && observation.expiry?.stop) shared.expiry.sendStop(item.expired, observation.expiry.stop, log);
         observation.recovery?.recordLoss?.();
         if (observation.recovery?.delivery) deliver(observation.recovery.delivery);
       }

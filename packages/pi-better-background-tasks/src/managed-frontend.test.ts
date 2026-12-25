@@ -10,6 +10,30 @@ import { rowCursorKey } from './shared-log-utils.js';
 const context = (branch: any[] = []) => ({ cwd: '/workspace', isIdle: () => true, sessionManager: { getSessionId: () => 'native', getBranch: () => branch } } as any);
 beforeEach(() => { fixture.request.mockReset(); fixture.history.mockReset(); fixture.enqueue.mockReset();fixture.urgent.mockReset(); fixture.observe = undefined; });
 
+it('checks a long branch once across repeated lookups and appends, then drops sibling membership', () => {
+    const branch = Array.from({ length: 10_000 }, (_, index) => ({ id: String(index), parentId: String(index - 1) }));
+    const ctx = context(branch);
+    const manager = ctx.sessionManager;
+    manager.getBranch = vi.fn(() => branch);
+    manager.getLeafId = () => branch.at(-1)?.id;
+    manager.getLeafEntry = () => branch.at(-1);
+    const { host } = createManagedBackgroundFrontend({ registerTool: vi.fn() } as any);
+    const origin = { cwd: ctx.cwd, sessionId: 'native' };
+    host.start(ctx, false);
+    try {
+        for (let index = 0; index < 1_000; index++) {
+            expect(host.isParentOriginActive(origin, '0')).toBe(true);
+            if (index % 100 === 0) branch.push({ id: `append-${index}`, parentId: manager.getLeafId() });
+        }
+        expect(host.isParentOriginActive(origin, 'append-900')).toBe(true);
+        expect(manager.getBranch).toHaveBeenCalledTimes(1);
+        branch.splice(9_999, branch.length, { id: 'sibling', parentId: '9998' });
+        expect(host.isParentOriginActive(origin, 'append-900')).toBe(false);
+        expect(host.isParentOriginActive(origin, 'sibling')).toBe(true);
+        expect(manager.getBranch).toHaveBeenCalledTimes(2);
+    } finally { host.close(); }
+});
+
 it('shares one sorted, filtered, byte-bounded page across all three list aliases', async () => {
     const ctx = context();
     const origin = { cwd: ctx.cwd, sessionId: 'native' };

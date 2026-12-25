@@ -694,6 +694,11 @@ jobs:
           npm install --global @openai/codex@0.159.2
           test "$(codex --version)" = "codex-cli 0.159.2"
 
+      - name: Runtime I/O, retry and expiry budgets
+        if: matrix.lane == 'scripts-1'
+        timeout-minutes: 3
+        run: npm run test:runtime-io
+
       - name: Select assignment projection performance checks
         if: matrix.lane == 'scripts-1'
         id: performance-scope

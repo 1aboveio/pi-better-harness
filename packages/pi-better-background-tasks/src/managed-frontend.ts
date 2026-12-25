@@ -53,16 +53,35 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     let observing = false;
     let requestedNavigatorObservation = false;
     const scopeOf = (context: ExtensionContext) => JSON.stringify([context.cwd, context.sessionManager.getSessionId()]);
+    type Session = ExtensionContext['sessionManager'];
+    let branchIndex: { manager: Session; leaf: string | null; ids: Set<string> } | undefined;
+    const onBranch = (manager: Session, id: string) => {
+        // Older hosts without a leaf cursor need a fresh membership check.
+        if (typeof manager.getLeafId !== 'function') return manager.getBranch().some(entry => entry.id === id);
+        const leaf = manager.getLeafId();
+        if (branchIndex?.manager !== manager || branchIndex.leaf !== leaf) {
+            const entry = manager.getLeafEntry?.();
+            if (branchIndex?.manager === manager && entry && entry.id === leaf && entry.parentId === branchIndex.leaf) {
+                branchIndex.ids.add(entry.id);
+                branchIndex.leaf = leaf;
+            } else {
+                branchIndex = { manager, leaf, ids: new Set(manager.getBranch().map(entry => entry.id)) };
+            }
+        }
+        return branchIndex.ids.has(id);
+    };
     const ownership = new Map<string, { operationId: string; owner: { kind: string; sessionId: string; workspace: string } }>();
     const adoptContext = (context: ExtensionContext) => {
-        if (adoptedScope !== undefined && adoptedScope !== scopeOf(context)) {
+        const scope = scopeOf(context);
+        if (adoptedScope !== undefined && adoptedScope !== scope) {
+            branchIndex = undefined;
             ownership.clear(); rows = []; legacyRows = []; details.clear(); logs.clear(); detailReads.clear(); retainedTasks.clear(); generation++;
             snapshotRevision = undefined;
             detailRevisions = undefined;
             pendingAttention.clear();
             resetAvailability();
         }
-        ctx = context; adoptedScope = scopeOf(context);
+        ctx = context; adoptedScope = scope;
     };
     const rememberOwnership = (proof: any, context: ExtensionContext) => {
         if (!proof || typeof proof.id !== 'string' || typeof proof.operationId !== 'string'
@@ -83,7 +102,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         try { console.error('[background-handoff-frontend]', output); } catch { /* diagnostics never own delivery */ }
     };
     const active = (origin: any, branch?: string | null) => Boolean(ctx && origin.cwd === ctx.cwd && origin.sessionId === ctx.sessionManager.getSessionId()
-        && (!branch || ctx.sessionManager.getBranch().some(entry => entry.id === branch)));
+        && (!branch || onBranch(ctx.sessionManager, branch)));
     const request = (tool: string, params: any) => {
         if (!ctx)
             throw new Error('Native Background session unavailable');
@@ -273,10 +292,15 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         },
         async reconcileNow() { await reconcile(); while (refresh) await refresh; },
         start(context: ExtensionContext, restore = true) {
+            branchIndex = undefined;
             adoptContext(context); generation++; observing = false; requestedNavigatorObservation = false;
             if (restore) activate();
         },
-        noteParentContext(context: ExtensionContext) { adoptContext(context); generation++; if (managedSelected()) void reconcile().catch(() => undefined); },
+        noteParentContext(context: ExtensionContext) {
+            branchIndex = undefined;
+            adoptContext(context); generation++;
+            if (managedSelected()) void reconcile().catch(() => undefined);
+        },
         close() {
             clearTimeout(handoffRetry);
             clearTimeout(attentionRetry);
@@ -285,6 +309,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             observing = false;
             requestedNavigatorObservation = false;
             ctx = undefined;
+            branchIndex = undefined;
             adoptedScope = undefined;
             generation++;
             rows = [];

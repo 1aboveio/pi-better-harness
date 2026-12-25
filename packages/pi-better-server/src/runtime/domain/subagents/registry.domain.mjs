@@ -423,6 +423,11 @@ function sleepMs(ms) {
 function lockTimeout(id) {
     return new Error(`Timed out writing metadata for ${id}`);
 }
+export function isRunStorageBusy(error) {
+    return error?.code === "store-busy"
+        || (error instanceof Error && error.message.startsWith("Timed out writing metadata for "))
+        || isSqliteBusy(error);
+}
 let ownStartKnown = false;
 let ownStartCache;
 const foreignStartCache = new Map();

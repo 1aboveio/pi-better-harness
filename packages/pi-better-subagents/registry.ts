@@ -860,6 +860,12 @@ function lockTimeout(id: string): Error {
     return new Error(`Timed out writing metadata for ${id}`);
 }
 
+export function isRunStorageBusy(error: unknown): boolean {
+    return (error as { code?: string })?.code === "store-busy"
+        || (error instanceof Error && error.message.startsWith("Timed out writing metadata for "))
+        || isSqliteBusy(error);
+}
+
 let ownStartKnown = false;
 let ownStartCache: string | undefined;
 const foreignStartCache = new Map<number, { token: string | undefined; at: number }>();
