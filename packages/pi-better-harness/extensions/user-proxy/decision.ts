@@ -64,10 +64,14 @@ const choiceAbout = /^\s+(?:choices?|selections?|decisions?|reviews?|discussions
 const sentenceBoundary = /[.!?;](?=\s|$)/u;
 const quotedPrompt = /(?:^|(?<=[\r\n]))[^\S\r\n]*>[^\r\n]*|(?<!`)(`+)(?!`)[\s\S]*?(?:(?<!`)\1(?!`)|$)|"(?:\\[\s\S]?|[^"\\])*(?:"|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|(?<![\p{L}\p{N}_])'(?=\S)(?:[^']|'(?=[\p{L}\p{N}_]))*(?:'|$)/gu;
 const indirectLead = /["“”‘`>]|(?<![\p{L}\p{N}_])'|\b(?:no|ask(?:s|ed|ing)?|tell|tells|told|say|says|said|wrote|written|read|reads|quot\w*|examples?|report(?:ed|ing)|mention\w*|instruct\w*|discuss\w*|suggested|recommended|wants|whether|why|how|should\s+(?:i|we))\b/iu;
-const uncertainChoice = /\b(?:not|never|avoid|unless|after|before|following|once|when|while|until)\b|\b[\p{L}]+n['’]t\b|\bnon[- ](?:sort|order|arrang|rank)|\b(?:and|or|then)\s+(?:run|execute)\b/iu;
-const executionClause = /(?:^|[.!?;]\s+|\n)\s*(?:please\s+)?(?:run|execute)\b/iu;
+const uncertainChoice = /\b(?:not|never|avoid|unless|after|before|following|once|when|while|until)\b|\b[\p{L}]+n['’]t\b|\bnon[- ](?:sort|order|arrang|rank)/iu;
+const executionClause = /(?:^|[.!?;]\s+|\n|\b(?:and|or|then)\s+)\s*(?:please\s+)?(?:run|execute)\b/iu;
+const separateReservation = /^\s*(?:please\s+)?(?:do\s+not|don['’]t|never\s+(?:choose|decide|pick|select)|no\s+need\s+to|only\s+(?:if|after|once|when)|ask\s+me|wait|confirm\s+with\s+me|manual\s+only)\b|\b(?:only\s+i\s+(?:can|will)|i(?:\s+will|['’]ll)\s+(?:choose|decide|pick|select))\b/iu;
+const detachedCondition = /^\s*(?:if|unless)\b[^,]*$/iu;
+const decisionReference = /\b(?:do\s+(?:so|it)|(?:this|that|the)\s+(?:choice|decision|selection))\b/iu;
+const conditionWord = /\bif\b/iu;
 const politeConditional = /\b(?:appreciate|grateful|helpful)\b[^.!?;,]*\bif\s+you\s+(?:could|would|can)\b[^.!?;,]*$/iu;
-const purposeBoundary = /[.!?;](?=\s|$)|\b(?:then|how|whether)\b/iu;
+const purposeBoundary = /\b(?:then|how|whether)\b/iu;
 const orderingAction = /^\s*(?:(?:can|could|should|would|will|best|[\p{L}-]+ly)\s+){0,4}(sort(?:s|ing)?|order(?:s|ing)?|arrang(?:e|es|ing)|rank(?:s|ing)?)\b(?!\s+of\b)/iu;
 const sortingWord = /\bsort(?:s|ing)?\b/iu;
 const orderingModifier = /\b(?:ordering|arranging|ranking)\b/iu;
@@ -90,18 +94,26 @@ function asksForSorting(prompt: string): boolean {
   // Keep offsets so authority checks and operands still see the original text.
   const prose = prompt.replace(quotedPrompt, span => "\0".repeat(span.length));
   const choice = choiceCue.exec(prose);
-  if (!choice || uncertainChoice.test(prompt) || executionClause.test(prompt) ||
+  if (!choice || executionClause.test(prompt) ||
     clauseWord.test(choice[1]) || qualifierBoundary.test(choice[1])) return false;
   const prefix = prose.slice(0, choice.index);
-  const leadStart = prefix.length - prefix.split(sentenceBoundary).at(-1)!.length;
+  const before = prefix.split(sentenceBoundary);
+  const leadStart = prefix.length - before.pop()!.length;
   const leadIn = prompt.slice(leadStart, choice.index);
   const tailStart = choice.index + choice[0].length;
-  const tail = prompt.slice(tailStart);
-  if (indirectLead.test(leadIn) || choiceAbout.test(tail) || choiceCue.test(prose.slice(tailStart)) ||
-    /\bif\b/iu.test(tail) || /\bif\b/iu.test(prompt.slice(0, leadStart) + leadIn.replace(politeConditional, ""))) return false;
+  const rest = prose.slice(tailStart);
+  const [choiceTail, ...after] = rest.split(sentenceBoundary);
+  const tail = prompt.slice(tailStart, tailStart + choiceTail.length);
+  if (indirectLead.test(leadIn) || choiceAbout.test(tail) || choiceCue.test(rest) ||
+    uncertainChoice.test(prose.slice(leadStart, tailStart) + choiceTail) ||
+    conditionWord.test(choiceTail) || conditionWord.test(leadIn.replace(politeConditional, ""))) return false;
+  // Detached facts do not qualify the choice. Separate instructions and
+  // conditions that refer back to the decision still constrain it.
+  if ([...before, ...after].some(sentence => separateReservation.test(sentence) || detachedCondition.test(sentence) ||
+    decisionReference.test(sentence) && (uncertainChoice.test(sentence) || /\b(?:if|whether|depends?)\b/iu.test(sentence)))) return false;
   // Use the decision's modifiers or its purpose. A later step or an
   // incidental mention in another clause cannot disambiguate a name.
-  const clause = tail.slice(0, prose.slice(tailStart).split(purposeBoundary, 1)[0].length);
+  const clause = tail.slice(0, choiceTail.split(purposeBoundary, 1)[0].length);
   const hasData = localData.test(`${leadIn} ${choice[1]} ${clause}`);
   if (sortingWord.test(choice[1]) || hasData && orderingModifier.test(choice[1])) return true;
   let purpose = clause;
