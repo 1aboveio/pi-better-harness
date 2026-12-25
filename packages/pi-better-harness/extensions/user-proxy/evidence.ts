@@ -11,7 +11,9 @@ export const ENTRY = "harness-user-proxy";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 const QUESTIONNAIRE_EXCERPT_LIMIT = 450;
+const EVIDENCE_ROW_LIMIT = 8;
 type QuestionnaireDetails = { userProxy?: unknown; cancelled?: boolean; answers?: unknown[]; globalNote?: unknown };
+type EvidenceRow = [index: number, text: string];
 
 export function sensitive(text: string) {
   return /(?:bearer\s+\S+|-----BEGIN .*PRIVATE KEY|(?:secret|password|token|api[_-]?key)\s*["']?\s*[:=]|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{10,}|:\/\/[^/\s]+:[^/\s]+@)/i.test(text);
@@ -36,10 +38,21 @@ function respectReservation(text: string) {
 // transition message, including reservations and every subsequent clarification.
 function startsSeparateTask(text: string) {
   const instruction = text.normalize("NFKC").trimStart();
-  // Never treat a quoted example or a delegation of one subdecision as a reset.
   if (/["“”`]|^>/.test(instruction)) return false;
-  // A task heading or purpose clause can end the introduction. A noun phrase such as "new task count" cannot.
-  return /(?:^|[.!?。！？]\s*)(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?=[ \t]*(?:[:\r\n]|[.!?。！？](?:\s|$)|$)|[ \t]+(?:is[ \t]+)?to\b)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(instruction);
+  // A close-then-switch instruction has a specific opening. Other preceding prose can introduce literal copy.
+  const opening = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+(?=(?:please )?(?:start |begin |switch to |move to |work on ))/iu, "");
+  return /^(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?=[ \t]*(?::|[.!?。！？](?:\s|$)|$)|[ \t]+(?:is[ \t]+)?to[ \t]+\S)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(opening);
+}
+
+function questionnaireReply(details: QuestionnaireDetails) {
+  const answers = JSON.stringify(details.answers);
+  check(answers.length <= QUESTIONNAIRE_EXCERPT_LIMIT, "Questionnaire answer exceeds decision budget");
+  const note = typeof details.globalNote === "string" && details.globalNote.trim() ? details.globalNote : "";
+  check(!sensitive(answers) && !sensitive(note), "Sensitive context");
+  if (!note) return answers;
+  const quoted = JSON.stringify(note);
+  check(quoted.length <= QUESTIONNAIRE_EXCERPT_LIMIT, "Questionnaire note exceeds decision budget");
+  return `${answers} | User note: ${quoted}`;
 }
 
 function instructions(branch: SessionEntry[]) {
@@ -53,20 +66,29 @@ function instructions(branch: SessionEntry[]) {
     }
     if (entry.type !== "message" || entry.message.role !== "user") continue;
     const content = entry.message.content;
-    const first = typeof content === "string" ? content : content[0]?.type === "text" ? content[0].text : "";
-    if (startsSeparateTask(first)) {
+    const text = typeof content === "string" ? content : content.every(block => block.type === "text")
+      ? content.map(block => block.text).join("\n") : "";
+    if (startsSeparateTask(text)) {
       start = i;
       break;
     }
   }
   const messages: string[] = [];
+  const replies: EvidenceRow[] = [];
   let remaining = 12000;
   for (let i = start; i < branch.length; i++) {
     const entry = branch[i];
     check((entry.type as string) !== "context_edit", "Edited task context");
     if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask_user_question") {
-      const details = entry.message.details as QuestionnaireDetails | undefined;
-      if (details && !details.userProxy) respectReservation(JSON.stringify([details.answers, details.globalNote]));
+      const result = entry.message;
+      const details = result.details as QuestionnaireDetails | undefined;
+      if (details && !details.userProxy) {
+        respectReservation(JSON.stringify([details.answers, details.globalNote]));
+        if (!result.isError && !details.cancelled && details.answers) {
+          check(replies.length < EVIDENCE_ROW_LIMIT, "Questionnaire history exceeds decision budget");
+          replies.push([i, `${entry.id} Prior questionnaire (user reply): ${questionnaireReply(details)}`]);
+        }
+      }
     }
     if (entry.type !== "message" || entry.message.role !== "user") continue;
     const content = entry.message.content;
@@ -84,7 +106,7 @@ function instructions(branch: SessionEntry[]) {
     messages.push(text);
   }
   check(messages.length, "Missing user instruction");
-  return { messages, start };
+  return { messages, replies, start };
 }
 
 export function capture(ctx: ExtensionContext, toolCallId: string, questions: Question[]) {
@@ -101,7 +123,7 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
   const turn = [...branch].reverse().find(e => e.type === "message" && e.message.role === "assistant");
   check(turn?.type === "message" && turn.message.role === "assistant" && turn.message.content.some(c =>
     c.type === "toolCall" && c.name === "ask_user_question" && c.id === toolCallId), "Missing original assistant turn");
-  const { messages: [intent, ...clarifications], start } = instructions(branch);
+  const { messages: [intent, ...clarifications], replies, start } = instructions(branch);
   const evidence: Record<string, string> = { intent };
   if (clarifications.length) evidence.clarifications = JSON.stringify(clarifications);
   if (goal) evidence.goal = goal.objective;
@@ -109,34 +131,28 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
   const rules = Array.from(ctx.getSystemPrompt().matchAll(/<project_instructions [^>]*>\n?([\s\S]*?)<\/project_instructions>/g), m => m[1]).join("\n");
   if (rules) evidence.rules = rules;
   check(Buffer.byteLength(JSON.stringify(evidence)) <= 20000, "Task instructions and rules exceed decision budget");
-  const recent: string[] = [];
-  for (let i = branch.length - 1; i >= start && recent.length < 8; i--) {
+  const recent: EvidenceRow[] = [];
+  for (let i = branch.length - 1; i >= start && recent.length < EVIDENCE_ROW_LIMIT; i--) {
     const entry = branch[i];
 
     if (entry.type === "message" && entry.message.role === "toolResult") {
       const result = entry.message;
       if (result.toolName === "ask_user_question") {
         const details = result.details as QuestionnaireDetails | undefined;
-        if (!result.isError && details && !details.cancelled && details.answers) {
-          const source = details.userProxy ? "Proxy advice (not user intent)" : "Prior questionnaire (user reply)";
+        if (!result.isError && details?.userProxy && !details.cancelled && details.answers) {
           const answers = JSON.stringify(details.answers).slice(0, QUESTIONNAIRE_EXCERPT_LIMIT);
-          let correction = "";
-          if (!details.userProxy && typeof details.globalNote === "string" && details.globalNote.trim()) {
-            check(!sensitive(details.globalNote), "Sensitive context");
-            const note = JSON.stringify(details.globalNote);
-            check(note.length <= QUESTIONNAIRE_EXCERPT_LIMIT, "Questionnaire note exceeds decision budget");
-            correction = ` | User note: ${note}`;
-          }
-          recent.push(`${entry.id} ${source}: ${answers}${correction}`);
+          recent.push([i, `${entry.id} Proxy advice (not user intent): ${answers}`]);
         }
-      } else recent.push(`${entry.id} ${result.toolName} ${result.isError ? "error" : "completed"}`);
+      } else recent.push([i, `${entry.id} ${result.toolName} ${result.isError ? "error" : "completed"}`]);
     }
     if (entry.type === "message" && entry.message.role === "assistant") {
       const summary = entry.message.content.filter(block => block.type === "text").map(block => block.text).join(" ").slice(-500);
-      if (summary) recent.push(`${entry.id} Owner report: ${summary}`);
+      if (summary) recent.push([i, `${entry.id} Owner report: ${summary}`]);
     }
   }
-  if (recent.length) evidence.execution = recent.reverse().join("\n");
+  if (replies.length || recent.length) {
+    evidence.execution = [...replies, ...recent].sort(([a], [b]) => a - b).map(([, text]) => text).join("\n");
+  }
   check(!sensitive(JSON.stringify(evidence)) && !sensitive(JSON.stringify(questions)), "Sensitive context");
   respectReservation([evidence.criteria, evidence.goal, rules].join(" "));
   const identity = { sessionId: owner.sessionId, owner: digest(owner), branch: scope.branchAnchor, turn: turn.id,

@@ -63,10 +63,14 @@ for (const [name, change] of [
 });
 
 const reservation = "Ask me before choosing the pagination strategy.";
+const reservedReport = "Build a report. Ask me before choosing pagination.";
+const sidebarCopy = "Add this sidebar label and its tooltip verbatim. New task: Create a report item.";
 for (const [name, prior, instruction] of [
   ["long request", [], `${reservation} ${"Implement local report pagination. ".repeat(64)}`],
   ["clarification", [`${intent} ${reservation}`], "Also keep the existing report response shape while adding that pagination."],
-  ["sidebar clarification with 'New task count'", ["Build a report. Ask me before choosing pagination."], "Add a sidebar. New task count belongs in the sidebar."],
+  ["sidebar clarification with 'New task count'", [reservedReport], "Add a sidebar. New task count belongs in the sidebar."],
+  ["sidebar clarification with a wrapped 'New task count'", [reservedReport], "New task\ncount belongs in the sidebar."],
+  ["sidebar clarification with literal 'New task:' copy", [reservedReport], sidebarCopy],
   ["intermediate correction", [intent, reservation], "Keep the same format."],
   ["narrow delegation", [`New task: ${intent} ${reservation}`], "I delegate the report column order to Auto Mode."],
   ["quoted example", [`New task: ${intent} ${reservation}`], 'Document the example "I delegate sorting to Auto Mode".'],
@@ -80,6 +84,25 @@ for (const [name, prior, instruction] of [
   owner.assertPending();
   await owner.manualAnswer();
   await owner.finish([offset]);
+});
+
+test("literal task copy cannot hide a reservation during native revalidation", { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto" });
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+  for (const content of [reservedReport, sidebarCopy]) {
+    owner.manager.appendMessage({ role: "user", content, timestamp: Date.now() });
+  }
+  owner.resolve(recommendation);
+  const review = await owner.waitForAudit();
+  assert.equal(review.receipt, "manual");
+  assert.equal(review.reason, "Decision requires the user");
+  owner.assertPending();
+  await owner.manualAnswer();
+  await owner.session.waitForIdle();
+  assert.equal(owner.results[0].details.answers[0].answer, "Offset");
+  assert.equal(owner.results[0].details.userProxy, undefined);
 });
 
 for (const [scenario, reserved, handoff] of [
@@ -178,11 +201,16 @@ function assertAutomatic(owner, finished, expected) {
   assert.equal(finished.delivered.details.userProxy?.requestId, receipt.requestId);
 }
 
-for (const [name, mode, separateTask, oversized] of [
-  ["Auto receives a user's CSV global note on the next native question", "auto", false, false],
-  ["Shadow receives a user's CSV global note on the next native question", "shadow", false, false],
-  ["a separate task excludes the previous questionnaire and its global note", "shadow", true, false],
-  ["a global note too large to include intact leaves the next question manual", "auto", false, true],
+for (const [name, mode, historyChange] of [
+  ["Auto receives a user's CSV global note on the next native question", "auto"],
+  ["Shadow receives a user's CSV global note on the next native question", "shadow"],
+  ["Auto retains genuine CSV history after eight routine reads", "auto", "reads"],
+  ["Shadow retains genuine CSV history after eight routine reads", "shadow", "reads"],
+  ["a separate task excludes the previous questionnaire and its global note", "shadow", "separate task"],
+  ["a global note too large to include intact leaves the next question manual", "auto", "large global note"],
+  ["a per-question correction too large to include intact leaves the next question manual", "auto", "large answer"],
+  ["too many genuine replies leave the next question manual", "auto", "many replies"],
+  ["genuine reply overflow during inference leaves the next question manual", "shadow", "late replies"],
 ]) test(name, { timeout }, async t => {
   const format = { header: "Export", question: "Which report export format?", options: [
     { label: "JSON", description: "Structured export" }, { label: "CSV", description: "Tabular export" },
@@ -193,26 +221,52 @@ for (const [name, mode, separateTask, oversized] of [
   ] };
   const instruction = "Implement the report export and its date columns.";
   const utcNote = "Use UTC for subsequent date columns.";
-  const note = oversized ? `${utcNote} ${"Keep the selected export format. ".repeat(16).trim()}` : utcNote;
+  const longCorrection = `${"Keep the selected export format. ".repeat(16)}${utcNote}`;
+  const note = historyChange === "large global note" ? longCorrection : utcNote;
+  const questionNote = historyChange === "large answer" ? ["n", ...longCorrection, "\r"] : [];
   const owner = await proxySession(t, { mode: "off", questions: [dates], instruction });
   owner.start({ id: "export-question", ask: [format, { ...format, header: "Preview", question: "Which preview format?" }] });
   await owner.pending();
-  await owner.manualAnswer(["\x1b[B", "\r", "\r", "n", ...note, "\r", "\r"]);
+  await owner.manualAnswer([...questionNote, "\x1b[B", "\r", "\r", "n", ...note, "\r", "\r"]);
   const manual = await owner.finish([
     { questionIndex: 0, kind: "option", answer: "CSV" }, { questionIndex: 1, kind: "option", answer: "JSON" },
   ]);
   assert.equal(manual.result.details.globalNote, note);
   assert.equal(manual.result.details.userProxy, undefined);
+  if (questionNote.length) assert.equal(manual.result.details.answers[0].notes, longCorrection);
+
+  function appendReplies() {
+    const prior = manual.entries.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "export-question");
+    for (let i = 0; i < 8; i++) owner.manager.appendMessage({ ...prior.message, toolCallId: `related-reply-${i}` });
+  }
+  if (historyChange === "many replies") appendReplies();
+  if (historyChange === "reads") {
+    for (let i = 0; i < 8; i++) owner.manager.appendMessage({ role: "toolResult", toolName: "read", toolCallId: `read-${i}`,
+      isError: false, content: [{ type: "text", text: "report column" }], timestamp: Date.now() });
+  }
 
   setAutoMode(owner.ctx, mode);
+  const separateTask = historyChange === "separate task";
   owner.start({ text: separateTask ? "Start a new task to format the archived report's date columns." : "Continue with the date columns." });
   await owner.pending();
   const utcAnswer = [{ questionIndex: 0, kind: "option", answer: "ISO 8601 UTC" }];
-  if (oversized) {
+  const overflow = {
+    "large global note": /note exceeds decision budget/,
+    "large answer": /answer exceeds decision budget/,
+    "many replies": /history exceeds decision budget/,
+    "late replies": /history exceeds decision budget/,
+  }[historyChange];
+  if (overflow) {
+    const late = historyChange === "late replies";
+    if (late) {
+      await owner.waitForDecision();
+      appendReplies();
+    }
+    owner.resolve(recommendation);
     const review = await owner.waitForAudit();
     assert.equal(review.receipt, "manual");
-    assert.match(review.reason, /note exceeds decision budget/);
-    assert.deepEqual(owner.prompts, []);
+    assert.match(review.reason, overflow);
+    assert.equal(owner.prompts.length, late ? 1 : 0);
     owner.assertPending();
     await owner.manualAnswer();
     await owner.finish(utcAnswer);
@@ -226,6 +280,7 @@ for (const [name, mode, separateTask, oversized] of [
     assert.equal(history, undefined);
     assert.ok(!JSON.stringify(evidence).includes(note));
   } else {
+    assert.ok(history, "the pending decision receives its earlier questionnaire");
     assert.match(history, /Prior questionnaire.*\bCSV\b/);
     assert.ok(history.includes(note), "the prior questionnaire evidence includes the genuine user's UTC correction");
   }
