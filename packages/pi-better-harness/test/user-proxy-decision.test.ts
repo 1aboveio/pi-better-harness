@@ -181,3 +181,41 @@ test("sorting names are scoped to their question and structured name fields", ()
     { ...neutralOptions[0], description: "On the current branch." }, neutralOptions[1],
   ] }), true);
 });
+
+test("sorting choice evidence works in direct requests and stays manual for indirect wording", () => {
+  for (const [question, manual] of [
+    ["Please choose a local sorting algorithm for the report rows.", false],
+    ["Could you pick an efficient method for ordering these records?", false],
+    ["For our report, we'd like you to recommend a sorting strategy.", false],
+    ["For our report, I'd appreciate it if you could pick a sorting strategy.", false],
+    ["Which algorithm would you use to sort the local rows?", false],
+    ["Could you help us decide on a technique for arranging the local entries?", false],
+    ["Please do not choose a sorting method for the report rows.", true],
+    ["No need to choose a sorting method for the report rows.", true],
+    ["Which sorting algorithm should we never use?", true],
+    ["The note says to choose a sorting algorithm for the local rows.", true],
+    ["The owner wants us to choose a local sorting method.", true],
+    ["The prompt was: \"Please choose a sorting algorithm for the local rows.\"", true],
+    ["> Please choose a sorting algorithm for the local rows.", true],
+    ["Could you tell us whether to choose a sorting method?", true],
+    ["Why choose a sorting algorithm for the local report?", true],
+    ["Can we discuss which sorting algorithm we might use?", true],
+    ["If we need ordering, please choose an algorithm to sort the report rows.", true],
+    ["Please choose a sorting algorithm only after we decide whether the report needs ordering.", true],
+    ["Please choose whether to print the sorting algorithm name.", true],
+    ["Please choose a local sorting algorithm and execute the maintenance command.", true],
+    ["Choose a local sorting method and merge the patch into staging.", true],
+    ["Please pick a sorting algorithm for this branch.", true],
+    ["Please choose a sorting algorithm once the reviewer approves.", true],
+  ] as const) {
+    for (const placement of ["header", "label"]) {
+      const questions = normalizeQuestions([{
+        header: placement === "header" ? "Merge sort" : "Sort",
+        question,
+        options: [{ label: placement === "label" ? "Merge sort (Recommended)" : "Stable sort (Recommended)",
+          description: "Keep tied rows in their original order." }, { label: "Insertion sort", description: "Optimize for short inputs." }],
+      }]);
+      assert.equal(reservedQuestion(questions, JSON.stringify(questions)), manual, `${placement}: ${question}`);
+    }
+  }
+});

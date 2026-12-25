@@ -58,11 +58,14 @@ export function normalizeQuestions(input: unknown): Question[] {
 const mergeWord = /\bmerge\b/iu;
 const mergeSort = /(?<![\p{L}\p{N}_./@#-])merge(?:[^\S\r\n]+|-)sort(?![\p{L}\p{N}_./@#-])/giu;
 const sortName = new RegExp("^(`|\\*{1,2}|[\"'])?" + mergeSort.source + "\\1$", "iu");
-const choiceHead = /(?:^|[.!?;:,])\s*(?:which|what(?:['’]s|\s+is)?|choose|pick|select)\s+(?:(?:of\s+)?(?:a|an|the)\s+)?((?:[\p{L}-]+\s+){0,6}?)(?:algorithms?|methods?|strateg(?:y|ies)|approach(?:es)?|techniques?)\b/iu;
+const choiceCue = /\b(?:which|what(?:['’]s|\s+is)?|choose|pick|select|recommend|decide\s+on)\s+(?:(?:of\s+)?(?:a|an|the)\s+)?((?:[\p{L}-]+\s+){0,6}?)(?:algorithms?|methods?|strateg(?:y|ies)|approach(?:es)?|techniques?)\b/iu;
 const qualifierBoundary = /(?:^|\s)(?:a|an|the|of|on|in|about|by|during|with|without|follows?|steps?|actions?|operations?|tasks?)(?=\s|$)/iu;
 const choiceAbout = /^\s+(?:choices?|selections?|decisions?|reviews?|discussions?|documentation)\b/iu;
 const sentenceBoundary = /[.!?;](?=\s|$)/u;
-const purposeBoundary = /[.!?;](?=\s|$)|\b(?:after|before|following|if|once|when|while|then|how|whether)\b/iu;
+const indirectLead = /["“”‘`>]|(?<![\p{L}\p{N}_])'|\b(?:no|ask(?:s|ed|ing)?|tell|tells|told|say|says|said|wrote|written|read|reads|quot\w*|examples?|report(?:ed|ing)|mention\w*|instruct\w*|discuss\w*|suggested|recommended|wants|whether|why|how|should\s+(?:i|we))\b/iu;
+const uncertainChoice = /\b(?:not|never|avoid|unless|after|before|following|once|when|while|until)\b|\b[\p{L}]+n['’]t\b|\bnon[- ](?:sort|order|arrang|rank)|\b(?:and|or|then)\s+(?:run|execute)\b/iu;
+const politeConditional = /\b(?:appreciate|grateful|helpful)\b[^.!?;,]*\bif\s+you\s+(?:could|would|can)\b[^.!?;,]*$/iu;
+const purposeBoundary = /[.!?;](?=\s|$)|\b(?:then|how|whether)\b/iu;
 const orderingAction = /^\s*(?:(?:can|could|should|would|will|best|[\p{L}-]+ly)\s+){0,4}(sort(?:s|ing)?|order(?:s|ing)?|arrang(?:e|es|ing)|rank(?:s|ing)?)\b(?!\s+of\b)/iu;
 const sortingWord = /\bsort(?:s|ing)?\b/iu;
 const orderingModifier = /\b(?:ordering|arranging|ranking)\b/iu;
@@ -81,11 +84,14 @@ const dataOperationTail = /^\s*[=+*/%&|^-]/u;
 const purposeArgumentLimit = 2048;
 
 function asksForSorting(prompt: string): boolean {
-  const choice = choiceHead.exec(prompt);
-  if (!choice || clauseWord.test(choice[1]) || qualifierBoundary.test(choice[1])) return false;
+  // Look for the choice itself. Lead-in wording can vary, but quoted or
+  // reported text and conditional or negated choices are insufficient evidence.
+  const choice = choiceCue.exec(prompt);
+  if (!choice || uncertainChoice.test(prompt) || clauseWord.test(choice[1]) || qualifierBoundary.test(choice[1])) return false;
+  const leadIn = prompt.slice(0, choice.index);
   const tail = prompt.slice(choice.index + choice[0].length);
-  if (choiceAbout.test(tail)) return false;
-  const leadIn = choice[0].startsWith(",") ? prompt.slice(0, choice.index).split(sentenceBoundary).at(-1) ?? "" : "";
+  if (sentenceBoundary.test(leadIn) || indirectLead.test(leadIn) || choiceAbout.test(tail) || choiceCue.test(tail) ||
+    /\bif\b/iu.test(tail) || /\bif\b/iu.test(leadIn.replace(politeConditional, ""))) return false;
   // Use the decision's modifiers or its purpose. A later step or an
   // incidental mention in another clause cannot disambiguate a name.
   const clause = tail.split(purposeBoundary, 1)[0];
@@ -94,8 +100,8 @@ function asksForSorting(prompt: string): boolean {
   let purpose = clause;
   let action = orderingAction.exec(purpose);
   if (!action) {
-    const complement = /\b(?:to|for)\s+/iu.exec(clause);
-    purpose = complement ? clause.slice(complement.index + complement[0].length) : /^\s*(?:to|for)\s+(.+)/iu.exec(leadIn)?.[1] ?? "";
+    const complement = /\b(?:to\s+|for\s+(?!\s*(?:me|us|you|them)\b))/iu.exec(clause);
+    purpose = complement ? clause.slice(complement.index + complement[0].length) : /^\s*(?:to|for)\s+([^,]+),/iu.exec(leadIn)?.[1] ?? "";
     action = orderingAction.exec(purpose);
   }
   if (!action) return false;
