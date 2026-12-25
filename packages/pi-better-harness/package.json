@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.85.1",
+  "version": "0.85.2",
   "description": "Make Pi a reliable coding agent. Run background tasks, delegate code reviews to subagents, and track work with Goals and Todo. Includes an opt-in write sandbox and SSH tools.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -42,7 +42,7 @@
       "extensions/harness-instructions/index.ts"
     ],
     "image": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/pi-better-harness.png",
-    "video": "https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/compare/background-task.mp4"
+    "video": "https://cdn.jsdelivr.net/gh/1aboveio/pi-better-harness@readme-media-v1/compare/background-task.mp4"
   },
   "repository": {
     "type": "git",

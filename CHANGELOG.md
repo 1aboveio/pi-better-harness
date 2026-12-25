@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.85.2] - 2026-12-25
+
+- Keep the README logo beside the title and show all eight feature icons at their original size on pi.dev. Each icon links to its feature guide. Demo previews and the package video now load from jsDelivr.
+
 ## [pi-better-harness@0.85.1] - 2026-12-25
 
 - Managed SSH logins now time out after 30 seconds unless SSH is waiting for you to enter a password, verification code or other input. Established connections stay open.
