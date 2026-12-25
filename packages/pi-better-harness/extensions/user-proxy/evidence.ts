@@ -43,14 +43,18 @@ const delegationStatement = new RegExp([
 const consent = String.raw`(?:consent|approval|confirmation|permissions?|authori[sz]ation|sign[ -]?off|go[ -]?ahead)`;
 const consentTerm = new RegExp(String.raw`\b${consent}\b`, "iu");
 const consentData = new RegExp(String.raw`\b(?:add|copy|display|format|include|keep|omit|preserve|read|rename|report|show|update|use) (?:(?:the|a|an) )?${consent} (?:columns?|fields?|labels?|status(?:es)?)\b`, "giu");
-const condition = /\b(?:subject to|only|before|after|when|if|once|until|unless|pending|requires?)\b/iu;
-const consentAction = /\b(?:approv(?:e[ds]?|ing)|authori[sz](?:e[ds]?|ing)|sign(?:s|ed|ing)? off)\b|\b(?:i|we)\b.*\b(?:confirm|agree)\b/iu;
-const dependency = /\b(?:only (?:with|on)|subject to|contingent on|depend(?:s|ing)? on|provided|as long as|before|after|when|if|once|until|unless|pending|requires?)\b/iu;
-const humanRole = String.raw`(?:a|the) (?:[\p{L}\p{N}-]+ ){0,3}(?:user|human|owner)`;
+const consentAction = /\b(?:approv(?:e[ds]?|ing)|authori[sz](?:e[ds]?|ing)|sign(?:s|ed|ing)? off|ok(?:ay)?(?:s|'d|ed|ing)|ok(?:ay)? (?=it\b|this\b|the (?:choice|decision)\b))\b/iu;
+const okObject = /\b(?:my|our|your|his|her|their|the|a|an) (?:(?!(?:is|are|was|were|be|been|says?|reports?|returns?|looks?|that|if|when|and|but)\b)[\p{L}-]+ ){0,5}ok(?:ay)?\b(?! (?:status|value|field|column)\b)/iu;
+const dependency = /\b(?:only (?:with|on)|subject to|contingent on|depend(?:s|ing)? on|provided|as long as|before|after|when|if|once|until|unless|pending|requires?|upon|await(?:s|ed|ing)?|wait(?:s|ed|ing)? for|on receipt of)\b/iu;
+const humanRole = String.raw`(?:a|the) (?:[\p{L}\p{N}-]+ ){0,3}(?:user|human|owner|maintainer|reviewer|operator|administrator)`;
 const personalSource = new RegExp(String.raw`\b(?:from|by|with|past) (?:me|us|${humanRole})\b`, "iu");
-const humanResponse = new RegExp(String.raw`\b${humanRole} (?:says?|responds?|repl(?:y|ies)|signals?)\b|\bhear back\b`, "iu");
-const receivedFrom = /\b(?:get|receive|obtain|hear)\b[^.!?;]*\bfrom\b/iu;
-const taskLocation = /\b(?:in|for) (?:my|our) (?=(?:[\p{L}\p{N}_-]+ ){0,3}(?:report|preview|export|output|template)\b)/giu;
+const humanResponse = new RegExp(String.raw`\b(?:${humanRole}|i|we) (?:says?|responds?|repl(?:y|ies)|signals?|confirms?|agrees?)\b|\bhear back\b`, "iu");
+const receivedFrom = /\b(?:get(?:s|ting)?|receiv(?:e[ds]?|ing)|obtain(?:s|ed|ing)?|hear(?:s|ing)?)\b[^.!?;]*\bfrom\b/iu;
+// Keep possessive modifiers within one noun phrase, including in predicates
+// shared by a human and a separate artifact.
+const artifact = String.raw`(?:(?!(?:and|or|nor|but|if|when|who|which|that)\b)[\p{L}\p{N}_-]+ ){0,3}(?:report|preview|export|output|template|converter|formatter|parser|schema|build|runtime|client|tool|tests?|suite|status|pipeline|validator|renderer|compiler|service|api)`;
+const artifactSubject = new RegExp(String.raw`\b(?:my|our) (?=${artifact} (?:(?:can|could|will|would|must|has|have|had|still) )*(?:accept|support|read|parse|validat|pass|work|reject)\w*\b|${artifact} (?:is|are|was|were|will be) (?:compatible|ok(?:ay)?)\b)`, "giu");
+const artifactReference = new RegExp(String.raw`\b(?:(?:in|for) |(?:read|validated|parsed|checked|accepted|supported) by )(?:my|our) (?=${artifact}\b)`, "giu");
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
   String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to me|for me to (?:make|${decisionAction}))\b`,
@@ -61,26 +65,21 @@ const personalDecision = new RegExp([
 ].join("|"), "i");
 
 function normalizeAuthorityText(text: string) {
-  return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\s+/g, " ").trim();
+  return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\bo\.k\.(?!\w)/giu, "OK").replace(/\s+/g, " ").trim();
 }
 
 function requiresConsent(clause: string) {
   // A named data field can be used within the task. Other consent references
   // can reserve authority even when the source or condition is unstated.
   const authority = clause.replace(consentData, "");
-  if (consentTerm.test(authority) || condition.test(authority) && consentAction.test(authority)) return true;
-  // Check the dependent phrase so a beneficiary in the main instruction
-  // does not turn an ordinary compatibility condition into human consent.
+  if (consentTerm.test(authority) || consentAction.test(authority) || okObject.test(authority) || humanResponse.test(authority)) return true;
+  if (receivedFrom.test(authority) && personalSource.test(authority)) return true;
+  // Exempt only possessives tied to an independently checkable artifact.
+  // A separate human prerequisite in the same clause still applies.
   const marker = dependency.exec(authority);
-  if (marker) {
-    const dependent = authority.slice(marker.index + marker[0].length);
-    return personalSource.test(dependent) || humanResponse.test(dependent) ||
-      /\b(?:i|we|my|our|mine|ours)\b/iu.test(dependent.replace(taskLocation, ""));
-  }
-  const withInput = /\bwith\b/iu.exec(authority);
-  if (!withInput) return false;
-  const input = authority.slice(withInput.index + withInput[0].length);
-  return receivedFrom.test(input) && personalSource.test(input);
+  if (!marker) return false;
+  const dependent = authority.slice(marker.index + marker[0].length);
+  return personalSource.test(dependent) || /\b(?:i|we|my|our|mine|ours)\b/iu.test(dependent.replace(artifactSubject, "").replace(artifactReference, ""));
 }
 
 export function respectReservation(text: string) {
@@ -111,7 +110,8 @@ const taskWord = /(?<![\p{L}\p{N}])(?:task|request|assignment)(?![\p{L}\p{N}])|�
 const taskLike = /^(?:(?:a|an|the) )?(?:[\p{L}-]+ ){0,3}(?:task|request|assignment)(?![\p{L}\p{N}_])/iu;
 const clauseBoundary = /(?:[.!?。！？](?=\s|$)|[;；\u2013\u2014]|[ \t]+-+(?=[ \t])|\r?\n)/gu;
 const quotedText = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|(?<![\p{L}\p{N}_])'(?=\S)(?:[^']|'(?=[\p{L}\p{N}_]))*(?:'|$)/gu;
-const taskTitle = /^(?:[ \t]*(?:[:,.!;。！；\u2192\u2013\u2014]|(?:-+|->)(?=\s|$))|[ \t]+(?:is[ \t]+)?to[ \t]+\S)/iu;
+const taskField = /^\s*(?:-[\p{L}\p{N}]|(?:count|field|column|type|label|status|name|title|id|identifier|number|key|property|setting|button|queue|list|filter|metadata)s?\b)/iu;
+const taskTitle = /^(?:[ \t]*(?:[:,.!;。！；\u2192\u2013\u2014]|(?:-+|->)(?=\s|$))|[ \t]+(?:[\p{L}'-]+[ \t]+){0,5}to[ \t]+\S|[ \t]+[\p{L}]+s[ \t]+[\p{L}]+ing\b)/iu;
 
 function isTaskOpening(text: string, heading: boolean) {
   const instruction = text.trimStart();
@@ -124,10 +124,12 @@ function isTaskOpening(text: string, heading: boolean) {
     return false;
   }
   const title = opening.slice(label[0].length);
-  check(!/^[ \t]*[?？]/u.test(title), "Ambiguous task heading");
-  if (!title.trim() || taskTitle.test(title) || transitionContext && /^[ \t]+\p{Lu}/u.test(title)) return true;
-  check(!transitionContext, "Ambiguous task heading");
-  return false;
+  // A compound field name is ordinary prose. A distinct-task label with an
+  // uncertain predicate must hold the question rather than expose old scope.
+  if (!transitionContext && taskField.test(title)) return false;
+  check(!/^[ \t]*[?？]/u.test(title) && !taskField.test(title), "Ambiguous task heading");
+  check(!title.trim() || taskTitle.test(title) || transitionContext && /^[ \t]+\p{Lu}/u.test(title), "Ambiguous task heading");
+  return true;
 }
 
 function startsSeparateTask(text: string) {

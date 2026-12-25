@@ -307,11 +307,23 @@ const consentConditions = [
   ["an activity that runs the question past the user", "Use UTC after running the suggestion past me."],
   ["a handoff from the user with no approval noun", "Use UTC with the signed slip you get from me."],
   ["a response from the decision owner", "Use UTC if the project owner says yes."],
+  ["an OK received without an only-with connective", "Use UTC upon receiving my written OK."],
+  ["a dotted OK before an independent check", "Keep the existing export shape with my signed O.K. on file if the tests pass."],
+  ["an okay in the passive voice", "Use UTC after the choice has been okayed by the maintainer."],
+  ["approval as a verb without a time connective", "Choose the date format for me and have the maintainer authorize it."],
+  ["a response relayed through an artifact", "Use UTC when the export includes a message relayed from me."],
+  ["a waiting dependency after a machine check", "Choose my date format for me if my export accepts it and pending my review."],
+  ["a person performs the otherwise identical check", "Choose my date format for me if my reviewer accepts it."],
+  ["a reviewer and an artifact share a predicate", "Choose my date format for me if my reviewer and the export accept it."],
+  ["an unnamed message from a human role", "Use UTC when a message comes back from the maintainer."],
 ];
 
 const taskSwitches = [
   ["a colon", "Another task: format the dates.", "; "],
   ["an infinitive", "another task is to format the `archived_report` date columns.", "; "],
+  ["a future purpose", "another task will be to format the `archived_report` date columns.", "; "],
+  ["a modal purpose", "A different request would now be to format the dates.", "\n\n"],
+  ["a declarative predicate", "The separate assignment involves formatting the dates.", ". "],
   ["a purpose without a copula", "A separate task to format the dates.", "\n\n"],
   ["a dash", "New task -- format the dates.", "; "],
   ["a sentence marker", "Another task. Format the dates.", ". "],
@@ -361,6 +373,12 @@ for (const [name, mode, historyChange, fixture = {}] of [
   ["an explicit different task excludes previous questionnaire history", "shadow", "different switch"],
   ["an unclear replacement request keeps previous questionnaire history private", "shadow", "unclear replacement"],
   ["an unclear replacement purpose keeps previous questionnaire history private", "shadow", "unclear purpose"],
+  ...["shadow", "auto"].map(mode => [
+    `an unfamiliar distinct-task predicate stays private in ${mode}`, mode, undefined, {
+      transition: "That task is complete; another task might follow after lunch. Keep the archived report read-only.",
+      manual: /Ambiguous task heading/,
+    },
+  ]),
   ["a formatted close and switch excludes previous questionnaire history", "auto", "formatted replacement"],
   ["a nested emphasis task heading with a title and no punctuation excludes previous questionnaire history", "auto", "title switch"],
   ["a normalized plain task label with a separator excludes previous questionnaire history", "shadow", "plain switch"],
@@ -378,6 +396,8 @@ for (const [name, mode, historyChange, fixture = {}] of [
     ["a noun phrase after a clause boundary", "Keep the report readable; new task count belongs in the summary. Continue with the date columns."],
     ["a hyphenated field after a clause boundary", "Keep the report readable; new task-type counts belong in the summary. Continue with the date columns."],
     ["a capitalized field after a clause boundary", "Keep the report readable; new task Count belongs in the summary. Continue with the date columns."],
+    ["a noun with the same future predicate", "Keep the report readable; new task count will be shown in the summary. Continue with the date columns."],
+    ["a field with a purpose predicate", "Keep the report readable; new task field is to remain read-only. Continue with the date columns."],
   ].map(([label, continuation]) => [
     `${label} keeps applicable questionnaire history`, "shadow", undefined, { continuation },
   ]),
@@ -408,6 +428,16 @@ for (const [name, mode, historyChange, fixture = {}] of [
   ["a possessive before a compatibility check can still accompany delegation", "auto", undefined, {
     note: "Choose my date format for me if the export accepts it.",
   }],
+  ...[
+    ["a possessed export accepts the format", "Choose my date format for me if my export accepts it."],
+    ["a possessed converter has accepted the format", "Choose my date format for me after our converter has accepted it."],
+    ["a possessed schema is compatible", "Choose my date format for me if my existing export schema is compatible with it."],
+    ["a passive build check has an artifact as its source", "Choose my date format for me after it is validated by my build."],
+    ["an OK value describes machine status", "Choose my date format for me if our test status is OK."],
+    ["the format can be read by a possessed client", "Choose my date format for me if it can be read by our client."],
+  ].map(([label, note]) => [
+    `a delegated choice can proceed when ${label}`, "auto", undefined, { note },
+  ]),
   ["a named data source is not a personal condition", "auto", undefined, {
     answerNote: "Use UTC only with the report template.",
   }],
