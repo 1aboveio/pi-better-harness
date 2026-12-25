@@ -4,6 +4,7 @@
 
 | When you need to know… | Start here |
 | --- | --- |
+| How an opted-in session delegates an actual question while preserving execution and approval authority | [Harness 0041 · Auto Mode / User Proxy](0041-auto-mode-user-proxy.md) |
 | Which tools a task loads, which provider supplies them, and whether an operation is allowed | [Harness 0027 · Sandbox](0027-sandbox-tools-and-permissions.md) |
 | Who owns a Background task, what counts as progress, and when a stall, wait or completion produces an event | [Harness 0028 · Background tasks](0028-background-task-policy.md) |
 | When a frontend connects, how the shared server recovers work, and how a notification reaches its session after a disconnect | [Harness 0029 · Server and notifications](0029-notification-delivery.md) |
