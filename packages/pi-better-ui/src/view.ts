@@ -1,0 +1,170 @@
+import { Type } from "typebox";
+
+export const MAX_SNAPSHOT_BYTES = 1024 * 1024;
+const MAX_ROWS = 2000;
+const MAX_FIELDS = 64;
+const MAX_TOKEN = 128;
+const MAX_CELL = 512;
+export const MAX_ANSWER_BYTES = 16 * 1024;
+
+const strict = { additionalProperties: false };
+const token = Type.String({ minLength: 1, maxLength: MAX_TOKEN });
+const key = Type.Union([token, Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER })]);
+export const bindSchema = Type.Object({ name: token }, strict);
+export const bindResultSchema = Type.Object({ ref: token }, strict);
+export const renderSchema = Type.Object({
+  ref: token,
+  title: token,
+  path: Type.Array(token, { maxItems: 16 }),
+  key: Type.Optional(token),
+  columns: Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 }),
+  details: Type.Optional(Type.Array(token, { maxItems: 12 })),
+  fields: Type.Optional(token),
+  includeKeys: Type.Optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
+}, strict);
+
+export type RowKey = string | number;
+export type Row = { key?: RowKey; cells: string[]; details: string[]; fields: string[] };
+export type Projection = {
+  view: string;
+  title: string;
+  source: string;
+  readAt: string;
+  columns: { field: string; label: string }[];
+  details: string[];
+  selectable: boolean;
+  rows: Row[];
+};
+export type Selection = { view: string; action: "continue"; ids: [RowKey]; fields: string[] };
+export type Completion = Selection | { cancelled: true };
+
+export function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function safeProperty(value: unknown): value is string {
+  return safeToken(value) && value !== "__proto__" && value !== "prototype" && value !== "constructor";
+}
+
+// Strip terminal control strings and bidirectional overrides before display. Keep ZWJ for grapheme shaping.
+export function plain(value: string): string {
+  return value.replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g, "")
+    .replace(/(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)/g, "")
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/[\r\n\t\u2028\u2029]/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+}
+
+function safeToken(value: unknown): value is string {
+  return typeof value === "string" && value.length <= MAX_TOKEN && value.trim() !== "" &&
+    !/[\ud800-\udfff]/u.test(value) && plain(value) === value;
+}
+
+function rowKey(value: unknown): value is RowKey {
+  return safeToken(value) || (typeof value === "number" && Number.isSafeInteger(value));
+}
+
+function own(value: unknown, field: string): unknown {
+  return record(value) && Object.hasOwn(value, field) ? value[field] : undefined;
+}
+
+function list<T>(value: unknown, max: number, check: (item: unknown) => item is T): value is T[] {
+  return Array.isArray(value) && value.length <= max && value.every(check);
+}
+
+function properties(value: Record<string, unknown>, allowed: string[]): boolean {
+  return Object.keys(value).every(name => allowed.includes(name));
+}
+
+function column(value: unknown): value is Projection["columns"][number] {
+  return record(value) && properties(value, ["field", "label"]) && safeProperty(own(value, "field")) &&
+    typeof value.label === "string" && value.label.length <= MAX_TOKEN && plain(value.label).trim() !== "";
+}
+
+function scalar(value: unknown): value is string | number | boolean {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+}
+
+function display(value: unknown): string {
+  const text = scalar(value) ? String(value) : list(value, MAX_FIELDS, scalar) ? value.join(", ") : "Unknown";
+  const clean = plain(text).trim();
+  return clean.length > MAX_CELL ? `${clean.slice(0, MAX_CELL).replace(/[\ud800-\udbff]$/, "")}…` : clean || "Unknown";
+}
+
+export function copyResult(outer: unknown): unknown {
+  if (!record(outer) || own(outer, "isError") === true) throw new Error("The source did not return an available MCP result.");
+  let data = own(outer, "structuredContent");
+  if (!Object.hasOwn(outer, "structuredContent")) {
+    const blocks = own(outer, "content");
+    const block = Array.isArray(blocks) && blocks.length === 1 ? blocks[0] : undefined;
+    const text = own(block, "text");
+    if (own(block, "type") !== "text" || typeof text !== "string") throw new Error("The source must return structured data or one complete JSON text block.");
+    if (Buffer.byteLength(text) > MAX_SNAPSHOT_BYTES) throw new Error("Source exceeds 1 MiB. Ask the user to narrow the read.");
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error("The source text is not complete JSON.");
+    }
+    if (!record(data) && !Array.isArray(data)) throw new Error("The source must return an object or array.");
+    return data;
+  }
+  if (!record(data) && !Array.isArray(data)) throw new Error("The source must return an object or array.");
+  const json = JSON.stringify(data);
+  if (Buffer.byteLength(json) > MAX_SNAPSHOT_BYTES) throw new Error("Source exceeds 1 MiB. Ask the user to narrow the read.");
+  return JSON.parse(json);
+}
+
+export function project(input: unknown, data: unknown, meta: Pick<Projection, "view" | "source" | "readAt">): Projection {
+  if (!record(input) || !properties(input, ["ref", "title", "path", "key", "columns", "details", "fields", "includeKeys"])) {
+    throw new Error("Invalid view definition.");
+  }
+  const { title, path, key, columns, details = [], fields, includeKeys } = input;
+  if (typeof title !== "string" || title.length > MAX_TOKEN || !plain(title).trim() || !list(path, 16, safeProperty) ||
+      (key !== undefined && !safeProperty(key)) || !list(columns, 12, column) || columns.length === 0 ||
+      !list(details, 12, safeProperty) || (fields !== undefined && !safeProperty(fields)) ||
+      (includeKeys !== undefined && (key === undefined || !list(includeKeys, MAX_ROWS, rowKey))) ||
+      new Set(columns.map(c => c.field)).size !== columns.length || new Set(details).size !== details.length) {
+    throw new Error("Invalid path, columns, details, key or field options.");
+  }
+  const source = path.reduce(own, data);
+  if (!Array.isArray(source)) throw new Error("The requested path must resolve to an array of objects.");
+  const allowed = includeKeys === undefined ? undefined : new Set(includeKeys);
+  if (allowed && allowed.size !== includeKeys?.length) throw new Error("Duplicate keys in includeKeys.");
+
+  const seen = new Set<RowKey>();
+  const rows: Row[] = [];
+  for (const inputRow of source) {
+    if (!record(inputRow)) throw new Error("The requested array must contain only objects.");
+    let id: RowKey | undefined;
+    if (key !== undefined) {
+      const value = own(inputRow, key);
+      if (!rowKey(value) || seen.has(value)) throw new Error("Row keys must be unique, safe strings or safe integers.");
+      seen.add(value);
+      id = value;
+    }
+    if (allowed && (id === undefined || !allowed.has(id))) continue;
+    if (rows.length >= MAX_ROWS) throw new Error("View exceeds 2,000 rows. Narrow the view or the source read.");
+    const options = fields === undefined ? undefined : own(inputRow, fields);
+    if (options !== undefined && (!list(options, MAX_FIELDS, safeToken) || new Set(options).size !== options.length)) {
+      throw new Error("Field options must be unique, safe strings.");
+    }
+    rows.push({ ...(id === undefined ? {} : { key: id }), cells: columns.map(c => display(own(inputRow, c.field))),
+      details: details.map(field => display(own(inputRow, field))), fields: options ?? [] });
+  }
+  if (allowed && rows.length !== allowed.size) throw new Error("includeKeys contains a key outside the result.");
+  return { ...meta, title: plain(title), columns: columns.map(({ field, label }) => ({ field, label: plain(label) })),
+    details, selectable: key !== undefined, rows };
+}
+
+export function summary(view: Projection): string {
+  // Text mode deliberately discloses a small declared projection to the model.
+  const lines = [`${view.title} | ${view.rows.length} rows`, `Source ${view.source} | Retrieved ${view.readAt}`];
+  for (const row of view.rows.slice(0, 4)) {
+    lines.push(view.columns.slice(0, 6).map(({ label }, i) => `${label.slice(0, 48)}: ${row.cells[i].slice(0, 64)}`).join(" | "));
+    if (row.fields.length) lines.push(`Available fields: ${row.fields.slice(0, 8).map(field => field.slice(0, 48)).join(", ")}`);
+  }
+  if (!view.rows.length) lines.push("No rows.");
+  if (view.rows.length > 4 || view.columns.length > 6) lines.push("This is a sample of the declared view.");
+  lines.push("Interactive selection is unavailable. Explain the options and ask the user what to use.");
+  return lines.join("\n");
+}
