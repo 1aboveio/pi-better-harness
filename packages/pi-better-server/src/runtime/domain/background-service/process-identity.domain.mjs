@@ -87,9 +87,11 @@ export function readProcessStartTokenFresh(pid) {
 export function clearProcessIdentityMemo() {
     tokenMemo.clear();
 }
-const selfStartToken = readTokenUncached(process.pid);
+let selfStartToken;
 export function currentProcessStartToken() {
-    return selfStartToken;
+    if (selfStartToken === undefined)
+        selfStartToken = readTokenUncached(process.pid) ?? null;
+    return selfStartToken ?? undefined;
 }
 export function processIdentityAlive(pid, recordedStartToken, recordedAt) {
     if (!pid || pid <= 0)

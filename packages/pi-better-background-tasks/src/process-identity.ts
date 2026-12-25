@@ -125,10 +125,13 @@ export function clearProcessIdentityMemo(): void {
     tokenMemo.clear();
 }
 
-const selfStartToken = readTokenUncached(process.pid);
+// Passive query workers import this module but never need their own identity.
+// Capture it once on first use, including an unavailable result.
+let selfStartToken: string | null | undefined;
 
 export function currentProcessStartToken(): string | undefined {
-    return selfStartToken;
+    if (selfStartToken === undefined) selfStartToken = readTokenUncached(process.pid) ?? null;
+    return selfStartToken ?? undefined;
 }
 
 export function processIdentityAlive(
