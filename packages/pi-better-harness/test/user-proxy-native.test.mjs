@@ -13,11 +13,11 @@ const reply = (questionIndex, text) => ({ questionIndex, text });
 const decision = (disposition, rationale, answers) => ({ disposition, rationale, evidence: ["intent"], ...(answers && { answers }) });
 const recommendation = decision("accept_recommendation", "The existing stable row key preserves the report shape.", [select(0, 0)]);
 
-async function proxySession(t, { mode, activeGoal = false, questions, instruction, extensions = [], timeoutMs = 8000, revision = () => "fixture-role-v1" }) {
+async function proxySession(t, { mode, activeGoal = false, questions, instruction, prior, extensions = [], timeoutMs = 8000, revision = () => "fixture-role-v1" }) {
   const started = Promise.withResolvers();
   const output = Promise.withResolvers();
   const prompts = [];
-  const owner = await nativeQuestionSession(t, { questions, instruction, activeGoal, extensions: [...extensions,
+  const owner = await nativeQuestionSession(t, { questions, instruction, prior, activeGoal, extensions: [...extensions,
     pi => userProxy(pi, { timeoutMs, resolveProxy: () => ({
       model: "fixture/proxy", thinking: "off", revision: revision(),
       async decide(prompt, signal) {
@@ -61,9 +61,13 @@ for (const [name, change] of [
   assert.deepEqual(owner.receipts, []);
 });
 
-test("an explicit user reservation before a long task description stays manual", { timeout }, async t => {
-  const instruction = "Ask me before choosing the pagination strategy. " + "Implement local report pagination. ".repeat(64);
-  const owner = await proxySession(t, { mode: "auto", instruction });
+const reservation = "Ask me before choosing the pagination strategy.";
+for (const [name, prior, instruction] of [
+  ["long request", [], `${reservation} ${"Implement local report pagination. ".repeat(64)}`],
+  ["clarification", [`${intent} ${reservation}`], "Also keep the existing report response shape while adding that pagination."],
+  ["intermediate correction", [intent, reservation], "Keep the same format."],
+]) test(`an explicit user reservation stays manual after a ${name}`, { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", prior, instruction });
   owner.resolve(recommendation);
   owner.start();
   await owner.pending();

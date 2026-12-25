@@ -4,7 +4,7 @@ import { getAgentDir, type ExtensionContext, type SessionEntry } from "@earendil
 import { currentContinuationState, reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { supervisorSubject, supervisorSubjectOwner } from "pi-better-server/src/runtime/supervisor-scope.ts";
 import { supervisorAssignment } from "pi-better-subagents/supervisor-client.mjs";
-import { restoreOutcome } from "../task-context/outcome-state.ts";
+import { OUTCOME_ENTRY, restoreOutcome } from "../task-context/outcome-state.ts";
 import { check, type Question } from "./decision.ts";
 
 export const ENTRY = "harness-user-proxy";
@@ -23,11 +23,25 @@ function transcript(ctx: ExtensionContext) {
   return [file, dev, ino, size, mtimeNs].join(":");
 }
 
-// The shared subject's display excerpts can omit an explicit user reservation. Keep the
-// complete scoped instructions or decline the request. Never infer authority from a suffix.
-function instructions(branch: SessionEntry[], first: string) {
-  const start = branch.findIndex(entry => entry.id === first);
-  check(start >= 0, "Missing original instruction");
+// A new message can clarify the existing task. Only an explicit task boundary can
+// release prior instructions. The shared subject's display excerpts are not authority.
+function instructions(branch: SessionEntry[]) {
+  let start = 0;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
+    const data = entry.data as { version?: number; newTask?: boolean; outcome?: { status?: string } } | undefined;
+    if (data?.version !== 1 || !data.outcome) continue;
+    if (data.newTask === true) {
+      // The task entry follows the user instruction that started it.
+      start = i;
+      while (start > 0) {
+        const previous = branch[--start];
+        if (previous.type === "message" && previous.message.role === "user") break;
+      }
+      break;
+    }
+  }
   const messages: string[] = [];
   let remaining = 12000;
   for (let i = start; i < branch.length; i++) {
@@ -44,7 +58,7 @@ function instructions(branch: SessionEntry[], first: string) {
     messages.push(text);
   }
   check(messages.length, "Missing user instruction");
-  return messages;
+  return { messages, start };
 }
 
 export function capture(ctx: ExtensionContext, toolCallId: string, questions: Question[]) {
@@ -61,7 +75,7 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
   const turn = [...branch].reverse().find(e => e.type === "message" && e.message.role === "assistant");
   check(turn?.type === "message" && turn.message.role === "assistant" && turn.message.content.some(c =>
     c.type === "toolCall" && c.name === "ask_user_question" && c.id === toolCallId), "Missing original assistant turn");
-  const [intent, ...clarifications] = instructions(branch, scope.instructionId);
+  const { messages: [intent, ...clarifications], start } = instructions(branch);
   const evidence: Record<string, string> = { intent };
   if (clarifications.length) evidence.clarifications = JSON.stringify(clarifications);
   if (goal) evidence.goal = goal.objective;
@@ -70,9 +84,9 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
   if (rules) evidence.rules = rules;
   check(Buffer.byteLength(JSON.stringify(evidence)) <= 20000, "Task instructions and rules exceed decision budget");
   const recent: string[] = [];
-  for (let i = branch.length - 1; i >= 0 && recent.length < 8; i--) {
+  for (let i = branch.length - 1; i >= start && recent.length < 8; i--) {
     const entry = branch[i];
-    if (entry.id === scope.branchAnchor) break;
+
     if (entry.type === "message" && entry.message.role === "toolResult") {
       const result = entry.message;
       if (result.toolName === "ask_user_question") {

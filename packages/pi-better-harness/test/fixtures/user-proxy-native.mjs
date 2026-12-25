@@ -34,7 +34,7 @@ export function textOf(content) {
   return typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n");
 }
 
-export async function nativeQuestionSession(t, { questions = [question], extensions = [], activeGoal = false, instruction = intent } = {}) {
+export async function nativeQuestionSession(t, { questions = [question], extensions = [], activeGoal = false, instruction = intent, prior = [] } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "user-proxy-native-")));
   const cwd = join(root, "workspace");
   const agentDir = join(root, "agent");
@@ -120,6 +120,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   await resources.reload();
   assert.deepEqual(resources.getExtensions().errors, []);
   const manager = SessionManager.create(cwd, join(agentDir, "sessions"));
+  for (const content of prior) manager.appendMessage({ role: "user", content, timestamp: Date.now() });
   // Resume from the same native entry that /goal writes on a running session.
   if (activeGoal) manager.appendCustomEntry(goalEntryType, goalSetEntry(createGoalSnapshot(intent, null), "command"));
   ({ session } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader: resources, modelRuntime,
@@ -221,7 +222,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
     }
     const entries = SessionManager.open(manager.getSessionFile()).getBranch();
     const messages = entries.filter(entry => entry.type === "message").map(entry => entry.message);
-    assert.deepEqual(messages.filter(message => message.role === "user").map(({ content }) => textOf(content)), [instruction]);
+    assert.deepEqual(messages.filter(message => message.role === "user").map(({ content }) => textOf(content)), [...prior, instruction]);
     assert.equal(messages.filter(message => message.role === "toolResult" && message.toolCallId === questionCallId).length, 1);
     assert.ok(messages.some(message => message.role === "assistant" && message.model === "owner" && message.stopReason === "stop" &&
       textOf(message.content) === `Owner continued with ${textOf(delivered.content)}`));
