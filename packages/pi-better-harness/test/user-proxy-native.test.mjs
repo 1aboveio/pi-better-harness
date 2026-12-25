@@ -79,21 +79,31 @@ for (const [name, prior, instruction] of [
   await owner.finish([offset]);
 });
 
-test("a delayed newTask record cannot discard the initiating reservation", { timeout }, async t => {
+for (const reserved of [true, false]) test(reserved ? "a delayed newTask record cannot discard the initiating reservation"
+  : "a completed task's reservation does not block the next delegated decision", { timeout }, async t => {
   const owner = await proxySession(t, { mode: "auto", instruction: "Continue with the local report." });
   const say = content => owner.manager.appendMessage({ role: "user", content, timestamp: Date.now() });
-  say("Fix the help text.");
+  say("Fix the help text. For that task only, ask me before changing the title.");
   owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, { objective: "Fix help text", status: "complete" }) });
-  say(`${intent} ${reservation}`);
+  say(`${intent} ${reserved ? reservation : "I delegate the pagination strategy to Auto Mode."}`);
   say("Also keep the existing response shape.");
   owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: true, outcome: prepareOutcome(null, { objective: intent }, true) });
-  owner.resolve(recommendation);
   owner.start();
   await owner.pending();
-  assert.equal((await owner.waitForAudit()).receipt, "manual");
-  assert.deepEqual(owner.prompts, []);
-  owner.assertPending();
-  await owner.manualAnswer();
+  if (!reserved) {
+    const { prompt } = await owner.waitForDecision();
+    assert.doesNotMatch(prompt, /help text/);
+    assert.match(prompt, /I delegate the pagination strategy/);
+    assert.match(prompt, /existing response shape/);
+  }
+  owner.resolve(recommendation);
+  const review = await owner.waitForAudit();
+  assert.equal(review.receipt, reserved ? "manual" : "delivered");
+  if (reserved) {
+    assert.deepEqual(owner.prompts, []);
+    owner.assertPending();
+    await owner.manualAnswer();
+  } else assert.equal(owner.receipts.length, 1);
 });
 
 test("a manual answer wins and cancels pending inference without a second result", { timeout }, async t => {

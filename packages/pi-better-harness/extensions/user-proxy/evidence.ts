@@ -28,8 +28,8 @@ function respectReservation(text: string) {
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
 }
 
-// An Outcome can be recorded after several clarifications. It scopes what is sent to
-// the model, but cannot revoke reservations in earlier messages on this branch.
+// The new-task marker can follow several clarifications. Start after the prior
+// completed task so the model and the reservation check see the same instructions.
 function instructions(branch: SessionEntry[]) {
   let start = 0;
   let newTask = false;
@@ -38,15 +38,15 @@ function instructions(branch: SessionEntry[]) {
     if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
     const data = entry.data as { version?: number; newTask?: boolean; outcome?: { status?: string } } | undefined;
     if (data?.version !== 1 || !data.outcome) continue;
-    if (newTask) {
+    if (newTask && (data.outcome.status === "complete" || data.outcome.status === "cancelled")) {
       start = i + 1;
       break;
     }
-    newTask = data.newTask === true;
+    newTask ||= data.newTask === true;
   }
   const messages: string[] = [];
   let remaining = 12000;
-  for (let i = 0; i < branch.length; i++) {
+  for (let i = start; i < branch.length; i++) {
     const entry = branch[i];
     check((entry.type as string) !== "context_edit", "Edited task context");
     if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask_user_question") {
@@ -60,7 +60,7 @@ function instructions(branch: SessionEntry[]) {
       return block.text;
     }).join("\n");
     respectReservation(text);
-    if (i < start) continue;
+
     remaining -= Buffer.byteLength(text);
     check(text.trim() && remaining >= 0 && messages.length < 16, "Incomplete or oversized task instructions");
     messages.push(text);
