@@ -669,7 +669,7 @@ describe("lost execution evidence", () => {
     expect(JSON.parse(output)).toEqual({ during: true, recovered: true, proof: "unknown", afterReuse: missing === "stat" });
   });
 
-  it.runIf(process.platform === "linux")("detects a reused runner pid even when ps still matches", async () => {
+  it.runIf(process.platform === "linux")("requires evidence of runner pid reuse even when ps still matches", async () => {
     const directory = supervisorDirectory("pid-reuse");
     const supervisor = createLocalSupervisor({ directory });
     const { taskId } = await supervisor.start({ token: "runner-pid-reuse", timeoutSeconds: 15,
@@ -679,6 +679,12 @@ describe("lost execution evidence", () => {
     const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
     await waitFor("live command before simulating pid reuse", () => existsSync(paths.command));
     const [boot, ticks] = claim.linuxStartToken.split(":");
+    if (ticks === "?") {
+      // A matching boot alone cannot establish whether a live PID was reused.
+      expect(supervisor.inspect(taskId)).toMatchObject({ status: "running", terminal: false });
+      expect(existsSync(paths.lost)).toBe(false);
+      return;
+    }
     claim.linuxStartToken = `${boot}:${BigInt(ticks) + 1n}`;
     writeFileSync(paths.claim, JSON.stringify(claim));
     expect(supervisor.inspect(taskId)).toMatchObject({ status: "lost", terminal: true });
