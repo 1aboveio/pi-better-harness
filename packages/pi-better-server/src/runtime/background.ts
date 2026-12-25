@@ -1,4 +1,6 @@
 import { processMatchesStart } from "../daemon-owner.ts";
+// @ts-expect-error Generated canonical runner identity checks.
+import { verifyRunnerIdentity } from "./domain/background/supervisor/identity.mjs";
 import { createRequire } from "node:module";
 import { realpath } from "node:fs/promises";
 import { readFileSync, realpathSync, statSync, mkdirSync, watch, type FSWatcher } from "node:fs";
@@ -33,7 +35,8 @@ const malformedHistoryContext = Symbol("malformed terminal history context");
 
 function runnerReasons(op: any, inspection: any) {
   const claim = inspection?.claim;
-  if (!claim || inspection.terminal || inspection.token !== op.launch_token || !processMatchesStart(claim.pid, claim.pidStartTime)) return [];
+  if (!claim || inspection.terminal || inspection.token !== op.launch_token) return [];
+  if (claim.linuxStartToken ? verifyRunnerIdentity(claim) !== "verified" : !processMatchesStart(claim.pid, claim.pidStartTime)) return [];
   return [{ kind: "runner", id: op.task_id, owner: { kind: op.owner_kind, sessionId: op.owner_session_id, workspace: op.owner_workspace }, operationId: op.operation_id,
     lastProgressAt: inspection.command?.startedAt ?? claim.claimedAt,
     nextDeadline: inspection.launch.timeoutSeconds ? inspection.launch.createdAt + inspection.launch.timeoutSeconds * 1000 : null,

@@ -9,7 +9,7 @@ import { watchOutcomeFingerprint } from "../watch-fingerprint.domain.mjs";
 import { evaluateCondition, validateCondition } from "../conditions.domain.mjs";
 import { completeUtf8Length, stopProcessGroup, utf8PrefixLength } from "../process.domain.mjs";
 import { ownWindowsWorkerTree } from "../shared-windows-native.mjs";
-import { readProcessStartToken } from "../process-identity.domain.mjs";
+import { readLinuxStartToken, readProcessStartToken } from "../process-identity.domain.mjs";
 import { processGroupAlive } from "./identity.domain.mjs";
 import { appendEvent, appendStreamBytes, claimLaunch, ensureSupervisorTaskDir, readLaunchRecord, readStopRequest, writeCommandRecord, writeTerminalRecord, writeTextAtomic, } from "./store.domain.mjs";
 import { DEFAULT_TERMINAL_TAIL_BYTES, DEFAULT_WATCH_INTERVAL_MS, SUPERVISOR_GROUP_CLEANUP_DEADLINE_MS, SUPERVISOR_POLL_MS, SUPERVISOR_RECORD_VERSION, SUPERVISOR_RUNNER_VERSION, SUPERVISOR_TERMINATION_GRACE_MS, } from "./types.domain.mjs";
@@ -672,6 +672,7 @@ async function runProcess(ctx) {
         attempt: 1,
         onSpawn: (identity) => {
             ctx.command = { ...identity, startedAt: Date.now(), attempt: 1 };
+            appendEvent(ctx.paths.events, `spawn pid=${identity.pid} pgid=${identity.pgid ?? "unknown"} cwd=${cwd} argv=${JSON.stringify(argv)}`);
             try {
                 writeCommandRecord(ctx.directory, {
                     version: SUPERVISOR_RECORD_VERSION,
@@ -691,7 +692,6 @@ async function runProcess(ctx) {
     });
     if (ctx.finalized)
         return;
-    appendEvent(ctx.paths.events, `spawn pid=${ctx.command?.pid ?? "unknown"} pgid=${ctx.command?.pgid ?? "unknown"} cwd=${cwd} argv=${JSON.stringify(argv)}`);
     const lastOutput = { stdout: sinkTailText(ctx.stdout), stderr: sinkTailText(ctx.stderr) };
     if (outcome.spawnError !== undefined) {
         finalize(ctx, {
@@ -762,6 +762,7 @@ function main() {
         token: launch.token,
         pid: process.pid,
         pidStartTime: runnerPidStartTime,
+        linuxStartToken: readLinuxStartToken(process.pid),
         claimedAt: Date.now(),
     });
     if (claim.status !== "claimed") {

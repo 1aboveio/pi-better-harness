@@ -37,6 +37,21 @@ export function readAdmissionStartToken(pid) {
         return undefined;
     }
 }
+let linuxBootId;
+export function readLinuxStartToken(pid) {
+    if (process.platform !== "linux")
+        return undefined;
+    const ticks = readAdmissionStartToken(pid);
+    if (!linuxBootId) {
+        try {
+            const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+            if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))
+                linuxBootId = id;
+        }
+        catch { }
+    }
+    return `${linuxBootId ?? "?"}:${ticks ?? "?"}`;
+}
 function remember(pid, token, now) {
     if (tokenMemo.size >= TOKEN_MEMO_MAX_ENTRIES) {
         for (const [candidate, entry] of tokenMemo) {
@@ -72,9 +87,11 @@ export function readProcessStartTokenFresh(pid) {
 export function clearProcessIdentityMemo() {
     tokenMemo.clear();
 }
-const selfStartToken = readTokenUncached(process.pid);
+let selfStartToken;
 export function currentProcessStartToken() {
-    return selfStartToken;
+    if (selfStartToken === undefined)
+        selfStartToken = readTokenUncached(process.pid) ?? null;
+    return selfStartToken ?? undefined;
 }
 export function processIdentityAlive(pid, recordedStartToken, recordedAt) {
     if (!pid || pid <= 0)

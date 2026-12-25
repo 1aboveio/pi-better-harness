@@ -54,7 +54,7 @@ export function snapshot(directory, taskId) {
         // Liveness is deliberately not asserted here: a snapshot never spawns `ps`.
         ...(claim === undefined
             ? {}
-            : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, claimedAt: claim.claimedAt, alive: false } }),
+            : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, linuxStartToken: claim.linuxStartToken, claimedAt: claim.claimedAt, alive: false } }),
         ...(command === undefined
             ? {}
             : {

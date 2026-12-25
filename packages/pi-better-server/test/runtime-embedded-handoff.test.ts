@@ -56,10 +56,10 @@ test("Embedded replacement admits new work and restores scoped reads while the o
     let before;
     for (let attempt = 0; attempt < 80; attempt++) {
       before = await log(old, first.id);
-      if (JSON.stringify(before).includes("old runner")) break;
+      if (before.stdout === "old runner") break;
       await delay(25);
     }
-    assert.match(JSON.stringify(before), /old runner/);
+    assert.equal(before.stdout, "old runner");
 
     let next!: Awaited<ReturnType<typeof stageSharedEmbeddedBackground>>;
     const stage = async () => next = await stageSharedEmbeddedBackground(agent, { observationBuildId: "B" });
