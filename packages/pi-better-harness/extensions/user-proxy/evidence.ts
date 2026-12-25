@@ -35,19 +35,25 @@ const decisionNoun = String.raw`(?:choice|decision|selection|say|call)s?`;
 // constraint without changing who makes the decision.
 const modifiers = String.raw`(?:(?!(?:that|which|who|while|and|but)\b)[\w-]+ ){0,5}`;
 const decisionAction = String.raw`(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|mak(?:e|es|ing) ${modifiers}${decisionNoun})`;
+const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
   String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to me|for me to (?:make|${decisionAction}))\b`,
   String.raw`\b${decisionNoun} belongs? to me\b`,
   String.raw`\b(?:let me|for me to|i(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)?) (?:\w+ly )?${decisionAction}\b`,
-  String.raw`\bi (?:reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionNoun}\b`,
+  String.raw`\bi ${modifiers}(?:have|hold|claim|own|reserv\w*|retain\w*|keep\w*) ${modifiers}(?:${decisionNoun}|authority|control|discretion)\b`,
   String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) (?:me|myself)\b`,
 ].join("|"), "i");
 
 export function respectReservation(text: string) {
   const normalized = text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\s+/g, " ");
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
-  check(!personalDecision.test(normalized), "Decision requires the user");
+  for (const clause of normalized.trim().split(/(?<=[.!?。！？;；])\s+|,?\s+(?:but|however)\s+/iu)) {
+    // An imperative assigns its direct object to the addressee. Only that
+    // possessive is exempt; independent claims of authority still apply.
+    const authority = clause.replace(delegatedDecision, match => match.replace(/\bmy /i, ""));
+    check(!personalDecision.test(authority), "Decision requires the user");
+  }
 }
 
 function openingText(tokens: Token[]): string {
@@ -59,6 +65,9 @@ function openingText(tokens: Token[]): string {
 
 // Match the opening only. Markdown in the subject is payload, and a quote or
 // code block containing a transition does not begin with the transition itself.
+const taskCommand = /^(?:please |let['’]s )?(?:start|begin|switch to|move to|work on) /iu;
+const taskLabel = /^(?:(?:(?:a |the )?(?:new(?: unrelated| separate)?|next|different|unrelated|separate)|another) (?:task|request|assignment)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求))(?![\p{L}\p{N}_])/iu;
+
 function startsSeparateTask(text: string) {
   let instruction = text.trimStart();
   let heading = false;
@@ -72,15 +81,23 @@ function startsSeparateTask(text: string) {
   }
   instruction = instruction.replace(/[^\S\r\n]+/gu, " ");
   // Recognize the opening declaration before interpreting its separator or title.
-  const opening = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+(?=(?:please )?(?:start |begin |switch to |move to |work on ))/iu, "");
-  const label = /^(?:((?:please )?(?:start |begin |switch to |move to |work on ))?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求))(?![\p{L}\p{N}_])/iu.exec(opening);
-  if (!label) return false;
+  const afterClose = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+/iu, "");
+  const command = taskCommand.exec(afterClose);
+  const opening = command ? afterClose.slice(command[0].length) : instruction;
+  const label = taskLabel.exec(opening);
+  if (!label) {
+    // An explicit command or heading with a different task descriptor has
+    // uncertain scope. Ordinary prose and literal examples bypass this check.
+    const taskLike = /^(?:(?:a|an|the) )?(?:[\p{L}-]+ ){0,3}(?:task|request|assignment)(?![\p{L}\p{N}_])/iu.test(opening);
+    check(!(command || heading) || !taskLike, "Ambiguous task heading");
+    return false;
+  }
   const title = opening.slice(label[0].length);
   check(!/^[ \t]*[?？]/u.test(title), "Ambiguous task heading");
   if (!title.trim() || /^[ \t]*(?:[\p{P}\p{S}]| \p{Lu})/u.test(title) || /^[ \t]+(?:is[ \t]+)?to[ \t]+\S/iu.test(title)) return true;
   // A bare noun phrase can name a field. A heading or command makes the
   // intent to switch plausible, so withhold context until it is clear.
-  check(!heading && !label[1], "Ambiguous task heading");
+  check(!heading && !command, "Ambiguous task heading");
   return false;
 }
 
@@ -94,9 +111,24 @@ function userInstruction(entry: SessionEntry) {
 }
 
 const widerScope = /\b(?:i|me|my|mine|myself|we|us|our|ours|all|every|always|future|next|forward|from|across|throughout|unless|until|while|but|that|if|only|choices?|decisions?|permissions?|approval|sign-off|rules?|policy)\b/i;
+const instructionBreak = /(?<=[.!?。！？;；])\s+|[\r\n]+/u;
+
+function checkCurrentNote(text: string) {
+  respectReservation(text);
+  for (const part of text.trim().split(instructionBreak)) {
+    const clause = part.trim();
+    if (!clause) continue;
+    // Free-form answers can contain instructions. Admit a field value or a
+    // direct task instruction, and keep unexplained agency with the user.
+    const directive = /^(?:please\s+)?(?:use|keep|preserve|prefer|apply|format|show|include|omit|round|choose|decide|determine|pick|select|make)\s+\S/iu.test(clause);
+    const field = /^[\p{L}\p{N}_-]+(?: [\p{L}\p{N}_-]+){0,4}:\s*[\p{L}\p{N}_+-]+(?: [\p{L}\p{N}_+-]+){0,4}[.!]?$/iu.test(clause)
+      && !widerScope.test(clause) && !/\b(?:owner|authority|discretion|control|final say|final call)\b/iu.test(clause);
+    check((directive || field) && !/\b(?:i|we|myself|ourselves)\b/iu.test(clause), "Decision requires the user");
+  }
+}
 
 function checkInstruction(text: string, earlierTask: boolean, fromQuestionnaire = false) {
-  if (!earlierTask) return respectReservation(text);
+  if (!earlierTask) return fromQuestionnaire ? checkCurrentNote(text) : respectReservation(text);
   // Expiry requires an explicitly limited, self-contained instruction. Other
   // sentences and compound instructions keep their reservation checks.
   for (const clause of text.split(/(?<=[.!?。！？;；])\s+/u)) {

@@ -152,11 +152,14 @@ for (const [reservation, source = "instruction"] of [
   ["I reserve the choice of paging strategy."],
   ["Let me decide on pagination."],
   ["The pagination strategy is my decision."],
+  ["I have the final say on the pagination strategy."],
   ["The pagination choice is mine to make."],
   ["The pagination choice is for me to make."],
   ["Choose the default for me, but I will determine the pagination strategy."],
   ["Leave the pagination decision to me.", "preferences"],
   ["The pagination choice remains my decision.", "preferences"],
+  ["I have final authority over the pagination choice.", "preferences"],
+  ["Make my pagination decision for me, but I have the final say on pagination."],
 ]) {
   test(`a current user reservation from ${source} keeps the native question manual: ${reservation}`, { timeout }, async t => {
     const owner = await proxySession(t, { mode: "auto", ...(source === "instruction" && { instruction: reservation }) });
@@ -273,8 +276,10 @@ function assertAutomatic(owner, finished, expected) {
 for (const [source, delegation] of [
   ["instruction", "Choose the pagination strategy for me."],
   ["instruction", "Choose a pagination strategy for me that keeps the API compatible."],
+  ["instruction", "Make my pagination decision for me."],
   ["preferences", "Pick a reversible paging strategy for me."],
   ["preferences", "Choose a paging strategy for my report that keeps the API compatible."],
+  ["preferences", "Please make my pagination decision for me while preserving the API."],
   ["instruction", "Choose a pagination strategy for me to use and keep the output shape."],
 ]) test(`a decision delegated for the user through ${source} reaches the native owner: ${delegation}`, { timeout }, async t => {
   const instruction = `Implement stable pagination. ${delegation}`;
@@ -300,6 +305,11 @@ for (const [name, mode, historyChange] of [
   ["a Setext task heading excludes previous questionnaire history", "shadow", "setext switch"],
   ["a dash task heading excludes previous questionnaire history", "shadow", "dash switch"],
   ["an imperative task switch with a separator excludes previous questionnaire history", "shadow", "imperative switch"],
+  ["an imperative switch to another task excludes previous questionnaire history", "shadow", "another switch"],
+  ["an explicit next task excludes previous questionnaire history", "auto", "next switch"],
+  ["an explicit different task excludes previous questionnaire history", "shadow", "different switch"],
+  ["an unclear replacement request keeps previous questionnaire history private", "shadow", "unclear replacement"],
+  ["an unclear replacement purpose keeps previous questionnaire history private", "shadow", "unclear purpose"],
   ["a formatted close and switch excludes previous questionnaire history", "auto", "formatted replacement"],
   ["a nested emphasis task heading with a title and no punctuation excludes previous questionnaire history", "auto", "title switch"],
   ["a normalized plain task label with a separator excludes previous questionnaire history", "shadow", "plain switch"],
@@ -312,8 +322,14 @@ for (const [name, mode, historyChange] of [
   ["an ambiguous earlier answer note keeps the new task manual", "shadow", "ambiguous answer note"],
   ["a genuine note can delegate a decision for the user in the current task", "auto", "delegate note"],
   ["a current questionnaire note can delegate a decision with a compatibility qualifier", "auto", "qualified note"],
+  ["a current questionnaire note can delegate a possessive decision to the proxy", "auto", "possessive delegation"],
+  ["a current questionnaire note can provide a field constraint", "auto", "field note"],
   ["a current questionnaire note can reserve the decision through possession", "auto", "possessive note"],
   ["a current per-answer note can reserve the decision through possession", "auto", "possessive answer note"],
+  ["a current global note preserves the user's final say", "auto", "final say"],
+  ["a current per-answer note preserves the user's final say", "auto", "answer final say"],
+  ["a current opaque note leaves the decision with its user", "auto", "opaque note"],
+  ["an authority field in a current note keeps the decision manual", "auto", "authority field"],
   ["a genuine earlier reservation arriving during inference prevents delivery", "auto", "late standing note"],
   ["a global note too large to include intact leaves the next question manual", "auto", "large global note"],
   ["a per-question correction too large to include intact leaves the next question manual", "auto", "large answer"],
@@ -336,12 +352,18 @@ for (const [name, mode, historyChange] of [
     "sole owner note": "For all reports, I alone will determine the date format.",
     "delegate note": "Choose the date format for me.",
     "qualified note": "Choose the date format for me that keeps the export compatible.",
+    "possessive delegation": "Make my date format decision for me.",
+    "field note": "Date format: UTC.",
     "possessive note": "The date format is my decision.",
+    "final say": "I have the final say on the date format.",
+    "opaque note": "Green pages go before the panel.",
+    "authority field": "Decision owner: me.",
   }[historyChange] ?? utcNote;
   const answerNote = {
     "large answer": longCorrection,
     "ambiguous answer note": "Green pages go through sign-off.",
     "possessive answer note": "The date format is my decision.",
+    "answer final say": "I have the final say on the date format.",
   }[historyChange];
   const questionNote = answerNote ? ["n", ...answerNote, "\r"] : [];
   const owner = await proxySession(t, { mode: "off", questions: [dates], instruction });
@@ -378,6 +400,11 @@ for (const [name, mode, historyChange] of [
     "setext switch": "New task\n--------\n\nFormat the `archived_report` date columns.",
     "dash switch": "## New task \u2014 Format the `archived_report` date columns.",
     "imperative switch": "Please start a new task -- format the `archived_report` date columns.",
+    "another switch": "Please start another task -- format the `archived_report` date columns.",
+    "next switch": "# Next task: Format the `archived_report` date columns.",
+    "different switch": "Switch to a different task: format the `archived_report` date columns.",
+    "unclear replacement": "Start a replacement task -- format the `archived_report` date columns.",
+    "unclear purpose": "Start a replacement task to format the `archived_report` date columns.",
     "formatted replacement": "**The previous task is complete. Switch to a separate task** \u2192 Format the `archived_report` date columns.",
     "title switch": "## ***New task*** Format the `archived_report` date columns.",
     "plain switch": "New\u00a0task \u2192 Format the `archived_report` date columns.",
@@ -408,6 +435,12 @@ for (const [name, mode, historyChange] of [
     "late standing note": /Decision requires the user/,
     "possessive note": /Decision requires the user/,
     "possessive answer note": /Decision requires the user/,
+    "final say": /Decision requires the user/,
+    "answer final say": /Decision requires the user/,
+    "opaque note": /Decision requires the user/,
+    "authority field": /Decision requires the user/,
+    "unclear replacement": /Ambiguous task heading/,
+    "unclear purpose": /Ambiguous task heading/,
   }[historyChange];
   if (overflow) {
     const late = historyChange === "late replies" || historyChange === "late standing note";
