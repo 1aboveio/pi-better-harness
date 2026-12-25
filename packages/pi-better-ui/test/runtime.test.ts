@@ -35,6 +35,13 @@ test("confirmation ownership survives terminal reports and ends on release and a
   assert.equal(listeners.size, 0);
   assert.equal(consumed(repeat), false);
 
+  guardRepeatedConfirmation(ui, keys, enter);
+  assert.equal(consumed("\x1b[9;1:3u"), false);
+  assert.equal(consumed(repeat), true, "a different key-up leaves Enter owned by the dialog");
+  assert.equal(consumed(release), false);
+  assert.equal(consumed(enter), false, "a fresh press after matching key-up submits the untouched draft");
+  assert.equal(listeners.size, 0);
+
   const dispose = guardRepeatedConfirmation(ui, keys, enter);
   assert.ok(dispose);
   dispose();

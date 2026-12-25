@@ -16,22 +16,20 @@ export function guardRepeatedConfirmation(ui: Pick<ExtensionContext["ui"], "onTe
   if (!key || !keys.matches(confirmation, "tui.input.submit")) return;
 
   let quietUntil = performance.now() + REPEAT_QUIET_MS;
-  let ownsRepeat = true;
   const unsubscribe = ui.onTerminalInput(data => {
     const inputKey = parseKey(data);
     if (inputKey && isKeyRelease(data)) {
-      if (inputKey === key) ownsRepeat = false;
+      if (inputKey === key) unsubscribe();
       return;
     }
     if (inputKey && isKeyRepeat(data)) {
       // A held confirmation still belongs to the dialog after the quiet interval.
-      return inputKey === key && ownsRepeat ? { consume: true } : undefined;
+      return inputKey === key ? { consume: true } : undefined;
     }
     if (inputKey === key) {
       const now = performance.now();
       if (now < quietUntil) {
         quietUntil = now + REPEAT_QUIET_MS;
-        ownsRepeat = true;
         return { consume: true };
       }
       unsubscribe();
@@ -41,7 +39,6 @@ export function guardRepeatedConfirmation(ui: Pick<ExtensionContext["ui"], "onTe
     // insertion demonstrates a new intent, and neither transfers a held key.
     if (inputKey || data.startsWith("\x1b[200~") || decodeKittyPrintable(data) || /^[^\x00-\x1f\x7f-\x9f]+$/.test(data)) {
       quietUntil = 0;
-      if (!ownsRepeat) unsubscribe();
     }
   });
   return unsubscribe;
