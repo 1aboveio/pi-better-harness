@@ -185,6 +185,9 @@ function workflowPlanOwner(ctx: ExtensionContext): string | null {
 
 type DisplayBranch = { goal: GoalSnapshot | null; owner: string | null; binding: WorkflowPlanBinding | null };
 
+const OUTCOME_UPDATE = "pi-better-harness:outcome-update";
+const TODO_UPDATE = "pi-better-harness:todo-update";
+
 // Completion releases the coordinator but leaves its plan available for a reopen.
 function reopeningPlanOwner(pi: ExtensionAPI, ctx: ExtensionContext, goal: GoalSnapshot): string | null {
   const command = goal.command;
@@ -707,7 +710,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
     promptGuidelines: [
       "Capture the accepted Goal before substantive implementation, delegation, or investigation. A goal-only update is valid. Derive observable goal.doneWhen criteria from the requested result. For example, verifying and configuring access means checking current permissions, making any necessary authorized change, and verifying that change. After saving, continue the work the user already authorized in this turn.",
       "Use newTask:true with its goal when the user switches to unrelated work. Omit newTask for a correction or refinement of the same task. For a running Goal, call update_goal after verifying delivery. For a saved Goal, set goal.status to complete after verification.",
-      "Use a Todo checklist when several meaningful milestones help track delivery; update it when work completes, is blocked, or changes scope.",
+      "Use a Todo checklist when several meaningful milestones help track delivery. For generic plans, call update_todo as each step finishes, becomes blocked, or changes scope so the display stays current. Do not wait to batch several completions.",
       "Write each Todo label as a short action in plain language, usually 3-7 English words or a similarly short phrase in the task's language. For example: 'Add Todo toggle' or 'Test keyboard controls'. Put methods, file paths, rationale, and acceptance criteria in the goal, explanation, or workflow records, not the label. Apply this to workflow titles too; do not copy long issue headings.",
       "For generic plans only, mark distinct milestones in_progress when work is actually underway. Do not mark a delegated step completed until its result or failure has been inspected and integrated.",
       "For generic plans with prerequisites, give steps stable ids and dependsOn edges for actual dependencies, not list order. Start ready independent steps concurrently under the Harness execution policy; subagent delegation mode controls subagents, not background-command concurrency.",
@@ -1272,17 +1275,55 @@ function taskContextExtension(pi: ExtensionAPI): void {
   });
   pi.on("before_agent_start", (event, ctx) => {
     const guidance = dynamic.guidance();
-    const guide = guidance && !workflowPlanOwner(ctx) && !rushBinding ? guidance : undefined;
+    const openPlan = (!outcome || outcome.status === "active") && !dynamic.run() && !dynamic.pending()
+      && currentPlan?.steps.some(step => step.status !== "completed") ? currentPlan : null;
+    const branch = guidance || openPlan ? displayBranch.read(ctx.sessionManager) : undefined;
+    const workflow = rushBinding || branch?.owner || branch?.binding;
+    const guide = workflow ? undefined : guidance;
     const sections = supportsPromptSections(event.systemPromptOptions) ? (event.systemPromptOptions as PromptSectionTarget).sections : undefined;
     if (guide && sections) sections.dynamic_workflow = guide;
     const prompt = guide && !sections ? { systemPrompt: event.systemPrompt + "\n\n" + guide } : undefined;
-    if (!outcome) return prompt;
-    const content = formatOutcome(outcome);
-    // These messages are persisted by Pi. Never rebuild or remove them in context.
-    const previous = [...activeSessionEntries(ctx)].reverse().find(entry =>
-      entry.type === "custom_message" && entry.customType === "pi-better-harness:outcome-update");
-    if (previous?.type === "custom_message" && previous.content === content) return prompt;
-    return { ...prompt, message: { customType: "pi-better-harness:outcome-update", content, display: false } };
+    const goal = outcome ? formatOutcome(outcome) : "";
+    const todo = openPlan && !workflow
+      ? `${formatPlan(openPlan)}\nUse update_todo as each step finishes. Mark work in_progress when it starts. Clear or replace this Todo if it no longer applies.`
+      : "";
+    if (!goal && !todo) return prompt;
+
+    // Pi applies context edits after compaction. Older hosts only expose the retained entries.
+    const entries = typeof ctx.sessionManager.buildSessionProjection === "function"
+      ? ctx.sessionManager.buildSessionProjection().messages : activeSessionEntries(ctx);
+    let previousGoal = "";
+    let previousTodo = "";
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]!;
+      if (!("customType" in entry)) continue;
+      if ("role" in entry ? entry.role !== "custom" : entry.type !== "custom_message") continue;
+      if (entry.customType !== TODO_UPDATE && entry.customType !== OUTCOME_UPDATE) continue;
+      const content = typeof entry.content === "string" ? entry.content
+        : entry.content?.map(block => block.type === "text" ? block.text : "").join("");
+      if (!content) continue;
+      // Context edits keep the original type and metadata even when only the Todo remains.
+      if (entry.customType === TODO_UPDATE || content === todo) {
+        previousTodo ||= content;
+      } else {
+        // A rewritten Goal can move the start of an unchanged Todo.
+        const originalLength = (entry.details as { goalLength?: number } | undefined)?.goalLength;
+        const split = originalLength !== undefined && todo && content.endsWith(`\n${todo}`)
+          ? content.length - todo.length - 1 : originalLength;
+        previousGoal ||= content.slice(0, split);
+        if (split !== undefined) previousTodo ||= content.slice(split + 1);
+      }
+      if ((!goal || previousGoal) && (!todo || previousTodo)) break;
+    }
+    const goalUpdate = goal !== previousGoal ? goal : "";
+    const todoUpdate = todo !== previousTodo ? todo : "";
+    if (!goalUpdate && !todoUpdate) return prompt;
+    return { ...prompt, message: {
+      customType: goalUpdate ? OUTCOME_UPDATE : TODO_UPDATE,
+      display: false,
+      content: [goalUpdate, todoUpdate].filter(Boolean).join("\n"),
+      ...(goalUpdate && todoUpdate ? { details: { goalLength: goalUpdate.length } } : {}),
+    } };
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     cancelCompletedPlanClear();
@@ -1317,16 +1358,18 @@ function formatProgress(plan: PlanSnapshot): string {
   return status.join(". ") + ".";
 }
 
-function stepLine(item: PlanSnapshot["steps"][number], index: number): string {
-  return `${index + 1}. [${item.status}] ${item.step}${item.dependsOn?.length ? ` (after: ${item.dependsOn.join(", ")})` : ""}`;
+function stepLine(item: PlanSnapshot["steps"][number], index: number, showId: boolean): string {
+  const after = item.dependsOn?.length ? ` (after: ${item.dependsOn.join(", ")})` : "";
+  return `${index + 1}. [${item.status}] ${item.step}${after}${showId ? ` (id: ${item.id})` : ""}`;
 }
 
 function formatPlan(plan: PlanSnapshot): string {
   const progress = planProgress(plan);
+  const hasDependencies = plan.steps.some(item => item.dependsOn?.length);
   return [
     `Todo: ${progress.completed}/${progress.total} steps completed${progress.blocked ? `, ${progress.blocked} blocked` : ""}`,
-    ...plan.steps.map(stepLine),
-    ...(plan.steps.some((item) => item.dependsOn?.length)
+    ...plan.steps.map((item, index) => stepLine(item, index, hasDependencies)),
+    ...(hasDependencies
       ? [`Ready: ${progress.readyIndices.map((index) => plan.steps[index]!.step).join(", ") || "none"}`]
       : []),
   ].join("\n");
