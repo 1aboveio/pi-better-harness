@@ -565,6 +565,8 @@ for (const [name, mode, historyChange, fixture = {}] of [
     ["punctuation property: symbolic value and human sign-off", 'my spreadsheet supports ISO 8601 with ":" as the separator and written sign-off from my reviewer', true],
     ["punctuation property: another clause after a semicolon value", 'my spreadsheet supports ISO 8601 with ";" as the separator; Morgan accepts it', true],
     ["punctuation property: unresolved dependency after a named value", "my spreadsheet supports ISO 8601 with a non-breaking space separator once Morgan accepts it", true],
+    ["parenthetical annotation: equivalent separator reaches investigation", "my spreadsheet supports ISO 8601 with a colon (:) separator", false, "Check whether the spreadsheet accepts a colon (:) separator, then choose the date format."],
+    ["parenthetical annotation: conflicting separator stays manual", "my spreadsheet supports ISO 8601 with a colon separator (;)", true],
   ].flatMap(([label, condition, manual, investigate]) => ["note", "answerNote"].map(field => [
     `named compatibility in ${field}: ${label}`, "auto", undefined, {
       [field]: `Choose my date format for me if ${condition}.`,

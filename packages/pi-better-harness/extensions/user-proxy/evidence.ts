@@ -70,8 +70,16 @@ const namedParticipant = /^(?:people|person|part(?:y|ies)|teams?|colleagues?|sta
 const literalToken = /^(?:\p{L}|[\p{P}\p{S}]+|[+-]?[0-9][0-9,.:+-]*%?|[a-z]{2,3}[-_][a-z]{2}|(?:utc|gmt)(?:[+-]\d[\d:]*)?|[\p{L}\p{N}_-]+[=:/][\p{L}\p{N}_.:@%=+~/-]+|--[\p{L}][\p{L}\p{N}_-]*|v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?)$/iu;
 const operandPart = /("[^"\r\n]+"|'[^'\r\n]+'|[()]|,(?= |$)| +)/u;
 const quotedOperand = /^(?:"([^"]+)"|'([^']+)')$/u;
-const symbolCharacters = /^[\p{P}\p{S}\t ]+$/u;
-const namedPunctuation = /^(?:colon|semi[- ]?colon|comma|period|full stop|question mark|exclamation (?:mark|point)|dot|dash|(?:en|em)[- ]dash|hyphen|minus sign|plus sign|underscore|(?:forward )?slash|backslash|pipe|vertical bar|(?:single|double)[- ]quot(?:e|ation mark)|apostrophe|asterisk|(?:non[- ]breaking )?space|(?:horizontal )?tab|newline|line (?:break|feed)|carriage return)$/iu;
+const symbolCharacters = /^[\p{P}\p{S}\p{Zs}\t]+$/u;
+const punctuationNames = new Map(Object.entries({
+  colon: ":", semicolon: ";", "semi colon": ";", comma: ",", period: ".", "full stop": ".", dot: ".",
+  "question mark": "?", "exclamation mark": "!", "exclamation point": "!",
+  dash: "-", hyphen: "-", "en dash": "\u2013", "em dash": "\u2014", "minus sign": "\u2212", "plus sign": "+",
+  underscore: "_", slash: "/", "forward slash": "/", backslash: "\\", pipe: "|", "vertical bar": "|",
+  "single quote": "'", "single quotation mark": "'", apostrophe: "'", "double quote": '"', "double quotation mark": '"',
+  asterisk: "*", space: " ", "non breaking space": "\u00a0", tab: "\t", "horizontal tab": "\t",
+  newline: "\n", "line break": "\n", "line feed": "\n", "carriage return": "\r",
+}));
 const determiner = /^(?:a|an|the|any|each|no)$/iu;
 const descriptorPreamble = /^(?:explicit(?:ly)?|optional(?:ly)?|exactly|approximately|roughly|strictly)$/iu;
 const measurement = /^(?:(?:nano|micro|milli|sub)?(?:seconds?|bytes?|meters?)|minutes?|hours?|days?|bits?|digits?|decimals?|places?|characters?|samples?|ns|us|ms)$/iu;
@@ -84,10 +92,23 @@ const numberUnit = "(?:one|two|three|four|five|six|seven|eight|nine)";
 const underHundred = `(?:${numberUnit}|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -]${numberUnit})?)`;
 const hundreds = `(?:${numberUnit} hundred(?: (?:and )?${underHundred})?|${underHundred})`;
 const writtenQuantity = new RegExp(`^(?:zero|${hundreds}(?: (?:thousand|million|billion)(?: (?:and )?${hundreds})?)?)(?= |$)`, "iu");
+const numberWords = new Map([
+  ..."zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
+    .split(" ").map((word, value) => [word, value] as const),
+  ..."twenty thirty forty fifty sixty seventy eighty ninety".split(" ").map((word, value) => [word, (value + 2) * 10] as const),
+]);
+const numberScales = new Map([["thousand", 1e3], ["million", 1e6], ["billion", 1e9]]);
+const unitNames = new Map([["ns", "nanosecond"], ["us", "microsecond"], ["ms", "millisecond"], ["s", "second"]]);
+const numberGroup = /^(?:hundred|thousand|million|billion)$/iu;
+const whitespaceEscapes = new Map([["\\t", "\t"], ["\\n", "\n"], ["\\r", "\r"]]);
 
 function operandValue(token: string): string {
   const quoted = quotedOperand.exec(token);
   return quoted ? quoted[1] ?? quoted[2] : token;
+}
+
+function punctuationName(text: string): string | undefined {
+  return punctuationNames.get(text.toLowerCase().replace(/-/g, " "));
 }
 
 function literalOperand(token: string): boolean {
@@ -100,7 +121,7 @@ function isOperandWord(token: string, previous: string): boolean {
   const value = operandValue(token);
   // A quote keeps punctuation together. Its contents still have to be an
   // actual value or a word that passes the same authority checks as prose.
-  return !namedParticipant.test(value) && (operandToken.test(value) || (literalOperand(token) || namedPunctuation.test(value)) &&
+  return !namedParticipant.test(value) && (operandToken.test(value) || (literalOperand(token) || punctuationName(value) !== undefined) &&
     (!/^i$/iu.test(value) || /^literal$/iu.test(previous)));
 }
 
@@ -114,7 +135,7 @@ function punctuationNameLength(tokens: string[], trailing: boolean): number {
   // Names such as "non breaking space" may span up to three words or one quote.
   for (let length = Math.min(3, tokens.length); length > 0; length--) {
     const span = trailing ? tokens.slice(-length) : tokens.slice(0, length);
-    if (namedPunctuation.test(operandValue(span.join(" ")))) return length;
+    if (punctuationName(operandValue(span.join(" "))) !== undefined) return length;
   }
   return 0;
 }
@@ -142,13 +163,111 @@ function checkableDescriptor(tokens: string[], quantityLength: number): boolean 
   return checkableProperty(words);
 }
 
+function writtenNumber(text: string): number {
+  let total = 0, group = 0;
+  for (const word of text.toLowerCase().split(/[ -]/u)) {
+    const scale = numberScales.get(word);
+    if (scale) {
+      total += group * scale;
+      group = 0;
+    } else if (word === "hundred") group *= 100;
+    else group += numberWords.get(word) ?? 0; // The quantity grammar has already checked the words.
+  }
+  return total + group;
+}
+
+// Return typed parts for a local expression. Unknown words, predicates and
+// conjunctions outside a written count cannot become annotations.
+function annotationParts(tokens: string[]): string[] {
+  if (tokens.length > 12) return [];
+  const parts: string[] = [];
+  const words = tokens.map(operandValue);
+  let index = 0;
+  if (/^(?:a|an|the)$/iu.test(words[index] ?? "")) index++;
+  while (/^(?:any|each|no)$/iu.test(words[index] ?? "") || descriptorPreamble.test(words[index] ?? "")) {
+    parts.push(`property:${words[index++].toLowerCase()}`);
+  }
+  if (/^literal$/iu.test(words[index] ?? "")) index++;
+  const quantity = writtenQuantity.exec(words.slice(index).join(" "))?.[0];
+  const word = words[index] ?? "";
+  if (quantity) {
+    parts.push(`count:${writtenNumber(quantity)}`);
+    index += quantity.split(" ").length;
+  } else if (numericQuantity.test(word)) {
+    // Compare decimal digits exactly, without floating-point rounding.
+    parts.push(`count:${word.replace(/^0+(?=\d)/u, "").replace(/(\.\d*?)0+$/u, "$1").replace(/\.$/u, "")}`);
+    index++;
+  }
+  while (index < words.length) {
+    const value = words[index].toLowerCase();
+    const nameLength = punctuationNameLength(tokens.slice(index), false);
+    if (nameLength) {
+      parts.push(`symbol:${punctuationName(operandValue(tokens.slice(index, index + nameLength).join(" ")))}`);
+      index += nameLength;
+      continue;
+    }
+    if (symbolCharacters.test(value) || whitespaceEscapes.has(value)) parts.push(`symbol:${whitespaceEscapes.get(value) ?? value}`);
+    else if (unitNames.has(value) || measurement.test(value)) parts.push(`unit:${unitNames.get(value) ?? value.replace(/s$/u, "")}`);
+    else if (propertyModifier.test(value) || formatProperty.test(value) || /^(?:as|a|an|the|basis)$/u.test(value)) parts.push(`property:${value}`);
+    else if (literalToken.test(words[index])) parts.push(`literal:${words[index]}`);
+    else return [];
+    index++;
+  }
+  return parts;
+}
+
+function annotationKind(part: string): string {
+  return part.slice(0, part.indexOf(":"));
+}
+
+function annotationNeighborWord(tokens: string[], index: number): boolean {
+  return isOperandWord(tokens[index], "literal") || /^and$/iu.test(tokens[index]) && numberGroup.test(tokens[index - 1] ?? "");
+}
+
+function removeEquivalentAnnotations(tokens: string[]): boolean {
+  const openings: number[] = [];
+  for (let end = 0; end < tokens.length; end++) {
+    if (tokens[end] === "(") openings.push(end);
+    if (tokens[end] !== ")" || !openings.length) continue;
+    const start = openings.pop()!;
+    const marker = qualifier.test(tokens[start + 1] ?? "") ? tokens[start + 1].toLowerCase() : "";
+    const annotation = annotationParts(tokens.slice(start + 1 + Number(!!marker), end));
+    const kinds = new Set(annotation.map(annotationKind).filter(kind => kind !== "property"));
+    if (!kinds.size) continue;
+
+    let left = start, right = end + 1;
+    while (left > 0 && annotationNeighborWord(tokens, left - 1)) left--;
+    while (right < tokens.length && annotationNeighborWord(tokens, right)) right++;
+    const before = annotationParts(tokens.slice(left, start));
+    const after = annotationParts(tokens.slice(end + 1, right));
+    const sharesValueKind = (parts: string[]) => parts.some(part => kinds.has(annotationKind(part)));
+    const followsValue = sharesValueKind(before);
+    const neighbor = followsValue ? before : sharesValueKind(after) ? after : undefined;
+    if (!neighbor) continue;
+    // An explicit qualifier can add a different property. If it repeats the
+    // same property, the value and the direction of the condition must agree.
+    if (marker) {
+      const property = annotation.filter(part => /^(?:property|unit):/u.test(part)).at(-1);
+      if (!property || !neighbor.includes(property)) continue;
+      const enclosing = tokens[left - 1]?.toLowerCase() ?? "";
+      const excludes = /^(?:without|excluding)$/u;
+      if (excludes.test(marker) !== excludes.test(enclosing)) return false;
+    }
+    const equivalent = neighbor.some((_, index) => annotation.every((part, offset) => neighbor[index + offset] === part));
+    if (!equivalent) return false;
+    tokens.splice(start, end - start + 1);
+    end = start - 1;
+  }
+  return true;
+}
+
 // Once a machine predicate is established, its modifiers can describe values,
 // properties or lists of those. A name, actor or further predicate in a
 // modifier still needs its own check. Keep punctuation and coordination local
 // to the operand and consume its tokens once.
 function checkableOperand(text: string): boolean {
   const tokens = text.split(operandPart).filter(token => token.trim());
-  if (tokens.length > 48) return false;
+  if (tokens.length > 48 || tokens.includes("(") && !removeEquivalentAnnotations(tokens)) return false;
   let index = 0;
   const current = () => tokens[index] ?? "";
   function phrase(descriptor: boolean): boolean {
@@ -204,14 +323,20 @@ const personalDecision = new RegExp([
   String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) (?:me|myself)\b`,
 ].join("|"), "i");
 
+const authorityLiteral = /(`(?:(?!`)[\p{P}\p{S}\p{Zs}\t])+`|"(?:(?!")[\p{P}\p{S}\p{Zs}\t])+"|'(?:(?!')[\p{P}\p{S}\p{Zs}\t])+'|“(?:(?!”)[\p{P}\p{S}\p{Zs}\t])+”|‘(?:(?!’)[\p{P}\p{S}\p{Zs}\t])+’|\(\s*[\p{P}\p{S}]\s*\))/gu;
+const spacedSymbolAnnotation = /\(\s*([\p{P}\p{S}])\s*\)/gu;
+
 function normalizeAuthorityText(text: string) {
-  return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
-    .replace(/`([\p{P}\p{S}\t ]+)`|"(?:(?!")[\p{P}\p{S}\t ])+"|'(?:(?!')[\p{P}\p{S}\t ])+'|[*_`]/gu,
-      (match, code?: string) => {
-        if (code !== undefined) return code.includes('"') && !code.includes("'") ? `'${code}'` : `"${code}"`;
-        return match.length === 1 ? "" : match;
-      })
-    .replace(/\bo\.k\.(?!\w)/giu, "OK").replace(/\s+/g, " ").trim();
+  // Normalize prose for the authority checks, preserving exact symbol values
+  // inside quotes (in particular, space and non-breaking space differ).
+  return text.split(authorityLiteral).map((part, index) => {
+    if (index % 2 === 0) return part.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
+      .replace(/[*_`]/g, "").replace(/\bo\.k\.(?!\w)/giu, "OK").replace(/\s+/g, " ");
+    if (part.startsWith("(")) return `(${part.slice(1, -1).trim()})`;
+    if (part.startsWith('"') || part.startsWith("'")) return part;
+    const value = part.slice(1, -1);
+    return value.includes('"') && !value.includes("'") ? `'${value}'` : `"${value}"`;
+  }).join("").trim();
 }
 
 function checkableCondition(text: string, marker: string) {
@@ -369,7 +494,7 @@ const instructionBreak = /(?<=[.!?。！？;；])\s+|[\r\n]+/u;
 
 function checkCurrentNote(text: string) {
   respectReservation(text, true);
-  for (const part of text.trim().split(instructionBreak)) {
+  for (const part of text.normalize("NFKC").replace(spacedSymbolAnnotation, "($1)").trim().split(instructionBreak)) {
     const clause = part.trim();
     if (!clause) continue;
     // Free-form answers can contain instructions. Admit a field value or a
@@ -389,7 +514,7 @@ function checkInstruction(text: string, earlierTask: boolean, fromQuestionnaire 
   if (!earlierTask) return fromQuestionnaire ? checkCurrentNote(text) : respectReservation(text);
   // Expiry requires an explicitly limited, self-contained instruction. Other
   // sentences and compound instructions keep their reservation checks.
-  for (const clause of text.split(/(?<=[.!?。！？;；])\s+/u)) {
+  for (const clause of text.normalize("NFKC").split(/(?<=[.!?。！？;；])\s+/u)) {
     const local = /^\s*for (?:this|that) task only, (?:ask me|wait for me|check with me|confirm with me) before ([\p{L}\p{N} -]+)[.!]?\s*$/iu.exec(clause);
     if (local && !/\b(?:and|or|but|then|also|for|unless|except|until|afterwards|next|always|subsequent|every|all)\b/i.test(local[1])) continue;
     respectReservation(clause);
@@ -407,7 +532,7 @@ function checkQuestionnaire(details: QuestionnaireDetails, earlierTask: boolean)
   const checkText = (value: unknown) => {
     if (value == null || value === "") return;
     check(typeof value === "string", "Unclear questionnaire reply");
-    checkInstruction(value.normalize("NFKC"), earlierTask, true);
+    checkInstruction(value, earlierTask, true);
   };
   const checkChoice = (value: unknown) => {
     if (value == null) return;
@@ -484,7 +609,7 @@ function instructions(branch: SessionEntry[]) {
     }
     const text = userInstruction(entry);
     if (text === undefined) continue;
-    checkInstruction(text.normalize("NFKC"), i < explicitStart || (afterCompletion >= 0 && i < completion));
+    checkInstruction(text, i < explicitStart || (afterCompletion >= 0 && i < completion));
     if (i < start) continue;
 
     remaining -= Buffer.byteLength(text);
