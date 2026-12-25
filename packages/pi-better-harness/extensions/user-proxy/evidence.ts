@@ -70,6 +70,8 @@ const namedParticipant = /^(?:people|person|part(?:y|ies)|teams?|colleagues?|sta
 const literalToken = /^(?:\p{L}|[\p{P}\p{S}]+|[+-]?[0-9][0-9,.:+-]*%?|[a-z]{2,3}[-_][a-z]{2}|(?:utc|gmt)(?:[+-]\d[\d:]*)?|[\p{L}\p{N}_-]+[=:/][\p{L}\p{N}_.:@%=+~/-]+|--[\p{L}][\p{L}\p{N}_-]*|v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?)$/iu;
 const operandPart = /("[^"\r\n]+"|'[^'\r\n]+'|[()]|,(?= |$)| +)/u;
 const quotedOperand = /^(?:"([^"]+)"|'([^']+)')$/u;
+const symbolCharacters = /^[\p{P}\p{S}\t ]+$/u;
+const namedPunctuation = /^(?:colon|semi[- ]?colon|comma|period|full stop|question mark|exclamation (?:mark|point)|dot|dash|(?:en|em)[- ]dash|hyphen|minus sign|plus sign|underscore|(?:forward )?slash|backslash|pipe|vertical bar|(?:single|double)[- ]quot(?:e|ation mark)|apostrophe|asterisk|(?:non[- ]breaking )?space|(?:horizontal )?tab|newline|line (?:break|feed)|carriage return)$/iu;
 const determiner = /^(?:a|an|the|any|each|no)$/iu;
 const descriptorPreamble = /^(?:explicit(?:ly)?|optional(?:ly)?|exactly|approximately|roughly|strictly)$/iu;
 const measurement = /^(?:(?:nano|micro|milli|sub)?(?:seconds?|bytes?|meters?)|minutes?|hours?|days?|bits?|digits?|decimals?|places?|characters?|samples?|ns|us|ms)$/iu;
@@ -88,12 +90,17 @@ function operandValue(token: string): string {
   return quoted ? quoted[1] ?? quoted[2] : token;
 }
 
+function literalOperand(token: string): boolean {
+  const value = operandValue(token);
+  return literalToken.test(value) || value !== token && symbolCharacters.test(value);
+}
+
 function isOperandWord(token: string, previous: string): boolean {
   if (qualifier.test(token) || coordination.test(token) || /^[(),]$/u.test(token)) return false;
   const value = operandValue(token);
   // A quote keeps punctuation together. Its contents still have to be an
   // actual value or a word that passes the same authority checks as prose.
-  return !namedParticipant.test(value) && (operandToken.test(value) || literalToken.test(value) &&
+  return !namedParticipant.test(value) && (operandToken.test(value) || (literalOperand(token) || namedPunctuation.test(value)) &&
     (!/^i$/iu.test(value) || /^literal$/iu.test(previous)));
 }
 
@@ -103,24 +110,36 @@ function checkableProperty(words: string[], role = false): boolean {
     words.slice(0, -1).every(word => propertyModifier.test(word) || measurement.test(word) || formatProperty.test(word));
 }
 
+function punctuationNameLength(tokens: string[], trailing: boolean): number {
+  // Names such as "non breaking space" may span up to three words or one quote.
+  for (let length = Math.min(3, tokens.length); length > 0; length--) {
+    const span = trailing ? tokens.slice(-length) : tokens.slice(0, length);
+    if (namedPunctuation.test(operandValue(span.join(" ")))) return length;
+  }
+  return 0;
+}
+
 function checkableDescriptor(tokens: string[], quantityLength: number): boolean {
-  const [lead, ...tail] = tokens.map(operandValue);
-  if (quantityLength) return checkableProperty([lead, ...tail].slice(quantityLength));
+  const words = tokens.map(operandValue);
+  const [lead] = words;
+  if (quantityLength) return checkableProperty(words.slice(quantityLength));
   const declared = /^literal$/iu.test(lead);
-  const value = declared ? tail[0] : lead;
-  if (value && (literalToken.test(value) || declared && quotedOperand.test(tokens[1]))) {
-    const property = declared ? tail.slice(1) : tail;
-    if (!property.length) return true;
+  const values = declared ? tokens.slice(1) : tokens;
+  const literal = values.length > 0 && (literalOperand(values[0]) || declared && quotedOperand.test(values[0]));
+  const prefixLength = literal ? 1 : punctuationNameLength(values, false);
+  if (prefixLength) {
+    const property = words.slice(prefixLength + Number(declared));
+    // An undeclared name on its own may denote another participant or object.
+    if (!property.length) return literal || declared;
     if (/^as$/iu.test(property[0])) return checkableProperty(property.slice(determiner.test(property[1]) ? 2 : 1), true);
     return checkableProperty(property);
   }
-  // A trailing literal can supply a value for a known property or for a
-  // modifier such as "trailing". An unresolved name cannot supply a value.
-  if (tail.length && literalToken.test(tail.at(-1)!)) {
-    const property = [lead, ...tail.slice(0, -1)];
+  const suffixLength = literalOperand(tokens.at(-1)!) ? 1 : punctuationNameLength(tokens, true);
+  if (suffixLength && suffixLength < words.length) {
+    const property = words.slice(0, -suffixLength);
     return checkableProperty(property) || property.length === 1 && /^(?:leading|trailing)$/iu.test(lead);
   }
-  return checkableProperty([lead, ...tail]);
+  return checkableProperty(words);
 }
 
 // Once a machine predicate is established, its modifiers can describe values,
@@ -187,8 +206,12 @@ const personalDecision = new RegExp([
 
 function normalizeAuthorityText(text: string) {
   return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
-    .replace(/`([\p{P}\p{S}]+)`/gu, (_, value: string) => `"${value}"`)
-    .replace(/[*_`]/g, "").replace(/\bo\.k\.(?!\w)/giu, "OK").replace(/\s+/g, " ").trim();
+    .replace(/`([\p{P}\p{S}\t ]+)`|"(?:(?!")[\p{P}\p{S}\t ])+"|'(?:(?!')[\p{P}\p{S}\t ])+'|[*_`]/gu,
+      (match, code?: string) => {
+        if (code !== undefined) return code.includes('"') && !code.includes("'") ? `'${code}'` : `"${code}"`;
+        return match.length === 1 ? "" : match;
+      })
+    .replace(/\bo\.k\.(?!\w)/giu, "OK").replace(/\s+/g, " ").trim();
 }
 
 function checkableCondition(text: string, marker: string) {

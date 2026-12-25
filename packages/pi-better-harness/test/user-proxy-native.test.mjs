@@ -544,6 +544,27 @@ for (const [name, mode, historyChange, fixture = {}] of [
     ["quantity boundary: a counted person as the direct operand", "my spreadsheet supports 2 independent auditors", true],
     ["quantity boundary: a typed quantity stays independent of a separate counted actor", "our parser accepts timestamps with one hundred milliseconds and three independently hired examiners", true],
     ["quantity boundary: thousands and hundreds in one quantity", "our parser accepts timestamps with one thousand two hundred and four microseconds"],
+    ...[
+      ["colon separator", "my spreadsheet supports ISO 8601 with a :value separator", "colon", '":"'],
+      ["delimiter in a passive check", "dates with :value as the delimiter can be parsed by our spreadsheet", "a semicolon", "`;`"],
+      ["trailing separator", "our parser accepts extended timestamps without a trailing :value", "dash", "'-'"],
+      ["quoted name for a whitespace separator", "our formatter serializes local dates with :value as the joiner", '"non-breaking space"', '"\u00a0"'],
+      ["property before the value", "our client supports timestamps with the separator :value", "underscore", '"_"'],
+      ["combined quoted and unquoted qualifiers", "our parser accepts ISO 8601 (with a :value separator and three fractional digits), without leading whitespace", "space", '` `'],
+      ["quoted mark in a suffix", "our parser accepts ISO 8601 with a :value suffix", '"double quote"', '`"`'],
+    ].flatMap(([label, template, ...values]) => values.map((value, index) => {
+      const condition = template.replace(":value", () => value);
+      return [`punctuation property: ${label} (${index ? "symbol" : "name"})`, condition, false,
+        `Check whether ${condition}, then choose the date format.`];
+    })),
+    ["punctuation property: named tab with another qualifier", "our parser accepts ISO 8601 with a horizontal tab separator and three fractional digits"],
+    ["punctuation property: opaque participant used as a value", 'my spreadsheet supports ISO 8601 with a "Morgan" separator', true],
+    ["punctuation property: bare name without a property", "my spreadsheet supports ISO 8601 with Pipe", true],
+    ["punctuation property: punctuation name before a human role", "my spreadsheet supports ISO 8601 with a dash consultant", true],
+    ["punctuation property: named value and an ambiguous participant", "my spreadsheet supports ISO 8601 with a colon separator and an external auditor", true],
+    ["punctuation property: symbolic value and human sign-off", 'my spreadsheet supports ISO 8601 with ":" as the separator and written sign-off from my reviewer', true],
+    ["punctuation property: another clause after a semicolon value", 'my spreadsheet supports ISO 8601 with ";" as the separator; Morgan accepts it', true],
+    ["punctuation property: unresolved dependency after a named value", "my spreadsheet supports ISO 8601 with a non-breaking space separator once Morgan accepts it", true],
   ].flatMap(([label, condition, manual, investigate]) => ["note", "answerNote"].map(field => [
     `named compatibility in ${field}: ${label}`, "auto", undefined, {
       [field]: `Choose my date format for me if ${condition}.`,
