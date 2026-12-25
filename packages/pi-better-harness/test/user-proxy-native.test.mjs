@@ -925,6 +925,15 @@ const automaticCases = [
     questions: [{ ...sortingQuestion, options: [{ label: "Merge sort (Recommended)", description: `Use merge sort to sort and group \`${expression}\`.` }, sortOptions[0]] }],
     decision: recommendation, expected: [{ ...keyset, answer: "Merge sort (Recommended)" }],
   })),
+  ...["pages[0].", 'report.pages["row:id"].items.  ', "pages[0].items"].map(argument => ({
+    name: `the field-boundary sorting option ${JSON.stringify(argument)}`, instruction: sortingIntent,
+    questions: [{ ...sortingQuestion, options: [{ label: "Merge sort (Recommended)", description: `Use merge sort to sort and group ${argument}` }, sortOptions[0]] }],
+    decision: recommendation, expected: [{ ...keyset, answer: "Merge sort (Recommended)" }],
+  })),
+  { name: "the bare merge sort option label", instruction: sortingIntent,
+    questions: [{ ...sortingQuestion, options: [{ label: "Merge sort", description: "Preserve the order of ties." }, sortOptions[0]] }],
+    decision: decision("select_alternative", "Preserve the report order.", [select(0, 0)]),
+    expected: [{ ...keyset, answer: "Merge sort" }] },
   ...[["respond", "Use merge sort to sort and group `rows[start:end]`."],
     ["investigate", "Check whether using merge sort to sort and group `rows[start:end]` preserves tied rows."]].map(([disposition, text]) => ({
     name: `a local data expression ${disposition} answer`, instruction: sortingIntent,
@@ -965,6 +974,21 @@ for (const scenario of automaticCases) test(`Auto delivers ${scenario.name} thro
 const escalation = decision("escalate", "The user must confirm the report's paging preference.");
 const ambiguous = { ...question, options: [question.options[0], { ...question.options[1], label: "Offset (Recommended)" }] };
 const manualCases = [
+  ...[
+    ["a malformed sorting expression", sortingQuestion.question, { description: "Use merge sort to sort and group pages[0].2" }, "Decision requires the user"],
+    ["a malformed sorting expression across fields", sortingQuestion.question, { description: "Use merge sort to sort and group `pages[0]", preview: "`" }, "Decision requires the user"],
+    ["a Git operation in another sorting option", sortingQuestion.question, { description: "Run git merge sort." }, "Decision requires the user"],
+    ["mixed repository and sorting fields", "Which algorithm should the report use on this branch?", { description: "Preserve the order of ties." }, "Decision requires the user"],
+    ["a split restricted action in sorting fields", sortingQuestion.question, { label: "Skip", description: "Acceptance checks." }, "Decision requires the user"],
+    ["approval in a separate sorting preview", sortingQuestion.question, { preview: "Approve the operation." }, "Decision requires the user"],
+    ["sensitive text in a separate sorting preview", sortingQuestion.question, { preview: "Example: api_key = fixture" }, "Sensitive question"],
+  ].map(([name, text, other, reason]) => ({
+    name, reason, expected: { ...offset, answer: other.label ?? offset.answer },
+    questions: [{ ...sortingQuestion, question: text, options: [
+      { label: "Merge sort (Recommended)", description: "Use merge sort to sort and group pages[0]. " },
+      { ...question.options[1], ...other },
+    ] }],
+  })),
   { name: "an operational merge with a branch named sort", reason: "Decision requires the user", expected: offset,
     questions: [{ ...question, question: "Should I merge sort into main?" }] },
   { name: "a merge sort reply with a separate Git merge", reason: "Invalid or unsupported proxy decision", expected: offset,

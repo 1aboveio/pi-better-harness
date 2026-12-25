@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { matchesKey, Text } from "@earendil-works/pi-tui";
-import { check, decisionPrompt, Manual, normalizeQuestions, reserved, validateDecision, type Decision, type Question } from "./decision.ts";
+import { check, decisionPrompt, Manual, normalizeQuestions, reservedQuestion, validateDecision, type Decision, type Question } from "./decision.ts";
 import { capture, ENTRY, respectReservation, sensitive } from "./evidence.ts";
 import { resolveProxy, type ResolvedProxy } from "./model.ts";
 import { readAutoMode, setAutoMode, type EffectiveAutoMode } from "./settings.ts";
@@ -97,7 +97,7 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
       p.questions = normalizeQuestions(event.input.questions);
       const serialized = JSON.stringify(p.questions);
       check(!sensitive(serialized), "Sensitive question");
-      check(!reserved(serialized, "json"), "Decision requires the user");
+      check(!reservedQuestion(p.questions, serialized), "Decision requires the user");
       p.review.questions = p.questions;
     } catch (error) { record(p, "manual", error instanceof Manual ? error.message : "Unsupported question"); }
   });

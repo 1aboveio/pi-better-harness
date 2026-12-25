@@ -53,7 +53,7 @@ export function normalizeQuestions(input: unknown): Question[] {
 
 const mergeWord = /\bmerge\b/iu;
 const mergeSort = /(?<![\p{L}\p{N}_./@#-])merge(?:[^\S\r\n]+|-)sort(?![\p{L}\p{N}_./@#-])/giu;
-const repositoryContext = /\b(?:git|gh|branches?|commits?|pull[ -]+requests?|prs?|refs\/)\b/iu;
+const repositoryContext = /\b(?:git|gh|branch(?:es)?|commits?|pull[ -]+requests?|prs?|refs\/)\b/iu;
 const algorithmNoun = /\b(?:use|using|choose|compare|benchmark|evaluate|whether)\s+((?:[\p{L}-]+,?\s+){0,4})[`"'*(]*$/iu;
 const clauseWord = /\b(?:and|or|then|to|for|before|after|once|if|when|now|please|run|execute|command|can|could|may|might|must|shall|should|will|would)\b/iu;
 const mergeTarget = /[`"'\/#@:]|^(?:head|main|master|trunk|origin|upstream)\b/iu;
@@ -124,34 +124,29 @@ function localDataAccess(argument: string, prose = false, truncated = false): bo
   return (!truncated || !!rest) && /^(?:$|[\s.,;!?")])/u.test(rest) && !dataOperationTail.test(rest);
 }
 
-function localPurposeArgument(content: string, start: number, serialized: boolean): boolean {
+function localPurposeArgument(content: string, start: number): boolean {
   // Bound the operand independently of the short prose lookaround. A match
   // ending at the artificial boundary cannot establish a complete operand.
   const sample = content.slice(start, start + purposeArgumentLimit);
   const operand = purposeArgument.exec(sample);
   if (!operand || operand[0].length === sample.length && start + sample.length < content.length) return false;
   const code = operand[1] !== undefined;
-  let argument = (operand[2] ?? operand[3]).trim();
-  if (!code && serialized) argument = argument.replace(/"$/u, "");
+  const argument = (operand[2] ?? operand[3]).trim();
   if (code || /[\[\]]/u.test(argument)) {
     // A plain subscript can contain spaces. Read up to the end of the parsed
     // access and keep any following operator outside the prose boundary.
-    if (!code && !argument.includes("\\")) {
+    if (!code) {
       return localDataAccess(sample, true, start + sample.length < content.length);
     }
     if (dataOperationTail.test(sample.slice(operand[0].length))) return false;
-    if (serialized) {
-      try { argument = JSON.parse(`"${argument}"`); }
-      catch { return false; }
-    }
     const structuralAccess = /[.[\]]/u.test(argument);
-    return localDataAccess(code ? argument : argument.replace(/\.$/u, "")) &&
+    return localDataAccess(argument) &&
       (structuralAccess || !clauseWord.test(argument) && !mergeTarget.test(argument));
   }
   return !!argument && !clauseWord.test(argument) && !mergeTarget.test(argument);
 }
 
-function mergeCommandTail(tail: string, content: string, tailStart: number, serialized: boolean): boolean {
+function mergeCommandTail(tail: string, content: string, tailStart: number): boolean {
   if (/^(?:--|into\b|now\b)/iu.test(tail)) return true;
   const complement = /^(?:with|from|to)\s+([^\s,;!?]+)(?:\s+([\p{L}\p{N}-]+))?/iu.exec(tail);
   if (!complement) return false;
@@ -160,14 +155,13 @@ function mergeCommandTail(tail: string, content: string, tailStart: number, seri
   // A proven data argument belongs to the local verbs, after the potential
   // merge destination. Reference punctuation has no special role in it.
   const purpose = localDataPurpose.exec(tail);
-  if (purpose) return !localPurposeArgument(content, tailStart + purpose[0].length, serialized);
+  if (purpose) return !localPurposeArgument(content, tailStart + purpose[0].length);
   // A bare name or a reference can identify the other side of a merge.
   return !next || clauseWord.test(next);
 }
 
-function operationalMerge(content: string, serialized: boolean): boolean {
+function operationalMerge(content: string, optionLabel: boolean): boolean {
   if (!mergeWord.test(content)) return false;
-  if (repositoryContext.test(content)) return true;
 
   // Keep the guard on bare merge verbs. Only discount an individual sort
   // name when it is a recommendation label or has a local algorithm cue.
@@ -176,10 +170,9 @@ function operationalMerge(content: string, serialized: boolean): boolean {
     const afterStart = offset + phrase.length;
     const after = content.slice(afterStart, afterStart + 64);
     const tail = after.replace(/^(?:[`"'*),]|[^\S\r\n])*/u, "");
-    if (mergeCommandTail(tail, content, afterStart + after.length - tail.length, serialized)) return phrase;
-    const fieldStart = /:"$/u.test(before);
+    if (mergeCommandTail(tail, content, afterStart + after.length - tail.length)) return phrase;
     const recommendation = /^\s*\(\s*(?:recommended|推荐)\s*\)/iu.test(after);
-    const label = fieldStart && /^"/u.test(after) || (fieldStart || offset === before.length && !before.trim()) && recommendation;
+    const label = offset === before.length && !before.trim() && (recommendation || optionLabel && !after.trim());
     const noun = algorithmNoun.exec(before);
     const algorithm = noun && !clauseWord.test(noun[1]) || /^(?:algorithm|implementation)\b/iu.test(tail);
     return label || algorithm ? "sort" : phrase;
@@ -188,10 +181,25 @@ function operationalMerge(content: string, serialized: boolean): boolean {
 }
 
 // Mandatory exclusions supplement the role's semantic review. No operation receives a grant.
-export function reserved(value: string, format: "text" | "json" = "text") {
-  const content = value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
+function authorityText(value: string): string {
+  return value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
+}
+
+function mandatoryRestriction(content: string): boolean {
   return /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (code|password)|verification code|log ?in|sign ?in|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|密码|密钥|令牌|验证[码器]|口令|登录|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
-    operationalMerge(content, format === "json");
+    mergeWord.test(content) && repositoryContext.test(content);
+}
+
+export function reserved(value: string, optionLabel = false): boolean {
+  const content = authorityText(value);
+  return mandatoryRestriction(content) || operationalMerge(content, optionLabel);
+}
+
+export function reservedQuestion(questions: Question[], serialized: string): boolean {
+  // Keep whole-question restrictions. Parse syntax only within actual fields.
+  return mandatoryRestriction(authorityText(serialized)) || questions.some(({ header, question, options }) =>
+    reserved(header) || reserved(question) || options.some(({ label, description, preview }) =>
+      reserved(label, true) || reserved(description) || preview !== undefined && reserved(preview)));
 }
 
 export function decisionPrompt(questions: Question[], evidence: Record<string, string>, preferences: string) {
