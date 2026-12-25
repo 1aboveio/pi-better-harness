@@ -28,32 +28,30 @@ function respectReservation(text: string) {
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
 }
 
-// A user turn can close one task and start another. Keep the closing exchange
-// since the last active checkpoint, even if newTask follows more clarifications.
+// Outcome checkpoints record the owner's progress, not the user's delegation.
+// Only an explicit user transition can separate task instructions. Keep the whole
+// transition message, including reservations and every subsequent clarification.
+function startsSeparateTask(text: string) {
+  return /^(?:(?:start |begin )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)\s*[:：.\-]|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)\s*[:：。])/iu.test(text.trimStart()) ||
+    /\bI (?:explicitly )?delegate [^.?!]+ to Auto Mode\b/i.test(text);
+}
+
 function instructions(branch: SessionEntry[]) {
   let start = 0;
-  let newTask = -1;
+  let newTask = false;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
-    if (entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
-    const data = entry.data as { version?: number; newTask?: boolean; outcome?: { status?: string } } | undefined;
-    if (data?.version !== 1 || !data.outcome) continue;
-    if (newTask >= 0 && (data.outcome.status === "complete" || data.outcome.status === "cancelled")) {
-      start = i + 1;
-      const hasInitiator = branch.slice(start, newTask).some(e => e.type === "message" && e.message.role === "user");
-      if (!hasInitiator) start = 0;
-      for (let j = i - 1; j >= 0; j--) {
-        const earlier = branch[j];
-        if (earlier.type !== "custom" || earlier.customType !== OUTCOME_ENTRY) continue;
-        const previous = (earlier.data as { outcome?: { status?: string } })?.outcome;
-        if (previous) {
-          if (previous.status === "active" || !hasInitiator) start = j + 1;
-          break;
-        }
-      }
+    if (entry.type === "custom" && entry.customType === OUTCOME_ENTRY) {
+      const data = entry.data as { version?: number; newTask?: boolean } | undefined;
+      newTask ||= data?.version === 1 && data.newTask === true;
+    }
+    if (!newTask || entry.type !== "message" || entry.message.role !== "user") continue;
+    const content = entry.message.content;
+    const first = typeof content === "string" ? content : content[0]?.type === "text" ? content[0].text : "";
+    if (startsSeparateTask(first)) {
+      start = i;
       break;
     }
-    if (data.newTask === true && newTask < 0) newTask = i;
   }
   const messages: string[] = [];
   let remaining = 12000;
