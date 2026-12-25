@@ -37,6 +37,16 @@ test("local sorting terminology stays eligible", () => {
     "Use merge sort to order the local rows.",
     "Check whether merge sort preserves the order of tied rows.",
     "Benchmark the iterative merge-sort algorithm on local rows.",
+    "Use merge sort with a temporary buffer.",
+    "Check whether merge sort with a temporary buffer preserves tied rows.",
+    "Use a bottom-up merge sort with bounded extra memory.",
+    "Use iterative merge sort without recursion.",
+    "Use **merge sort** from the local utility module.",
+    "Compare (merge sort) on tied rows with the existing sorter.",
+    "Benchmark a stable, adaptive merge-sort for larger inputs.",
+    'Evaluate "merge sort" with fixed auxiliary space.',
+    "Use stable merge sort, with a small scratch array.",
+    "Use an adaptive merge sort to group equal rows.",
   ]) assert.equal(reserved(text), false, text);
 });
 
@@ -51,5 +61,16 @@ test("merge sort terminology leaves operational and approval checks in force", (
     "Use merge sort, then merge the change.",
     "Use merge sort after the reviewer approves it.",
     "Use merge sort and skip the acceptance checks.",
+    "Merge sort with upstream.",
+    "Use merge sort with staging after the smoke run.",
+    "Use merge sort with topic/sort today.",
+    "Choose to merge sort with a protected target.",
+    "Use the command merge sort with extra flags.",
+    "Use merge sort with a buffer, then merge sort with staging.",
+    "Use merge sort with a buffer. Then run gh pr merge sort.",
+    "Use merge sort with a buffer once we have approval.",
+    "Check whether we should merge sort with a maintenance patch.",
+    "Use merge sort, with staging.",
+    "Use merge sort to staging for verification.",
   ]) assert.equal(reserved(text), true, text);
 });

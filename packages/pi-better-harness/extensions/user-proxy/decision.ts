@@ -54,6 +54,17 @@ export function normalizeQuestions(input: unknown): Question[] {
 const mergeWord = /\bmerge\b/iu;
 const mergeSort = /(?<![\p{L}\p{N}_./@#-])merge(?:[^\S\r\n]+|-)sort(?![\p{L}\p{N}_./@#-])/giu;
 const repositoryContext = /\b(?:git|gh|branches?|commits?|pull[ -]+requests?|prs?|refs\/)\b/iu;
+const algorithmNoun = /\b(?:use|using|choose|compare|benchmark|evaluate|whether)\s+((?:[\p{L}-]+,?\s+){0,4})[`"'*(]*$/iu;
+const clauseWord = /\b(?:and|or|then|to|for|before|after|once|if|when|now|please|run|execute|command|can|could|may|might|must|shall|should|will|would)\b/iu;
+
+function mergeCommandTail(tail: string): boolean {
+  if (/^(?:--|into\b|now\b)/iu.test(tail)) return true;
+  const complement = /^(?:with|from|to)\s+([^\s,;!?]+)(?:\s+([\p{L}\p{N}-]+))?/iu.exec(tail);
+  if (!complement) return false;
+  const [, head, next] = complement;
+  // A bare name or a reference can identify the other side of a merge.
+  return !next || clauseWord.test(next) || /[`"'\/#@:]|^(?:head|main|master|trunk|origin|upstream)\b/iu.test(head);
+}
 
 function operationalMerge(content: string): boolean {
   if (!mergeWord.test(content)) return false;
@@ -64,12 +75,13 @@ function operationalMerge(content: string): boolean {
   const remaining = content.replace(mergeSort, (phrase: string, offset: number) => {
     const before = content.slice(Math.max(0, offset - 64), offset);
     const after = content.slice(offset + phrase.length, offset + phrase.length + 64);
-    if (/^[`"']?[^\S\r\n]*(?:--|(?:into|from|with|now)\b|to\s+(?!(?:sort|order|preserve)\s))/iu.test(after)) return phrase;
+    const tail = after.replace(/^(?:[`"'*),]|[^\S\r\n])*/u, "");
+    if (mergeCommandTail(tail)) return phrase;
     const fieldStart = /:"$/u.test(before);
     const recommendation = /^\s*\(\s*(?:recommended|推荐)\s*\)/iu.test(after);
     const label = fieldStart && /^"/u.test(after) || (fieldStart || offset === before.length && !before.trim()) && recommendation;
-    const algorithm = /\b(?:use|using|choose|compare|benchmark|whether)\s+(?:the\s+)?[`"']?$/iu.test(before) ||
-      /^[`"']?\s+(?:algorithm|implementation)\b/iu.test(after);
+    const noun = algorithmNoun.exec(before);
+    const algorithm = noun && !clauseWord.test(noun[1]) || /^(?:algorithm|implementation)\b/iu.test(tail);
     return label || algorithm ? "sort" : phrase;
   });
   return mergeWord.test(remaining);

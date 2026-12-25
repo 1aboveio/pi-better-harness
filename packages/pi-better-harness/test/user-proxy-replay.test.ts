@@ -171,7 +171,7 @@ test("replay validates a local merge sort answer and rejects operational merge a
       { label: "Heap sort", description: "Use bounded auxiliary space." }] }];
   fixture.observations[0].text = "Implement local report sorting. I delegate the sorting algorithm choice to Auto Mode.";
   fixture.preferences = [{ ...fixture.observations[0], id: "sort-preference", text: "Keep stable ordering for tied rows." }];
-  const text = "Check whether merge sort preserves the order of tied rows.";
+  const text = "Check whether merge sort with a temporary buffer preserves the order of tied rows.";
   const report = await runUserProxyReplay({ directory: await scratch(t), controls, cases: [fixture],
     provider: { async complete({ prompt }) {
       const response = promptInput(prompt).preferences ? `${text} Then run git merge sort.` : text;
