@@ -1,6 +1,6 @@
 {
   "name": "pi-better-harness",
-  "version": "0.85.2",
+  "version": "0.86.0",
   "description": "Make Pi a reliable coding agent. Run background tasks, delegate code reviews to subagents, and track work with Goals and Todo. Includes an opt-in write sandbox and SSH tools.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",

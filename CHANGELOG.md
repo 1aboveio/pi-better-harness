@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-ui@0.1.0] - 2026-12-25
+
+- Use `/skill:gen-ui` in Pi to browse and compare an authorized MCP result. Search, inspect details and select a row and fields for the next question without reading the source again.
+
+## [pi-better-harness@0.86.0] - 2026-12-25
+
+- With `pi-better-ui` installed, choose **Choose here** in a local Conversation to continue a terminal selection in the browser. Press **R** in Pi to take it back or **Esc** to cancel. Both editors keep their drafts.
+
 ## [pi-better-harness@0.85.2] - 2026-12-25
 
 - Keep the README logo beside the title and show all eight feature icons at their original size on pi.dev. Each icon links to its feature guide. Demo previews and the package video now load from jsDelivr.

@@ -4,15 +4,15 @@ Browse, compare and select from an MCP result in plain Pi. The agent chooses whi
 
 ## Install and try it
 
-Use Pi 1.0.0 or later. Install the package after publication with `pi install npm:pi-better-ui`. To try the current checkout, run `pi install /absolute/path/to/packages/pi-better-ui`.
+Use Pi 1.0.0 or later. Install the package with `pi install npm:pi-better-ui`. To try the current checkout, run `pi install /absolute/path/to/packages/pi-better-ui`.
 
-Keep the existing business package, skill and MCP configuration. Enable Pi's built-in MCP and Codemode extensions for that source. If you use an explicit tool allowlist, include `codemode`, `ui_bind`, `ui_render` and the exact permitted MCP tools. Ask Pi to show a searchable view of an available catalog, or invoke `/skill:interactive-results` with your question. For a simple factual answer, the agent can use its ordinary text flow.
+Keep the existing business package, skill and MCP configuration. Enable Pi's built-in MCP and Codemode extensions for that source. If you use an explicit tool allowlist, include `codemode`, `ui_bind`, `ui_render` and the exact permitted MCP tools. Ask Pi to show a searchable view of an available catalog, or invoke `/skill:gen-ui` with your question. For a simple factual answer, the agent can use its ordinary text flow.
 
 Type in Search. Enter or Tab moves to the rows. Use the arrows to move and Space to select. Tab and Shift+Tab cycle through Search, rows, sort, details, fields and confirmation. In sort, move between columns and press Enter to toggle direction. Details expands with Enter and scrolls with the arrows. In fields, use arrows to inspect the available IDs and Space to toggle one. Use Ctrl+U in Search to clear it. Enter in **Use selection** submits once. Esc cancels. The extension honors Pi's select movement, confirm, cancel and Tab bindings as alternatives to the displayed defaults.
 
 Each submission puts only the row ID and checked field IDs in the tool result. The user supplies the next question and decides whether to request a query or export. Esc preserves the draft and previous submissions. Print, JSON and RPC return a bounded text preview and let the assistant finish its response. The [optional in-process handoff](PROTOCOL.md) serves compatible local Conversation presenters.
 
-With a compatible Harness installed in the same Pi, opt into the [local web console](../pi-better-harness/README.md#try-a-prompt-edit) and use **Choose here** in Conversation to take over the pending selection. Pi remains the selection owner. Press **R** in Pi to reclaim it or **Esc** to cancel it. Plain Pi continues to provide the keyboard view without Harness.
+With pi-better-harness 0.86.0 or later installed in the same Pi, opt into the [local web console](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-harness/README.md#local-conversation-selection) and use **Choose here** in Conversation to take over the pending selection. Pi remains the selection owner. Press **R** in Pi to reclaim it or **Esc** to cancel it. Plain Pi continues to provide the keyboard view without Harness.
 
 ## Data and permissions
 
