@@ -371,7 +371,7 @@ Enable **Session recap** in `/harness-settings` to show a summary below the corr
 
 `↳ Recap:` summarizes the outcome. `Next:` shows a step you already agreed on. The same request can suggest a question in the empty input, such as checking deployment status after a merge or the latest pipeline run after deploying a data service.
 
-The suggestion appears only as a dim preview in the editor. Press **Tab** to fill in the full suggestion, edit it as needed, then press **Enter** to send. Typing your own message dismisses the preview. Saved recaps omit the preview.
+The suggestion appears only as a dim preview in the editor. Typing hides the preview. Clear your draft to see it again. Press **Tab** to fill in the full suggestion, edit it as needed, then press **Enter** to send. Saved recaps omit the preview.
 
 Recap waits for the foreground turn and queued messages to settle and for the session’s background workers to drain. If a Goal exists, it must be paused or complete. A later pause or worker completion can produce the recap without another turn. Work that resumes during generation cancels the pending summary.
 
