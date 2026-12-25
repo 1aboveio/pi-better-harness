@@ -20,7 +20,7 @@ import time
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
-CASES = ["reuse", "reuse-single", "reuse-split", "reuse-quiet", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
+CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc"]
 
 
@@ -31,7 +31,7 @@ def invoke(command, root, env):
     return result.stdout
 
 
-def terminal(command, root, env, steps, width, *, split_submit=False, quiet_submit=False):
+def terminal(command, root, env, steps, width, *, split_submit=False, quiet_submit=False, followup_delivery=None):
     fd, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
     proc = subprocess.Popen(command, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
@@ -55,6 +55,12 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                 start = data.index(match.encode(), start) + len(match.encode())
                 if quiet_submit and match == "READY_1":
                     time.sleep(0.65)
+                if followup_delivery and keys == "\t\r\r":
+                    first, delay, second = followup_delivery
+                    os.write(fd, first)
+                    time.sleep(delay)
+                    os.write(fd, second)
+                    continue
                 if split_submit and keys == "\t\r\r":
                     os.write(fd, b"\t\r")
                     time.sleep(0.005)
@@ -98,7 +104,7 @@ def trace(root):
 
 def run(case, root, packaged, pi):
     label = case
-    if case in ("reuse-single", "reuse-split", "reuse-quiet"):
+    if case in ("reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet"):
         case = "reuse"
     env, base = prepare(root, packaged, pi, case)
     if case == "live":
@@ -147,8 +153,13 @@ def run(case, root, packaged, pi):
                 child.terminate()
                 child.wait(timeout=4)
     else:
+        deliveries = {
+            "reuse-cell": (b"\t\r", 0.005, b"\x1b[6;16;8t\r"),
+            "reuse-held": (b"\t\x1b[13;1:1u", 0.65, b"\x1b[13;1:2u"),
+        }
         output = terminal(base + [prompt], root, env, steps, 48 if case == "issues" else 120,
-                          split_submit=label == "reuse-split", quiet_submit=label == "reuse-quiet")
+                          split_submit=label == "reuse-split", quiet_submit=label == "reuse-quiet",
+                          followup_delivery=deliveries.get(label))
     (root / "output.ansi").write_bytes(output)
     entries = trace(root)
     by = lambda kind: [entry for entry in entries if entry["kind"] == kind]

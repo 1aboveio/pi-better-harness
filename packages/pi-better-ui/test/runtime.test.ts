@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { TerminalInputHandler } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
 import { Interaction } from "../src/interaction.ts";
-import { terminalView } from "../src/terminal.ts";
+import { guardRepeatedConfirmation, terminalView } from "../src/terminal.ts";
 import { copyResult, project, summary, type Completion } from "../src/view.ts";
 
 const meta = { view: "view-one", source: "fixture", readAt: "2026-01-01T00:00:00.000Z" };
@@ -11,6 +12,34 @@ const rows = [
   { id: 7, label: "東京\x1b]52;c;clipboard\x07", options: ["value", "date"], notes: "First\x1b[2J detail", unused: "do not disclose" },
   { id: "7", label: "Alternate", options: ["other"] },
 ];
+
+test("confirmation ownership survives terminal reports and ends on release and a fresh press", () => {
+  const listeners = new Set<TerminalInputHandler>();
+  const ui = { onTerminalInput(listener: TerminalInputHandler) {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  } };
+  const consumed = (data: string) => [...listeners].some(listener => listener(data)?.consume === true);
+  const keys = new KeybindingsManager(TUI_KEYBINDINGS);
+  const enter = "\x1b[13;1:1u";
+  const repeat = "\x1b[13;1:2u";
+  const release = "\x1b[13;1:3u";
+  guardRepeatedConfirmation(ui, keys, enter);
+
+  for (const report of ["\x1b[?1;2c", "\x1b[20;40R", "\x1b[I"]) assert.equal(consumed(report), false);
+  assert.equal(consumed(enter), true);
+  assert.equal(consumed("\x1b[200~draft edit\x1b[201~"), false);
+  assert.equal(consumed(repeat), true);
+  assert.equal(consumed(release), false);
+  assert.equal(consumed(enter), false);
+  assert.equal(listeners.size, 0);
+  assert.equal(consumed(repeat), false);
+
+  const dispose = guardRepeatedConfirmation(ui, keys, enter);
+  assert.ok(dispose);
+  dispose();
+  assert.equal(consumed(repeat), false);
+});
 
 test("capture prefers the structured result, rejects errors and split text, and owns its bounded copy", () => {
   const structuredContent = { items: [{ value: "center" }] };

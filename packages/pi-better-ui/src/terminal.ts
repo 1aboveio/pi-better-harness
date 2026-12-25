@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Input, isKeyRelease, matchesKey, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { Input, decodeKittyPrintable, isKeyRelease, isKeyRepeat, matchesKey, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
 import type { Interaction } from "./interaction.ts";
 import { plain, type Row } from "./view.ts";
 
@@ -15,24 +15,36 @@ export function guardRepeatedConfirmation(ui: Pick<ExtensionContext["ui"], "onTe
   const key = parseKey(confirmation);
   if (!key || !keys.matches(confirmation, "tui.input.submit")) return;
 
-  let deadline = performance.now() + REPEAT_QUIET_MS;
+  let quietUntil = performance.now() + REPEAT_QUIET_MS;
+  let ownsRepeat = true;
   const unsubscribe = ui.onTerminalInput(data => {
-    if (isKeyRelease(data)) return;
-    const now = performance.now();
-    if (now < deadline && parseKey(data) === key) {
-      deadline = now + REPEAT_QUIET_MS;
-      timer.refresh();
-      return { consume: true };
+    const inputKey = parseKey(data);
+    if (inputKey && isKeyRelease(data)) {
+      if (inputKey === key) ownsRepeat = false;
+      return;
     }
-    // Any new input intent ends the guard and goes through Pi's normal dispatch.
-    clear();
+    if (inputKey && isKeyRepeat(data)) {
+      // A held confirmation still belongs to the dialog after the quiet interval.
+      return inputKey === key && ownsRepeat ? { consume: true } : undefined;
+    }
+    if (inputKey === key) {
+      const now = performance.now();
+      if (now < quietUntil) {
+        quietUntil = now + REPEAT_QUIET_MS;
+        ownsRepeat = true;
+        return { consume: true };
+      }
+      unsubscribe();
+      return;
+    }
+    // Pi also delivers terminal reports to input listeners. Only a key or text
+    // insertion demonstrates a new intent, and neither transfers a held key.
+    if (inputKey || data.startsWith("\x1b[200~") || decodeKittyPrintable(data) || /^[^\x00-\x1f\x7f-\x9f]+$/.test(data)) {
+      quietUntil = 0;
+      if (!ownsRepeat) unsubscribe();
+    }
   });
-  const timer = setTimeout(clear, REPEAT_QUIET_MS).unref();
-  function clear() {
-    clearTimeout(timer);
-    unsubscribe();
-  }
-  return clear;
+  return unsubscribe;
 }
 
 export function terminalView(interaction: Interaction, theme: Theme, keys: KeybindingsManager,
