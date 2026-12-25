@@ -41,11 +41,10 @@ const delegationStatement = new RegExp([
   String.raw` ${modifiers}${decisionNoun} to (?:you|(?:the |my )?(?:user )?proxy|auto mode)\b`,
 ].join(""), "i");
 const consent = String.raw`(?:consent|approval|confirmation|permissions?|authori[sz]ation|sign[ -]?off|go[ -]?ahead)`;
-const humanPermission = new RegExp([
-  String.raw`\b(?:my|our|the user's|human) (?:explicit |prior |direct )?${consent}\b`,
-  String.raw`\b${consent}(?: directly)? from (?:me|us|the user|a human)\b`,
-  String.raw`\b(?:subject to|only (?:with|after|when|if|once)|until|unless|pending|requires?)\b[^.!?;\n]{0,80}\b(?:${consent}|(?:i|we) (?:approve|authori[sz]e|confirm|consent|sign off|agree))\b`,
-].join("|"), "iu");
+const consentTerm = new RegExp(String.raw`\b${consent}\b`, "iu");
+const consentData = new RegExp(String.raw`\b(?:add|copy|display|format|include|keep|omit|preserve|read|rename|report|show|update|use) (?:(?:the|a|an) )?${consent} (?:columns?|fields?|labels?|status(?:es)?)\b`, "giu");
+const condition = /\b(?:subject to|only|before|after|when|if|once|until|unless|pending|requires?)\b/iu;
+const consentAction = /\b(?:approv(?:e[ds]?|ing)|authori[sz](?:e[ds]?|ing)|sign(?:s|ed|ing)? off)\b|\b(?:i|we)\b.*\b(?:confirm|agree)\b/iu;
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
   String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to me|for me to (?:make|${decisionAction}))\b`,
@@ -59,13 +58,20 @@ function normalizeAuthorityText(text: string) {
   return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\s+/g, " ").trim();
 }
 
+function requiresConsent(clause: string) {
+  // A named data field can be used within the task. Other consent references
+  // can reserve authority even when the source or condition is unstated.
+  const authority = clause.replace(consentData, "");
+  return consentTerm.test(authority) || condition.test(authority) && consentAction.test(authority);
+}
+
 export function respectReservation(text: string) {
   const normalized = normalizeAuthorityText(text);
-  check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
+  check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
   for (const clause of normalized.split(/(?<=[.!?。！？;；])\s+|,?\s+(?:but|however)\s+/iu)) {
+    check(!requiresConsent(clause), "Decision requires the user");
     // An imperative assigns its direct object to the addressee. Only that
     // possessive is exempt; independent claims of authority still apply.
-    check(!humanPermission.test(clause), "Decision requires the user");
     const delegation = delegatedDecision.exec(clause) ?? delegationStatement.exec(clause);
     const authority = delegation ? delegation[0].replace(/\bmy /i, "") + clause.slice(delegation[0].length) : clause;
     check(!personalDecision.test(authority), "Decision requires the user");
@@ -75,64 +81,56 @@ export function respectReservation(text: string) {
 function openingText(tokens: Token[]): string {
   return tokens.map(token => {
     if ((token.type === "em" || token.type === "strong") && "tokens" in token && token.tokens) return openingText(token.tokens);
-    return token.raw;
+    if (token.type === "text" || token.type === "br") return token.raw;
+    if (token.type === "escape" && /^["']$/.test(token.text)) return token.text;
+    return "\0";
   }).join("");
 }
 
-// Match the opening only. Markdown in the subject is payload, and a quote or
-// code block containing a transition does not begin with the transition itself.
-const taskCommand = /^(?:please |let['’]s )?(?:start|begin|switch to|move to|work on) /iu;
+const taskCommand = /^(?:please |let['’]s )?(?:now )?(?:start|begin|switch to|move to|work on) /iu;
 const taskLabel = /^(?:(?:(?:a |the )?(?:new(?: unrelated| separate)?|next|different|unrelated|separate)|another) (?:task|request|assignment)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求))(?![\p{L}\p{N}_])/iu;
-const taskCompletion = /^(?:the +)?(?:prior|previous|current|old) +(?:task|request|assignment) +(?:is|has +been) +(?:finished|complete|completed|done|cancelled)(?![\p{L}\p{N}_])/iu;
-const taskSeparator = /^(?:[ \t]*(?:[.!;:。！；：\u2013\u2014]|-{2,}| -(?=\s))[ \t]*|(?=[ \t]*\r?\n))/u;
+const taskWord = /(?<![\p{L}\p{N}])(?:task|request|assignment)(?![\p{L}\p{N}])|任务|需求/iu;
+const taskLike = /^(?:(?:a|an|the) )?(?:[\p{L}-]+ ){0,3}(?:task|request|assignment)(?![\p{L}\p{N}_])/iu;
+const clauseBoundary = /(?:[.!?。！？](?=\s|$)|[;；\u2013\u2014]|[ \t]+-+(?=[ \t])|\r?\n)/gu;
+const quotedText = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|(?<![\p{L}\p{N}_])'(?=\S)(?:[^']|'(?=[\p{L}\p{N}_]))*(?:'|$)/gu;
 
-function taskOpening(text: string) {
-  let instruction = text.trimStart();
-  let heading = false;
-  if (/^(?:[ \t]*\r?\n)*(?: {4}| {0,3}\t)/.test(text)) return;
-  if (/^[#*_]/.test(instruction) || /^[^\n]+\n[ \t]{0,3}(?:=+|-+)[ \t]*(?:\n|$)/.test(instruction)) {
-    check(instruction.length <= 12000, "Incomplete or oversized task instructions");
-    const block = Lexer.lex(text).find(token => token.type !== "space");
-    if (block?.type !== "heading" && block?.type !== "paragraph") return;
-    heading = block.type === "heading";
-    instruction = (block.tokens ? openingText(block.tokens) : block.text).trimStart();
-  }
-  return { instruction: instruction.replace(/[^\S\r\n]+/gu, " "), heading };
-}
-
-function afterTaskCompletion(text: string) {
-  const completion = taskCompletion.exec(text);
-  if (!completion) return;
-  const remainder = text.slice(completion[0].length);
-  const separator = taskSeparator.exec(remainder);
-  if (separator) return remainder.slice(separator[0].length);
-}
-
-function startsSeparateTask(text: string) {
-  const first = taskOpening(text);
-  if (!first) return false;
-  // Read a plain completion from the original text so Markdown and paragraph
-  // breaks in the next opening are still available to its parser.
-  const afterClose = afterTaskCompletion(text.trimStart()) ?? afterTaskCompletion(first.instruction);
-  const next = afterClose === undefined ? first : taskOpening(afterClose);
-  if (!next) return false;
-  const command = taskCommand.exec(next.instruction);
-  const opening = next.instruction.slice(command?.[0].length ?? 0);
-  const transitionContext = next.heading || !!command || afterClose !== undefined;
+function isTaskOpening(text: string, heading: boolean, messageOpening: boolean) {
+  const instruction = text.trimStart();
+  const command = taskCommand.exec(instruction);
+  const opening = instruction.slice(command?.[0].length ?? 0);
+  const transitionContext = heading || !!command;
   const label = taskLabel.exec(opening);
   if (!label) {
-    // An explicit command or heading with a different task descriptor has
-    // uncertain scope. Ordinary prose and literal examples bypass this check.
-    const taskLike = /^(?:(?:a|an|the) )?(?:[\p{L}-]+ ){0,3}(?:task|request|assignment)(?![\p{L}\p{N}_])/iu.test(opening);
-    check(!transitionContext || !taskLike, "Ambiguous task heading");
+    check(!transitionContext || !taskLike.test(opening), "Ambiguous task heading");
     return false;
   }
   const title = opening.slice(label[0].length);
   check(!/^[ \t]*[?？]/u.test(title), "Ambiguous task heading");
-  if (!title.trim() || /^[ \t]*(?:[\p{P}\p{S}]| \p{Lu})/u.test(title) || /^[ \t]+(?:is[ \t]+)?to[ \t]+\S/iu.test(title)) return true;
-  // A bare noun phrase can name a field. A heading or command makes the
-  // intent to switch plausible, so withhold context until it is clear.
+  if (/^[ \t]*(?:[:\u2192\u2013\u2014]|-+(?=\s|$))/u.test(title)) return true;
+  if (messageOpening || transitionContext) {
+    if (!title.trim() || /^[ \t]*(?:[\p{P}\p{S}]| \p{Lu})/u.test(title) || /^[ \t]+(?:is[ \t]+)?to[ \t]+\S/iu.test(title)) return true;
+  }
   check(!transitionContext, "Ambiguous task heading");
+  return false;
+}
+
+function startsSeparateTask(text: string) {
+  if (!taskWord.test(text)) return false;
+  check(text.length <= 12000, "Incomplete or oversized task instructions");
+  let messageOpening = true;
+  for (const block of Lexer.lex(text)) {
+    if (block.type === "space") continue;
+    if (block.type === "heading" || block.type === "paragraph") {
+      // Punctuation in examples and literal Markdown cannot open a task.
+      const prose = openingText(block.tokens ?? []).replace(quotedText, "\0").replace(/[^\S\r\n]+/gu, " ");
+      if (isTaskOpening(prose, block.type === "heading", messageOpening)) return true;
+      for (const boundary of prose.matchAll(clauseBoundary)) {
+        const following = prose.slice(boundary.index + boundary[0].length);
+        if (isTaskOpening(following, false, false)) return true;
+      }
+    }
+    messageOpening = false;
+  }
   return false;
 }
 

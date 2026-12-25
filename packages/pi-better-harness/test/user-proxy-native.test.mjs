@@ -294,7 +294,14 @@ for (const [source, delegation] of [
   assertAutomatic(owner, await owner.finish([keyset]), recommendation);
 });
 
-for (const [name, mode, historyChange] of [
+const consentConditions = [
+  ["written permission with a possessive", "Use UTC once you have my written permission."],
+  ["permission with a separated source", "Use UTC once permission, recorded in the handoff, has come from me."],
+  ["authorization without a named approver", "Use UTC upon receipt of authorization documented in the release record."],
+  ["approval before its condition", "Apply UTC with the approval that the report owner gives after reviewing the diff."],
+];
+
+for (const [name, mode, historyChange, fixture = {}] of [
   ["Auto receives a user's CSV global note on the next native question", "auto"],
   ["Shadow receives a user's CSV global note on the next native question", "shadow"],
   ["Auto retains genuine CSV history after eight routine reads", "auto", "reads"],
@@ -311,6 +318,16 @@ for (const [name, mode, historyChange] of [
   ["a semicolon after task completion excludes previous questionnaire history", "shadow", "semicolon close"],
   ["a dash after task completion excludes previous questionnaire history", "auto", "dash close"],
   ["a new paragraph after task completion excludes previous questionnaire history", "shadow", "paragraph close"],
+  ...[
+    ["a demonstrative completion", "That task is complete; another task:"],
+    ["an unrelated acknowledgement", "Great, thanks! Another task:"],
+    ["a formatted label after an ordinary clause", "Leave it as-is; **Another task:**"],
+    ["a heading after an ordinary paragraph", "That is enough.\n\n## Another task:"],
+    ["a switch command after a dash", "Done here\u2014switch to another task:"],
+  ].map(([label, opening]) => [
+    `${label} starts a separate task and retains its own clarification`, "shadow", undefined,
+    { transition: `${opening} Format the \`archived_report\` date columns. Keep the archived report read-only.` },
+  ]),
   ["a formatted completion then task label excludes previous questionnaire history", "auto", "formatted close then label"],
   ["an explicit next task excludes previous questionnaire history", "auto", "next switch"],
   ["an explicit different task excludes previous questionnaire history", "shadow", "different switch"],
@@ -324,6 +341,17 @@ for (const [name, mode, historyChange] of [
   ["a quoted example of a task switch keeps applicable questionnaire history", "shadow", "quoted switch"],
   ["a quoted task label after task completion keeps applicable questionnaire history", "shadow", "quoted after close"],
   ["a fenced example of a Markdown task label keeps applicable questionnaire history", "shadow", "fenced switch"],
+  ...[
+    ["an inline quotation", 'Use this example text: "Done here; another task: Update the label." Continue with the date columns.'],
+    ["a multiline quotation", 'Keep this example: "Done here.\nAnother task: Update the label." Continue with the date columns.'],
+    ["inline code", "Keep `Done here; another task: Update the label.` in the example. Continue with the date columns."],
+    ["a fenced example after a paragraph", "Keep the example intact.\n\n```text\nDone here; another task: Update the label.\n```\n\nContinue with the date columns."],
+    ["a quoted block after a paragraph", "Keep the example intact.\n\n> Done here; another task: Update the label.\n\nContinue with the date columns."],
+    ["a noun phrase after a clause boundary", "Keep the report readable; new task count belongs in the summary. Continue with the date columns."],
+    ["a hyphenated field after a clause boundary", "Keep the report readable; new task-type counts belong in the summary. Continue with the date columns."],
+  ].map(([label, continuation]) => [
+    `${label} keeps applicable questionnaire history`, "shadow", undefined, { continuation },
+  ]),
   ["an earlier questionnaire note can reserve a decision across a switch", "auto", "standing note"],
   ["a sole decision maker named in an earlier global note keeps the new task manual", "auto", "sole owner note"],
   ["an ambiguous earlier answer note keeps the new task manual", "shadow", "ambiguous answer note"],
@@ -341,6 +369,19 @@ for (const [name, mode, historyChange] of [
   ["a per-answer note requiring sign-off from the user stays manual", "auto", "sign-off source"],
   ["a per-answer note making consent a prerequisite stays manual", "auto", "consent prerequisite"],
   ["a per-answer note using permission as a field name can still reach the owner", "auto", "permission field"],
+  ...consentConditions.flatMap(([label, text]) => [
+    [`consent structure in a global note stays manual for ${label}`, "auto", undefined, { note: text, manual: /Decision requires the user/ }],
+    [`consent structure in a per-answer note stays manual for ${label}`, "auto", undefined, { answerNote: text, manual: /Decision requires the user/ }],
+  ]),
+  ["a possessive around a permission data field still reaches the owner", "auto", undefined, { note: "Include the permission column in my report." }],
+  ["reporting approval status as data still reaches the owner", "auto", undefined, { note: "Include the approval status in the report." }],
+  ["a compatibility check can still accompany a delegated choice", "auto", undefined, { note: "Use UTC once you confirm the export accepts it." }],
+  ["making a choice conditional on approval status stays manual", "auto", undefined, {
+    answerNote: "Use UTC once the approval status is green.", manual: /Decision requires the user/,
+  }],
+  ["a permission data field does not waive a conditional authorization", "auto", undefined, {
+    answerNote: "Include the permission column once a reviewer has authorized it.", manual: /Decision requires the user/,
+  }],
   ["an explicit first-person delegation in a note reaches the owner", "auto", "direct delegation"],
   ["an ongoing first-person delegation in a note reaches the owner", "auto", "ongoing delegation"],
   ["a contracted progressive delegation in a note reaches the owner", "auto", "contracted delegation"],
@@ -368,7 +409,7 @@ for (const [name, mode, historyChange] of [
   const instruction = "Implement the report export and its date columns.";
   const utcNote = "Use UTC for subsequent date columns.";
   const longCorrection = `${"Keep the selected export format. ".repeat(16)}${utcNote}`;
-  const note = {
+  const note = fixture.note ?? {
     "large global note": longCorrection,
     "standing note": "For all reports, leave the date format decision to me.",
     "sole owner note": "For all reports, I alone will determine the date format.",
@@ -392,7 +433,7 @@ for (const [name, mode, historyChange] of [
     "opaque note": "Green pages go before the panel.",
     "authority field": "Decision owner: me.",
   }[historyChange] ?? utcNote;
-  const answerNote = {
+  const answerNote = fixture.answerNote ?? {
     "large answer": longCorrection,
     "ambiguous answer note": "Green pages go through sign-off.",
     "possessive answer note": "The date format is my decision.",
@@ -429,7 +470,7 @@ for (const [name, mode, historyChange] of [
   }
 
   setAutoMode(owner.ctx, mode);
-  const transition = {
+  const transition = fixture.transition ?? {
     "separate task": "Start a new task to format the archived report's date columns.",
     "markdown switch": "Start a new task to format the `archived_report` date columns.",
     "bold switch": "**New task:** Format the `archived_report` date columns.",
@@ -457,7 +498,7 @@ for (const [name, mode, historyChange] of [
     "ambiguous answer note": "**New task:** Format the `archived_report` date columns.",
     "late standing note": "**New task:** Format the `archived_report` date columns.",
   }[historyChange];
-  const continuation = {
+  const continuation = fixture.continuation ?? {
     "quoted switch": '> Start a new task to format the `archived_report` date columns.\n\nKeep that example in the help text. Continue with the date columns.',
     "quoted after close": 'The previous task is complete; "Another task: format the archived report" is example copy. Continue with the date columns.',
     "fenced switch": '```markdown\n**New task:** Format the `archived_report` date columns.\n```\n\nContinue with the date columns.',
@@ -465,7 +506,7 @@ for (const [name, mode, historyChange] of [
   owner.start({ text: transition ?? continuation });
   await owner.pending();
   const utcAnswer = [{ questionIndex: 0, kind: "option", answer: "ISO 8601 UTC" }];
-  const overflow = {
+  const overflow = fixture.manual ?? {
     "large global note": /note exceeds decision budget/,
     "large answer": /answer exceeds decision budget/,
     "many replies": /history exceeds decision budget/,
@@ -518,6 +559,7 @@ for (const [name, mode, historyChange] of [
   if (transition) {
     assert.equal(history, undefined);
     assert.ok(!JSON.stringify(evidence).includes(note));
+    assert.equal(evidence.intent, transition);
   } else {
     assert.ok(history, "the pending decision receives its earlier questionnaire");
     assert.match(history, /Prior questionnaire.*\bCSV\b/);
