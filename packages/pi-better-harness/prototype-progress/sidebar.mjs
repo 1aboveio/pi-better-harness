@@ -3,8 +3,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { Input, matchesKey, ProcessTerminal, truncateToWidth, TUI, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
+import * as tui from '@earendil-works/pi-tui';
 import lockfile from 'proper-lockfile';
+
+const { Input, matchesKey, ProcessTerminal, truncateToWidth, visibleWidth, wrapTextWithAnsi } = tui;
+const TUI = tui.TuiMainScreen ?? tui.TUI;
 
 const session = process.argv[2] || 'demo';
 if (!/^[a-zA-Z0-9_-]{1,48}$/.test(session)) throw new Error('Use a short demo session name, e.g. sidebar.mjs review');

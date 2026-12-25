@@ -1,7 +1,10 @@
 // Throwaway Pi TUI study. Tab compares three layouts over one simulated session.
 // No model, tools, session files or changes to the installed extensions.
-import { Input, matchesKey, ProcessTerminal, sliceByColumn, truncateToWidth, TUI, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
+import * as tui from '@earendil-works/pi-tui';
 import { stripVTControlCharacters } from 'node:util';
+
+const { Input, matchesKey, ProcessTerminal, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } = tui;
+const TUI = tui.TuiMainScreen ?? tui.TUI;
 
 const paint = code => s => `\x1b[${code}m${s}\x1b[0m`;
 const muted = paint('38;5;246'), rule = paint('38;5;240'), ok = paint('38;5;115');
