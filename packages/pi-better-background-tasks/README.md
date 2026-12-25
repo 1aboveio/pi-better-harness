@@ -25,6 +25,7 @@ print its canonical agent root, build, Node version, instance and capabilities a
 This command does not create a hosted Pi session or require Harness.
 The package pins its `pi-better-server` dependency and verifies the shared runtime archive against its own manifest.
 Add `--start` to explicitly start it. A cold start installs a verified private Node 24 and locked server dependencies.
+Local dependency downloads use `npm_config_registry` or your [user or global npm registry](https://github.com/1aboveio/pi-better-harness/tree/main/packages/pi-better-server#npm-mirrors). The installer does not forward npm credentials.
 Set `PI_OFFLINE=1` to require the cached runtime without downloads.
 `PI_CODING_AGENT_DIR` selects the agent root; `PI_SERVER_DIR` selects the initial
 transport directory. Later calls for the same canonical root reuse the registered

@@ -157,11 +157,13 @@ try {
     const node = join(candidate, distribution.nodePath);
     const npm = join(candidate, distribution.npmPath);
     const system = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home, TEMP: home, TMP: home } : {};
-    const env = { ...system, HOME: home, PATH: [dirname(node), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(delimiter), PI_CODING_AGENT_DIR: join(home, "agent"), PI_SERVER_DIR: join(home, "server"), npm_config_userconfig: join(home, "npmrc"), npm_config_globalconfig: join(home, "global-npmrc"), npm_config_cache: join(work, "npm-cache"), npm_config_registry: "https://registry.npmjs.org", npm_config_update_notifier: "false" };
+    const env = { ...system, HOME: home, PATH: [dirname(node), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(delimiter), PI_CODING_AGENT_DIR: join(home, "agent"), PI_SERVER_DIR: join(home, "server"), npm_config_userconfig: join(home, "npmrc"), npm_config_globalconfig: join(home, "global-npmrc"), npm_config_cache: join(work, "npm-cache"), npm_config_update_notifier: "false" };
     writeFileSync(env.npm_config_userconfig, ""); writeFileSync(env.npm_config_globalconfig, "");
     function npmRun(args: string[]) {
       cancelled();
-      const child = spawnSync(node, [npm, ...args, "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: deps, env, windowsHide: true, encoding: "utf8", timeout: 240_000, maxBuffer: 4 * 1024 * 1024 });
+      const child = spawnSync(node, [npm, ...args, "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: deps,
+        env: { ...env, npm_config_registry: mode === "online" ? process.env.npm_config_registry : undefined },
+        windowsHide: true, encoding: "utf8", timeout: 240_000, maxBuffer: 4 * 1024 * 1024 });
       cancelled();
       return child;
     }
