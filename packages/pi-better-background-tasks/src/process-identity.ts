@@ -61,6 +61,21 @@ export function readAdmissionStartToken(pid: number): string | undefined {
     }
 }
 
+// WSL clock corrections can change `ps lstart` for a live process. Kernel ticks
+// stay fixed, and the boot ID disambiguates the same pid and ticks after reboot.
+let linuxBootId: string | undefined;
+export function readLinuxStartToken(pid: number): string | undefined {
+    if (process.platform !== "linux") return undefined;
+    const ticks = readAdmissionStartToken(pid);
+    if (!ticks) return undefined;
+    try {
+        linuxBootId ??= readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
+        return linuxBootId && `${linuxBootId}:${ticks}`;
+    } catch {
+        return undefined;
+    }
+}
+
 function remember(pid: number, token: string | undefined, now: number): void {
     if (tokenMemo.size >= TOKEN_MEMO_MAX_ENTRIES) {
         // Drop expired entries first; only evict live ones if that was not enough.

@@ -25,7 +25,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { validateCondition } from "../conditions.mjs";
 import { stopProcessGroup } from "../process.mjs";
-import { identityAlive, identityAllowsSignals, processGroupAlive, processGroupExitVerified, readStartToken, verifyProcessIdentity } from "./identity.mjs";
+import { identityAlive, identityAllowsSignals, processGroupAlive, processGroupExitVerified, readStartToken, runnerAlive, verifyProcessIdentity } from "./identity.mjs";
 import { supervisorRunnerInvocation } from "./invocation.mjs";
 import { appendEvent, ensureSupervisorTaskDir, launchRequestHash, readClaimRecord, readCleanupRecord, readCommandRecord, readLaunchRecord, readLostRecord, readStopRequest, readTerminalRecord, resolveSupervisorDirectory, supervisorPaths, supervisorTaskIdForToken, SupervisorFenceBusyError, withStateFence, writeCleanupRecord, writeLaunchRecord, writeLostRecord, writeStopRequest, writeTerminalRecord, } from "./store.mjs";
 import { DEFAULT_CLAIM_GRACE_MS, DEFAULT_CLAIM_WAIT_MS, DEFAULT_MAX_LOG_BYTES, DEFAULT_STOP_WAIT_MS, DEFAULT_WATCH_INTERVAL_MS, DEFAULT_WATCH_TIMEOUT_MS, SUPERVISOR_GROUP_CLEANUP_DEADLINE_MS, SUPERVISOR_INSPECT_FENCE_WAIT_MS, SUPERVISOR_POLL_MS, SUPERVISOR_RECORD_VERSION, SUPERVISOR_TERMINATION_GRACE_MS, } from "./types.mjs";
@@ -329,7 +329,7 @@ class Supervisor {
         const needsLiveness = options.includeLiveness !== false && ((result === undefined && lostRecord === undefined) || result?.groupCleanup === "unproven" || lostRecord !== undefined);
         // One identity source per instance: liveness and signalling agree.
         const claimAlive = needsLiveness && claim
-            ? identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, this.readToken)
+            ? runnerAlive(claim, this.readToken)
             : false;
         const commandAlive = needsLiveness && command
             ? identityAlive(command.pid, command.pidStartTime, command.startedAt, this.readToken)
@@ -357,7 +357,7 @@ class Supervisor {
             launch: launchSummary(launch),
             ...(claim === undefined
                 ? {}
-                : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, claimedAt: claim.claimedAt, alive: claimAlive } }),
+                : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, linuxStartToken: claim.linuxStartToken, claimedAt: claim.claimedAt, alive: claimAlive } }),
             ...(command === undefined
                 ? {}
                 : {
@@ -424,7 +424,7 @@ class Supervisor {
             // Liveness is deliberately not asserted here: a snapshot never spawns `ps`.
             ...(claim === undefined
                 ? {}
-                : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, claimedAt: claim.claimedAt, alive: false } }),
+                : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, linuxStartToken: claim.linuxStartToken, claimedAt: claim.claimedAt, alive: false } }),
             ...(command === undefined
                 ? {}
                 : {
@@ -483,7 +483,7 @@ class Supervisor {
             if (claimError)
                 throw new Error(`Unreadable supervisor claim record for ${launch.taskId}: ${claimError}`);
             if (claim) {
-                if (identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, this.readToken)) {
+                if (runnerAlive(claim, this.readToken)) {
                     return { status: "running", terminal: false };
                 }
                 return { status: "lost", terminal: true, lost: this.publishLost(launch, claim, options) };

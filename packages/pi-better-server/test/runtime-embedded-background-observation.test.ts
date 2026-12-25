@@ -244,6 +244,7 @@ if (isMainThread) test("Embedded takeover imports late exact Background evidence
     await waitFor(paths.command);
     const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
     delete claim.pidStartTime;
+    delete claim.linuxStartToken;
     writeFileSync(paths.claim, JSON.stringify(claim));
     registerBackground(store, shared, owner, operationId, taskId!, token);
     const originalOwner = store.getOperation(operationId)?.owner;

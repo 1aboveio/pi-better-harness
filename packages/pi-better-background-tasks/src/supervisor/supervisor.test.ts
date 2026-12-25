@@ -613,6 +613,60 @@ describe("supervisor-attested cancellation", () => {
 });
 
 describe("lost execution evidence", () => {
+  it("keeps a Linux runner alive across wall-clock drift until its real result arrives", async () => {
+    const directory = supervisorDirectory("clock-drift");
+    const supervisor = createLocalSupervisor({ directory });
+    const { taskId } = await supervisor.start({
+      token: "runner-clock-drift", cwd: directory, timeoutSeconds: 15,
+      argv: [process.execPath, "-e", "const t=setInterval(()=>{if(require('node:fs').existsSync('done'))clearInterval(t)},20)"],
+    });
+    const paths = supervisorPaths(directory, taskId);
+    const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
+    await waitFor("live command before clock adjustment", () => existsSync(paths.command));
+    // Replay a Linux claim on hosts where the current /proc identity is unavailable.
+    if (process.platform !== "linux") claim.linuxStartToken = "01234567-89ab-4cde-8012-3456789abcde:12345";
+    claim.pidStartTime = "Thu Dec 10 13:38:18 2026";
+    writeFileSync(paths.claim, JSON.stringify(claim));
+    const observer = createLocalSupervisor({ directory, readStartToken: () => "Thu Dec 10 13:38:22 2026" });
+    expect(observer.inspect(taskId, { includeLiveness: false })).toMatchObject({ status: "running", terminal: false });
+    expect(observer.inspect(taskId)?.claim?.alive).toBe(true);
+    expect(existsSync(paths.lost)).toBe(false);
+    writeFileSync(join(directory, "done"), "");
+    expect(await waitForTerminal(observer, taskId)).toMatchObject({ status: "succeeded", result: { attestedBy: "runner" } });
+  }, 30_000);
+
+  it.runIf(process.platform === "linux")("detects a reused runner pid even when ps still matches", async () => {
+    const directory = supervisorDirectory("pid-reuse");
+    const supervisor = createLocalSupervisor({ directory });
+    const { taskId } = await supervisor.start({ token: "runner-pid-reuse", timeoutSeconds: 15,
+      argv: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+    });
+    const paths = supervisorPaths(directory, taskId);
+    const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
+    await waitFor("live command before simulating pid reuse", () => existsSync(paths.command));
+    const [boot, ticks] = claim.linuxStartToken.split(":");
+    claim.linuxStartToken = `${boot}:${BigInt(ticks) + 1n}`;
+    writeFileSync(paths.claim, JSON.stringify(claim));
+    expect(supervisor.inspect(taskId)).toMatchObject({ status: "lost", terminal: true });
+  });
+
+  it("still checks the recorded start time for a legacy runner claim", async () => {
+    const directory = supervisorDirectory("legacy-claim");
+    const supervisor = createLocalSupervisor({ directory });
+    const { taskId } = await supervisor.start({ token: "legacy-claim-1230", timeoutSeconds: 15,
+      argv: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+    });
+    const paths = supervisorPaths(directory, taskId);
+    await waitFor("legacy live command", () => existsSync(paths.command));
+    const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
+    delete claim.linuxStartToken;
+    claim.pidStartTime = PLANTED_START_TOKEN;
+    writeFileSync(paths.claim, JSON.stringify(claim));
+    const inspect = (token: string) => createLocalSupervisor({ directory, readStartToken: () => token }).inspect(taskId);
+    expect(inspect(PLANTED_START_TOKEN)?.status).toBe("running");
+    expect(inspect("different-token")?.status).toBe("lost");
+  });
+
   // @covers observed-waits.lost-runner-no-relaunch
   // @level integration
   it("reports a killed runner as lost and never relaunches the command", async () => {
@@ -631,6 +685,7 @@ describe("lost execution evidence", () => {
     });
     const runnerPid = running.claim!.pid;
     const commandPid = running.command!.pid;
+    expect(readFileSync(running.logs.events, "utf8")).toContain(`spawn pid=${commandPid} `);
 
     process.kill(runnerPid, "SIGKILL");
     const lost = await waitForTerminal(supervisor, started.taskId);
@@ -1001,7 +1056,8 @@ describe("lost evidence is a fence, not a guess", () => {
     } });
     const publication = publisher.inspect(started.taskId, { includeLiveness: false });
     expect(publication?.status).toBe("running");
-    expect(probes).toEqual([running.claim!.pid]);
+    // New Linux claims verify directly against /proc without spawning ps.
+    expect(probes).toEqual(running.claim!.linuxStartToken ? [] : [running.claim!.pid]);
     probes.length = 0;
     expect(publisher.inspect(started.taskId)?.command?.alive).toBe(true);
     expect(probes).toContain(commandPid);

@@ -20,7 +20,7 @@
  * guess.
  */
 import { processExists } from "./process.mjs";
-import { readProcessStartToken } from "./process-identity.mjs";
+import { readLinuxStartToken, readProcessStartToken } from "./process-identity.mjs";
 export function readStartToken(pid) {
     return readProcessStartToken(pid);
 }
@@ -69,6 +69,28 @@ export function identityAlive(pid, recordedStartToken, recordedAt, reader = read
             return false;
     }
     return true;
+}
+/** Never compare a Linux claim against a different clock when /proc is temporarily unreadable. */
+export function verifyRunnerIdentity(claim) {
+    if (!claim.linuxStartToken)
+        return verifyProcessIdentity(claim.pid, claim.pidStartTime);
+    const current = readLinuxStartToken(claim.pid);
+    if (current !== undefined)
+        return current === claim.linuxStartToken ? "verified" : "mismatched";
+    try {
+        process.kill(claim.pid, 0);
+    }
+    catch (error) {
+        if (error.code === "ESRCH")
+            return "dead";
+    }
+    return "unknown";
+}
+export function runnerAlive(claim, reader) {
+    if (!claim.linuxStartToken)
+        return identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, reader);
+    const verdict = verifyRunnerIdentity(claim);
+    return verdict === "verified" || verdict === "unknown";
 }
 /** True when the caller may send signals for this verdict. */
 export function identityAllowsSignals(verdict) {
