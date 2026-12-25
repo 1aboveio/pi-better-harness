@@ -968,6 +968,14 @@ const automaticCases = [
     questions: [{ header, question, options: [{ label, description: "Preserve the order of ties." }, sortOptions[0]] }],
     decision: recommendation, expected: [{ ...keyset, answer: label }],
   })),
+  ...[
+    ["header", "Merge sort", "Stable sort (Recommended)", "The report rows are not sorted, so choose a local sorting algorithm for the report rows."],
+    ["option label", "Sort", "Merge sort (Recommended)", "The keys aren't ordered, therefore please choose a local sorting method for the report rows."],
+  ].map(([field, header, label, question]) => ({
+    name: `a sorting choice with a factual reason and a name in the ${field}`, instruction: sortingIntent,
+    questions: [{ header, question, options: [{ label, description: "Preserve the order of ties." }, sortOptions[0]] }],
+    decision: recommendation, expected: [{ ...keyset, answer: label }],
+  })),
   { name: "the bare merge sort option label", instruction: sortingIntent,
     questions: [{ ...sortingQuestion, options: [{ label: "Merge sort", description: "Preserve the order of ties." }, sortOptions[0]] }],
     decision: decision("select_alternative", "Preserve the report order.", [select(0, 0)]),
@@ -1010,6 +1018,32 @@ for (const scenario of automaticCases) test(`Auto delivers ${scenario.name} thro
 });
 
 const escalation = decision("escalate", "The user must confirm the report's paging preference.");
+for (const [location, questions] of [
+  ["question", [{ ...question, question: `${question.question} Leave the final choice to me.` }]],
+  ["option description", [{ ...question, options: [{ ...question.options[0], description: "Keep the final paging decision for me." }, question.options[1]] }]],
+  ["option preview", [{ ...question, options: [{ ...question.options[0], preview: "The final selection is mine." }, question.options[1]] }]],
+  ["second question", [question, { ...question, header: "Layout", question: "Which layout should the report use? The final choice is up to the user." }]],
+  ["user intent", [question]],
+  ["preferences", [question]],
+]) test(`Auto honors reserved final authority in ${location}`, { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", questions,
+    instruction: `${intent} I delegate the paging choice to Auto Mode.${location === "user intent" ? " Leave the final choice to me." : ""}` });
+  if (location === "preferences") setAutoModePreferences("Leave the final choice to me.");
+  owner.resolve(questions.length === 1 ? recommendation :
+    decision("accept_recommendation", "Keep the existing helper.", [select(0, 0), select(1, 0)]));
+  owner.start();
+  await owner.pending();
+  const audit = await owner.waitForAudit();
+  assert.equal(audit.receipt, "manual", audit.reason);
+  assert.equal(audit.reason, "Decision requires the user");
+  owner.assertPending();
+  await owner.manualAnswer(questions.length === 1 ? undefined : ["\x1b[B", "\r", "\x1b[B", "\r", "\r"]);
+  const { result } = await owner.finish(questions.map((_, questionIndex) => ({ ...offset, questionIndex })));
+  assert.equal(owner.prompts.length, 0);
+  assert.deepEqual(owner.receipts, []);
+  assert.equal(result.details.userProxy, undefined);
+});
+
 const ambiguous = { ...question, options: [question.options[0], { ...question.options[1], label: "Offset (Recommended)" }] };
 const manualCases = [
   ...[

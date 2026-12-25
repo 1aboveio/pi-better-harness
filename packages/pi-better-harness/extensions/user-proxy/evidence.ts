@@ -35,6 +35,7 @@ const decisionNoun = String.raw`(?:choice|decision|selection|say|call)s?`;
 // constraint without changing who makes the decision.
 const modifiers = String.raw`(?:(?!(?:that|which|who|while|and|but)\b)[\w-]+ ){0,5}`;
 const decisionAction = String.raw`(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|mak(?:e|es|ing) ${modifiers}${decisionNoun})`;
+const decisionHolder = String.raw`(?:me|myself|(?:the )?user)`;
 const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
 const delegationStatement = new RegExp([
   String.raw`^(?:i (?:delegate|entrust|assign)|(?:i am|i'm) (?:delegating|entrusting|assigning))`,
@@ -355,11 +356,11 @@ const taskOperation = new RegExp(String.raw`^(?:rendering|formatting|generating|
 const inputArtifact = new RegExp(String.raw`^${artifact}$`, "iu");
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
-  String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to me|for me to (?:make|${decisionAction}))\b`,
-  String.raw`\b${decisionNoun} belongs? to me\b`,
+  String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to ${decisionHolder}|for ${decisionHolder} to (?:make|${decisionAction}))\b`,
+  String.raw`\b${decisionNoun} belongs? to ${decisionHolder}\b`,
   String.raw`\b(?:let me|for me to|i(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)?) (?:\w+ly )?${decisionAction}\b`,
   String.raw`\bi ${modifiers}(?:have|hold|claim|own|reserv\w*|retain\w*|keep\w*) ${modifiers}(?:${decisionNoun}|authority|control|discretion)\b`,
-  String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) (?:me|myself)\b`,
+  String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) ${decisionHolder}\b`,
 ].join("|"), "i");
 
 const authorityLiteral = /(`(?:(?!`)[\p{P}\p{S}\p{Zs}\t])+`|"(?:(?!")[\p{P}\p{S}\p{Zs}\t])+"|'(?:(?!')[\p{P}\p{S}\p{Zs}\t])+'|“(?:(?!”)[\p{P}\p{S}\p{Zs}\t])+”|‘(?:(?!’)[\p{P}\p{S}\p{Zs}\t])+’|\(\s*[\p{P}\p{S}]\s*\))/gu;

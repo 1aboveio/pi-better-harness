@@ -97,6 +97,15 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
       p.questions = normalizeQuestions(event.input.questions);
       const serialized = JSON.stringify(p.questions);
       check(!sensitive(serialized), "Sensitive question");
+      for (const { header, question, options } of p.questions) {
+        respectReservation(header);
+        respectReservation(question);
+        for (const { label, description, preview } of options) {
+          respectReservation(label);
+          respectReservation(description);
+          if (preview !== undefined) respectReservation(preview);
+        }
+      }
       check(!reservedQuestion(p.questions, serialized), "Decision requires the user");
       p.review.questions = p.questions;
     } catch (error) { record(p, "manual", error instanceof Manual ? error.message : "Unsupported question"); }

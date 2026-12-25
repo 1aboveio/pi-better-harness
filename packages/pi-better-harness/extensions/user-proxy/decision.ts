@@ -62,10 +62,11 @@ const choiceCue = /\b(?:which|what(?:['’]s|\s+is)?|choose|pick|select|recommen
 const qualifierBoundary = /(?:^|\s)(?:a|an|the|of|on|in|about|by|during|with|without|follows?|steps?|actions?|operations?|tasks?)(?=\s|$)/iu;
 const choiceAbout = /^\s+(?:choices?|selections?|decisions?|reviews?|discussions?|documentation)\b/iu;
 const sentenceBoundary = /[.!?;](?=\s|$)/u;
+const choiceLeadBoundary = /[.!?;](?=\s|$)|,\s+(?:so|therefore|thus|hence)\b/iu;
 const quotedPrompt = /(?:^|(?<=[\r\n]))[^\S\r\n]*>[^\r\n]*|(?<!`)(`+)(?!`)[\s\S]*?(?:(?<!`)\1(?!`)|$)|"(?:\\[\s\S]?|[^"\\])*(?:"|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|(?<![\p{L}\p{N}_])'(?=\S)(?:[^']|'(?=[\p{L}\p{N}_]))*(?:'|$)/gu;
 const indirectLead = /["“”‘`>]|(?<![\p{L}\p{N}_])'|\b(?:no|ask(?:s|ed|ing)?|tell|tells|told|say|says|said|wrote|written|read|reads|quot\w*|examples?|report(?:ed|ing)|mention\w*|instruct\w*|discuss\w*|suggested|recommended|wants|whether|why|how|should\s+(?:i|we))\b/iu;
 const uncertainChoice = /\b(?:not|never|avoid|unless|after|before|following|once|when|while|until)\b|\b[\p{L}]+n['’]t\b|\bnon[- ](?:sort|order|arrang|rank)/iu;
-const executionClause = /(?:^|[.!?;]\s+|\n|\b(?:and|or|then)\s+)\s*(?:please\s+)?(?:run|execute)\b/iu;
+const executionClause = /(?:^|[.!?;]\s+|\n|\b(?:and|or|then|so|therefore|thus|hence)\s+)\s*(?:please\s+)?(?:run|execute)\b/iu;
 const separateReservation = /^\s*(?:please\s+)?(?:do\s+not|don['’]t|never\s+(?:choose|decide|pick|select)|no\s+need\s+to|only\s+(?:if|after|once|when)|ask\s+me|wait|confirm\s+with\s+me|manual\s+only)\b|\b(?:only\s+i\s+(?:can|will)|i(?:\s+will|['’]ll)\s+(?:choose|decide|pick|select))\b/iu;
 const detachedCondition = /^\s*(?:if|unless)\b[^,]*$/iu;
 const decisionReference = /\b(?:do\s+(?:so|it)|(?:this|that|the)\s+(?:choice|decision|selection))\b/iu;
@@ -97,7 +98,7 @@ function asksForSorting(prompt: string): boolean {
   if (!choice || executionClause.test(prompt) ||
     clauseWord.test(choice[1]) || qualifierBoundary.test(choice[1])) return false;
   const prefix = prose.slice(0, choice.index);
-  const before = prefix.split(sentenceBoundary);
+  const before = prefix.split(choiceLeadBoundary);
   const leadStart = prefix.length - before.pop()!.length;
   const leadIn = prompt.slice(leadStart, choice.index);
   const tailStart = choice.index + choice[0].length;
