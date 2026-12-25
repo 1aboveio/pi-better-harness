@@ -38,7 +38,7 @@ import { watchOutcomeFingerprint } from "../watch-fingerprint.ts";
 import { evaluateCondition, validateCondition } from "../conditions.ts";
 import { completeUtf8Length, stopProcessGroup, utf8PrefixLength } from "../process.ts";
 import { ownWindowsWorkerTree } from "../shared-windows-native.mjs";
-import { readProcessStartToken } from "../process-identity.ts";
+import { readLinuxStartToken, readProcessStartToken } from "../process-identity.ts";
 import { processGroupAlive } from "./identity.ts";
 import {
   appendEvent,
@@ -869,6 +869,7 @@ async function runProcess(ctx: RunnerContext): Promise<void> {
     attempt: 1,
     onSpawn: (identity) => {
       ctx.command = { ...identity, startedAt: Date.now(), attempt: 1 };
+      appendEvent(ctx.paths.events, `spawn pid=${identity.pid} pgid=${identity.pgid ?? "unknown"} cwd=${cwd} argv=${JSON.stringify(argv)}`);
       try {
         writeCommandRecord(ctx.directory, {
           version: SUPERVISOR_RECORD_VERSION,
@@ -887,7 +888,7 @@ async function runProcess(ctx: RunnerContext): Promise<void> {
     },
   });
   if (ctx.finalized) return;
-  appendEvent(ctx.paths.events, `spawn pid=${ctx.command?.pid ?? "unknown"} pgid=${ctx.command?.pgid ?? "unknown"} cwd=${cwd} argv=${JSON.stringify(argv)}`);
+
   const lastOutput = { stdout: sinkTailText(ctx.stdout), stderr: sinkTailText(ctx.stderr) };
   if (outcome.spawnError !== undefined) {
     finalize(ctx, {
@@ -960,6 +961,7 @@ function main(): number {
     token: launch.token,
     pid: process.pid,
     pidStartTime: runnerPidStartTime,
+    linuxStartToken: readLinuxStartToken(process.pid),
     claimedAt: Date.now(),
   });
   if (claim.status !== "claimed") {

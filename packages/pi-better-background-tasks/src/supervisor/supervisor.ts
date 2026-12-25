@@ -26,7 +26,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { validateCondition } from "../conditions.ts";
 import { stopProcessGroup } from "../process.ts";
-import { identityAlive, identityAllowsSignals, processGroupAlive, processGroupExitVerified, readStartToken, verifyProcessIdentity } from "./identity.ts";
+import { identityAlive, identityAllowsSignals, processGroupAlive, processGroupExitVerified, readStartToken, runnerAlive, verifyProcessIdentity } from "./identity.ts";
 import type { ProcessIdentityVerdict } from "./identity.ts";
 import { supervisorRunnerInvocation } from "./invocation.ts";
 import {
@@ -389,7 +389,7 @@ class Supervisor implements LocalSupervisor {
     );
     // One identity source per instance: liveness and signalling agree.
     const claimAlive = needsLiveness && claim
-      ? identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, this.readToken)
+      ? runnerAlive(claim, this.readToken)
       : false;
     const commandAlive = needsLiveness && command
       ? identityAlive(command.pid, command.pidStartTime, command.startedAt, this.readToken)
@@ -417,7 +417,7 @@ class Supervisor implements LocalSupervisor {
       launch: launchSummary(launch),
       ...(claim === undefined
         ? {}
-        : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, claimedAt: claim.claimedAt, alive: claimAlive } }),
+        : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, linuxStartToken: claim.linuxStartToken, claimedAt: claim.claimedAt, alive: claimAlive } }),
       ...(command === undefined
         ? {}
         : {
@@ -484,7 +484,7 @@ class Supervisor implements LocalSupervisor {
       // Liveness is deliberately not asserted here: a snapshot never spawns `ps`.
       ...(claim === undefined
         ? {}
-        : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, claimedAt: claim.claimedAt, alive: false } }),
+        : { claim: { pid: claim.pid, pidStartTime: claim.pidStartTime, linuxStartToken: claim.linuxStartToken, claimedAt: claim.claimedAt, alive: false } }),
       ...(command === undefined
         ? {}
         : {
@@ -546,7 +546,7 @@ class Supervisor implements LocalSupervisor {
       const { value: claim, error: claimError } = readClaimRecord(this.directory, launch.taskId);
       if (claimError) throw new Error(`Unreadable supervisor claim record for ${launch.taskId}: ${claimError}`);
       if (claim) {
-        if (identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, this.readToken)) {
+        if (runnerAlive(claim, this.readToken)) {
           return { status: "running" as const, terminal: false };
         }
         return { status: "lost" as const, terminal: true, lost: this.publishLost(launch, claim, options) };

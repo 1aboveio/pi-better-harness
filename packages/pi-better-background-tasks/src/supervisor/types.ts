@@ -139,6 +139,8 @@ export interface SupervisorClaimRecord {
   /** Runner process identity. */
   pid: number;
   pidStartTime?: string;
+  /** Linux boot ID and start ticks, each `?` if unavailable. Older readers use pidStartTime. */
+  linuxStartToken?: string;
   claimedAt: number;
 }
 
@@ -272,7 +274,7 @@ export interface SupervisorInspection {
   /** True when a durable terminal or lost record exists; no further execution can be witnessed. */
   terminal: boolean;
   launch: SupervisorLaunchSummary;
-  claim?: { pid: number; pidStartTime?: string; claimedAt: number; alive: boolean };
+  claim?: Pick<SupervisorClaimRecord, "pid" | "pidStartTime" | "linuxStartToken" | "claimedAt"> & { alive: boolean };
   command?: { pid: number; pgid?: number; pidStartTime?: string; startedAt: number; attempt: number; alive: boolean };
   result?: SupervisorTerminalRecord;
   lost?: SupervisorLostRecord;

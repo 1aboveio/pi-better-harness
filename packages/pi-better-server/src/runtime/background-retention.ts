@@ -8,7 +8,7 @@ import { BACKGROUND_RETENTION_BATCH } from "./domain/coordinator/src/background-
 // @ts-expect-error Generated canonical supervisor paths and record readers.
 import { supervisorPaths, readLaunchRecord, readTerminalRecord, readClaimRecord, readCommandRecord } from "./domain/background/supervisor/store.mjs";
 // @ts-expect-error Generated canonical process identity verifier.
-import { processGroupAlive, verifyProcessIdentity } from "./domain/background/supervisor/identity.mjs";
+import { processGroupAlive, verifyProcessIdentity, verifyRunnerIdentity } from "./domain/background/supervisor/identity.mjs";
 // @ts-expect-error Generated canonical passive supervisor snapshot.
 import { snapshot } from "./domain/background/snapshot.mjs";
 // @ts-expect-error Generated canonical terminal publication rule.
@@ -27,11 +27,11 @@ function stamp(stat: Stats) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
 }
 
-function absent(record: { pid?: number; pidStartTime?: string } | undefined) {
+function absent(record: { pid?: number; pidStartTime?: string; linuxStartToken?: string } | undefined) {
   if (!record?.pid || !Number.isSafeInteger(record.pid) || record.pid <= 0) return false;
   try { process.kill(record.pid, 0); }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
-  return verifyProcessIdentity(record.pid, record.pidStartTime) === "mismatched";
+  return (record.linuxStartToken ? verifyRunnerIdentity(record) : verifyProcessIdentity(record.pid, record.pidStartTime)) === "mismatched";
 }
 
 function inspectArtifacts(defaultDirectory: string, op: OperationRecord, grant: ReturnType<Store["resultSupervision"]>) {

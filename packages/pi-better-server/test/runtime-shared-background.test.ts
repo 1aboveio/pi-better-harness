@@ -248,6 +248,7 @@ test("a surviving peer delivers a late result after a tokenless runner exceeds t
     await waitForRecord(paths.command);
     const claim = JSON.parse(readFileSync(paths.claim, "utf8"));
     delete claim.pidStartTime;
+    delete claim.linuxStartToken;
     writeFileSync(paths.claim, JSON.stringify(claim));
 
     const owner = { kind: "parent-session", workspace: agent, sessionId: "original-session" } as const;

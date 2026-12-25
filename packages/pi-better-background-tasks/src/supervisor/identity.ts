@@ -18,7 +18,8 @@
  */
 
 import { processExists } from "../process.ts";
-import { readProcessStartToken } from "../process-identity.ts";
+import { readLinuxStartToken, readProcessStartToken } from "../process-identity.ts";
+import type { SupervisorClaimRecord } from "./types.ts";
 
 export type ProcessIdentityVerdict = "verified" | "unknown" | "mismatched" | "dead" | "absent";
 
@@ -73,6 +74,34 @@ export function identityAlive(
     if (Number.isFinite(startedAt) && startedAt > recordedAt + 2_000) return false;
   }
   return true;
+}
+
+type RunnerIdentity = Pick<SupervisorClaimRecord, "pid" | "pidStartTime" | "linuxStartToken">;
+
+/** Never compare a Linux claim against a different clock when /proc is temporarily unreadable. */
+export function verifyRunnerIdentity(claim: RunnerIdentity): ProcessIdentityVerdict {
+  if (!claim.linuxStartToken) return verifyProcessIdentity(claim.pid, claim.pidStartTime);
+  const current = readLinuxStartToken(claim.pid);
+  if (current !== undefined) {
+    const [boot, ticks] = claim.linuxStartToken.split(":");
+    const [liveBoot, liveTicks] = current.split(":");
+    if (boot !== "?" && liveBoot !== "?" && boot !== liveBoot) return "mismatched";
+    if (ticks !== "?" && liveTicks !== "?" && ticks !== liveTicks) return "mismatched";
+    // A partial match can keep a wait pending, but cannot authorize handoff.
+    if (liveTicks !== "?") return current === claim.linuxStartToken && boot !== "?" ? "verified" : "unknown";
+  }
+  try {
+    process.kill(claim.pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return "dead";
+  }
+  return "unknown";
+}
+
+export function runnerAlive(claim: SupervisorClaimRecord, reader: (pid: number) => string | undefined): boolean {
+  if (!claim.linuxStartToken) return identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, reader);
+  const verdict = verifyRunnerIdentity(claim);
+  return verdict === "verified" || verdict === "unknown";
 }
 
 /** True when the caller may send signals for this verdict. */

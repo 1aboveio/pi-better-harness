@@ -56,6 +56,24 @@ export function readAdmissionStartToken(pid) {
         return undefined;
     }
 }
+// WSL clock corrections can change `ps lstart` for a live process. Kernel ticks
+// stay fixed, and the boot ID disambiguates the same pid and ticks after reboot.
+let linuxBootId;
+export function readLinuxStartToken(pid) {
+    if (process.platform !== "linux")
+        return undefined;
+    const ticks = readAdmissionStartToken(pid);
+    if (!linuxBootId) {
+        try {
+            const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+            if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))
+                linuxBootId = id;
+        }
+        catch { /* Retry a denied or unavailable boot ID on the next observation. */ }
+    }
+    // A new claim with incomplete evidence must never look like a legacy ps claim.
+    return `${linuxBootId ?? "?"}:${ticks ?? "?"}`;
+}
 function remember(pid, token, now) {
     if (tokenMemo.size >= TOKEN_MEMO_MAX_ENTRIES) {
         // Drop expired entries first; only evict live ones if that was not enough.
@@ -105,9 +123,13 @@ export function readProcessStartTokenFresh(pid) {
 export function clearProcessIdentityMemo() {
     tokenMemo.clear();
 }
-const selfStartToken = readTokenUncached(process.pid);
+// Passive query workers import this module but never need their own identity.
+// Capture it once on first use, including an unavailable result.
+let selfStartToken;
 export function currentProcessStartToken() {
-    return selfStartToken;
+    if (selfStartToken === undefined)
+        selfStartToken = readTokenUncached(process.pid) ?? null;
+    return selfStartToken ?? undefined;
 }
 export function processIdentityAlive(pid, recordedStartToken, recordedAt) {
     if (!pid || pid <= 0)

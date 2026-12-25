@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 // Windows keeps native modules locked until the loading process exits. Run
 // the bundled installer with its own addon so npm can replace the package.
-function prepareWindows(packageDir, agentDir) {
+function prepareWindows(packageDir, agentDir, npmConfigCwd) {
   const binding = createRequire(import.meta.url).resolve("@koromix/koffi-win32-x64/win32_x64/koffi.node");
   const work = mkdtempSync(join(homedir(), ".pi-server-install-"));
   try {
@@ -19,7 +19,7 @@ function prepareWindows(packageDir, agentDir) {
     // can kill the caller before the installer releases its build lock.
     execFileSync(process.execPath, ["--input-type=module", "-e",
       'import { prepareInstalledRuntime } from "./install.mjs"; await prepareInstalledRuntime(...process.argv.slice(1));',
-      packageDir, agentDir], { cwd: work, windowsHide: true, stdio: "ignore" });
+      packageDir, agentDir, npmConfigCwd], { cwd: work, windowsHide: true, stdio: "ignore" });
   } finally {
     rmSync(work, { recursive: true, force: true, maxRetries: 5 });
   }
@@ -33,10 +33,11 @@ async function postinstall() {
   const script = fileURLToPath(import.meta.url);
   const packageDir = dirname(dirname(script));
   if (process.argv[2] === "--prepare") {
+    const npmConfigCwd = process.argv[3] ?? process.cwd();
     const agentDir = resolve(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"));
-    if (process.platform === "win32") return prepareWindows(packageDir, agentDir);
+    if (process.platform === "win32") return prepareWindows(packageDir, agentDir, npmConfigCwd);
     const { prepareInstalledRuntime } = await import("../dist/install.mjs");
-    await prepareInstalledRuntime(packageDir, agentDir);
+    await prepareInstalledRuntime(packageDir, agentDir, npmConfigCwd);
     return;
   }
   // Workspace installs build the archives later, in the repository postinstall.
@@ -46,7 +47,8 @@ async function postinstall() {
     if (["NODE_OPTIONS", "NODE_CHANNEL_FD", "PI_SERVER_INSTALLER_PRELOAD"].includes(name.toUpperCase())) delete env[name];
   }
   if (env.PI_CODING_AGENT_DIR) env.PI_CODING_AGENT_DIR = resolve(env.PI_CODING_AGENT_DIR);
-  const child = spawn(process.execPath, [script, "--prepare"], {
+  // Let npm expand variables and relative config paths in the original directory.
+  const child = spawn(process.execPath, [script, "--prepare", process.cwd()], {
     cwd: homedir(), env, detached: true, windowsHide: true, stdio: "ignore",
   });
   child.on("error", () => {});

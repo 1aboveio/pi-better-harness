@@ -1,6 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/supervisor/identity.ts. Do not edit directly.
 import { processExists } from "../process.domain.mjs";
-import { readProcessStartToken } from "../process-identity.domain.mjs";
+import { readLinuxStartToken, readProcessStartToken } from "../process-identity.domain.mjs";
 export function readStartToken(pid) {
     return readProcessStartToken(pid);
 }
@@ -30,6 +30,35 @@ export function identityAlive(pid, recordedStartToken, recordedAt, reader = read
             return false;
     }
     return true;
+}
+export function verifyRunnerIdentity(claim) {
+    if (!claim.linuxStartToken)
+        return verifyProcessIdentity(claim.pid, claim.pidStartTime);
+    const current = readLinuxStartToken(claim.pid);
+    if (current !== undefined) {
+        const [boot, ticks] = claim.linuxStartToken.split(":");
+        const [liveBoot, liveTicks] = current.split(":");
+        if (boot !== "?" && liveBoot !== "?" && boot !== liveBoot)
+            return "mismatched";
+        if (ticks !== "?" && liveTicks !== "?" && ticks !== liveTicks)
+            return "mismatched";
+        if (liveTicks !== "?")
+            return current === claim.linuxStartToken && boot !== "?" ? "verified" : "unknown";
+    }
+    try {
+        process.kill(claim.pid, 0);
+    }
+    catch (error) {
+        if (error.code === "ESRCH")
+            return "dead";
+    }
+    return "unknown";
+}
+export function runnerAlive(claim, reader) {
+    if (!claim.linuxStartToken)
+        return identityAlive(claim.pid, claim.pidStartTime, claim.claimedAt, reader);
+    const verdict = verifyRunnerIdentity(claim);
+    return verdict === "verified" || verdict === "unknown";
 }
 export function identityAllowsSignals(verdict) {
     return verdict === "verified";

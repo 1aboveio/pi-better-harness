@@ -16,7 +16,7 @@ import { createLocalSupervisor } from "./domain/background/supervisor/supervisor
 // @ts-expect-error Generated canonical durable task records.
 import { readLaunchRecord, readLostRecord, readStopRequest } from "./domain/background/supervisor/store.mjs";
 // @ts-expect-error Generated canonical process identity checks.
-import { processGroupExitVerified, verifyProcessIdentity } from "./domain/background/supervisor/identity.mjs";
+import { processGroupExitVerified, verifyProcessIdentity, verifyRunnerIdentity } from "./domain/background/supervisor/identity.mjs";
 // @ts-expect-error Generated canonical terminal evidence rules.
 import { supervisorTerminalPublication } from "./domain/background/terminal-publication.mjs";
 
@@ -183,7 +183,7 @@ export class RuntimeResultSupervision {
     if (!hasExactAuthority) return false;
     const inspection = createLocalSupervisor({ directory: entry.grant.directory }).snapshot(taskId);
     return inspection?.token === entry.grant.launchToken && !inspection.terminal
-      && verifyProcessIdentity(inspection.claim?.pid, inspection.claim?.pidStartTime) === "verified";
+      && !!inspection.claim && verifyRunnerIdentity(inspection.claim) === "verified";
   }
   reconcile(exactOperationId?: string) {
     if (this.closed) return;
@@ -303,7 +303,7 @@ export class RuntimeResultSupervision {
           uncertain("reconciling: exact runner evidence unavailable; no replacement command is permitted");
           continue;
         }
-        if (!inspection.terminal && (inspection.fenceBusy || !inspection.claim?.pidStartTime)) {
+        if (!inspection.terminal && (inspection.fenceBusy || !(inspection.claim?.linuxStartToken || inspection.claim?.pidStartTime))) {
           uncertain("reconciling: runner start identity or state fence is unverified; no takeover is permitted");
           continue;
         }
