@@ -10,6 +10,9 @@ import { check, type Question } from "./decision.ts";
 export const ENTRY = "harness-user-proxy";
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+const QUESTIONNAIRE_EXCERPT_LIMIT = 450;
+type QuestionnaireDetails = { userProxy?: unknown; cancelled?: boolean; answers?: unknown[]; globalNote?: unknown };
+
 export function sensitive(text: string) {
   return /(?:bearer\s+\S+|-----BEGIN .*PRIVATE KEY|(?:secret|password|token|api[_-]?key)\s*["']?\s*[:=]|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{10,}|:\/\/[^/\s]+:[^/\s]+@)/i.test(text);
 }
@@ -35,7 +38,8 @@ function startsSeparateTask(text: string) {
   const instruction = text.normalize("NFKC").trimStart();
   // Never treat a quoted example or a delegation of one subdecision as a reset.
   if (/["“”`]|^>/.test(instruction)) return false;
-  return /(?:^|[.!?。！？]\s*)(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)\b|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(instruction);
+  // A task heading or purpose clause can end the introduction. A noun phrase such as "new task count" cannot.
+  return /(?:^|[.!?。！？]\s*)(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?=[ \t]*(?:[:\r\n]|[.!?。！？](?:\s|$)|$)|[ \t]+(?:is[ \t]+)?to\b)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(instruction);
 }
 
 function instructions(branch: SessionEntry[]) {
@@ -61,7 +65,7 @@ function instructions(branch: SessionEntry[]) {
     const entry = branch[i];
     check((entry.type as string) !== "context_edit", "Edited task context");
     if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask_user_question") {
-      const details = entry.message.details as { userProxy?: unknown; answers?: unknown; globalNote?: string } | undefined;
+      const details = entry.message.details as QuestionnaireDetails | undefined;
       if (details && !details.userProxy) respectReservation(JSON.stringify([details.answers, details.globalNote]));
     }
     if (entry.type !== "message" || entry.message.role !== "user") continue;
@@ -112,9 +116,18 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
     if (entry.type === "message" && entry.message.role === "toolResult") {
       const result = entry.message;
       if (result.toolName === "ask_user_question") {
-        const details = result.details as { userProxy?: unknown; cancelled?: boolean; answers?: unknown[] } | undefined;
+        const details = result.details as QuestionnaireDetails | undefined;
         if (!result.isError && details && !details.cancelled && details.answers) {
-          recent.push(`${entry.id} ${details.userProxy ? "Proxy advice (not user intent)" : "Prior questionnaire"}: ${JSON.stringify(details.answers).slice(0, 450)}`);
+          const source = details.userProxy ? "Proxy advice (not user intent)" : "Prior questionnaire (user reply)";
+          const answers = JSON.stringify(details.answers).slice(0, QUESTIONNAIRE_EXCERPT_LIMIT);
+          let correction = "";
+          if (!details.userProxy && typeof details.globalNote === "string" && details.globalNote.trim()) {
+            check(!sensitive(details.globalNote), "Sensitive context");
+            const note = JSON.stringify(details.globalNote);
+            check(note.length <= QUESTIONNAIRE_EXCERPT_LIMIT, "Questionnaire note exceeds decision budget");
+            correction = ` | User note: ${note}`;
+          }
+          recent.push(`${entry.id} ${source}: ${answers}${correction}`);
         }
       } else recent.push(`${entry.id} ${result.toolName} ${result.isError ? "error" : "completed"}`);
     }

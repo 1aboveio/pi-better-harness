@@ -71,6 +71,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
     modelsPath: join(agentDir, "models.json"), modelsStorePath: join(agentDir, "models-store.json") });
   const requests = [];
+  let currentQuestion;
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   modelRuntime.registerProvider("user-proxy-native", {
     api: "openai-completions", apiKey: "test", baseUrl: "https://offline.invalid",
@@ -78,12 +79,13 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
     streamSimple(model, context) {
       const stream = createAssistantMessageEventStream();
       const first = requests.length === 0;
+      const { id, questions } = currentQuestion;
       requests.push(structuredClone(context.messages));
-      const result = context.messages.findLast(message => message.role === "toolResult" && message.toolCallId === questionCallId);
+      const result = context.messages.findLast(message => message.role === "toolResult" && message.toolCallId === id);
       const stopReason = first ? "toolUse" : "stop";
       const message = { role: "assistant", api: model.api, provider: model.provider, model: model.id, stopReason,
         timestamp: Date.now(), usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
-        content: first ? [{ type: "toolCall", id: questionCallId, name: toolName, arguments: { questions } }]
+        content: first ? [{ type: "toolCall", id, name: toolName, arguments: { questions } }]
           : [{ type: "text", text: `Owner continued with ${result ? textOf(result.content) : "no answer"}` }] };
       stream.push({ type: "start", partial: message });
       stream.push({ type: "done", reason: stopReason, message });
@@ -92,9 +94,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
     },
   });
 
-  const prompt = Promise.withResolvers();
-  const blocked = Promise.withResolvers();
-  const mounted = Promise.withResolvers();
+  let prompt, blocked, mounted, auditAppended;
   const lifecycle = [];
   const receipts = [];
   const results = [];
@@ -151,7 +151,6 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   if (activeGoal) assert.equal(goal()?.status, "active");
   else assert.equal(goal(), null);
 
-  const auditAppended = Promise.withResolvers();
   const auditRows = [];
   const unsubscribe = session.subscribe(event => {
     if (event.type === "entry_appended" && event.entry.customType === auditEntryType) {
@@ -161,8 +160,16 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   });
   t.after(unsubscribe);
 
-  function start() {
-    running = session.prompt(instruction);
+  const instructions = [...prior];
+  function start({ text = instruction, ask = questions, id = questionCallId } = {}) {
+    currentQuestion = { id, questions: ask };
+    prompt = Promise.withResolvers();
+    blocked = Promise.withResolvers();
+    mounted = Promise.withResolvers();
+    auditAppended = Promise.withResolvers();
+    for (const events of [requests, lifecycle, receipts, results, auditRows]) events.length = 0;
+    instructions.push(text);
+    running = session.prompt(text);
     // Several assertions can run before finish() observes the original rejection.
     void running.catch(() => {});
   }
@@ -183,15 +190,14 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
 
   async function pending() {
     const questionPrompt = await duringQuestion(prompt.promise, "rpiv prompt");
-    assert.equal(questionPrompt.toolCallId, questionCallId);
-    assert.deepEqual(await duringQuestion(blocked.promise, "rpiv blocked event"), { active: true, toolCallId: questionCallId });
+    assert.equal(questionPrompt.toolCallId, currentQuestion.id);
+    assert.deepEqual(await duringQuestion(blocked.promise, "rpiv blocked event"), { active: true, toolCallId: currentQuestion.id });
     return questionPrompt;
   }
 
-  async function manualAnswer() {
+  async function manualAnswer(keys = ["\x1b[B", "\r"]) {
     const dialog = await duringQuestion(mounted.promise, "rpiv dialog mount");
-    dialog.handleInput("\x1b[B"); // Down to the second option.
-    dialog.handleInput("\r");
+    for (const key of keys) dialog.handleInput(key);
   }
 
   function assertPending(extraEvents = []) {
@@ -199,21 +205,22 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
     assert.equal(requests.length, 1, "the owner has made no additional model request");
     assert.deepEqual(results, [], "no question result reached the owner");
     assert.deepEqual(receipts, [], "no event-bus answer was attempted");
-    assert.deepEqual(lifecycle, [["prompt", questionCallId], ["blocked", questionCallId], ...extraEvents]);
+    assert.deepEqual(lifecycle, [["prompt", currentQuestion.id], ["blocked", currentQuestion.id], ...extraEvents]);
   }
 
   async function finish(expected, extraEvents = []) {
+    const { id } = currentQuestion;
     await running;
     assert.deepEqual(errors, []);
-    assert.deepEqual(lifecycle, [["prompt", questionCallId], ["blocked", questionCallId], ...extraEvents, ["unblocked", questionCallId]]);
+    assert.deepEqual(lifecycle, [["prompt", id], ["blocked", id], ...extraEvents, ["unblocked", id]]);
     assert.equal(results.length, 1);
-    assert.equal(results[0].toolCallId, questionCallId);
+    assert.equal(results[0].toolCallId, id);
     assert.equal(results[0].isError, false);
     assert.equal(results[0].details.cancelled, false);
     assert.deepEqual(results[0].details.answers.map(({ questionIndex, kind, answer, selected }) =>
       ({ questionIndex, kind, answer, ...(selected && { selected }) })), expected);
     assert.equal(requests.length, 2);
-    const delivered = requests[1].find(message => message.role === "toolResult" && message.toolCallId === questionCallId);
+    const delivered = requests[1].find(message => message.role === "toolResult" && message.toolCallId === id);
     assert.ok(delivered, "the same owner receives the tool result on its next model request");
     for (const { answer, selected } of expected) {
       for (const choice of [...(selected ?? []), ...(answer ? [answer] : [])]) {
@@ -222,8 +229,8 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
     }
     const entries = SessionManager.open(manager.getSessionFile()).getBranch();
     const messages = entries.filter(entry => entry.type === "message").map(entry => entry.message);
-    assert.deepEqual(messages.filter(message => message.role === "user").map(({ content }) => textOf(content)), [...prior, instruction]);
-    assert.equal(messages.filter(message => message.role === "toolResult" && message.toolCallId === questionCallId).length, 1);
+    assert.deepEqual(messages.filter(message => message.role === "user").map(({ content }) => textOf(content)), instructions);
+    assert.equal(messages.filter(message => message.role === "toolResult" && message.toolCallId === id).length, 1);
     assert.ok(messages.some(message => message.role === "assistant" && message.model === "owner" && message.stopReason === "stop" &&
       textOf(message.content) === `Owner continued with ${textOf(delivered.content)}`));
     if (activeGoal) {

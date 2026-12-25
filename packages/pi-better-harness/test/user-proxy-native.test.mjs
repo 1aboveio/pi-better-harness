@@ -66,6 +66,7 @@ const reservation = "Ask me before choosing the pagination strategy.";
 for (const [name, prior, instruction] of [
   ["long request", [], `${reservation} ${"Implement local report pagination. ".repeat(64)}`],
   ["clarification", [`${intent} ${reservation}`], "Also keep the existing report response shape while adding that pagination."],
+  ["sidebar clarification with 'New task count'", ["Build a report. Ask me before choosing pagination."], "Add a sidebar. New task count belongs in the sidebar."],
   ["intermediate correction", [intent, reservation], "Keep the same format."],
   ["narrow delegation", [`New task: ${intent} ${reservation}`], "I delegate the report column order to Auto Mode."],
   ["quoted example", [`New task: ${intent} ${reservation}`], 'Document the example "I delegate sorting to Auto Mode".'],
@@ -176,6 +177,82 @@ function assertAutomatic(owner, finished, expected) {
   assert.equal(finished.delivered.details.userProxy?.source, "User Proxy");
   assert.equal(finished.delivered.details.userProxy?.requestId, receipt.requestId);
 }
+
+for (const [name, mode, separateTask, oversized] of [
+  ["Auto receives a user's CSV global note on the next native question", "auto", false, false],
+  ["Shadow receives a user's CSV global note on the next native question", "shadow", false, false],
+  ["a separate task excludes the previous questionnaire and its global note", "shadow", true, false],
+  ["a global note too large to include intact leaves the next question manual", "auto", false, true],
+]) test(name, { timeout }, async t => {
+  const format = { header: "Export", question: "Which report export format?", options: [
+    { label: "JSON", description: "Structured export" }, { label: "CSV", description: "Tabular export" },
+  ] };
+  const dates = { header: "Dates", question: "Which format should the date columns use?", options: [
+    { label: "Local dates (Recommended)", description: "Use the machine's time zone" },
+    { label: "ISO 8601 UTC", description: "Use UTC for every timestamp" },
+  ] };
+  const instruction = "Implement the report export and its date columns.";
+  const utcNote = "Use UTC for subsequent date columns.";
+  const note = oversized ? `${utcNote} ${"Keep the selected export format. ".repeat(16).trim()}` : utcNote;
+  const owner = await proxySession(t, { mode: "off", questions: [dates], instruction });
+  owner.start({ id: "export-question", ask: [format, { ...format, header: "Preview", question: "Which preview format?" }] });
+  await owner.pending();
+  await owner.manualAnswer(["\x1b[B", "\r", "\r", "n", ...note, "\r", "\r"]);
+  const manual = await owner.finish([
+    { questionIndex: 0, kind: "option", answer: "CSV" }, { questionIndex: 1, kind: "option", answer: "JSON" },
+  ]);
+  assert.equal(manual.result.details.globalNote, note);
+  assert.equal(manual.result.details.userProxy, undefined);
+
+  setAutoMode(owner.ctx, mode);
+  owner.start({ text: separateTask ? "Start a new task to format the archived report's date columns." : "Continue with the date columns." });
+  await owner.pending();
+  const utcAnswer = [{ questionIndex: 0, kind: "option", answer: "ISO 8601 UTC" }];
+  if (oversized) {
+    const review = await owner.waitForAudit();
+    assert.equal(review.receipt, "manual");
+    assert.match(review.reason, /note exceeds decision budget/);
+    assert.deepEqual(owner.prompts, []);
+    owner.assertPending();
+    await owner.manualAnswer();
+    await owner.finish(utcAnswer);
+    return;
+  }
+  const { prompt } = await owner.waitForDecision();
+  const { evidence } = JSON.parse(prompt.split("\n").at(-1));
+  const priorEntry = manual.entries.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "export-question");
+  const history = evidence.execution?.split("\n").find(line => line.startsWith(`${priorEntry.id} `));
+  if (separateTask) {
+    assert.equal(history, undefined);
+    assert.ok(!JSON.stringify(evidence).includes(note));
+  } else {
+    assert.match(history, /Prior questionnaire.*\bCSV\b/);
+    assert.ok(history.includes(note), "the prior questionnaire evidence includes the genuine user's UTC correction");
+  }
+  const utc = { ...decision("select_alternative", "Honor the user's UTC correction.", [select(0, 1)]), evidence: ["execution"] };
+  owner.resolve(separateTask ? recommendation : utc);
+  if (mode === "shadow") {
+    assert.equal((await owner.waitForAudit()).receipt, "shadow");
+    owner.assertPending();
+    await owner.manualAnswer();
+    assert.equal((await owner.finish(utcAnswer)).result.details.userProxy, undefined);
+    return;
+  }
+  const finished = await owner.finish(utcAnswer);
+  assertAutomatic(owner, finished, utc);
+
+  setAutoMode(owner.ctx, "shadow");
+  owner.start({ id: "follow-up-date-question", text: "Check the format for the exported totals row too." });
+  await owner.pending();
+  assert.equal((await owner.waitForAudit()).receipt, "shadow");
+  const priorProxy = finished.entries.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === questionCallId);
+  const nextEvidence = JSON.parse(owner.prompts.at(-1).split("\n").at(-1)).evidence;
+  const advice = nextEvidence.execution.split("\n").find(line => line.startsWith(`${priorProxy.id} `));
+  assert.match(advice, /Proxy advice.*ISO 8601 UTC/);
+  owner.assertPending();
+  await owner.manualAnswer();
+  await owner.finish(utcAnswer);
+});
 
 for (const activeGoal of [false, true]) {
   const sessionType = activeGoal ? "Goal" : "instruction-only";
