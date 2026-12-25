@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
+import { Input, isKeyRelease, matchesKey, parseKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager } from "@earendil-works/pi-tui";
 import type { Interaction } from "./interaction.ts";
 import { plain, type Row } from "./view.ts";
 
@@ -8,9 +8,35 @@ type Area = "search" | "rows" | "sort" | "details" | "fields" | "submit";
 const areas: Area[] = ["search", "rows", "sort", "details", "fields", "submit"];
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const wrapIndex = (index: number, length: number) => ((index % length) + length) % length;
+const REPEAT_QUIET_MS = 500;
+
+export function guardRepeatedConfirmation(ui: Pick<ExtensionContext["ui"], "onTerminalInput">,
+  keys: KeybindingsManager, confirmation: string) {
+  const key = parseKey(confirmation);
+  if (!key || !keys.matches(confirmation, "tui.input.submit")) return;
+
+  let deadline = performance.now() + REPEAT_QUIET_MS;
+  const unsubscribe = ui.onTerminalInput(data => {
+    if (isKeyRelease(data)) return;
+    const now = performance.now();
+    if (now < deadline && parseKey(data) === key) {
+      deadline = now + REPEAT_QUIET_MS;
+      timer.refresh();
+      return { consume: true };
+    }
+    // Any new input intent ends the guard and goes through Pi's normal dispatch.
+    clear();
+  });
+  const timer = setTimeout(clear, REPEAT_QUIET_MS).unref();
+  function clear() {
+    clearTimeout(timer);
+    unsubscribe();
+  }
+  return clear;
+}
 
 export function terminalView(interaction: Interaction, theme: Theme, keys: KeybindingsManager,
-  redraw: () => void, height: () => number) {
+  redraw: () => void, height: () => number, onConfirm?: (data: string) => void) {
   const { view, state } = interaction;
   const input = new Input();
   const searchIndex = view.rows.map(row => ({ row, search: row.cells.join("\n").normalize("NFKC").toLowerCase() }));
@@ -64,9 +90,9 @@ export function terminalView(interaction: Interaction, theme: Theme, keys: Keybi
     if (!visiblePositions.has(selected)) return "Selection hidden. Clear or change search to submit.";
   }
 
-  function activate(confirm: boolean, row?: Row) {
+  function activate(row: Row | undefined, confirmation?: string) {
     switch (area) {
-      case "search": if (confirm) focusArea("rows"); break;
+      case "search": if (confirmation !== undefined) focusArea("rows"); break;
       case "rows": selectRow(row); break;
       case "sort": {
         const descending = state.sort?.column === column && !state.sort.descending;
@@ -88,11 +114,12 @@ export function terminalView(interaction: Interaction, theme: Theme, keys: Keybi
         break;
       }
       case "submit": {
-        if (!confirm) break;
+        if (confirmation === undefined) break;
         error = blocked() ?? "";
         if (!error) {
           const result = interaction.submit(state.selected, state.fields);
-          if (!result.ok) error = result.reason;
+          if (result.ok) onConfirm?.(confirmation);
+          else error = result.reason;
         }
         break;
       }
@@ -135,7 +162,7 @@ export function terminalView(interaction: Interaction, theme: Theme, keys: Keybi
       } else if (area === "search" && (matchesKey(data, "down") || matchesKey(data, "up"))) {
         focusArea("rows");
       } else if (is("tui.select.confirm")) {
-        activate(true, row);
+        activate(row, data);
       } else if (area === "search") {
         if (matchesKey(data, "ctrl+u")) input.setValue("");
         else input.handleInput(data);
@@ -149,7 +176,7 @@ export function terminalView(interaction: Interaction, theme: Theme, keys: Keybi
       } else if (is("tui.select.pageUp") || is("tui.select.pageDown")) {
         move((is("tui.select.pageUp") ? -1 : 1) * Math.max(1, window?.count ?? 1));
       } else if (matchesKey(data, "space")) {
-        activate(false, row);
+        activate(row);
       }
       if (!interaction.closed) redraw();
     },

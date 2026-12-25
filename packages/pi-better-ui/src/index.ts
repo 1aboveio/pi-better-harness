@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Interaction, VERSION, type Availability, type PiUiHandle } from "./interaction.ts";
-import { terminalView } from "./terminal.ts";
+import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
 import { bindResultSchema, bindSchema, copyResult, project, record, renderSchema, summary, type Completion } from "./view.ts";
 
 type Source = { name: string; path: string; parameters: unknown };
@@ -27,6 +27,7 @@ export default function (pi: ExtensionAPI) {
   let failure: { ref: string; reason: string } | undefined;
   let interaction: Interaction | undefined;
   let draw: (() => void) | undefined;
+  let clearConfirmationGuard: (() => void) | undefined;
   let registered = false;
   const parents = new Map<string, { children: Set<string>; bound: boolean }>();
   const binds = new Map<string, string>();
@@ -60,6 +61,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   function clear() {
+    clearConfirmationGuard?.();
+    clearConfirmationGuard = undefined;
     invalidate();
     parents.clear();
     binds.clear();
@@ -216,11 +219,15 @@ export default function (pi: ExtensionAPI) {
       let active: Interaction | undefined;
       const cancel = () => active?.cancel();
       try {
+        clearConfirmationGuard?.();
+        clearConfirmationGuard = undefined;
         const completion = await ctx.ui.custom<Completion>((tui, theme, keys, done) => {
           // Pi dispatches all keys in one terminal read synchronously. Keep that read in the
           // closed view so a second Enter cannot reach the restored editor.
           active = new Interaction(view, authorized, completion => queueMicrotask(() => done(completion)), notify);
-          const component = terminalView(active, theme, keys, () => tui.requestRender(), () => tui.terminal.rows);
+          const component = terminalView(active, theme, keys, () => tui.requestRender(), () => tui.terminal.rows, confirmation => {
+            clearConfirmationGuard = guardRepeatedConfirmation(ctx.ui, keys, confirmation);
+          });
           draw = () => tui.requestRender();
           interaction = active;
           signal?.addEventListener("abort", cancel, { once: true });

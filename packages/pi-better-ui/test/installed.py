@@ -20,7 +20,7 @@ import time
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
-CASES = ["reuse", "reuse-single", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
+CASES = ["reuse", "reuse-single", "reuse-split", "reuse-quiet", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc"]
 
 
@@ -31,7 +31,7 @@ def invoke(command, root, env):
     return result.stdout
 
 
-def terminal(command, root, env, steps, width):
+def terminal(command, root, env, steps, width, *, split_submit=False, quiet_submit=False):
     fd, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
     proc = subprocess.Popen(command, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
@@ -53,6 +53,13 @@ def terminal(command, root, env, steps, width):
             if steps and steps[0][0].encode() in data[start:]:
                 match, keys = steps.pop(0)
                 start = data.index(match.encode(), start) + len(match.encode())
+                if quiet_submit and match == "READY_1":
+                    time.sleep(0.65)
+                if split_submit and keys == "\t\r\r":
+                    os.write(fd, b"\t\r")
+                    time.sleep(0.005)
+                    os.write(fd, b"\r")
+                    continue
                 os.write(fd, keys.encode())
         if proc.poll() is None and time.monotonic() < deadline:
             proc.wait(timeout=2)
@@ -91,7 +98,7 @@ def trace(root):
 
 def run(case, root, packaged, pi):
     label = case
-    if case == "reuse-single":
+    if case in ("reuse-single", "reuse-split", "reuse-quiet"):
         case = "reuse"
     env, base = prepare(root, packaged, pi, case)
     if case == "live":
@@ -101,12 +108,12 @@ def run(case, root, packaged, pi):
     # Wait for each focus transition on the actual terminal before sending another key.
     redraws = [("> Use selection", "\x1b[Z"), ("> Fields: [x] net", "\t")] * REDRAW_PAIRS
     redraws[-1] = ("> Fields: [x] net", "\t\r\r")
-    if label == "reuse-single":
+    if label in ("reuse-single", "reuse-quiet"):
         prompt_marker, _ = redraws[-1]
         redraws[-1] = (prompt_marker, "\t\r")
     steps = {
         "reuse": [("Search (17/17)", MARKER), ("Search (1/17)", "\t "), ("Selected: d8", "\t\t\r\t "),
-                  ("[x] net", "\t"), *redraws, ("READY_1", "\x15Where do I find fees?\r"),
+                  ("[x] net", "\t"), *redraws, ("READY_1", "\r" if label == "reuse-quiet" else "\x15Where do I find fees?\r"),
                   ("Search (2/2)", "\x1b"), ("READY_2", "Continue with my selection\r")],
         "cancel": [("Search (17/17)", "\x1b")],
         "branch": [("Search (17/17)", "\x1b"), ("READY_1", "/redirect-fixture\r"),
@@ -140,7 +147,8 @@ def run(case, root, packaged, pi):
                 child.terminate()
                 child.wait(timeout=4)
     else:
-        output = terminal(base + [prompt], root, env, steps, 48 if case == "issues" else 120)
+        output = terminal(base + [prompt], root, env, steps, 48 if case == "issues" else 120,
+                          split_submit=label == "reuse-split", quiet_submit=label == "reuse-quiet")
     (root / "output.ansi").write_bytes(output)
     entries = trace(root)
     by = lambda kind: [entry for entry in entries if entry["kind"] == kind]
@@ -161,7 +169,8 @@ def run(case, root, packaged, pi):
         assert (selection["ids"], selection["fields"]) == (["d8"], ["net"])
         assert by("turn")[0]["draft"] == "DRAFT_IN_PROGRESS"
         assert b"DRAFT_IN_PROGRESS" in output[output.rindex(b"> Fields: [x] net"):]
-        assert "DRAFT_IN_PROGRESS" not in history
+        if label != "reuse-quiet":
+            assert "DRAFT_IN_PROGRESS" not in history
         assert output.count(b"> Use selection") >= REDRAW_PAIRS and output.count(b"> Fields: [x] net") >= REDRAW_PAIRS
         print(f"{label}: {len(redraws)} acknowledged PTY redraws before submit, one source read and two model requests", flush=True)
         assert json.loads(renders[1]["text"]) == {"cancelled": True}
@@ -169,8 +178,9 @@ def run(case, root, packaged, pi):
         assert [line["actions"] for line in by("request")] == [0, 0, 1, 1]
         user_messages = [entry["message"] for entry in map(json.loads, history.splitlines())
                          if entry.get("message", {}).get("role") == "user"]
+        next_question = "DRAFT_IN_PROGRESS" if label == "reuse-quiet" else "Where do I find fees?"
         assert ["".join(block["text"] for block in message["content"]) for message in user_messages[1:]] == [
-            "Where do I find fees?", "Continue with my selection"]
+            next_question, "Continue with my selection"]
         invoke(base + ["--session", str(sessions[0]), "-p", "Open again"], root, {**env, "UI_TEST_CASE": "resume"})
         extra = trace(root)[len(entries):]
         assert len([event for event in extra if event["kind"] == "mcp"]) == 0
