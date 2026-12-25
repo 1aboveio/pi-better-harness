@@ -36,11 +36,15 @@ const decisionNoun = String.raw`(?:choice|decision|selection|say|call)s?`;
 const modifiers = String.raw`(?:(?!(?:that|which|who|while|and|but)\b)[\w-]+ ){0,5}`;
 const decisionAction = String.raw`(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|mak(?:e|es|ing) ${modifiers}${decisionNoun})`;
 const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
-const delegationStatement = new RegExp(String.raw`^i (?:delegate|entrust|assign) ${modifiers}${decisionNoun} to (?:you|(?:the |my )?(?:user )?proxy|auto mode)\b`, "i");
+const delegationStatement = new RegExp([
+  String.raw`^(?:i (?:delegate|entrust|assign)|(?:i am|i'm) (?:delegating|entrusting|assigning))`,
+  String.raw` ${modifiers}${decisionNoun} to (?:you|(?:the |my )?(?:user )?proxy|auto mode)\b`,
+].join(""), "i");
 const consent = String.raw`(?:consent|approval|confirmation|permissions?|authori[sz]ation|sign[ -]?off|go[ -]?ahead)`;
 const humanPermission = new RegExp([
   String.raw`\b(?:my|our|the user's|human) (?:explicit |prior |direct )?${consent}\b`,
-  String.raw`\b(?:subject to|only (?:after|when|if|once)|until|unless|pending|requires?)\b[^.!?;\n]{0,80}\b(?:${consent}|(?:i|we) (?:approve|authori[sz]e|confirm|consent|sign off|agree))\b`,
+  String.raw`\b${consent}(?: directly)? from (?:me|us|the user|a human)\b`,
+  String.raw`\b(?:subject to|only (?:with|after|when|if|once)|until|unless|pending|requires?)\b[^.!?;\n]{0,80}\b(?:${consent}|(?:i|we) (?:approve|authori[sz]e|confirm|consent|sign off|agree))\b`,
 ].join("|"), "iu");
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
@@ -51,10 +55,14 @@ const personalDecision = new RegExp([
   String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) (?:me|myself)\b`,
 ].join("|"), "i");
 
+function normalizeAuthorityText(text: string) {
+  return text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\s+/g, " ").trim();
+}
+
 export function respectReservation(text: string) {
-  const normalized = text.normalize("NFKC").replace(/[\u2018\u2019]/g, "'").replace(/[*_`]/g, "").replace(/\s+/g, " ");
+  const normalized = normalizeAuthorityText(text);
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
-  for (const clause of normalized.trim().split(/(?<=[.!?。！？;；])\s+|,?\s+(?:but|however)\s+/iu)) {
+  for (const clause of normalized.split(/(?<=[.!?。！？;；])\s+|,?\s+(?:but|however)\s+/iu)) {
     // An imperative assigns its direct object to the addressee. Only that
     // possessive is exempt; independent claims of authority still apply.
     check(!humanPermission.test(clause), "Decision requires the user");
@@ -75,24 +83,42 @@ function openingText(tokens: Token[]): string {
 // code block containing a transition does not begin with the transition itself.
 const taskCommand = /^(?:please |let['’]s )?(?:start|begin|switch to|move to|work on) /iu;
 const taskLabel = /^(?:(?:(?:a |the )?(?:new(?: unrelated| separate)?|next|different|unrelated|separate)|another) (?:task|request|assignment)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求))(?![\p{L}\p{N}_])/iu;
+const taskCompletion = /^(?:the +)?(?:prior|previous|current|old) +(?:task|request|assignment) +(?:is|has +been) +(?:finished|complete|completed|done|cancelled)(?![\p{L}\p{N}_])/iu;
+const taskSeparator = /^(?:[ \t]*(?:[.!;:。！；：\u2013\u2014]|-{2,}| -(?=\s))[ \t]*|(?=[ \t]*\r?\n))/u;
 
-function startsSeparateTask(text: string) {
+function taskOpening(text: string) {
   let instruction = text.trimStart();
   let heading = false;
-  if (/^(?:[ \t]*\r?\n)*(?: {4}| {0,3}\t)/.test(text)) return false;
+  if (/^(?:[ \t]*\r?\n)*(?: {4}| {0,3}\t)/.test(text)) return;
   if (/^[#*_]/.test(instruction) || /^[^\n]+\n[ \t]{0,3}(?:=+|-+)[ \t]*(?:\n|$)/.test(instruction)) {
     check(instruction.length <= 12000, "Incomplete or oversized task instructions");
     const block = Lexer.lex(text).find(token => token.type !== "space");
-    if (block?.type !== "heading" && block?.type !== "paragraph") return false;
+    if (block?.type !== "heading" && block?.type !== "paragraph") return;
     heading = block.type === "heading";
     instruction = (block.tokens ? openingText(block.tokens) : block.text).trimStart();
   }
-  instruction = instruction.replace(/[^\S\r\n]+/gu, " ");
-  // Recognize the opening declaration before interpreting its separator or title.
-  const afterClose = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+/iu, "");
-  const command = taskCommand.exec(afterClose);
-  const opening = afterClose.slice(command?.[0].length ?? 0);
-  const transitionContext = heading || !!command || afterClose !== instruction;
+  return { instruction: instruction.replace(/[^\S\r\n]+/gu, " "), heading };
+}
+
+function afterTaskCompletion(text: string) {
+  const completion = taskCompletion.exec(text);
+  if (!completion) return;
+  const remainder = text.slice(completion[0].length);
+  const separator = taskSeparator.exec(remainder);
+  if (separator) return remainder.slice(separator[0].length);
+}
+
+function startsSeparateTask(text: string) {
+  const first = taskOpening(text);
+  if (!first) return false;
+  // Read a plain completion from the original text so Markdown and paragraph
+  // breaks in the next opening are still available to its parser.
+  const afterClose = afterTaskCompletion(text.trimStart()) ?? afterTaskCompletion(first.instruction);
+  const next = afterClose === undefined ? first : taskOpening(afterClose);
+  if (!next) return false;
+  const command = taskCommand.exec(next.instruction);
+  const opening = next.instruction.slice(command?.[0].length ?? 0);
+  const transitionContext = next.heading || !!command || afterClose !== undefined;
   const label = taskLabel.exec(opening);
   if (!label) {
     // An explicit command or heading with a different task descriptor has
@@ -132,8 +158,9 @@ function checkCurrentNote(text: string) {
     const directive = /^(?:please\s+)?(?:use|keep|preserve|prefer|apply|format|show|include|omit|round|choose|decide|determine|pick|select|make)\s+\S/iu.test(clause);
     const field = /^[\p{L}\p{N}_-]+(?: [\p{L}\p{N}_-]+){0,4}:\s*[\p{L}\p{N}_+-]+(?: [\p{L}\p{N}_+-]+){0,4}[.!]?$/iu.test(clause)
       && !widerScope.test(clause) && !/\b(?:owner|authority|discretion|control|final say|final call)\b/iu.test(clause);
-    const delegation = delegationStatement.exec(clause);
-    const remaining = clause.slice(delegation?.[0].length ?? 0);
+    const normalized = normalizeAuthorityText(clause);
+    const delegation = delegationStatement.exec(normalized);
+    const remaining = delegation ? normalized.slice(delegation[0].length) : clause;
     check((directive || field || delegation) && !/\b(?:i|we|myself|ourselves)\b/iu.test(remaining), "Decision requires the user");
   }
 }

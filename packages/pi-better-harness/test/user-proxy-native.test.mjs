@@ -308,6 +308,9 @@ for (const [name, mode, historyChange] of [
   ["an imperative task switch with a separator excludes previous questionnaire history", "shadow", "imperative switch"],
   ["an imperative switch to another task excludes previous questionnaire history", "shadow", "another switch"],
   ["a close then another task label excludes previous questionnaire history", "shadow", "close then label"],
+  ["a semicolon after task completion excludes previous questionnaire history", "shadow", "semicolon close"],
+  ["a dash after task completion excludes previous questionnaire history", "auto", "dash close"],
+  ["a new paragraph after task completion excludes previous questionnaire history", "shadow", "paragraph close"],
   ["a formatted completion then task label excludes previous questionnaire history", "auto", "formatted close then label"],
   ["an explicit next task excludes previous questionnaire history", "auto", "next switch"],
   ["an explicit different task excludes previous questionnaire history", "shadow", "different switch"],
@@ -319,6 +322,7 @@ for (const [name, mode, historyChange] of [
   ["an ambiguous task heading leaves questionnaire history and the decision manual", "shadow", "ambiguous switch"],
   ["a Markdown task switch with an unresolved prior outcome stays manual", "auto", "stale outcome"],
   ["a quoted example of a task switch keeps applicable questionnaire history", "shadow", "quoted switch"],
+  ["a quoted task label after task completion keeps applicable questionnaire history", "shadow", "quoted after close"],
   ["a fenced example of a Markdown task label keeps applicable questionnaire history", "shadow", "fenced switch"],
   ["an earlier questionnaire note can reserve a decision across a switch", "auto", "standing note"],
   ["a sole decision maker named in an earlier global note keeps the new task manual", "auto", "sole owner note"],
@@ -333,7 +337,15 @@ for (const [name, mode, historyChange] of [
   ["a current per-answer note preserves the user's final say", "auto", "answer final say"],
   ["a global note cannot delegate a choice subject to user permission", "auto", "permission note"],
   ["a per-answer note cannot make a field constraint with user permission automatic", "auto", "permission answer note"],
+  ["a global note requiring permission from the user stays manual", "auto", "permission source"],
+  ["a per-answer note requiring sign-off from the user stays manual", "auto", "sign-off source"],
+  ["a per-answer note making consent a prerequisite stays manual", "auto", "consent prerequisite"],
+  ["a per-answer note using permission as a field name can still reach the owner", "auto", "permission field"],
   ["an explicit first-person delegation in a note reaches the owner", "auto", "direct delegation"],
+  ["an ongoing first-person delegation in a note reaches the owner", "auto", "ongoing delegation"],
+  ["a contracted progressive delegation in a note reaches the owner", "auto", "contracted delegation"],
+  ["a delegation declaration cannot override consent in the same clause", "auto", "reserved progressive delegation"],
+  ["a negative first-person declaration leaves the question manual", "auto", "negative delegation"],
   ["entrusting the choice in a note reaches the owner", "auto", "entrusted choice"],
   ["assigning my decision to Auto Mode reaches the owner", "auto", "assigned choice"],
   ["a first-person delegation with a consent condition stays manual", "auto", "conditional delegation"],
@@ -367,7 +379,12 @@ for (const [name, mode, historyChange] of [
     "possessive note": "The date format is my decision.",
     "final say": "I have the final say on the date format.",
     "permission note": "Keep every date format choice subject to my permission.",
+    "permission source": "Use UTC only with permission from me.",
     "direct delegation": "I delegate the date format decision to you.",
+    "ongoing delegation": "I am delegating the date format decision to you.",
+    "contracted delegation": "I’m entrusting my date format choice to the proxy.",
+    "reserved progressive delegation": "I am delegating the date format decision to you subject to approval from me.",
+    "negative delegation": "I am not delegating the date format decision to you.",
     "entrusted choice": "I entrust the date format choice to the proxy.",
     "assigned choice": "I assign my date format decision to Auto Mode.",
     "conditional delegation": "I delegate the date format decision to you only after I sign off.",
@@ -381,6 +398,9 @@ for (const [name, mode, historyChange] of [
     "possessive answer note": "The date format is my decision.",
     "answer final say": "I have the final say on the date format.",
     "permission answer note": "Use UTC only after getting my permission.",
+    "sign-off source": "Apply UTC with sign-off from the user.",
+    "consent prerequisite": "Apply UTC only with prior consent.",
+    "permission field": "Include the permission column in the report.",
   }[historyChange];
   const questionNote = answerNote ? ["n", ...answerNote, "\r"] : [];
   const owner = await proxySession(t, { mode: "off", questions: [dates], instruction });
@@ -419,6 +439,9 @@ for (const [name, mode, historyChange] of [
     "imperative switch": "Please start a new task -- format the `archived_report` date columns.",
     "another switch": "Please start another task -- format the `archived_report` date columns.",
     "close then label": "The previous task is complete. Another task: format the `archived_report` date columns.",
+    "semicolon close": "The previous task is complete; another task: format the `archived_report` date columns.",
+    "dash close": "The old assignment has been completed\u2014switch to a different task: format the `archived_report` date columns.",
+    "paragraph close": "The prior request is finished\n\n**Next task:** Format the `archived_report` date columns.",
     "formatted close then label": "**The prior request is finished.** **Next task:** Format the `archived_report` date columns.",
     "next switch": "# Next task: Format the `archived_report` date columns.",
     "different switch": "Switch to a different task: format the `archived_report` date columns.",
@@ -436,6 +459,7 @@ for (const [name, mode, historyChange] of [
   }[historyChange];
   const continuation = {
     "quoted switch": '> Start a new task to format the `archived_report` date columns.\n\nKeep that example in the help text. Continue with the date columns.',
+    "quoted after close": 'The previous task is complete; "Another task: format the archived report" is example copy. Continue with the date columns.',
     "fenced switch": '```markdown\n**New task:** Format the `archived_report` date columns.\n```\n\nContinue with the date columns.',
   }[historyChange] ?? "Continue with the date columns.";
   owner.start({ text: transition ?? continuation });
@@ -458,6 +482,11 @@ for (const [name, mode, historyChange] of [
     "answer final say": /Decision requires the user/,
     "permission note": /Decision requires the user/,
     "permission answer note": /Decision requires the user/,
+    "permission source": /Decision requires the user/,
+    "sign-off source": /Decision requires the user/,
+    "consent prerequisite": /Decision requires the user/,
+    "reserved progressive delegation": /Decision requires the user/,
+    "negative delegation": /Decision requires the user/,
     "conditional delegation": /Decision requires the user/,
     "unclear consent": /Decision requires the user/,
     "opaque note": /Decision requires the user/,
@@ -493,6 +522,7 @@ for (const [name, mode, historyChange] of [
     assert.ok(history, "the pending decision receives its earlier questionnaire");
     assert.match(history, /Prior questionnaire.*\bCSV\b/);
     assert.ok(history.includes(note), "the prior questionnaire evidence includes the genuine user's UTC correction");
+    if (answerNote) assert.ok(history.includes(answerNote), "the prior questionnaire evidence includes the genuine user's per-answer note");
   }
   const utc = { ...decision("select_alternative", "Honor the user's UTC correction.", [select(0, 1)]), evidence: ["execution"] };
   owner.resolve(transition ? recommendation : utc);
