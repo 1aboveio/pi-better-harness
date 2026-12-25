@@ -58,7 +58,15 @@ export function normalizeQuestions(input: unknown): Question[] {
 const mergeWord = /\bmerge\b/iu;
 const mergeSort = /(?<![\p{L}\p{N}_./@#-])merge(?:[^\S\r\n]+|-)sort(?![\p{L}\p{N}_./@#-])/giu;
 const sortName = new RegExp("^(`|\\*{1,2}|[\"'])?" + mergeSort.source + "\\1$", "iu");
-const sortingChoice = /\b(?:(?:which|what)\s+|(?:choose|pick|select)\s+(?:(?:a|an|the)\s+)?)(?:(?:local|stable|in-memory)\s+){0,2}sort(?:ing)?\s+(?:algorithms?|methods?|strateg(?:y|ies))\b/iu;
+const choiceHead = /(?:^|[.!?;:,])\s*(?:which|what(?:['’]s|\s+is)?|choose|pick|select)\s+(?:(?:of\s+)?(?:a|an|the)\s+)?((?:[\p{L}-]+\s+){0,6}?)(?:algorithms?|methods?|strateg(?:y|ies)|approach(?:es)?|techniques?)\b/iu;
+const qualifierBoundary = /(?:^|\s)(?:a|an|the|of|on|in|about|by|during|with|without|follows?|steps?|actions?|operations?|tasks?)(?=\s|$)/iu;
+const choiceAbout = /^\s+(?:choices?|selections?|decisions?|reviews?|discussions?|documentation)\b/iu;
+const sentenceBoundary = /[.!?;](?=\s|$)/u;
+const purposeBoundary = /[.!?;](?=\s|$)|\b(?:after|before|following|if|once|when|while|then|how|whether)\b/iu;
+const orderingAction = /^\s*(?:(?:can|could|should|would|will|best|[\p{L}-]+ly)\s+){0,4}(sort(?:s|ing)?|order(?:s|ing)?|arrang(?:e|es|ing)|rank(?:s|ing)?)\b(?!\s+of\b)/iu;
+const sortingWord = /\bsort(?:s|ing)?\b/iu;
+const orderingModifier = /\b(?:ordering|arranging|ranking)\b/iu;
+const localData = /\b(?:rows?|records?|entries|items?|values?|elements?|arrays?|data|lists?|tables?|reports?)\b/iu;
 const repositoryContext = /\b(?:git|gh|branch(?:es)?|commits?|pull[ -]+requests?|prs?|refs\/)\b/iu;
 const algorithmNoun = /\b(?:use|using|choose|compare|benchmark|evaluate|whether)\s+((?:[\p{L}-]+,?\s+){0,4})[`"'*(]*$/iu;
 const clauseWord = /\b(?:and|or|then|to|for|before|after|once|if|when|now|please|run|execute|command|can|could|may|might|must|shall|should|will|would)\b/iu;
@@ -71,6 +79,30 @@ const dataTokens = /[$_\p{L}][$_\p{L}\p{M}\p{N}]*|\d+|"(?:\\.|[^"\\\r\n])*"|'(?:
 const arithmeticOperator = /^(?:[+*/%-]|\*\*|\/\/)$/u;
 const dataOperationTail = /^\s*[=+*/%&|^-]/u;
 const purposeArgumentLimit = 2048;
+
+function asksForSorting(prompt: string): boolean {
+  const choice = choiceHead.exec(prompt);
+  if (!choice || clauseWord.test(choice[1]) || qualifierBoundary.test(choice[1])) return false;
+  const tail = prompt.slice(choice.index + choice[0].length);
+  if (choiceAbout.test(tail)) return false;
+  const leadIn = choice[0].startsWith(",") ? prompt.slice(0, choice.index).split(sentenceBoundary).at(-1) ?? "" : "";
+  // Use the decision's modifiers or its purpose. A later step or an
+  // incidental mention in another clause cannot disambiguate a name.
+  const clause = tail.split(purposeBoundary, 1)[0];
+  const hasData = localData.test(`${leadIn} ${choice[1]} ${clause}`);
+  if (sortingWord.test(choice[1]) || hasData && orderingModifier.test(choice[1])) return true;
+  let purpose = clause;
+  let action = orderingAction.exec(purpose);
+  if (!action) {
+    const complement = /\b(?:to|for)\s+/iu.exec(clause);
+    purpose = complement ? clause.slice(complement.index + complement[0].length) : /^\s*(?:to|for)\s+(.+)/iu.exec(leadIn)?.[1] ?? "";
+    action = orderingAction.exec(purpose);
+  }
+  if (!action) return false;
+  const reference = /^\s+`/u.exec(purpose.slice(action[0].length));
+  return sortingWord.test(action[1]) || hasData || !!reference &&
+    localPurposeArgument(purpose, action[0].length + reference[0].length - 1);
+}
 
 // Recognize data access without evaluating it. Index and slice bounds can
 // contain simple arithmetic or nested lookups, with a fixed nesting limit.
@@ -207,7 +239,7 @@ export function reservedQuestion(questions: Question[], serialized: string): boo
     const prompt = authorityText(question);
     if (reservedText(prompt)) return true;
     // Only the decision asked by this prompt can disambiguate bare names.
-    const sorting = sortingChoice.test(prompt);
+    const sorting = asksForSorting(prompt);
     const reservedName = (value: string, optionLabel = false) => {
       if (!sorting) return reserved(value);
       const content = authorityText(value);

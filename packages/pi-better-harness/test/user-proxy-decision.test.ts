@@ -145,9 +145,29 @@ test("sorting names are scoped to their question and structured name fields", ()
     return reservedQuestion(questions, JSON.stringify(questions));
   };
   assert.equal(guard(sorting), false);
+  for (const question of [
+    "Which algorithm should the report use to sort its rows locally?",
+    "What is the best iterative approach for arranging the report entries?",
+    "For local data, which lightweight method best orders the records?",
+    "Pick an in-memory sorting technique for tied rows.",
+    "Which algorithm should we use to stably rank the local items?",
+    "Which algorithm would best order `pages[page * pageSize]`?",
+  ]) assert.equal(guard({ ...sorting, question }), false, question);
+  for (const question of [
+    "Which step follows the sorting method selection?",
+    "Which algorithm should we use after ordering the rows?",
+    "Which algorithm should we use if we decide to sort the rows?",
+    "Which algorithm documents how to sort the rows?",
+    "To sort rows later, which method should we use to checksum the export?",
+    "Which sorting method review has finished?",
+    "Which local algorithm should we use?",
+    "Which algorithm should we use to order this purchase?",
+    "Which algorithm should we use to sort rows, then merge the patch into staging?",
+    "Which method should our report use to sort rows on this branch?",
+    "Which approach should we use to sort rows after you approve it?",
+  ]) assert.equal(guard({ ...sorting, question }), true, question);
   const ambiguous = { ...sorting, question: "What should we do next?" };
   const neutralOptions = [{ label: "Continue", description: "Continue with the current work." }, sorting.options[1]];
-  assert.equal(guard({ ...sorting, question: "Which step follows the sorting method selection?" }), true);
   assert.equal(guard({ ...sorting, question: "The report can use merge sort. What should we do next?" }), true);
   assert.equal(guard(sorting, { ...ambiguous, options: neutralOptions }), true);
   assert.equal(guard({ ...ambiguous, header: "Next", options: [
