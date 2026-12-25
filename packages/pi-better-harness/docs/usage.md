@@ -67,9 +67,12 @@ returns it to automatic display; `/harness-settings todo expand`, `/harness-sett
 and `/harness-settings todo show` control its display. Use `get_todo` to read the full objective, acceptance criteria, boundaries and plan. A Goal can exist without a
 checklist. A finished or cleared checklist does not complete or remove the Goal.
 
-When the Goal changes, Harness records a hidden update on the next agent turn.
-Updates are deduplicated against the current branch. Checking off a Todo step
-updates the checklist without sending another Goal message.
+At the next prompt, Harness reminds the model of the Goal and any unfinished
+Todo, including a checklist saved without a Goal. If compaction removes the
+reminder, Harness restores it from the current branch. When only the checklist
+changes, the model receives the updated steps without another copy of the Goal.
+Harness skips the checklist when it is complete, its Goal is paused or closed,
+or a workflow owns the plan. Reminders never start a new turn.
 
 Click a subagent or background-task row to open its existing navigator details.
 Enter and keyboard controls remain available, and editor input stays passive.

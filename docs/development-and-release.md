@@ -74,6 +74,7 @@ The package workspaces are:
 | `packages/pi-better-server` | `pi-better-server` | yes | yes |
 | `packages/pi-better-read-aloud` | not configured for publishing | no | no |
 | `packages/pi-better-model-router` | `pi-better-model-router` | yes | no |
+| `packages/pi-better-ui` | `pi-better-ui` | yes | no |
 | `packages/navigator` | internal workspace | no | no |
 | `packages/sandbox-core` | internal workspace, vendored into consumers | no | no |
 | `packages/sandbox-diagnostics` | internal workspace, vendored into sandbox consumers | no | no |
