@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
+import timers from "node:timers/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
@@ -864,6 +867,90 @@ test("installer rejects a runtime whose Node version differs from its artifact",
   assert.match(result.stderr, /Node version mismatch/);
   assert.equal(existsSync(join(setup.root, "releases", setup.artifact.build.contentId)), false);
 });
+
+for (const scenario of ["a long caller scratch lock", "persistent caller scratch denial", "a replaced caller scratch directory",
+  "a caller scratch error after the primary failure", "cancellation during caller scratch cleanup"] as const) {
+  test(`release publication handles ${scenario}`, async t => {
+    const setup = fixture(t);
+    const installed = await setup.install(setup.work("seed"));
+    assert.equal(installed.exitCode, 0, installed.stderr);
+    const runtime = JSON.parse(installed.stdout);
+    const unrelated = join(setup.root, ".stage-unrelated");
+    const displaced = join(setup.root, "displaced");
+    mkdirSync(unrelated);
+    writeFileSync(join(unrelated, "keep"), "unrelated");
+
+    const primary = new Error("fixture staging failed before launching the installer");
+    const cancellation = new Error("fixture staging cancelled");
+    const denied = Object.assign(new Error("fixture EPERM removing private stage"), { code: "EPERM" });
+    const controller = new AbortController();
+    const warning = t.mock.method(process, "emitWarning", () => {});
+    const remove = fs.rmSync;
+    let work: string | undefined;
+    let attempts = 0;
+    let waited = 0;
+    let staged = 0;
+    const removeMock = t.mock.method(fs, "rmSync", (...[path, options]: Parameters<typeof remove>) => {
+      if (path !== work) return remove(path, options);
+      attempts++;
+      if (scenario === "a long caller scratch lock" && waited >= 2_000 ||
+          scenario === "cancellation during caller scratch cleanup" && attempts > 1) return remove(path, options);
+      throw denied;
+    });
+    const waitMock = t.mock.method(timers, "setTimeout", async (ms: number) => {
+      waited += ms;
+      if (scenario === "a replaced caller scratch directory" && attempts === 1) {
+        renameSync(work!, displaced);
+        mkdirSync(work!);
+        writeFileSync(join(work!, "keep"), "replacement");
+      }
+      if (scenario === "cancellation during caller scratch cleanup") controller.abort(cancellation);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      removeMock.mock.restore();
+      waitMock.mock.restore();
+      syncBuiltinESMExports();
+    });
+    const result = stageLocalRuntime({ artifact: setup.artifact, installRoot: setup.root, offline: true,
+      signal: controller.signal, onProgress: phase => {
+        if (phase === "verifying") {
+          const stage = readdirSync(setup.root).find(name => name.startsWith(".stage-") && name !== ".stage-unrelated");
+          assert.ok(stage);
+          work = join(setup.root, stage);
+          if (scenario === "a caller scratch error after the primary failure") throw primary;
+        }
+        if (phase === "staged") staged++;
+      } });
+    if (scenario === "persistent caller scratch denial") {
+      await assert.rejects(result, /fixture EPERM removing private stage/);
+      assert.ok(attempts > 1 && attempts <= 8, `removal attempts: ${attempts}`);
+      assert.ok(existsSync(work!));
+    } else if (scenario === "a caller scratch error after the primary failure") {
+      await assert.rejects(result, error => error === primary);
+      assert.match(String(warning.mock.calls[0]?.arguments[0]), /fixture EPERM removing private stage/);
+    } else if (scenario === "cancellation during caller scratch cleanup") {
+      await assert.rejects(result, error => error === cancellation);
+      assert.equal(existsSync(work!), false);
+    } else {
+      assert.deepEqual(await result, runtime);
+      if (scenario === "a long caller scratch lock") {
+        assert.ok(attempts > 1 && waited >= 2_000);
+        assert.equal(existsSync(work!), false);
+      } else {
+        assert.equal(attempts, 1);
+        assert.ok(existsSync(displaced));
+        assert.equal(readFileSync(join(work!, "keep"), "utf8"), "replacement");
+      }
+    }
+    assert.equal(staged, scenario === "a caller scratch error after the primary failure" ? 0 : 1);
+    assert.equal(readFileSync(join(unrelated, "keep"), "utf8"), "unrelated");
+    assert.deepEqual(readStagedRuntime(runtime.manifestPath), runtime);
+    assert.deepEqual(readdirSync(join(setup.root, "releases")), [setup.artifact.build.contentId]);
+    assert.deepEqual(readdirSync(join(setup.root, "locks")), []);
+    assert.equal(readFileSync(setup.trace, "utf8"), "install\n");
+  });
+}
 
 test("a cleanup error during cancellation cannot strand the installer's build lock", async t => {
   const setup = fixture(t);

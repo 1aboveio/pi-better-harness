@@ -3,6 +3,7 @@ import { accessSync, chmodSync, closeSync, constants, copyFileSync, existsSync, 
 import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { windowsSystemRoot } from "../runtime/windows-native.ts";
 import { digest, isSupportedManagedNode, knownNodeIntegrity, localStageIdentity, managedNodeDownload, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
@@ -270,6 +271,32 @@ async function localNpmRegistry(bundledNpm: string, cwd?: string, signal?: Abort
   return url.href;
 }
 
+function stageIdentity(path: string): string | undefined {
+  if (!windows) return localStageIdentity(path);
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (stat?.isDirectory() && !stat.isSymbolicLink()) return `${stat.dev}:${stat.ino}`;
+}
+
+async function removeLocalStage(work: string, identity: string, installerCleans: boolean) {
+  // An exited Windows executable or scanner can still hold a sharing lock.
+  // Recheck the directory between attempts as a failed removal can be partial.
+  const delays = [100, 200, 400, 800, 1_600, 1_600, 1_600];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (stageIdentity(work) !== identity) return;
+      // A remaining PID marker means the POSIX installer did not relinquish its stage.
+      if (installerCleans && lstatSync(join(work, "installer.pid"), { throwIfNoEntry: false })) return;
+      rmSync(work, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      const retryable = code === "EACCES" ? windows : ["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"].includes(code ?? "");
+      if (!retryable || attempt >= delays.length) throw error;
+      await delay(delays[attempt]);
+    }
+  }
+}
+
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot & { npmConfigCwd?: string }): Promise<StagedRuntime> {
   const { artifact, signal, onProgress } = options;
   signal?.throwIfAborted();
@@ -282,13 +309,15 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
   const distribution = nodeDistribution(artifact.build.platform, artifact.build.nodeVersion, artifact.build.nodeIntegrity);
   const finalRoot = join(root, "releases", artifact.build.contentId);
   const work = mkdtempSync(join(root, ".stage-"));
-  const workIdentity = windows ? undefined : localStageIdentity(work);
-  if (!windows && !workIdentity) throw new RuntimeDirectoryError("unsafe-ownership", "permission: unsafe private stage", work);
+  const workIdentity = stageIdentity(work);
+  if (!workIdentity) throw new RuntimeDirectoryError("unsafe-ownership", "permission: unsafe private stage", work);
   let installerCleans = false;
+  let failed = false;
+  let runtime: StagedRuntime;
   const node = join(work, distribution.nodePath);
   // The installer cooperatively cancels at its publication boundary and releases its own lock.
   const cancel = () => {
-    if (workIdentity && localStageIdentity(work) !== workIdentity) return;
+    if (stageIdentity(work) !== workIdentity) return;
     try { writeFileSync(join(work, "cancel"), ""); }
     catch (error) {
       // The installer can finish removing the stage before its caller sees child exit.
@@ -362,7 +391,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     const env = { HOME: home, ...(systemRoot ? { SystemRoot: systemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
       PATH: dirname(node), npm_config_registry: reuse ? undefined : await localNpmRegistry(join(work, distribution.npmPath), options.npmConfigCwd, signal) };
     // A POSIX cold installer can unlink its own executable and outlive this caller.
-    const handoff = !reuse && workIdentity ? ["--clean-local-stage", workIdentity] : [];
+    const handoff = !windows && !reuse ? ["--clean-local-stage", workIdentity] : [];
     installerCleans = handoff.length > 0;
     const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans", ...handoff],
       { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }).catch(error => {
@@ -372,20 +401,22 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
         throw error;
       });
     signal?.throwIfAborted();
-    const runtime = validateStaged(JSON.parse(result.stdout));
+    runtime = validateStaged(JSON.parse(result.stdout));
     if (runtime.root !== finalRoot) throw new Error("Runtime staging: unexpected published identity");
     onProgress?.("staged");
-    return runtime;
   } catch (error) {
+    failed = true;
     signal?.throwIfAborted();
     throw error;
   } finally {
     signal?.removeEventListener("abort", cancel);
-    // Keep the fallback for failed launches and older payloads. A remaining PID marker
-    // means the installer did not relinquish its stage, so leave it for explicit repair.
-    if ((!workIdentity || localStageIdentity(work) === workIdentity) &&
-        (!installerCleans || !lstatSync(join(work, "installer.pid"), { throwIfNoEntry: false }))) {
-      rmSync(work, { recursive: true, force: true, maxRetries: 3 });
+    try { await removeLocalStage(work, workIdentity, installerCleans); }
+    catch (error) {
+      if (!failed && !signal?.aborted) throw error;
+      process.emitWarning(`Runtime staging could not remove ${work}: ${error instanceof Error ? error.message : String(error)}`,
+        { code: "PI_RUNTIME_STAGE_CLEANUP" });
     }
   }
+  signal?.throwIfAborted();
+  return runtime;
 }
