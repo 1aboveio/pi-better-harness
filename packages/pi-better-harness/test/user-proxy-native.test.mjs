@@ -105,6 +105,39 @@ test("literal task copy cannot hide a reservation during native revalidation", {
   assert.equal(owner.results[0].details.userProxy, undefined);
 });
 
+const mixedScope = "For that task only, use compact help text. For all reports, ask me before choosing pagination.";
+for (const [name, transition, late] of [
+  ["after completion and a new outcome", "Keep stable pagination.", false],
+  ["across an explicit task switch", "Start a new task to implement stable pagination.", false],
+  ["across a task switch during revalidation", "Start a new task to implement stable pagination.", true],
+]) test(`a mixed-scope standing reservation survives ${name}`, { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", instruction: "Continue with the local report." });
+  const say = content => owner.manager.appendMessage({ role: "user", content, timestamp: Date.now() });
+  const finishHelpTask = () => {
+    say(mixedScope);
+    owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, { objective: "Fix help text", status: "complete" }) });
+    say(transition);
+    owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: true, outcome: prepareOutcome(null, { objective: "Implement stable pagination" }) });
+  };
+  if (!late) finishHelpTask();
+  owner.start();
+  await owner.pending();
+  if (late) {
+    await owner.waitForDecision();
+    finishHelpTask();
+  }
+  owner.resolve(recommendation);
+  const review = await owner.waitForAudit();
+  assert.equal(review.receipt, "manual");
+  assert.equal(review.reason, "Decision requires the user");
+  assert.equal(owner.prompts.length, late ? 1 : 0);
+  owner.assertPending();
+  await owner.manualAnswer();
+  await owner.session.waitForIdle();
+  assert.equal(owner.results[0].details.answers[0].answer, "Offset");
+  assert.equal(owner.results[0].details.userProxy, undefined);
+});
+
 for (const [scenario, reserved, handoff] of [
   ["a delayed newTask record cannot discard the initiating reservation", true, false],
   ["a completed task's reservation does not block the next delegated decision", false, false],
@@ -207,6 +240,9 @@ for (const [name, mode, historyChange] of [
   ["Auto retains genuine CSV history after eight routine reads", "auto", "reads"],
   ["Shadow retains genuine CSV history after eight routine reads", "shadow", "reads"],
   ["a separate task excludes the previous questionnaire and its global note", "shadow", "separate task"],
+  ["a task switch with Markdown excludes the previous questionnaire and its global note", "shadow", "markdown switch"],
+  ["a Markdown task switch with an unresolved prior outcome stays manual", "auto", "stale outcome"],
+  ["a quoted example of a task switch keeps applicable questionnaire history", "shadow", "quoted switch"],
   ["a global note too large to include intact leaves the next question manual", "auto", "large global note"],
   ["a per-question correction too large to include intact leaves the next question manual", "auto", "large answer"],
   ["too many genuine replies leave the next question manual", "auto", "many replies"],
@@ -240,14 +276,24 @@ for (const [name, mode, historyChange] of [
     for (let i = 0; i < 8; i++) owner.manager.appendMessage({ ...prior.message, toolCallId: `related-reply-${i}` });
   }
   if (historyChange === "many replies") appendReplies();
+  if (historyChange === "stale outcome") {
+    owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, { objective: instruction }) });
+  }
   if (historyChange === "reads") {
     for (let i = 0; i < 8; i++) owner.manager.appendMessage({ role: "toolResult", toolName: "read", toolCallId: `read-${i}`,
       isError: false, content: [{ type: "text", text: "report column" }], timestamp: Date.now() });
   }
 
   setAutoMode(owner.ctx, mode);
-  const separateTask = historyChange === "separate task";
-  owner.start({ text: separateTask ? "Start a new task to format the archived report's date columns." : "Continue with the date columns." });
+  const transition = {
+    "separate task": "Start a new task to format the archived report's date columns.",
+    "markdown switch": "Start a new task to format the `archived_report` date columns.",
+    "stale outcome": "Start a new task to format the `archived_report` date columns.",
+  }[historyChange];
+  const continuation = historyChange === "quoted switch"
+    ? '> Start a new task to format the `archived_report` date columns.\n\nKeep that example in the help text. Continue with the date columns.'
+    : "Continue with the date columns.";
+  owner.start({ text: transition ?? continuation });
   await owner.pending();
   const utcAnswer = [{ questionIndex: 0, kind: "option", answer: "ISO 8601 UTC" }];
   const overflow = {
@@ -255,6 +301,7 @@ for (const [name, mode, historyChange] of [
     "large answer": /answer exceeds decision budget/,
     "many replies": /history exceeds decision budget/,
     "late replies": /history exceeds decision budget/,
+    "stale outcome": /outcome belongs to an earlier task/,
   }[historyChange];
   if (overflow) {
     const late = historyChange === "late replies";
@@ -276,7 +323,7 @@ for (const [name, mode, historyChange] of [
   const { evidence } = JSON.parse(prompt.split("\n").at(-1));
   const priorEntry = manual.entries.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "export-question");
   const history = evidence.execution?.split("\n").find(line => line.startsWith(`${priorEntry.id} `));
-  if (separateTask) {
+  if (transition) {
     assert.equal(history, undefined);
     assert.ok(!JSON.stringify(evidence).includes(note));
   } else {
@@ -285,7 +332,7 @@ for (const [name, mode, historyChange] of [
     assert.ok(history.includes(note), "the prior questionnaire evidence includes the genuine user's UTC correction");
   }
   const utc = { ...decision("select_alternative", "Honor the user's UTC correction.", [select(0, 1)]), evidence: ["execution"] };
-  owner.resolve(separateTask ? recommendation : utc);
+  owner.resolve(transition ? recommendation : utc);
   if (mode === "shadow") {
     assert.equal((await owner.waitForAudit()).receipt, "shadow");
     owner.assertPending();

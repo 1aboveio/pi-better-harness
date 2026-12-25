@@ -33,15 +33,34 @@ function respectReservation(text: string) {
   check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|my (explicit )?(consent|approval|confirmation)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
 }
 
-// Outcome checkpoints record the owner's progress, not the user's delegation.
-// Only an explicit user transition can separate task instructions. Keep the whole
-// transition message, including reservations and every subsequent clarification.
+// Match the opening only. Markdown in the subject is payload, and a quote or
+// code block containing a transition does not begin with the transition itself.
 function startsSeparateTask(text: string) {
-  const instruction = text.normalize("NFKC").trimStart();
-  if (/["“”`]|^>/.test(instruction)) return false;
+  const instruction = text.trimStart();
   // A close-then-switch instruction has a specific opening. Other preceding prose can introduce literal copy.
   const opening = instruction.replace(/^(?:the )?(?:prior|previous|current|old) (?:task|request|assignment) (?:is|has been) (?:finished|complete|completed|done|cancelled)[.!]\s+(?=(?:please )?(?:start |begin |switch to |move to |work on ))/iu, "");
   return /^(?:(?:please )?(?:start |begin |switch to |move to |work on )?(?:a )?(?:new (?:unrelated |separate )?|unrelated |separate )(?:task|request|assignment)(?=[ \t]*(?::|[.!?。！？](?:\s|$)|$)|[ \t]+(?:is[ \t]+)?to[ \t]+\S)|(?:新的?|另一个|无关的?)(?:独立|不相关的?)?(?:任务|需求)[:。])/iu.test(opening);
+}
+
+function userInstruction(entry: SessionEntry) {
+  if (entry.type !== "message" || entry.message.role !== "user") return;
+  const content = entry.message.content;
+  return typeof content === "string" ? content : content.map(block => {
+    check(block.type === "text", "Non-text user instruction");
+    return block.text;
+  }).join("\n");
+}
+
+function checkInstruction(text: string, earlierTask: boolean) {
+  if (!earlierTask) return respectReservation(text);
+  // Expiry requires an explicitly limited, self-contained instruction. Other
+  // sentences and compound instructions keep their reservation checks.
+  for (const clause of text.split(/(?<=[.!?。！？;；])\s+/u)) {
+    const local = /^\s*for (?:this|that) task only, (?:ask me|wait for me|check with me|confirm with me) before ([\p{L}\p{N} -]+)[.!]?\s*$/iu.exec(clause);
+    if (!local || /\b(?:and|or|but|then|also|for|unless|except|until|afterwards|next|always|subsequent|every|all)\b/i.test(local[1])) {
+      respectReservation(clause);
+    }
+  }
 }
 
 function questionnaireReply(details: QuestionnaireDetails) {
@@ -56,27 +75,33 @@ function questionnaireReply(details: QuestionnaireDetails) {
 }
 
 function instructions(branch: SessionEntry[]) {
-  let start = 0;
+  let explicitStart = -1;
   let completion = -1;
+  let restarted = false;
+  let afterCompletion = -1;
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
-    if (entry.type === "custom" && entry.customType === OUTCOME_ENTRY) {
-      const data = entry.data as { version?: number; outcome?: { status?: string } } | undefined;
-      if (completion < 0 && data?.version === 1 && ["complete", "cancelled"].includes(data.outcome?.status ?? "")) completion = i;
-    }
-    if (entry.type !== "message" || entry.message.role !== "user") continue;
-    const content = entry.message.content;
-    const text = typeof content === "string" ? content : content.every(block => block.type === "text")
-      ? content.map(block => block.text).join("\n") : "";
-    if (startsSeparateTask(text)) {
-      start = i;
+    const text = userInstruction(entry);
+    if (text && startsSeparateTask(text.normalize("NFKC"))) {
+      explicitStart = i;
       break;
     }
+    if (restarted && completion < 0 && text?.trim()) afterCompletion = i;
+    if (completion >= 0 || entry.type !== "custom" || entry.customType !== OUTCOME_ENTRY) continue;
+    const data = entry.data as { version?: number; newTask?: boolean; outcome?: { status?: string; objective?: string } } | undefined;
+    const outcome = data?.outcome;
+    if (data?.version !== 1 || typeof outcome?.objective !== "string" || !outcome.objective.trim()) continue;
+    if (outcome.status === "active" && data.newTask === true) restarted = true;
+    if (restarted && (outcome.status === "complete" || outcome.status === "cancelled")) completion = i;
   }
+  // An owner checkpoint can confirm a completed task when followed by a new
+  // user instruction. A delayed newTask marker alone cannot cut user history.
+  if (completion < 0) afterCompletion = -1;
+  const start = Math.max(0, explicitStart, afterCompletion);
   const messages: string[] = [];
   const replies: EvidenceRow[] = [];
   let remaining = 12000;
-  for (let i = start; i < branch.length; i++) {
+  for (let i = 0; i < branch.length; i++) {
     const entry = branch[i];
     check((entry.type as string) !== "context_edit", "Edited task context");
     if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "ask_user_question") {
@@ -84,29 +109,23 @@ function instructions(branch: SessionEntry[]) {
       const details = result.details as QuestionnaireDetails | undefined;
       if (details && !details.userProxy) {
         respectReservation(JSON.stringify([details.answers, details.globalNote]));
-        if (!result.isError && !details.cancelled && details.answers) {
+        if (i >= start && !result.isError && !details.cancelled && details.answers) {
           check(replies.length < EVIDENCE_ROW_LIMIT, "Questionnaire history exceeds decision budget");
           replies.push([i, `${entry.id} Prior questionnaire (user reply): ${questionnaireReply(details)}`]);
         }
       }
     }
-    if (entry.type !== "message" || entry.message.role !== "user") continue;
-    const content = entry.message.content;
-    const text = typeof content === "string" ? content : content.map(block => {
-      check(block.type === "text", "Non-text user instruction");
-      return block.text;
-    }).join("\n");
-    // A restriction expressly limited to a finished task expires with it. It
-    // cannot remove any other message, including a simultaneous handoff.
-    if (i < completion && /\bfor (?:this|that) task only\b/i.test(text) && !/\b(?:next|then|new task|afterwards)\b/i.test(text)) continue;
-    respectReservation(text);
+    const text = userInstruction(entry);
+    if (text === undefined) continue;
+    checkInstruction(text.normalize("NFKC"), i < explicitStart || (afterCompletion >= 0 && i < completion));
+    if (i < start) continue;
 
     remaining -= Buffer.byteLength(text);
     check(text.trim() && remaining >= 0 && messages.length < 16, "Incomplete or oversized task instructions");
     messages.push(text);
   }
   check(messages.length, "Missing user instruction");
-  return { messages, replies, start };
+  return { messages, replies, start, explicitStart };
 }
 
 export function capture(ctx: ExtensionContext, toolCallId: string, questions: Question[]) {
@@ -123,11 +142,17 @@ export function capture(ctx: ExtensionContext, toolCallId: string, questions: Qu
   const turn = [...branch].reverse().find(e => e.type === "message" && e.message.role === "assistant");
   check(turn?.type === "message" && turn.message.role === "assistant" && turn.message.content.some(c =>
     c.type === "toolCall" && c.name === "ask_user_question" && c.id === toolCallId), "Missing original assistant turn");
-  const { messages: [intent, ...clarifications], replies, start } = instructions(branch);
+  const { messages: [intent, ...clarifications], replies, start, explicitStart } = instructions(branch);
+  // A native task switch may arrive before Goal or outcome state catches up.
+  // Keep an unresolved old binding manual until it can be scoped to this task.
+  const taskBranch = explicitStart > 0 ? branch.slice(explicitStart) : branch;
+  const taskGoal = taskBranch === branch ? goal : reconstructGoalSnapshot(taskBranch);
+  const taskOutcome = taskBranch === branch ? outcome : restoreOutcome(taskBranch, taskGoal);
+  check((!goal || taskGoal?.goalId === goal.goalId) && (!outcome || taskOutcome), "Goal or outcome belongs to an earlier task");
   const evidence: Record<string, string> = { intent };
   if (clarifications.length) evidence.clarifications = JSON.stringify(clarifications);
-  if (goal) evidence.goal = goal.objective;
-  if (outcome) evidence.criteria = JSON.stringify({ objective: outcome.objective, boundaries: outcome.boundaries, doneWhen: outcome.doneWhen });
+  if (taskGoal) evidence.goal = taskGoal.objective;
+  if (taskOutcome) evidence.criteria = JSON.stringify({ objective: taskOutcome.objective, boundaries: taskOutcome.boundaries, doneWhen: taskOutcome.doneWhen });
   const rules = Array.from(ctx.getSystemPrompt().matchAll(/<project_instructions [^>]*>\n?([\s\S]*?)<\/project_instructions>/g), m => m[1]).join("\n");
   if (rules) evidence.rules = rules;
   check(Buffer.byteLength(JSON.stringify(evidence)) <= 20000, "Task instructions and rules exceed decision budget");
