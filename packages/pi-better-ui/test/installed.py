@@ -19,7 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
-CASES = ["reuse", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "parentfail", "revoked", "restricted", "print", "json", "rpc"]
+CASES = ["reuse", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "parentfail", "revoked", "restricted", "branch", "print", "json", "rpc"]
 
 
 def invoke(command, root, env):
@@ -98,6 +98,8 @@ def run(case, root, packaged, pi):
                   ("[x] net", "\t\r\r"), ("READY_1", "Where do I find fees?\r"),
                   ("Search (2/2)", "\x1b"), ("READY_2", "Continue with my selection\r")],
         "cancel": [("Search (17/17)", "\x1b")],
+        "branch": [("Search (17/17)", "\x1b"), ("READY_1", "/redirect-fixture\r"),
+                   ("BRANCH_CHANGED", "Try the old view\r")],
         "issues": [("Search (2/2)", "Searchable"), ("Search (1/2)", "\t "), ("Selected: 92", "\x1b[Z\x1b[Z\r")],
     }.get(case, [])
     if case == "print":
@@ -157,6 +159,11 @@ def run(case, root, packaged, pi):
     elif case == "cancel":
         assert json.loads(renders[0]["text"]) == {"cancelled": True}
         assert renders[0]["draft"] == "DRAFT_IN_PROGRESS" and len(by("request")) == 2
+    elif case == "branch":
+        assert json.loads(renders[0]["text"]) == {"cancelled": True}
+        first, second = by("declaration")
+        assert first["input"]["ref"] == second["input"]["ref"] != "missing"
+        assert "No current snapshot" in renders[1]["text"] and len(by("request")) == 4
     elif case in ["deny", "redact", "mixed", "ambiguous", "parentfail", "revoked", "restricted"]:
         assert b"Search (17/17)" not in output and len(by("request")) == 3
         assert ("Call ui_render alone" if case == "mixed" else "No current snapshot") in renders[0]["text"]

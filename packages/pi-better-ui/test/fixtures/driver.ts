@@ -18,6 +18,18 @@ export default function (pi: ExtensionAPI) {
   let viewHandle: { current(): unknown } | undefined;
   pi.events.on("pi-ui/1:register", (value: any) => { viewHandle = value.handle; });
   pi.on("session_start", () => pi.events.emit("pi-ui/1:discover", undefined));
+  if (scenario === "branch") {
+    pi.registerCommand("redirect-fixture", {
+      description: "Move to the initial user message for the isolation check",
+      async handler(_args, ctx) {
+        const target = ctx.sessionManager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user");
+        if (!target) throw new Error("Missing first user entry");
+        const result = await ctx.navigateTree(target.id);
+        if (result.cancelled) throw new Error("Tree navigation was cancelled");
+        ctx.ui.notify("BRANCH_CHANGED", "info");
+      },
+    });
+  }
   pi.on("tool_call", (event, ctx) => {
     if (scenario === "deny" && event.toolName === source) return { block: true, reason: "Synthetic permission denied" };
     if (event.toolName === "ui_render") {
@@ -47,7 +59,7 @@ export default function (pi: ExtensionAPI) {
       ctx.shutdown();
       return;
     }
-    if ((scenario === "reuse" || scenario === "live") && turns < 3) ctx.ui.notify(`READY_${turns}`, "info");
+    if (((scenario === "reuse" || scenario === "live") && turns < 3) || (scenario === "branch" && turns === 1)) ctx.ui.notify(`READY_${turns}`, "info");
     else if (ctx.mode === "tui") ctx.shutdown();
   });
 
@@ -78,7 +90,8 @@ export default function (pi: ExtensionAPI) {
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
         skill: encoded.includes("Interactive results") });
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
-      const ref = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/)?.[0] ?? (scenario === "parentfail" ? boundRef : undefined) ?? "missing";
+      const ref = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/)?.[0] ??
+        ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined) ?? "missing";
       let content;
       if (requests === 1 && scenario !== "resume") {
         const code = `const { ref } = await tools.ui_bind({name: '${source}'}); const value = await tools.${source}({});
@@ -88,7 +101,8 @@ export default function (pi: ExtensionAPI) {
           const data = value.structuredContent ?? JSON.parse(value.content[0].text);
           const path = Object.keys(data)[0]; return {ref, path, fields: Object.keys(data[path][0])}`;
         content = [call("codemode", { code })];
-      } else if ((requests === 1 && scenario === "resume") || requests === 2 || (scenario === "reuse" && requests === 3)) {
+      } else if ((requests === 1 && scenario === "resume") || requests === 2 ||
+          ((scenario === "reuse" || scenario === "branch") && requests === 3)) {
         const fees = scenario === "reuse" && requests === 3;
         const input = scenario === "issues" ? { ref, title: "Browse issues", path: ["nodes"], key: "number", columns: columns("title", "state") } :
           { ref, title: fees ? "Compare fee sources" : "Browse catalog", path: ["items"], key: "id", fields: "fields",
