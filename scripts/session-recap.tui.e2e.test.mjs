@@ -189,6 +189,12 @@ test(
     assert.ok(lines[recapRow + 1].includes("Next: Verify the staged install."));
     assert.equal(first.split(suggestion).length, 2, "the suggestion appears only in the editor");
     assert.doesNotMatch(first, /Suggestion:/);
+    send("My draft");
+    await wait(p => p.includes("My draft") && !p.includes(suggestion));
+    key("C-u");
+    await wait(p => !p.includes("My draft") && p.includes(suggestion));
+    assert.equal(requests.length, 2, "clearing a draft restores the preview without a new request");
+    send("\x1b[27u"); // CSI u keeps Escape distinct from the following Tab.
     key("Tab");
     send(" Please.");
     await wait(p => p.includes(suggestion + " Please."));

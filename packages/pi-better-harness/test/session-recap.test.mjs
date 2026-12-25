@@ -246,7 +246,44 @@ test("the editor receives a legacy Tab byte when it also matches the user's Ctrl
   assert.equal(editor.getText(), "");
 });
 
-test("drafts dismiss the preview and other input owners retain Tab", () => {
+test("deleting the last character restores the same preview for Tab", () => {
+  const { editor, offer } = editorFixture();
+  const suggestion = "Can you check the deployment?";
+  const visible = () => editor.render(80).some(line => line.includes(suggestion));
+  offer(suggestion);
+  assert.ok(visible());
+  editor.handleInput("a");
+  editor.handleInput("b");
+  assert.ok(!visible());
+  editor.handleInput("\x7f");
+  assert.equal(editor.getText(), "a");
+  assert.ok(!visible());
+  editor.handleInput("\x7f");
+  assert.equal(editor.getText(), "");
+  assert.ok(visible(), "the preview returns when the draft is empty");
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), suggestion);
+});
+
+test("redrawing a hidden preview does not reread the draft or lose editor changes", t => {
+  const { editor, offer } = editorFixture();
+  const changes = [];
+  editor.onChange = text => changes.push(text);
+  const suggestion = "Check deployment?";
+  offer(suggestion);
+  const draft = "A line of text\n".repeat(100);
+  editor.setText(draft);
+  const reads = t.mock.method(editor, "getText");
+  for (let i = 0; i < 60; i++) {
+    assert.ok(!editor.render(80).some(line => line.includes(suggestion)));
+  }
+  assert.equal(reads.mock.callCount(), 0);
+  editor.setText("");
+  assert.ok(editor.render(80).some(line => line.includes(suggestion)));
+  assert.deepEqual(changes, [draft, ""]);
+});
+
+test("drafts and other input owners retain Tab", () => {
   const { editor, tui, offer } = editorFixture();
   const keys = [];
   editor.handleInput = key => keys.push(key);
@@ -265,10 +302,14 @@ test("drafts dismiss the preview and other input owners retain Tab", () => {
   editor.handleInput("\t");
   editor.isShowingAutocomplete = () => false;
   editor.setText("/help");
-  editor.setText("");
   assert.ok(!editor.render(80).some(line => line.includes(suggestion)));
   editor.handleInput("\t");
   assert.deepEqual(keys, Array(4).fill("\t"));
+  editor.setText("");
+  assert.ok(editor.render(80).some(line => line.includes(suggestion)));
+  editor.handleInput("\x1b");
+  assert.equal(keys.at(-1), "\x1b", "the editor handles Escape");
+  assert.ok(editor.render(80).some(line => line.includes(suggestion)), "Escape keeps the restored preview");
 });
 
 test("unsafe or duplicate suggestions leave the recap and agreed step intact", () => {
