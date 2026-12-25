@@ -40,6 +40,12 @@ body:has(.conversation-page) > .crumb { display: none }
 .chat-tool-panel :is(pre,p) + h3 { margin-top: 12px }
 .chat-tool-panel pre { max-height: 15rem; overflow: auto; overflow-wrap: anywhere }
 .chat-tool-panel p { color: var(--chat-muted); font-size: 13px }
+.chat-proxy .chat-tool-line { flex-wrap: wrap; font: 13px var(--sans) }
+.chat-proxy strong { color: var(--chat-foreground) }
+.chat-proxy-receipt { overflow-wrap: anywhere }
+.chat-proxy dl { display: grid; gap: 8px; margin: 0; overflow-wrap: anywhere; font: 13px/1.5 var(--sans) }
+.chat-proxy dt { color: var(--chat-muted); font-weight: 650 }
+.chat-proxy dd { margin: 0; white-space: pre-wrap }
 .chat-scroll-button { position: absolute; bottom: 4px; right: max(6px, calc((100% - var(--thread-width)) / 2)); width: 34px; padding: 0; border-radius: 50%; color: var(--chat-foreground); background: var(--chat-surface); border-color: var(--chat-border) }
 .chat-scroll-button:hover { background: var(--session-hover) }
 .session-chat .detail-composer, .session-chat .detail-footer { width: min(100% - 36px, var(--thread-width) - 36px); margin-inline: auto }

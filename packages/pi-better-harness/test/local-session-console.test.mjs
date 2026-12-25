@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import test from "node:test";
+import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
 import { WebSocket } from "ws";
 import { registerLocalSessions } from "../lib/local-session-terminal.mjs";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
@@ -215,4 +218,122 @@ test("conversation bounds tool previews and JSON-escaped WebSocket payloads", as
   const clipped = await until(() => detail.frames.find(f => f.entries?.[0]?.id === "only-message:0"));
   assert.equal(clipped.entries[0].text.length, 60000);
   assert.equal(clipped.limited, true);
+});
+
+function proxySession(t, dir) {
+  const events = createEventBus(), hooks = new Map(), sent = [];
+  const manager = SessionManager.inMemory(dir);
+  registerLocalSessions({ events, on: (event, cb) => hooks.set(event, cb), sendUserMessage: text => sent.push(text) }, dir);
+  const request = manager.appendMessage({ role: "user", content: "Check the cache policy." });
+  const question = { header: "Cache", question: "Which checks should run?", multiSelect: true, recommendedIndex: 0,
+    options: [{ label: "Cache test", description: "Checks the hit path" }, { label: "Unit tests", description: "Checks error handling" }] };
+  const call = id => ({ type: "toolCall", id, name: "ask_user_question", arguments: { questions: [question] } });
+  manager.appendMessage({ role: "assistant", content: [call("shadow-call"), call("auto-call"), call("prefix-call")] });
+  hooks.get("session_start")({}, { mode: "tui", hasUI: true, cwd: dir, sessionManager: manager,
+    isIdle: () => false, ui: {} });
+  t.after(() => hooks.get("session_shutdown")());
+  return {
+    manager, sent,
+    review(overrides = {}) {
+      manager.appendCustomEntry("harness-user-proxy", {
+        source: "User Proxy", mode: "shadow", scope: "session", model: "fixture/proxy", thinking: "low",
+        roleRevision: "role-42", settingsRevision: "settings-7", toolCallId: "shadow-call", questions: [question],
+        decision: { disposition: "select_alternative", rationale: "Both paths changed.", evidence: ["test/cache.test.ts"],
+          answers: [{ questionIndex: 0, optionIndexes: [0, 1], text: "Check the warm cache too." }] },
+        receipt: "shadow", at: 1_800_000_000_000, ...overrides
+      });
+      events.emit("harness-user-proxy:recorded", { sessionId: manager.getSessionId() });
+    },
+    result(toolCallId, text, details) {
+      const message = { role: "toolResult", toolName: "ask_user_question", toolCallId, isError: false,
+        content: [{ type: "text", text }], details };
+      hooks.get("message_end")({ message });
+      manager.appendMessage(message);
+    },
+    branchAway() { manager.branch(request); hooks.get("session_tree")(); }
+  };
+}
+
+test("conversation reviews native User Proxy decisions without changing question results or branch scope", async t => {
+  const { dir, web } = await startWeb(t);
+  const list = await viewer(t, web, "list");
+  await until(() => readdirSync(localSessionDirectory(dir)).some(name => name.endsWith(".json")));
+  const owner = proxySession(t, dir);
+  const { row } = await until(() => list.frames.find(f => f.row?.sessionId === owner.manager.getSessionId()));
+  const detail = await viewer(t, web, row.id);
+  detail.send({ type: "view", view: "conversation" });
+  await until(() => detail.frames.find(f => f.entries?.some(entry => entry.status === "Pending")));
+
+  owner.review();
+  const proposed = await until(() => detail.frames.find(f => f.entries?.some(entry => entry.mode === "shadow")));
+  const review = proposed.entries.at(-1);
+  assert.equal(review.role, "user-proxy");
+  assert.equal(review.receipt, "shadow");
+  const fields = Object.fromEntries(review.fields);
+  assert.deepEqual([fields.Scope, fields.Model, fields.Thinking, fields["Role revision"], fields["Settings revision"]],
+    ["session", "fixture/proxy", "low", "role-42", "settings-7"]);
+  assert.match(fields["Question 1 (multiple selections)"], /Which checks should run\?\n1\. Cache test \(recommended\)\nChecks the hit path/);
+  assert.equal(fields["Answer to question 1"], "1. Cache test\n2. Unit tests\nCheck the warm cache too.");
+  assert.equal(fields.Rationale, "Both paths changed.");
+  assert.equal(fields.Evidence, "test/cache.test.ts");
+  assert.deepEqual(proposed.entries.filter(entry => entry.role === "tool").map(entry => entry.status), ["Pending", "Pending", "Pending"]);
+
+  owner.result("shadow-call", "Manually selected Unit tests");
+  owner.result("auto-call", "Selected Cache test", { userProxy: { source: "User Proxy" }, private: "omit this detail" });
+  const prefixed = "User Proxy (select_alternative). Advice within existing scope only. No human consent or permission granted. Selected Unit tests";
+  owner.result("prefix-call", prefixed);
+  owner.review({ mode: "auto", toolCallId: "auto-call", receipt: "delivered", decision: {
+    disposition: "accept_recommendation", evidence: ["\u0000".repeat(60000)]
+  } });
+  owner.review({ mode: "auto", toolCallId: "prefix-call", receipt: "manual", reason: "Model unavailable",
+    scope: undefined, model: undefined, thinking: undefined, decision: undefined, questions: undefined });
+  const answered = await until(() => detail.frames.find(f => f.entries?.some(entry => entry.receipt === "manual")));
+  assert.deepEqual(answered.entries.filter(entry => entry.role === "tool").map(({ output, source }) => [output, source]), [
+    ["Manually selected Unit tests", undefined], ["Selected Cache test", "User Proxy"], [prefixed, "User Proxy"]
+  ]);
+  assert.deepEqual(answered.entries.at(-1).fields.find(([label]) => label === "Fallback reason"), ["Fallback reason", "Model unavailable"]);
+  assert.equal(answered.entries.find(entry => entry.receipt === "delivered").clipped, true);
+  assert.ok(!JSON.stringify(answered).includes("omit this detail"));
+
+  const frames = detail.frames.length;
+  owner.branchAway();
+  const otherBranch = await until(() => detail.frames.slice(frames).find(f => f.type === "conversation"));
+  assert.deepEqual(otherBranch.entries.map(entry => entry.role), ["user"]);
+  assert.deepEqual(owner.sent, []);
+});
+
+test("browser opens a live Shadow review while the question is still pending", {
+  skip: process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout: 45_000
+}, async t => {
+  const { dir, web } = await startWeb(t);
+  const list = await viewer(t, web, "list");
+  await until(() => readdirSync(localSessionDirectory(dir)).some(name => name.endsWith(".json")));
+  const owner = proxySession(t, dir);
+  const { row } = await until(() => list.frames.find(f => f.row?.sessionId === owner.manager.getSessionId()));
+  const config = join(dir, "browser.json");
+  writeFileSync(config, "{}");
+  const browser = async (...args) => (await promisify(execFile)("agent-browser",
+    ["--config", config, "--session", `proxy-review-${process.pid}`, ...args], { timeout: 12000 })).stdout.trim();
+  const url = new URL(web.url);
+  let failure;
+  try {
+    await browser("open", `${url.origin}/sessions/local-${row.id}${url.hash}`);
+    await browser("find", "role", "button", "click", "--name", "Conversation", "--exact");
+    await browser("wait", ".chat-tool-status[data-status=Pending]");
+    owner.review();
+    await browser("wait", ".chat-proxy button");
+    await browser("find", "role", "button", "click", "--name", "User Proxy Shadow Proposal only", "--exact");
+    await browser("wait", "--text", "Cache test (recommended)");
+    await browser("wait", "--text", "Both paths changed.");
+    await browser("wait", "--text", "role-42");
+    assert.equal(await browser("eval", "document.querySelector('[data-role=user] h3')?.textContent"), '"You"');
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    await browser("close").catch(error => {
+      if (!failure) throw error;
+      t.diagnostic(`Browser cleanup failed: ${error.message}`);
+    });
+  }
 });

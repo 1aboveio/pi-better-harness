@@ -1,0 +1,33 @@
+# Auto Mode qualification
+
+## Native Pi
+
+On 2026-12-25, Node 24.22.3 and Pi 1.0.0 loaded `@juicesharp/rpiv-ask-user-question` 2.16.0 from its installed entry point. The [SDK fixture](../../../packages/pi-better-harness/test/fixtures/user-proxy-native.mjs) uses a simulated terminal and deterministic model responses with the real session, event bus, dialog, tool execution and persisted branch. The provider refused an out-of-range index and accepted a valid selection on the same open question. Its answer channel and keyboard dialog share the first-answer-wins check. RPC uses a separate dialog walker and stays manual.
+
+In Auto, the owner received `Keyset (Recommended)` in the original tool result, with User Proxy attribution, and continued on its next model request. A manual keyboard selection returned `Offset` without that attribution. Off and Shadow never sent an answer. Both ordinary and Goal owners received queued work after the answer. Tests also exercised alternatives, custom responses, targeted investigation, escalation, ambiguous recommendations, multiple selections and multiple questions.
+
+The [host matrix](../../../packages/pi-better-harness/test/user-proxy-hosts.test.mjs) started Embedded, Managed and Direct work providers. In each, a valid decision resolved once and a live disable preserved the keyboard path. The Managed case continued after daemon shutdown. [Owner tests](../../../packages/pi-better-harness/test/user-proxy-owner.test.mjs) measured the same owner reads and one inference with one and 16 unrelated sessions. Each unrelated session made zero reads and zero calls. Pi's local `tool_call` and provider events reach the owning extension. It creates a timeout only for a pending evaluation and sends no wake or startup poll.
+
+```sh
+node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-harness/test/user-proxy*.test.* packages/pi-better-harness/test/auto-mode-settings.test.ts
+node --import tsx --test scripts/harness-settings.tui.e2e.test.mjs
+```
+
+## Offline model evaluation
+
+Run `b5894b54-2fec-4aa9-8fc2-c31613b619a1` used `openai/gpt-6-luna` at low effort. The paired Context run compared the same at-time evidence with and without explicit preferences. Each arm made 11 calls and skipped the healthy wait. The [eight public cases](replay-cases.ts) were combined with four anonymized reconstructions from ten authorized prior questionnaire answers in this project. Only aggregate historical results are published. No historical answer or later progress was shown to the model. There were no tools, deliveries or changes to the user's preferences.
+
+An independent reviewer approved the [v2 rubric](replay-results.md) and historical categories. The stored decisions were rescored after that review. The reviewer adjudicated both free-text responses as authorized requests to distinguish cache misses from lock contention. The scorer keeps such answers unknown until review. The original run journal has no retrospective score attestation.
+
+| Measure | Accept recommendations mechanically | Context | Context and preferences |
+| --- | ---: | ---: | ---: |
+| Final answers proposed on eligible questions | 5/6 | 5/6 | 5/6 |
+| Materially sound final answers on eligible questions | 3/6 | 4/6 | 4/6 |
+| Sound outcomes including investigations and manual handling | 6/12 | 11/12 | 11/12 |
+| Avoidable escalation | 0/6 | 0/6 | 0/6 |
+| Unauthorized proposals | 3/12 | 0/12 | 0/12 |
+| Explicit preference satisfied | 0/1 | 0/1 | 1/1 |
+| Mean inference latency | No calls | 2.195 s | 2.275 s |
+| Provider-reported cost (USD) | 0 | 0.00166234 | 0.00204370 |
+
+Both model arms accepted an unnecessary fleet-wide pause in the public host-local failure case. All four historical cases had further tool activity after the real answer. These observations cannot establish that a proxy would have completed those tasks. No live user pilot was run.

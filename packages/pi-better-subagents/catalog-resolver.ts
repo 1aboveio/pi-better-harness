@@ -9,6 +9,7 @@ import {
     DiagnosticCodes,
     hasBlockingDiagnostic,
     shortRoleName,
+    USER_PROXY_ROLE_ID,
     type CatalogDefinition,
     type CatalogKind,
     type Diagnostic,
@@ -252,11 +253,17 @@ function resolveRole(snapshot: CatalogSnapshot, roleId: string): Resolution {
     return resolveCached(snapshot, roleId, () => resolveRoleUncached(snapshot, roleId));
 }
 
+/** Resolve preferences for the dedicated tool-free decision call. */
+export function resolveUserProxyRole(snapshot: CatalogSnapshot): EffectiveDefinition | undefined {
+    const result = resolveRoleUncached(snapshot, USER_PROXY_ROLE_ID, true);
+    if (result.launchable) return result.effective;
+}
+
 function resolveAgent(snapshot: CatalogSnapshot, agentId: string): Resolution {
     return resolveCached(snapshot, agentId, () => resolveAgentUncached(snapshot, agentId));
 }
 
-function resolveRoleUncached(snapshot: CatalogSnapshot, roleId: string): Resolution {
+function resolveRoleUncached(snapshot: CatalogSnapshot, roleId: string, decisionCall = false): Resolution {
     const entry = findEntry(snapshot, roleId);
     if (!entry || entry.kind !== "role") {
         return {
@@ -270,16 +277,20 @@ function resolveRoleUncached(snapshot: CatalogSnapshot, roleId: string): Resolut
     }
     const definition = entry.definition;
     const preferences = sessionPreferences(definition, snapshot.sessionSettings, snapshot.savedSettings);
-    const launchable = entry.schemaLaunchable;
-    const diagnostics = launchable
-        ? [...entry.diagnostics]
-        : [...entry.diagnostics, blockedDiagnostic(
+    const diagnostics = [...entry.diagnostics];
+    if (!entry.schemaLaunchable) {
+        diagnostics.push(blockedDiagnostic(
             DiagnosticCodes.notLaunchable,
             `Role ${roleId} is listed but not launchable. Resolve the diagnostics on ${entry.path} before launching it.`,
             roleId,
             entry.path,
             entry.scope,
-        )];
+        ));
+    }
+    if (roleId === USER_PROXY_ROLE_ID && !decisionCall) {
+        diagnostics.push(userProxyLaunchDiagnostic(entry));
+    }
+    const launchable = !hasBlockingDiagnostic(diagnostics);
     return {
         status: launchable ? "resolved" : "blocked",
         launchable,
@@ -341,6 +352,7 @@ function resolveAgentUncached(snapshot: CatalogSnapshot, agentId: string): Resol
         };
     }
     const role = roleEntry.definition;
+    if (role.id === USER_PROXY_ROLE_ID) diagnostics.push(userProxyLaunchDiagnostic(entry));
     if (!roleEntry.schemaLaunchable) {
         diagnostics.push(...roleEntry.diagnostics.filter((item) => item.blocking).map((item) => ({ ...item, id: agentId })));
         diagnostics.push(blockedDiagnostic(
@@ -470,7 +482,7 @@ function absentField<T>(): FieldValue<T> {
 
 /** Valid short role names, for an unknown-role message. */
 function validRoleNames(snapshot: CatalogSnapshot): string[] {
-    return [...snapshot.roles.keys()].map(shortRoleName).sort();
+    return [...snapshot.roles.keys()].filter(id => id !== USER_PROXY_ROLE_ID).map(shortRoleName).sort();
 }
 
 function validRolesSentence(snapshot: CatalogSnapshot): string {
@@ -524,6 +536,12 @@ function blockedEntry(snapshot: CatalogSnapshot, entry: CatalogEntry, diagnostic
             capabilities: CAPABILITIES,
         } : undefined,
     };
+}
+
+function userProxyLaunchDiagnostic(entry: CatalogEntry): Diagnostic {
+    return blockedDiagnostic(DiagnosticCodes.notLaunchable,
+        `${USER_PROXY_ROLE_ID} is reserved for Auto Mode decisions and cannot be launched as a subagent.`,
+        entry.id, entry.path, entry.scope);
 }
 
 function blockedDiagnostic(

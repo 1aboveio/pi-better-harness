@@ -18,7 +18,7 @@ const piCli = process.env.PI_HARNESS_SETTINGS_CLI ?? join(root, "node_modules/.b
 const mouseRouting = existsSync(join(dirname(createRequire(realpathSync(piCli)).resolve("@earendil-works/pi-tui")), "tui-alt-screen.js"));
 const q = text => `'${text.replaceAll("'", "'\\''")}'`;
 
-test("real TUI hub autosaves callback mode, saves defaults on ctrl+s, and routes packages without model requests", { skip: spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0 }, () => {
+test("real TUI hub saves scoped Auto Mode, autosaves callback mode, and routes packages without model requests", { skip: spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0 }, () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-harness-settings-"));
   const socket = `harness-settings-${process.pid}`;
   const log = join(dir, "calls.jsonl");
@@ -107,6 +107,30 @@ export default function(pi){
     assert.equal(typeof originalSessionFile, "string");
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings") && /Auto-start Goals\s+Off/.test(pane));
+    select("Auto Mode");
+    wait(pane => /^> Auto Mode\s+Off · Default/m.test(pane));
+    key("Enter");
+    wait(pane => /^> Current session \(Inherit\)/m.test(pane) && pane.includes("This workspace (Inherit)") && pane.includes("All sessions (Off)"));
+    key("Enter");
+    wait(pane => pane.includes("Auto Mode · Current session") && pane.includes("→ Off"));
+    key("Down"); key("Enter");
+    wait(pane => pane.includes("Auto Mode · Shadow · Current session") && /^> Current session \(Shadow\)/m.test(pane));
+    key("Enter");
+    wait(pane => pane.includes("→ Off"));
+    key("Down"); key("Down"); key("Enter");
+    wait(pane => pane.includes("Auto Mode · Auto · Current session"));
+    key("Up");
+    wait(pane => /^> User Proxy preferences/m.test(pane));
+    key("Enter");
+    wait(pane => pane.includes("User Proxy preferences") && pane.includes("newline"));
+    send("Prefer reversible changes."); key("Enter");
+    wait(pane => pane.includes("Auto Mode · Auto · Current session"));
+    key("Up"); key("Enter");
+    wait(pane => pane.includes("Prefer reversible changes.") && pane.includes("newline"));
+    key("Escape");
+    wait(pane => pane.includes("Auto Mode · Auto · Current session"));
+    key("Escape");
+    wait(pane => pane.includes("Harness settings") && /^> Auto Mode\s+Auto · Current session/m.test(pane));
     select("Completion delivery");
     wait(pane => /Completion delivery\s+When idle/.test(pane) && pane.includes("Ctrl+S saves your default"));
     key("Enter");
@@ -210,6 +234,8 @@ export default function(pi){
     wait(pane => existsSync(ready) && pane.includes("Reloaded keybindings"));
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
+    select("Auto Mode");
+    assert.match(screen(), /^> Auto Mode\s+Auto · Current session/m);
     select("Completion delivery");
     assert.match(screen(), /Completion delivery\s+During run/);
     select("Tool output");
@@ -231,6 +257,8 @@ export default function(pi){
     wait(() => existsSync(ready));
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
+    select("Auto Mode");
+    assert.match(screen(), /^> Auto Mode\s+Off · Default/m);
     select("Completion delivery");
     wait(pane => /Completion delivery\s+During run/.test(pane) && pane.includes("Using the default."));
     key("Enter");
@@ -244,6 +272,16 @@ export default function(pi){
     wait(() => existsSync(ready));
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
+    select("Auto Mode");
+    assert.match(screen(), /^> Auto Mode\s+Auto · Current session/m);
+    key("Enter");
+    wait(pane => /^> Current session \(Auto\)/m.test(pane));
+    key("Enter");
+    wait(pane => pane.includes("Auto Mode · Current session") && pane.includes("→ Off"));
+    key("Enter");
+    wait(pane => pane.includes("Auto Mode · Off · Current session"));
+    key("Escape");
+    wait(pane => pane.includes("Harness settings") && /^> Auto Mode\s+Off · Current session/m.test(pane));
     select("Completion delivery");
     wait(pane => /Completion delivery\s+During run/.test(pane) && pane.includes("Using this session’s setting."));
     key("Escape");

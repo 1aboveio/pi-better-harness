@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import registerNativeCompaction, { nativeCompactionSetting } from "../native-compaction/index.ts";
+import { autoModeSettingsLink } from "./auto-mode.ts";
 import { availableActions, harnessMenu } from "./commands.ts";
 import { chooseHarnessSetting } from "./page.ts";
 import { createSettingsRegistry } from "./registry.ts";
@@ -24,7 +25,7 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
       }
     };
     while (true) {
-      const links = registry.list();
+      const links = [...registry.list(), autoModeSettingsLink(ctx)];
       const controls = registry.controls();
       const available = availableActions(actions, links, controls);
       try {

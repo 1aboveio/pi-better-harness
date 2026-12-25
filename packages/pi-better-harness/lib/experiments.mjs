@@ -4,6 +4,8 @@ import { experimentDigest, experimentStore, snapshotExperimentData } from "./exp
 import { assertEvidence, assertScope, fields, pinSpec, requireExperiment, text,
   validateDataset, validateRubric, verifyReconstruction } from "./experiment-spec.mjs";
 
+export { experimentDigest } from "./experiment-store.mjs";
+
 const armNames = ["baseline", "candidate"];
 const errorMessage = error => error instanceof Error ? error.message : String(error);
 

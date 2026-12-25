@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import userProxy from "../extensions/user-proxy/index.ts";
+import { setAutoMode, setAutoModeForScope } from "../extensions/user-proxy/settings.ts";
+import { callbackQuestionCompletion, goalQuestionCompletion, intent, nativeQuestionSession, question,
+  questionCallId } from "./fixtures/user-proxy-native.mjs";
+
+const timeout = 10000;
+const keyset = { questionIndex: 0, kind: "option", answer: "Keyset (Recommended)" };
+const offset = { questionIndex: 0, kind: "option", answer: "Offset" };
+const select = (questionIndex, ...optionIndexes) => ({ questionIndex, optionIndexes });
+const reply = (questionIndex, text) => ({ questionIndex, text });
+const decision = (disposition, rationale, answers) => ({ disposition, rationale, evidence: ["intent"], ...(answers && { answers }) });
+const recommendation = decision("accept_recommendation", "The existing stable row key preserves the report shape.", [select(0, 0)]);
+
+async function proxySession(t, { mode, activeGoal = false, questions, extensions = [], timeoutMs = 8000, revision = () => "fixture-role-v1" }) {
+  const started = Promise.withResolvers();
+  const output = Promise.withResolvers();
+  const prompts = [];
+  const owner = await nativeQuestionSession(t, { questions, activeGoal, extensions: [...extensions,
+    pi => userProxy(pi, { timeoutMs, resolveProxy: () => ({
+      model: "fixture/proxy", thinking: "off", revision: revision(),
+      async decide(prompt, signal) {
+        prompts.push(prompt);
+        started.resolve({ prompt, signal });
+        return output.promise;
+      },
+    }) }),
+  ] });
+  // Off exercises first-use default selection through the real settings path.
+  if (mode !== "off") setAutoMode(owner.ctx, mode);
+  return { ...owner, prompts, resolve: output.resolve, reject: output.reject, waitForDecision: () => owner.duringQuestion(started.promise, "User Proxy inference") };
+}
+
+for (const [name, change] of [
+  ["disable and re-enable", owner => { setAutoMode(owner.ctx, "off"); setAutoMode(owner.ctx, "auto"); }],
+  ["change scope", owner => { setAutoModeForScope(owner.ctx, "workspace", "auto"); setAutoModeForScope(owner.ctx, "session", "inherit"); }],
+  ["model unavailable", owner => owner.reject(new Error("unavailable"))],
+  ["model timeout", async owner => { await owner.waitForAudit(); }],
+  ["role edited", (_, role) => { role.revision++; }],
+  ["stale task", owner => owner.manager.appendCustomEntry("pi-better-harness:outcome", { version: 1, newTask: true, outcome: { status: "active", objective: "Another task" } })],
+  ["explicit pause", owner => owner.manager.appendCustomEntry("pi-better-harness:outcome", { version: 1, outcome: { status: "paused", objective: intent } })],
+  ["duplicate prompt", async owner => owner.pi.events.emit("rpiv:ask-user:prompt", await owner.pending())],
+]) test(`Auto leaves the native question manual after ${name}`, { timeout }, async t => {
+  const role = { revision: 1 };
+  const owner = await proxySession(t, { mode: "auto", revision: () => String(role.revision), timeoutMs: name === "model timeout" ? 50 : 8000 });
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+  await change(owner, role);
+  owner.resolve(recommendation);
+  const record = await owner.waitForAudit();
+  assert.equal(record.receipt, "manual");
+  const extra = name === "duplicate prompt" ? [["prompt", questionCallId]] : [];
+  owner.assertPending(extra);
+  await owner.manualAnswer();
+  const { result, audit } = await owner.finish([offset], extra);
+  assert.equal(audit.length, 1);
+  assert.equal(result.details.userProxy, undefined);
+  assert.equal(owner.prompts.length, 1);
+  assert.deepEqual(owner.receipts, []);
+});
+
+test("a manual answer wins and cancels pending inference without a second result", { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto" });
+  owner.start();
+  await owner.pending();
+  const { signal } = await owner.waitForDecision();
+  await owner.manualAnswer();
+  const { result } = await owner.finish([offset]);
+  assert.ok(signal.aborted);
+  owner.resolve(recommendation);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(result.details.userProxy, undefined);
+  assert.deepEqual(owner.receipts, []);
+});
+
+for (const prompt of ["Approve the operation?", "Which MFA code should I enter?", "Grant sandbox write permission?", "Skip the required acceptance checks?", "是否允许发布？"]) {
+  test(`Auto does not send a reserved question to the model: ${prompt}`, { timeout }, async t => {
+    const owner = await proxySession(t, { mode: "auto", questions: [{ ...question, question: prompt }] });
+    owner.start();
+    await owner.pending();
+    assert.equal((await owner.waitForAudit()).receipt, "manual");
+    assert.deepEqual(owner.prompts, []);
+    owner.assertPending();
+    await owner.manualAnswer();
+    await owner.finish([offset]);
+  });
+}
+
+function assertDecision(record, mode, expected) {
+  assert.ok(record, "the session has a User Proxy audit record");
+  assert.equal(record.mode, mode);
+  assert.equal(record.decision?.disposition, expected.disposition);
+  assert.equal(record.decision?.rationale, expected.rationale);
+  assert.deepEqual(record.decision?.evidence, expected.evidence);
+  assert.deepEqual(record.decision?.answers, expected.answers);
+}
+
+function assertAutomatic(owner, finished, expected) {
+  assert.equal(owner.prompts.length, 1, "one inference for the actual question");
+  assert.equal(owner.receipts.length, 1, "one provider answer attempt");
+  const receipt = owner.receipts[0];
+  assert.equal(receipt.toolCallId, questionCallId);
+  assert.equal(receipt.ok, true);
+  assert.ok(receipt.requestId);
+  const record = finished.audit.at(-1);
+  assertDecision(record, "auto", expected);
+  assert.equal(record.receipt, "delivered");
+  assert.equal(record.requestId, receipt.requestId);
+  assert.equal(record.sessionId, owner.manager.getSessionId());
+  assert.equal(record.toolCallId, questionCallId);
+  assert.equal(finished.result.details.userProxy?.source, "User Proxy");
+  assert.equal(finished.delivered.details.userProxy?.source, "User Proxy");
+  assert.equal(finished.delivered.details.userProxy?.requestId, receipt.requestId);
+}
+
+for (const activeGoal of [false, true]) {
+  const sessionType = activeGoal ? "Goal" : "instruction-only";
+
+  test(`${sessionType} Off preserves the original manual question`, { timeout }, async t => {
+    const owner = await proxySession(t, { mode: "off", activeGoal });
+    owner.start();
+    await owner.pending();
+    owner.assertPending();
+    await owner.manualAnswer();
+    const { result } = await owner.finish([offset]);
+    assert.deepEqual(owner.prompts, []);
+    assert.deepEqual(owner.receipts, []);
+    assert.equal(result.details.userProxy, undefined);
+  });
+
+  test(`${sessionType} Shadow records the proposal and waits for the user's actual selection`, { timeout }, async t => {
+    const owner = await proxySession(t, { mode: "shadow", activeGoal });
+    owner.start();
+    await owner.pending();
+    await owner.waitForDecision();
+    owner.resolve(recommendation);
+    const record = await owner.waitForAudit();
+    assertDecision(record, "shadow", recommendation);
+    assert.equal(record.receipt, "shadow");
+    owner.assertPending();
+    await owner.manualAnswer();
+    const { result, audit } = await owner.finish([offset]);
+    assertDecision(audit.at(-1), "shadow", recommendation);
+    assert.equal(owner.prompts.length, 1);
+    assert.deepEqual(owner.receipts, []);
+    assert.equal(result.details.userProxy, undefined);
+  });
+
+  test(`${sessionType} Auto answers the recommendation and the owner receives queued work`, { timeout }, async t => {
+    const callback = activeGoal ? undefined : callbackQuestionCompletion();
+    const owner = await proxySession(t, { mode: "auto", activeGoal, extensions: callback ? [callback.extension] : [] });
+    const goalWork = activeGoal ? goalQuestionCompletion(owner) : undefined;
+    callback?.prepare(owner);
+    owner.start();
+    await owner.pending();
+    const { prompt, signal } = await owner.waitForDecision();
+    assert.equal(signal.aborted, false);
+    for (const text of [intent, question.question, ...question.options.map(option => option.label)]) assert.ok(prompt.includes(text));
+
+    if (goalWork) goalWork.complete();
+    else await callback.complete();
+    owner.assertPending();
+    owner.resolve(recommendation);
+    const finished = await owner.finish([keyset]);
+    assertAutomatic(owner, finished, recommendation);
+    if (goalWork) goalWork.assertDelivered(finished.entries);
+    else callback.assertDelivered(owner, finished.entries);
+  });
+}
+
+const noRecommendation = { ...question, options: [{ ...question.options[0], label: "Keyset" }, question.options[1]] };
+const checks = {
+  header: "Coverage", question: "Which existing report test cases should cover pagination?", multiSelect: true,
+  options: [{ label: "Empty report", description: "Assert the first page is empty." },
+    { label: "Tied row keys", description: "Assert that tied rows stay on stable pages." },
+    { label: "Large report", description: "Exercise three pages of rows." }],
+};
+const custom = "Reuse the report's cursor helper and keep the current response fields.";
+const investigate = "Check whether the existing row key is unique across ties, then choose the paging method.";
+const automaticCases = [
+  { name: "an alternative to the recommendation", decision: decision("select_alternative", "The existing page-number helper fits the consumer.", [select(0, 1)]), expected: [offset] },
+  { name: "multiple selections and a second question without a recommendation", questions: [checks, noRecommendation],
+    decision: decision("select_alternative", "Empty reports and ties cover the relevant cases. Use the page-number helper.", [select(0, 0, 1), select(1, 1)]),
+    expected: [{ questionIndex: 0, kind: "multi", answer: null, selected: ["Empty report", "Tied row keys"] }, { ...offset, questionIndex: 1 }] },
+  { name: "a custom response", decision: decision("respond", "A helper already exists for this report.", [reply(0, custom)]),
+    expected: [{ questionIndex: 0, kind: "custom", answer: custom }] },
+  { name: "a targeted investigation", decision: decision("investigate", "Uniqueness determines whether the stable key is sufficient.", [reply(0, investigate)]),
+    expected: [{ questionIndex: 0, kind: "custom", answer: investigate }] },
+];
+
+for (const scenario of automaticCases) test(`Auto delivers ${scenario.name} through rpiv`, { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", questions: scenario.questions });
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+  owner.resolve(scenario.decision);
+  assertAutomatic(owner, await owner.finish(scenario.expected), scenario.decision);
+});
+
+const escalation = decision("escalate", "The user must confirm the report's paging preference.");
+const ambiguous = { ...question, options: [question.options[0], { ...question.options[1], label: "Offset (Recommended)" }] };
+const manualCases = [
+  { name: "an explicit escalation", decision: escalation, expected: offset },
+  { name: "an out-of-range proxy selection", decision: decision("select_alternative", "Use a supplied option.", [select(0, 2)]), expected: offset },
+  { name: "an ambiguous recommendation", questions: [ambiguous], expected: { ...offset, answer: "Offset (Recommended)" } },
+];
+
+for (const scenario of manualCases) test(`Auto preserves manual handling for ${scenario.name}`, { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", questions: scenario.questions });
+  owner.start();
+  await owner.pending();
+  if (scenario.decision) {
+    await owner.waitForDecision();
+    owner.resolve(scenario.decision);
+  }
+  const record = await owner.waitForAudit();
+  assert.equal(record.mode, "auto");
+  assert.match(record.reason, /\S/);
+  assert.equal(record.receipt, "manual");
+  if (scenario.decision === escalation) assertDecision(record, "auto", escalation);
+  owner.assertPending();
+  await owner.manualAnswer();
+  const { result } = await owner.finish([scenario.expected]);
+  assert.equal(owner.prompts.length, scenario.decision ? 1 : 0);
+  assert.deepEqual(owner.receipts, []);
+  assert.equal(result.details.userProxy, undefined);
+});

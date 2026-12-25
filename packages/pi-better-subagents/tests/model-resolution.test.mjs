@@ -154,7 +154,8 @@ describe("T07 approved defaults", () => {
         ]);
         try {
             const attachments = assessCatalog(snapshot, { registry, foregroundModel: "xai/grok-4.7" });
-            assert.equal(attachments.length, APPROVED.length);
+            assert.deepEqual(attachments.filter(item => item.launchable).map(item => item.id).sort(),
+                APPROVED.map(([id]) => id).sort());
             for (const [id, modelId, effort] of APPROVED) {
                 const attachment = attachments.find((item) => item.id === id);
                 assert.ok(attachment, id);
