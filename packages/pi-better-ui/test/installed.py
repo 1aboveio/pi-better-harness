@@ -19,7 +19,9 @@ import time
 
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
-CASES = ["reuse", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "parentfail", "revoked", "restricted", "branch", "print", "json", "rpc"]
+REDRAW_PAIRS = 30
+CASES = ["reuse", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
+         "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc"]
 
 
 def invoke(command, root, env):
@@ -75,7 +77,7 @@ def prepare(root, packaged, pi, case):
     (agent / "settings.json").write_text(json.dumps({"defaultProjectTrust": "never", "quietStartup": True,
           "codemode": {"mode": "only"}, "cacheWarming": {"enabled": False}}))
     (agent / "mcp.json").write_text(json.dumps({"mcpServers": {name: {"command": shutil.which("node"),
-          "args": [str(HERE / "fixtures/source.mjs"), name], "env": {"UI_TEST_TRACE": env["UI_TEST_TRACE"]},
+          "args": [str(HERE / "fixtures/source.mjs"), name], "env": {"UI_TEST_TRACE": env["UI_TEST_TRACE"], "UI_TEST_CASE": case},
           "exposure": "codemode"} for name in ["catalog", "issues"]}}))
     shutil.copytree(HERE / "fixtures/domain", agent / "skills/synthetic-sources")
     invoke([pi, "install", str(packaged)], root, env)
@@ -93,13 +95,18 @@ def run(case, root, packaged, pi):
         return live(root, env, base)
     base += ["--model", "synthetic-ui/fixture"]
     prompt = "/skill:interactive-results Browse what I can use"
+    # Wait for each focus transition on the actual terminal before sending another key.
+    redraws = [("> Use selection", "\x1b[Z"), ("> Fields: [x] net", "\t")] * REDRAW_PAIRS
+    redraws[-1] = ("> Fields: [x] net", "\t\r")
     steps = {
         "reuse": [("Search (17/17)", MARKER), ("Search (1/17)", "\t "), ("Selected: d8", "\t\t\r\t "),
-                  ("[x] net", "\t\r\r"), ("READY_1", "Where do I find fees?\r"),
+                  ("[x] net", "\t"), *redraws, ("READY_1", "\x15Where do I find fees?\r"),
                   ("Search (2/2)", "\x1b"), ("READY_2", "Continue with my selection\r")],
         "cancel": [("Search (17/17)", "\x1b")],
         "branch": [("Search (17/17)", "\x1b"), ("READY_1", "/redirect-fixture\r"),
                    ("BRANCH_CHANGED", "Try the old view\r")],
+        "refresh": [("Search (17/17)", "\x1b"), ("READY_1", "Refresh the catalog\r"), ("Search (17/17)", "\x1b")],
+        "session": [("Search (17/17)", "\x1b"), ("READY_1", "/new\r"), ("NEW_SESSION", f"{prompt}\r")],
         "issues": [("Search (2/2)", "Searchable"), ("Search (1/2)", "\t "), ("Selected: 92", "\x1b[Z\x1b[Z\r")],
     }.get(case, [])
     if case == "print":
@@ -131,10 +138,12 @@ def run(case, root, packaged, pi):
     (root / "output.ansi").write_bytes(output)
     entries = trace(root)
     by = lambda kind: [entry for entry in entries if entry["kind"] == kind]
-    session, = (root / "agent/sessions").rglob("*.jsonl")
-    history = session.read_text()
+    sessions = list((root / "agent/sessions").rglob("*.jsonl"))
+    assert len(sessions) == (2 if case == "session" else 1)
+    history = "\n".join(session.read_text() for session in sessions)
     assert MARKER not in history and "z" * 100 not in history
-    assert len(by("mcp")) == (0 if case in ["deny", "restricted"] else 2 if case == "ambiguous" else 1), entries
+    expected_reads = {"deny": 0, "restricted": 0, "ambiguous": 2, "concurrent": 2, "refresh": 2}
+    assert len(by("mcp")) == expected_reads.get(case, 1), entries
     assert by("request")[0]["skill"], entries
     assert all(not row["marker"] and not row["padding"] and row["stablePrefix"] for row in by("request")), entries
     renders = by("render")
@@ -144,10 +153,15 @@ def run(case, root, packaged, pi):
         assert not capture["markerText"] and capture["markerStructured"] and capture["markerTemp"] and by("mcp")[0]["bytes"] > 20480
         selection = json.loads(renders[0]["text"])
         assert (selection["ids"], selection["fields"]) == (["d8"], ["net"])
+        assert by("turn")[0]["draft"] == "DRAFT_IN_PROGRESS"
+        assert b"DRAFT_IN_PROGRESS" in output[output.rindex(b"> Fields: [x] net"):]
+        assert "DRAFT_IN_PROGRESS" not in history
+        assert output.count(b"> Use selection") >= REDRAW_PAIRS and output.count(b"> Fields: [x] net") >= REDRAW_PAIRS
+        print(f"reuse: {len(redraws)} acknowledged PTY redraws before submit, one source read and two model requests", flush=True)
         assert json.loads(renders[1]["text"]) == {"cancelled": True}
         assert [line["requests"] for line in by("turn")] == [2, 3, 4]
         assert [line["actions"] for line in by("request")] == [0, 0, 1, 1]
-        invoke(base + ["--session", str(session), "-p", "Open again"], root, {**env, "UI_TEST_CASE": "resume"})
+        invoke(base + ["--session", str(sessions[0]), "-p", "Open again"], root, {**env, "UI_TEST_CASE": "resume"})
         extra = trace(root)[len(entries):]
         assert len([event for event in extra if event["kind"] == "mcp"]) == 0
         assert next(event for event in extra if event["kind"] == "request")["actions"] == 1
@@ -164,11 +178,43 @@ def run(case, root, packaged, pi):
         first, second = by("declaration")
         assert first["input"]["ref"] == second["input"]["ref"] != "missing"
         assert "No current snapshot" in renders[1]["text"] and len(by("request")) == 4
-    elif case in ["deny", "redact", "mixed", "ambiguous", "parentfail", "revoked", "restricted"]:
+    elif case == "refresh":
+        old, fresh = [event["ref"] for event in by("binding")]
+        assert old != fresh and [event["input"]["ref"] for event in by("declaration")] == [old, old, fresh]
+        assert json.loads(renders[0]["text"]) == json.loads(renders[2]["text"]) == {"cancelled": True}
+        assert "No current snapshot" in renders[1]["text"] and [event["requests"] for event in by("turn")] == [2, 5]
+    elif case == "session":
+        first, new = by("session")
+        assert new["reason"] == "new" and first["id"] != new["id"]
+        binding, = by("binding")
+        assert [event["input"]["ref"] for event in by("declaration")] == [binding["ref"], binding["ref"]]
+        assert json.loads(renders[0]["text"]) == {"cancelled": True}
+        assert "No current snapshot" in renders[1]["text"] and len(by("request")) == 4
+    elif case == "claim-revoked":
+        assert by("claim") == [{"kind": "claim", "accepted": False, "disclosed": False}]
+        assert json.loads(renders[0]["text"]) == {"cancelled": True} and len(by("request")) == 2
+    elif case in ["deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail", "revoked", "restricted"]:
         assert b"Search (17/17)" not in output and len(by("request")) == 3
         assert ("Call ui_render alone" if case == "mixed" else "No current snapshot") in renders[0]["text"]
         if case == "mixed":
             assert "Other tool ran" in history
+        if case in ["concurrent", "late"]:
+            binding, = by("binding")
+            declaration, = by("declaration")
+            assert declaration["input"]["ref"] == binding["ref"]
+            assert all(not event["error"] and event["markerStructured"] for event in by("capture"))
+        if case == "concurrent":
+            first, second = by("source-start")
+            assert first["parent"] == second["parent"] and first["id"] != second["id"]
+            assert set(event["id"] for event in by("capture")) == {first["id"], second["id"]}
+            assert entries.index(by("mcp")[-1]) < entries.index(by("capture")[0])
+            assert "Binding is ambiguous" in renders[0]["text"]
+        if case == "late":
+            start, = by("source-start")
+            invalidation, = by("invalidate")
+            end, = by("capture")
+            assert start["id"] == invalidation["pending"] == end["id"]
+            assert entries.index(start) < entries.index(invalidation) < entries.index(end)
     else:
         assert b"17 rows" in output and "17 rows" in renders[0]["text"] and len(by("request")) == 3
     assert all(item["closed"] for item in renders)

@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import type { PiUiHandle } from "../../src/interaction.ts";
 
 const scenario = process.env.UI_TEST_CASE;
 const trace = process.env.UI_TEST_TRACE!;
@@ -15,9 +16,33 @@ export default function (pi: ExtensionAPI) {
   let requests = 0;
   let turns = 0;
   let boundRef: string | undefined;
-  let viewHandle: { current(): unknown } | undefined;
-  pi.events.on("pi-ui/1:register", (value: any) => { viewHandle = value.handle; });
-  pi.on("session_start", () => pi.events.emit("pi-ui/1:discover", undefined));
+  let previousRef: string | undefined;
+  let viewHandle: PiUiHandle | undefined;
+  pi.events.on("pi-ui/1:register", value => {
+    const { handle } = value as { handle: PiUiHandle };
+    if (viewHandle === handle) return;
+    viewHandle = handle;
+    if (scenario === "claim-revoked") {
+      handle.subscribe(availability => {
+        if (availability?.status === "claimed") pi.events.emit("pi-ui/1:invalidate", undefined);
+        if (availability?.status === "available") {
+          const claim = handle.claim(availability.view, "fixture-presenter");
+          log("claim", { accepted: claim.ok, disclosed: "present" in claim });
+        }
+      });
+    }
+  });
+  pi.on("session_start", (event, ctx) => {
+    pi.events.emit("pi-ui/1:discover", undefined);
+    if (scenario !== "session") return;
+    log("session", { reason: event.reason, id: ctx.sessionManager.getSessionId() });
+    if (event.reason === "new") {
+      // The test deliberately carries the stale reference across Pi's runtime replacement.
+      previousRef = readFileSync(trace, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
+        .find(entry => entry.kind === "binding")?.ref;
+      ctx.ui.notify("NEW_SESSION", "info");
+    }
+  });
   if (scenario === "branch") {
     pi.registerCommand("redirect-fixture", {
       description: "Move to the initial user message for the isolation check",
@@ -34,32 +59,47 @@ export default function (pi: ExtensionAPI) {
     if (scenario === "deny" && event.toolName === source) return { block: true, reason: "Synthetic permission denied" };
     if (event.toolName === "ui_render") {
       log("declaration", { id: event.toolCallId, input: event.input });
-      if (scenario === "cancel" && ctx.hasUI) ctx.ui.setEditorText("DRAFT_IN_PROGRESS");
+      if ((scenario === "cancel" || (scenario === "reuse" && requests === 2)) && ctx.hasUI) ctx.ui.setEditorText("DRAFT_IN_PROGRESS");
       if (scenario === "revoked") pi.events.emit("pi-ui/1:invalidate", undefined);
+    }
+  });
+  pi.on("tool_execution_start", event => {
+    if ((scenario === "concurrent" || scenario === "late") && event.toolName === source) {
+      log("source-start", { id: event.toolCallId, parent: event.parentToolCallId });
     }
   });
   pi.on("tool_result", event => {
     if (scenario === "redact" && event.toolName === source) return { content: [{ type: "text", text: "Withheld" }] };
+    if (scenario === "late" && event.toolName === source) {
+      log("invalidate", { pending: event.toolCallId });
+      pi.events.emit("pi-ui/1:invalidate", undefined);
+    }
   });
   pi.on("tool_execution_end", (event, ctx) => {
     const text = event.result.content.map(item => item.type === "text" ? item.text : "").join("");
-    if (event.toolName === "ui_bind" && !event.isError) boundRef = text;
+    if (event.toolName === "ui_bind" && !event.isError) {
+      previousRef = boundRef;
+      boundRef = text;
+      log("binding", { ref: boundRef });
+    }
     if (event.toolName.startsWith("mcp__")) {
       const path = (event.result.details as { fullOutputPath?: string })?.fullOutputPath;
-      log("capture", { error: event.isError, markerText: text.includes(marker), markerStructured: JSON.stringify(event.result.structuredContent ?? null).includes(marker),
+      log("capture", { id: event.toolCallId, error: event.isError, markerText: text.includes(marker), markerStructured: JSON.stringify(event.result.structuredContent ?? null).includes(marker),
         markerTemp: path ? readFileSync(path, "utf8").includes(marker) : false });
     }
     if (event.toolName === "ui_render") log("render", { id: event.toolCallId, text, draft: ctx.ui.getEditorText(), closed: !viewHandle?.current() });
   });
   pi.on("agent_end", (event, ctx) => {
-    log("turn", { number: ++turns, requests });
+    log("turn", { number: ++turns, requests, draft: ctx.ui.getEditorText() });
     const last = event.messages.at(-1);
     if (scenario === "live" && last?.role === "assistant" && last.stopReason === "error") {
       log("provider-error", { message: (last.errorMessage ?? "Unknown provider error").replaceAll(process.env.OPENAI_API_KEY ?? "<unset>", "[redacted]").slice(0, 250) });
       ctx.shutdown();
       return;
     }
-    if (((scenario === "reuse" || scenario === "live") && turns < 3) || (scenario === "branch" && turns === 1)) ctx.ui.notify(`READY_${turns}`, "info");
+    const waitsForInput = ((scenario === "reuse" || scenario === "live") && turns < 3) ||
+      ((scenario === "branch" || scenario === "refresh" || (scenario === "session" && boundRef)) && turns === 1);
+    if (waitsForInput) ctx.ui.notify(`READY_${turns}`, "info");
     else if (ctx.mode === "tui") ctx.shutdown();
   });
 
@@ -90,19 +130,26 @@ export default function (pi: ExtensionAPI) {
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
         skill: encoded.includes("Interactive results") });
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
-      const ref = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/)?.[0] ??
-        ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined) ?? "missing";
+      const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
+      const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];
+      const currentRef = scenario === "refresh" ? visibleRefs.at(-1) : visibleRefs[0];
+      const ref = (reopeningPrevious ? previousRef : currentRef ??
+        ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
-      if (requests === 1 && scenario !== "resume") {
-        const code = `const { ref } = await tools.ui_bind({name: '${source}'}); const value = await tools.${source}({});
+      if ((requests === 1 && scenario !== "resume" && !reopeningPrevious) || (scenario === "refresh" && requests === 3)) {
+        const read = `tools.${source}({})`;
+        const result = scenario === "concurrent" ? `(await Promise.all([${read}, ${read}]))[0]` : `await ${read}`;
+        const code = `const { ref } = await tools.ui_bind({name: '${source}'}); const value = ${result};
           ${scenario === "ambiguous" ? `await tools.${source}({});` : ""}
           ${scenario === "parentfail" ? "throw Error('Synthetic parent failure after read');" : ""}
           if (value.isError) return {ref, error: 'source unavailable'};
           const data = value.structuredContent ?? JSON.parse(value.content[0].text);
           const path = Object.keys(data)[0]; return {ref, path, fields: Object.keys(data[path][0])}`;
         content = [call("codemode", { code })];
-      } else if ((requests === 1 && scenario === "resume") || requests === 2 ||
-          ((scenario === "reuse" || scenario === "branch") && requests === 3)) {
+      } else if ((requests === 1 && (scenario === "resume" || reopeningPrevious)) ||
+          (requests === 2 && !(scenario === "session" && !boundRef)) ||
+          ((scenario === "reuse" || scenario === "branch") && requests === 3) ||
+          (scenario === "refresh" && (requests === 4 || requests === 5))) {
         const fees = scenario === "reuse" && requests === 3;
         const input = scenario === "issues" ? { ref, title: "Browse issues", path: ["nodes"], key: "number", columns: columns("title", "state") } :
           { ref, title: fees ? "Compare fee sources" : "Browse catalog", path: ["items"], key: "id", fields: "fields",

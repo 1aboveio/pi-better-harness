@@ -53,11 +53,13 @@ export class Interaction {
   claim(view: string, route: string): ReturnType<PiUiHandle["claim"]> {
     if (typeof route !== "string" || !route || route.length > 128 || view !== this.view.view || !this.live()) return refused("View is unavailable.");
     if (this.#claim) return refused("View is already open elsewhere.");
-    const epoch = randomUUID();
-    const present = { ...this.view, version: VERSION, epoch, initial: this.state } as const;
+    const claim = { route, epoch: randomUUID() };
+    const present = { ...this.view, version: VERSION, epoch: claim.epoch, initial: this.state } as const;
     if (Buffer.byteLength(JSON.stringify(present)) > 512 * 1024) return refused("View exceeds the web size limit. Continue in the terminal.");
-    this.#claim = { route, epoch };
+    this.#claim = claim;
     this.changed();
+    // A subscriber can synchronously revoke or replace this claim.
+    if (this.#claim !== claim || !this.live()) return refused("View or claim is stale.");
     return { ok: true, present: structuredClone(present) };
   }
 

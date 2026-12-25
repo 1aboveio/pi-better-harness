@@ -7,7 +7,7 @@ type Theme = ExtensionContext["ui"]["theme"];
 type Area = "search" | "rows" | "sort" | "details" | "fields" | "submit";
 const areas: Area[] = ["search", "rows", "sort", "details", "fields", "submit"];
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-const wrapIndex = (index: number, length: number) => (index + length) % length;
+const wrapIndex = (index: number, length: number) => ((index % length) + length) % length;
 
 export function terminalView(interaction: Interaction, theme: Theme, keys: KeybindingsManager,
   redraw: () => void, height: () => number) {

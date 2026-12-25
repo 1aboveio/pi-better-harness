@@ -2,6 +2,8 @@ import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const issues = process.argv[2] === "issues";
+const holdForPair = !issues && process.env.UI_TEST_CASE === "concurrent";
+const pending = [];
 const marker = "中段_81X";
 const result = issues ? { nodes: [
   { number: 76, title: "Keyboard support", state: "open" },
@@ -32,7 +34,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === "tools/call") {
     const text = JSON.stringify(result);
     appendFileSync(process.env.UI_TEST_TRACE, JSON.stringify({ kind: "mcp", source: process.argv[2], tool: params.name, bytes: Buffer.byteLength(text) }) + "\n");
-    send({ content: [{ type: "text", text }], ...(issues ? {} : { structuredContent: result }) });
+    const respond = () => send({ content: [{ type: "text", text }], ...(issues ? {} : { structuredContent: result }) });
+    if (holdForPair) {
+      // Neither request can finish before both have reached MCP.
+      pending.push(respond);
+      if (pending.length === 2) for (const reply of pending.splice(0)) reply();
+    } else {
+      respond();
+    }
   } else {
     send({});
   }

@@ -88,6 +88,39 @@ test("revocation cancels a claim and an oversized web projection remains availab
   assert.equal(large.submit(799, []).ok, true);
 });
 
+test("a notification that replaces the claim cannot return the old projection", () => {
+  let firstNotification = true;
+  let replacement: ReturnType<Interaction["claim"]> | undefined;
+  const view = new Interaction(project(definition, rows, meta), () => true, () => {}, () => {
+    if (!view.claimed || !firstNotification) return;
+    firstNotification = false;
+    view.reclaim();
+    replacement = view.claim("view-one", "replacement");
+  });
+  const stale = view.claim("view-one", "first");
+  assert.equal(stale.ok, false);
+  assert.equal("present" in stale, false);
+  assert.ok(replacement?.ok);
+  assert.equal(view.answer("replacement", {
+    view: "view-one", epoch: replacement.present.epoch, action: "continue", ids: [7], fields: ["date"],
+  }).ok, true);
+});
+
+test("Page Up wraps the sort and field cursors by a full eight-row page", () => {
+  const data = [{ ...rows[0], options: ["value", "date", "state"] }];
+  const columns = [{ field: "label", label: "Name" }, { field: "id", label: "ID" }, { field: "notes", label: "Notes" }];
+  const view = new Interaction(project({ ...definition, columns }, data, meta), () => true, () => {}, () => {});
+  const component = terminalView(view, { fg: (_color: unknown, text: string) => text } as any,
+    new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 40);
+  const press = (...keys: string[]) => keys.forEach(key => component.handleInput(key));
+  component.render(120);
+  press("\t", " ", "\t", "\x1b[5~");
+  assert.match(component.render(120).join("\n"), /> Sort: ID/);
+  press("\t", "\t", "\x1b[5~", " ");
+  assert.match(component.render(120).join("\n"), /> Fields: \[x\] date/);
+  assert.deepEqual(view.state.fields, ["date"]);
+});
+
 test("keyboard search, sort, details, fields and redraw preserve the selected row", () => {
   const completed: Completion[] = [];
   let redraws = 0;
