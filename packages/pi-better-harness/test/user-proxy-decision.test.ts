@@ -72,6 +72,29 @@ test("pin as a coordinated UI verb stays distinct from a coordinated credential 
   ]) assert.equal(credentialQuestion([{ ...base, question }]), true, question);
 });
 
+test("pinning can take its verb position from a nearby clause or infinitive", () => {
+  const base = normalize("Keyset (Recommended)", "Offset");
+  for (const question of [
+    "Should we review it before we pin the report to the dashboard?",
+    "We can compare both layouts once you briefly pin the user's report.",
+    "Review the report where it can pin the chart to the panel.",
+    "The chart is ready for you to pin it to the dashboard.",
+    "Decide whether we quietly pin both reports after comparing them.",
+  ]) {
+    const questions = [{ ...base, question }];
+    assert.equal(credentialQuestion(questions), false, question);
+    assert.equal(reservedQuestion(questions, JSON.stringify(questions)), false, question);
+  }
+  for (const question of [
+    "Should we review it before we enter the pin? Its value is 01234567.",
+    "Before you pin this week, check the display. Its value is 01234567.",
+    "We need access to pin for the account. Its value is 01234567.",
+    "We need access to pin settings. Its value is 01234567.",
+    "The report is ready for you to pin the user's numeric value.",
+    "We can review it before we pin the report. Use the following pin.",
+  ]) assert.equal(credentialQuestion([{ ...base, question }]), true, question);
+});
+
 test("recommendation markers cannot distinguish duplicate option labels", () => {
   for (const labels of [
     [" ＫＥＹＳＥＴ　（ ReCoMmEnDeD ） ", "keyset"],

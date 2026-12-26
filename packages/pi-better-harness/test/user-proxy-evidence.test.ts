@@ -122,6 +122,24 @@ test("decision assignments allow qualifiers around the human holder", () => {
   ]) assert.doesNotThrow(() => respectReservation(text), text);
 });
 
+test("human decision assignments survive local asides and punctuation", () => {
+  for (const assignment of [
+    "for me, and me alone",
+    "for me (personally)",
+    "for the end user (alone) to make",
+    "for the user \u2014 exclusively \u2014 to settle",
+    "for me to have the last word",
+    "for me to read and then to decide",
+  ]) assert.throws(() => respectReservation(`The final decision is ${assignment}.`), /Decision requires the user/, assignment);
+  for (const text of [
+    "The final decision is for me (personally) to read. Auto Mode can choose.",
+    "The decision is for the user, solely to view.",
+    "The decision is for the User Proxy, and the proxy alone.",
+    "The decision is for the user guide. Auto Mode can choose.",
+  ]) assert.doesNotThrow(() => respectReservation(text), text);
+  assert.throws(() => respectReservation("The decision is for me to read, but the user decides the method."), /Decision requires the user/);
+});
+
 test("equivalent parenthetical format annotations preserve a checkable condition", () => {
   for (const operand of [
     "with a colon separator ( : )",

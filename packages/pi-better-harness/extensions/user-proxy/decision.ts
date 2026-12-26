@@ -267,6 +267,8 @@ const actionJoin = String.raw`(?:[ \t]+(?:and|or|then)[ \t]+|,[ \t]*(?:(?:and|or
 // Coordinated actions can share the request. Stay inside a short local verb phrase.
 const pinActionPrefix = String.raw`${pinAdverbs}(?!(?:${pinNominal}|${pinModal})\b)${pinObjectWord}(?:[ \t]+${pinObjectWord}){0,5}${actionJoin}`;
 const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;,\n])[ \t]*(?:(?<request>${pinRequest})[ \t]+)?(?:${pinActionPrefix}){0,3}${pinAdverbs}$`, "iu");
+// A nearby subject or infinitive can establish a verb slot inside another clause.
+const pinLocalLead = new RegExp(String.raw`(?:^|[ \t\n(,])(?:(?<subject>i|we|you|they|it|${pinSubject}[ \t]+(?:${pinModal}))|to)[ \t]+${pinAdverbs}$`, "iu");
 const pinPossessor = String.raw`(?:${pinObjectWord}[ \t]+){0,3}[\p{L}-]+(?:['\u2019]s|s['\u2019])[ \t]+`;
 const pinObjectPrefix = String.raw`(?:${pinNominal}[ \t]+(?:${pinPossessor})?|${pinPossessor})`;
 const pinCredentialObject = new RegExp(String.raw`^[ \t]+(?:${pinObjectPrefix}?${pinObjectWords}${pinCredentialHead})\b`, "iu");
@@ -282,11 +284,13 @@ function credentialPin(content: string): boolean {
     const before = index > 160 ? `\0${content.slice(index - 160, index)}` : content.slice(0, index);
     const end = index + word.length;
     const after = content.length > end + 160 ? `${content.slice(end, end + 160)}\0` : content.slice(end);
-    const lead = pinVerbLead.exec(before);
+    const local = pinLocalLead.exec(before);
+    const lead = local ?? pinVerbLead.exec(before);
     if (!lead || pinCredentialObject.test(after) || pinTimeAdjunct.test(after)) return true;
     const object = pinVerbObject.exec(after);
     // A bare phrase at the start of a clause can also be a noun with a predicate, e.g. "Pin expires".
-    if (!object || (object.groups?.bare && !lead.groups?.request && !pinDestination.test(after.slice(object[0].length)))) return true;
+    if (!object || (object.groups?.bare && !lead.groups?.request && !local?.groups?.subject &&
+      !pinDestination.test(after.slice(object[0].length)))) return true;
   }
   return false;
 }

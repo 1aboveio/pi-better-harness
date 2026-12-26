@@ -58,13 +58,27 @@ function humanCustodyNoun(noun: string) {
   return String.raw`(?:${holderPossessive} ${controlModifiers}${noun}|(?:the )?${controlModifiers}${noun} of ${emphasis}${decisionHolder}(?!'s))`;
 }
 const humanCustody = String.raw`(?:(?:with|to|by|up to) ${emphasis}${decisionHolder}(?!'s)|in ${humanCustodyNoun("hands")}|(?:in|under) ${humanCustodyNoun("control")}|at ${humanCustodyNoun("discretion")})`;
-// A complete assignment can end at the holder. An explicit purpose must be a decision action.
-const humanAssignment = String.raw`for ${emphasis}${decisionHolder}(?!'s)(?: ${emphasisWord}){0,3}(?:(?=$|[.!?;])| to ${emphasis}(?:make|${decisionAction}))`;
+const humanAssignment = new RegExp(String.raw`\b${decisionControl} ${emphasis}${decisionCopula} ${emphasis}for ${emphasis}(${decisionHolder})\b(?!'s)`, "giu");
+const beneficiaryPurpose = new RegExp(String.raw`^${emphasis}to ${emphasis}(?:read|see|view|receive|refer to|look at|know)\b`, "iu");
+const userArtifact = /^(?:guide|manual|documentation|profile|record|account|settings|preferences)\b/iu;
+const additionalDecision = new RegExp(String.raw`\b(?:and|or|then) (?:to )?${emphasis}(?:make|${decisionAction})\b`, "iu");
+
+function assignsHumanDecision(clause: string): boolean {
+  for (const match of clause.matchAll(humanAssignment)) {
+    // Examine the nearby purpose as words so asides do not change the holder.
+    const end = match.index + match[0].length;
+    const tail = clause.slice(end, end + 160).split(/[.!?;。！？；]/u, 1)[0];
+    if (/user$/iu.test(match[1]) && userArtifact.test(tail.trimStart())) continue;
+    const words = tail.match(/[a-z-]+/giu)?.join(" ") ?? "";
+    if (!beneficiaryPurpose.test(words) || additionalDecision.test(words)) return true;
+  }
+  return false;
+}
 // The same decision can be the actor's object or the subject of a custody statement.
 const heldDecision = [
   String.raw`\b${humanDecisionSubject} ${controlModifiers}(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionControl}\b`,
   String.raw`\b${decisionControl} ${emphasis}${ownershipPredicate} ${emphasis}${humanCustody}\b`,
-  String.raw`\b${decisionControl} ${emphasis}${decisionCopula} ${emphasis}(?:mine|${humanDecisionHolder}'s|${humanAssignment}|${retention} ${emphasis}for ${emphasis}${decisionHolder}(?!'s))\b`,
+  String.raw`\b${decisionControl} ${emphasis}${decisionCopula} ${emphasis}(?:mine|${humanDecisionHolder}'s|${retention} ${emphasis}for ${emphasis}${decisionHolder}(?!'s))\b`,
 ];
 const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
 const delegationStatement = new RegExp([
@@ -477,7 +491,7 @@ export function respectReservation(text: string, questionnaireNote = false) {
       check(!conditionalDirective || directive || checkableConditions(clause, ""), "Decision requires the user");
       check(!requiresConsent(clause, decisionDirective), "Decision requires the user");
       const authority = delegation ? delegation[0].replace(/\bmy /i, "") + clause.slice(delegation[0].length) : clause;
-      check(!personalDecision.test(authority), "Decision requires the user");
+      check(!personalDecision.test(authority) && !assignsHumanDecision(authority), "Decision requires the user");
       conditionalDirective ||= decisionDirective && clause.search(dependency) >= 0;
     }
   }
