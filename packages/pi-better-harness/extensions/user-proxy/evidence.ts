@@ -53,7 +53,10 @@ const ownershipModal = String.raw`(?:(?:will|shall|must) ${emphasis})?`;
 const decisionCopula = String.raw`(?:is|are|remains?|(?:will|shall|must) ${emphasis}be)`;
 const retention = String.raw`(?:reserved|left|kept|retained)`;
 const ownershipPredicate = String.raw`(?:${ownershipModal}(?:rests?|lies?|stays?|remains?|resides?|belongs?|falls?)|${decisionCopula}(?: ${emphasis}(?:${retention}|held|owned|made|chosen|decided|determined|selected))?)`;
-const humanCustody = String.raw`(?:(?:with|to|by|up to) ${emphasis}${decisionHolder}(?!'s)|in ${holderPossessive} (?:own )?hands|under ${holderPossessive} control|at ${holderPossessive} discretion)`;
+function humanCustodyNoun(noun: string) {
+  return String.raw`(?:${holderPossessive} ${controlModifiers}${noun}|(?:the )?${controlModifiers}${noun} of ${emphasis}${decisionHolder}(?!'s))`;
+}
+const humanCustody = String.raw`(?:(?:with|to|by|up to) ${emphasis}${decisionHolder}(?!'s)|in ${humanCustodyNoun("hands")}|(?:in|under) ${humanCustodyNoun("control")}|at ${humanCustodyNoun("discretion")})`;
 // The same decision can be the actor's object or the subject of a custody statement.
 const heldDecision = [
   String.raw`\b${humanDecisionSubject} ${controlModifiers}(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionControl}\b`,

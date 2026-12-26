@@ -258,12 +258,14 @@ const pinDeterminer = "a|an|the|this|that|these|those";
 const pinModal = "can|could|shall|should|will|would";
 const pinSubject = String.raw`(?:i|we|you|they|it|(?:${pinDeterminer})\s+[\p{L}-]+|[\p{L}-]+\s+\p{Nd}+)`;
 const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;\n])\s*(?:(?<request>please|(?:(?:how|where|when)\s+)?(?:${pinModal})\s+${pinSubject}|${pinSubject}\s+(?:${pinModal}))\s+)?$`, "iu");
-const pinNominal = String.raw`(?:${pinDeterminer}|all|both|each|every|some|any|several|many|few|no|my|our|your|its|his|her|their|[\p{L}-]+['’]s|\p{Nd}{1,3})`;
+const pinNominal = String.raw`(?:${pinDeterminer}|all|both|each|every|some|any|several|many|few|no|my|our|your|its|his|her|their|\p{Nd}{1,3})`;
 const pinCredentialHead = String.raw`(?:codes?|numbers?|digits?|values?|entr(?:y|ies))`;
 const pinObjectWord = String.raw`(?!(?:is|are|was|were|has|have|can|must|should|will|would|to|on|onto|in|into|at|for|from|with|without|and|or|if|when|while|${pinCredentialHead})\b)\p{L}[\p{L}\p{N}_-]*`;
 const pinObjectWords = String.raw`(?:${pinObjectWord}[ \t]+){0,5}`;
-const pinCredentialObject = new RegExp(String.raw`^[ \t]+(?:(?:${pinNominal})[ \t]+)?${pinObjectWords}${pinCredentialHead}\b`, "iu");
-const pinVerbObject = new RegExp(String.raw`^[ \t]+(?:it|them|${pinNominal}[ \t]+${pinObjectWord}|(?<bare>${pinObjectWords}(?:${pinObjectWord}s|${pinObjectWord}[ \t]+\p{Nd}+)))(?![\p{L}\p{N}_'-])`, "iu");
+const pinPossessor = String.raw`(?:${pinObjectWord}[ \t]+){0,3}[\p{L}-]+(?:['\u2019]s|s['\u2019])[ \t]+`;
+const pinObjectPrefix = String.raw`(?:${pinNominal}[ \t]+(?:${pinPossessor})?|${pinPossessor})`;
+const pinCredentialObject = new RegExp(String.raw`^[ \t]+${pinObjectPrefix}?${pinObjectWords}${pinCredentialHead}\b`, "iu");
+const pinVerbObject = new RegExp(String.raw`^[ \t]+(?:it|them|${pinObjectPrefix}${pinObjectWord}|(?<bare>${pinObjectWords}(?:${pinObjectWord}s|${pinObjectWord}[ \t]+\p{Nd}+)))(?![\p{L}\p{N}_'\u2019-])`, "iu");
 const pinDestination = new RegExp(String.raw`^[ \t]+(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`, "iu");
 
 function credentialPin(content: string): boolean {

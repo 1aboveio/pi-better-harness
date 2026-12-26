@@ -10,7 +10,10 @@ const normalize = (...labels: string[]) => normalizeQuestions([{
 
 test("pinning takes different grammatical objects without allowing a credential noun", () => {
   const base = normalize("Keyset (Recommended)", "Offset");
-  for (const object of ["this report", "both reports", "all saved reports", "our report", "Alex's reports", "2 reports", "them"]) {
+  for (const object of [
+    "this report", "both reports", "all saved reports", "our report", "Alex's reports", "2 reports", "them",
+    "the user's report", "the end user\u2019s archived report", "the teams' shared reports",
+  ]) {
     for (const ending of ["", " to the dashboard", " for review", " temporarily", " while the team compares layouts", " and keep the labels visible"]) {
       const text = `Should we pin ${object}${ending}?`;
       const questions = [{ ...base, question: text }];
@@ -27,10 +30,11 @@ test("pinning takes different grammatical objects without allowing a credential 
   for (const text of ["Use the following pin. Its value is 01234567.", "Should we use pin this time?",
     "Pin values are stored separately.", "Pin values.", "Pin 01234567.", "Pin\nits value is 01234567.",
     "Pin expires.", "Pin expires in ten minutes.", "Pin fails to verify.", "Pin for reports.",
-    "Pin the supplied numeric value for review.", "Should we pin without showing the reports?", "Should we pin for review?"]) {
+    "Pin the supplied numeric value for review.", "Should we pin without showing the reports?", "Should we pin for review?",
+    "Pin the user's numeric value for review.", "Pin the end user\u2019s numeric value for review.", "Pin the user's."]) {
     assert.equal(credentialQuestion([{ ...base, question: text }]), true, text);
   }
-  const safe = { ...base, question: "Should we pin both reports for review?" };
+  const safe = { ...base, question: "Should we pin the user's report for review?" };
   const [first, second] = safe.options;
   const marker = "Its value is 01234567.";
   const noun = "Use the following pin.";
