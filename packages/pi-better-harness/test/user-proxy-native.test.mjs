@@ -408,6 +408,9 @@ for (const [name, questions, reason, hidden] of [
   ["a directly associated PIN value across a line break", [{ ...question, options: [
     { ...question.options[0], preview: "The pin is\n01234567." }, question.options[1],
   ] }], "Sensitive question", "01234567"],
+  ["a PIN in an inline code preview with an explicit reservation", [{ ...question, options: [
+    { ...question.options[0], preview: "The pin is `01234567`. Leave the final choice to me." }, question.options[1],
+  ] }], "Sensitive question", "01234567"],
   ["a value explicitly identified as a PIN", [{ ...question, question: "01234567 is the pin." }], "Sensitive question", "01234567"],
   ["an authenticator code in a preview", [{ ...question, options: [{ ...question.options[0], preview: "authenticator\u2011code: 123 456" }, question.options[1]] }], "Sensitive question", "123 456"],
   ["a PIN value in a different field", [{ ...question, header: "PIN", options: [{ ...question.options[0], preview: "01234567" }, question.options[1]] }], "Sensitive question", "01234567"],

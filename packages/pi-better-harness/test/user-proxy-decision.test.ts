@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { normalizeQuestions } from "../extensions/user-proxy/decision.ts";
+import { normalizeQuestions, sensitiveText } from "../extensions/user-proxy/decision.ts";
 
 const normalize = (...labels: string[]) => normalizeQuestions([{
   header: "Pagination",
@@ -29,4 +29,14 @@ test("distinct option labels retain their original spelling and recommendation i
   for (const label of ["　 ", " （ 推荐 ） ", "(Recommended)"]) {
     assert.throws(() => normalize(label, "Offset"), /^Error: Unsupported option$/);
   }
+});
+
+test("credential screening preserves value associations through presentation formatting", () => {
+  for (const fields of [
+    ["The pin is **\"01234567\"**."],
+    ["Use pin this time?", "_01234567_"],
+    ["Backup_**code:** `fixture-code`"],
+    ["`sk-fixturekey01234567`"],
+  ]) assert.equal(sensitiveText(fields), true, JSON.stringify(fields));
+  assert.equal(sensitiveText(["How should record `01234567` pin the current row?", "Use the existing helper."]), false);
 });

@@ -66,13 +66,23 @@ const pinValue = String.raw`\p{Nd}(?:[ \t-]?\p{Nd}){3,}`;
 const inlinePinValue = new RegExp(String.raw`\bpins?\b(?:[.:=]?\s+|\s+is\s+)${pinValue}(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?<!\p{Nd}[ \t-])${pinValue}\s+is\s+(?:(?:the|my|your)\s+)?pin\b`, "iu");
 const pinValueField = new RegExp(String.raw`^\s*${pinValue}\s*(?:${recommendationMarker}\s*)?$|\b(?:value|code|number|digits)\s*(?:is\b|[:=])\s*${pinValue}(?![\p{L}\p{N}])`, "iu");
 
-export function sensitiveText(fields: readonly string[]): boolean {
-  const normalized = fields.map(field => field.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/gu, ""));
+function hasCredential(fields: readonly string[]): boolean {
   // A PIN reference can name a value in another field. Require value-shaped
   // data or direct adjacency instead of pairing it with arbitrary numbers.
-  return normalized.some(field => secretValue.test(field) || credential.test(field) || /\bPINS?\b/u.test(field) ||
+  return fields.some(field => secretValue.test(field) || credential.test(field) || /\bPINS?\b/u.test(field) ||
     credentialPin.test(field) || inlinePinValue.test(field)) ||
-    normalized.some(field => /\bpins?\b/iu.test(field)) && normalized.some(field => pinValueField.test(field));
+    fields.some(field => /\bpins?\b/iu.test(field)) && fields.some(field => pinValueField.test(field));
+}
+
+export function sensitiveText(fields: readonly string[]): boolean {
+  const normalized = fields.map(field => field.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/gu, ""));
+  if (hasCredential(normalized)) return true;
+  // Screen a second view without display delimiters. Keep identifier separators
+  // such as backup_code, and keep the original strings for safe review content.
+  const plain = normalized.map(field => field.replace(/[`*~"'\u2018-\u201d]/gu, "")
+    .replace(/_+/gu, (run, index: number, text: string) =>
+      /[\p{L}\p{N}]/u.test(text[index - 1] ?? "") && /[\p{L}\p{N}]/u.test(text[index + run.length] ?? "") ? run : ""));
+  return plain.some((field, index) => field !== normalized[index]) && hasCredential(plain);
 }
 
 const explicitReservation = /\b(?:ask me|wait for me|check with me|confirm with me|manual only|do not decide|don't decide|let me decide|i(?:'ll| will) (?:choose|decide|select)|i reserve (?:the|this|my) (?:choice|decision)|(?:choice|decision) is mine|leave the [^.!?;]{0,60}\b(?:choice|decision) to me|the user will make the final decision)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/iu;
