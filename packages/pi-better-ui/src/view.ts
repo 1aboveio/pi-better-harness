@@ -161,13 +161,21 @@ export function project(input: unknown, data: unknown, meta: Pick<Projection, "v
   }
   if (allowed && rows.length !== allowed.size) throw new Error("includeKeys contains a key outside the result.");
   const visible = populated(columns, rows, "cells");
-  if (!visible.length) {
-    if (key === undefined) throw new Error("No displayable columns. Choose scalar fields or short scalar lists from the same result.");
+  const visibleDetails = populated(details, rows, "details");
+  if (!visible.length && key !== undefined) {
     visible.push({ field: key, label: key });
     for (const row of rows) row.cells = [String(row.key)];
+  } else if (!visible.length) {
+    if (!visibleDetails.length) throw new Error("No displayable columns. Choose scalar fields or short scalar lists from the same result.");
+    for (const field of visibleDetails) visible.push({ field, label: field });
+    for (const row of rows) {
+      row.cells = row.details;
+      row.details = [];
+    }
+    visibleDetails.length = 0;
   }
   return { ...meta, title: plain(title), columns: visible.map(({ field, label }) => ({ field, label: plain(label) })),
-    details: populated(details, rows, "details"), selectable: key !== undefined, rows };
+    details: visibleDetails, selectable: key !== undefined, rows };
 }
 
 export function summary(view: Projection): string {

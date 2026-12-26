@@ -99,6 +99,17 @@ test("catalog drops empty columns and details after narrowing, keeping values al
   assert.deepEqual(completed, [{ view: meta.view, action: "continue", ids: [1], fields: ["net"] }]);
 });
 
+test("read-only results retain populated details when every declared column is empty", () => {
+  const view = project({ ...definition, key: undefined, details: ["empty", "available", "balance"] },
+    [{ label: null, available: false, balance: 0, private: "hidden" }, { label: "", balance: 5 }], meta);
+  assert.equal(view.selectable, false);
+  assert.deepEqual(view.columns.map(column => column.field), ["available", "balance"]);
+  assert.deepEqual(view.rows.map(row => row.cells), [["false", "0"], ["–", "5"]]);
+  assert.deepEqual(view.details, []);
+  assert.deepEqual(view.rows.map(row => row.details), [[], []]);
+  assert.match(summary(view), /available: false \| balance: 0/);
+});
+
 test("no displayable columns uses only a declared key or requests a corrected projection", () => {
   const data = [{ id: 0, label: { nested: "private" }, other: "private" }];
   const view = project(definition, data, meta);
