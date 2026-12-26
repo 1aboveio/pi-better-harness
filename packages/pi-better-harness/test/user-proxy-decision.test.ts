@@ -95,6 +95,26 @@ test("pinning can take its verb position from a nearby clause or infinitive", ()
   ]) assert.equal(credentialQuestion([{ ...base, question }]), true, question);
 });
 
+test("pinning in a nearby clause can have an ordinary noun subject", () => {
+  const base = normalize("Keyset (Recommended)", "Offset");
+  for (const subject of ["the editors", "our layout team", "both workspace maintainers", "the new dashboard widgets"]) {
+    for (const action of ["pin the report to the dashboard", "briefly pin these reports", "pin it for review"]) {
+      const question = `Should we review it before ${subject} ${action}?`;
+      const questions = [{ ...base, question }];
+      assert.equal(credentialQuestion(questions), false, question);
+      assert.equal(reservedQuestion(questions, JSON.stringify(questions)), false, question);
+    }
+  }
+  for (const question of [
+    "We can start after the account pin unlocks the dashboard. Its value is 01234567.",
+    "The account pin works on the dashboard. Its value is 01234567.",
+    "Check whether the account pin it uses is current. Its value is 01234567.",
+    "Should we enter the access pin the next time? Its value is 01234567.",
+    "Should we proceed when the user's pin is supplied? Its value is 01234567.",
+    "The editors pin the report. Enter the following pin when prompted.",
+  ]) assert.equal(credentialQuestion([{ ...base, question }]), true, question);
+});
+
 test("recommendation markers cannot distinguish duplicate option labels", () => {
   for (const labels of [
     [" ＫＥＹＳＥＴ　（ ReCoMmEnDeD ） ", "keyset"],

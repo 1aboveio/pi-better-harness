@@ -269,10 +269,12 @@ const pinActionPrefix = String.raw`${pinAdverbs}(?!(?:${pinNominal}|${pinModal})
 const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;,\n])[ \t]*(?:(?<request>${pinRequest})[ \t]+)?(?:${pinActionPrefix}){0,3}${pinAdverbs}$`, "iu");
 // A nearby subject or infinitive can establish a verb slot inside another clause.
 const pinLocalLead = new RegExp(String.raw`(?:^|[ \t\n(,])(?:(?<subject>i|we|you|they|it|${pinSubject}[ \t]+(?:${pinModal}))|to)[ \t]+${pinAdverbs}$`, "iu");
+const pinNounLead = new RegExp(String.raw`(?:^|[.!?;,\n]|\b(?:before|after|when|once|while|until|unless|if|whether|that)[ \t]+)[ \t]*${pinNominal}[ \t]+(?:${pinObjectWord}[ \t]+){1,4}${pinAdverbs}$`, "iu");
+const pinNounModifier = /\b(?:account|access|security|login|authentication|recovery|backup|verification)[ \t]+$/iu;
 const pinPossessor = String.raw`(?:${pinObjectWord}[ \t]+){0,3}[\p{L}-]+(?:['\u2019]s|s['\u2019])[ \t]+`;
 const pinObjectPrefix = String.raw`(?:${pinNominal}[ \t]+(?:${pinPossessor})?|${pinPossessor})`;
 const pinCredentialObject = new RegExp(String.raw`^[ \t]+(?:${pinObjectPrefix}?${pinObjectWords}${pinCredentialHead})\b`, "iu");
-const pinTimeAdjunct = /^[ \t]+(?:this|that|next|last)[ \t]+(?:time|morning|evening|day|week|month|year)\b/iu;
+const pinTimeAdjunct = /^[ \t]+(?:(?:this|that|next|last)|the[ \t]+(?:next|last|other))[ \t]+(?:time|morning|evening|day|week|month|quarter|year)\b/iu;
 const pinVerbObject = new RegExp(String.raw`^[ \t]+(?:it|them|${pinObjectPrefix}${pinObjectWord}|(?<bare>${pinObjectWords}(?:${pinObjectWord}s|${pinObjectWord}[ \t]+\p{Nd}+)))(?![\p{L}\p{N}_'\u2019-])`, "iu");
 const pinDestination = new RegExp(String.raw`^[ \t]+(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`, "iu");
 
@@ -286,11 +288,13 @@ function credentialPin(content: string): boolean {
     const after = content.length > end + 160 ? `${content.slice(end, end + 160)}\0` : content.slice(end);
     const local = pinLocalLead.exec(before);
     const lead = local ?? pinVerbLead.exec(before);
-    if (!lead || pinCredentialObject.test(after) || pinTimeAdjunct.test(after)) return true;
+    if (pinNounModifier.test(before) || pinCredentialObject.test(after) || pinTimeAdjunct.test(after)) return true;
     const object = pinVerbObject.exec(after);
+    // A noun phrase before PIN can modify a credential noun. Require a clear object for this reading.
+    if (!object || (!lead && (object.groups?.bare || !pinNounLead.test(before)))) return true;
     // A bare phrase at the start of a clause can also be a noun with a predicate, e.g. "Pin expires".
-    if (!object || (object.groups?.bare && !lead.groups?.request && !local?.groups?.subject &&
-      !pinDestination.test(after.slice(object[0].length)))) return true;
+    if (object.groups?.bare && !lead?.groups?.request && !local?.groups?.subject &&
+      !pinDestination.test(after.slice(object[0].length))) return true;
   }
   return false;
 }

@@ -40,7 +40,8 @@ const makeDecision = String.raw`mak(?:e|es|ing) ${modifiers}${decisionNoun}`;
 const decisionAction = String.raw`(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|${makeDecision})`;
 const presentChoiceAction = String.raw`(?:chooses?|determines?|picks?|selects?)\b(?! to\b)`;
 // "Decide" names the decision itself. Ambiguous verbs such as "select" need a decision object or explicit personal agency.
-const presentDecision = String.raw`(?:${makeDecision}|decides?\b(?! to\b)|${presentChoiceAction}(?=$|[.!?;,]| (?:how|which|what|whether)\b| ${modifiers}(?:${decisionNoun}|methods?|algorithms?|strateg(?:y|ies)|options?)\b))`;
+const presentDecision = String.raw`(?:${makeDecision}|decides?\b(?! to\b)|${presentChoiceAction}(?=$|[.!?;,]| (?:how|which|what|whether|between)\b| ${modifiers}(?:${decisionNoun}|methods?|algorithms?|strateg(?:y|ies)|options?)\b))`;
+const decisionPredicate = String.raw`(?:${presentDecision}|${presentChoiceAction} (?:this|that|it)(?=$|[.!?;,]))`;
 const humanDecisionHolder = String.raw`(?:the )?(?:end )?user\b(?![ -]+proxy\b)`;
 const humanDecisionSubject = String.raw`(?:i|${humanDecisionHolder})`;
 const personalAgency = String.raw`(?:alone|personally)`;
@@ -50,6 +51,10 @@ const holderPossessive = String.raw`(?:my|${humanDecisionHolder}'s)`;
 // Allow short runs of affirmative adverbs at each predicate boundary.
 const emphasisWord = String.raw`(?:already|alone|also|even|just|now|only|still|(?!(?:barely|hardly|rarely|scarcely|unlikely)\b)[a-z-]+ly)`;
 const emphasis = String.raw`(?:${emphasisWord} ){0,3}`;
+// A short verb phrase can retain the same subject before the decision infinitive.
+const decisionModal = String.raw`(?:can|could|will|would|must|shall|should)`;
+const decisionInfinitive = String.raw`(?:(?:am|is|are|be) ${emphasis})?(?!(?:not|never|no|refus\w*|declin\w*|fail\w*|avoid\w*)\b)[a-z-]+ ${emphasis}to`;
+const exclusiveDecision = String.raw`\b(?:only ${humanDecisionSubject}|${humanDecisionSubject} ${personalAgency}) ${emphasis}(?:(?:${decisionModal}|${decisionInfinitive}) ${emphasis})?${decisionPredicate}`;
 const ownershipModal = String.raw`(?:(?:will|shall|must) ${emphasis})?`;
 const decisionCopula = String.raw`(?:is|are|remains?|(?:will|shall|must) ${emphasis}be)`;
 const retention = String.raw`(?:reserved|left|kept|retained)`;
@@ -400,9 +405,9 @@ const taskOperation = new RegExp(String.raw`^(?:rendering|formatting|generating|
 const inputArtifact = new RegExp(String.raw`^${artifact}$`, "iu");
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
-  String.raw`\b${humanDecisionHolder} (?:alone )?(?:will|must|shall|can|should) (?:alone )?${decisionAction}\b`,
+  String.raw`\b${humanDecisionHolder} (?:alone )?${decisionModal} (?:alone )?${decisionPredicate}`,
   String.raw`\b${humanDecisionSubject} (?:${personalAgency} )?${presentDecision}`,
-  String.raw`\b(?:only ${humanDecisionSubject}|${humanDecisionSubject} ${personalAgency}) ${presentChoiceAction}`,
+  exclusiveDecision,
   String.raw`\b(?:let me|for me to|i(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)?) (?:\w+ly )?${decisionAction}\b`,
   ...heldDecision,
   String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) ${decisionHolder}\b`,
@@ -477,7 +482,7 @@ function requiresConsent(clause: string, decisionDirective: boolean) {
 
 export function respectReservation(text: string, questionnaireNote = false) {
   const normalized = normalizeAuthorityText(text);
-  check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|only i (can|will)|i('ll| will| want to) (choose|decide|select)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
+  check(!/\b(ask me|wait for me|check with me|confirm with me|do not decide|don't decide|i('ll| will| want to) (choose|decide|select)|manual only)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/i.test(normalized), "Decision requires the user");
   for (const sentence of normalized.split(/(?<=[.!?。！？;；])\s+/u)) {
     let conditionalDirective = false;
     for (const clause of sentence.split(/,?\s+(?:but|however),?\s+/iu)) {

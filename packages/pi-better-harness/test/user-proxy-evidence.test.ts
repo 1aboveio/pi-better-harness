@@ -48,6 +48,27 @@ test("a decision can be the subject of a human ownership statement", () => {
   }
 });
 
+test("an exclusive human subject can reserve a decision across verb forms", () => {
+  for (const [subject, get, be, plan] of [
+    ["Only I", "get", "am", "plan"], ["Only the end user", "gets", "is", "plans"], ["The user alone", "gets", "is", "plans"],
+  ]) {
+    for (const predicate of [`${get} to make the final call`, "will ultimately choose between the methods", `${plan} to decide`, `${be} expected to select the strategy`]) {
+      const statement = `${subject} ${predicate}.`;
+      assert.throws(() => respectReservation(statement), /Decision requires the user/, statement);
+    }
+  }
+  for (const statement of [
+    "Only I can reproduce the screenshot. Auto Mode decides the layout.",
+    "Only the user selects a row in the report.",
+    "Only the user can select a row in the report.",
+    "Only the user gets to select an existing row in the report.",
+    "Only I get to delegate this choice to Auto Mode.",
+    "Only I get to ask the proxy to make the final call.",
+    "Only the User Proxy gets to make the final call.",
+    "Only I get to check the report, and Auto Mode will decide.",
+  ]) assert.doesNotThrow(() => respectReservation(statement), statement);
+});
+
 test("moving emphasis inside a human ownership statement preserves the reservation", () => {
   for (const [predicate, relation, holder] of [
     ["rests", "with", "the user"],
