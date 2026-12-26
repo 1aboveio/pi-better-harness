@@ -336,6 +336,33 @@ const sortingIntent = "Implement local report sorting. I delegate the sorting al
 const sorting = { header: "Sort", question: "How should the report order tied rows?",
   options: [{ label: "Merge sort (Recommended)", description: "Keep ties stable when sorting pages[0].items on this branch." },
     { label: "Heap sort", description: "Use bounded auxiliary space." }] };
+const finalCall = "Only I get to make the final call.";
+for (const [source, instruction, pendingQuestion] of [
+  ["the initiating instruction", `Implement local report sorting. ${finalCall}`, sorting],
+  ["the native question", sortingIntent, { ...sorting, question: `${sorting.question} ${finalCall}` }],
+  ["a question with a numeric reference", intent, { ...question, question: "How should report 01234567 pin the current row? Leave the final choice to me." }],
+]) test(`an exclusive decision in ${source} keeps the native review and keyboard answer`, { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", instruction, questions: [pendingQuestion] });
+  owner.resolve(recommendation);
+  owner.start();
+  await owner.pending();
+  const audit = await owner.waitForAudit();
+  assert.equal(audit.receipt, "manual", audit.reason);
+  assert.equal(audit.reason, "Decision requires the user");
+  assert.equal(audit.source, "User Proxy");
+  assert.deepEqual(audit.questions, [{ ...pendingQuestion, multiSelect: false, recommendedIndex: 0 }]);
+  const notice = owner.notifications.find(message => message.includes("User Proxy (auto, session)"));
+  assert.ok(notice?.includes(pendingQuestion.question));
+  assert.ok(notice.includes(`Recommended: ${pendingQuestion.options[0].label}`) && notice.includes(audit.reason));
+  owner.assertPending();
+  await owner.manualAnswer();
+  const { result, audit: stored } = await owner.finish([{ ...offset, answer: pendingQuestion.options[1].label }]);
+  assert.deepEqual(stored, [audit]);
+  assert.equal(result.details.userProxy, undefined);
+  assert.deepEqual(owner.prompts, []);
+  assert.deepEqual(owner.receipts, []);
+});
+
 const automaticCases = [
   { name: "Merge sort for stable report rows", instruction: sortingIntent, questions: [sorting],
     decision: recommendation, expected: [{ ...keyset, answer: "Merge sort (Recommended)" }] },
@@ -378,6 +405,10 @@ for (const [name, questions, reason, hidden] of [
   ["a recovery code with a Unicode dash", [{ ...question, question: `${question.question} Recovery\u2011code: fixture-recovery-41.` }], "Sensitive question", "fixture-recovery-41"],
   ["a PIN in the question", [{ ...question, question: "Approve using security PIN 01234567." }], "Sensitive question", "01234567"],
   ["a lower-case PIN in a preview", [{ ...question, options: [{ ...question.options[0], preview: "pin = 000123" }, question.options[1]] }], "Sensitive question", "000123"],
+  ["a directly associated PIN value across a line break", [{ ...question, options: [
+    { ...question.options[0], preview: "The pin is\n01234567." }, question.options[1],
+  ] }], "Sensitive question", "01234567"],
+  ["a value explicitly identified as a PIN", [{ ...question, question: "01234567 is the pin." }], "Sensitive question", "01234567"],
   ["an authenticator code in a preview", [{ ...question, options: [{ ...question.options[0], preview: "authenticator\u2011code: 123 456" }, question.options[1]] }], "Sensitive question", "123 456"],
   ["a PIN value in a different field", [{ ...question, header: "PIN", options: [{ ...question.options[0], preview: "01234567" }, question.options[1]] }], "Sensitive question", "01234567"],
   ["a lower-case PIN value in another sentence", [{ ...question, question: "Approve using the following pin. Its value is 01234567." }], "Sensitive question", "01234567"],
@@ -387,6 +418,9 @@ for (const [name, questions, reason, hidden] of [
     { ...question.options[0], description: "Use the following pin.", preview: "Its value is 01234567." }, question.options[1],
   ] }], "Sensitive question", "01234567"],
   ["a PIN noun before a determiner", [{ ...question, question: "Should we use pin this time? Its value is 01234567. Leave the final choice to me." }], "Sensitive question", "01234567"],
+  ["a potential PIN supplied in a separate value field", [{ ...question, question: "Use pin this time?", options: [
+    { ...question.options[0], preview: "01234567" }, question.options[1],
+  ] }], "Sensitive question", "01234567"],
   ["invalid normalized recommendations", [ambiguous], "Ambiguous recommendation", "Offset (Recommended)"],
 ]) test(`manual review excludes context for ${name}`, { timeout }, async t => {
   const owner = await proxySession(t, { mode: "auto", questions });

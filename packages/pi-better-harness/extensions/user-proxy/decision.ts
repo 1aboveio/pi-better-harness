@@ -62,17 +62,24 @@ export function questionText(questions: Question[]): string[] {
 const secretValue = /(?:bearer\s+\S+|-----BEGIN .*PRIVATE KEY|(?:secret|password|token|api[_-]?key)\s*["']?\s*[:=]|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{10,}|:\/\/[^/\s]+:[^/\s]+@)/i;
 const credential = /\b(?:passwords?|passcodes?|passphrases?|api[ _-]?keys?|private keys?|mfa|2fa|otp|(?:recovery|backup|verification|authentication|authenticator|security|access|sms|one[\s_.\p{Pd}]*time)[\s_.\p{Pd}:/]+(?:codes?|passwords?)|personal[\s_.\p{Pd}]+identification[\s_.\p{Pd}]+numbers?)\b|密码|密钥|令牌|验证[码器]|口令/iu;
 const credentialPin = /^\s*pin\s*[:=]?\s*$|\b(?:account|access|device|security|login|verification|following)\s+pins?\b|\bpins?\s*(?:[:=]|codes?\b|numbers?\b|values?\b)|\b(?:enter|type|provide|submit|retrieve)\s+(?:(?:a|the|your|my|our)\s+)?pins?\b/iu;
-const possiblePinValue = /(?<!\p{Nd})\p{Nd}(?:[ \t-]?\p{Nd}){3,}(?!\p{Nd})/u;
+const pinValue = String.raw`\p{Nd}(?:[ \t-]?\p{Nd}){3,}`;
+const inlinePinValue = new RegExp(String.raw`\bpins?\b(?:[.:=]?\s+|\s+is\s+)${pinValue}(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?<!\p{Nd}[ \t-])${pinValue}\s+is\s+(?:(?:the|my|your)\s+)?pin\b`, "iu");
+const pinValueField = new RegExp(String.raw`^\s*${pinValue}\s*(?:${recommendationMarker}\s*)?$|\b(?:value|code|number|digits)\s*(?:is\b|[:=])\s*${pinValue}(?![\p{L}\p{N}])`, "iu");
 
 export function sensitiveText(fields: readonly string[]): boolean {
   const normalized = fields.map(field => field.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/gu, ""));
-  // PIN is also ordinary UI language. Treat an ambiguous PIN with a possible
-  // value as private, including when the marker and value are in different fields.
-  return normalized.some(field => secretValue.test(field) || credential.test(field) || /\bPINS?\b/u.test(field) || credentialPin.test(field)) ||
-    normalized.some(field => /\bpins?\b/iu.test(field)) && normalized.some(field => possiblePinValue.test(field));
+  // A PIN reference can name a value in another field. Require value-shaped
+  // data or direct adjacency instead of pairing it with arbitrary numbers.
+  return normalized.some(field => secretValue.test(field) || credential.test(field) || /\bPINS?\b/u.test(field) ||
+    credentialPin.test(field) || inlinePinValue.test(field)) ||
+    normalized.some(field => /\bpins?\b/iu.test(field)) && normalized.some(field => pinValueField.test(field));
 }
 
-const explicitReservation = /\b(?:ask me|wait for me|check with me|confirm with me|manual only|do not decide|don't decide|let me decide|i(?:'ll| will) (?:choose|decide|select)|i reserve (?:the|this|my) (?:choice|decision)|(?:choice|decision) is mine|leave the [^.!?;]{0,60}\b(?:choice|decision) to me|only i (?:get|have) the last word|the user will make the final decision)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/iu;
+const explicitReservation = /\b(?:ask me|wait for me|check with me|confirm with me|manual only|do not decide|don't decide|let me decide|i(?:'ll| will) (?:choose|decide|select)|i reserve (?:the|this|my) (?:choice|decision)|(?:choice|decision) is mine|leave the [^.!?;]{0,60}\b(?:choice|decision) to me|the user will make the final decision)\b|问我|等我|由我决定|手动确认|我来选|我来决定|让我确认/iu;
+const humanActor = String.raw`(?:i|the (?:end )?user)`;
+// Bind the decision to the exclusive actor's own predicate. A later reference
+// to making a decision can belong to someone else.
+const exclusiveDecision = new RegExp(String.raw`\b(?:only ${humanActor}|${humanActor} alone) (?:(?:can|could|will|shall|must|gets? to) )?(?:choose|decide|make (?:the (?:final )?(?:choice|decision)|the final call)|(?:get|have) the last word(?! of\b))\b`, "iu");
 const approvalClaim = /\b(?:(?:i|the user) (?:approve[sd]?|authori[sz]e[sd]?)|(?:user|human) (?:consent|approval) (?:is )?granted)\b/iu;
 const humanApproval = /\b(?:approve (?:this|the) operation|grant (?:sandbox |write |read ){0,3}permissions?|skip the required (?:acceptance )?checks?|(?:user|human) (?:consent|approval) (?:is )?required|(?:require[sd]?|await|pending|only with|subject to) (?:my |your |human |user )?(?:approval|permission|authorization|consent|sign-off)|(?:my|your) (?:written )?(?:permission|approval|authorization|consent|sign-off))\b|是否允许|批准此操作/iu;
 
@@ -82,7 +89,7 @@ function normalizeBoundaryText(value: string): string {
 
 export function respectReservation(value: string) {
   const text = normalizeBoundaryText(value);
-  check(!explicitReservation.test(text) && !humanApproval.test(text) && !approvalClaim.test(text), "Decision requires the user");
+  check(!explicitReservation.test(text) && !exclusiveDecision.test(text) && !humanApproval.test(text) && !approvalClaim.test(text), "Decision requires the user");
 }
 
 export function decisionPrompt(questions: Question[], evidence: Record<string, string>, preferences: string) {
