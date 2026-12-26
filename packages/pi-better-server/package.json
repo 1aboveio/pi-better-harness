@@ -1,6 +1,6 @@
 {
   "name": "pi-better-server",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "description": "Daemon that hosts Pi agent sessions behind a local Unix socket with session-addressed Pi RPC.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
