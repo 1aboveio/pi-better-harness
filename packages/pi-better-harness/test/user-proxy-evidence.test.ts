@@ -80,6 +80,21 @@ test("moving emphasis inside a human ownership statement preserves the reservati
   ]) assert.doesNotThrow(() => respectReservation(statement), statement);
 });
 
+test("custody predicates and human holder phrases combine independently", () => {
+  for (const predicate of ["is", "rests entirely", "still lies", "will remain", "is kept"])
+    for (const holder of ["with the end user", "in my hands", "in the user's own hands", "under my control"])
+      assert.throws(() => respectReservation(`The final decision ${predicate} ${holder}.`), /Decision requires the user/,
+        `${predicate} ${holder}`);
+  for (const text of [
+    "The final decision does not rest in my hands. Auto Mode may choose.",
+    "The final call is no longer in my hands. Auto Mode may choose.",
+    "The decision is kept in the User Proxy's hands.",
+    "The decision is kept with the user's local data.",
+    "The decision is for me to read. Auto Mode may choose.",
+    "The source data remains entirely in my hands. Auto Mode may choose.",
+  ]) assert.doesNotThrow(() => respectReservation(text), text);
+});
+
 const check = (operand: string) => respectReservation(
   `Choose my date format for me if my spreadsheet supports ISO 8601 ${operand}.`, true,
 );

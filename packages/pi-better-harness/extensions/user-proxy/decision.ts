@@ -259,11 +259,12 @@ const pinModal = "can|could|shall|should|will|would";
 const pinSubject = String.raw`(?:i|we|you|they|it|(?:${pinDeterminer})\s+[\p{L}-]+|[\p{L}-]+\s+\p{Nd}+)`;
 const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;\n])\s*(?:(?<request>please|(?:(?:how|where|when)\s+)?(?:${pinModal})\s+${pinSubject}|${pinSubject}\s+(?:${pinModal}))\s+)?$`, "iu");
 const pinNominal = String.raw`(?:${pinDeterminer}|all|both|each|every|some|any|several|many|few|no|my|our|your|its|his|her|their|[\p{L}-]+['’]s|\p{Nd}{1,3})`;
-const pinObjectWord = String.raw`(?!(?:is|are|was|were|has|have|can|must|should|will|would|to|on|onto|in|into|at|for|from|with|and|or|codes?|numbers?|digits?|values?|entries)\b)\p{L}[\p{L}\p{N}_-]*`;
+const pinCredentialHead = String.raw`(?:codes?|numbers?|digits?|values?|entr(?:y|ies))`;
+const pinObjectWord = String.raw`(?!(?:is|are|was|were|has|have|can|must|should|will|would|to|on|onto|in|into|at|for|from|with|without|and|or|if|when|while|${pinCredentialHead})\b)\p{L}[\p{L}\p{N}_-]*`;
 const pinObjectWords = String.raw`(?:${pinObjectWord}[ \t]+){0,5}`;
-const pinBareObject = String.raw`${pinObjectWords}(?:${pinObjectWord}s|${pinObjectWord}[ \t]+\p{Nd}+)`;
-const pinDestination = String.raw`(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`;
-const pinVerbObject = new RegExp(String.raw`^[ \t]+(?:it|them|${pinNominal}[ \t]+${pinObjectWords}${pinObjectWord}|(?<bare>${pinBareObject}))(?=[ \t]*(?:$|[.!?;,\r\n])|[ \t]+(?:(?<destination>${pinDestination})|(?:to|on|onto|in|into|at)\b))`, "iu");
+const pinCredentialObject = new RegExp(String.raw`^[ \t]+(?:(?:${pinNominal})[ \t]+)?${pinObjectWords}${pinCredentialHead}\b`, "iu");
+const pinVerbObject = new RegExp(String.raw`^[ \t]+(?:it|them|${pinNominal}[ \t]+${pinObjectWord}|(?<bare>${pinObjectWords}(?:${pinObjectWord}s|${pinObjectWord}[ \t]+\p{Nd}+)))(?![\p{L}\p{N}_'-])`, "iu");
+const pinDestination = new RegExp(String.raw`^[ \t]+(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`, "iu");
 
 function credentialPin(content: string): boolean {
   for (const { 0: word, index } of content.matchAll(pinWord)) {
@@ -274,9 +275,10 @@ function credentialPin(content: string): boolean {
     const end = index + word.length;
     const after = content.length > end + 160 ? `${content.slice(end, end + 160)}\0` : content.slice(end);
     const lead = pinVerbLead.exec(before);
+    if (!lead || pinCredentialObject.test(after)) return true;
     const object = pinVerbObject.exec(after);
     // A bare phrase at the start of a clause can also be a noun with a predicate, e.g. "Pin expires".
-    if (!lead || !object || (object.groups?.bare && !lead.groups?.request && !object.groups?.destination)) return true;
+    if (!object || (object.groups?.bare && !lead.groups?.request && !pinDestination.test(after.slice(object[0].length)))) return true;
   }
   return false;
 }

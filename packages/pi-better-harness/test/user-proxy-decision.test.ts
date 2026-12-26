@@ -11,23 +11,26 @@ const normalize = (...labels: string[]) => normalizeQuestions([{
 test("pinning takes different grammatical objects without allowing a credential noun", () => {
   const base = normalize("Keyset (Recommended)", "Offset");
   for (const object of ["this report", "both reports", "all saved reports", "our report", "Alex's reports", "2 reports", "them"]) {
-    for (const text of [`Should we pin ${object} to the dashboard?`, `Pin ${object}.`]) {
+    for (const ending of ["", " to the dashboard", " for review", " temporarily", " while the team compares layouts", " and keep the labels visible"]) {
+      const text = `Should we pin ${object}${ending}?`;
       const questions = [{ ...base, question: text }];
       assert.equal(credentialQuestion(questions), false, text);
       assert.equal(reservedQuestion(questions, JSON.stringify(questions)), false, text);
     }
   }
-  for (const text of ["Should we pin weekly reports?", "Pin weekly reports to the dashboard.", "Can we pin report 42?", "Pin report 42 onto the dashboard."]) {
+  for (const text of ["Should we pin weekly reports?", "Should we pin weekly reports briefly?", "Pin weekly reports to the dashboard.",
+    "Can we pin report 42?", "Pin report 42 onto the dashboard.", "Pin both reports for review.", "Pin this report.", "Pin them."]) {
     const questions = [{ ...base, question: text }];
     assert.equal(credentialQuestion(questions), false, text);
     assert.equal(reservedQuestion(questions, JSON.stringify(questions)), false, text);
   }
   for (const text of ["Use the following pin. Its value is 01234567.", "Should we use pin this time?",
     "Pin values are stored separately.", "Pin values.", "Pin 01234567.", "Pin\nits value is 01234567.",
-    "Pin expires.", "Pin expires in ten minutes.", "Pin fails to verify.", "Pin for reports."]) {
+    "Pin expires.", "Pin expires in ten minutes.", "Pin fails to verify.", "Pin for reports.",
+    "Pin the supplied numeric value for review.", "Should we pin without showing the reports?", "Should we pin for review?"]) {
     assert.equal(credentialQuestion([{ ...base, question: text }]), true, text);
   }
-  const safe = { ...base, question: "Pin both reports to the dashboard." };
+  const safe = { ...base, question: "Should we pin both reports for review?" };
   const [first, second] = safe.options;
   const marker = "Its value is 01234567.";
   const noun = "Use the following pin.";

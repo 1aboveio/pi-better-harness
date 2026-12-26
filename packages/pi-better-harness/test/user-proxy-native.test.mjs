@@ -1026,10 +1026,12 @@ for (const [location, questions] of [
   ["third-person decision ownership", [{ ...question, question: `${question.question} The user has the final say.` }]],
   ["ownership with the decision as subject", [{ ...question, question: `${question.question} The final decision rests with the user.` }]],
   ["ownership with emphasis after the predicate", [{ ...question, question: `${question.question} The final decision rests solely with the user.` }]],
+  ["custody with a possessive holder phrase", [{ ...question, question: `${question.question} The final decision rests entirely in my hands.` }]],
   ["passive ownership with intervening emphasis", [{ ...question, options: [{ ...question.options[0], preview: "The final decision will still be held exclusively by me." }, question.options[1]] }]],
   ["a numeric report reference", [{ ...question, question: "How should report 01234567 pin the current row? Leave the final choice to me." }]],
   ["pinning a report to a dashboard", [{ ...question, question: "Should we pin this report to the dashboard? Leave the final choice to me." }]],
   ["pinning both reports to a dashboard", [{ ...question, question: "Should we pin both reports to the dashboard? Leave the final choice to me." }]],
+  ["pinning both reports for review", [{ ...question, question: "Should we pin both reports for review? Leave the final choice to me." }]],
   ["pinning a pronoun object in a preview", [{ ...question, options: [{ ...question.options[0], preview: "Pin them to the dashboard. Leave the final choice to me." }, question.options[1]] }]],
   ["pinning a chart in a preview", [{ ...question, options: [{ ...question.options[0], preview: "Pin this comparison chart to the workspace. Leave the final choice to me." }, question.options[1]] }]],
   ["option description", [{ ...question, options: [{ ...question.options[0], description: "Keep the final paging decision for me." }, question.options[1]] }]],
@@ -1080,7 +1082,7 @@ for (const [name, questions, reason, hidden] of [
   ["a lower-case PIN value in another sentence", [{ ...question, question: "Approve using the following pin. Its value is 01234567." }], "Sensitive question", "01234567"],
   ["a lower-case PIN value in another field", [{ ...question, header: "pin", options: [{ ...question.options[0], preview: "Its value is 01234567." }, question.options[1]] }], "Sensitive question", "01234567"],
   ["an ambiguous PIN noun in a preview", [{ ...question, options: [{ ...question.options[0], preview: "Use the following pin. The supplied value is 01234567." }, question.options[1]] }], "Sensitive question", "01234567"],
-  ["a UI pin action mixed with a PIN noun in another field", [{ ...question, question: "Should we pin both reports to the dashboard? Leave the final choice to me.", options: [
+  ["a UI pin action mixed with a PIN noun in another field", [{ ...question, question: "Should we pin both reports for review? Leave the final choice to me.", options: [
     { ...question.options[0], description: "Use the following pin.", preview: "Its value is 01234567." }, question.options[1],
   ] }], "Sensitive question", "01234567"],
   ["a PIN noun before a determiner", [{ ...question, question: "Should we use pin this time? Its value is 01234567. Leave the final choice to me." }], "Sensitive question", "01234567"],
