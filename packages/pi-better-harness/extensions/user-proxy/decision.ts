@@ -257,8 +257,13 @@ const pinWord = /\bpins?\b/giu;
 const pinDeterminer = "a|an|the|this|that|these|those";
 const pinModal = "can|could|shall|should|will|would";
 const pinSubject = String.raw`(?:i|we|you|they|it|(?:${pinDeterminer})\s+[\p{L}-]+|[\p{L}-]+\s+\p{Nd}+)`;
-const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;\n])\s*(?:(?:please|(?:(?:how|where|when)\s+)?(?:${pinModal})\s+${pinSubject}|${pinSubject}\s+(?:${pinModal}))\s+)?$`, "iu");
-const pinVerbObject = new RegExp(String.raw`^\s+(?:${pinDeterminer})\s+\p{L}`, "iu");
+const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;\n])\s*(?:(?<request>please|(?:(?:how|where|when)\s+)?(?:${pinModal})\s+${pinSubject}|${pinSubject}\s+(?:${pinModal}))\s+)?$`, "iu");
+const pinNominal = String.raw`(?:${pinDeterminer}|all|both|each|every|some|any|several|many|few|no|my|our|your|its|his|her|their|[\p{L}-]+['’]s|\p{Nd}{1,3})`;
+const pinObjectWord = String.raw`(?!(?:is|are|was|were|has|have|can|must|should|will|would|to|on|onto|in|into|at|for|from|with|and|or|codes?|numbers?|digits?|values?|entries)\b)\p{L}[\p{L}\p{N}_-]*`;
+const pinObjectWords = String.raw`(?:${pinObjectWord}[ \t]+){0,5}`;
+const pinBareObject = String.raw`${pinObjectWords}(?:${pinObjectWord}s|${pinObjectWord}[ \t]+\p{Nd}+)`;
+const pinDestination = String.raw`(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`;
+const pinVerbObject = new RegExp(String.raw`^[ \t]+(?:it|them|${pinNominal}[ \t]+${pinObjectWords}${pinObjectWord}|(?<bare>${pinBareObject}))(?=[ \t]*(?:$|[.!?;,\r\n])|[ \t]+(?:(?<destination>${pinDestination})|(?:to|on|onto|in|into|at)\b))`, "iu");
 
 function credentialPin(content: string): boolean {
   for (const { 0: word, index } of content.matchAll(pinWord)) {
@@ -266,8 +271,12 @@ function credentialPin(content: string): boolean {
     // Check the verb slot as well as its direct object. A credential noun can
     // sit next to UI text, and its value can be in an entirely different field.
     const before = index > 160 ? `\0${content.slice(index - 160, index)}` : content.slice(0, index);
-    const after = content.slice(index + word.length, index + word.length + 40);
-    if (!pinVerbLead.test(before) || !pinVerbObject.test(after)) return true;
+    const end = index + word.length;
+    const after = content.length > end + 160 ? `${content.slice(end, end + 160)}\0` : content.slice(end);
+    const lead = pinVerbLead.exec(before);
+    const object = pinVerbObject.exec(after);
+    // A bare phrase at the start of a clause can also be a noun with a predicate, e.g. "Pin expires".
+    if (!lead || !object || (object.groups?.bare && !lead.groups?.request && !object.groups?.destination)) return true;
   }
   return false;
 }

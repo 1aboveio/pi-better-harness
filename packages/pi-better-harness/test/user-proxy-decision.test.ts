@@ -1,12 +1,45 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { normalizeQuestions, reserved, reservedQuestion } from "../extensions/user-proxy/decision.ts";
+import { credentialQuestion, normalizeQuestions, reserved, reservedQuestion } from "../extensions/user-proxy/decision.ts";
 
 const normalize = (...labels: string[]) => normalizeQuestions([{
   header: "Pagination",
   question: "Which paging method fits the report?",
   options: labels.map((label, index) => ({ label, description: `Method ${index + 1}` })),
 }])[0];
+
+test("pinning takes different grammatical objects without allowing a credential noun", () => {
+  const base = normalize("Keyset (Recommended)", "Offset");
+  for (const object of ["this report", "both reports", "all saved reports", "our report", "Alex's reports", "2 reports", "them"]) {
+    for (const text of [`Should we pin ${object} to the dashboard?`, `Pin ${object}.`]) {
+      const questions = [{ ...base, question: text }];
+      assert.equal(credentialQuestion(questions), false, text);
+      assert.equal(reservedQuestion(questions, JSON.stringify(questions)), false, text);
+    }
+  }
+  for (const text of ["Should we pin weekly reports?", "Pin weekly reports to the dashboard.", "Can we pin report 42?", "Pin report 42 onto the dashboard."]) {
+    const questions = [{ ...base, question: text }];
+    assert.equal(credentialQuestion(questions), false, text);
+    assert.equal(reservedQuestion(questions, JSON.stringify(questions)), false, text);
+  }
+  for (const text of ["Use the following pin. Its value is 01234567.", "Should we use pin this time?",
+    "Pin values are stored separately.", "Pin values.", "Pin 01234567.", "Pin\nits value is 01234567.",
+    "Pin expires.", "Pin expires in ten minutes.", "Pin fails to verify.", "Pin for reports."]) {
+    assert.equal(credentialQuestion([{ ...base, question: text }]), true, text);
+  }
+  const safe = { ...base, question: "Pin both reports to the dashboard." };
+  const [first, second] = safe.options;
+  const marker = "Its value is 01234567.";
+  const noun = "Use the following pin.";
+  for (const questions of [
+    [{ ...safe, header: noun, options: [{ ...first, preview: marker }, second] }],
+    [{ ...safe, question: `${safe.question} ${noun}`, options: [{ ...first, preview: marker }, second] }],
+    [{ ...safe, options: [{ ...first, label: "Pin", preview: marker }, second] }],
+    [{ ...safe, options: [{ ...first, description: noun, preview: marker }, second] }],
+    [{ ...safe, options: [{ ...first, description: marker, preview: noun }, second] }],
+    [safe, { ...base, header: "PIN", question: marker }],
+  ]) assert.equal(credentialQuestion(questions), true);
+});
 
 test("recommendation markers cannot distinguish duplicate option labels", () => {
   for (const labels of [

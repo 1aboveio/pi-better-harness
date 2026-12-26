@@ -46,16 +46,19 @@ const humanDecisionSubject = String.raw`(?:i|${humanDecisionHolder})`;
 const personalAgency = String.raw`(?:alone|personally)`;
 const decisionHolder = String.raw`(?:me|myself|${humanDecisionHolder})`;
 const decisionControl = String.raw`(?:${decisionNoun}|authority|control|discretion)`;
-const decisionCopula = String.raw`(?:is|are|remains?|will be)`;
 const holderPossessive = String.raw`(?:my|${humanDecisionHolder}'s)`;
-const holderPredicate = String.raw`(?:(?:will|shall|must) )?(?:(?:still|solely|exclusively) ){0,2}`;
+// Allow short runs of affirmative adverbs at each predicate boundary.
+const emphasis = String.raw`(?:(?:already|alone|also|even|just|now|only|still|(?!(?:barely|hardly|rarely|scarcely|unlikely)\b)[a-z-]+ly) ){0,3}`;
+const ownershipModal = String.raw`(?:(?:will|shall|must) ${emphasis})?`;
+const decisionCopula = String.raw`(?:is|are|remains?|(?:will|shall|must) ${emphasis}be) ${emphasis}`;
+const custody = String.raw`(?:rests?|lies?|stays?|remains?|is|are|be) ${emphasis}with|(?:belongs?|falls?) ${emphasis}to`;
+const passiveOwnership = String.raw`(?:held|owned|made|chosen|decided|determined|selected|retained|reserved) ${emphasis}by|(?:reserved|left|kept|retained) ${emphasis}(?:with|to|for)`;
 // The same decision can be the actor's object or the subject of a custody statement.
 const heldDecision = [
   String.raw`\b${humanDecisionSubject} ${controlModifiers}(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionControl}\b`,
-  String.raw`\b${decisionControl} ${holderPredicate}(?:(?:rests?|lie(?:s)?|stays?|remains?|is|are|be) with|belongs? to) (?:only )?${decisionHolder}\b`,
-  String.raw`\b${decisionControl} ${decisionCopula} (?:mine|${humanDecisionHolder}'s|in ${holderPossessive} hands|up to ${decisionHolder}|for ${decisionHolder} to (?:make|${decisionAction}))\b`,
-  String.raw`\b${decisionControl} (?:is|are|will be|must be|shall be) (?:held|owned|made|chosen|decided|determined|selected) by ${decisionHolder}\b`,
-  String.raw`\b${decisionControl} ${decisionCopula} (?:reserved|left|kept|retained) (?:with|to|for) ${decisionHolder}\b`,
+  String.raw`\b${decisionControl} ${emphasis}${ownershipModal}(?:${custody}) ${emphasis}${decisionHolder}\b`,
+  String.raw`\b${decisionControl} ${emphasis}${decisionCopula}(?:${passiveOwnership}) ${emphasis}${decisionHolder}\b`,
+  String.raw`\b${decisionControl} ${emphasis}${decisionCopula}(?:mine|${humanDecisionHolder}'s|in ${holderPossessive} (?:own )?hands|up to ${emphasis}${decisionHolder}|for ${emphasis}${decisionHolder} to (?:make|${decisionAction}))\b`,
 ];
 const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
 const delegationStatement = new RegExp([

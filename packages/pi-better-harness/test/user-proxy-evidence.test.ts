@@ -48,6 +48,38 @@ test("a decision can be the subject of a human ownership statement", () => {
   }
 });
 
+test("moving emphasis inside a human ownership statement preserves the reservation", () => {
+  for (const [predicate, relation, holder] of [
+    ["rests", "with", "the user"],
+    ["belongs", "to", "me"],
+    ["will be held", "by", "the end user"],
+    ["is reserved", "for", "me"],
+  ]) {
+    for (const parts of [
+      ["still", predicate, relation, holder],
+      [predicate, "solely", relation, holder],
+      [predicate, relation, "exclusively", holder],
+      [predicate, relation, holder, "alone"],
+    ]) {
+      const statement = `The final decision ${parts.join(" ")}.`;
+      assert.throws(() => respectReservation(statement), /Decision requires the user/, statement);
+    }
+  }
+  for (const statement of [
+    "The final say will still be held by me.",
+    "The final call is explicitly retained by the user.",
+    "The final selection is entirely in my own hands.",
+    "The end user personally holds the final call.",
+  ]) assert.throws(() => respectReservation(statement), /Decision requires the user/, statement);
+  for (const statement of [
+    "The final decision rests solely with Auto Mode.",
+    "The final say is now held solely by the User Proxy.",
+    "The final call does not rest with the user. Auto Mode can decide.",
+    "The page count rests solely with the report renderer.",
+    "The decision column stays solely with the user record.",
+  ]) assert.doesNotThrow(() => respectReservation(statement), statement);
+});
+
 const check = (operand: string) => respectReservation(
   `Choose my date format for me if my spreadsheet supports ISO 8601 ${operand}.`, true,
 );
