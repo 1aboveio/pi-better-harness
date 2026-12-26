@@ -25,6 +25,29 @@ test("decision ownership survives first-person, third-person and passive wording
   assert.throws(() => respectReservation("The user must approve the choice."), /Decision requires the user/);
 });
 
+test("a decision can be the subject of a human ownership statement", () => {
+  for (const reservation of [
+    "The final decision rests with the user.",
+    "The final say still lies with me.",
+    "The final call will stay with the end user.",
+    "The final selection is the user's.",
+    "The implementation choice remains in my hands.",
+    "The final decision is held by the user.",
+  ]) {
+    assert.throws(() => respectReservation(reservation), /Decision requires the user/, reservation);
+  }
+  for (const delegatedOrNeutral of [
+    "The final decision rests with Auto Mode.",
+    "The final call lies with the User Proxy.",
+    "The final decision is the User Proxy's.",
+    "The decision no longer rests with the user. Auto Mode may choose.",
+    "The decision column stays with the user record.",
+    "The report stays with the user. Auto Mode can make the final call.",
+  ]) {
+    assert.doesNotThrow(() => respectReservation(delegatedOrNeutral), delegatedOrNeutral);
+  }
+});
+
 const check = (operand: string) => respectReservation(
   `Choose my date format for me if my spreadsheet supports ISO 8601 ${operand}.`, true,
 );

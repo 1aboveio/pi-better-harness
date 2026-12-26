@@ -45,6 +45,18 @@ const humanDecisionHolder = String.raw`(?:the )?(?:end )?user\b(?![ -]+proxy\b)`
 const humanDecisionSubject = String.raw`(?:i|${humanDecisionHolder})`;
 const personalAgency = String.raw`(?:alone|personally)`;
 const decisionHolder = String.raw`(?:me|myself|${humanDecisionHolder})`;
+const decisionControl = String.raw`(?:${decisionNoun}|authority|control|discretion)`;
+const decisionCopula = String.raw`(?:is|are|remains?|will be)`;
+const holderPossessive = String.raw`(?:my|${humanDecisionHolder}'s)`;
+const holderPredicate = String.raw`(?:(?:will|shall|must) )?(?:(?:still|solely|exclusively) ){0,2}`;
+// The same decision can be the actor's object or the subject of a custody statement.
+const heldDecision = [
+  String.raw`\b${humanDecisionSubject} ${controlModifiers}(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionControl}\b`,
+  String.raw`\b${decisionControl} ${holderPredicate}(?:(?:rests?|lie(?:s)?|stays?|remains?|is|are|be) with|belongs? to) (?:only )?${decisionHolder}\b`,
+  String.raw`\b${decisionControl} ${decisionCopula} (?:mine|${humanDecisionHolder}'s|in ${holderPossessive} hands|up to ${decisionHolder}|for ${decisionHolder} to (?:make|${decisionAction}))\b`,
+  String.raw`\b${decisionControl} (?:is|are|will be|must be|shall be) (?:held|owned|made|chosen|decided|determined|selected) by ${decisionHolder}\b`,
+  String.raw`\b${decisionControl} ${decisionCopula} (?:reserved|left|kept|retained) (?:with|to|for) ${decisionHolder}\b`,
+];
 const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
 const delegationStatement = new RegExp([
   String.raw`^(?:i (?:delegate|entrust|assign)|(?:i am|i'm) (?:delegating|entrusting|assigning))`,
@@ -365,15 +377,11 @@ const taskOperation = new RegExp(String.raw`^(?:rendering|formatting|generating|
 const inputArtifact = new RegExp(String.raw`^${artifact}$`, "iu");
 const personalDecision = new RegExp([
   String.raw`\bmy ${modifiers}${decisionNoun}\b`,
-  String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:mine|up to ${decisionHolder}|for ${decisionHolder} to (?:make|${decisionAction}))\b`,
-  String.raw`\b${decisionNoun} belongs? to ${decisionHolder}\b`,
   String.raw`\b${humanDecisionHolder} (?:alone )?(?:will|must|shall|can|should) (?:alone )?${decisionAction}\b`,
   String.raw`\b${humanDecisionSubject} (?:${personalAgency} )?${presentDecision}`,
   String.raw`\b(?:only ${humanDecisionSubject}|${humanDecisionSubject} ${personalAgency}) ${presentChoiceAction}`,
-  String.raw`\b${decisionNoun} (?:is|are|will be|must be|shall be) (?:made|chosen|decided|determined|selected) by ${decisionHolder}\b`,
-  String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:reserved|left|kept) (?:to|for) ${decisionHolder}\b`,
   String.raw`\b(?:let me|for me to|i(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)?) (?:\w+ly )?${decisionAction}\b`,
-  String.raw`\b${humanDecisionSubject} ${controlModifiers}(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}(?:${decisionNoun}|authority|control|discretion)\b`,
+  ...heldDecision,
   String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) ${decisionHolder}\b`,
 ].join("|"), "i");
 

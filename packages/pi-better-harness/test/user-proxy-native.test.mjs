@@ -1024,7 +1024,10 @@ for (const [location, questions] of [
   ["present-tense question", [{ ...question, question: `${question.question} The user decides.` }]],
   ["explicit human agency", [{ ...question, question: `${question.question} The user alone decides this personally.` }]],
   ["third-person decision ownership", [{ ...question, question: `${question.question} The user has the final say.` }]],
+  ["ownership with the decision as subject", [{ ...question, question: `${question.question} The final decision rests with the user.` }]],
   ["a numeric report reference", [{ ...question, question: "How should report 01234567 pin the current row? Leave the final choice to me." }]],
+  ["pinning a report to a dashboard", [{ ...question, question: "Should we pin this report to the dashboard? Leave the final choice to me." }]],
+  ["pinning a chart in a preview", [{ ...question, options: [{ ...question.options[0], preview: "Pin this comparison chart to the workspace. Leave the final choice to me." }, question.options[1]] }]],
   ["option description", [{ ...question, options: [{ ...question.options[0], description: "Keep the final paging decision for me." }, question.options[1]] }]],
   ["option preview", [{ ...question, options: [{ ...question.options[0], preview: "The final selection is mine." }, question.options[1]] }]],
   ["passive preview", [{ ...question, options: [{ ...question.options[0], preview: "The final choice will be made by the user." }, question.options[1]] }]],
@@ -1073,6 +1076,10 @@ for (const [name, questions, reason, hidden] of [
   ["a lower-case PIN value in another sentence", [{ ...question, question: "Approve using the following pin. Its value is 01234567." }], "Sensitive question", "01234567"],
   ["a lower-case PIN value in another field", [{ ...question, header: "pin", options: [{ ...question.options[0], preview: "Its value is 01234567." }, question.options[1]] }], "Sensitive question", "01234567"],
   ["an ambiguous PIN noun in a preview", [{ ...question, options: [{ ...question.options[0], preview: "Use the following pin. The supplied value is 01234567." }, question.options[1]] }], "Sensitive question", "01234567"],
+  ["a UI pin action mixed with a PIN noun in another field", [{ ...question, question: "Should we pin this report to the dashboard? Leave the final choice to me.", options: [
+    { ...question.options[0], description: "Use the following pin.", preview: "Its value is 01234567." }, question.options[1],
+  ] }], "Sensitive question", "01234567"],
+  ["a PIN noun before a determiner", [{ ...question, question: "Should we use pin this time? Its value is 01234567. Leave the final choice to me." }], "Sensitive question", "01234567"],
   ["invalid normalized recommendations", [ambiguous], "Ambiguous recommendation", "Offset (Recommended)"],
 ]) test(`manual review excludes context for ${name}`, { timeout }, async t => {
   const owner = await proxySession(t, { mode: "auto", questions });

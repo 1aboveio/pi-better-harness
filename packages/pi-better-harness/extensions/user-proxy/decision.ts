@@ -254,34 +254,42 @@ function authorityText(value: string): string {
 
 const credentialText = /\b(?:credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (?:code|password)|(?:recovery|backup|verification|authentication|authenticator|security|access|sms|one[\s_.\p{Pd}]*time)[\s_.\p{Pd}:/]+codes?|personal[\s_.\p{Pd}]+identification[\s_.\p{Pd}]+numbers?|log ?in|sign ?in)\b|密码|密钥|令牌|验证[码器]|口令|登录/iu;
 const pinWord = /\bpins?\b/giu;
-const pinNounLead = /\b(?:a|an|the|my|your|our|their|following|security|access|login|authentication)[\s_.\p{Pd}:/]+$/iu;
-const pinUiTarget = /^\s+(?:a|an|the|this|that|these|those)\s+(?:[\p{L}-]+\s+){0,2}(?:rows?|columns?|tabs?|panels?|messages?)\b/iu;
+const pinDeterminer = "a|an|the|this|that|these|those";
+const pinModal = "can|could|shall|should|will|would";
+const pinSubject = String.raw`(?:i|we|you|they|it|(?:${pinDeterminer})\s+[\p{L}-]+|[\p{L}-]+\s+\p{Nd}+)`;
+const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;\n])\s*(?:(?:please|(?:(?:how|where|when)\s+)?(?:${pinModal})\s+${pinSubject}|${pinSubject}\s+(?:${pinModal}))\s+)?$`, "iu");
+const pinVerbObject = new RegExp(String.raw`^\s+(?:${pinDeterminer})\s+\p{L}`, "iu");
 
-function credentialField(content: string): boolean {
-  if (credentialText.test(content)) return true;
+function credentialPin(content: string): boolean {
   for (const { 0: word, index } of content.matchAll(pinWord)) {
-    // A PIN may be supplied in a different sentence or field. Exempt only a clear UI verb and its object.
-    if (/^PINs?$/u.test(word) || pinNounLead.test(content.slice(0, index)) ||
-      !pinUiTarget.test(content.slice(index + word.length))) return true;
+    if (word !== "pin" && word !== "Pin") return true;
+    // Check the verb slot as well as its direct object. A credential noun can
+    // sit next to UI text, and its value can be in an entirely different field.
+    const before = index > 160 ? `\0${content.slice(index - 160, index)}` : content.slice(0, index);
+    const after = content.slice(index + word.length, index + word.length + 40);
+    if (!pinVerbLead.test(before) || !pinVerbObject.test(after)) return true;
   }
   return false;
 }
 
 export function credentialQuestion(questions: Question[]): boolean {
   // Check original fields so JSON escapes cannot hide a separator in a code name.
-  const containsCredential = (text: string) => credentialField(authorityText(text));
+  const containsCredential = (text: string) => {
+    const content = authorityText(text);
+    return credentialText.test(content) || credentialPin(content);
+  };
   return questions.some(({ header, question, options }) => containsCredential(header) || containsCredential(question) ||
     options.some(({ label, description, preview }) => containsCredential(label) || containsCredential(description) ||
       preview !== undefined && containsCredential(preview)));
 }
 
 function mandatoryRestriction(content: string): boolean {
-  return credentialField(content) || /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
+  return credentialText.test(content) || /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
     mergeWord.test(content) && repositoryContext.test(content);
 }
 
 function reservedText(content: string, name?: string): boolean {
-  return mandatoryRestriction(content) || (name === undefined || !sortName.test(name)) && operationalMerge(content);
+  return mandatoryRestriction(content) || credentialPin(content) || (name === undefined || !sortName.test(name)) && operationalMerge(content);
 }
 
 export function reserved(value: string): boolean {
