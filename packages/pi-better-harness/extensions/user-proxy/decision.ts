@@ -269,7 +269,9 @@ const pinActionPrefix = String.raw`${pinAdverbs}(?!(?:${pinNominal}|${pinModal})
 const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;,\n])[ \t]*(?:(?<request>${pinRequest})[ \t]+)?(?:${pinActionPrefix}){0,3}${pinAdverbs}$`, "iu");
 // A nearby subject or infinitive can establish a verb slot inside another clause.
 const pinLocalLead = new RegExp(String.raw`(?:^|[ \t\n(,])(?:(?<subject>i|we|you|they|it|${pinSubject}[ \t]+(?:${pinModal}))|to)[ \t]+${pinAdverbs}$`, "iu");
-const pinNounLead = new RegExp(String.raw`(?:^|[.!?;,\n]|\b(?:before|after|when|once|while|until|unless|if|whether|that)[ \t]+)[ \t]*${pinNominal}[ \t]+(?:${pinObjectWord}[ \t]+){1,4}${pinAdverbs}$`, "iu");
+const pinBareSubjectWord = String.raw`(?!(?:${pinNominal}|i|we|you|he|she|they|it)\b)${pinObjectWord}`;
+const pinNounSubject = String.raw`(?:${pinNominal}[ \t]+(?:${pinObjectWord}[ \t]+){1,4}|(?:${pinBareSubjectWord}[ \t]+){0,3}${pinBareSubjectWord}s[ \t]+)`;
+const pinNounLead = new RegExp(String.raw`(?:^|[.!?;,\n]|\b(?:before|after|when|once|while|until|unless|if|whether|that)[ \t]+)[ \t]*${pinNounSubject}${pinAdverbs}$`, "iu");
 const pinNounModifier = /\b(?:account|access|security|login|authentication|recovery|backup|verification)[ \t]+$/iu;
 const pinPossessor = String.raw`(?:${pinObjectWord}[ \t]+){0,3}[\p{L}-]+(?:['\u2019]s|s['\u2019])[ \t]+`;
 const pinObjectPrefix = String.raw`(?:${pinNominal}[ \t]+(?:${pinPossessor})?|${pinPossessor})`;

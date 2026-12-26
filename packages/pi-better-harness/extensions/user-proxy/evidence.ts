@@ -30,7 +30,7 @@ function transcript(ctx: ExtensionContext) {
   return [file, dev, ino, size, mtimeNs].join(":");
 }
 
-const decisionNoun = String.raw`(?:choice|decision|selection|say|call)s?`;
+const decisionNoun = String.raw`(?:(?:choice|decision|selection|say|call)s?|(?:last|final) word(?! of\b)|(?:deciding|decisive|final|tie[- ]breaking) vote)`;
 // Keep a modifier inside its phrase. A relative clause can impose a separate
 // constraint without changing who makes the decision.
 const modifierBoundary = "that|which|who|while|and|but";
@@ -47,6 +47,7 @@ const humanDecisionSubject = String.raw`(?:i|${humanDecisionHolder})`;
 const personalAgency = String.raw`(?:alone|personally)`;
 const decisionHolder = String.raw`(?:me|myself|${humanDecisionHolder})`;
 const decisionControl = String.raw`(?:${decisionNoun}|authority|control|discretion)`;
+const controlPredicate = String.raw`(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionControl}\b`;
 const holderPossessive = String.raw`(?:my|${humanDecisionHolder}'s)`;
 // Allow short runs of affirmative adverbs at each predicate boundary.
 const emphasisWord = String.raw`(?:already|alone|also|even|just|now|only|still|(?!(?:barely|hardly|rarely|scarcely|unlikely)\b)[a-z-]+ly)`;
@@ -54,7 +55,7 @@ const emphasis = String.raw`(?:${emphasisWord} ){0,3}`;
 // A short verb phrase can retain the same subject before the decision infinitive.
 const decisionModal = String.raw`(?:can|could|will|would|must|shall|should)`;
 const decisionInfinitive = String.raw`(?:(?:am|is|are|be) ${emphasis})?(?!(?:not|never|no|refus\w*|declin\w*|fail\w*|avoid\w*)\b)[a-z-]+ ${emphasis}to`;
-const exclusiveDecision = String.raw`\b(?:only ${humanDecisionSubject}|${humanDecisionSubject} ${personalAgency}) ${emphasis}(?:(?:${decisionModal}|${decisionInfinitive}) ${emphasis})?${decisionPredicate}`;
+const exclusiveDecision = String.raw`\b(?:only ${humanDecisionSubject}|${humanDecisionSubject} ${personalAgency}) ${emphasis}(?:(?:${decisionModal}|${decisionInfinitive}) ${emphasis})?(?:${decisionPredicate}|${controlPredicate})`;
 const ownershipModal = String.raw`(?:(?:will|shall|must) ${emphasis})?`;
 const decisionCopula = String.raw`(?:is|are|remains?|(?:will|shall|must) ${emphasis}be)`;
 const retention = String.raw`(?:reserved|left|kept|retained)`;
@@ -81,7 +82,7 @@ function assignsHumanDecision(clause: string): boolean {
 }
 // The same decision can be the actor's object or the subject of a custody statement.
 const heldDecision = [
-  String.raw`\b${humanDecisionSubject} ${controlModifiers}(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionControl}\b`,
+  String.raw`\b${humanDecisionSubject} ${controlModifiers}${controlPredicate}`,
   String.raw`\b${decisionControl} ${emphasis}${ownershipPredicate} ${emphasis}${humanCustody}\b`,
   String.raw`\b${decisionControl} ${emphasis}${decisionCopula} ${emphasis}(?:mine|${humanDecisionHolder}'s|${retention} ${emphasis}for ${emphasis}${decisionHolder}(?!'s))\b`,
 ];

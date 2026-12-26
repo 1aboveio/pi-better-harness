@@ -69,6 +69,21 @@ test("an exclusive human subject can reserve a decision across verb forms", () =
   ]) assert.doesNotThrow(() => respectReservation(statement), statement);
 });
 
+test("qualified words for final authority travel with the existing ownership relationships", () => {
+  for (const [verb, noun] of [["have", "last word"], ["retain", "final word"], ["keep", "final say"], ["hold", "deciding vote"]]) {
+    for (const statement of [`Only I ${verb} the ${noun}.`, `Only I get to ${verb} the ${noun}.`, `The ${noun} rests with the end user.`])
+      assert.throws(() => respectReservation(statement), /Decision requires the user/, statement);
+  }
+  for (const statement of [
+    "I delegate the final word to Auto Mode.",
+    "Only the User Proxy has the last word.",
+    "Only I can read the final word of the title.",
+    "Only I have the last word of the title in my notes.",
+    "The end user retains the vote totals in the report.",
+    "Only I have time to ask Auto Mode for its final say.",
+  ]) assert.doesNotThrow(() => respectReservation(statement), statement);
+});
+
 test("moving emphasis inside a human ownership statement preserves the reservation", () => {
   for (const [predicate, relation, holder] of [
     ["rests", "with", "the user"],
