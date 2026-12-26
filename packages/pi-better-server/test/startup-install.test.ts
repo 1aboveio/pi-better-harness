@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
+import timers from "node:timers/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
@@ -31,7 +35,11 @@ function unseal(root: string) {
 }
 function fixture(t: any) {
   const home = realpathSync(mkdtempSync(join(process.platform === "win32" ? userInfo().homedir : tmpdir(), "pi-install-test-")));
-  t.after(() => { unseal(home); rmSync(home, { recursive: true, force: true }); });
+  t.after(() => {
+    unseal(home);
+    // The installer has closed, but Windows can briefly hold its executed image.
+    return rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const pkg = join(home, "source");
   mkdirSync(join(pkg, "src"), { recursive: true });
   cpSync(join(ownPackageDir, "scripts/private-runtime"), join(pkg, "scripts/private-runtime"), { recursive: true });
@@ -773,6 +781,90 @@ test("first install and same-build connectors publish once, isolate imports, and
   assert.equal(readFileSync(sdk, "utf8"), "corrupt cached SDK", "staging does not repair or overwrite a published build");
 });
 
+for (const scenario of ["transient lock", "long-lived lock", "executed image lock", "persistent denial", "cancellation", "occupied target"] as const) {
+  test(`release publication handles ${scenario === "executed image lock" ? "an" : "a"} ${scenario} after sealing`, async t => {
+    const setup = fixture(t);
+    const work = setup.work("publication");
+    const release = join(setup.root, "releases", setup.artifact.build.contentId);
+    const candidate = join(work, "release");
+    const trace = join(work, "rename-attempts");
+    const hook = join(work, "rename-lock.mjs");
+    writeFileSync(hook, `import fs from 'node:fs';
+import childProcess from 'node:child_process';
+import timers from 'node:timers/promises';
+import { syncBuiltinESMExports } from 'node:module';
+const rename = fs.renameSync;
+const spawn = childProcess.spawnSync;
+const scenario = ${JSON.stringify(scenario)};
+let candidateImageUsed = false;
+let publicationWait = 0;
+let attempts = 0;
+// Simulate a handle on the executed image that outlives the old retry window.
+childProcess.spawnSync = function(command, ...args) {
+  if (command === ${JSON.stringify(join(candidate, setup.nodePath))}) candidateImageUsed = true;
+  return spawn.call(this, command, ...args);
+};
+const delay = timers.setTimeout;
+timers.setTimeout = function(ms, ...args) {
+  if (!attempts || scenario !== 'long-lived lock') return delay.call(this, ms, ...args);
+  publicationWait += ms;
+  return Promise.resolve();
+};
+let sealed;
+fs.renameSync = function(from, to) {
+  if (from !== ${JSON.stringify(candidate)} || to !== ${JSON.stringify(release)}) return rename.call(this, from, to);
+  const stat = fs.lstatSync(from);
+  const identity = [stat.dev, stat.ino, fs.readFileSync(${JSON.stringify(join(candidate, "integrity.json"))}, 'utf8')].join(':');
+  if (sealed !== undefined && identity !== sealed) throw new Error('candidate changed during publication');
+  sealed = identity;
+  if (!fs.existsSync(${JSON.stringify(join(setup.root, "locks", setup.artifact.build.contentId, "owner.json"))})) throw new Error('publication without the build lock');
+  fs.appendFileSync(${JSON.stringify(trace)}, 'rename\\n');
+  attempts++;
+  switch (scenario) {
+    case 'transient lock': if (attempts > 2) return rename.call(this, from, to); break;
+    case 'long-lived lock': if (publicationWait >= 2_000) return rename.call(this, from, to); break;
+    case 'executed image lock': if (!candidateImageUsed) return rename.call(this, from, to); break;
+    case 'cancellation': fs.writeFileSync(${JSON.stringify(join(work, "cancel"))}, ''); break;
+    case 'occupied target': fs.mkdirSync(to); break;
+  }
+  throw Object.assign(new Error('fixture publication lock'), { code: 'EPERM' });
+};
+syncBuiltinESMExports();`);
+    const result = await execute(join(work, setup.nodePath), ["--import", pathToFileURL(hook).href, join(work, "installer.ts"),
+      work, setup.root, setup.artifact.sha256, "online", setup.artifact.build.contentId, "--caller-cleans"],
+    { HOME: setup.home, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot });
+    const attempts = readFileSync(trace, "utf8").trim().split("\n").length;
+    if (scenario === "transient lock" || scenario === "long-lived lock" || scenario === "executed image lock") {
+      assert.equal(result.exitCode, 0, result.stderr);
+      if (scenario === "transient lock") assert.equal(attempts, 3);
+      if (scenario === "long-lived lock") assert.ok(attempts > 6 && attempts <= 8, `publication attempts: ${attempts}`);
+      if (scenario === "executed image lock") {
+        assert.equal(attempts, 1);
+        assert.equal(digest(readFileSync(join(release, setup.nodePath))), digest(readFileSync(join(work, setup.nodePath))));
+      }
+      assert.equal(JSON.parse(result.stdout).root, release);
+      const verified = await setup.install(setup.work("verify"), undefined, "reuse-only");
+      assert.equal(verified.exitCode, 0, verified.stderr);
+      assert.deepEqual(JSON.parse(verified.stdout), JSON.parse(result.stdout));
+    } else {
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.stdout, "");
+      if (scenario === "persistent denial") {
+        assert.match(result.stderr, /Runtime staging permission:.*fixture publication lock/);
+        assert.ok(attempts > 1 && attempts <= 8, `publication attempts: ${attempts}`);
+      } else {
+        assert.match(result.stderr, scenario === "cancellation" ? /installation cancelled/ : /publication target already exists/);
+        assert.equal(attempts, 1);
+      }
+      if (scenario === "occupied target") assert.deepEqual(readdirSync(release), []);
+      else assert.equal(existsSync(release), false);
+    }
+    assert.equal(existsSync(candidate), false);
+    assert.deepEqual(readdirSync(join(setup.root, "locks")), []);
+    assert.equal(readFileSync(setup.trace, "utf8"), "install\n");
+  });
+}
+
 test("installer rejects a runtime whose Node version differs from its artifact", async t => {
   const setup = fixture(t);
   const result = await setup.install(setup.work("wrong-node", { nodeVersion: "22.0.0" }));
@@ -780,6 +872,90 @@ test("installer rejects a runtime whose Node version differs from its artifact",
   assert.match(result.stderr, /Node version mismatch/);
   assert.equal(existsSync(join(setup.root, "releases", setup.artifact.build.contentId)), false);
 });
+
+for (const scenario of ["a long caller scratch lock", "persistent caller scratch denial", "a replaced caller scratch directory",
+  "a caller scratch error after the primary failure", "cancellation during caller scratch cleanup"] as const) {
+  test(`release publication handles ${scenario}`, async t => {
+    const setup = fixture(t);
+    const installed = await setup.install(setup.work("seed"));
+    assert.equal(installed.exitCode, 0, installed.stderr);
+    const runtime = JSON.parse(installed.stdout);
+    const unrelated = join(setup.root, ".stage-unrelated");
+    const displaced = join(setup.root, "displaced");
+    mkdirSync(unrelated);
+    writeFileSync(join(unrelated, "keep"), "unrelated");
+
+    const primary = new Error("fixture staging failed before launching the installer");
+    const cancellation = new Error("fixture staging cancelled");
+    const denied = Object.assign(new Error("fixture EPERM removing private stage"), { code: "EPERM" });
+    const controller = new AbortController();
+    const warning = t.mock.method(process, "emitWarning", () => {});
+    const remove = fs.rmSync;
+    let work: string | undefined;
+    let attempts = 0;
+    let waited = 0;
+    let staged = 0;
+    const removeMock = t.mock.method(fs, "rmSync", (...[path, options]: Parameters<typeof remove>) => {
+      if (path !== work) return remove(path, options);
+      attempts++;
+      if (scenario === "a long caller scratch lock" && waited >= 2_000 ||
+          scenario === "cancellation during caller scratch cleanup" && attempts > 1) return remove(path, options);
+      throw denied;
+    });
+    const waitMock = t.mock.method(timers, "setTimeout", async (ms: number) => {
+      waited += ms;
+      if (scenario === "a replaced caller scratch directory" && attempts === 1) {
+        renameSync(work!, displaced);
+        mkdirSync(work!);
+        writeFileSync(join(work!, "keep"), "replacement");
+      }
+      if (scenario === "cancellation during caller scratch cleanup") controller.abort(cancellation);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      removeMock.mock.restore();
+      waitMock.mock.restore();
+      syncBuiltinESMExports();
+    });
+    const result = stageLocalRuntime({ artifact: setup.artifact, installRoot: setup.root, offline: true,
+      signal: controller.signal, onProgress: phase => {
+        if (phase === "verifying") {
+          const stage = readdirSync(setup.root).find(name => name.startsWith(".stage-") && name !== ".stage-unrelated");
+          assert.ok(stage);
+          work = join(setup.root, stage);
+          if (scenario === "a caller scratch error after the primary failure") throw primary;
+        }
+        if (phase === "staged") staged++;
+      } });
+    if (scenario === "persistent caller scratch denial") {
+      await assert.rejects(result, /fixture EPERM removing private stage/);
+      assert.ok(attempts > 1 && attempts <= 8, `removal attempts: ${attempts}`);
+      assert.ok(existsSync(work!));
+    } else if (scenario === "a caller scratch error after the primary failure") {
+      await assert.rejects(result, error => error === primary);
+      assert.match(String(warning.mock.calls[0]?.arguments[0]), /fixture EPERM removing private stage/);
+    } else if (scenario === "cancellation during caller scratch cleanup") {
+      await assert.rejects(result, error => error === cancellation);
+      assert.equal(existsSync(work!), false);
+    } else {
+      assert.deepEqual(await result, runtime);
+      if (scenario === "a long caller scratch lock") {
+        assert.ok(attempts > 1 && waited >= 2_000);
+        assert.equal(existsSync(work!), false);
+      } else {
+        assert.equal(attempts, 1);
+        assert.ok(existsSync(displaced));
+        assert.equal(readFileSync(join(work!, "keep"), "utf8"), "replacement");
+      }
+    }
+    assert.equal(staged, scenario === "a caller scratch error after the primary failure" ? 0 : 1);
+    assert.equal(readFileSync(join(unrelated, "keep"), "utf8"), "unrelated");
+    assert.deepEqual(readStagedRuntime(runtime.manifestPath), runtime);
+    assert.deepEqual(readdirSync(join(setup.root, "releases")), [setup.artifact.build.contentId]);
+    assert.deepEqual(readdirSync(join(setup.root, "locks")), []);
+    assert.equal(readFileSync(setup.trace, "utf8"), "install\n");
+  });
+}
 
 test("a cleanup error during cancellation cannot strand the installer's build lock", async t => {
   const setup = fixture(t);

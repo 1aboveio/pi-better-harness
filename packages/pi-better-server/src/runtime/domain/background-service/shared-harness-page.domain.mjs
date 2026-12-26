@@ -29,6 +29,7 @@ const groups = [
     ["Remote", "Sessions", ["action:Remote sessions", "action:Move session to host"]],
     ["Audio", "Playback", ["action:Read aloud", "action:Stop playback"]],
     ["Runtime", "Execution modes", ["setting:runtime-mode", "setting:subagents-runtime-mode", "setting:background-runtime-mode"]],
+    ["Auto Mode", "User Proxy", ["link:auto-mode"]],
 ];
 function groupSettings(items) {
     const remaining = new Map(items.map(item => [item.id, item]));
@@ -80,7 +81,7 @@ function presentLink(link) {
         id: `link:${link.id}`,
         label: copy?.label ?? link.label,
         kind: link.id === "recap-prompt" ? "editor" : "page",
-        ...(link.target === "browser" && { value: "Browser" }),
+        ...(link.value !== undefined ? { value: link.value } : link.target === "browser" && { value: "Browser" }),
         description: [(typeof link.description === "string" && link.description.trim()) || copy?.description, link.command && `You can also run ${link.command}.`].filter(Boolean).join("\n"),
     };
 }

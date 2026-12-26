@@ -1,5 +1,5 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type ExperimentTarget = "instruction" | "supervisor";
+export type ExperimentTarget = "instruction" | "supervisor" | "user-proxy";
 export type ExperimentLevel = "request" | "context" | "session";
 export type Arm = "baseline" | "candidate";
 export type Effort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -68,12 +68,13 @@ type InstructionKind = "model-template" | "harness" | "system-addendum" | "role"
 type SupervisorKind = "profile" | "classifier" | "role" | "triggers" | "budgets" | "follow-up";
 type AgentsMd = { kind: "agents-md"; scope: "global" | "project" | "directory" };
 type Change<T> = { baseline: T; candidate: T };
-type Override = { kind: InstructionKind | SupervisorKind } | AgentsMd;
+type Override = { kind: InstructionKind | SupervisorKind | "preferences" } | AgentsMd;
 type CommonChange = ({ kind: "model" } & Change<Model>) | ({ kind: "effort" } & Change<Effort>);
 
 type TargetSpec =
   | { target: "instruction"; change: CommonChange | (({ kind: InstructionKind } | AgentsMd) & Change<Revision>) }
-  | { target: "supervisor"; change: CommonChange | ({ kind: SupervisorKind } & Change<Revision>) };
+  | { target: "supervisor"; change: CommonChange | ({ kind: SupervisorKind } & Change<Revision>) }
+  | { target: "user-proxy"; change: { kind: "preferences" } & Change<Revision> };
 
 export type ExperimentSpec = TargetSpec & {
   level: ExperimentLevel;
@@ -176,6 +177,8 @@ export interface ExperimentRunHeader {
 
 export type ExperimentRun = ExperimentRunHeader & { cases: ExperimentCaseResult[] };
 type RunOptions = { signal?: AbortSignal };
+
+export function experimentDigest(value: Json): string;
 
 export function createExperiments(options: {
   directory: string;

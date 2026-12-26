@@ -15,6 +15,29 @@ function valid(id, key, value) {
         (key === "model" ? /^[a-z0-9][a-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(value)
             : EFFORT_LEVELS.includes(value)));
 }
+export function readAgentSessionSettings(ctx, onlyId) {
+    const overrides = {};
+    const branch = ctx.sessionManager?.getBranch?.();
+    if (Array.isArray(branch)) {
+        for (const entry of branch) {
+            if (!entry || entry.type !== "custom" || entry.customType !== AGENT_SESSION_SETTINGS_ENTRY)
+                continue;
+            const data = entry.data;
+            if (data?.version !== 1 || (onlyId && data.id !== onlyId))
+                continue;
+            if (data.kind === "reset") {
+                if (validId(data.id))
+                    delete overrides[data.id];
+            }
+            else if (valid(data.id, data.key, data.value)) {
+                overrides[data.id] = { ...overrides[data.id], [data.key]: data.value };
+            }
+        }
+    }
+    for (const override of Object.values(overrides))
+        Object.freeze(override);
+    return Object.freeze(overrides);
+}
 /** The host must restore from the current context before constructing catalog hosts. */
 export function createAgentSessionSettings(pi) {
     let overrides = Object.freeze({});
@@ -29,26 +52,7 @@ export function createAgentSessionSettings(pi) {
     return {
         snapshot: () => overrides,
         clear() { overrides = Object.freeze({}); },
-        restore(ctx) {
-            overrides = Object.freeze({});
-            const branch = ctx.sessionManager?.getBranch?.();
-            if (!Array.isArray(branch))
-                return;
-            for (const entry of branch) {
-                if (!entry || entry.type !== "custom" || entry.customType !== AGENT_SESSION_SETTINGS_ENTRY)
-                    continue;
-                const data = entry.data;
-                if (data?.version !== 1)
-                    continue;
-                if (data.kind === "reset") {
-                    if (validId(data.id))
-                        reset(data.id);
-                }
-                else if (valid(data.id, data.key, data.value)) {
-                    apply(data.id, data.key, data.value);
-                }
-            }
-        },
+        restore(ctx) { overrides = readAgentSessionSettings(ctx); },
         change(id, key, value) {
             if (!valid(id, key, value))
                 throw new Error("Choose a catalog id and a valid model or effort. Nothing changed.");

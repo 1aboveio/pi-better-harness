@@ -28,6 +28,7 @@
       "./packages/pi-better-harness/extensions/minimal-output/index.ts",
       "./packages/pi-better-harness/extensions/recap/index.ts",
       "./packages/pi-better-harness/extensions/supervisor/activate.ts",
+      "./packages/pi-better-harness/extensions/user-proxy/index.ts",
       "./packages/pi-better-harness/extensions/settings/index.ts",
       "./packages/pi-better-harness/extensions/codex-model-prompt/index.ts"
     ]
@@ -66,6 +67,7 @@
     "@earendil-works/pi-ai": "1.0.0",
     "@earendil-works/pi-coding-agent": "1.0.0",
     "@earendil-works/pi-tui": "1.0.0",
+    "@juicesharp/rpiv-ask-user-question": "2.16.0",
     "@types/node": "^25.0.0",
     "@types/proper-lockfile": "^4.1.4",
     "esbuild": "0.28.1",

@@ -15,6 +15,30 @@ let acquired = false;
 let ownsWork = false;
 let candidate: string | undefined;
 function cancelled() { if (existsSync(join(work, "cancel"))) throw new Error("installation cancelled"); }
+async function publishRelease(source: string, target: string) {
+  // External readers can hold a Windows handle even after staging has finished.
+  // Keep the build lock and retry only the final rename of this same candidate.
+  const retryDelays = [50, 100, 200, 400, 800, 800, 800];
+  const original = lstatSync(source);
+  for (let attempt = 0; ; attempt++) {
+    cancelled();
+    if (lstatSync(target, { throwIfNoEntry: false })) throw new Error("permission: publication target already exists");
+    const current = lstatSync(source);
+    if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== original.dev || current.ino !== original.ino) {
+      throw new Error("permission: publication candidate changed");
+    }
+    try { renameSync(source, target); return; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EBUSY") throw error;
+      if (attempt >= retryDelays.length) {
+        process.stderr.write(`Release publication still blocked after ${attempt + 1} rename attempts.\n`);
+        throw error;
+      }
+      await delay(retryDelays[attempt]);
+    }
+  }
+}
 function plainDirectory(path: string) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) throw new Error(`permission: unsafe directory ${path}`);
@@ -148,14 +172,15 @@ try {
       writeFileSync(path, Buffer.from(file.data, "base64"), { flag: "wx", mode: 0o600 });
     }
     cpSync(join(work, "artifact.gz"), join(candidate, "artifact.gz"));
-    cpSync(join(work, "node"), join(candidate, "node"), { recursive: true, dereference: false, verbatimSymlinks: true });
     const deps = join(work, "dependencies");
     plainDirectory(deps);
     for (const file of ["package.json", "package-lock.json"]) cpSync(join(candidate, "scripts/private-runtime", file), join(deps, file));
     const home = join(work, "home");
     plainDirectory(home); plainDirectory(join(home, "agent"));
-    const node = join(candidate, distribution.nodePath);
-    const npm = join(candidate, distribution.npmPath);
+    // Windows can retain handles to an executed image. Run the pinned Node
+    // from scratch so publication never has to move an image we launched.
+    const node = join(work, distribution.nodePath);
+    const npm = join(work, distribution.npmPath);
     const system = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home, TEMP: home, TMP: home } : {};
     const env = { ...system, HOME: home, PATH: [dirname(node), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(delimiter), PI_CODING_AGENT_DIR: join(home, "agent"), PI_SERVER_DIR: join(home, "server"), npm_config_userconfig: join(home, "npmrc"), npm_config_globalconfig: join(home, "global-npmrc"), npm_config_cache: join(work, "npm-cache"), npm_config_update_notifier: "false" };
     writeFileSync(env.npm_config_userconfig, ""); writeFileSync(env.npm_config_globalconfig, "");
@@ -186,12 +211,12 @@ try {
       const check = spawnSync(node, ["--input-type=module", "-e", `const sdk = await import('@earendil-works/pi-coding-agent'); if (sdk.VERSION !== ${JSON.stringify(payload.build.piSdkVersion)}) throw new Error('SDK version mismatch'); await import('./src/server.ts');`], { cwd: candidate, env, windowsHide: true, encoding: "utf8", timeout: 60_000, maxBuffer: 1024 * 1024 });
       if (check.status !== 0) throw new Error(`isolated import/version check: ${check.error ?? check.stderr}`);
       cancelled();
+      cpSync(join(work, "node"), join(candidate, "node"), { recursive: true, dereference: false, verbatimSymlinks: true });
       seal(candidate);
       // macOS requires write permission on a directory while renaming it.
       chmodSync(candidate, 0o700);
       writeFileSync(join(candidate, "integrity.json"), stable(await inventory(candidate)), { mode: 0o400 });
-      cancelled();
-      renameSync(candidate, finalRoot);
+      await publishRelease(candidate, finalRoot);
       candidate = undefined;
       chmodSync(finalRoot, 0o500);
       process.stdout.write(JSON.stringify(runtime));
