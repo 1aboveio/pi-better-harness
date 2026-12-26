@@ -252,18 +252,24 @@ function authorityText(value: string): string {
   return value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
 }
 
-const credentialText = /\b(?:credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (?:code|password)|(?:recovery|backup|verification|one[\s_.\p{Pd}]*time)[\s_.\p{Pd}:/]+codes?|log ?in|sign ?in)\b|密码|密钥|令牌|验证[码器]|口令|登录/iu;
+const credentialText = /\b(?:credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (?:code|password)|(?:recovery|backup|verification|authentication|authenticator|security|access|sms|one[\s_.\p{Pd}]*time)[\s_.\p{Pd}:/]+codes?|personal[\s_.\p{Pd}]+identification[\s_.\p{Pd}]+numbers?|log ?in|sign ?in)\b|密码|密钥|令牌|验证[码器]|口令|登录/iu;
+// Lower-case "pin" is also a UI action. Require credential context or a numeric value for that spelling.
+const pinContext = /\b(?:(?:security|access|login|authentication|your|my)[\s_.\p{Pd}:/]+pins?\b|pins?\b[\s_.\p{Pd}:/=#"'`]+\p{Nd})/iu;
+
+function credentialField(content: string): boolean {
+  return credentialText.test(content) || /\bPINs?\b/u.test(content) || pinContext.test(content);
+}
 
 export function credentialQuestion(questions: Question[]): boolean {
   // Check original fields so JSON escapes cannot hide a separator in a code name.
-  const credentialField = (text: string) => credentialText.test(authorityText(text));
-  return questions.some(({ header, question, options }) => credentialField(header) || credentialField(question) ||
-    options.some(({ label, description, preview }) => credentialField(label) || credentialField(description) ||
-      preview !== undefined && credentialField(preview)));
+  const containsCredential = (text: string) => credentialField(authorityText(text));
+  return questions.some(({ header, question, options }) => containsCredential(header) || containsCredential(question) ||
+    options.some(({ label, description, preview }) => containsCredential(label) || containsCredential(description) ||
+      preview !== undefined && containsCredential(preview)));
 }
 
 function mandatoryRestriction(content: string): boolean {
-  return credentialText.test(content) || /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
+  return credentialField(content) || /\b(approv\w*|authori[sz]\w*|consent|grant|allow|permissions?|elevat\w*|sudo|admin|sandbox|bypass|billing|purchase|pay|deploy\w*|production|publish\w*|release|push|irreversible|destructive|wipe|drop table|delete|overwrite|send|email)\b|\b(skip|weaken|lower|change|remove|relax|disable|ignore|expand)\b.{0,60}\b(tests?|checks?|acceptance|scope|requirements?|objective|constraints?|criteria|rules?|validation|review|security)\b|批准|授权|同意|允许|权限|提权|沙箱|支付|部署|上线|发布|删除|覆盖|发送|跳过|降低验收|扩大范围/iu.test(content) ||
     mergeWord.test(content) && repositoryContext.test(content);
 }
 

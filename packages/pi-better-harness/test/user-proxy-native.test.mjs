@@ -1022,6 +1022,8 @@ for (const [location, questions] of [
   ["question", [{ ...question, question: `${question.question} Leave the final choice to me.` }]],
   ["third-person question", [{ ...question, question: `${question.question} The user will make the final decision.` }]],
   ["present-tense question", [{ ...question, question: `${question.question} The user decides.` }]],
+  ["explicit human agency", [{ ...question, question: `${question.question} The user alone decides this personally.` }]],
+  ["a numeric report reference", [{ ...question, question: "How should report 01234567 pin the current row? Leave the final choice to me." }]],
   ["option description", [{ ...question, options: [{ ...question.options[0], description: "Keep the final paging decision for me." }, question.options[1]] }]],
   ["option preview", [{ ...question, options: [{ ...question.options[0], preview: "The final selection is mine." }, question.options[1]] }]],
   ["passive preview", [{ ...question, options: [{ ...question.options[0], preview: "The final choice will be made by the user." }, question.options[1]] }]],
@@ -1063,6 +1065,10 @@ for (const [name, questions, reason, hidden] of [
   ["a backup code with a separator", [{ ...question, options: [{ ...question.options[0], preview: "backup_codes: fixture-backup-41" }, question.options[1]] }], "Sensitive question", "fixture-backup-41"],
   ["a one-time code across a line break", [{ ...question, options: [{ ...question.options[0], preview: "one-time\ncode: fixture-otp-41" }, question.options[1]] }], "Sensitive question", "fixture-otp-41"],
   ["a recovery code with a Unicode dash", [{ ...question, question: `${question.question} Recovery\u2011code: fixture-recovery-41.` }], "Sensitive question", "fixture-recovery-41"],
+  ["a PIN in the question", [{ ...question, question: "Approve using security PIN 01234567." }], "Sensitive question", "01234567"],
+  ["a lower-case PIN in a preview", [{ ...question, options: [{ ...question.options[0], preview: "pin = 000123" }, question.options[1]] }], "Sensitive question", "000123"],
+  ["an authenticator code in a preview", [{ ...question, options: [{ ...question.options[0], preview: "authenticator\u2011code: 123 456" }, question.options[1]] }], "Sensitive question", "123 456"],
+  ["a PIN value in a different field", [{ ...question, header: "PIN", options: [{ ...question.options[0], preview: "01234567" }, question.options[1]] }], "Sensitive question", "01234567"],
   ["invalid normalized recommendations", [ambiguous], "Ambiguous recommendation", "Offset (Recommended)"],
 ]) test(`manual review excludes context for ${name}`, { timeout }, async t => {
   const owner = await proxySession(t, { mode: "auto", questions });
@@ -1073,7 +1079,9 @@ for (const [name, questions, reason, hidden] of [
   assert.equal(audit.questions, undefined);
   assert.ok(!JSON.stringify(audit).includes(hidden), "the proxy receipt excludes the original marker");
   assert.equal(audit.reason, reason);
-  assert.ok(!owner.notifications.some(message => message.includes(hidden) || message.includes(question.question)));
+  const notice = owner.notifications.find(message => message.includes("User Proxy (auto, session)"));
+  assert.ok(notice?.includes(reason));
+  assert.ok(!notice.includes(hidden) && !notice.includes(questions[0].question));
   owner.assertPending();
   await owner.manualAnswer();
   const { audit: stored } = await owner.finish([{ ...offset, answer: questions[0].options[1].label }]);
