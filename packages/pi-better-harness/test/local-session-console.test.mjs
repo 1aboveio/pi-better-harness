@@ -471,7 +471,7 @@ test("browser shows a native reserved decision with its question and recommendat
   const { dir, web } = await startWeb(t);
   const list = await viewer(t, web, "list");
   await until(() => readdirSync(localSessionDirectory(dir)).some(name => name.endsWith(".json")));
-  const text = "Which paging method fits the report? The user will make the final decision.";
+  const text = "Should we review it before people pin the report to the dashboard? Only I get the last word.";
   const owner = await nativeQuestionSession(t, { questions: [{ ...question, question: text }], mirrorTerminal: true, extensions: [
     pi => registerLocalSessions(pi, dir), pi => userProxy(pi, { resolveProxy: () => assert.fail("Reserved question reached inference") }),
   ] });

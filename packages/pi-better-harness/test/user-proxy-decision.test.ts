@@ -99,7 +99,7 @@ test("pinning in a nearby clause can have an ordinary noun subject", () => {
   const base = normalize("Keyset (Recommended)", "Offset");
   for (const subject of [
     "editors", "the editors", "senior editors", "our layout team", "both workspace maintainers",
-    "workspace maintainers", "new dashboard widgets", "the new dashboard widgets",
+    "workspace maintainers", "new dashboard widgets", "the new dashboard widgets", "people", "visiting staff", "children", "editorial staff",
   ]) {
     for (const action of ["pin the report to the dashboard", "briefly pin these reports", "pin it for review"]) {
       const question = `Should we review it before ${subject} ${action}?`;
@@ -118,6 +118,10 @@ test("pinning in a nearby clause can have an ordinary noun subject", () => {
     "Editors pin the report, then enter the account pin. Its value is 01234567.",
     "See whether this pin the debugger displays matches the record. Its value is 01234567.",
     "Can we start after devices pin attempts are reset? The device pin is 01234567.",
+    "Check whether people enter pin the next time. Its value is 01234567.",
+    "Check whether device pin the panel displays is current. Its value is 01234567.",
+    "Check whether people type pin it asks for. Its value is 01234567.",
+    "Can we start after staff pin attempts are reset? Its value is 01234567.",
   ]) assert.equal(credentialQuestion([{ ...base, question }]), true, question);
 });
 

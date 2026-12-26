@@ -70,9 +70,14 @@ test("an exclusive human subject can reserve a decision across verb forms", () =
 });
 
 test("qualified words for final authority travel with the existing ownership relationships", () => {
-  for (const [verb, noun] of [["have", "last word"], ["retain", "final word"], ["keep", "final say"], ["hold", "deciding vote"]]) {
+  for (const [verb, noun] of [["have", "last word"], ["retain", "final word"], ["keep", "final say"], ["hold", "deciding vote"],
+    ["get", "last word"], ["exercise", "final say"], ["cast", "decisive vote"]]) {
     for (const statement of [`Only I ${verb} the ${noun}.`, `Only I get to ${verb} the ${noun}.`, `The ${noun} rests with the end user.`])
       assert.throws(() => respectReservation(statement), /Decision requires the user/, statement);
+  }
+  for (const statement of ["The end user alone gets the final call on pagination.", "Only I will render the final verdict.",
+    "I personally get the final say.", "Only I can cast the deciding vote."]) {
+    assert.throws(() => respectReservation(statement), /Decision requires the user/, statement);
   }
   for (const statement of [
     "I delegate the final word to Auto Mode.",
@@ -81,6 +86,11 @@ test("qualified words for final authority travel with the existing ownership rel
     "Only I have the last word of the title in my notes.",
     "The end user retains the vote totals in the report.",
     "Only I have time to ask Auto Mode for its final say.",
+    "Only I read the final decision. Auto Mode can choose.",
+    "Only I get the last word in the title.",
+    "Only I won't get the last word. Auto Mode can choose.",
+    "Only I pass the final decision to Auto Mode.",
+    "Only I cast the deciding vote totals into a number column.",
   ]) assert.doesNotThrow(() => respectReservation(statement), statement);
 });
 

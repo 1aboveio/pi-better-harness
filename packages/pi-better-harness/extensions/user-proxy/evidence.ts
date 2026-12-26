@@ -55,7 +55,14 @@ const emphasis = String.raw`(?:${emphasisWord} ){0,3}`;
 // A short verb phrase can retain the same subject before the decision infinitive.
 const decisionModal = String.raw`(?:can|could|will|would|must|shall|should)`;
 const decisionInfinitive = String.raw`(?:(?:am|is|are|be) ${emphasis})?(?!(?:not|never|no|refus\w*|declin\w*|fail\w*|avoid\w*)\b)[a-z-]+ ${emphasis}to`;
-const exclusiveDecision = String.raw`\b(?:only ${humanDecisionSubject}|${humanDecisionSubject} ${personalAgency}) ${emphasis}(?:(?:${decisionModal}|${decisionInfinitive}) ${emphasis})?(?:${decisionPredicate}|${controlPredicate})`;
+const exclusiveSubject = String.raw`(?:only ${humanDecisionSubject}|${humanDecisionSubject} ${personalAgency})`;
+const exclusiveLead = String.raw`\b${exclusiveSubject} ${emphasis}(?:(?:${decisionModal}|${decisionInfinitive}) ${emphasis})?`;
+const exclusiveDecision = String.raw`${exclusiveLead}(?:${decisionPredicate}|${controlPredicate})`;
+// A qualified finality idiom can express ownership with an ordinary active verb.
+// Require its complete object and exclude negation, information handling and transfer.
+const finalAuthorityObject = String.raw`(?:last word|(?:final|ultimate) (?:say|word|call|decision|verdict)|(?:deciding|decisive|final|tie[- ]breaking) vote)`;
+const nonOwningVerb = String.raw`(?:not|never|no|read\w*|review\w*|see\w*|hear\w*|receiv\w*|report\w*|record\w*|quot\w*|copy\w*|display\w*|delegat\w*|transfer\w*|relay\w*|pass\w*|send\w*|giv\w*|refus\w*|declin\w*|avoid\w*)`;
+const exclusiveFinalAuthority = String.raw`${exclusiveLead}(?!${nonOwningVerb}\b)[a-z-]+ ${emphasis}the ${finalAuthorityObject}(?=$|[.!?;,。！？；]| (?:on|over|about)\b)`;
 const ownershipModal = String.raw`(?:(?:will|shall|must) ${emphasis})?`;
 const decisionCopula = String.raw`(?:is|are|remains?|(?:will|shall|must) ${emphasis}be)`;
 const retention = String.raw`(?:reserved|left|kept|retained)`;
@@ -409,6 +416,7 @@ const personalDecision = new RegExp([
   String.raw`\b${humanDecisionHolder} (?:alone )?${decisionModal} (?:alone )?${decisionPredicate}`,
   String.raw`\b${humanDecisionSubject} (?:${personalAgency} )?${presentDecision}`,
   exclusiveDecision,
+  exclusiveFinalAuthority,
   String.raw`\b(?:let me|for me to|i(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)?) (?:\w+ly )?${decisionAction}\b`,
   ...heldDecision,
   String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) ${decisionHolder}\b`,
