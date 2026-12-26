@@ -96,7 +96,7 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
       check(p.provider, "Requires @juicesharp/rpiv-ask-user-question 2.16.0");
       p.questions = normalizeQuestions(event.input.questions);
       const serialized = JSON.stringify(p.questions);
-      check(!sensitive(serialized) && !credentialQuestion(serialized), "Sensitive question");
+      check(!sensitive(serialized) && !credentialQuestion(p.questions), "Sensitive question");
       p.review.questions = p.questions;
       for (const { header, question, options } of p.questions) {
         respectReservation(header);

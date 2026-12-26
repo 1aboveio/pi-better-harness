@@ -252,10 +252,14 @@ function authorityText(value: string): string {
   return value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
 }
 
-const credentialText = /\b(?:credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (?:code|password)|verification code|log ?in|sign ?in)\b|密码|密钥|令牌|验证[码器]|口令|登录/iu;
+const credentialText = /\b(?:credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (?:code|password)|(?:recovery|backup|verification|one[\s_.\p{Pd}]*time)[\s_.\p{Pd}:/]+codes?|log ?in|sign ?in)\b|密码|密钥|令牌|验证[码器]|口令|登录/iu;
 
-export function credentialQuestion(serialized: string): boolean {
-  return credentialText.test(authorityText(serialized));
+export function credentialQuestion(questions: Question[]): boolean {
+  // Check original fields so JSON escapes cannot hide a separator in a code name.
+  const credentialField = (text: string) => credentialText.test(authorityText(text));
+  return questions.some(({ header, question, options }) => credentialField(header) || credentialField(question) ||
+    options.some(({ label, description, preview }) => credentialField(label) || credentialField(description) ||
+      preview !== undefined && credentialField(preview)));
 }
 
 function mandatoryRestriction(content: string): boolean {

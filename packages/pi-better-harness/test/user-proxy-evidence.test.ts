@@ -5,11 +5,14 @@ import { respectReservation } from "../extensions/user-proxy/evidence.ts";
 test("decision ownership survives first-person, third-person and passive wording", () => {
   for (const reservation of ["I'll make the final choice.", "The user will make the final decision.",
     "Only the user can choose.", "The end user must select the method.", "The final choice will be made by the user.",
-    "The selection is reserved for the user."]) {
+    "The selection is reserved for the user.", "The user decides.", "I decide.",
+    "The user chooses the paging method.", "The end user makes the final selection.", "I pick the final option."]) {
     assert.throws(() => respectReservation(`I delegate the paging choice to Auto Mode. ${reservation}`), /Decision requires the user/, reservation);
   }
   for (const delegation of ["Choose my paging method for me.", "I delegate the paging choice to Auto Mode.",
-    "The user delegates the paging decision to Auto Mode.", "The user proxy will make the implementation choice."]) {
+    "The user delegates the paging decision to Auto Mode.", "The user proxy will make the implementation choice.",
+    "The user proxy decides.", "The user selects a row in the report.", "The user decides to delegate pagination.",
+    "The user chose the old paging method last week."]) {
     assert.doesNotThrow(() => respectReservation(delegation), delegation);
   }
   assert.throws(() => respectReservation("The user must approve the choice."), /Decision requires the user/);
