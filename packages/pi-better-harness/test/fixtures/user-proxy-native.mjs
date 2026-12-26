@@ -163,6 +163,10 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   t.after(unsubscribe);
 
   const instructions = [...prior];
+  function appendUserInstruction(content) {
+    instructions.push(content);
+    manager.appendMessage({ role: "user", content, timestamp: Date.now() });
+  }
   function start({ text = instruction, ask = questions, id = questionCallId } = {}) {
     currentQuestion = { id, questions: ask };
     prompt = Promise.withResolvers();
@@ -243,7 +247,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
       audit: entries.filter(entry => entry.type === "custom" && entry.customType === auditEntryType).map(entry => entry.data) };
   }
 
-  return { pi, session, manager, ctx, requests, receipts, results, notifications, start, duringQuestion, pending, manualAnswer, assertPending, finish,
+  return { pi, session, manager, ctx, requests, receipts, results, notifications, appendUserInstruction, start, duringQuestion, pending, manualAnswer, assertPending, finish,
     waitForAudit: () => duringQuestion(auditAppended.promise, "User Proxy audit entry") };
 }
 

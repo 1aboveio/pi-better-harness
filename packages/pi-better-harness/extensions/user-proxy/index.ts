@@ -4,8 +4,8 @@ import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { matchesKey, Text } from "@earendil-works/pi-tui";
-import { check, credentialQuestion, decisionPrompt, Manual, normalizeQuestions, reservedQuestion, validateDecision, type Decision, type Question } from "./decision.ts";
-import { capture, ENTRY, respectReservation, sensitive } from "./evidence.ts";
+import { check, decisionPrompt, Manual, normalizeQuestions, questionText, respectReservation, sensitiveText, validateDecision, type Decision, type Question } from "./decision.ts";
+import { capture, ENTRY } from "./evidence.ts";
 import { resolveProxy, type ResolvedProxy } from "./model.ts";
 import { readAutoMode, setAutoMode, type EffectiveAutoMode } from "./settings.ts";
 
@@ -94,20 +94,12 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
       check(ctx.mode === "tui" && ctx.hasUI && !event.parentToolCallId, "Requires a direct native TUI question");
       p.provider = provider(pi);
       check(p.provider, "Requires @juicesharp/rpiv-ask-user-question 2.16.0");
+      check(isDeepStrictEqual(Object.keys(event.input), ["questions"]), "Unsupported question input");
       p.questions = normalizeQuestions(event.input.questions);
-      const serialized = JSON.stringify(p.questions);
-      check(!sensitive(serialized) && !credentialQuestion(p.questions), "Sensitive question");
+      const fields = questionText(p.questions);
+      check(!sensitiveText(fields), "Sensitive question");
       p.review.questions = p.questions;
-      for (const { header, question, options } of p.questions) {
-        respectReservation(header);
-        respectReservation(question);
-        for (const { label, description, preview } of options) {
-          respectReservation(label);
-          respectReservation(description);
-          if (preview !== undefined) respectReservation(preview);
-        }
-      }
-      check(!reservedQuestion(p.questions, serialized), "Decision requires the user");
+      fields.forEach(respectReservation);
     } catch (error) { record(p, "manual", error instanceof Manual ? error.message : "Unsupported question"); }
   });
 
@@ -117,9 +109,10 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
     check(p.blocked && pending.get(event.toolCallId) === p && !p.controller.signal.aborted && !p.signal?.aborted &&
       ctx.sessionManager === p.writer && p.writer.getSessionId() === p.review.sessionId && ctx.signal === p.signal &&
       ctx.mode === "tui" && !ctx.isIdle() && provider(pi) === p.provider &&
-      isDeepStrictEqual(p.settings, settings) && event.toolName === TOOL && isDeepStrictEqual(normalizeQuestions(event.input.questions), p.questions),
+      isDeepStrictEqual(p.settings, settings) && event.toolName === TOOL && isDeepStrictEqual(Object.keys(event.input), ["questions"]) &&
+      isDeepStrictEqual(normalizeQuestions(event.input.questions), p.questions),
     "Question, owner or settings changed");
-    check(!sensitive(settings.preferences), "Sensitive preferences");
+    check(!sensitiveText([settings.preferences]), "Sensitive preferences");
     respectReservation(settings.preferences);
     return capture(ctx, event.toolCallId, p.questions!);
   }
@@ -147,7 +140,7 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
       const raw = await role.decide(decisionPrompt(p.questions!, snapshot.evidence, settings.preferences), controller.signal);
       if (controller.signal.aborted) return;
       const decision = validateDecision(raw, p.questions!, Object.keys(snapshot.evidence));
-      check(!sensitive(JSON.stringify(decision)), "Sensitive decision");
+      check(!sensitiveText([decision.rationale, ...(decision.answers?.flatMap(answer => answer.text === undefined ? [] : [answer.text]) ?? [])]), "Sensitive decision");
       check(snapshot.revision === current(p).revision && resolve(ctx).revision === role.revision, "Task or role changed");
       review.decision = decision;
       if (settings.mode === "shadow") return record(p, "shadow");

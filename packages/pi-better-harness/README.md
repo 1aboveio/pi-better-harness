@@ -601,7 +601,9 @@ The session selection overrides **This workspace**, which overrides **All sessio
 
 Install `@juicesharp/rpiv-ask-user-question@2.16.0` separately in your Pi user profile. Auto Mode listens to the existing `ask_user_question` dialog in native Pi TUI sessions with Embedded, Managed or Direct work providers. It needs neither Goal nor Supervisor. RPC dialogs, missing provider provenance, a paused Goal, a changed branch or settings, an unavailable model and invalid or late answers leave the decision with you.
 
-Each eligible question makes one tool-free model request with the current task, options, scoped evidence and preferences. The model can accept an explicit recommendation, choose another option, suggest a direction, request a specific check or leave the question open for you. Its answer grants no permission and cannot resume a paused Goal. Keep approvals, credential handling and changes in scope with the user. Review the source, rationale and receipt in the terminal transcript or in the local Web Conversation view. [Offline replay guide](docs/user-proxy-replay.md)
+Each eligible question makes one tool-free model request with the current task, options, scoped evidence and preferences. The role interprets ordinary engineering questions in that context. It can accept an explicit recommendation, choose another option, suggest a direction, request a specific check or leave the question open for you. Say “Ask me before choosing” to reserve a decision. Harness verifies owner and question identity and keeps detected credential material out of the role request and proxy review. When Pi records task completion, a new user instruction and the new task, Harness uses that boundary to scope prior evidence.
+
+Proxy answers are advice within your existing instructions. Sandbox permissions and operation-specific approvals still require their usual authorization, and only the user can resume a paused Goal. Review the source, rationale and receipt in the terminal transcript or local Web Conversation view. [Offline replay guide](docs/user-proxy-replay.md)
 
 ### Agent Supervisor
 
