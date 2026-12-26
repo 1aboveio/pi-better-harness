@@ -1,4 +1,4 @@
-# Auto Mode qualification
+# Autopilot qualification
 
 ## Native Pi
 

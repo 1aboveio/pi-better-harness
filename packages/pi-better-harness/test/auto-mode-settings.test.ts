@@ -27,7 +27,7 @@ function settingsFixture(t: TestContext) {
   return { root, agentDir, workspace, siblingWorkspace, session };
 }
 
-test("Auto Mode starts Off and resolves explicit session, workspace, and agent-directory selections", t => {
+test("Autopilot starts Off and resolves explicit session, workspace, and agent-directory selections", t => {
   const { root, agentDir, siblingWorkspace, session } = settingsFixture(t);
   const current = session("current");
   const sibling = session("sibling");

@@ -113,7 +113,7 @@ for (const [scenario, reserved] of [
   const say = owner.appendUserInstruction;
   say("Fix the help text. For that task only, ask me before changing the title.");
   owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, { objective: "Fix help text", status: "complete" }) });
-  say(`${intent} ${reserved ? reservation : "I delegate the pagination strategy to Auto Mode."}`);
+  say(`${intent} ${reserved ? reservation : "I delegate the pagination strategy to Autopilot."}`);
   say("Also keep the existing response shape.");
   owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: true, outcome: prepareOutcome(null, { objective: intent }, true) });
   owner.start();
@@ -332,7 +332,7 @@ const checks = {
 };
 const custom = "Reuse the report's cursor helper and keep the current response fields.";
 const investigate = "Check whether the existing row key is unique across ties, then choose the paging method.";
-const sortingIntent = "Implement local report sorting. I delegate the sorting algorithm choice to Auto Mode.";
+const sortingIntent = "Implement local report sorting. I delegate the sorting algorithm choice to Autopilot.";
 const sorting = { header: "Sort", question: "How should the report order tied rows?",
   options: [{ label: "Merge sort (Recommended)", description: "Keep ties stable when sorting pages[0].items on this branch." },
     { label: "Heap sort", description: "Use bounded auxiliary space." }] };

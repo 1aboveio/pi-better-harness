@@ -23,7 +23,7 @@ const unavailable: EffectiveAutoMode = { mode: "off", scope: "default", revision
 function record(raw: unknown): SettingsRecord {
   if (raw === undefined) return {};
   if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw as SettingsRecord;
-  throw new Error("Invalid Auto Mode settings.");
+  throw new Error("Invalid Autopilot settings.");
 }
 
 function selection(raw: unknown): { mode: Selection; revision: string } {
@@ -31,21 +31,21 @@ function selection(raw: unknown): { mode: Selection; revision: string } {
   const { mode, revision } = record(raw);
   if ((mode === "inherit" || mode === "off" || mode === "shadow" || mode === "auto") &&
       typeof revision === "string" && revision) return { mode, revision };
-  throw new Error("Invalid Auto Mode selection.");
+  throw new Error("Invalid Autopilot selection.");
 }
 
 function preferences(raw: unknown): { text: string; revision: string } {
   if (raw === undefined) return { text: "", revision: "" };
   const { text, revision } = record(raw);
   if (typeof text === "string" && typeof revision === "string" && revision) return { text, revision };
-  throw new Error("Invalid User Proxy preferences.");
+  throw new Error("Invalid Decision preferences.");
 }
 
 function scopeKey(ctx: ExtensionContext, scope: AutoModeScope): string {
   if (scope === "all") return scope;
   if (scope === "workspace") return `workspace:${realpathSync(ctx.cwd)}`;
   const id = ctx.sessionManager.getSessionId();
-  if (!id) throw new Error("Auto Mode requires a session ID.");
+  if (!id) throw new Error("Autopilot requires a session ID.");
   return `session:${id}`;
 }
 
@@ -116,7 +116,7 @@ function updateProfile(change: (profile: SettingsRecord) => SettingsRecord): voi
 
 export function setAutoModeForScope(ctx: ExtensionContext, scope: AutoModeScope, mode: Selection): void {
   if (!scopes.includes(scope) || !(autoModeValues.includes(mode as AutoMode) || (mode === "inherit" && scope !== "all"))) {
-    throw new Error("Invalid Auto Mode scope or selection.");
+    throw new Error("Invalid Autopilot scope or selection.");
   }
   const id = scopeKey(ctx, scope);
   updateProfile(profile => {
@@ -127,7 +127,7 @@ export function setAutoModeForScope(ctx: ExtensionContext, scope: AutoModeScope,
 }
 
 export function setAutoMode(ctx: ExtensionContext, mode: AutoMode): void {
-  if (!autoModeValues.includes(mode)) throw new Error("Invalid Auto Mode selection.");
+  if (!autoModeValues.includes(mode)) throw new Error("Invalid Autopilot selection.");
   setAutoModeForScope(ctx, "session", mode);
 }
 

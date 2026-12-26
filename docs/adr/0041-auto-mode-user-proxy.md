@@ -1,4 +1,4 @@
-# Auto Mode — delegated user decisions
+# Autopilot — delegated user decisions
 
 **Status** — Accepted design direction (2026-12-25). This record specifies the intended behavior, not shipped functionality.
 
@@ -10,17 +10,17 @@ Harness already integrates the blocking `ask_user_question` tool; Goal knows how
 
 ## Decision
 
-Expose **Auto Mode**, an explicit opt-in for delegating ordinary task decisions to a **User Proxy**. It represents the user's authorized intent, not the execution owner's preferred outcome and not a security principal. It responds to an actual question. It neither continuously supervises work nor executes the selected action.
+Expose **Autopilot**, an explicit opt-in for delegating ordinary task decisions to a **User Proxy**. It represents the user's authorized intent, not the execution owner's preferred outcome and not a security principal. It responds to an actual question. It neither continuously supervises work nor executes the selected action.
 
 | Component | Responsibility |
 | --- | --- |
 | Execution owner | Investigate, recommend, make progress, execute and verify the accepted course |
 | Goal | Objective, acceptance, wait/pause and continuation lifecycle |
 | Supervisor | Proactive observation, diagnosis and steering under its own authorization |
-| Auto Mode | Respond to decision requests on the user's behalf within delegated scope |
+| Autopilot | Respond to decision requests on the user's behalf within delegated scope |
 | Sandbox and operation-specific authorization | Enforce what can actually run |
 
-Auto Mode is independently configurable; neither an active Goal nor enabled Supervisor is required. Reuse the [shared Agent Catalog](../../packages/pi-better-subagents/docs/adr/0008-shared-worker-catalog.md), existing Subagent invocation/model resolution and scoped evidence/decision infrastructure where applicable. Preserve [Supervisor authority](0037-investigative-supervisor.md), [notification ownership](0029-notification-delivery.md) and [Sandbox enforcement](0027-sandbox-tools-and-permissions.md). Do not create a parallel coordinator, generic task ledger or always-running service.
+Autopilot is independently configurable; neither an active Goal nor enabled Supervisor is required. Reuse the [shared Agent Catalog](../../packages/pi-better-subagents/docs/adr/0008-shared-worker-catalog.md), existing Subagent invocation/model resolution and scoped evidence/decision infrastructure where applicable. Preserve [Supervisor authority](0037-investigative-supervisor.md), [notification ownership](0029-notification-delivery.md) and [Sandbox enforcement](0027-sandbox-tools-and-permissions.md). Do not create a parallel coordinator, generic task ledger or always-running service.
 
 ## Decision contract
 
@@ -59,7 +59,7 @@ Use the smallest useful at-time context; authorize only additional reads within 
 
 ## Delegation, settings and ownership
 
-Provide **Off** (first-use default), **Shadow** (generate a reviewable proposal without delivering it) and **Auto** (answer eligible questions). Keep scope explicit, defaulting to the selected/current session when enabled; broader workspace/all-session settings must be consciously selected, confined to the same canonical Pi agent directory, and visibly inspectable. Persist settings using the existing settings/revision mechanism; a setting change invalidates incompatible in-flight attempts. Do not activate or resume an unrelated session on enabling Auto Mode. Allow users to disable or respond manually at any time.
+Provide **Off** (first-use default), **Shadow** (generate a reviewable proposal without delivering it) and **Auto** (answer eligible questions). Keep scope explicit, defaulting to the selected/current session when enabled; broader workspace/all-session settings must be consciously selected, confined to the same canonical Pi agent directory, and visibly inspectable. Persist settings using the existing settings/revision mechanism; a setting change invalidates incompatible in-flight attempts. Do not activate or resume an unrelated session on enabling Autopilot. Allow users to disable or respond manually at any time.
 
 Ordinary implementation trade-offs within existing authorization are delegable. Pay attention to reversibility, consequence and scope, rather than maintain a broad list of framework- or skill-specific cases. Explicit user reservations, decisions changing the original objective or acceptance, new commitments outside the authorized scope, ambiguous consequential choices and actions requiring real-user consent remain manual. MFA, credential custody, permission elevation and actual approvals required by Sandbox or other tools are never auto-answered. Existing enforced operation consent cannot be inferred from a proxy's answer, even if the question resembles a recommendation. A question/tool provenance or scope that cannot be established is not eligible for automation. Treat decisions as advice under the user's standing delegation, not as a means to expand execution authority.
 
@@ -79,7 +79,7 @@ Existing question-answer boundary
 
 Only the original owner can resolve its pending question through the host's supported question path. Recheck mode, scope, branch, current writer, question state, user pause/cancellation and response availability at resolution. A manually resolved question wins against an uncommitted proxy decision. Fence concurrent TUI/Web/manual/proxy claims; one effective answer per question, not two turns. Shadow uses a non-delivering path with isolated state; it never answers, wakes or blocks a manual response. Never submit an answer to a different question or session after reload, reconnect, fork, cancellation or disable. Use recorded identity and receipt to reconcile uncertainty; retry only proven unsent eligible work, never an ambiguous answer. Preserve existing callback-batcher and Goal semantics for blocking questions, background drains, user pauses, explicit resume and manual approvals. A proxy answer is not a human resume command.
 
-Show mode/scope, original question, recommendation, actual decision and its short rationale in existing TUI and local Web session/review/event surfaces. Mark the answer visibly as User Proxy/Auto Mode with source metadata; do not forge a genuine user message or claim the user explicitly approved the operation. Record question, selected option/answer, authority basis, effective role/settings revision, evidence references, timestamps, resolution/receipt or fallback reason. Use existing scoped transcript/journal data and retention rules; avoid a parallel event store. Successful automatic answers need no additional confirmation or modal. Manual escalation remains accessible in the original interface.
+Show mode/scope, original question, recommendation, actual decision and its short rationale in existing TUI and local Web session/review/event surfaces. Mark the answer visibly as User Proxy/Autopilot with source metadata; do not forge a genuine user message or claim the user explicitly approved the operation. Record question, selected option/answer, authority basis, effective role/settings revision, evidence references, timestamps, resolution/receipt or fallback reason. Use existing scoped transcript/journal data and retention rules; avoid a parallel event store. Successful automatic answers need no additional confirmation or modal. Manual escalation remains accessible in the original interface.
 
 ## Release boundary
 
