@@ -27,7 +27,7 @@
 - [Configure the navigator and completion delivery](packages/pi-better-harness/README.md#harness-settings) — `/harness-settings` controls the shared view and when busy sessions receive results.
 - [Route models by price](packages/pi-better-model-router/README.md) — install pi-better-model-router separately. Select `router/deepseek-flash-auto` for DeepSeek and Ollama Cloud.
 - [Read responses aloud](packages/pi-better-read-aloud/README.md) — pi-better-read-aloud is an unpublished, checkout-only extension.
-- [Browse and select from MCP results](packages/pi-better-ui/README.md) — install pi-better-ui separately to search a bound result and carry a row and fields into the next Pi question.
+- [Browse MCP tools and results](packages/pi-better-ui/README.md) — install pi-better-ui separately and use /ui-gen to search advertised tools or choose a row and fields for the next Pi question.
 
 ## Worker definitions and development
 

@@ -86,9 +86,17 @@ function scalar(value: unknown): value is string | number | boolean {
 }
 
 function display(value: unknown): string {
-  const text = scalar(value) ? String(value) : list(value, MAX_FIELDS, scalar) ? value.join(", ") : "Unknown";
-  const clean = plain(text).trim();
-  return clean.length > MAX_CELL ? `${clean.slice(0, MAX_CELL).replace(/[\ud800-\udbff]$/, "")}…` : clean || "Unknown";
+  const clean = scalar(value) ? plain(String(value)).trim() : list(value, MAX_FIELDS, scalar)
+    ? value.map(item => plain(String(item)).trim()).filter(Boolean).join(", ") : "";
+  return clean.length > MAX_CELL ? `${clean.slice(0, MAX_CELL).replace(/[\ud800-\udbff]$/, "")}…` : clean;
+}
+
+// Decide once for the projected rows so searching and sorting never change column positions.
+function populated<T>(headers: T[], rows: Row[], part: "cells" | "details"): T[] {
+  if (!rows.length || !headers.length) return headers;
+  const indices = headers.map((_, i) => i).filter(i => rows.some(row => row[part][i] !== ""));
+  for (const row of rows) row[part] = indices.map(i => row[part][i] || "–");
+  return indices.map(i => headers[i]);
 }
 
 export function copyResult(outer: unknown): unknown {
@@ -152,8 +160,14 @@ export function project(input: unknown, data: unknown, meta: Pick<Projection, "v
       details: details.map(field => display(own(inputRow, field))), fields: options ?? [] });
   }
   if (allowed && rows.length !== allowed.size) throw new Error("includeKeys contains a key outside the result.");
-  return { ...meta, title: plain(title), columns: columns.map(({ field, label }) => ({ field, label: plain(label) })),
-    details, selectable: key !== undefined, rows };
+  const visible = populated(columns, rows, "cells");
+  if (!visible.length) {
+    if (key === undefined) throw new Error("No displayable columns. Choose scalar fields or short scalar lists from the same result.");
+    visible.push({ field: key, label: key });
+    for (const row of rows) row.cells = [String(row.key)];
+  }
+  return { ...meta, title: plain(title), columns: visible.map(({ field, label }) => ({ field, label: plain(label) })),
+    details: populated(details, rows, "details"), selectable: key !== undefined, rows };
 }
 
 export function summary(view: Projection): string {

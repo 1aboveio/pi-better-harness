@@ -21,7 +21,8 @@ HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
-         "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc"]
+         "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable"]
 
 
 def invoke(command, root, env):
@@ -36,7 +37,7 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
     proc = subprocess.Popen(command, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
-    deadline = time.monotonic() + (float(os.environ.get("UI_TEST_TIMEOUT", "90")) if env["UI_TEST_CASE"] == "live" else 20)
+    deadline = time.monotonic() + (float(os.environ.get("UI_TEST_TIMEOUT", "90")) if env["UI_TEST_CASE"].startswith("live") else 20)
     data = bytearray()
     start = 0
     try:
@@ -93,11 +94,11 @@ def prepare(root, packaged, pi, case):
     (agent / "settings.json").write_text(json.dumps({"defaultProjectTrust": "never", "quietStartup": True,
           "codemode": {"mode": "only"}, "cacheWarming": {"enabled": False}}))
     (agent / "mcp.json").write_text(json.dumps({"mcpServers": {name: {"command": shutil.which("node"),
-          "args": [str(HERE / "fixtures/source.mjs"), name], "env": {"UI_TEST_TRACE": env["UI_TEST_TRACE"], "UI_TEST_CASE": case},
+          "args": [str(HERE / "fixtures/source.mjs"), name], "env": {"UI_TEST_TRACE": env["UI_TEST_TRACE"], "UI_TEST_CASE": case.removeprefix("live-")},
           "exposure": "codemode"} for name in ["catalog", "issues"]}}))
     shutil.copytree(HERE / "fixtures/domain", agent / "skills/synthetic-sources")
     invoke([pi, "install", str(packaged)], root, env)
-    tools = "read,codemode,ui_render" if case == "restricted" else "read,codemode,ui_bind,ui_render,mcp__catalog__list,mcp__issues__list"
+    tools = "read,codemode,ui_render" if case == "restricted" else "read,codemode,ui_bind,ui_render,ui_capabilities,mcp__catalog__list,mcp__issues__list"
     return env, [pi, "--offline", "-nc", "-e", "builtin:mcp", "-e", "builtin:codemode", "-e", str(HERE / "fixtures/driver.ts"), "--tools", tools]
 
 
@@ -110,10 +111,12 @@ def run(case, root, packaged, pi):
     if case in ("reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress"):
         case = "reuse"
     env, base = prepare(root, packaged, pi, case)
-    if case == "live":
+    if case == "live" or case.startswith("live-"):
         return live(root, env, base)
     base += ["--model", "synthetic-ui/fixture"]
-    prompt = "/skill:gen-ui Browse what I can use"
+    question = 'Browse "order fees"  and \'actual fees\' for $1'
+    command = "/skill:ui-gen" if case in ("json", "issues") else "/ui-gen"
+    prompt = f"{command} {question}"
     # Wait for each focus transition on the actual terminal before sending another key.
     redraws = [("> Use selection", "\x1b[Z"), ("> Fields: [x] net", "\t")] * REDRAW_PAIRS
     redraws[-1] = ("> Fields: [x] net", "\t\r\r")
@@ -123,6 +126,10 @@ def run(case, root, packaged, pi):
     if label == "reuse-repress":
         redraws[-1] = (redraws[-1][0], "\t\x1b[13;1:1u")
     steps = {
+        "capabilities": [("Search (1/1)", "\t "), ("Selected: mcp__catalog__list", "\x1b[Z\x1b[Z\r")],
+        "catalog-empty": [("No catalog entries returned", "\x1b")],
+        "catalog-denied": [("Catalog access denied | Advertised MCP tools", "\x1b")],
+        "catalog-unavailable": [("Catalog unavailable | Advertised MCP tools", "\x1b")],
         "reuse": [("Search (17/17)", MARKER), ("Search (1/17)", "\t "), ("Selected: d8", "\t\t\r\t "),
                   ("[x] net", "\t"), *redraws, ("READY_1", "\r" if label == "reuse-quiet" else "\x15Where do I find fees?\r"),
                   ("Search (2/2)", "\x1b"), ("READY_2", "Continue with my selection\r")],
@@ -172,12 +179,21 @@ def run(case, root, packaged, pi):
     assert len(sessions) == (2 if case == "session" else 1)
     history = "\n".join(session.read_text() for session in sessions)
     assert MARKER not in history and "z" * 100 not in history
-    expected_reads = {"deny": 0, "restricted": 0, "ambiguous": 2, "concurrent": 2, "refresh": 2}
+    expected_reads = {"deny": 0, "restricted": 0, "ambiguous": 2, "concurrent": 2, "refresh": 2, "capabilities": 0}
     assert len(by("mcp")) == expected_reads.get(case, 1), entries
-    assert by("request")[0]["skill"], entries
+    first = by("request")[0]
+    assert first["skill"] and first["question"] == question, first
     assert all(not row["marker"] and not row["padding"] and row["stablePrefix"] for row in by("request")), entries
     renders = by("render")
-    if case == "reuse":
+    if case in ("capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable"):
+        assert b"List the authorized synthetic" in output and len(by("request")) == 2
+        answer = json.loads(renders[0]["text"])
+        if case == "capabilities":
+            assert {"ui-gen", "skill:ui-gen"} <= set(by("menu")[0]["names"])
+            assert answer["ids"] == ["mcp__catalog__list"] and not by("binding")
+        else:
+            assert answer == {"cancelled": True}
+    elif case == "reuse":
         assert MARKER.encode() in output and b"Charges minus refunds" in output and b"Transaction date" in output
         capture, = by("capture")
         assert not capture["markerText"] and capture["markerStructured"] and capture["markerTemp"] and by("mcp")[0]["bytes"] > 20480
@@ -267,12 +283,25 @@ def live(root, env, base):
         "api": "openai-responses", "baseUrl": os.environ["OPENAI_BASE_URL"], "apiKey": "$OPENAI_API_KEY",
         "models": [{"id": model, "name": model, "contextWindow": 128000, "maxTokens": 8192, "reasoning": True}],
     }}}))
+    case = env["UI_TEST_CASE"].removeprefix("live-")
+    if case != "live":
+        expected = {"capabilities": "not_read", "catalog-empty": "empty", "catalog-denied": "denied", "catalog-unavailable": "unavailable"}[case]
+        question = "我想看看 catalog MCP 提供哪些类型的数据" if case == "capabilities" else "Show the dataset catalog I can access in catalog MCP"
+        output = terminal(base + ["--model", f"fixture-live/{model}", "--thinking", "low", f"/ui-gen {question}"],
+                          root, env, [("Search (1/1)", "\x1b")], 150)
+        entries = trace(root)
+        declaration, = [e["input"] for e in entries if e["kind"] == "declaration"]
+        assert declaration["namespace"] == "mcp__catalog" and declaration.get("catalogStatus") == expected, declaration
+        assert [e["source"] for e in entries if e["kind"] == "mcp"] == ([] if case == "capabilities" else ["catalog"])
+        assert b"List the authorized synthetic" in output
+        print(f"live-{case}: PASS ({root})", flush=True)
+        return
     steps = [("Search (17/17)", "\t" + "\x1b[B" * 8 + " "), ("Selected: d8", "\t\t\t"),
              ("Fields: [ ] net", " \t\r"), ("READY_1", "Where do I find fees? Compare the order fees and the actual fees in the same catalog.\r"),
              ("Search (2/2)", "\x1b"), ("READY_2", "Now open the whole unrelated issue registry in a searchable view so I can choose an issue. Read the list once and use the issue numbers from that read.\r"),
              ("Search (2/2)", "\t\x1b[B "), ("Selected: 92", "\x1b[Z\x1b[Z\r")]
     output = terminal(base + ["--model", f"fixture-live/{model}", "--thinking", "low",
-                                "/skill:gen-ui What data can I use? Use the synthetic-sources skill and open the whole catalog in a searchable view so I can choose a source and fields. Keep a compact index of source names and IDs so we can compare sources in the next question."],
+                                "/skill:ui-gen What data can I use? Use the synthetic-sources skill and open the whole catalog in a searchable view so I can choose a source and fields. Keep a compact index of source names and IDs so we can compare sources in the next question."],
                       root, env, steps, 150)
     entries = trace(root)
     requests = [event for event in entries if event["kind"] == "request"]
