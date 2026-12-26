@@ -164,6 +164,7 @@ export function terminalView(interaction: Interaction, theme: Theme, keys: Keybi
         if (matchesKey(data, "r")) interaction.reclaim();
         return;
       }
+      if (!view.rows.length) return;
       error = "";
       const row = currentRow();
       if (is("tui.input.tab") || matchesKey(data, "shift+tab")) {
@@ -193,6 +194,8 @@ export function terminalView(interaction: Interaction, theme: Theme, keys: Keybi
       const fit = (line: string) => truncateToWidth(line, Math.max(1, width));
       if (interaction.closed) return [];
       if (interaction.claimed) return [view.title, "Open in Conversation. R to reclaim, Esc to cancel."].map(fit);
+      if (!view.rows.length) return [theme.fg("accent", view.title), theme.fg("dim", `${view.source} | ${view.readAt}`),
+        "No rows in this view. Esc to close."].map(fit);
 
       const wide = width >= Math.max(64, 5 + view.columns.length * 14);
       const cellWidth = Math.max(1, Math.floor((width - 5 - (view.columns.length - 1) * 3) / view.columns.length));

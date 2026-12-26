@@ -1,6 +1,6 @@
 {
   "name": "pi-better-ui",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Browse authorized MCP results and carry selections into the next Pi question.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -12,9 +12,10 @@
   "keywords": ["pi-package", "pi-extension", "mcp", "tui"],
   "pi": {
     "extensions": ["./src/index.ts"],
-    "skills": ["./skills"]
+    "skills": ["./skills"],
+    "prompts": ["./prompts"]
   },
-  "files": ["src", "skills", "README.md", "PROTOCOL.md"],
+  "files": ["src", "skills", "prompts", "README.md", "PROTOCOL.md"],
   "scripts": {
     "test": "node --import tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit"

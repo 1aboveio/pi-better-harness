@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { TerminalInputHandler } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
 import { Interaction } from "../src/interaction.ts";
+import { capabilities } from "../src/capabilities.ts";
 import { guardRepeatedConfirmation, terminalView } from "../src/terminal.ts";
 import { copyResult, project, summary, type Completion } from "../src/view.ts";
 
@@ -73,6 +74,100 @@ test("projection validates own paths, typed identifiers, options and limits with
   const empty = project({ ...definition, key: undefined }, [], meta);
   assert.equal(empty.selectable, false);
   assert.match(summary(empty), /No rows.*\nInteractive selection is unavailable/);
+});
+
+test("catalog drops empty columns and details after narrowing, keeping values aligned for selection", () => {
+  const columns = ["time", "label", "capabilities", "enabled", "count"].map(field => ({ field, label: field }));
+  const input = { ...definition, columns, details: ["time", "notes"], includeKeys: [1, 2] };
+  const view = project(input, [
+    { id: 1, label: "Orders", time: { unit: "day" }, capabilities: [], enabled: false, count: 0, options: ["net"] },
+    { id: 2, label: "Unknown", time: null, capabilities: [" ", ""], enabled: "\x1b[2J", notes: ["one", "two"] },
+    { id: 3, time: "yesterday", capabilities: ["list"] },
+  ], meta);
+  const completed: Completion[] = [];
+  const interaction = new Interaction(view, () => true, result => completed.push(result), () => {});
+  const claim = interaction.claim(meta.view, "web");
+  assert.ok(claim.ok);
+  assert.deepEqual(claim.present.columns.map(c => c.field), ["label", "enabled", "count"]);
+  assert.deepEqual(claim.present.details, ["notes"]);
+  assert.deepEqual(claim.present.rows, [
+    { key: 1, cells: ["Orders", "false", "0"], details: ["–"], fields: ["net"] },
+    { key: 2, cells: ["Unknown", "–", "–"], details: ["one, two"], fields: [] },
+  ]);
+  assert.match(summary(view), /label: Orders \| enabled: false \| count: 0/);
+  assert.ok(interaction.answer("web", { view: meta.view, epoch: claim.present.epoch, action: "continue", ids: [1], fields: ["net"] }).ok);
+  assert.deepEqual(completed, [{ view: meta.view, action: "continue", ids: [1], fields: ["net"] }]);
+});
+
+test("read-only results retain populated details when every declared column is empty", () => {
+  const view = project({ ...definition, key: undefined, details: ["empty", "available", "balance"] },
+    [{ label: null, available: false, balance: 0, private: "hidden" }, { label: "", balance: 5 }], meta);
+  assert.equal(view.selectable, false);
+  assert.deepEqual(view.columns.map(column => column.field), ["available", "balance"]);
+  assert.deepEqual(view.rows.map(row => row.cells), [["false", "0"], ["–", "5"]]);
+  assert.deepEqual(view.details, []);
+  assert.deepEqual(view.rows.map(row => row.details), [[], []]);
+  assert.match(summary(view), /available: false \| balance: 0/);
+});
+
+test("no displayable columns uses only a declared key or requests a corrected projection", () => {
+  const data = [{ id: 0, label: { nested: "private" }, other: "private" }];
+  const view = project(definition, data, meta);
+  assert.deepEqual(view.columns, [{ field: "id", label: "id" }]);
+  assert.deepEqual(view.rows, [{ key: 0, cells: ["0"], details: [], fields: [] }]);
+  assert.throws(() => project({ ...definition, key: undefined }, data, meta), /No displayable columns/);
+});
+
+test("a shortened Pi tool ID survives discovery, grouping, fallback and selection", () => {
+  const namespace = "mcp__regional_inventory_reporting_and_reconciliation_catalog_service";
+  const name = "mcp__regional_inventory_reporting_and_reconciliation_ca_51e031c8";
+  const tool = { name, namespace: { name: namespace }, description: "List inventory",
+    sourceInfo: { path: "builtin:mcp", source: "builtin", scope: "temporary", origin: "top-level" },
+    parameters: { type: "object", properties: {} }, exposure: "direct" } as const;
+  const registry = { getAllTools: () => [tool], getActiveTools: () => [name] };
+  for (const catalogStatus of ["not_read", "empty", "denied", "unavailable"] as const) {
+    const groups = catalogStatus === "not_read" ? [] : [{ label: "Inventory", tools: [name] }];
+    const { projection, available } = capabilities(registry, { namespace, catalogStatus, groups }, meta.view);
+    assert.deepEqual(projection.rows.map(row => row.cells), [[...groups.map(group => group.label), name, "List inventory"]]);
+    const completed: Completion[] = [];
+    const view = new Interaction(projection, available, answer => completed.push(answer), () => {});
+    assert.ok(view.submit(name, []).ok);
+    assert.deepEqual(completed, [{ view: meta.view, action: "continue", ids: [name], fields: [] }]);
+  }
+});
+
+test("capabilities group only advertised MCP tools and recheck visibility before accepting a selection", () => {
+  const namespace = "mcp__demo";
+  const tool = { name: "mcp__demo__list", namespace: { name: namespace }, description: "List orders\x1b[2J",
+    sourceInfo: { path: "builtin:mcp", source: "builtin", scope: "temporary", origin: "top-level" },
+    parameters: { type: "object", properties: {} }, exposure: "deferred" } as const;
+  let reads = 0;
+  const active = ["mcp__demo__get"];
+  const registry = { getActiveTools: () => active, getAllTools: () => {
+    reads++;
+    return [tool, { ...tool, name: active[0] ?? "mcp__demo__get", exposure: "direct" as const },
+      { ...tool, name: "mcp__demo__hide", exposure: "hidden" as const },
+      { ...tool, name: "mcp__demo__inactive", exposure: "direct" as const },
+      { ...tool, name: "mcp__demo__spoof", sourceInfo: { ...tool.sourceInfo, path: "other" } },
+      { ...tool, name: "mcp__demo__extra__list", namespace: { name: "mcp__demo__extra" } }];
+  } };
+  const { projection, available } = capabilities(registry, { namespace, catalogStatus: "not_read", groups: [{ label: "订单", tools: ["list"] }] }, meta.view);
+  assert.equal(projection.rows.length, 2);
+  assert.deepEqual(projection.rows.find(row => row.key === tool.name)?.cells, ["订单", "list", "List orders"]);
+  const completed: Completion[] = [];
+  const interaction = new Interaction(projection, available, result => completed.push(result), () => {});
+  const component = terminalView(interaction, { fg: (_color: unknown, text: string) => text } as any,
+    new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30);
+  component.handleInput("订单");
+  for (let i = 0; i < 60; i++) assert.match(component.render(90).join("\n"), /Search \(1\/2\)/);
+  assert.equal(reads, 1);
+  const claim = interaction.claim(meta.view, "client");
+  assert.ok(claim.ok);
+  assert.deepEqual(claim.present.rows.map(row => row.key).sort(), ["mcp__demo__get", tool.name]);
+  active.pop();
+  assert.equal(interaction.answer("client", { view: meta.view, epoch: claim.present.epoch, action: "continue", ids: ["mcp__demo__get"], fields: [] }).ok, false);
+  assert.deepEqual(completed, [{ cancelled: true }]);
+  assert.throws(() => capabilities(registry, { namespace, catalogStatus: "empty", groups: [{ label: "A", tools: ["hide"] }] }, meta.view), /describeNamespace/);
 });
 
 test("a claim projects allowed data once, releases its epoch and accepts one typed answer", () => {

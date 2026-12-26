@@ -1,12 +1,23 @@
 # pi-better-ui
 
-Browse, compare and select from an MCP result in plain Pi. The agent chooses which columns and fields to show for the current question. Confirm a row and optional fields, then continue typing in the original editor.
+Browse the tools an MCP service advertises or compare rows from a permitted read in Pi. Confirm a tool or a row and optional fields, then continue typing in the original editor.
 
 ## Install and try it
 
 Use Pi 1.0.0 or later. Install the package with `pi install npm:pi-better-ui`. To try the current checkout, run `pi install /absolute/path/to/packages/pi-better-ui`.
 
-Keep the existing business package, skill and MCP configuration. Enable Pi's built-in MCP and Codemode extensions for that source. If you use an explicit tool allowlist, include `codemode`, `ui_bind`, `ui_render` and the exact permitted MCP tools. Ask Pi to show a searchable view of an available catalog, or invoke `/skill:gen-ui` with your question. For a simple factual answer, the agent can use its ordinary text flow.
+Keep the existing business package, skill and MCP configuration. Enable Pi's built-in MCP and Codemode extensions for that source. If you use an explicit tool allowlist, include `codemode`, `ui_capabilities`, `ui_bind`, `ui_render` and the exact permitted MCP tools.
+
+Use `/ui-gen` or `/skill:ui-gen` with your question. These replace `/skill:gen-ui`. For example, with a service named `inventory`:
+
+```text
+/ui-gen What types of data does inventory MCP offer?
+/ui-gen Show the inventory datasets I can access and let me choose one.
+```
+
+The first question opens a searchable list of registered tools and descriptions. The agent can group them by topic. Browsing this list makes no business query. Choosing a tool passes its name to the next question without executing it.
+
+The second question uses the service's normal access checks. If its catalog is empty, denied or unavailable, the agent can show the advertised tools with that status. An empty catalog alone says nothing about permissions. Tool descriptions do not establish access to the underlying data. Without a UI request, simple factual questions can use text.
 
 Type in Search. Enter or Tab moves to the rows. Use the arrows to move and Space to select. Tab and Shift+Tab cycle through Search, rows, sort, details, fields and confirmation. In sort, move between columns and press Enter to toggle direction. Details expands with Enter and scrolls with the arrows. In fields, use arrows to inspect the available IDs and Space to toggle one. Use Ctrl+U in Search to clear it. Enter in **Use selection** submits once. Esc cancels. The extension honors Pi's select movement, confirm, cancel and Tab bindings as alternatives to the displayed defaults.
 
@@ -32,4 +43,4 @@ npm run typecheck -w pi-better-ui
 python3 packages/pi-better-ui/test/installed.py --pi "$PWD/node_modules/.bin/pi"
 ```
 
-The installed test packs the workspace, installs the extracted package through Pi's package manager into an empty profile, and loads the shipped skill. It uses a deterministic provider and two local MCP fixtures. `--evidence /absolute/new/output/path` retains synthetic transcripts, terminal output, call counts and declarations. The `live` case exercises the same installed skill with an OpenAI Responses-compatible endpoint selected through `OPENAI_BASE_URL`, `OPENAI_API_KEY` and optional `UI_TEST_MODEL`. It sends synthetic fixture data only. Run it with a provider authorized for that test.
+The installed test packs the workspace, installs the extracted package through Pi's package manager into an empty profile, and loads the shipped skill. It uses a deterministic provider and two local MCP fixtures. `--evidence /absolute/new/output/path` retains synthetic transcripts, terminal output, call counts and declarations. The optional `live`, `live-capabilities`, `live-catalog-empty`, `live-catalog-denied` and `live-catalog-unavailable` cases exercise the installed skill with an OpenAI Responses-compatible endpoint selected through `OPENAI_BASE_URL`, `OPENAI_API_KEY` and optional `UI_TEST_MODEL`. They send synthetic fixture data only. Run them with a provider authorized for that test.
