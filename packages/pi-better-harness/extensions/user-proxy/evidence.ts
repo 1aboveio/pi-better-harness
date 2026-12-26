@@ -33,7 +33,9 @@ function transcript(ctx: ExtensionContext) {
 const decisionNoun = String.raw`(?:choice|decision|selection|say|call)s?`;
 // Keep a modifier inside its phrase. A relative clause can impose a separate
 // constraint without changing who makes the decision.
-const modifiers = String.raw`(?:(?!(?:that|which|who|while|and|but)\b)[\w-]+ ){0,5}`;
+const modifierBoundary = "that|which|who|while|and|but";
+const modifiers = String.raw`(?:(?!(?:${modifierBoundary})\b)[\w-]+ ){0,5}`;
+const controlModifiers = String.raw`(?:(?!(?:${modifierBoundary}|not|never|no)\b)[\w-]+ ){0,5}`;
 const makeDecision = String.raw`mak(?:e|es|ing) ${modifiers}${decisionNoun}`;
 const decisionAction = String.raw`(?:choos\w*|decid\w*|determin\w*|pick\w*|select\w*|${makeDecision})`;
 const presentChoiceAction = String.raw`(?:chooses?|determines?|picks?|selects?)\b(?! to\b)`;
@@ -371,7 +373,7 @@ const personalDecision = new RegExp([
   String.raw`\b${decisionNoun} (?:is|are|will be|must be|shall be) (?:made|chosen|decided|determined|selected) by ${decisionHolder}\b`,
   String.raw`\b${decisionNoun} (?:is|are|remains?|will be) (?:reserved|left|kept) (?:to|for) ${decisionHolder}\b`,
   String.raw`\b(?:let me|for me to|i(?:'ll|(?: alone)? (?:will|must|should|can|intend to|need to|want to))(?: alone)?) (?:\w+ly )?${decisionAction}\b`,
-  String.raw`\bi ${modifiers}(?:have|hold|claim|own|reserv\w*|retain\w*|keep\w*) ${modifiers}(?:${decisionNoun}|authority|control|discretion)\b`,
+  String.raw`\b${humanDecisionSubject} ${controlModifiers}(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}(?:${decisionNoun}|authority|control|discretion)\b`,
   String.raw`\b(?:leav\w*|reserv\w*|retain\w*|keep\w*|giv\w*) ${modifiers}${decisionNoun} ${modifiers}(?:to|for) ${decisionHolder}\b`,
 ].join("|"), "i");
 

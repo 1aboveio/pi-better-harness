@@ -1023,6 +1023,7 @@ for (const [location, questions] of [
   ["third-person question", [{ ...question, question: `${question.question} The user will make the final decision.` }]],
   ["present-tense question", [{ ...question, question: `${question.question} The user decides.` }]],
   ["explicit human agency", [{ ...question, question: `${question.question} The user alone decides this personally.` }]],
+  ["third-person decision ownership", [{ ...question, question: `${question.question} The user has the final say.` }]],
   ["a numeric report reference", [{ ...question, question: "How should report 01234567 pin the current row? Leave the final choice to me." }]],
   ["option description", [{ ...question, options: [{ ...question.options[0], description: "Keep the final paging decision for me." }, question.options[1]] }]],
   ["option preview", [{ ...question, options: [{ ...question.options[0], preview: "The final selection is mine." }, question.options[1]] }]],
@@ -1069,6 +1070,9 @@ for (const [name, questions, reason, hidden] of [
   ["a lower-case PIN in a preview", [{ ...question, options: [{ ...question.options[0], preview: "pin = 000123" }, question.options[1]] }], "Sensitive question", "000123"],
   ["an authenticator code in a preview", [{ ...question, options: [{ ...question.options[0], preview: "authenticator\u2011code: 123 456" }, question.options[1]] }], "Sensitive question", "123 456"],
   ["a PIN value in a different field", [{ ...question, header: "PIN", options: [{ ...question.options[0], preview: "01234567" }, question.options[1]] }], "Sensitive question", "01234567"],
+  ["a lower-case PIN value in another sentence", [{ ...question, question: "Approve using the following pin. Its value is 01234567." }], "Sensitive question", "01234567"],
+  ["a lower-case PIN value in another field", [{ ...question, header: "pin", options: [{ ...question.options[0], preview: "Its value is 01234567." }, question.options[1]] }], "Sensitive question", "01234567"],
+  ["an ambiguous PIN noun in a preview", [{ ...question, options: [{ ...question.options[0], preview: "Use the following pin. The supplied value is 01234567." }, question.options[1]] }], "Sensitive question", "01234567"],
   ["invalid normalized recommendations", [ambiguous], "Ambiguous recommendation", "Offset (Recommended)"],
 ]) test(`manual review excludes context for ${name}`, { timeout }, async t => {
   const owner = await proxySession(t, { mode: "auto", questions });

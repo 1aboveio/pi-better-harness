@@ -253,11 +253,18 @@ function authorityText(value: string): string {
 }
 
 const credentialText = /\b(?:credentials?|passwords?|passcodes?|passphrases?|secrets?|api[ _-]?keys?|private keys?|tokens?|mfa|2fa|otp|one.time (?:code|password)|(?:recovery|backup|verification|authentication|authenticator|security|access|sms|one[\s_.\p{Pd}]*time)[\s_.\p{Pd}:/]+codes?|personal[\s_.\p{Pd}]+identification[\s_.\p{Pd}]+numbers?|log ?in|sign ?in)\b|密码|密钥|令牌|验证[码器]|口令|登录/iu;
-// Lower-case "pin" is also a UI action. Require credential context or a numeric value for that spelling.
-const pinContext = /\b(?:(?:security|access|login|authentication|your|my)[\s_.\p{Pd}:/]+pins?\b|pins?\b[\s_.\p{Pd}:/=#"'`]+\p{Nd})/iu;
+const pinWord = /\bpins?\b/giu;
+const pinNounLead = /\b(?:a|an|the|my|your|our|their|following|security|access|login|authentication)[\s_.\p{Pd}:/]+$/iu;
+const pinUiTarget = /^\s+(?:a|an|the|this|that|these|those)\s+(?:[\p{L}-]+\s+){0,2}(?:rows?|columns?|tabs?|panels?|messages?)\b/iu;
 
 function credentialField(content: string): boolean {
-  return credentialText.test(content) || /\bPINs?\b/u.test(content) || pinContext.test(content);
+  if (credentialText.test(content)) return true;
+  for (const { 0: word, index } of content.matchAll(pinWord)) {
+    // A PIN may be supplied in a different sentence or field. Exempt only a clear UI verb and its object.
+    if (/^PINs?$/u.test(word) || pinNounLead.test(content.slice(0, index)) ||
+      !pinUiTarget.test(content.slice(index + word.length))) return true;
+  }
+  return false;
 }
 
 export function credentialQuestion(questions: Question[]): boolean {

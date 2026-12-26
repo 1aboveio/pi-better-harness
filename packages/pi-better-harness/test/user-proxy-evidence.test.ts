@@ -8,14 +8,18 @@ test("decision ownership survives first-person, third-person and passive wording
     "The selection is reserved for the user.", "The user decides.", "I decide.",
     "The user chooses the paging method.", "The end user makes the final selection.", "I pick the final option.",
     "The user alone decides this personally.", "I decide this myself.", "The end user personally determines this.",
-    "Only the user selects this.", "The user decides it without the proxy."]) {
+    "Only the user selects this.", "The user decides it without the proxy.", "I have the final say.",
+    "The user has the final say.", "The end user holds the final decision.",
+    "The user retains discretion over the paging method.", "The user owns the final selection."]) {
     assert.throws(() => respectReservation(`I delegate the paging choice to Auto Mode. ${reservation}`), /Decision requires the user/, reservation);
   }
   for (const delegation of ["Choose my paging method for me.", "I delegate the paging choice to Auto Mode.",
     "The user delegates the paging decision to Auto Mode.", "The user proxy will make the implementation choice.",
     "The user proxy decides.", "The user selects a row in the report.", "The user decides to delegate pagination.",
     "The user chose the old paging method last week.", "The user decides to delegate the choice to Auto Mode.",
-    "The user selects a row personally in the existing interface."]) {
+    "The user selects a row personally in the existing interface.", "The user has eight report rows.",
+    "The user retains the existing report columns.", "The User Proxy has the final choice within my delegation.",
+    "The user no longer has the final say. I delegate the paging choice to Auto Mode."]) {
     assert.doesNotThrow(() => respectReservation(delegation), delegation);
   }
   assert.throws(() => respectReservation("The user must approve the choice."), /Decision requires the user/);
