@@ -257,14 +257,20 @@ const pinWord = /\bpins?\b/giu;
 const pinDeterminer = "a|an|the|this|that|these|those";
 const pinModal = "can|could|shall|should|will|would";
 const pinSubject = String.raw`(?:i|we|you|they|it|(?:${pinDeterminer})\s+[\p{L}-]+|[\p{L}-]+\s+\p{Nd}+)`;
-const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;\n])\s*(?:(?<request>please|(?:(?:how|where|when)\s+)?(?:${pinModal})\s+${pinSubject}|${pinSubject}\s+(?:${pinModal}))\s+)?$`, "iu");
+const pinRequest = String.raw`(?:please|(?:(?:how|where|when)[ \t]+)?(?:${pinModal})[ \t]+${pinSubject}|${pinSubject}[ \t]+(?:${pinModal}))`;
 const pinNominal = String.raw`(?:${pinDeterminer}|all|both|each|every|some|any|several|many|few|no|my|our|your|its|his|her|their|\p{Nd}{1,3})`;
 const pinCredentialHead = String.raw`(?:codes?|numbers?|digits?|values?|entr(?:y|ies))`;
-const pinObjectWord = String.raw`(?!(?:is|are|was|were|has|have|can|must|should|will|would|to|on|onto|in|into|at|for|from|with|without|and|or|if|when|while|${pinCredentialHead})\b)\p{L}[\p{L}\p{N}_-]*`;
+const pinObjectWord = String.raw`(?!(?:is|are|was|were|has|have|can|must|should|will|would|to|on|onto|in|into|at|for|from|with|without|and|or|if|when|while|before|after|until|during|${pinCredentialHead})\b)\p{L}[\p{L}\p{N}_-]*`;
 const pinObjectWords = String.raw`(?:${pinObjectWord}[ \t]+){0,5}`;
+const pinAdverbs = String.raw`(?:(?:[\p{L}-]+ly|please|also|just|now|then)[ \t]+){0,3}`;
+const actionJoin = String.raw`(?:[ \t]+(?:and|or|then)[ \t]+|,[ \t]*(?:(?:and|or|then)[ \t]+)?)`;
+// Coordinated actions can share the request. Stay inside a short local verb phrase.
+const pinActionPrefix = String.raw`${pinAdverbs}(?!(?:${pinNominal}|${pinModal})\b)${pinObjectWord}(?:[ \t]+${pinObjectWord}){0,5}${actionJoin}`;
+const pinVerbLead = new RegExp(String.raw`(?:^|[.!?;,\n])[ \t]*(?:(?<request>${pinRequest})[ \t]+)?(?:${pinActionPrefix}){0,3}${pinAdverbs}$`, "iu");
 const pinPossessor = String.raw`(?:${pinObjectWord}[ \t]+){0,3}[\p{L}-]+(?:['\u2019]s|s['\u2019])[ \t]+`;
 const pinObjectPrefix = String.raw`(?:${pinNominal}[ \t]+(?:${pinPossessor})?|${pinPossessor})`;
-const pinCredentialObject = new RegExp(String.raw`^[ \t]+${pinObjectPrefix}?${pinObjectWords}${pinCredentialHead}\b`, "iu");
+const pinCredentialObject = new RegExp(String.raw`^[ \t]+(?:${pinObjectPrefix}?${pinObjectWords}${pinCredentialHead})\b`, "iu");
+const pinTimeAdjunct = /^[ \t]+(?:this|that|next|last)[ \t]+(?:time|morning|evening|day|week|month|year)\b/iu;
 const pinVerbObject = new RegExp(String.raw`^[ \t]+(?:it|them|${pinObjectPrefix}${pinObjectWord}|(?<bare>${pinObjectWords}(?:${pinObjectWord}s|${pinObjectWord}[ \t]+\p{Nd}+)))(?![\p{L}\p{N}_'\u2019-])`, "iu");
 const pinDestination = new RegExp(String.raw`^[ \t]+(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`, "iu");
 
@@ -277,7 +283,7 @@ function credentialPin(content: string): boolean {
     const end = index + word.length;
     const after = content.length > end + 160 ? `${content.slice(end, end + 160)}\0` : content.slice(end);
     const lead = pinVerbLead.exec(before);
-    if (!lead || pinCredentialObject.test(after)) return true;
+    if (!lead || pinCredentialObject.test(after) || pinTimeAdjunct.test(after)) return true;
     const object = pinVerbObject.exec(after);
     // A bare phrase at the start of a clause can also be a noun with a predicate, e.g. "Pin expires".
     if (!object || (object.groups?.bare && !lead.groups?.request && !pinDestination.test(after.slice(object[0].length)))) return true;

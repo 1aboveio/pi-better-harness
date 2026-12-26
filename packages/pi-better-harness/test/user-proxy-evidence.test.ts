@@ -107,6 +107,21 @@ const check = (operand: string) => respectReservation(
   `Choose my date format for me if my spreadsheet supports ISO 8601 ${operand}.`, true,
 );
 
+test("decision assignments allow qualifiers around the human holder", () => {
+  for (const recipient of ["the user alone", "only the end user", "me personally", "exclusively for me"]) {
+    const assignment = recipient.startsWith("exclusively") ? recipient : `for ${recipient}`;
+    for (const action of ["", " to make", " to personally decide"])
+      assert.throws(() => respectReservation(`The final decision is ${assignment}${action}.`), /Decision requires the user/,
+        `${assignment}${action}`);
+  }
+  for (const text of [
+    "The final decision is for the User Proxy alone to make.",
+    "The final decision is exclusively for Auto Mode.",
+    "The final decision is for the user alone to read.",
+    "The report is for me personally. Auto Mode can make the call.",
+  ]) assert.doesNotThrow(() => respectReservation(text), text);
+});
+
 test("equivalent parenthetical format annotations preserve a checkable condition", () => {
   for (const operand of [
     "with a colon separator ( : )",

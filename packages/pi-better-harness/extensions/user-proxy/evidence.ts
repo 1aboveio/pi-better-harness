@@ -48,7 +48,8 @@ const decisionHolder = String.raw`(?:me|myself|${humanDecisionHolder})`;
 const decisionControl = String.raw`(?:${decisionNoun}|authority|control|discretion)`;
 const holderPossessive = String.raw`(?:my|${humanDecisionHolder}'s)`;
 // Allow short runs of affirmative adverbs at each predicate boundary.
-const emphasis = String.raw`(?:(?:already|alone|also|even|just|now|only|still|(?!(?:barely|hardly|rarely|scarcely|unlikely)\b)[a-z-]+ly) ){0,3}`;
+const emphasisWord = String.raw`(?:already|alone|also|even|just|now|only|still|(?!(?:barely|hardly|rarely|scarcely|unlikely)\b)[a-z-]+ly)`;
+const emphasis = String.raw`(?:${emphasisWord} ){0,3}`;
 const ownershipModal = String.raw`(?:(?:will|shall|must) ${emphasis})?`;
 const decisionCopula = String.raw`(?:is|are|remains?|(?:will|shall|must) ${emphasis}be)`;
 const retention = String.raw`(?:reserved|left|kept|retained)`;
@@ -57,11 +58,13 @@ function humanCustodyNoun(noun: string) {
   return String.raw`(?:${holderPossessive} ${controlModifiers}${noun}|(?:the )?${controlModifiers}${noun} of ${emphasis}${decisionHolder}(?!'s))`;
 }
 const humanCustody = String.raw`(?:(?:with|to|by|up to) ${emphasis}${decisionHolder}(?!'s)|in ${humanCustodyNoun("hands")}|(?:in|under) ${humanCustodyNoun("control")}|at ${humanCustodyNoun("discretion")})`;
+// A complete assignment can end at the holder. An explicit purpose must be a decision action.
+const humanAssignment = String.raw`for ${emphasis}${decisionHolder}(?!'s)(?: ${emphasisWord}){0,3}(?:(?=$|[.!?;])| to ${emphasis}(?:make|${decisionAction}))`;
 // The same decision can be the actor's object or the subject of a custody statement.
 const heldDecision = [
   String.raw`\b${humanDecisionSubject} ${controlModifiers}(?:have|has|holds?|claims?|owns?|reserv\w*|retain\w*|keep\w*) ${modifiers}${decisionControl}\b`,
   String.raw`\b${decisionControl} ${emphasis}${ownershipPredicate} ${emphasis}${humanCustody}\b`,
-  String.raw`\b${decisionControl} ${emphasis}${decisionCopula} ${emphasis}(?:mine|${humanDecisionHolder}'s|for ${emphasis}${decisionHolder} to (?:make|${decisionAction})|${retention} ${emphasis}for ${emphasis}${decisionHolder}(?!'s))\b`,
+  String.raw`\b${decisionControl} ${emphasis}${decisionCopula} ${emphasis}(?:mine|${humanDecisionHolder}'s|${humanAssignment}|${retention} ${emphasis}for ${emphasis}${decisionHolder}(?!'s))\b`,
 ];
 const delegatedDecision = new RegExp(String.raw`^(?:please )?(?:make|choose|decide|determine|pick|select) (my )${modifiers}${decisionNoun}\b`, "i");
 const delegationStatement = new RegExp([

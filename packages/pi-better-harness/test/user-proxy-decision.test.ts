@@ -48,6 +48,30 @@ test("pinning takes different grammatical objects without allowing a credential 
   ]) assert.equal(credentialQuestion(questions), true);
 });
 
+test("pin as a coordinated UI verb stays distinct from a coordinated credential noun", () => {
+  const base = normalize("Keyset (Recommended)", "Offset");
+  for (const action of [
+    "Should we review and pin the user's report for review?",
+    "Can we quietly pin these reports?",
+    "Please review, sort, and briefly pin the results.",
+    "Review the report and pin it to the workspace.",
+    "For the demo, would you briefly pin the user's report?",
+  ]) {
+    const questions = [{ ...base, question: action }];
+    assert.equal(credentialQuestion(questions), false, action);
+    assert.equal(reservedQuestion(questions, JSON.stringify(questions)), false, action);
+  }
+  for (const question of [
+    "Should we enter the user ID and pin this time? Its value is 01234567.",
+    "Should we enter the user ID and pin before comparing reports? Its value is 01234567.",
+    "Please record the account ID and pin this week. Its value is 01234567.",
+    "Please record the access ID and pin. Its value is 01234567.",
+    "For the demo, the pin is 01234567.",
+    "Should we review and pin the user's numeric value for review?",
+    "Review and pin the report. The pin is in the preview.",
+  ]) assert.equal(credentialQuestion([{ ...base, question }]), true, question);
+});
+
 test("recommendation markers cannot distinguish duplicate option labels", () => {
   for (const labels of [
     [" ＫＥＹＳＥＴ　（ ReCoMmEnDeD ） ", "keyset"],
