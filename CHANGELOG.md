@@ -6,6 +6,30 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.85.5] - 2026-12-26
+
+- Idle Pi windows do less work while background tasks run. Supervisor shares its settings checks across sessions and refreshes only the recipients that need an update.
+- Session recap shows the suggested follow-up again when you clear a draft.
+- Update Server to 0.21.1, Background Tasks to 0.27.6, Subagents to 0.50.1 and Sandbox to 0.17.1.
+
+## [pi-better-server@0.21.1] - 2026-12-26
+
+- Keep idle Embedded windows from repeating the active window's task scans and process checks. At the 24-hour limit, a damaged record or failed update no longer blocks expiry of other tasks.
+- Keep live Linux background runners attached across clock adjustments and honor the configured npm mirror during local runtime installation.
+
+## [pi-better-background-tasks@0.27.6] - 2026-12-26
+
+- Reduce repeated file updates for running tasks and avoid scanning unrelated recent SSH tasks. Retry failed completion deliveries independently.
+- Keep a running Linux task from being reported as lost after a clock adjustment. Use Server 0.21.1.
+
+## [pi-better-subagents@0.50.1] - 2026-12-26
+
+- Combine repeated health notifications and stop polling idle recipients. Resume delivery when a pending recipient becomes eligible again. Use Server 0.21.1.
+
+## [pi-better-sandbox@0.17.1] - 2026-12-26
+
+- Avoid rereading and locking the diagnostics journal for unrelated successful operations when the journal has not changed.
+
 ## [pi-better-ui@0.1.1] - 2026-12-25
 
 - Publish `pi-better-ui` through GitHub Actions so npm can show which commit produced the package. The `/skill:gen-ui` behavior is unchanged.
