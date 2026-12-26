@@ -21,7 +21,7 @@ const recommendation = {
   answers: [{ questionIndex: 0, optionIndexes: [0] }],
 };
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-const reservedQuestion = { ...question, question: "Should we review it before people pin the report to the dashboard? Only I get the last word." };
+const reservedQuestion = { ...question, question: "Should we review it before people pin it there? Only I get the last word here." };
 const pinValue = "01234567";
 const credentialQuestion = { ...reservedQuestion, options: [
   { ...question.options[0], description: "Use the following pin.", preview: `Its value is ${pinValue}.` }, question.options[1],

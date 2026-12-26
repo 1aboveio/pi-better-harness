@@ -125,6 +125,33 @@ test("pinning in a nearby clause can have an ordinary noun subject", () => {
   ]) assert.equal(credentialQuestion([{ ...base, question }]), true, question);
 });
 
+test("context added to a UI pin action preserves the verb and leaves credential nouns private", () => {
+  const base = normalize("Keyset (Recommended)", "Offset");
+  for (const context of ["", " there", " upstairs", " tomorrow morning", " beside the other chart", " when the panel opens",
+    " once the preview is ready", ", after the comparison", " (away from the toolbar)"]) {
+    for (const [action, credential] of [
+      ["people pin it", "people enter pin it asks for"],
+      ["editorial staff briefly pin the archived report", "people submitting pin the portal requires"],
+      ["the reviewers pin them", "the device pin the portal displays"],
+      ["visiting staff pin this report", "staff pin attempts are reset"],
+    ]) {
+      const safe = { ...base, question: `Should we review it before ${action}${context}?` };
+      const value = "Its value is 01234567.";
+      const [first, second] = base.options;
+      const separateValue = [{ ...first, preview: value }, second];
+      assert.equal(credentialQuestion([safe]), false, safe.question);
+      assert.equal(reservedQuestion([safe], JSON.stringify([safe])), false, safe.question);
+      assert.equal(credentialQuestion([{ ...safe, question: `Should we review it before ${credential}${context}?`, options: separateValue }]), true, credential);
+      assert.equal(credentialQuestion([{ ...safe, options: [{ ...first, description: "Use the following pin.", preview: value }, second] }]), true, safe.question);
+    }
+  }
+  for (const question of ["Check whether the device pin it requests is current.", "Can we continue after staff pin it requests?",
+    "Check whether device pin it accepts is current.",
+    "Is the portal pin the panel is showing current?", "Check whether people pin it 01234567.", "Check whether staff pin is valid."]) {
+    assert.equal(credentialQuestion([{ ...base, question }]), true, question);
+  }
+});
+
 test("recommendation markers cannot distinguish duplicate option labels", () => {
   for (const labels of [
     [" ＫＥＹＳＥＴ　（ ReCoMmEnDeD ） ", "keyset"],

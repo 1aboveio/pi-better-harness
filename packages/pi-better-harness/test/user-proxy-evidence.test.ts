@@ -94,6 +94,25 @@ test("qualified words for final authority travel with the existing ownership rel
   ]) assert.doesNotThrow(() => respectReservation(statement), statement);
 });
 
+test("context added to an exclusive final decision preserves the actor and the object", () => {
+  for (const context of ["", " here", " tomorrow morning", " in the planning room", " at tomorrow's review",
+    " before the team meets", " once the results are in", ", even when plans change", " (after the comparison)"]) {
+    for (const [reserved, ordinary] of [
+      ["Only I get the last word", "Only the User Proxy gets the last word"],
+      ["The end user alone will still exercise the final say", "The end user alone will still review the final decision"],
+      ["Only I ultimately cast the deciding vote", "Only I delegate the deciding vote to Auto Mode"],
+      ["Only I render the final verdict", "Only I get the final verdict document"],
+      ["Only I get to make the final call", "Only I get to ask Auto Mode to make the final call"],
+      ["Only I get the last word", "Only I get the last word of the draft heading"],
+      ["Only I get the last word from now on", "Only I get the final decision from Auto Mode"],
+    ]) {
+      const intent = "I delegate the paging choice to Auto Mode. ";
+      assert.throws(() => respectReservation(`${intent}${reserved}${context}.`), /Decision requires the user/, `${reserved}${context}`);
+      assert.doesNotThrow(() => respectReservation(`${intent}${ordinary}${context}.`), `${ordinary}${context}`);
+    }
+  }
+});
+
 test("moving emphasis inside a human ownership statement preserves the reservation", () => {
   for (const [predicate, relation, holder] of [
     ["rests", "with", "the user"],

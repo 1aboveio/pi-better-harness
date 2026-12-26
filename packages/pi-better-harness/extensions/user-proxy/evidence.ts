@@ -58,11 +58,14 @@ const decisionInfinitive = String.raw`(?:(?:am|is|are|be) ${emphasis})?(?!(?:not
 const exclusiveSubject = String.raw`(?:only ${humanDecisionSubject}|${humanDecisionSubject} ${personalAgency})`;
 const exclusiveLead = String.raw`\b${exclusiveSubject} ${emphasis}(?:(?:${decisionModal}|${decisionInfinitive}) ${emphasis})?`;
 const exclusiveDecision = String.raw`${exclusiveLead}(?:${decisionPredicate}|${controlPredicate})`;
-// A qualified finality idiom can express ownership with an ordinary active verb.
-// Require its complete object and exclude negation, information handling and transfer.
-const finalAuthorityObject = String.raw`(?:last word|(?:final|ultimate) (?:say|word|call|decision|verdict)|(?:deciding|decisive|final|tie[- ]breaking) vote)`;
-const nonOwningVerb = String.raw`(?:not|never|no|read\w*|review\w*|see\w*|hear\w*|receiv\w*|report\w*|record\w*|quot\w*|copy\w*|display\w*|delegat\w*|transfer\w*|relay\w*|pass\w*|send\w*|giv\w*|refus\w*|declin\w*|avoid\w*)`;
-const exclusiveFinalAuthority = String.raw`${exclusiveLead}(?!${nonOwningVerb}\b)[a-z-]+ ${emphasis}the ${finalAuthorityObject}(?=$|[.!?;,。！？；]| (?:on|over|about)\b)`;
+// Identify the object of the human's verb. Adjuncts do not change its role,
+// but a text container or a following artifact head can change its meaning.
+const literalWord = String.raw`word(?! (?:of|in|on|from) (?:(?:the|a|an|this|that|my|your|its) )?${modifiers}(?:titles?|headings?|labels?|captions?|sentences?|lines?|paragraphs?|pages?|strings?|documents?|transcripts?|quotes?)\b)`;
+const finalAuthorityObject = String.raw`(?:last ${literalWord}|(?:final|ultimate) (?:say|${literalWord}|call|decision|verdict)|(?:deciding|decisive|final|tie[- ]breaking) vote)`;
+const authorityArtifact = String.raw`(?:columns?|fields?|labels?|documents?|records?|logs?|files?|matri(?:x|ces)|counts?|totals?|summar(?:y|ies)|templates?)`;
+const nonOwningVerb = String.raw`(?:not|never|no|read\w*|review\w*|see\w*|hear\w*|receiv\w*|report\w*|record\w*|quot\w*|cop(?:y|ies|ied|ying)|display\w*|print\w*|show\w*|format\w*|delegat\w*|transfer\w*|relay\w*|pass\w*|send\w*|giv\w*|refus\w*|declin\w*|avoid\w*)`;
+const proxyDecisionSource = String.raw`from (?:you|(?:the |my )?(?:user )?proxy|auto mode)`;
+const exclusiveFinalAuthority = String.raw`${exclusiveLead}(?!${nonOwningVerb}\b)[a-z-]+ ${emphasis}the ${finalAuthorityObject}\b(?![-']| (?:${authorityArtifact}|${proxyDecisionSource})\b)`;
 const ownershipModal = String.raw`(?:(?:will|shall|must) ${emphasis})?`;
 const decisionCopula = String.raw`(?:is|are|remains?|(?:will|shall|must) ${emphasis}be)`;
 const retention = String.raw`(?:reserved|left|kept|retained)`;

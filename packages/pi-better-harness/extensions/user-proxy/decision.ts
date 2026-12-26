@@ -278,10 +278,17 @@ const pinObjectPrefix = String.raw`(?:${pinNominal}[ \t]+(?:${pinPossessor})?|${
 const pinCredentialObject = new RegExp(String.raw`^[ \t]+(?:${pinObjectPrefix}?${pinObjectWords}${pinCredentialHead})\b`, "iu");
 const pinTimeAdjunct = /^[ \t]+(?:(?:this|that|next|last)|the[ \t]+(?:next|last|other))[ \t]+(?:time|morning|evening|day|week|month|quarter|year)\b/iu;
 const pinVerbObject = new RegExp(String.raw`^[ \t]+(?:it|them|${pinObjectPrefix}${pinObjectWord}|(?<bare>${pinObjectWords}(?:${pinObjectWord}s|${pinObjectWord}[ \t]+\p{Nd}+)))(?![\p{L}\p{N}_'\u2019-])`, "iu");
-const pinDestination = new RegExp(String.raw`^[ \t]+(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`, "iu");
-const pinCustodyLead = /\b(?:enter|type|supply|provide|submit|use|check|verify|request|require|capture|record|store|retrieve|ask)(?:s|d|ed|ing)?[ \t]+$/iu;
-const pinObjectEnd = /^(?:[ \t]*(?:$|[.!?,;\n])|[ \t]+(?:to|onto|on|into|in|for|before|after|while|briefly|temporarily)\b)/iu;
-const pinObjectWithDestination = new RegExp(String.raw`^[ \t]+${pinObjectPrefix}?${pinObjectWords}${pinObjectWord}[ \t]+(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`, "iu");
+const pinDestination = String.raw`[ \t]+(?:to|onto|on)[ \t]+(?:${pinDeterminer})[ \t]+${pinObjectWord}`;
+const pinBareDestination = new RegExp(`^${pinDestination}`, "iu");
+const pinCustodyStem = String.raw`(?:enter|typ|suppl|provid|submitt?|us|check|verif|request|requir|captur|record|stor|retriev|ask)`;
+const pinCustodyLead = new RegExp(String.raw`\b${pinCustodyStem}(?:es?|ed|e?ing|y|ies|ied|ying)?[ \t]+$`, "iu");
+// In "the device pin it requests", "it" starts a clause modifying the PIN.
+// Detect that competing reading inside the candidate object phrase, before
+// any adjunct or following clause. A UI predicate needs no particular adjunct.
+const pinRelativeVerb = String.raw`(?:is|are|was|were|has|have|had|do|does|did|can|could|must|should|will|would|${pinCustodyStem}(?:s|es|ed|ies|ied)|(?:accept|demand|display|expect|expire|need|prompt|read|recogniz|reject|return|show|unlock|validat|want)(?:s|es|ed))`;
+const pinRelativeWord = String.raw`(?!(?:once|unless|where|as|after|before|when|while|whose)\b)${pinObjectWord}`;
+const pinRelativeClause = new RegExp(String.raw`^[ \t]+(?:${pinRelativeWord}[ \t]+){0,5}${pinRelativeVerb}\b`, "iu");
+const pinAdjacentNumber = /^[ \t:=]+\p{Nd}{4,}\b/u;
 
 function credentialPin(content: string): boolean {
   for (const { 0: word, index } of content.matchAll(pinWord)) {
@@ -296,13 +303,12 @@ function credentialPin(content: string): boolean {
     if (pinNounModifier.test(before) || pinCredentialObject.test(after) || pinTimeAdjunct.test(after)) return true;
     const object = pinVerbObject.exec(after);
     if (!object) return true;
-    // A nearby noun group can supply the subject regardless of its inflection.
-    // Require a complete object here because the group may instead modify a PIN noun.
+    const tail = after.slice(object[0].length);
     if (!lead && (!pinNounLead.test(before) || pinCustodyLead.test(before) ||
-      (object.groups?.bare || !pinObjectEnd.test(after.slice(object[0].length))) && !pinObjectWithDestination.test(after))) return true;
+      pinRelativeClause.test(tail) || pinAdjacentNumber.test(tail))) return true;
     // A bare phrase at the start of a clause can also be a noun with a predicate, e.g. "Pin expires".
     if (object.groups?.bare && !lead?.groups?.request && !local?.groups?.subject &&
-      !pinDestination.test(after.slice(object[0].length))) return true;
+      !pinBareDestination.test(tail)) return true;
   }
   return false;
 }
