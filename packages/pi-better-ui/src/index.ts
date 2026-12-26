@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { registerUiGen } from "./command.ts";
+import { capabilities, capabilitiesSchema } from "./capabilities.ts";
 import { Interaction, VERSION, type Availability, type PiUiHandle } from "./interaction.ts";
 import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
-import { bindResultSchema, bindSchema, copyResult, project, record, renderSchema, summary, type Completion } from "./view.ts";
+import { bindResultSchema, bindSchema, copyResult, project, record, renderSchema, summary, type Completion, type Projection } from "./view.ts";
 
 type Source = { name: string; path: string; parameters: unknown };
 type Ticket = {
@@ -15,11 +17,12 @@ type Ticket = {
   error?: string;
 };
 const missing = "No current snapshot. Ask the user before reading again.";
-const solo = "Call ui_render alone as a top-level tool.";
+const solo = (name: string) => `Call ${name} alone as a top-level tool.`;
 const output = (text: string, terminate = false) => ({ content: [{ type: "text" as const, text }], details: {}, ...(terminate ? { terminate } : {}) });
 const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
 
 export default function (pi: ExtensionAPI) {
+  registerUiGen(pi);
   let scope: string | undefined;
   let generation = 0;
   let ticket: Ticket | undefined;
@@ -119,12 +122,12 @@ export default function (pi: ExtensionAPI) {
       }
       binds.set(toolCallId, parentToolCallId);
     }
-    if (toolName === "ui_render") {
+    if (toolName === "ui_render" || toolName === "ui_capabilities") {
       const leaf = ctx.sessionManager.getLeafEntry();
       const message = leaf?.type === "message" ? leaf.message : undefined;
       const calls = message?.role === "assistant" ? message.content.filter(part => part.type === "toolCall") : [];
       if (parentToolCallId || calls.length !== 1 || calls[0].id !== toolCallId || calls[0].name !== toolName) {
-        return { block: true, reason: solo };
+        return { block: true, reason: solo(toolName) };
       }
       renders.add(toolCallId);
     }
@@ -201,48 +204,64 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "ui_render", label: "Browse result", exposure: "model-only", parameters: renderSchema,
-    description: "Open a declared view of a previously bound result as the only call in this turn. Load the gen-ui skill for usage. Use text for simple answers.",
+    description: "Open a previously bound MCP result alone at the top level. Follow the ui-gen skill. For advertised tools use ui_capabilities.",
     async execute(id, params, signal, _update, ctx) {
-      if (!renders.delete(id)) return output(solo);
+      if (!renders.delete(id)) return output(solo("ui_render"));
       if (scope !== scopeOf(ctx) || signal?.aborted) return output(missing);
       const current = snapshot;
-      const ref = record(params) && Object.hasOwn(params, "ref") ? params.ref : undefined;
-      if (!current || current.ref !== ref) return output(failure && failure.ref === ref ? `${failure.reason} ${missing}` : missing);
-      const revision = generation;
-      const authorized = () => revision === generation && snapshot === current && scope === scopeOf(ctx) && available(current.source);
-      if (!authorized()) { invalidate(); return output(missing); }
+      if (!current || current.ref !== params.ref) return output(failure?.ref === params.ref ? `${failure.reason} ${missing}` : missing);
+      if (!available(current.source)) { invalidate(); return output(missing); }
       let view;
       try { view = project(params, current.data, { view: randomUUID(), source: current.source.name, readAt: current.readAt }); }
       catch (error) { return output(error instanceof Error ? error.message : "Invalid view definition."); }
-      if (ctx.mode !== "tui" || !ctx.hasUI) return output(summary(view));
-
-      let active: Interaction | undefined;
-      const cancel = () => active?.cancel();
-      try {
-        clearConfirmationGuard?.();
-        clearConfirmationGuard = undefined;
-        const completion = await ctx.ui.custom<Completion>((tui, theme, keys, done) => {
-          // Pi dispatches all keys in one terminal read synchronously. Keep that read in the
-          // closed view so a second Enter cannot reach the restored editor.
-          active = new Interaction(view, authorized, completion => queueMicrotask(() => done(completion)), notify);
-          const component = terminalView(active, theme, keys, () => tui.requestRender(), () => tui.terminal.rows, confirmation => {
-            clearConfirmationGuard = guardRepeatedConfirmation(ctx.ui, keys, confirmation);
-          });
-          draw = () => tui.requestRender();
-          interaction = active;
-          signal?.addEventListener("abort", cancel, { once: true });
-          if (signal?.aborted || !authorized()) active.cancel();
-          else notify();
-          return component;
-        });
-        return output(JSON.stringify(completion), true);
-      } catch {
-        cancel();
-        return output(JSON.stringify({ cancelled: true }), true);
-      } finally {
-        signal?.removeEventListener("abort", cancel);
-        if (interaction === active) { interaction = undefined; draw = undefined; }
-      }
+      return present(ctx, signal, view, () => snapshot === current && available(current.source));
     },
   });
+
+  pi.registerTool({
+    name: "ui_capabilities", label: "Browse MCP tools", exposure: "model-only", parameters: capabilitiesSchema,
+    description: "Open a searchable view of the tools an MCP service advertises, without calling them. Use alone at the top level for discovery or when a catalog is empty or denied. Follow the ui-gen skill.",
+    async execute(id, params, signal, _update, ctx) {
+      if (!renders.delete(id)) return output(solo("ui_capabilities"));
+      if (scope !== scopeOf(ctx) || signal?.aborted) return output("View is unavailable.");
+      let catalog;
+      try { catalog = capabilities(pi, params, randomUUID()); }
+      catch (error) { return output(error instanceof Error ? error.message : "Invalid capability view."); }
+      return present(ctx, signal, catalog.projection, catalog.available);
+    },
+  });
+
+  async function present(ctx: ExtensionContext, signal: AbortSignal | undefined, view: Projection, stillAvailable: () => boolean) {
+    const revision = generation;
+    const authorized = () => revision === generation && scope === scopeOf(ctx) && stillAvailable();
+    if (ctx.mode !== "tui" || !ctx.hasUI) return output(summary(view));
+
+    let active: Interaction | undefined;
+    const cancel = () => active?.cancel();
+    try {
+      clearConfirmationGuard?.();
+      clearConfirmationGuard = undefined;
+      const completion = await ctx.ui.custom<Completion>((tui, theme, keys, done) => {
+        // Pi dispatches all keys in one terminal read synchronously. Keep that read in the
+        // closed view so a second Enter cannot reach the restored editor.
+        active = new Interaction(view, authorized, completion => queueMicrotask(() => done(completion)), notify);
+        const component = terminalView(active, theme, keys, () => tui.requestRender(), () => tui.terminal.rows, confirmation => {
+          clearConfirmationGuard = guardRepeatedConfirmation(ctx.ui, keys, confirmation);
+        });
+        draw = () => tui.requestRender();
+        interaction = active;
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (signal?.aborted || !authorized()) active.cancel();
+        else notify();
+        return component;
+      });
+      return output(JSON.stringify(completion), true);
+    } catch {
+      cancel();
+      return output(JSON.stringify({ cancelled: true }), true);
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      if (interaction === active) { interaction = undefined; draw = undefined; }
+    }
+  }
 }

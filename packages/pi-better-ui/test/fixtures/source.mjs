@@ -7,7 +7,7 @@ const oversizedAnswer = process.env.UI_TEST_CASE === "oversized";
 const ledgerFields = oversizedAnswer ? Array.from({ length: 64 }, (_, i) => "界".repeat(100) + i) : ["net", "posted"];
 const pending = [];
 const marker = "中段_81X";
-const result = issues ? { nodes: [
+const result = process.env.UI_TEST_CASE === "catalog-empty" ? { items: [] } : issues ? { nodes: [
   { number: 76, title: "Keyboard support", state: "open" },
   { number: 92, title: "Searchable issue list", state: "closed" },
 ] } : {
@@ -36,7 +36,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === "tools/call") {
     const text = JSON.stringify(result);
     appendFileSync(process.env.UI_TEST_TRACE, JSON.stringify({ kind: "mcp", source: process.argv[2], tool: params.name, bytes: Buffer.byteLength(text) }) + "\n");
-    const respond = () => send({ content: [{ type: "text", text }], ...(issues ? {} : { structuredContent: result }) });
+    const error = { "catalog-denied": "Catalog access denied: insufficient_capability",
+      "catalog-unavailable": "The catalog is temporarily unavailable" }[process.env.UI_TEST_CASE];
+    const respond = () => error
+      ? send({ isError: true, content: [{ type: "text", text: error }] })
+      : send({ content: [{ type: "text", text }], ...(issues ? {} : { structuredContent: result }) });
     if (holdForPair) {
       // Neither request can finish before both have reached MCP.
       pending.push(respond);

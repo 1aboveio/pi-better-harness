@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-ui@0.2.0] - 2026-12-26
+
+- Use `/ui-gen` or `/skill:ui-gen` in place of `/skill:gen-ui`. Add `ui_capabilities` to explicit tool allowlists for capability browsing.
+- Search advertised MCP tools by topic without querying business records. If a catalog is empty, unavailable or denies access, the view explains what happened and still shows the service's tools.
+- Hide columns and details with no displayable values. A dash marks individual missing cells. Source values such as zero and false remain visible.
+
 ## [pi-better-harness@0.85.5] - 2026-12-26
 
 - Idle Pi windows do less work while background tasks run. Supervisor shares its settings checks across sessions and refreshes only the recipients that need an update.

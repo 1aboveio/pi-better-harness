@@ -35,6 +35,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_start", (event, ctx) => {
     pi.events.emit("pi-ui/1:discover", undefined);
+    if (scenario === "capabilities") log("menu", { names: pi.getCommands().map(command => command.name) });
     if (scenario !== "session") return;
     log("session", { reason: event.reason, id: ctx.sessionManager.getSessionId() });
     if (event.reason === "new") {
@@ -70,7 +71,7 @@ export default function (pi: ExtensionAPI) {
   }
   pi.on("tool_call", (event, ctx) => {
     if (scenario === "deny" && event.toolName === source) return { block: true, reason: "Synthetic permission denied" };
-    if (event.toolName === "ui_render") {
+    if (event.toolName === "ui_render" || event.toolName === "ui_capabilities") {
       log("declaration", { id: event.toolCallId, input: event.input });
       if ((web || scenario === "cancel" || (scenario === "reuse" && requests === 2)) && ctx.hasUI) ctx.ui.setEditorText("DRAFT_IN_PROGRESS");
       if (scenario === "revoked") pi.events.emit("pi-ui/1:invalidate", undefined);
@@ -100,12 +101,12 @@ export default function (pi: ExtensionAPI) {
       log("capture", { id: event.toolCallId, error: event.isError, markerText: text.includes(marker), markerStructured: JSON.stringify(event.result.structuredContent ?? null).includes(marker),
         markerTemp: path ? readFileSync(path, "utf8").includes(marker) : false });
     }
-    if (event.toolName === "ui_render") log("render", { id: event.toolCallId, text, draft: ctx.ui.getEditorText(), closed: !viewHandle?.current() });
+    if (event.toolName === "ui_render" || event.toolName === "ui_capabilities") log("render", { id: event.toolCallId, text, draft: ctx.ui.getEditorText(), closed: !viewHandle?.current() });
   });
   pi.on("agent_end", (event, ctx) => {
     log("turn", { number: ++turns, requests, draft: ctx.ui.getEditorText() });
     const last = event.messages.at(-1);
-    if (scenario === "live" && last?.role === "assistant" && last.stopReason === "error") {
+    if (scenario?.startsWith("live") && last?.role === "assistant" && last.stopReason === "error") {
       log("provider-error", { message: (last.errorMessage ?? "Unknown provider error").replaceAll(process.env.OPENAI_API_KEY ?? "<unset>", "[redacted]").slice(0, 250) });
       ctx.shutdown();
       return;
@@ -116,7 +117,7 @@ export default function (pi: ExtensionAPI) {
     else if (ctx.mode === "tui" && !web) ctx.shutdown();
   });
 
-  if (scenario === "live") {
+  if (scenario?.startsWith("live")) {
     pi.on("context_with_system", event => {
       const encoded = JSON.stringify(event.messages);
       const system = createHash("sha256").update(JSON.stringify(event.messages[0])).digest("hex");
@@ -139,9 +140,13 @@ export default function (pi: ExtensionAPI) {
       firstPrompt ??= system;
       const results = context.messages.filter(message => message.role === "toolResult");
       const resultText = results.map(message => message.content.map(block => block.type === "text" ? block.text : "").join("")).join("\n");
+      const user = context.messages.find(message => message.role === "user");
+      const prompt = typeof user?.content === "string" ? user.content :
+        user?.content.map(block => block.type === "text" ? block.text : "").join("");
+      const skill = prompt?.match(/^<skill name="ui-gen" [^>]+>\n[\s\S]+?\n<\/skill>\n\n([\s\S]+)$/);
       log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
-        skill: encoded.includes("# Generative UI for MCP results") });
+        skill: !!skill, question: skill?.[1] });
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
       const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
       const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];
@@ -149,15 +154,28 @@ export default function (pi: ExtensionAPI) {
       const ref = (reopeningPrevious ? previousRef : currentRef ??
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
-      if ((requests === 1 && scenario !== "resume" && !reopeningPrevious) || (scenario === "refresh" && requests === 3)) {
+      if (scenario === "capabilities" && requests === 1) {
+        content = [call("codemode", { code: 'return await describeNamespace("mcp__catalog")' })];
+      } else if (requests === 2 && (scenario === "capabilities" || scenario?.startsWith("catalog-"))) {
+        const block = results.at(-1)?.content.at(-1);
+        if (block?.type !== "text" || results.at(-1)?.isError) throw new Error("Catalog discovery failed");
+        const result = JSON.parse(block.text);
+        if (scenario === "capabilities") {
+          if (!result.tools?.length) throw new Error("No tools discovered");
+          content = [call("ui_capabilities", { namespace: result.name, groups: [{ label: "Data", tools: result.tools }], catalogStatus: "not_read" })];
+        } else {
+          const catalogStatus = result.count === 0 ? "empty" : result.error;
+          content = [call("ui_capabilities", { namespace: "mcp__catalog", groups: [], catalogStatus })];
+        }
+      } else if ((requests === 1 && scenario !== "resume" && !reopeningPrevious) || (scenario === "refresh" && requests === 3)) {
         const read = `tools.${source}({})`;
         const result = scenario === "concurrent" ? `(await Promise.all([${read}, ${read}]))[0]` : `await ${read}`;
         const code = `const { ref } = await tools.ui_bind({name: '${source}'}); const value = ${result};
           ${scenario === "ambiguous" ? `await tools.${source}({});` : ""}
           ${scenario === "parentfail" ? "throw Error('Synthetic parent failure after read');" : ""}
-          if (value.isError) return {ref, error: 'source unavailable'};
+          if (value.isError) return {ref, error: value.content.some(block => block.text?.includes('insufficient_capability')) ? 'denied' : 'unavailable'};
           const data = value.structuredContent ?? JSON.parse(value.content[0].text);
-          const path = Object.keys(data)[0]; return {ref, path, fields: Object.keys(data[path][0])}`;
+          const path = Object.keys(data)[0]; return {ref, path, count: data[path].length, fields: Object.keys(data[path][0] ?? {})}`;
         content = [call("codemode", { code })];
       } else if ((requests === 1 && (scenario === "resume" || reopeningPrevious)) ||
           (requests === 2 && !(scenario === "session" && !boundRef)) ||
