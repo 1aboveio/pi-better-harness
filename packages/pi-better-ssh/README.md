@@ -34,7 +34,7 @@ SSH execution adapter. Main sandbox admission is unchanged.
 
 Prefer an existing managed session for the requested target. Otherwise choose the mode based on the work you expect to do.
 
-- **Direct mode** works well for a single check or independent checks across hosts. Call `remote_bash` with `host` or an active profile.
+- For a single check or independent checks across hosts, call `remote_bash` with `host` or an active profile. In a local Pi terminal, Pi handles password and MFA prompts automatically.
 - **Managed mode** fits troubleshooting, deployment and repeated verification on one host, even with key-based login. Use it for interactive authentication or when asked to keep a connection open. Call `ssh_session` with `open`, then pass the returned `session_id` to `remote_bash` across turns. Keep the session open while the work continues.
 
 If the user only asks to connect, stop after login. Each `remote_bash` call starts a fresh shell. Pass `workdir` and `env` explicitly when needed.
@@ -114,6 +114,12 @@ Tool calls can use the alias (`airflow-prod`) or an explicit `user@host` target.
 
 `remote_bash` requires `command`. Choose a managed `session_id`, an explicit `host`, or a host from your active profile. `workdir` and `env` apply on the remote host; `timeout` is an optional positive number of seconds.
 
+On macOS and Linux in a local Pi terminal, a host or profile first reuses a matching managed connection in this workspace and Pi session. The target, user, port, identity file and jump host must match. If several connections match, supply a `session_id` to choose one.
+
+Otherwise Pi tries a direct connection. Key login stays silent. If OpenSSH requests input through `SSH_ASKPASS`, Pi stops the command-free login and starts a new managed login in private local tmux. Enter your password or MFA code there. When authentication succeeds, Pi returns to your editor, runs the command once and reports the session ID. Detaching before authentication cancels the command. Pi never retries a submitted command based on its output or exit code.
+
+Keep using the same host or profile to retain profile defaults. An explicit `session_id` ignores those defaults and never falls back to another connection. Windows, non-interactive callers and calls with custom SSH `options` use non-interactive direct SSH for host requests. For custom routing with interactive login, use a trusted SSH config alias. For a proxy that reads `/dev/tty` directly, start with `ssh_session open`.
+
 ```json
 {
   "command": "airflow dags list",
@@ -149,7 +155,7 @@ Call `ssh_profile` with `status` to inspect the active profile or `clear` to rem
 
 On Windows, commands use independent SSH connections because native Windows OpenSSH does not support working ControlMaster sockets. Mux options from callers and SSH config are overridden. `ssh_mux status` reports mux down with an explanation, and `stop` has no master to stop. Linux and macOS retain connection reuse.
 
-Without `session_id`, `remote_bash` checks for a reusable ControlMaster and opens one when needed. It places the ControlPath under `ssh-control` in the Pi agent directory (usually `~/.pi/agent`). If the full socket path would exceed 100 bytes, it uses the per-user directory `/tmp/pi-ssh-<uid>`. The socket directory uses mode `0700`, and the socket key includes the connection identity and Pi session. A stale socket is removed and reopened once. Repeated commands for the same target and session reuse the master.
+For direct connections, `remote_bash` checks for a reusable ControlMaster and opens one when needed. It places the ControlPath under `ssh-control` in the Pi agent directory (usually `~/.pi/agent`). If the full socket path would exceed 100 bytes, it uses the per-user directory `/tmp/pi-ssh-<uid>`. The socket directory uses mode `0700`, and the socket key includes the connection identity and Pi session. A stale socket is removed and reopened once. Repeated commands for the same target and session reuse the master.
 
 Use `ssh_mux` with `status` or `stop` and either a target, the active profile, or `all:true` for masters observed in the current Pi process and session:
 
@@ -166,8 +172,8 @@ Stopping a mux does not stop remote tmux jobs. A `remote_bash` timeout terminate
 ## Safety Defaults
 
 - SSH is launched as argv with `shell:false`; connection fields are never interpolated into a local shell command.
-- `BatchMode=yes`, a bounded connect timeout, and no TTY are always enforced, so password prompts fail fast.
+- Direct command execution enforces `BatchMode=yes`, a bounded connect timeout and no TTY. Only the initial command-free login can trigger the private terminal.
 - Caller `options` cannot disable required SSH or mux safety settings.
 - Remote workdir and environment values are shell-quoted by the shared SSH core before `bash -c` runs.
 - Identity file paths may appear in status details, but key material is never read or displayed.
-- This package provides no interactive shell, PTY attach, remote IDE mode, or local `bash` override.
+- Pi's built-in `bash` stays local.

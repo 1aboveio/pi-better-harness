@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 const fixture = vi.hoisted(() => ({ request: vi.fn(), history: vi.fn(), enqueue: vi.fn(), urgent: vi.fn(), observe: undefined as undefined | (() => void) }));
 vi.mock('./managed-client.js', () => ({ requestBackgroundTool: fixture.request }));
 vi.mock('./work-observation.js', () => ({ backgroundObservation: fixture.history, onBackgroundObservation: (_pi: unknown, callback: () => void) => { fixture.observe = callback; return () => { }; } }));
@@ -189,6 +192,79 @@ describe('managed native UI boundary', () => {
       expect(fixture.request).not.toHaveBeenCalled();
       frontend.host.close();
     });
+    it.each(['managed', 'embedded', 'direct'])('%s only confirms saved completion events from the owning branch', async backend => {
+        const dir = mkdtempSync(join(tmpdir(), 'callback-proof-'));
+        const file = join(dir, 'session.jsonl');
+        const branch: any[] = [{ id: 'owner' }];
+        const ctx = context(branch);
+        ctx.sessionManager.getSessionFile = () => file;
+        writeFileSync(file, JSON.stringify({ type: 'session', id: 'native' }) + '\n');
+        const profile = { snapshot: () => ({ backends: { backgroundTasks: backend } }) };
+        const { host } = createManagedBackgroundFrontend({ registerTool() {} } as any, { profile } as any);
+        const items = ['first', 'second'].map(id => ({ token: id, receiptId: `background-terminal:${id}`,
+            notification: { taskId: id, branchId: 'owner', origin: { cwd: ctx.cwd, sessionId: 'native' }, status: 'succeeded', event: {} } }));
+        const receipts: string[] = [];
+        fixture.request.mockImplementation(async (_pi, _ctx, _key, tool, params) => {
+            if (tool === '__background_receipt') { if (params.delivered) receipts.push(params.token); return { receipted: true }; }
+            return { tasks: [], deliveries: items.filter(item => !receipts.includes(item.token)) };
+        });
+        try {
+            host.start(ctx);
+            await host.reconcileNow();
+            if (backend === 'direct') {
+                expect(fixture.request).not.toHaveBeenCalled();
+                expect(fixture.enqueue).not.toHaveBeenCalled();
+                return;
+            }
+            const entry = (i: number) => ({ id: items[i]!.token, type: 'custom_message', customType: 'background-completion-batch',
+                details: { completionEventIds: [items[i]!.receiptId] } });
+            branch.push(entry(0), entry(1));
+            appendFileSync(file, JSON.stringify(entry(0)) + '\n');
+            for (const [event] of fixture.enqueue.mock.calls) event.onDelivered();
+            await vi.waitFor(() => expect(receipts).toEqual(['first']));
+            appendFileSync(file, JSON.stringify(entry(1)) + '\n');
+            await vi.waitFor(() => expect(receipts).toEqual(['first', 'second']));
+            expect(fixture.enqueue).toHaveBeenCalledTimes(2);
+        } finally { host.close(); rmSync(dir, { recursive: true, force: true }); }
+    });
+    it.each([false, true])('keeps a deferred completion pending until its branch records it (navigate=%s)', async navigate => {
+        const handlers = new Map<string, Function>();
+        const pi = { registerTool() {}, on: (name: string, handler: Function) => handlers.set(name, handler) } as any;
+        const { host } = createManagedBackgroundFrontend(pi);
+        const branch: any[] = [{ id: 'owner' }];
+        const ctx = context(branch);
+        const receipts: any[] = [];
+        const item = { token: 'lease', receiptId: 'background-terminal:op', notification: { taskId: 'bgs_one',
+            branchId: 'owner', origin: { cwd: ctx.cwd, sessionId: 'native' }, status: 'succeeded', event: {} } };
+        fixture.request.mockImplementation(async (_pi, _ctx, _key, tool, params) => {
+            if (tool === '__background_receipt') { receipts.push(params); return { receipted: true }; }
+            return { tasks: [], deliveries: receipts.length ? [] : [item] };
+        });
+        try {
+            host.start(ctx, false);
+            await host.reconcileNow();
+            fixture.enqueue.mock.calls[0][0].onDelivered();
+            await new Promise(resolve => setImmediate(resolve));
+            await host.reconcileNow();
+            expect(receipts).toEqual([]);
+            expect(fixture.enqueue).toHaveBeenCalledOnce();
+            const message = { role: 'custom', customType: 'background-completion-batch', details: { completionEventIds: [item.receiptId] } };
+            // Pi dispatches message_end before appending the entry.
+            handlers.get('message_end')!({ message }, ctx);
+            expect(receipts).toEqual([]);
+            branch.push({ id: 'saved', type: 'custom_message', ...message });
+            if (navigate) {
+                host.noteParentContext(context([{ id: 'sibling' }]));
+                await host.reconcileNow();
+                await new Promise(resolve => setImmediate(resolve));
+                expect(receipts).toEqual([]);
+                host.noteParentContext(ctx);
+                await host.reconcileNow();
+            }
+            await vi.waitFor(() => expect(receipts).toEqual([{ token: item.token, delivered: true }]));
+            expect(fixture.enqueue).toHaveBeenCalledOnce();
+        } finally { host.close(); }
+    });
     it('captures poll, queue, handoff, receipt and failure without changing delivery', async () => {
       vi.stubEnv('PI_BG_OBSERVED_WAITS_DEBUG', '1');
       const output = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -200,8 +276,10 @@ describe('managed native UI boundary', () => {
       });
       const frontend = createManagedBackgroundFrontend({ registerTool() {} } as any);
       try {
-        frontend.host.start(context()); await frontend.host.reconcileNow();
+        const branch: any[] = [];
+        frontend.host.start(context(branch)); await frontend.host.reconcileNow();
         expect(fixture.enqueue).toHaveBeenCalledTimes(1);
+        branch.push({ type: 'custom_message', customType: 'background-completion-batch', details: { completionEventIds: ['receipt'] } });
         fixture.enqueue.mock.calls[0][0].onDelivered();
         await vi.waitFor(() => expect(delivered).toBe(true));
         await frontend.host.reconcileNow();
