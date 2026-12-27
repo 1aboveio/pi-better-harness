@@ -1,8 +1,8 @@
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { addAbortListener } from "node:events";
 import { readAgentSessionSettings, withAgentSessionSettings } from "pi-better-subagents/agent-session-settings.ts";
-import { resolveUserProxyRole } from "pi-better-subagents/catalog-resolver";
-import { USER_PROXY_ROLE_ID } from "pi-better-subagents/catalog-schema.ts";
+import { resolveSuggestionReviewerRole, resolveUserProxyRole } from "pi-better-subagents/catalog-resolver";
+import { SUGGESTION_REVIEWER_ROLE_ID, USER_PROXY_ROLE_ID } from "pi-better-subagents/catalog-schema.ts";
 import { contentDigest, loadCatalog } from "pi-better-subagents/catalog-store";
 import { resolveModel } from "pi-better-subagents/model-resolution.ts";
 
@@ -19,14 +19,22 @@ export interface ResolvedProxy {
 
 /** Resolves the current role without starting inference. Throws if the role or model is unavailable. */
 export function resolveProxy(ctx: ExtensionContext): ResolvedProxy {
+  return resolveDecisionRole(ctx, USER_PROXY_ROLE_ID);
+}
+
+export function resolveSuggestionReviewer(ctx: ExtensionContext): ResolvedProxy {
+  return resolveDecisionRole(ctx, SUGGESTION_REVIEWER_ROLE_ID);
+}
+
+function resolveDecisionRole(ctx: ExtensionContext, roleId: typeof USER_PROXY_ROLE_ID | typeof SUGGESTION_REVIEWER_ROLE_ID): ResolvedProxy {
   const snapshot = withAgentSessionSettings(loadCatalog({
     cwd: ctx.cwd,
     userRoot: getAgentDir(),
     projectTrusted: ctx.isProjectTrusted(),
     projectConfigDirName: CONFIG_DIR_NAME,
-  }), readAgentSessionSettings(ctx, USER_PROXY_ROLE_ID));
-  const effective = resolveUserProxyRole(snapshot);
-  if (!effective) throw new Error("User Proxy catalog role is unavailable.");
+  }), readAgentSessionSettings(ctx, roleId));
+  const effective = roleId === USER_PROXY_ROLE_ID ? resolveUserProxyRole(snapshot) : resolveSuggestionReviewerRole(snapshot);
+  if (!effective) throw new Error(`${roleId} catalog role is unavailable.`);
 
   const registry = ctx.modelRegistry;
   const available = registry.getAvailable();
@@ -37,7 +45,7 @@ export function resolveProxy(ctx: ExtensionContext): ResolvedProxy {
   });
   const model = decision.launch?.model;
   const target = available.find(candidate => `${candidate.provider}/${candidate.id}` === model);
-  if (!model || !target) throw new Error("No model is available for the User Proxy catalog role.");
+  if (!model || !target) throw new Error(`No model is available for ${roleId}.`);
 
   const thinking = decision.launch?.thinking ?? "off";
   const revision = contentDigest(JSON.stringify([
@@ -50,7 +58,7 @@ export function resolveProxy(ctx: ExtensionContext): ResolvedProxy {
     async decide(prompt, callerSignal) {
       callerSignal.throwIfAborted();
       if (Buffer.byteLength(systemPrompt) + Buffer.byteLength(prompt) > MAX_INPUT_BYTES) {
-        throw new Error("User Proxy input exceeds the decision size limit.");
+        throw new Error(`${roleId} input exceeds the decision size limit.`);
       }
       const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(TIMEOUT_MS)]);
       let listener: ReturnType<typeof addAbortListener> | undefined;
@@ -70,7 +78,7 @@ export function resolveProxy(ctx: ExtensionContext): ResolvedProxy {
         }).result()]);
         signal.throwIfAborted();
         if (result.stopReason !== "stop" || result.content.some(item => item.type === "toolCall")) {
-          throw new Error(`User Proxy model did not return a complete text response (${result.stopReason}).`);
+          throw new Error(`${roleId} model did not return a complete text response (${result.stopReason}).`);
         }
         const text = result.content.flatMap(item => item.type === "text" ? [item.text] : []).join("").trim();
         const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);

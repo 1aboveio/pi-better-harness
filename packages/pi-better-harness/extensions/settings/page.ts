@@ -39,7 +39,8 @@ const groups: [string, string, string[]][] = [
   ["Remote", "Sessions", ["action:Remote sessions", "action:Move session to host"]],
   ["Audio", "Playback", ["action:Read aloud", "action:Stop playback"]],
   ["Runtime", "Execution modes", ["setting:runtime-mode", "setting:subagents-runtime-mode", "setting:background-runtime-mode"]],
-  ["Autopilot", "User Proxy", ["link:auto-mode"]],
+  ["Autopilot", "User Proxy", ["link:auto-mode", "action:User Proxy model"]],
+  ["Autopilot", "Suggestion Reviewer", ["setting:review-suggestions", "action:Suggestion Reviewer model"]],
 ];
 
 function groupSettings(items: MenuItem[]): MenuSection[] {

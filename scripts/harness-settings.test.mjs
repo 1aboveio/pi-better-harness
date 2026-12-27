@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSettingsRegistry } from "../packages/pi-better-harness/extensions/settings/registry.ts";
 import { chooseHarnessSetting } from "../packages/pi-better-harness/extensions/settings/page.ts";
+import { harnessMenu, withHarnessCommands } from "../packages/pi-better-harness/extensions/settings/commands.ts";
 import { runtimeModeControls } from "../packages/pi-better-harness/extensions/settings/runtime-modes.ts";
 import harnessSettings from "../packages/pi-better-harness/extensions/settings/index.ts";
 import backgroundTasks from "../packages/pi-better-background-tasks/src/index.ts";
@@ -26,6 +27,17 @@ function eventApi(bus = new EventEmitter()) {
     events: { on(name, handler) { bus.on(name, handler); return () => bus.off(name, handler); }, emit: (name, data) => bus.emit(name, data) } };
 }
 const theme = { fg: (_key, text) => text, bold: text => text, inverse: text => text };
+
+test("Autopilot model shortcuts route to the two distinct catalog definitions", async () => {
+  const commands = new Map(), opened = [];
+  const pi = { ...eventApi(), on() {}, registerCommand(name, command) { commands.set(name, command); } };
+  withHarnessCommands(api => api.registerCommand("agents", { handler: args => opened.push(args) }))(pi);
+  harnessMenu(pi).open = async (ctx, actions) => {
+    for (const item of actions.filter(item => item.tab === "Autopilot")) await item.run(ctx);
+  };
+  await commands.get("harness-settings").handler("", { mode: "tui" });
+  assert.deepEqual(opened, ["show role.user-proxy", "show role.suggestion-reviewer"]);
+});
 
 test("settings discovery supports both load orders, deduplicates and removes conflicts", async () => {
   const pi = eventApi();

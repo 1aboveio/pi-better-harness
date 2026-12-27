@@ -35,6 +35,7 @@ export declare const PARSER_LIMITS: {
     readonly maxStringLength: number;
 };
 export declare const USER_PROXY_ROLE_ID = "role.user-proxy";
+export declare const SUGGESTION_REVIEWER_ROLE_ID = "role.suggestion-reviewer";
 /** Bundled model setup defaults. Tiers are catalog policy, not benchmark rankings. */
 export declare const APPROVED_ROLE_DEFAULTS: readonly [{
     readonly id: "role.researcher";
@@ -87,6 +88,12 @@ export declare const APPROVED_ROLE_DEFAULTS: readonly [{
 }, {
     readonly id: "role.user-proxy";
     readonly name: "User Proxy";
+    readonly model: "openai/gpt-6.3-astra";
+    readonly effort: "low";
+    readonly tier: "frontier";
+}, {
+    readonly id: "role.suggestion-reviewer";
+    readonly name: "Suggestion Reviewer";
     readonly model: "openai/gpt-6-luna";
     readonly effort: "low";
     readonly tier: "efficient";

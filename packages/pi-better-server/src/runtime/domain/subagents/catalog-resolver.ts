@@ -9,6 +9,7 @@ import {
     DiagnosticCodes,
     hasBlockingDiagnostic,
     shortRoleName,
+    SUGGESTION_REVIEWER_ROLE_ID,
     USER_PROXY_ROLE_ID,
     type CatalogDefinition,
     type CatalogKind,
@@ -122,6 +123,8 @@ const CAPABILITIES: EffectiveDefinition["capabilities"] = {
     grantedByCatalog: false,
     note: "Tool selection, extension loading, sandbox, workspace, and nested delegation stay on the existing spawn path. A role name or instruction does not grant or remove capabilities.",
 };
+
+const DECISION_ROLE_IDS = new Set<string>([USER_PROXY_ROLE_ID, SUGGESTION_REVIEWER_ROLE_ID]);
 
 export function resolveSelection(
     snapshot: CatalogSnapshot,
@@ -253,9 +256,18 @@ function resolveRole(snapshot: CatalogSnapshot, roleId: string): Resolution {
     return resolveCached(snapshot, roleId, () => resolveRoleUncached(snapshot, roleId));
 }
 
-/** Resolve preferences for the dedicated tool-free decision call. */
+/** Resolve the User Proxy definition for its dedicated tool-free decision call. */
 export function resolveUserProxyRole(snapshot: CatalogSnapshot): EffectiveDefinition | undefined {
-    const result = resolveRoleUncached(snapshot, USER_PROXY_ROLE_ID, true);
+    return resolveDecisionRole(snapshot, USER_PROXY_ROLE_ID);
+}
+
+/** Resolve the Suggestion Reviewer definition for its dedicated tool-free decision call. */
+export function resolveSuggestionReviewerRole(snapshot: CatalogSnapshot): EffectiveDefinition | undefined {
+    return resolveDecisionRole(snapshot, SUGGESTION_REVIEWER_ROLE_ID);
+}
+
+function resolveDecisionRole(snapshot: CatalogSnapshot, roleId: string): EffectiveDefinition | undefined {
+    const result = resolveRoleUncached(snapshot, roleId, true);
     if (result.launchable) return result.effective;
 }
 
@@ -287,8 +299,8 @@ function resolveRoleUncached(snapshot: CatalogSnapshot, roleId: string, decision
             entry.scope,
         ));
     }
-    if (roleId === USER_PROXY_ROLE_ID && !decisionCall) {
-        diagnostics.push(userProxyLaunchDiagnostic(entry));
+    if (!decisionCall && DECISION_ROLE_IDS.has(roleId)) {
+        diagnostics.push(decisionRoleLaunchDiagnostic(entry, roleId));
     }
     const launchable = !hasBlockingDiagnostic(diagnostics);
     return {
@@ -352,7 +364,7 @@ function resolveAgentUncached(snapshot: CatalogSnapshot, agentId: string): Resol
         };
     }
     const role = roleEntry.definition;
-    if (role.id === USER_PROXY_ROLE_ID) diagnostics.push(userProxyLaunchDiagnostic(entry));
+    if (DECISION_ROLE_IDS.has(role.id)) diagnostics.push(decisionRoleLaunchDiagnostic(entry, role.id));
     if (!roleEntry.schemaLaunchable) {
         diagnostics.push(...roleEntry.diagnostics.filter((item) => item.blocking).map((item) => ({ ...item, id: agentId })));
         diagnostics.push(blockedDiagnostic(
@@ -482,7 +494,7 @@ function absentField<T>(): FieldValue<T> {
 
 /** Valid short role names, for an unknown-role message. */
 function validRoleNames(snapshot: CatalogSnapshot): string[] {
-    return [...snapshot.roles.keys()].filter(id => id !== USER_PROXY_ROLE_ID).map(shortRoleName).sort();
+    return [...snapshot.roles.keys()].filter(id => !DECISION_ROLE_IDS.has(id)).map(shortRoleName).sort();
 }
 
 function validRolesSentence(snapshot: CatalogSnapshot): string {
@@ -538,9 +550,9 @@ function blockedEntry(snapshot: CatalogSnapshot, entry: CatalogEntry, diagnostic
     };
 }
 
-function userProxyLaunchDiagnostic(entry: CatalogEntry): Diagnostic {
+function decisionRoleLaunchDiagnostic(entry: CatalogEntry, roleId: string): Diagnostic {
     return blockedDiagnostic(DiagnosticCodes.notLaunchable,
-        `${USER_PROXY_ROLE_ID} is reserved for Autopilot decisions and cannot be launched as a subagent.`,
+        `${roleId} is reserved for Autopilot decisions and cannot be launched as a subagent.`,
         entry.id, entry.path, entry.scope);
 }
 
