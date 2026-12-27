@@ -70,15 +70,22 @@ function fixture() {
 test("actual slash alias preserves arguments and leaves Pi to expand the skill", () => {
   const hooks = new Map<string, (event: unknown, ctx: unknown) => unknown>();
   registerUiGen({ on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => hooks.set(name, handler) } as unknown as ExtensionAPI);
-  const ctx = { mode: "tui", hasUI: true, cwd: "/fixture", sessionManager: { getSessionId: () => "one" } };
+  const notices: string[] = [];
+  const ctx = { mode: "tui", hasUI: true, cwd: "/fixture", sessionManager: { getSessionId: () => "one" },
+    ui: { notify: (text: string) => notices.push(text) } };
   const invoke = (text: string, source = "interactive", streamingBehavior?: string) => hooks.get("input")!({ text, source, streamingBehavior, images: [{ type: "image" }] }, ctx);
-  const start = (owner = ctx) => hooks.get("before_agent_start")!({ systemPrompt: "System" }, owner);
+  const expanded = '<skill name="ui-gen" location="/fixture/SKILL.md">\nInstalled instructions.\n</skill>\n\n"page query"';
+  const start = (owner = ctx, prompt = expanded) => {
+    assert.equal(hooks.get("before_agent_start")!({ systemPrompt: "System", prompt }, owner), undefined);
+    return hooks.get("message_end")!({ message: { role: "user", content: [{ type: "text", text: expanded }] } }, owner);
+  };
   const provenance = () => {
-    const change = start() as { message: { customType: string; content: string; display: boolean } };
-    assert.deepEqual(Object.keys(change), ["message"]);
-    assert.equal(change.message.customType, "pi-better-ui:skill-invocation");
-    assert.equal(change.message.display, true);
-    assert.match(change.message.content, /explicitly invoked the installed ui-gen skill/);
+    const change = start() as { message: { role: string; content: { text: string }[] } };
+    assert.equal(change.message.role, "user");
+    assert.equal(change.message.content.length, 1);
+    assert.match(change.message.content[0].text, /explicitly invoked the installed ui-gen skill/);
+    assert.equal(change.message.content[0].text.split("</skill>")[1], '\n\n"page query"');
+    assert.equal(notices.at(-1), "Using the installed ui-gen skill.");
   };
   assert.deepEqual(invoke("/ui-gen\t\"page query\""), { action: "transform", text: '/skill:ui-gen "page query"' });
   provenance();
@@ -97,6 +104,8 @@ test("actual slash alias preserves arguments and leaves Pi to expand the skill",
   invoke("/ui-gen query");
   assert.equal(start({ ...ctx, cwd: "/foreign" }), undefined);
   assert.equal(start(), undefined);
+  invoke("/ui-gen query");
+  assert.equal(start(ctx, "Unexpanded input"), undefined);
 });
 
 test("page admission requires the typed signal regardless of quoted or pasted user text", async () => {
