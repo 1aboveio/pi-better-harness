@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { startLoginServer } from "./login-server.js";
 import { createProcessRemoteRunner } from "./process-runner.js";
 import type { CommandResult, CommandSpec, ResolvedSshIdentity } from "./shared-ssh-core/index.js";
 
@@ -98,7 +99,8 @@ function verifyTarget(identity: SshIdentity) {
   return `test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)}`;
 }
 
-export async function startManagedTerminal(host: string, cwd: string, lost: () => void, overrides?: ResolvedSshIdentity): Promise<ManagedTerminal> {
+export async function startManagedTerminal(host: string, cwd: string, lost: () => void, overrides?: ResolvedSshIdentity,
+  lifetimeSeconds?: number): Promise<ManagedTerminal> {
   const directory = await mkdtemp(join(process.env.TMUX_TMPDIR || "/tmp", "pi-ssh-"));
   const configPath = join(directory, "tmux.conf");
   const base = ["-S", join(directory, "socket"), "-f", configPath];
@@ -120,45 +122,36 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     ...(overrides?.identityFile ? ["-i", overrides.identityFile] : []),
     ...(overrides?.jump ? ["-J", overrides.jump] : []),
     "--", host];
+  const closed = new AbortController();
+  let closing = false;
+  let closure: Promise<void> | undefined;
+  let server: Awaited<ReturnType<typeof startLoginServer>>;
   try {
     await writeFile(configPath, config, { mode: 0o600 });
     await writeFile(askpassPath, askpass, { mode: 0o700 });
-    await tmux("new-session", "-d", "-s", "ssh", "-x", "90", "-y", "24",
+    server = await startLoginServer(base, ["-s", "ssh", "-x", "90", "-y", "24",
       "-e", `SSH_ASKPASS=${askpassPath}`, "-e", "SSH_ASKPASS_REQUIRE=force",
-      "-e", "HISTFILE=/dev/null", "/bin/bash", "--noprofile", "--norc", "-pic", monitorLogin, "pi-ssh", control, ...ssh);
+      "-e", "HISTFILE=/dev/null", "/bin/bash", "--noprofile", "--norc", "-pic", monitorLogin, "pi-ssh", control, ...ssh],
+      cwd, disconnected, { control, host }, lifetimeSeconds);
   } catch (error) {
     await tmux("kill-server").catch(() => undefined);
     await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
 
-  // Observe connection lifetime without receiving any terminal output.
-  const observer = spawn("tmux", [...base, "-C", "attach-session", "-f", "no-output,ignore-size", "-t", "=ssh"], {
-    cwd, env, stdio: ["pipe", "ignore", "ignore"],
-  });
-  const observerExited = new Promise<void>(resolve => observer.once("exit", () => resolve()));
-  const closed = new AbortController();
-  let closing = false;
-  let closure: Promise<void> | undefined;
-
   function close(): Promise<void> {
     if (closure) return closure;
     closing = true;
     closed.abort();
     closure = (async () => {
-      // The master can survive its tmux pane. Stop it before removing the socket.
-      if (existsSync(control)) await controlCommand("exit").catch(() => undefined);
-      try { await tmux("kill-server"); }
-      catch {
-        // The last pane can exit before kill-server runs. Its observer may
-        // report that exit just after the tmux client reports no server.
-        let timer: NodeJS.Timeout | undefined;
-        try {
-          await Promise.race([observerExited, new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("Could not confirm that the local SSH terminal closed.")), 3000);
-          })]);
-        } finally { clearTimeout(timer); }
-      }
+      // The guard needs the private socket for the final identity check.
+      server.release();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([server.exited, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Could not confirm that the local SSH terminal closed.")), 5000);
+        })]);
+      } finally { clearTimeout(timer); }
       await rm(directory, { recursive: true, force: true });
     })().catch(error => { closure = undefined; throw error; });
     return closure;
@@ -169,11 +162,6 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     void close().catch(() => undefined);
     lost();
   }
-
-  observer.on("error", disconnected);
-  observer.on("exit", disconnected);
-  observer.stdin.on("error", disconnected);
-  observer.stdin.write("set-option -s exit-unattached on\n");
 
   // ProxyCommand=false blocks a fresh connection if this master disappears.
   function channelArgs(command: string) {
@@ -196,11 +184,6 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     } catch {
       throw new Error("SSH outcome unknown. No diagnostic was retried.");
     }
-  }
-
-  async function controlCommand(action: "check" | "exit", signal?: AbortSignal) {
-    await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", action, "--", host],
-      { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
   }
 
   // Keep the same deadline when a notice moves login into the foreground.
@@ -258,7 +241,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     for (let remaining = 5; remaining > 0; remaining--) {
       signal.throwIfAborted();
       try {
-        await controlCommand("check", signal);
+        await server.checkMaster(signal);
         return "ready";
       } catch {
         if (remaining === 1) break;
@@ -329,7 +312,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     }
     // Manual detach can precede authentication. Verify the local socket
     // before reporting a connection, without opening a remote command channel.
-    if (mode === "login" && !authenticated) await controlCommand("check", signal);
+    if (mode === "login" && !authenticated) await server.checkMaster(signal);
   }
 
   return {

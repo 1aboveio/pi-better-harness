@@ -8,6 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerManagedSsh } from "./managed-session.js";
+import { keepInteractiveLogin } from "./login-policy.js";
 import { createSshMuxRegistry } from "./mux-registry.js";
 import type { SshMuxEntryMap, SshMuxRegistry } from "./mux-registry.js";
 import { createProcessRemoteRunner } from "./process-runner.js";
@@ -323,7 +324,7 @@ function formatMuxResults(results: Array<{ target: string; state: string; detail
 
 function formatToolResult(result: RemoteBashResult, timeoutSeconds?: number): string {
   let text = result.output || "(no output)";
-  if (result.session_id && !result.mux.reused) text += `\n\nSSH session opened for ${result.target}. Session ID ${result.session_id}.`;
+  if (result.session_id && !result.mux.reused) text += `\n\nSSH session opened for ${result.target}. Session ID ${result.session_id}. ${keepInteractiveLogin}`;
   if (result.truncated && result.truncation && result.fullOutputPath) {
     const startLine = result.truncation.totalLines - result.truncation.outputLines + 1;
     const endLine = result.truncation.totalLines;

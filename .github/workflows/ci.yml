@@ -88,6 +88,7 @@ jobs:
       server: ${{ steps.areas.outputs.server }}
       extensions: ${{ steps.areas.outputs.extensions }}
       resources: ${{ steps.areas.outputs.resources }}
+      ssh: ${{ steps.areas.outputs.ssh }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -995,6 +996,41 @@ jobs:
           if [[ "$TEST_PARTITION" == standalone ]]; then concurrency=1; fi
           node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency="$concurrency" "${tests[@]}"
 
+  ssh-master:
+    name: OpenSSH master (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.ssh == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Prepare Linux loopback SSH tools
+        if: runner.os == 'Linux'
+        run: |
+          if ! type -P tmux ssh ssh-keygen lsof >/dev/null || [[ ! -x /usr/sbin/sshd ]]; then
+            sudo apt-get update
+            sudo apt-get install --yes openssh-client openssh-server tmux lsof
+          fi
+          sudo install -d -m 0755 /run/sshd
+      - name: Prepare macOS terminal tools
+        if: runner.os == 'macOS'
+        run: command -v tmux >/dev/null || brew install tmux
+      - name: Install test dependencies
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+      - name: Exercise private OpenSSH masters on loopback
+        timeout-minutes: 2
+        run: npm run test:ssh-master
+
   # Keep the existing required check name. A lane may report skipped only when the
   # selector said its area did not change; any other skip, failure or cancellation
   # fails this check.
@@ -1008,7 +1044,7 @@ jobs:
   ci:
     name: ci
     if: always() && !inputs.windows_corporate
-    needs: [changes, workspace-ci, server-tests]
+    needs: [changes, workspace-ci, server-tests, ssh-master]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -1019,6 +1055,8 @@ jobs:
           SERVER_AREA: ${{ needs.changes.outputs.server }}
           WORKSPACE_RESULT: ${{ needs.workspace-ci.result }}
           SERVER_RESULT: ${{ needs.server-tests.result }}
+          SSH_AREA: ${{ needs.changes.outputs.ssh }}
+          SSH_RESULT: ${{ needs.ssh-master.result }}
         run: |
           set -uo pipefail
           fail=0
@@ -1027,7 +1065,7 @@ jobs:
             case "$2" in
               success) echo "ok   $1" ;;
               skipped)
-                if [ "$3" = "true" ]; then
+                if [ "$3" != "false" ]; then
                   echo "::error::$1 skipped although its area changed"
                   fail=1
                 else
@@ -1044,6 +1082,7 @@ jobs:
           fi
           check workspace-ci "$WORKSPACE_RESULT" "$WORKSPACE_AREA"
           check server-tests "$SERVER_RESULT" "$SERVER_AREA"
+          check ssh-master "$SSH_RESULT" "$SSH_AREA"
           exit "$fail"
 
   # Use five macOS runners when both areas are selected. Keep suites on each
