@@ -24,6 +24,12 @@ from urllib.request import ProxyHandler, Request, build_opener
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
+LINKED_SCOPE_LINES = (
+    "local-issues · release-test",
+    "Issues (issue ID, title, status ID, estimate in hours)",
+    "Statuses (status ID, label)",
+    "Blocking links (blocker issue ID, blocked issue ID)",
+)
 PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-text-about", "page-invalid",
               "page-fail", "page-abort", "page-quiet", "page-revoke", "page-unknown", "page-print"]
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
@@ -521,7 +527,7 @@ def run_controlled_registration(root, packaged, pi):
         base = f"{parts.scheme}://{parts.netloc}/result/{result_id}/instances"
         with opener.open(Request(base, headers={"Authorization": f"Bearer {credential}"}, method="POST"), timeout=2) as response:
             payload = json.load(response)
-        assert payload["binding"] == {"action": "refresh", "scope": "local-issues · release-test · issues, statuses and blocking links"}
+        assert payload["binding"] == {"action": "refresh", "scope": "\n".join(LINKED_SCOPE_LINES)}
         assert payload["controlled"] is True and payload["table"]["rows"] == []
         endpoint = f"{base}/{payload['instance']['instanceId']}/action"
         try:

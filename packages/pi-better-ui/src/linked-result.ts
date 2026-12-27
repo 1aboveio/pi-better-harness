@@ -101,6 +101,12 @@ export function linkedResult(source: LinkedSource, session: string): ControlledR
     }
   }
 
+  const disclosure = [
+    `${name} · ${scope}`,
+    "Issues (issue ID, title, status ID, estimate in hours)",
+    "Statuses (status ID, label)",
+    "Blocking links (blocker issue ID, blocked issue ID)",
+  ].join("\n");
   return { workspace, session, available, body: publicTable({ title: "Linked issues", publicTable: { columns: ["Scope"], rows: [] } }),
-    binding: { descriptor: { action: "refresh", scope: `${name} · ${scope} · issues, statuses and blocking links` }, read } };
+    binding: { descriptor: { action: "refresh", scope: disclosure }, read } };
 }
