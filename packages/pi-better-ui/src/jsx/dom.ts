@@ -188,6 +188,12 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
     if (Object.hasOwn(node.props, "checked") && input.checked !== node.props.checked) input.checked = node.props.checked === true;
     if (!Object.hasOwn(node.props, "value")) return;
     const value = String(node.props.value);
+    if (node.tag === "select") {
+      const select = element as HTMLSelectElement;
+      // With no selection, the native value is also the empty string.
+      if (select.selectedIndex === -1 || select.value !== value) select.value = value;
+      return;
+    }
     if (input.value === value) return;
     const selection = document.activeElement === input && typeof input.selectionStart === "number"
       ? [input.selectionStart, input.selectionEnd!, input.selectionDirection ?? "none"] as const : undefined;

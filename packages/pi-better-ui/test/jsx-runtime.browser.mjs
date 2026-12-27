@@ -136,42 +136,67 @@ try {
 
   step = "controlled select follows option value, fallback text and child edits";
   const selectCase = await compile(`import {useCallback,useState} from "react"; export default function A({data}) {
-    const [swap,set]=useState(false); const change=useCallback(()=>set(true),[]);
+    const [swap,set]=useState(false); const change=useCallback(()=>set(previous=>!previous),[]);
     const first=swap?"b":"a", second=swap?"a":"b";
     const options = data === "values" ? <><option value={first}>First</option><option value={second}>Second</option></>
       : data === "text" ? <><option>{first}</option><option>{second}</option></>
       : data === "nested" ? <><option><span key={first}>{first}</span></option><option><span key={second}>{second}</span></option></>
+      : data === "empty-value" ? <option value={swap?"":"x"}>First</option>
+      : data === "empty-insert" ? <><option key="other">x</option>{swap && <option key="match" value="">Match</option>}</>
+      : data === "uncontrolled" ? <><option value={swap?"":"x"}>First</option><option>y</option></>
       : swap ? <><option key="match">b</option><option key="other">c</option></> : <option key="other">c</option>;
-    return <section><select aria-label="Controlled option" value="b">{options}</select>
+    const value = data === "uncontrolled" ? undefined : data === "empty-value" || data === "empty-insert" ? "" : "b";
+    return <section><select aria-label="Option under edit" value={value}>{options}</select>
       <select aria-label="Peer option" value="peer"><option>peer</option></select>
       <button onClick={change}>Change options</button></section>;
   }`);
   measurements.select = [];
-  for (const kind of ["values", "text", "nested", "insert"]) {
+  for (const [kind, initial, options, selectedIndex] of [
+    ["values", { value: "b", index: 1 }, ["b", "a"], 0],
+    ["text", { value: "b", index: 1 }, ["b", "a"], 0],
+    ["nested", { value: "b", index: 1 }, ["b", "a"], 0],
+    ["insert", { value: "", index: -1 }, ["b", "c"], 0],
+    ["empty-value", { value: "", index: -1 }, [""], 0],
+    ["empty-insert", { value: "", index: -1 }, ["x", ""], 1],
+    ["uncontrolled", { value: "x", index: 0 }, ["", "y"], 1],
+  ]) {
     const name = `select-${kind}`;
     await mount(name, kind, selectCase);
     await state(name, "ready");
     const root = page.locator(`#${name}`);
-    const select = root.getByLabel("Controlled option");
-    assert.equal(await select.inputValue(), kind === "insert" ? "" : "b");
+    const select = root.getByLabel("Option under edit");
+    const selection = () => select.evaluate(element => ({ value: element.value, index: element.selectedIndex }));
+    assert.deepEqual(await selection(), initial);
+    if (kind === "uncontrolled") {
+      await select.selectOption("y");
+      assert.deepEqual(await selection(), { value: "y", index: 1 });
+    }
     const peer = root.getByLabel("Peer option");
     await peer.evaluate(element => {
       const { get, set } = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
       element.valueReads = 0;
       Object.defineProperty(element, "value", { get() { this.valueReads++; return get.call(this); }, set });
     });
-    await root.getByRole("button", { name: "Change options" }).click();
+    const changeOptions = root.getByRole("button", { name: "Change options" });
+    await changeOptions.click();
     await page.waitForFunction(id => mounts[id].samples.length === 2, name);
     const result = await select.evaluate(element => ({ options: Array.from(element.options, option => option.value),
       value: element.value, selectedIndex: element.selectedIndex }));
-    assert.deepEqual(result.options, ["b", kind === "insert" ? "c" : "a"]);
-    const peerReads = await peer.evaluate(element => element.valueReads);
+    assert.deepEqual(result.options, options);
     const turn = await page.evaluate(id => mounts[id].samples[1], name);
-    measurements.select.push({ kind, ...result, peerReads, turn });
+    let withoutMatch;
+    if (kind === "empty-value" || kind === "empty-insert") {
+      await changeOptions.click();
+      await page.waitForFunction(id => mounts[id].samples.length === 3, name);
+      withoutMatch = await selection();
+      assert.deepEqual(withoutMatch, initial);
+    }
+    const peerReads = await peer.evaluate(element => element.valueReads);
+    measurements.select.push({ kind, ...result, expected: { value: options[selectedIndex], selectedIndex }, withoutMatch, peerReads, turn });
     await page.evaluate(id => { mounts[id].handle.dispose(); document.getElementById(id).remove(); }, name);
   }
-  assert.deepEqual(measurements.select.filter(({ value, selectedIndex, peerReads }) =>
-    value !== "b" || selectedIndex !== 0 || peerReads !== 0), []);
+  assert.deepEqual(measurements.select.filter(({ value, selectedIndex, expected, peerReads }) =>
+    value !== expected.value || selectedIndex !== expected.selectedIndex || peerReads !== 0), []);
 
   step = "transformed SVG hover, click, drag, pan, zoom and cancel";
   await mount("graph");
