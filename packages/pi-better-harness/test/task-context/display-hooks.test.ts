@@ -220,9 +220,9 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   assert.match(screen(), /Resumed session/);
   assert.doesNotMatch(screen(), /Verify receipt|goal complete/);
   await goalCommand("Start resumed work");
-  assert.match(screen(), /goal active\s+0:00/);
+  assert.match(screen(), /goal  ● Active.*Ask me.*Pause.*0:00/);
   await goalCommand("clear");
-  assert.doesNotMatch(screen(), /goal active/);
+  assert.doesNotMatch(screen(), /goal  ● Active/);
   await replacementHooks.get("session_shutdown")({ reason: "reload" }, f.ctx);
   replacementHooks.delete("session_shutdown");
   await f.hooks.get("session_shutdown")({ reason: "reload" }, f.ctx);

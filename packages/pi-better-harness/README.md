@@ -63,11 +63,13 @@ configured OpenAI provider for paired first-action probes with inert tools.
 <a id="outcome--todo"></a>
 ## Goal & Todo
 
-The Goal records what the user wants to achieve. Its Todo lists the steps. The
-panel shows checklist progress on the left and Goal status on the right. A
-saved Goal has a **Goal** button, even without a checklist. Click it, press
-**Alt+G**, or enter `/goal resume` to start the saved work. The Goal keeps any
-existing checklist. Use `/goal pause` to interrupt foreground work and hold continuation.
+The Goal records what the user wants to achieve. The Goal bar shows its status,
+decision mode, next action and active time. The Todo below it lists the steps.
+Click **Start Goal** or enter `/goal resume` to start a saved Goal, even without
+a checklist or acceptance criteria. If you have only an unfinished Todo,
+**Start Goal** in the Todo header turns it into a Goal and keeps your progress.
+Use **Pause** or `/goal pause` to interrupt foreground work and hold continuation.
+**Resume** keeps the same Goal and checklist. Already delegated work runs independently.
 
 `/harness-settings` has one Goal setting, **Auto-start Goals** (default **Off**).
 Turn it on to start a newly saved Goal with acceptance criteria, restart explicitly
@@ -75,8 +77,10 @@ reopened work, or bind a Goal when invoking `/skill:rush-issues` or
 `/skill:resolve-issues`. Changing the switch takes effect on the next such action.
 With it off, use `/goal resume` to start saved work manually.
 
-The panel shows `goal saved` before execution starts and `goal active` with a
-clock while it runs. Use `/harness-settings todo` to reveal the panel and `/harness-settings todo expand` to see
+The panel shows **Ready** before execution starts and **Active** with a
+clock while it runs. Open **···** or `/harness-settings todo controls` for details,
+decision history and other actions. Completing or cancelling a Goal requires confirmation.
+Use `/harness-settings todo` to reveal the panel and `/harness-settings todo expand` to see
 all steps. `get_todo` returns the full Goal and Todo, including acceptance criteria
 and boundaries. Completing a step updates checklist progress. The Goal stays
 open until its completion is recorded.
@@ -595,9 +599,13 @@ pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 
 ### Autopilot
 
-Autopilot starts **Off**. In fullscreen Pi, click **✈ Autopilot ○ Off** on the input border to turn it **On** for the current session. Click **✈ Autopilot ● On** to turn it off. The switch leaves your draft and other sessions alone. From the keyboard, open `/harness-settings` and choose **Autopilot → Current session**. Older Shadow settings count as Off, even if a wider scope is On.
+In fullscreen Pi, click **Ask me** or **Autopilot** in the Goal bar to choose who answers questions for this Goal. Choose before starting or change it while working or paused. The choice stays on this session branch through reloads. Use `/harness-settings` → **Autopilot** for session, workspace and global defaults. **Ask me** is the initial default. Older Shadow settings also resolve to **Ask me**.
+
+Both modes let Goal continue automatically when work is ready. **Ask me** leaves questions to you. **Autopilot** can answer routine questions, but approvals always stay with you. Click the decision count to inspect answers. For manual continuation, use `/goal settings auto-continue off`. When a standalone Goal is idle, **Continue** requests one more turn. Use `/goal settings auto-continue on` to restore automatic continuation.
 
 When Autopilot is On, User Proxy answers ordinary implementation questions within your existing instructions. It cannot grant permission. You can answer in the original dialog until it accepts a response. The question tool shows **Autopilot** when it answered for you. Expand the tool to see the question, recommendation, choice and reason.
+
+A choice on the Goal bar takes priority over the session, workspace and all-session defaults. If another session changes a shared default, the bar refreshes when work starts or a question is checked. If Harness first sees a new opt-in as a question opens, you answer that question. Turning off inherited Autopilot also stops an unsent answer.
 
 The session selection overrides **This workspace**, which overrides **All sessions** in the same Pi agent directory. Choose **Inherit** to clear a narrower override. Use **Decision preferences** to tell User Proxy how to weigh trade-offs. Edit `role.user-proxy` in the Agent Catalog for model, effort and instructions. This role cannot launch as a worker.
 

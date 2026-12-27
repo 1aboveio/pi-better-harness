@@ -205,7 +205,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     await flush();
     await waitForCount(2);
     const screen = render();
-    for (const label of [/todo.*0\/1 complete/, /goal active/, /Worker/, /Build/]) assert.match(screen, label);
+    for (const label of [/todo.*0\/1 complete/, /goal  ● Active.*Ask me.*Pause/, /Worker/, /Build/]) assert.match(screen, label);
     const workerLine = () => render().split("\n").find(line => line.includes("Worker"));
     const assertWorkerModel = line => {
         assert.equal(line.match(/gpt-6\.2-sol/g)?.length, 1, line);

@@ -215,7 +215,6 @@ type NavigatorState = {
   mainListWidgetInstalled?: boolean;
   mainListRequestRender?: () => void;
   toolStyle?: EditorToggle;
-  autopilot?: EditorToggle;
   editorRequestRender?: () => void;
   resetEditorPointer?: () => void;
   mainListSelectedId?: string;
@@ -655,30 +654,22 @@ type EditorToggle = {
   select(enabled: boolean): void;
 };
 
-function registerEditorToggle(ctx: ExtensionContext, key: "toolStyle" | "autopilot", toggle: Omit<EditorToggle, "ui">) {
+export function registerNavigatorToolStyle(ctx: ExtensionContext, style: Omit<EditorToggle, "ui">) {
   const s = state();
-  const control = { ...toggle, ui: ctx.ui };
+  const control = { ...style, ui: ctx.ui };
   const refresh = () => {
     if (s.uiCtx?.ui === ctx.ui) s.editorRequestRender?.();
   };
-  s[key] = control;
+  s.toolStyle = control;
   refresh();
   return {
-    refresh() { if (s[key] === control) refresh(); },
+    refresh() { if (s.toolStyle === control) refresh(); },
     dispose() {
-      if (s[key] !== control) return;
-      s[key] = undefined;
+      if (s.toolStyle !== control) return;
+      s.toolStyle = undefined;
       refresh();
     },
   };
-}
-
-export function registerNavigatorToolStyle(ctx: ExtensionContext, style: Omit<EditorToggle, "ui">) {
-  return registerEditorToggle(ctx, "toolStyle", style);
-}
-
-export function registerNavigatorAutopilot(ctx: ExtensionContext, toggle: Omit<EditorToggle, "ui">) {
-  return registerEditorToggle(ctx, "autopilot", toggle);
 }
 
 export function ensureBackgroundWorkNavigator(ctx: ExtensionContext, deps: HostDeps, owner?: symbol): void {
@@ -886,7 +877,6 @@ const VIEW_TARGET = "navigator-layout";
 const VIEW_ICON = "≡ ";
 const SWITCH_GAP = "  ";
 const STYLE_TARGET = "navigator-tool-style";
-const AUTOPILOT_TARGET = "navigator-autopilot";
 
 function switchNavigatorView(): boolean {
   try {
@@ -1468,18 +1458,17 @@ function editorSwitches(tui: NavigatorPointerHost = {}) {
   const targets = new Map<string, { start: number; end: number }>();
   let paintedWidth = 0;
   let last: { top: string; line: string; theme: unknown; colors: unknown; hover?: string;
-    style?: EditorToggle; pilot?: EditorToggle; tree: boolean; compact?: boolean; on?: boolean } | undefined;
+    style?: EditorToggle; tree: boolean; compact?: boolean } | undefined;
   const pointer = createPointerNavigation(tui, event => {
     if (event.y !== 0 || event.width !== paintedWidth) return;
     for (const [id, range] of targets) if (event.x >= range.start && event.x < range.end) return id;
   }, id => {
     if (id === VIEW_TARGET) return switchNavigatorView();
-    const control = id === STYLE_TARGET ? last?.style : last?.pilot;
-    const current = id === STYLE_TARGET ? s.toolStyle : s.autopilot;
-    if (!control || control !== current || control.ui !== s.uiCtx?.ui) return false;
-    const before = id === STYLE_TARGET ? last?.compact : last?.on;
-    if (before !== control.enabled()) return false;
-    control.select(!before);
+    const control = last?.style;
+    if (!control || control !== s.toolStyle || control.ui !== s.uiCtx?.ui) return false;
+    const compact = last?.compact;
+    if (compact !== control.enabled()) return false;
+    control.select(!compact);
     return true;
   });
   function reset() {
@@ -1493,17 +1482,14 @@ function editorSwitches(tui: NavigatorPointerHost = {}) {
 
   function border(top: string, width: number, ui: ExtensionContext["ui"]) {
     const style = s.toolStyle?.ui === ui ? s.toolStyle : undefined;
-    const pilot = s.autopilot?.ui === ui ? s.autopilot : undefined;
     const compact = style?.enabled();
-    const on = pilot?.enabled();
     const tree = getNavigatorView() === "tree";
     const theme = ui.theme;
     const colors = theme?.colors;
     if (last && paintedWidth === width && last.top === top && last.theme === theme && last.colors === colors &&
-        last.style === style && last.pilot === pilot && last.compact === compact && last.on === on &&
-        last.tree === tree && last.hover === pointer.hovered) return last.line;
+        last.style === style && last.compact === compact && last.tree === tree && last.hover === pointer.hovered) return last.line;
 
-    if (paintedWidth !== width || last?.pilot !== pilot || last?.style !== style) reset();
+    if (paintedWidth !== width || last?.style !== style) reset();
     paintedWidth = width;
     targets.clear();
     // Replace only trailing strokes, never Pi's spinner, scroll count or draft.
@@ -1513,32 +1499,31 @@ function editorSwitches(tui: NavigatorPointerHost = {}) {
     const fg = themeFgFromTheme(theme);
     const items = [{ id: VIEW_TARGET, icon: VIEW_ICON, name: "View ", value: tree ? "Tree" : "Flat" }];
     if (style) items.push({ id: STYLE_TARGET, icon: "⚒ ", name: "Tools ", value: (compact ? "Compact" : "Full").padEnd(7) });
-    if (pilot) items.push({ id: AUTOPILOT_TARGET, icon: "✈ ", name: "Autopilot ", value: (on ? "● On" : "○ Off").padEnd(5) });
     // Keep each target stable across clicks. Drop redundant labels first on narrow terminals.
     const size = () => items.reduce((n, item) =>
       n + piVisibleWidth(item.icon + item.name + item.value) + SWITCH_GAP.length, -SWITCH_GAP.length);
-    if (size() > room) for (const item of items) if (item.id !== AUTOPILOT_TARGET) item.name = "";
+    if (size() > room) for (const item of items) item.name = "";
     while (items.length && size() > room) items.shift();
     if (!items.length) { reset(); return top; }
 
     const start = width - size() - 2;
     let x = start;
     const labels = items.map(({ id, icon, name, value }) => {
-      const text = fg("dim", icon + name) + fg(id === AUTOPILOT_TARGET && !on ? "dim" : "accent", value);
+      const text = fg("dim", icon + name) + fg("accent", value);
       const length = piVisibleWidth(text);
       targets.set(id, { start: x, end: x + length });
       x += length + SWITCH_GAP.length;
       return pointer.hovered === id ? highlightPointerTarget(theme, text, length) : text;
     });
     const line = piTruncateToWidth(top, start - 1, "") + " " + labels.join(SWITCH_GAP) + " " + piTruncateToWidth(top, 1, "");
-    last = { top, line, theme, colors, hover: pointer.hovered, style, pilot, tree, compact, on };
+    last = { top, line, theme, colors, hover: pointer.hovered, style, tree, compact };
     return line;
   }
 
   return {
     handleMouse: pointer.handleMouse,
     render(lines: string[], width: number) {
-      if (!lines?.[0] || !s.uiCtx || (!s.toolStyle && !s.autopilot && !s.mainListRows?.length)) {
+      if (!lines?.[0] || !s.uiCtx || (!s.toolStyle && !s.mainListRows?.length)) {
         if (last) reset();
         return lines;
       }

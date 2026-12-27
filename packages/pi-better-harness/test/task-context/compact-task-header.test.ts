@@ -26,7 +26,7 @@ test("the task header groups its subtitle with progress and runtime without chan
 });
 
 test("the saved Goal button's click target fits the visible Goal label", () => {
-  for (const [width, label] of [[80, "[Goal · Alt+G]"], [8, "[Goal]"], [7, ""]] as const) {
+  for (const [width, label] of [[80, "[Start Goal]"], [9, "[Start]"], [8, ""]] as const) {
     let hit: number[] | undefined;
     const lines = renderCompactTaskHeader(undefined, width, theme, {
       subtitle: "Check access", runtime: { status: "saved" },

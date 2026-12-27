@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { getNavigatorView, setNavigatorView, loadNavigatorView, treeRows, mergeAgentAttempts, ensureBackgroundWorkNavigator,
-  disposeBackgroundWorkNavigator, registerBackgroundWorkProvider, registerNavigatorToolStyle, registerNavigatorAutopilot, type BackgroundWorkRow } from './index.ts';
+  disposeBackgroundWorkNavigator, registerBackgroundWorkProvider, registerNavigatorToolStyle, type BackgroundWorkRow } from './index.ts';
 const row = (providerId: string, id: string, extra: Partial<BackgroundWorkRow> = {}): BackgroundWorkRow => ({providerId,id,name:id,status:'running',statusTone:'running',kind:'task',elapsed:'2m',primary:'running',sortStartedAt:1,...extra});
 
 test('tree keeps agents as peers, attaches tasks once and retains children with absent agents', () => {
@@ -53,6 +54,7 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     assert.equal((render(100).join('\n').match(/developer/g) ?? []).length,1,'flatten merges attempts of one conversation');
     const input = editor({requestRender(){},terminal:{write:(data:string)=>writes.push(data)}},theme,{});
     const border = (width=100): string => input.render(width)[0];
+    const plainBorder = (width = 100) => stripVTControlCharacters(border(width));
     assert.doesNotMatch(render(100).join('\n'), /View Flat/, "layout control does not take a task row");
     const move = {type:'move', button:'none', x:border().indexOf("≡"), y:0, width:100};
     assert.ok(move.x > 0);
@@ -91,11 +93,8 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     let compact = true;
     const style = registerNavigatorToolStyle(ctx, { enabled: () => compact, select: value => { compact = value; } });
     try {
-      let on = false;
-      const pilot = registerNavigatorAutopilot(ctx, { enabled: () => on, select: value => { on = value; } });
-      t.after(() => pilot.dispose());
       const clickSwitch = (label: string, width = 100) => {
-        const x = border(width).indexOf(label);
+        const x = plainBorder(width).indexOf(label);
         assert.ok(x >= 0, label);
         const event = { button: 'left', x, y: 0, width };
         writes.length = 0;
@@ -106,32 +105,32 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
         assert.deepEqual(input.handleMouse({ ...event, type: 'click' }), { handled: true, render: true });
       };
       clickSwitch('≡');
-      assert.match(border(), /≡ View Tree  ⚒ Tools Compact  ✈ Autopilot ○ Off/);
+      assert.match(plainBorder(), /^─+ ≡ View Tree  ⚒ Tools Compact ─$/);
       clickSwitch('⚒');
-      assert.match(border(), /≡ View Tree  ⚒ Tools Full +✈ Autopilot ○ Off/);
-      clickSwitch('✈', 40);
-      assert.equal(on, true);
-      assert.match(border(40), /≡ Tree  ⚒ Full +✈ Autopilot ● On/);
-      assert.equal(compact, false);
+      assert.match(plainBorder(), /^─+ ≡ View Tree  ⚒ Tools Full {4}─$/);
+      assert.match(plainBorder(24), /^─+ ≡ Tree  ⚒ Full {4}─$/);
+      clickSwitch('⚒', 24);
+      assert.match(plainBorder(24), /^─+ ≡ Tree  ⚒ Compact ─$/);
       assert.equal(getNavigatorView(), "tree");
       for (const width of [1, 8, 16, 24, 32, 40, 48, 80, 120]) {
         const lines = input.render(width);
         assert.equal(visibleWidth(lines[0]), width);
         assert.deepEqual(lines.slice(1), ["draft", '─'.repeat(width)]);
       }
-      assert.match(border(24), /✈ Autopilot ● On/);
+      assert.match(plainBorder(16), /^─+ ⚒ Compact ─$/);
+      assert.equal(border(8), '─'.repeat(8));
       heading = 'draft ';
       assert.equal(border(80), heading + '─'.repeat(80 - heading.length), 'a custom editor line is not a border');
       heading = '── ↑ 4 more ';
       assert.ok(border(48).startsWith(heading), 'never overwrite the scroll indicator');
-      const event = { button: "left", x: border(80).indexOf("Autopilot"), y: 0, width: 80 };
+      const event = { button: "left", x: plainBorder(80).indexOf("Tools"), y: 0, width: 80 };
       input.handleMouse({ ...event, type: "press" });
       border(32);
       input.handleMouse({ ...event, type: "click" });
-      assert.equal(on, true, 'a resize invalidates the previous hit map');
-      pilot.dispose();
-      assert.doesNotMatch(border(), /Autopilot/);
+      assert.equal(compact, true, 'a resize invalidates the previous hit map');
     } finally { style.dispose(); }
+    heading = '';
+    assert.match(plainBorder(), /^─+ ≡ View Tree ─$/);
   } finally {disposeBackgroundWorkNavigator(ctx);offA();offB();process.env.PI_CODING_AGENT_DIR=prior; if(prior===undefined) delete process.env.PI_CODING_AGENT_DIR;rmSync(root,{recursive:true,force:true});}
 });
 

@@ -52,15 +52,22 @@ optional `doneWhen` criteria and `boundaries`. Supply `todo` to record the steps
 Use `newTask: true` when switching to unrelated work. The previous `outcome`
 field remains an alias for `goal`. Old sessions and settings work without migration.
 
-The panel shows the objective and task progress. `goal saved` means work is
-recorded and ready to start. `/goal resume` starts or resumes it, including
-an existing Todo that has never run as a Goal. `/goal pause` pauses the current
-Goal and keeps the checklist. `/harness-settings todo expand` and `/harness-settings todo collapse` control
+The panel shows the objective and task progress. **Ready** means work is
+recorded and ready to start. Click **Start Goal** to start a saved Goal or an
+unfinished Todo. `/goal resume` also starts saved work or resumes a paused Goal.
+**Pause** and **Resume** keep the checklist. `/harness-settings todo expand` and `/harness-settings todo collapse` control
 how many steps are visible. Use **Auto-start Goals** in `/harness-settings` to enable automatic execution. It defaults to Off.
 
-The compact widget has one Todo heading, a caret after Todo, and the completion
-count on the left. Matching Goal status and its existing active-time clock appear
-on the right. The Goal objective appears as a single muted, truncated subtitle. The
+The Goal bar shows status, decision mode and active time above the objective.
+**Ask me** leaves questions to you. **Autopilot** delegates routine answers for
+this Goal. Approvals stay with you. Both modes use the automatic continuation
+setting in `/goal settings`. Open **···** or `/harness-settings todo controls`
+to inspect the Goal or its decision history. For an idle, plain-text Goal you
+can edit the objective and set a token budget. The budget counts foreground
+model tokens reported at the end of each budgeted run, even if you pause the Goal
+mid-run. Conversations started while paused do not count. A run can exceed the
+budget. Further automatic continuation stops until you increase or
+remove the budget and resume. The Todo heading shows the completion count. The
 collapsed view shows up to five relevant rows; the expanded view shows all rows.
 Click to toggle. `/harness-settings todo` reveals the compact overview and
 returns it to automatic display; `/harness-settings todo expand`, `/harness-settings todo collapse`, `/harness-settings todo hide`,
