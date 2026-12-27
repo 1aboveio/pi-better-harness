@@ -16,6 +16,8 @@ export interface WorkflowOwner {
   path: string;
   role: "coordinator";
   planOwner: "workflow";
+  /** Direct invocations without an executing Goal have no stored command to compare. */
+  invocationArgs?: string;
 }
 
 interface SessionEntryLike {

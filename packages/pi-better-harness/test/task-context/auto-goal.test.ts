@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -8,12 +8,14 @@ import goalExtension from "../../../pi-better-goal/src/index.js";
 import { reconstructGoalSnapshot, goalSetEntry, goalWithStatus } from "../../../pi-better-goal/src/goal-state.js";
 import { GOAL_PANEL_START_EVENT, OUTCOME_ACCEPTED_EVENT } from "../../../pi-better-goal/src/task-context.js";
 import { EXTENSION_NAME } from "../../../pi-better-goal/src/types.js";
-import { currentWorkflowOwner, workflowEntry, WORKFLOW_ENTRY_TYPE } from "../../../pi-better-goal/src/workflow.js";
+import { currentWorkflowOwner, workflowEntry, workflowOwnerFromSkill, WORKFLOW_ENTRY_TYPE } from "../../../pi-better-goal/src/workflow.js";
 import { boundPlanPath } from "../../../pi-better-goal/src/workflow-gates.js";
 import { WORKFLOW_PLAN_ENTRY, workflowBinding } from "../../extensions/task-context/workflow-plan.js";
 import taskExtension from "../../extensions/task-context/index.js";
 import { createSettingsRegistry } from "../../extensions/settings/registry.js";
-import { OUTCOME_ENTRY, restoreOutcome } from "../../extensions/task-context/outcome-state.js";
+import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, type OutcomeInput } from "../../extensions/task-context/outcome-state.js";
+import { planClearEntry, planSetEntry, reconstructPlanState, replacePlan } from "../../extensions/task-context/plan-state.js";
+import { EXTENSION_NAME as TODO_ENTRY, type PlanStepInput } from "../../extensions/task-context/types.js";
 
 async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boolean; ledger?: boolean; harnessFirst?: boolean; restored?: boolean; workflow?: "available" | "missing" | "invalid" } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
@@ -94,6 +96,25 @@ async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boo
     goal: () => reconstructGoalSnapshot(entries),
     outcome: () => restoreOutcome(entries),
     update: (input: unknown) => tools.get("update_todo").execute("update", input, undefined, undefined, ctx),
+    async restoreLegacyTaskSwitch(next: OutcomeInput, todo?: PlanStepInput[]) {
+      const goalId = restoreOutcome(entries)?.goalId;
+      assert.ok(goalId);
+      const previous = reconstructPlanState(entries).plan;
+      const openSteps = previous?.steps.filter(step => step.status !== "completed").map(step => step.step) ?? [];
+      // Older update_todo wrote the replacement checklist before the new outcome.
+      if (todo) pi.appendEntry(TODO_ENTRY, planSetEntry(replacePlan(null, todo)));
+      else if (previous) pi.appendEntry(TODO_ENTRY, planClearEntry());
+      pi.appendEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, next), newTask: true,
+        detached: { goalId, openSteps, ledgerId: null } });
+      await emit("session_tree");
+    },
+    async restoreLegacyWorkflowInvocation() {
+      const owner = workflowOwnerFromSkill("rush-issues", skillPath);
+      assert.ok(owner);
+      // Older direct skill invocations could record a new owner while leaving the Goal in place.
+      pi.appendEntry(WORKFLOW_ENTRY_TYPE, workflowEntry(owner));
+      await emit("session_tree");
+    },
     getGoal: async () => (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details,
     getTodo: async () => (await tools.get("get_todo").execute("get", {}, undefined, undefined, ctx)).details,
     releaseWorkflow: async () => (await tools.get("release_workflow").execute("release", {}, undefined, undefined, ctx)).details,
@@ -145,10 +166,10 @@ for (const state of ["active", "paused", "handback"] as const) test(`/goal clear
   assert.equal(h.goal(), null);
 });
 
-test("/goal clear preserves a later invocation of the same workflow", async t => {
+test("/goal clear preserves a later legacy invocation of the same workflow", async t => {
   const h = await fixture(t, { workflow: "available" });
   await h.emit("input", { text: "/skill:rush-issues #1", source: "interactive" });
-  await h.emit("input", { text: "/skill:rush-issues #2", source: "interactive" });
+  await h.restoreLegacyWorkflowInvocation();
   await h.command("clear");
   assert.equal(h.goal(), null);
   assert.equal((await h.getGoal()).hasGoal, false);
@@ -364,7 +385,7 @@ test("manual controls never replace another unfinished Goal or restart a finishe
   const h = await fixture(t, { autoStart: false });
   await h.command("Ship checkout");
   const first = h.goal()!.goalId;
-  await h.update({ newTask: true, goal: { objective: "Publish a guide" } });
+  await h.restoreLegacyTaskSwitch({ objective: "Publish a guide" });
   const before = h.entries.length;
   for (const control of ["pause", "resume"]) await h.command(control);
   assert.equal(h.entries.length, before);
@@ -691,19 +712,66 @@ test("missing acceptance criteria, inactive outcomes and slash invocations do no
 });
 
 for (const status of ["active", "paused", "budgetLimited"] as const) {
-  test(`auto-start never replaces or resumes an existing ${status} Goal`, async t => {
-    const h = await fixture(t);
-    await h.update({ outcome: accepted });
+  test(`update_todo rejects a new task before changing an existing ${status} Goal's work`, async t => {
+    const h = await fixture(t, { ledger: true });
+    await h.update({ goal: accepted, todo: [{ id: "verify", step: "Verify checkout", status: "pending" }] });
+    const created = await h.update({ ledger: { action: "create", outcome: accepted.objective,
+      items: [{ id: "qa", title: "Verify checkout" }] } });
+    await h.update({ ledger: { action: "attach", ledgerId: created.details.ledger.id } });
     const original = h.goal()!;
-    if (status !== "active") h.entries.push({ type: "custom", customType: EXTENSION_NAME,
+    if (status === "paused") await h.command("pause");
+    if (status === "budgetLimited") h.entries.push({ type: "custom", customType: EXTENSION_NAME,
       data: goalSetEntry(goalWithStatus(original, status), "runtime") });
-    await h.update({ newTask: true, outcome: { ...accepted, objective: "Investigate another task" } });
+    const before = await h.getTodo();
+    const history = structuredClone(h.entries);
+    const messages = h.messages.length;
+    const next = { ...accepted, objective: "Investigate another task" };
+    for (const fields of [{ goal: next }, { outcome: next, todo: [] }, { goal: accepted }]) {
+      await assert.rejects(h.update({ newTask: true, ...fields }), /\/goal <objective>.*\/goal clear/);
+      assert.deepEqual(h.entries, history);
+      assert.deepEqual(await h.getTodo(), before);
+    }
     assert.equal(h.goal()?.goalId, original.goalId);
     assert.equal(h.goal()?.status, status);
-    assert.equal(h.outcome()?.goalId, undefined, "new task memory is not rebound to an unrelated Goal");
-    assert.deepEqual(h.messages, []);
+    assert.equal(h.outcome()?.goalId, original.goalId);
+    assert.equal(h.messages.length, messages);
   });
 }
+
+test("update_todo rejects a new task before writing a Goal's workflow transition", async t => {
+  const h = await fixture(t, { workflow: "available" });
+  await h.emit("input", { text: "/skill:rush-issues #1", source: "interactive" });
+  assert.equal(h.goal()?.status, "active");
+  const runDir = join(h.ctx.cwd, ".resolve-issues/rush/run-1");
+  const path = join(runDir, "task-plan.json");
+  mkdirSync(runDir, { recursive: true });
+  const plan = JSON.stringify({ runId: "run-1", planRevision: 1,
+    units: [{ id: "1", title: "Verify checkout", stage: "implement", status: "in-flight" }] });
+  writeFileSync(path, plan);
+  await h.update({ workflow: { path, revision: 1 } });
+  const history = structuredClone(h.entries);
+  const before = await h.getTodo();
+  await assert.rejects(h.update({ newTask: true, goal: { objective: "Investigate refunds" }, workflow: {
+    event: "unit-progress", revision: 1, changes: [{ id: "1", set: { note: "Refunds verified" } }],
+  } }), /\/goal <objective>.*\/goal clear/);
+  assert.deepEqual(h.entries, history);
+  assert.deepEqual(await h.getTodo(), before);
+  assert.equal(readFileSync(path, "utf8"), plan);
+  assert.equal(existsSync(join(runDir, "profiling", "run.jsonl")), false);
+});
+
+test("update_todo can start a new task after explicit /goal clear", async t => {
+  const h = await fixture(t, { autoStart: false });
+  await h.command("Ship checkout");
+  await h.update({ todo: [{ step: "Verify checkout", status: "pending" }] });
+  await h.command("clear");
+  await h.update({ newTask: true, goal: { objective: "Investigate refunds" },
+    todo: [{ step: "Verify refunds", status: "pending" }] });
+  assert.equal(h.goal(), null);
+  const current = await h.getTodo();
+  assert.equal(current.goal.objective, "Investigate refunds");
+  assert.deepEqual(current.plan.steps.map((step: { step: string }) => step.step), ["Verify refunds"]);
+});
 
 test("a new task may start after completion, but clearing a bound Goal does not rearm that outcome", async t => {
   const h = await fixture(t);
@@ -730,7 +798,7 @@ test("session restore, branch navigation and foreign session notifications do no
   assert.equal(h.outcome()?.goalId, h.goal()?.goalId);
 });
 
-test("a separate coordinator cannot bypass a plain Goal's unfinished Todo or be released by it", async t => {
+test("a legacy separate coordinator cannot bypass a plain Goal's unfinished Todo or be released by it", async t => {
   for (const status of ["pending", "completed"]) {
     await t.test(status, async t => {
       const h = await fixture(t, { workflow: "available" });
@@ -738,7 +806,7 @@ test("a separate coordinator cannot bypass a plain Goal's unfinished Todo or be 
       await h.emit("session_tree");
       await h.update({ goal: accepted, todo: [{ step: "Check receipts", status }] });
       assert.equal(h.goal()?.command, undefined);
-      await h.emit("input", { source: "interactive", text: "/skill:rush-issues #42" });
+      await h.restoreLegacyWorkflowInvocation();
       assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
       const result = await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Checkout test passed" }]);
       assert.equal(result.details.ok, status === "completed");
@@ -874,6 +942,34 @@ test("Goal completion checks the associated work ledger in a headless session", 
   assert.equal((await h.complete(evidence)).details.ok, true);
 });
 
+test("switching Goals detaches a dynamic run and ledger only after consent, including on reload", async t => {
+  const h = await fixture(t, { ledger: true });
+  await h.update({ goal: accepted });
+  const created = await h.update({ ledger: { action: "create", goal: accepted.objective,
+    items: [{ id: "check", title: "Check checkout" }] } });
+  const ledgerId = created.details.ledger.id;
+  await h.update({ ledger: { action: "attach", ledgerId } });
+  await h.startWorkflow();
+  const run = await h.workflow({ action: "define", definition: { objective: accepted.objective,
+    criteria: accepted.doneWhen, steps: [{ id: "verify", title: "Verify checkout", output: "Receipt" }] } });
+  h.setIdle(true);
+  await h.emit("agent_settled");
+  h.ctx.hasUI = true;
+  h.ctx.ui.confirm = async () => false;
+  await h.command("Prepare a release");
+  const kept = await h.getTodo();
+  assert.equal(kept.plan.id, run.id);
+  assert.equal(kept.ledgerId, ledgerId);
+  h.ctx.ui.confirm = async () => true;
+  await h.command("Prepare a release");
+  await h.emit("session_tree");
+  const replaced = await h.getTodo();
+  assert.equal(replaced.goal.objective, "Prepare a release");
+  assert.equal(replaced.goal.goalId, h.goal()?.goalId);
+  assert.equal(replaced.ledgerId, null);
+  assert.equal(replaced.hasPlan, false);
+});
+
 test("agent completion consults bound dynamic work and reuses the recorded objective evidence", async t => {
   const h = await fixture(t);
   await h.update({ outcome: accepted });
@@ -894,9 +990,9 @@ test("a rejected detached completion cannot loop through changing reports and in
   const h = await fixture(t);
   await h.update({ outcome: accepted, todo: [{ id: "verify-checkout", step: "Verify checkout", status: "blocked" }] });
   const goalId = h.goal()!.goalId;
-  await h.update({ newTask: true, outcome: { objective: "Refunds" }, todo: [
+  await h.restoreLegacyTaskSwitch({ objective: "Refunds" }, [
     { id: "verify-refunds", step: "Verify refunds", status: "pending" },
-  ] });
+  ]);
   const savedPlan = (await h.getTodo()).plan;
   const evidence = [{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }];
   const turn = async (attempt: number) => {
@@ -948,7 +1044,7 @@ test("partial detached progress restarts the retry allowance until the last step
     { step: "Verify checkout", status: "pending" }, { step: "Save receipt", status: "pending" },
   ] });
   const goalId = h.goal()!.goalId;
-  await h.update({ newTask: true, outcome: { objective: "Refunds" } });
+  await h.restoreLegacyTaskSwitch({ objective: "Refunds" });
   for (let attempt = 0; attempt < 6; attempt++) {
     await h.emit("agent_start");
     if (attempt === 0) await h.complete([{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }]);
@@ -975,7 +1071,7 @@ for (const reset of ["partial step", "input", "background drain", "resume"] as c
       { id: "save-receipt", step: "Save receipt", status: "pending", dependsOn: ["verify-checkout"] },
     ] });
     const goalId = h.goal()!.goalId;
-    await h.update({ newTask: true, goal: { objective: "Refunds" } });
+    await h.restoreLegacyTaskSwitch({ objective: "Refunds" });
     await h.emit("agent_start");
     const evidence = [{ criterion: accepted.doneWhen[0]!, result: "Receipt 7" }];
     const rejection = await h.complete(evidence);
@@ -1031,7 +1127,7 @@ for (const state of ["paused", "held"] as const) {
     await h.update({ goal: accepted, todo: [{ step: "Verify checkout", status: "pending" }] });
     const goalId = h.goal()!.goalId;
     if (state === "paused") await h.command("pause");
-    await h.update({ newTask: true, goal: { objective: "Refunds" }, todo: [{ step: "Verify refunds", status: "pending" }] });
+    await h.restoreLegacyTaskSwitch({ objective: "Refunds" }, [{ step: "Verify refunds", status: "pending" }]);
     if (state === "held") {
       for (let i = 0; i <= 10; i++) {
         await h.emit("agent_start");
@@ -1062,9 +1158,7 @@ test("evidence cannot complete a detached Goal with a required Todo", async t =>
   const h = await fixture(t);
   await h.update({ outcome: accepted });
   await h.update({ todo: [{ step: "Verify checkout", status: "pending" }] });
-  await h.update({ newTask: true, outcome: { objective: "Refunds" },
-    todo: [{ step: "Verify refunds", status: "pending" }] });
-  await h.emit("session_tree");
+  await h.restoreLegacyTaskSwitch({ objective: "Refunds" }, [{ step: "Verify refunds", status: "pending" }]);
   const result = await h.complete(accepted.doneWhen.map(criterion => ({ criterion, result: "Test passed" })));
   assert.equal(result.details.ok, false);
   assert.deepEqual(result.details.missing, []);
@@ -1079,14 +1173,13 @@ test("evidence cannot complete a detached Goal with a required Todo", async t =>
   assert.equal(h.outcome()?.objective, "Refunds");
 });
 
-test("switching tasks keeps the original Goal's latest acceptance criteria on the branch", async t => {
+test("a legacy task switch keeps the original Goal's latest acceptance criteria on the branch", async t => {
   const h = await fixture(t);
   await h.update({ outcome: accepted });
   const doneWhen = ["Checkout succeeds", "Receipt arrives"];
   await h.update({ outcome: { ...accepted, doneWhen } });
-  await h.update({ newTask: true, outcome: { objective: "Document refunds", doneWhen: ["Guide published"] },
-    todo: [{ step: "Publish guide", status: "pending" }] });
-  await h.emit("session_tree");
+  await h.restoreLegacyTaskSwitch({ objective: "Document refunds", doneWhen: ["Guide published"] },
+    [{ step: "Publish guide", status: "pending" }]);
   assert.deepEqual((await h.complete()).details.missing, doneWhen);
   assert.deepEqual((await h.complete([{ criterion: "Guide published", result: "Published the guide" }])).details.missing, doneWhen);
   assert.equal(h.goal()?.status, "active");
