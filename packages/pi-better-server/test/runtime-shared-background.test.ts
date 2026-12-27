@@ -29,6 +29,39 @@ test("shared ownership distinguishes a replaced PID from a live or ambiguous ide
   assert.equal(executionOwnerAbsent(undefined), false);
 });
 
+test("shared Embedded requires exact Supervisor opt-in even with saved enabled settings", {
+  skip: !["darwin", "linux"].includes(process.platform), timeout: 10_000,
+}, async () => {
+  const agent = realpathSync(mkdtempSync(join(tmpdir(), "pi-embedded-supervisor-off-")));
+  const env = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_SUBAGENT_DURABLE_DIR: process.env.PI_SUBAGENT_DURABLE_DIR,
+    PI_BETTER_HARNESS_ENABLE_SUPERVISOR: process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR };
+  process.env.PI_CODING_AGENT_DIR = agent;
+  delete process.env.PI_SUBAGENT_DURABLE_DIR;
+  let host: Awaited<ReturnType<typeof startSharedEmbeddedBackground>> | undefined;
+  try {
+    writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: {
+      enabled: true, scenarios: ["stall-diagnosis"], revision: "saved",
+    } } }));
+    for (const flag of [undefined, "true"]) {
+      if (flag === undefined) delete process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+      else process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = flag;
+      host = await startSharedEmbeddedBackground(agent, { sharedSubagents: true, ordinarySubagents: true });
+      const { capabilities } = await host.client.ready;
+      assert.equal(host.supervisorAvailable, false);
+      assert.ok(capabilities.includes("runtime-shared-subagent-v1"));
+      assert.ok(!capabilities.includes("runtime-supervisor-review-recipient-v1"));
+      await assert.rejects(host.client.request("runtime_supervisor_recipient", { action: "attach", events: true }), /Supervisor is disabled/);
+      await assert.rejects(host.client.request("console_supervisor_reviews", { payload: { op: "pending" } }), /Supervisor is disabled/);
+      await host.stop();
+      host = undefined;
+    }
+  } finally {
+    await host?.stop();
+    for (const [name, value] of Object.entries(env)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    rmSync(agent, { recursive: true, force: true });
+  }
+});
+
 test("a second Embedded host starts while an initialized coordinator has a live writer", {
   skip: !["darwin", "linux"].includes(process.platform), timeout: 5000,
 }, async t => {
@@ -359,7 +392,7 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
             SHARED_BACKGROUND_FIXTURE: directory, SHARED_BACKGROUND_PARTICIPANT: name,
             ...(waitForStartup && name === "second" ? { SHARED_BACKGROUND_WAIT_FOR_START: "1" } : {}),
             ...(fault === "accepted" && name === "second" ? { SHARED_BACKGROUND_VERIFY_RETIREMENT: "1" } : {}),
-            ...(!fault ? { SHARED_BACKGROUND_CALLBACKS: "1" } : {}),
+            ...(!fault ? { SHARED_BACKGROUND_CALLBACKS: "1", PI_BETTER_HARNESS_ENABLE_SUPERVISOR: "1" } : {}),
             ...(fault ? { SHARED_BACKGROUND_RACE: `race-${name}` } : {}),
             ...(fault && name === "first" ? { SHARED_BACKGROUND_FAULT: fault } : {}),
             ...(fault === "after-stop-file" && name === "second" ? { SHARED_BACKGROUND_RECOVER_STOP: "1" } : {}),

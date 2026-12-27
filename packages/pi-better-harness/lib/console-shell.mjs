@@ -1,12 +1,14 @@
 import { mountLocalSessions } from "/local-session-ui.mjs";
 import { initializeTheme } from "/session-theme.mjs";
 
+export const liveSupervisor = document.querySelector('meta[name="live-supervisor"]')?.content === "1";
+
 const sections = [
   ["server", "Server", "server"], ["sessions", "Sessions", "panels-top-left"],
-  ["supervisor/pending", "Supervisor Pending", "bell"],
-  ["supervisor/events", "Supervisor Events", "list"],
+  ["supervisor/pending", "Supervisor Pending", "bell", true],
+  ["supervisor/events", "Supervisor Events", "list", true],
   ["supervisor/profiles", "Supervisor Profiles", "sliders-horizontal"],
-  ["supervisor/settings", "Supervisor Settings", "sliders-horizontal"],
+  ["supervisor/settings", "Supervisor Settings", "sliders-horizontal", true],
   ["prompts/edit", "Prompts", "sliders-horizontal"], ["catalog", "Agent Catalog", "layout-grid"],
   ["experiments", "Experiments", "flask-conical"],
   ["mcp", "MCP", "network"], ["skills", "Skills", "list"], ["tools", "Tools", "square-terminal"],
@@ -32,7 +34,8 @@ export function mountShell(sessionList, observeSession) {
   pending.className = "count supervisor-count";
   pending.setAttribute("aria-hidden", "true");
   pending.hidden = true;
-  for (const [path, label, glyph] of sections) {
+  for (const [path, label, glyph, requiresLiveSupervisor] of sections) {
+    if (requiresLiveSupervisor && !liveSupervisor) continue;
     const a = document.createElement("a");
     a.href = "/" + path;
     a.append(icon(glyph), label);

@@ -15,6 +15,8 @@ import { EXTENSION_NAME } from "../extensions/task-context/types.ts";
 import { runDir } from "../../pi-better-subagents/registry.ts";
 import { OPERATIONS_CONVERSATION_ID_ENV, OPERATIONS_RUN_ID_ENV } from "../../pi-better-subagents/operation-bridge-types.ts";
 
+process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = "1";
+
 function fixture(t, scenario, client = {}, render = JSON.stringify, modelDelay = 20, persist = false) {
   const dir = mkdtempSync(join(tmpdir(), "pi-supervisor-extension-"));
   const prev = process.env.PI_CODING_AGENT_DIR;

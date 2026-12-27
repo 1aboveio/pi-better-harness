@@ -192,6 +192,25 @@ describe('managed native UI boundary', () => {
       expect(fixture.request).not.toHaveBeenCalled();
       frontend.host.close();
     });
+    it('recovers ordinary callbacks while ignoring Supervisor suggestions from an opted-in daemon', async () => {
+        vi.stubEnv('PI_BETTER_HARNESS_ENABLE_SUPERVISOR', undefined);
+        const ctx = context([{ id: 'owner' }]);
+        const { host } = createManagedBackgroundFrontend({ registerTool() {} } as any);
+        const origin = { cwd: ctx.cwd, sessionId: 'native' };
+        const notification = { taskId: 'task', branchId: 'owner', origin, status: 'succeeded', event: {} };
+        const suggestion = { token: 'old', receiptId: 'suggestion', notification: {
+            ...notification, urgent: true, event: { customType: 'background-ci-observation-recovery' },
+        } };
+        fixture.request.mockResolvedValueOnce({ tasks: [], deliveries: [], recoveryPending: true })
+            .mockResolvedValue({ tasks: [], deliveries: [suggestion, { token: 'new', receiptId: 'completion', notification }] });
+        try {
+            host.start(ctx, false);
+            await host.reconcileNow();
+            expect(fixture.enqueue.mock.calls.map(([event]) => event.receiptId)).toEqual(['completion']);
+            expect(fixture.urgent).not.toHaveBeenCalled();
+            expect(fixture.request).toHaveBeenCalledTimes(2);
+        } finally { host.close(); vi.unstubAllEnvs(); }
+    });
     it.each(['managed', 'embedded', 'direct'])('%s only confirms saved completion events from the owning branch', async backend => {
         const dir = mkdtempSync(join(tmpdir(), 'callback-proof-'));
         const file = join(dir, 'session.jsonl');

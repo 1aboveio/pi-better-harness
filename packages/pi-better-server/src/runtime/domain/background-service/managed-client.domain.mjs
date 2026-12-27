@@ -10,7 +10,7 @@ import { readAdmissionStartToken, readProcessStartTokenFresh } from "./process-i
 import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from "./sandbox.domain.mjs";
 import { backgroundListNeedsHistory, backgroundObservation, subscribeBackgroundObservation } from "./work-observation.domain.mjs";
 import { supervisorConsultTool, supervisorOutcome } from "./ci-observation.domain.mjs";
-import { isHostedRuntime, observedProfile, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
+import { isHostedRuntime, observedProfile, supervisorFeatureEnabled, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.domain.mjs";
 import { readManagedTaskOwner } from "./managed-task-owner.domain.mjs";
 import { isDefaultBackgroundList } from "./list-schema.domain.mjs";
@@ -103,7 +103,8 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
         const policy = currentForegroundSandboxPolicy(pi);
         const version = hello.capabilities?.includes("runtime-background-admission-v2") ? 2 : 1;
         const start = version === 2 ? readAdmissionStartToken(process.pid) : readProcessStartTokenFresh(process.pid);
-        const outcome = ['bg_task_spawn', 'bg_task_watch', 'bg_task', '__background_poll', '__background_receipt', 'watch_delivery', supervisorConsultTool].includes(tool)
+        const supervisorEnabled = supervisorFeatureEnabled();
+        const outcome = supervisorEnabled && ['bg_task_spawn', 'bg_task_watch', 'bg_task', '__background_poll', '__background_receipt', 'watch_delivery', supervisorConsultTool].includes(tool)
             ? supervisorOutcome(branch) : undefined;
         const projectTrusted = ctx.isProjectTrusted();
         const record = { version, id, secretHash: createHash('sha256').update(secret).digest('hex'), instanceId: hello.instanceId,
@@ -111,7 +112,7 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
             pid: process.pid, start, key, tool, params, parametersDigest: parameters === undefined ? undefined : backgroundParametersDigest(parameters), policy,
             supervisorOutcome: outcome, supervisorOutcomeAt: tool === 'watch_delivery' && outcome
                 ? branch.find(entry => entry.id === outcome.id)?.timestamp : undefined,
-            supervisorSessionFile: tool === 'watch_delivery' && projectTrusted
+            supervisorSessionFile: supervisorEnabled && tool === 'watch_delivery' && projectTrusted
                 ? canonicalSupervisorSessionFile(ctx.sessionManager.getSessionFile()) : undefined };
         const staged = `${path}.tmp`;
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });

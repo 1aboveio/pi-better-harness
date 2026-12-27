@@ -12,7 +12,11 @@ afterEach(async context => {
   if (context.task.result?.state === 'fail') await retainWorkRuntimeFailure();
   for (const close of harnessCleanup) await close(); harnessCleanup.clear();
 });
-beforeAll(async () => { stopRuntime = await startWorkRuntime(); });
+beforeAll(async () => {
+  vi.stubEnv("PI_BETTER_HARNESS_ENABLE_SUPERVISOR", "1");
+  try { stopRuntime = await startWorkRuntime(); }
+  finally { vi.unstubAllEnvs(); }
+});
 afterAll(async () => { await stopRuntime(); });
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { managerBackground } from "./test-support/manager-background.js";
@@ -131,7 +135,9 @@ describe("manager-domain SDK integration and native server acceptance", () => {
     ].sort());
   });
 
-  it("offers Supervisor consultation on the native frontend and explains disabled recovery", async () => {
+  it("offers Supervisor consultation on the native frontend and explains disabled recovery", async ({ onTestFinished }) => {
+    vi.stubEnv("PI_BETTER_HARNESS_ENABLE_SUPERVISOR", "1");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const harness = await createHarness({ native: true, sessionId: "supervisor-consult-disabled" });
     await harness.fireSessionStart();
     const startup = await observedProfile(process.env.PI_CODING_AGENT_DIR!)?.start();

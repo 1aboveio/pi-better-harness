@@ -127,7 +127,7 @@ test("Daemon resumes immediate and due Supervisor work across claim and decision
     const childEnv = { ...process.env, ...env.vars };
     for (const key of ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_RUNTIME_MANIFEST", "PI_SERVER_GUARDIAN_REBIND", "PI_SERVER_GUARDED_CHILD"]) delete childEnv[key];
     const child = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execArgv: ["--import", "tsx"],
-      env: { ...childEnv, PI_SUBAGENT_DURABLE_DIR: investigationStore, PI_TEST_SUPERVISOR_WORK_CRASH: crash,
+      env: { ...childEnv, PI_BETTER_HARNESS_ENABLE_SUPERVISOR: "1", PI_SUBAGENT_DURABLE_DIR: investigationStore, PI_TEST_SUPERVISOR_WORK_CRASH: crash,
         PI_TEST_SUPERVISOR_WORK_CRASH_MARKER: crash && join(env.root, `crash-${crash}`),
         PI_TEST_SUPERVISOR_WORK_LOG: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"] });
     const exited = once(child, "exit");

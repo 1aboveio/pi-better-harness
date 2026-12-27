@@ -21,7 +21,7 @@ for (const outcomeRecovery of [false, true]) test(`Embedded investigates ${outco
   const agentDir = join(root, "agent"), workspace = join(root, "workspace");
   mkdirSync(join(agentDir, "agents"), { recursive: true, mode: 0o700 });
   mkdirSync(workspace, { mode: 0o700 });
-  const env = { PI_CODING_AGENT_DIR: agentDir, PI_BETTER_STALL_MS: "1", PI_HARNESS_WEB_UI: "1" };
+  const env = { PI_CODING_AGENT_DIR: agentDir, PI_BETTER_STALL_MS: "1", PI_HARNESS_WEB_UI: "1", PI_BETTER_HARNESS_ENABLE_SUPERVISOR: "1" };
   const durableOverride = "PI_SUBAGENT_DURABLE_DIR";
   const saved = Object.fromEntries([...Object.keys(env), durableOverride].map(key => [key, process.env[key]]));
   Object.assign(process.env, env);

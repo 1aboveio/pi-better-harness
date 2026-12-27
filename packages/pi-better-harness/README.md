@@ -609,7 +609,14 @@ Proxy answers are advice within your existing instructions. Sandbox permissions 
 
 ### Agent Supervisor
 
-Open **Supervisor Settings** in the Web Console sidebar (`pi-better-harness web`). First use starts Off in **All sessions** with no scenarios enabled. To try Supervisor on a running session, choose **Selected sessions**, check the session in the list, choose the scenarios and switch **Supervisor mode** on. The list shows live hosted sessions and local Pi terminals connected to the console for the current agent directory. Use **Refresh** to update the hosted session list.
+Live Supervisor is off by default. Set `PI_BETTER_HARNESS_ENABLE_SUPERVISOR=1` before starting Pi, the Web Console and any Managed server. Restart already running processes with the same setting. To disable live Supervisor, unset the variable and restart those processes. Saved settings stay intact. Offline Supervisor Replay remains available.
+
+```sh
+export PI_BETTER_HARNESS_ENABLE_SUPERVISOR=1
+PI_HARNESS_WEB_UI=1 pi-better-harness web
+```
+
+Open **Supervisor Settings** in the Web Console sidebar. First use starts Off in **All sessions** with no scenarios enabled. To try Supervisor on a running session, choose **Selected sessions**, check the session in the list, choose the scenarios and switch **Supervisor mode** on. The list shows live hosted sessions and local Pi terminals connected to the console for the current agent directory. Use **Refresh** to update the hosted session list.
 
 Scope and scenario changes apply live. Uncheck a session to stop supervising it. An empty selection in **Selected sessions** enables no sessions. **All sessions** applies Supervisor directory-wide and keeps the saved session selection for when you switch back. Turning the mode off preserves the scope and scenario settings and invalidates in-flight diagnosis.
 

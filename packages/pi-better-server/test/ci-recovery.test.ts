@@ -19,11 +19,16 @@ function holdDiagnosis() {
     return { promise, resolve };
 }
 
-for (const trigger of ['poll', 'consult'] as const) test(`CI ${trigger} requires a fresh diagnosis after ${trigger === 'poll' ? 'live reselection' : 'the Web Off/On cycle'}`, { timeout: 15_000 }, async t => {
+for (const trigger of ['default-off', 'poll', 'consult'] as const) test(trigger === 'default-off'
+    ? 'CI observation recovery defaults off with saved enabled settings'
+    : `CI ${trigger} requires a fresh diagnosis after ${trigger === 'poll' ? 'live reselection' : 'the Web Off/On cycle'}`, { timeout: 15_000 }, async t => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'bg-ci-recovery-')));
-    const env = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PATH: process.env.PATH };
+    const env = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PATH: process.env.PATH,
+        PI_BETTER_HARNESS_ENABLE_SUPERVISOR: process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR };
     process.env.PI_CODING_AGENT_DIR = root;
     process.env.PATH = `${root}:${env.PATH}`;
+    if (trigger === 'default-off') delete process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+    else process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = '1';
     const calls = join(root, 'gh-calls'), stage = join(root, 'stage');
     writeFileSync(stage, 'Build');
     writeFileSync(calls, 'dispatch #123\n');
@@ -122,10 +127,20 @@ console.log(JSON.stringify({ databaseId: 123, attempt: 1, status: 'in_progress',
         supervisorMode: { enabled: true, scenarios: ['ci-observation'], scope: 'selected', sessionIds, revision: randomUUID() },
     } }));
     try {
+        if (trigger === 'default-off') select(owner.sessionId);
         host = await create();
-        const { details: { id } } = await request('bg_task_spawn', { shell: false, callback: trigger === 'poll', argv: ['gh', 'run', 'watch', '123', '--repo', 'example/project'] });
+        const { details: { id } } = await request('bg_task_spawn', { shell: false, callback: trigger !== 'consult', argv: ['gh', 'run', 'watch', '123', '--repo', 'example/project'] });
         const disabled = await request('supervisor_consult', { id });
         assert.equal(disabled.details.status, 'disabled');
+        if (trigger === 'default-off') {
+            assert.match(disabled.content[0].text, /PI_BETTER_HARNESS_ENABLE_SUPERVISOR=1/);
+            await until(poll, result => result.tasks.some((task: any) => task.id === id && task.terminal));
+            assert.equal(recoveryFrom(await poll()), undefined);
+            assert.equal(historyReads, 0);
+            assert.equal(diagnoses, 0);
+            assert.doesNotMatch(readFileSync(calls, 'utf8'), /run view/);
+            return;
+        }
         assert.match(disabled.content[0].text, /Web Console sidebar, open Supervisor Settings/);
         await until(poll, result => result.tasks.some((task: any) => task.id === id && task.terminal));
         await enable(true);

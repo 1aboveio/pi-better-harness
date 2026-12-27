@@ -9,7 +9,55 @@ import { DaemonClient } from "../src/client.ts";
 import { WorkClient } from "../src/runtime/work-client.mjs";
 import { prepareSupervisorConsoleGrant } from "../src/runtime/supervisor-console-admission.ts";
 
+test("managed daemon defaults live Supervisor APIs and queued work to off", { timeout: 10_000 }, async t => {
+  const root = realpathSync(mkdtempSync("/tmp/pisv-off-"));
+  const agent = join(root, "agent"), server = join(root, "server");
+  mkdirSync(agent);
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { supervisorMode: {
+    enabled: true, revision: "saved", scenarios: ["scope-review", "stall-diagnosis", "shared-decisions"],
+  } } }));
+  const store = openStore({ path: join(agent, "operation-coordinator.sqlite") });
+  const event = store.supervisorEvents().record({ workspace: root, sessionId: "owner" }, {
+    id: "queued-before-restart", trigger: "repeated-read", at: Date.now(), branch: "tip", outcome: "outcome",
+    outcomeRevision: "outcome-revision", evidenceRevision: "evidence", settingsRevision: "saved",
+    evidence: "Same source read twice", timing: "Idle", gate: { source: "Rule", result: "review", reason: "Repeated read" },
+  })!;
+  assert.equal(store.supervisorWork().enqueue(event, join(root, "owner.jsonl"), "subject")?.status, "queued");
+  const child = fork(new URL("./support/work-daemon.ts", import.meta.url), [], {
+    execArgv: ["--import", "tsx"], env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: server, TMPDIR: root,
+      PI_BETTER_HARNESS_ENABLE_SUPERVISOR: undefined }, stdio: ["ignore", "ignore", "inherit", "ipc"],
+  });
+  const exited = once(child, "exit");
+  let client: WorkClient | undefined;
+  t.after(async () => {
+    client?.close();
+    if (child.connected) child.send("stop");
+    await exited;
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const [started] = await Promise.race([once(child, "message"), exited.then(() => { throw new Error("Daemon startup failed"); })]);
+  client = new WorkClient(started.ready, agent, ["runtime-catalog-v1"]);
+  const { instanceId } = await client.ready;
+  for (const action of ["begin", "read-health", "decision-request"]) {
+    assert.deepEqual(await client.request("runtime_supervisor_review", { scenario: "scope-review", action }), { status: "disabled" });
+  }
+  await assert.rejects(client.request("runtime_supervisor_recipient", { action: "attach" }), /Supervisor is disabled/);
+  const payload = { op: "pending" };
+  const grant = prepareSupervisorConsoleGrant(agent, instanceId, payload);
+  try { await assert.rejects(client.request("console_supervisor_reviews", { payload, authority: grant.authority }), /Supervisor is disabled/); }
+  finally { grant.close(); }
+  assert.ok((await client.request("runtime_result_supervision")).hostId, "Background result supervision remains available");
+  assert.equal(store.supervisorWork().view(event.id)?.status, "queued");
+});
+
 test("isolated daemon admits live owners, consolidates decisions and honors live settings", { timeout: 30_000 }, async t => {
+  const previousFlag = process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+  process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = "1";
+  t.after(() => {
+    if (previousFlag === undefined) delete process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+    else process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = previousFlag;
+  });
   const root = realpathSync(mkdtempSync("/tmp/pisv-"));
   const agent = join(root, "agent"), server = join(root, "server");
   mkdirSync(agent);

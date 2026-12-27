@@ -53,7 +53,9 @@ The shared coordinator uses `embedded-shared-background-v1/shared-background.sql
 
 The private Embedded observation port lets Background and Subagent discovery adopt a common scheduling lease independently. Each source supplies bounded due records, a revision and verified writer coverage for its scope. Coverage must account for existing writers and prevent new unfenced writes while the scope uses the lease. An eligible source that the holder cannot schedule can request a turn in SQLite. These requests expire and give independently verified sources a chance to acquire the lease. An older host or missing coverage keeps that source on compatible supervision. The batch shares process observations by PID and start identity when freshness permits. Source adapters recheck their own authority and records inside the fenced SQLite commit. Scoped notifications follow commit. Execution, cancellation and generation retention use their existing authority paths. [Shared observation design](../../docs/adr/0036-process-local-runtime-hosts.md#shared-observation-across-embedded-versions)
 
-A host with an authoritative `currentSupervisorReview` verifier can attach a polling Supervisor recipient. The recipient uses the existing Catalog grant, writer fence, and steering receipt. The caller remains responsible for opening the correct native session and persisting the actual steering entry before acknowledging it.
+Live Agent Supervisor is off by default. Start the server, Pi and Web Console with `PI_BETTER_HARNESS_ENABLE_SUPERVISOR=1` to enable the [Supervisor controls](../pi-better-harness/README.md#agent-supervisor). This flag does not affect background process supervision.
+
+A host with an authoritative `currentSupervisorReview` verifier can attach a polling Supervisor recipient when the feature is enabled. The recipient uses the existing Catalog grant, writer fence, and steering receipt. The caller remains responsible for opening the correct native session and persisting the actual steering entry before acknowledging it.
 
 ```sh
 node src/cli.ts        # Node >= 22.18 runs the .ts directly

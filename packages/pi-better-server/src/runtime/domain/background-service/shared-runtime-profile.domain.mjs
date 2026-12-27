@@ -2,6 +2,9 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { managedStartupFailure, readRuntimeModeSnapshot, resolveRuntimeMode } from "./shared-runtime-mode.domain.mjs";
+export function supervisorFeatureEnabled() {
+    return process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR === "1";
+}
 const components = ["subagents", "backgroundTasks"];
 const startupTimeoutMs = 60_000;
 class EmbeddedObservation {
@@ -376,9 +379,10 @@ class StartupProfile {
     }
     capabilityStatus() {
         const { managed, backends } = this.current;
+        const supervisor = supervisorFeatureEnabled();
         const capabilities = [
-            ["Supervisor", managed.status === "available" || this.embeddedHost?.supervisorAvailable === true],
-            ["Supervisor recipient", managed.status === "available" || backends.backgroundTasks === "embedded"],
+            ["Supervisor", supervisor && (managed.status === "available" || this.embeddedHost?.supervisorAvailable === true)],
+            ["Supervisor recipient", supervisor && (managed.status === "available" || backends.backgroundTasks === "embedded")],
             ["Subagent launches", !!backends.subagents],
             ["Saved Subagent conversation continuation", backends.subagents === "managed" || backends.subagents === "embedded"],
             ["Workflow assignments and worker continuation", backends.subagents === "managed"],

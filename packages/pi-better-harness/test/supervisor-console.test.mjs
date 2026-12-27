@@ -13,6 +13,14 @@ import { WebSocketServer } from "ws";
 import { experimentDigest, experimentStore } from "../lib/experiment-store.mjs";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
 
+function setSupervisorFlag(t, value) {
+  const name = "PI_BETTER_HARNESS_ENABLE_SUPERVISOR";
+  const previous = process.env[name];
+  const set = value => { if (value === undefined) delete process.env[name]; else process.env[name] = value; };
+  set(value);
+  t.after(() => set(previous));
+}
+
 async function consoleServer(t, agentDir, experimentPorts) {
   const dir = mkdtempSync(join(tmpdir(), "pbh-supervisor-console-"));
   const previous = process.env.PI_HARNESS_WEB_UI;
@@ -43,9 +51,8 @@ function consoleBrowser(t, name) {
   return browser;
 }
 
-async function experimentReviewFixture(t) {
+async function experimentReviewFixture(t, agentDir = realpathSync(mkdtempSync(join(tmpdir(), "w4-review-")))) {
   const { SessionManager } = await import("@earendil-works/pi-coding-agent");
-  const agentDir = realpathSync(mkdtempSync(join(tmpdir(), "w4-review-")));
   t.after(() => rmSync(agentDir, {recursive:true, force:true}));
   const workspace = join(agentDir, "workspace"), sessions = join(agentDir, "sessions");
   mkdirSync(workspace); mkdirSync(sessions);
@@ -357,6 +364,7 @@ test("Experiments revalidates owned sources and reopens a cancelled paired run",
 });
 
 test("Daemon investigates an instruction-only stall and the Console delivers the edited decision", {timeout:120000}, async t => {
+  setSupervisorFlag(t, "1");
   register();
   const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
   const { createAssistantMessageEventStream, InMemoryCredentialStore } = await import("@earendil-works/pi-ai");
@@ -828,7 +836,80 @@ test("Daemon investigates an instruction-only stall and the Console delivers the
   }
 });
 
-test("Supervisor route and module are served by the local console", async t => {
+test("live Supervisor is off in the Console even with saved mode enabled", async t => {
+  setSupervisorFlag(t);
+  register();
+  const {makeEnv, spawnDaemon} = await import("../../pi-better-server/test/helpers.ts");
+  const env = makeEnv();
+  const {agentDir, source} = await experimentReviewFixture(t, env.agentDir);
+  const settingsPath = join(agentDir, "settings.json");
+  const settings = JSON.stringify({...JSON.parse(readFileSync(settingsPath, "utf8")),
+    piBetterHarness:{supervisorMode:{enabled:true, scenarios:["stall-diagnosis"]}}});
+  writeFileSync(settingsPath, settings);
+  const {child} = await spawnDaemon(env);
+  const exited = once(child, "exit");
+  t.after(async () => { child.kill(); await exited; });
+  const web = await consoleServer(t, agentDir);
+  const origin = new URL(web.url).origin;
+  const authorization = `Bearer ${web.token}`;
+  const request = body => fetch(origin + "/api", {method:"POST", headers:{origin, authorization, "content-type":"application/json"},
+    body:JSON.stringify(body)});
+
+  for (const route of ["/supervisor?review=example", "/supervisor/events", "/supervisor/pending", "/supervisor/settings"]) {
+    assert.equal((await fetch(origin + route)).status, 404, route);
+  }
+  for (const [action, op] of [["supervisor_reviews", "pending"], ["supervisor_reviews", "confirm"],
+    ["supervisor_settings", "read"], ["supervisor_settings", "enabled"], ["supervisor_runtime_status"], ["supervisor_catalog", "preferences"]]) {
+    const response = await request({action, op, enabled:false});
+    assert.equal(response.status, 403, action);
+    assert.deepEqual(await response.json(), {error:"Live Supervisor is disabled."});
+  }
+  assert.equal(readFileSync(settingsPath, "utf8"), settings);
+
+  const profiles = await fetch(origin + "/supervisor/profiles");
+  assert.equal(profiles.status, 200);
+  assert.doesNotMatch(await profiles.text(), /name="live-supervisor"/);
+  const configuration = await request({action:"experiments", op:"configuration", target:"supervisor"});
+  const data = await configuration.json();
+  assert.equal(configuration.status, 200, data.error);
+  assert.ok(data.result.list.some(row => row.id === "balanced"));
+  const replay = await request({action:"experiments", op:"source", source});
+  assert.equal(replay.status, 200);
+  assert.deepEqual((await replay.json()).result.source, source);
+  const eventReplay = await request({action:"experiments", op:"source", source:{...source, eventId:"example"}});
+  assert.equal(eventReplay.status, 400);
+  assert.deepEqual(await eventReplay.json(), {error:"Live Supervisor is disabled."});
+  const catalog = await fetch(origin + "/api/role-defaults", {headers:{authorization}});
+  assert.equal(catalog.status, 200);
+  assert.ok((await catalog.json()).result.roles.some(row => row.id === "role.supervisor"));
+
+  await t.test("browser omits live links and requests", {skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1"}, async t => {
+    const browser = consoleBrowser(t, "supervisor-off");
+    for (const [route, ready] of [["/sessions", ".sessions-panel"], ["/prompts/edit", '#prompt-experiment[href*="candidate="]'],
+      ["/supervisor/profiles", '#content a[href*="target=supervisor"]']]) {
+      await browser("open", `${origin}${route}#${web.token}`);
+      await browser("wait", ready);
+      assert.deepEqual(JSON.parse(await browser("eval", `[...document.querySelectorAll('.rail a[href^="/supervisor"]')].map(a => a.pathname)`)),
+        ["/supervisor/profiles"]);
+      assert.equal(await browser("get", "count", '.supervisor-count, #content a[href^="/supervisor"]'), "0");
+      const actions = JSON.parse(await browser("eval", `(async () => {
+        const actions = [], fetchNow = window.fetch;
+        window.fetch = (url, options) => { if (url === '/api') actions.push(JSON.parse(options.body).action); return fetchNow(url, options); };
+        dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}));
+        document.dispatchEvent(new Event('visibilitychange'));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        window.fetch = fetchNow;
+        return actions;
+      })()`));
+      assert.ok(actions.every(action => !action.startsWith("supervisor_")), JSON.stringify(actions));
+      assert.equal(await browser("eval", `performance.getEntriesByType('resource').filter(entry =>
+        entry.name === location.origin + '/api' && entry.responseStatus === 403).length`), "0");
+    }
+  });
+});
+
+test("Supervisor route and module are served by the opted-in local console", async t => {
+  setSupervisorFlag(t, "1");
   const web = await consoleServer(t);
   const origin = new URL(web.url).origin;
   for (const [path, type] of [["/supervisor?review=example", "text/html"], ["/supervisor-ui.mjs", "text/javascript"]]) {
@@ -836,7 +917,8 @@ test("Supervisor route and module are served by the local console", async t => {
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("content-type"), type + "; charset=utf-8");
     assert.match(response.headers.get("content-security-policy"), /script-src 'self'/);
-    await response.arrayBuffer();
+    const body = await response.text();
+    if (type === "text/html") assert.match(body, /<meta name="live-supervisor" content="1">/);
   }
   assert.equal((await fetch(origin + "/api", {method:"POST", body:JSON.stringify({action:"supervisor_reviews", op:"list"})})).status, 403);
 });
@@ -940,6 +1022,7 @@ roleId: ${role}
 });
 
 test("Supervisor session scope uses the authenticated agent directory inventory and settings", {timeout:60000}, async t => {
+  setSupervisorFlag(t, "1");
   register();
   const {makeEnv, spawnDaemon} = await import("../../pi-better-server/test/helpers.ts");
   const {DaemonClient} = await import("../../pi-better-server/src/client.ts");
@@ -1068,6 +1151,7 @@ test("Supervisor session scope uses the authenticated agent directory inventory 
 });
 
 test("Supervisor reviews use authenticated requests and explicit decisions in the browser", {skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:90000}, async t => {
+  setSupervisorFlag(t, "1");
   const web = await consoleServer(t);
   const triggeredAt = "2026-12-04T10:32:01.000Z";
   const event = {branchAnchor:"branch-entry-7", eventId:"queue-event-2", at:triggeredAt};
@@ -1278,6 +1362,7 @@ test("Supervisor reviews use authenticated requests and explicit decisions in th
 test("late Supervisor event actions leave the newly selected filter and cursor intact", {
   skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:30000,
 }, async t => {
+  setSupervisorFlag(t, "1");
   const web = await consoleServer(t);
   const browser = consoleBrowser(t, "f");
   await browser("open", new URL("/supervisor/events#" + web.token, web.url).href);
@@ -1327,6 +1412,7 @@ test("late Supervisor event actions leave the newly selected filter and cursor i
 test("headless owners configure Supervisor and review owner-scoped Events and Pending", {
   skip:process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout:120000,
 }, async t => {
+  setSupervisorFlag(t, "1");
   register();
   const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
   const { createAssistantMessageEventStream, InMemoryCredentialStore } = await import("@earendil-works/pi-ai");

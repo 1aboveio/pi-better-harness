@@ -6,6 +6,7 @@ import { acquireMutationStore } from "./mutation-store.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
 import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
+import { supervisorFeatureEnabled } from "./supervisor-feature.mjs";
 import type { BackgroundRequests } from "../../../operation-coordinator/src/background-requests.ts";
 import type { ResultSupervision } from "../../../operation-coordinator/src/result-supervision.ts";
 import type { Store } from "../../../operation-coordinator/src/store.ts";
@@ -344,7 +345,7 @@ export class RuntimeResultSupervision {
     }
   }
   intakeDeliveryWatch(operation: Parameters<typeof consumeDeliveryWatchTerminal>[2], deliveryWatch: DeliveryWatchCapture | undefined, inspection: SupervisorInspection) {
-    if (!deliveryWatch || this.closed) return;
+    if (!deliveryWatch || this.closed || !supervisorFeatureEnabled()) return;
     try {
       const reviews = this.store.supervisorReviews();
       consumeDeliveryWatchTerminal(this.root, reviews, operation, deliveryWatch, inspection, undefined,

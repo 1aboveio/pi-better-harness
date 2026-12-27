@@ -27,6 +27,7 @@ import { resolveSharedSdkMain } from "./domain/subagents/shared-sdk-main.ts";
 import { readSupervisorSettings, SupervisorAdmission } from "./supervisor-admission.ts";
 import { acceptSupervisorConsoleGrant } from "./supervisor-console-admission.ts";
 import { supervisorReviewControl } from "./supervisor-review-control.ts";
+import { supervisorFeatureEnabled } from "./supervisor-feature.mjs";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { BACKGROUND_LIST_PROJECTION_CAPABILITY, sharedBackgroundRead } from "./shared-background-read.ts";
 import { prepareDarwinSourceWatch } from "./source-watch.ts";
@@ -207,10 +208,11 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     work: ReturnType<typeof import("./supervisor-work.ts").supervisorWorkRuntime>;
     investigate: ReturnType<typeof import("./supervisor-investigation.ts").supervisorInvestigationRuntime>;
   }> | undefined;
-  const supervisorAvailable = !!subagents;
+  const supervisorEnabled = supervisorFeatureEnabled();
+  const supervisorAvailable = supervisorEnabled && !!subagents;
   function openSupervisor() {
     const launch = subagents?.supervision;
-    if (!shared || !launch || !recipient || stopping) throw new Error("Embedded Supervisor is unavailable");
+    if (!supervisorEnabled || !shared || !launch || !recipient || stopping) throw new Error("Embedded Supervisor is unavailable");
     const recipients = recipient;
     return supervisor ??= (async () => {
       const { supervisorWorkRuntime } = await import("./supervisor-work.ts");
@@ -361,7 +363,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     const attachment = {};
     const client = createLocalWorkClient(openReads, root, {
       instanceId: instance,
-      capabilities: shared ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities,
+      capabilities: shared && supervisorEnabled ? localCapabilities.concat("runtime-supervisor-review-recipient-v1") : localCapabilities,
       close() {
         clients.delete(client);
         supervisorScopes.delete(attachment);
@@ -417,6 +419,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
         return resultPort.status();
       }
       if (shared && (type === "runtime_bind_catalog_host" || type === SUPERVISOR_RECIPIENT_COMMAND || type === "console_supervisor_reviews")) {
+        if (type !== "runtime_bind_catalog_host" && !supervisorEnabled) throw new Error("Supervisor is disabled.");
         shared.verify();
         const action = command.action;
         if (type === SUPERVISOR_RECIPIENT_COMMAND && (action === "event-investigate" || action === "event-cancel-investigation")) {
@@ -499,6 +502,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
   if (shared && observation && observationBuildId && observationCoverage) {
     observation.register(backgroundObservationSource(shared, lease.store, backgroundRequests,
       () => observationCoverage("background", instance), delivery => {
+        if (!supervisorEnabled) return;
         void openSupervision().then(service => service.intakeDeliveryWatch(delivery.operation, delivery.deliveryWatch, delivery.inspection))
           .catch(error => log(`Embedded Background delivery drift evidence unavailable: ${String(error)}`));
       }, log));

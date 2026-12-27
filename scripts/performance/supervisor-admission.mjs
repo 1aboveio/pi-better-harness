@@ -12,7 +12,7 @@ const checkout = fileURLToPath(new URL("../..", import.meta.url));
 const root = realpathSync(mkdtempSync(join(tmpdir(), "pisvp-")));
 const agentDir = join(root, "agent");
 mkdirSync(agentDir);
-const childEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_SERVER_DIR: join(root, "server"), TMPDIR: root };
+const childEnv = { ...process.env, PI_BETTER_HARNESS_ENABLE_SUPERVISOR: "1", PI_CODING_AGENT_DIR: agentDir, PI_SERVER_DIR: join(root, "server"), TMPDIR: root };
 for (const name of ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT",
   "PI_SERVER_RUNTIME_MANIFEST", "PI_SERVER_GUARDED_CHILD", "PI_SERVER_GUARDIAN_REBIND"]) delete childEnv[name];
 const child = fork(join(checkout, "packages/pi-better-server/test/support/work-daemon.ts"), [], {
