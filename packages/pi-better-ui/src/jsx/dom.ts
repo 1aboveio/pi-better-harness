@@ -7,8 +7,8 @@ const svgAttributes: Record<string, string> = {
   markerEnd: "marker-end", markerStart: "marker-start", strokeWidth: "stroke-width", textAnchor: "text-anchor", fontSize: "font-size",
 };
 const pointerEvents = ["pointerdown", "pointerup", "pointermove", "pointercancel", "pointerenter", "pointerleave"];
-type DomNode = { element: Node; listeners: Map<string, EventListener>; resetClick?: EventListener };
-type Capture = { node: number; element: SVGGraphicsElement; start: Pointer; retired: boolean };
+type DomNode = { element: Node; listeners: Map<string, EventListener> };
+type Capture = { node: number; gesture: number; element: SVGGraphicsElement; start: Pointer; retired: boolean };
 let nextInstance = 0;
 
 function point(element: SVGGraphicsElement, event: MouseEvent) {
@@ -41,6 +41,8 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
   const dom = new Map<number, DomNode>();
   let projection = createProjection();
   let capture: Capture | undefined;
+  let nextGesture = 0;
+  const pendingActivations = new Map<number, number>();
   const cancelledPointers = new Set<number>();
   const view = container.ownerDocument.defaultView;
   const document = container.ownerDocument;
@@ -58,15 +60,23 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
 
   function cancelCapture() {
     if (!capture) return;
-    const { node, start } = capture;
+    const { node, gesture, start } = capture;
     release();
     rememberCancelled(start.pointerId);
-    enqueue({ id: node, name: "pointercancel", capture: "cancel", value: { ...start, button: -1, buttons: 0 } });
+    enqueue({ id: node, name: "pointercancel", gesture: { id: gesture, phase: "cancel" }, value: { ...start, button: -1, buttons: 0 } });
   }
 
   function rememberCancelled(pointerId: number) {
+    pendingActivations.delete(pointerId);
     if (cancelledPointers.size >= limits.queue) cancelledPointers.delete(cancelledPointers.values().next().value!);
     cancelledPointers.add(pointerId);
+  }
+
+  function resetPointer(event: PointerEvent) {
+    if (!event.isTrusted) return;
+    const { pointerId } = event;
+    pendingActivations.delete(pointerId);
+    cancelledPointers.delete(pointerId);
   }
 
   function captureLost(event: Event) {
@@ -122,24 +132,28 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
         return;
       }
       const begin = name === "pointerdown" && projection.node(id)?.events.includes("pointercancel");
-      const terminal = (name === "pointerup" || name === "pointercancel") && capture?.node === id &&
-        capture.start.pointerId === (value as Pointer).pointerId;
+      const active = capture;
       if (begin) {
         cancelCapture();
         cancelledPointers.delete(pointerId);
-        packet.capture = "begin";
-      } else if (terminal) {
+        packet.gesture = { id: ++nextGesture, phase: "begin" };
+      } else if ((name === "pointerup" || name === "pointercancel") && active?.node === id && active.start.pointerId === pointerId) {
         release();
-        // The guest resolves a queued up after any earlier pointer-down commit.
-        packet.capture = name === "pointerup" ? "end" : "cancel";
+        packet.gesture = { id: active.gesture, phase: name === "pointerup" ? "end" : "cancel" };
+      } else if (name === "click" && (event as MouseEvent).detail > 0) {
+        const gesture = pendingActivations.get(pointerId);
+        if (gesture !== undefined) {
+          pendingActivations.delete(pointerId);
+          packet.gesture = { id: gesture, phase: "activate" };
+        }
       }
       if (!enqueue(packet)) return;
       event.stopPropagation();
       if (name === "wheel") event.preventDefault();
-      if (begin) {
+      if (packet.gesture?.phase === "begin") {
         const start = value as Pointer;
         const graphic = element as SVGGraphicsElement;
-        capture = { element: graphic, node: id, start, retired: false };
+        capture = { element: graphic, node: id, gesture: packet.gesture.id, start, retired: false };
         try { graphic.setPointerCapture(start.pointerId); }
         catch { cancelCapture(); return; }
         graphic.addEventListener("lostpointercapture", captureLost);
@@ -147,13 +161,17 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
         document.addEventListener("pointerup", pointerFinished, true);
         document.addEventListener("pointercancel", pointerFinished, true);
       }
+      if (packet.gesture?.phase === "end") {
+        // Native click may already be dispatched before the VM decides whether this up cancels.
+        if (pendingActivations.size >= limits.queue) pendingActivations.delete(pendingActivations.keys().next().value!);
+        pendingActivations.set(pointerId, packet.gesture.id);
+      }
       if (name === "pointercancel") rememberCancelled(pointerId);
     };
   }
 
   function detach(rendered: DomNode) {
     for (const [name, handler] of rendered.listeners) rendered.element.removeEventListener(name, handler);
-    if (rendered.resetClick) rendered.element.removeEventListener("pointerdown", rendered.resetClick, true);
   }
 
   function control(node: ViewNode, element: Element) {
@@ -204,8 +222,9 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
     accepts(event: ViewEvent) {
       const registered = projection.node(event.id)?.events;
       // Terminal gesture packets are matched in QuickJS against its single admitted capture.
-      return event.capture === "cancel" || event.capture === "end" ||
-        registered?.includes(event.name) === true && (event.capture !== "begin" || registered.includes("pointercancel"));
+      const phase = event.gesture?.phase;
+      return phase === "cancel" || phase === "end" ||
+        registered?.includes(event.name) === true && (phase !== "begin" || registered.includes("pointercancel"));
     },
     apply(raw: string, inputId?: number) {
       const patch = projection.apply(raw);
@@ -227,9 +246,6 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
           if (node.tag === "svg") {
             (element as SVGSVGElement).style.touchAction = "none";
             (element as SVGSVGElement).style.userSelect = "none";
-            const resetClick = (event: Event) => { if (event.isTrusted) cancelledPointers.delete((event as PointerEvent).pointerId); };
-            element.addEventListener("pointerdown", resetClick, true);
-            rendered.resetClick = resetClick;
           }
           dom.set(node.id, rendered);
         }
@@ -241,7 +257,10 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
           children(dom.get(node.id)!.element, node.children.map(id => dom.get(id)!.element));
         }
       }
-      if (patch.roots) children(container, patch.roots.map(id => dom.get(id)!.element));
+      if (patch.roots) {
+        container.addEventListener("pointerdown", resetPointer, true);
+        children(container, patch.roots.map(id => dom.get(id)!.element));
+      }
       for (const id of new Set([...patch.nodes.map(({ node }) => node.id), inputId])) {
         const node = id === undefined ? undefined : projection.node(id);
         if (node) control(node, dom.get(node.id)!.element as Element);
@@ -250,6 +269,8 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
     },
     clear() {
       release();
+      container.removeEventListener("pointerdown", resetPointer, true);
+      pendingActivations.clear();
       cancelledPointers.clear();
       for (const rendered of dom.values()) detach(rendered);
       dom.clear();

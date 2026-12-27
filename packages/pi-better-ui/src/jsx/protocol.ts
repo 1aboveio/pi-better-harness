@@ -20,18 +20,19 @@ export type Frame = { roots?: number[]; changed: ViewNode[]; removed: number[]; 
 export type Pointer = { x: number; y: number; parentX: number; parentY: number; pointerId: number; button: number; buttons: number };
 export type Wheel = { x: number; y: number; parentX: number; parentY: number; deltaX: number; deltaY: number; deltaMode: number };
 export type Value = null | string | boolean | Pointer | Wheel;
-export type ViewEvent = { id: number; name: EventName; value: Value; capture?: "begin" | "cancel" | "end" };
+export type ViewEvent = { id: number; name: EventName; value: Value; gesture?: { id: number; phase: "begin" | "cancel" | "end" | "activate" } };
 
 export function coordinate(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= limits.coords;
 }
 
 export function validEvent(event: ViewEvent): boolean {
-  const { name, value, capture } = event;
+  const { name, value, gesture } = event;
   if (!Number.isSafeInteger(event.id) || event.id < 1 || !eventNames.has(name)) return false;
-  if (capture !== undefined && !(capture === "begin" && name === "pointerdown" ||
-      capture === "cancel" && name === "pointercancel" || capture === "end" && name === "pointerup")) return false;
-  if (name === "click" && value === null) return true;
+  if (gesture !== undefined && (!gesture || !Number.isSafeInteger(gesture.id) || gesture.id < 1 ||
+      !(gesture.phase === "begin" && name === "pointerdown" || gesture.phase === "cancel" && name === "pointercancel" ||
+        gesture.phase === "end" && name === "pointerup" || gesture.phase === "activate" && name === "click"))) return false;
+  if (name === "click") return value === null;
   if (name === "input" || name === "change") {
     return typeof value === "boolean" || typeof value === "string" && value.length <= limits.text;
   }

@@ -204,6 +204,67 @@ try {
   }
   assert.deepEqual(measurements.captures.filter(({ expected, observed }) => expected !== observed), []);
 
+  step = "captured activation follows the gesture outcome and pointer identity";
+  const activationCase = await compile(`import {useState} from "react"; export default function A({data}) {
+    const [drag,set]=useState(false); const [starts,begin]=useState(0); const [cancels,cancel]=useState(0);
+    const [ends,end]=useState(0); const [clicks,activate]=useState(0); const [checks,check]=useState(0);
+    const remove=drag && starts === 1 && data !== "live";
+    return <section><svg aria-label="Activation canvas" width={100} height={80} onClick={()=>activate(n=>n+1)}>
+      {!remove && <rect aria-label="Activation target" width={100} height={80}
+        onPointerDown={e=>{if(data === "mutate" && starts === 0) e.pointerId+=1; set(true); begin(n=>n+1);}}
+        onPointerUp={()=>{set(false); end(n=>n+1);}} onPointerCancel={()=>{set(false); cancel(n=>n+1);}}/>}</svg>
+      <button onClick={()=>check(n=>n+1)}>Check gesture</button>
+      <output aria-label="Activation state">{(drag ? "dragging" : "idle") + "/" + cancels + "/" + ends + "/" + clicks}</output>
+      <output aria-label="Checks">{checks}</output></section>;
+  }`);
+  measurements.activation = [];
+  for (const timing of ["before", "after"]) {
+    for (const mode of ["remove", "mutate", "live"]) {
+      const name = `activation-${timing}-${mode}`;
+      await mount(name, mode, activationCase);
+      await state(name, "ready");
+      const surface = page.locator(`#${name}`);
+      const target = surface.getByLabel("Activation target");
+      const summary = surface.getByLabel("Activation state");
+      await target.hover();
+      await surface.getByLabel("Activation canvas").evaluate(svg => {
+        svg.addEventListener("click", event => {
+          if (event.isTrusted) svg.dataset.nativeClick = "yes";
+        }, { capture: true });
+      });
+      const heldBefore = await page.evaluate(() => workerAudit.held);
+      if (timing === "before") await page.evaluate(() => { window.holdTurn = true; });
+      await page.mouse.down();
+      if (timing === "before") {
+        assert.equal(await page.evaluate(() => workerAudit.held), heldBefore + 1);
+        assert.equal(await target.count(), 1);
+      } else await text(name, "Activation state", "dragging/0/0/0");
+      await page.mouse.up();
+      if (timing === "before") {
+        assert.equal(await surface.getByLabel("Activation canvas").getAttribute("data-native-click"), "yes");
+        assert.equal(await page.evaluate(id => mounts[id].samples.length, name), 1);
+        await page.evaluate(() => { window.releaseTurn(); window.releaseTurn = null; });
+      }
+      // Keyboard activation joins the same FIFO after release and any native click.
+      const check = surface.getByRole("button", { name: "Check gesture" });
+      await check.press("Enter");
+      await text(name, "Checks", "1");
+      const observed = await summary.textContent();
+      const expected = mode === "live" ? "idle/0/1/1" : "idle/1/0/0";
+      let later = null;
+      if (await target.count()) {
+        await target.click();
+        await check.press("Enter");
+        await text(name, "Checks", "2");
+        later = await summary.textContent();
+      }
+      const expectedLater = mode === "live" ? "idle/0/2/2" : "idle/1/1/1";
+      measurements.activation.push({ timing, mode, expected, observed, expectedLater, later });
+      await page.evaluate(id => { mounts[id].handle.dispose(); document.getElementById(id).remove(); }, name);
+    }
+  }
+  assert.deepEqual(measurements.activation.filter(row => row.observed !== row.expected || row.later !== row.expectedLater), []);
+
   step = "a second pointer cancels the old gesture before beginning the new one";
   await mount("two-pointers", null, await compile(`import {useState} from "react"; export default function A() {
     const [side,set]=useState("idle"); const [count,increment]=useState(0); const [ends,end]=useState(0);
