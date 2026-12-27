@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { connectRuntimeSocket as connect, windowsSystemRoot } from "./windows-native.ts";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { ownArtifacts, recoverPendingPublication, workspaceClient } from "./workspace-publication.ts";
 import { resolveNodeIntegrity, RuntimeCacheUnavailable, selectLocalNodeVersion, stageLocalRuntime } from "../startup/stage-local.ts";
 import { inspectDaemonOwner } from "../daemon-owner.ts";
 import { decodeServerArtifact, readActiveRuntime, readPackagedServerArchive, retargetServerArtifact, serverArchiveVariant } from "../startup/artifact.ts";
@@ -76,6 +76,7 @@ export async function ensureRuntimeInBackground({ agentDir, serverDir = process.
   if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000))
     throw new Error("Runtime timeout must be from 1 to 120000 ms");
   const deadline = timeoutMs === undefined ? signal : AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]);
+  if (workspaceClient) await recoverPendingPublication(deadline);
   const pin = await readFile(new URL(`../../artifacts/${platform}.json`, import.meta.url), { encoding: "utf8", signal: deadline }).catch(error => {
     if (error.code === "ENOENT") throw new RuntimeStartupUnavailable("runtime-installation", `runtime-unavailable: missing managed runtime manifest for ${platform}. Reinstall the task package.`, { cause: error });
     throw error;
@@ -173,31 +174,45 @@ export async function runtimeStatus(socketPath: string, agentDir: string, artifa
   });
 }
 
+export async function readClientArtifact(directory: string, platform: RuntimePlatform, version: string, signal?: AbortSignal): Promise<ServerArtifact> {
+  // A local variant can validate even when other variants are still mixed.
+  if (workspaceClient) await recoverPendingPublication(signal);
+  try { return readArtifact(directory, platform, version); }
+  catch (error) {
+    if (!workspaceClient) throw error;
+    // Publication may have started (and even completed) between the two reads.
+    await recoverPendingPublication(signal);
+    return readArtifact(directory, platform, version);
+  }
+}
+
+function readArtifact(directory: string, platform: RuntimePlatform, version: string): ServerArtifact {
+  const manifest = JSON.parse(readFileSync(join(directory, `${serverArchiveVariant(platform, version)}.json`), "utf8"));
+  const serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
+  const artifact = { ...manifest, bytes: readPackagedServerArchive(serverDir, platform, readFileSync, version) };
+  decodeServerArtifact(artifact);
+  if (artifact.build.platform !== platform) throw new Error(`Artifact targets ${artifact.build.platform}, expected ${platform}`);
+  if (artifact.build.nodeVersion !== version) throw new Error(`Artifact has Node ${artifact.build.nodeVersion}, expected ${version}`);
+  return artifact;
+}
+
 export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   options.signal?.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? 15000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) throw new Error("Runtime timeout must be from 1 to 120000 ms");
   const platform = supportedPlatform();
-  const directory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
+  const directory = ownArtifacts;
   const manifestPath = (version: string) => join(directory, `${serverArchiveVariant(platform, version)}.json`);
   const versions = BUNDLED_NODE_VERSIONS.filter(version => version === PINNED_NODE_VERSION || existsSync(manifestPath(version)));
   let base: ServerArtifact;
-  const readArtifact = (version: string): ServerArtifact => {
-    const manifest = JSON.parse(readFileSync(manifestPath(version), "utf8"));
-    const serverDir = dirname(createRequire(import.meta.url).resolve("pi-better-server/package.json"));
-    const artifact = { ...manifest, bytes: readPackagedServerArchive(serverDir, platform, readFileSync, version) };
-    decodeServerArtifact(artifact);
-    if (artifact.build.platform !== platform) throw new Error(`Artifact targets ${artifact.build.platform}, expected ${platform}`);
-    if (artifact.build.nodeVersion !== version) throw new Error(`Artifact has Node ${artifact.build.nodeVersion}, expected ${version}`);
-    return artifact;
-  };
+  const load = (version: string) => readClientArtifact(directory, platform, version, options.signal);
   let root: ReturnType<typeof runtimeRoot>;
   let artifact: ServerArtifact;
   let active: ReturnType<typeof readActiveRuntime>;
   try {
     // Verify the installation before recording the root, including on Windows
     // where resolving the root can load the native addon in Server.
-    base = readArtifact(PINNED_NODE_VERSION);
+    base = await load(PINNED_NODE_VERSION);
     root = runtimeRoot(options.agentDir, options.serverDir ?? join(options.agentDir, "server"));
     active = readActiveRuntime(root.serverDir);
     const activeVersion = active?.build.nodeVersion;
@@ -206,7 +221,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
     const version = isSupportedManagedNode(activeVersion)
       ? activeVersion : selectLocalNodeVersion(platform, versions, installOptions);
     if (version === PINNED_NODE_VERSION) artifact = base;
-    else if (versions.some(candidate => candidate === version)) artifact = readArtifact(version);
+    else if (versions.some(candidate => candidate === version)) artifact = await load(version);
     else {
       if (options.offline && !active) throw new RuntimeCacheUnavailable("runtime-cache-miss", `Offline cache miss: Node ${version} has no verified active build`);
       const integrity = active ? validateBuild(active.build).nodeIntegrity : await resolveNodeIntegrity(platform, version, installOptions, options.signal);
@@ -222,7 +237,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   }
   const socketPath = socketPathFor(root.serverDir);
   const alternateBuild = active || process.env.PI_SERVER_NODE_VERSION ? undefined : (version: string) =>
-    version === PINNED_NODE_VERSION ? base.build : versions.some(candidate => candidate === version) ? readArtifact(version).build : undefined;
+    version === PINNED_NODE_VERSION ? base.build : versions.some(candidate => candidate === version) ? readArtifact(directory, platform, version).build : undefined;
   const query = () => runtimeStatus(socketPath, root.agentDir, artifact, Math.min(timeoutMs, 2000), alternateBuild);
   try { return await query(); }
   catch (error) {
