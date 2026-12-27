@@ -1,5 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/managed-frontend.ts. Do not edit directly.
 import { randomUUID } from 'node:crypto';
+import { createReadStream, statSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { Type } from 'typebox';
 import { requestBackgroundTool } from "./managed-client.domain.mjs";
 import { onBackgroundObservation } from "./work-observation.domain.mjs";
@@ -12,6 +14,109 @@ import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST } from "./shared-runti
 import { waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { isDirectTaskId } from "./registry.domain.mjs";
 import { backgroundWireSchema, mixedBackgroundList } from "./tools.domain.mjs";
+function completionIds(entry) {
+    const message = entry?.type === 'custom_message' ? entry
+        : entry?.type === 'message' && entry.message?.role === 'custom' ? entry.message : undefined;
+    const ids = message?.details?.completionEventIds;
+    return message?.customType === 'background-completion-batch' && Array.isArray(ids) ? ids : [];
+}
+function completionReceipts(pi, current) {
+    const waiting = new Map();
+    let scheduled;
+    let retry;
+    let attempts = 0;
+    let checking = false, dirty = false;
+    async function check() {
+        const ctx = current();
+        if (!ctx || !waiting.size)
+            return;
+        const matches = new Map();
+        for (const entry of ctx.sessionManager.getBranch()) {
+            for (const id of completionIds(entry))
+                if (typeof id === 'string' && waiting.has(id))
+                    matches.set(id, entry.id);
+        }
+        const candidates = [...waiting.values()].filter(item => matches.has(item.id));
+        if (!candidates.length)
+            return;
+        const file = ctx.sessionManager.getSessionFile?.();
+        const saved = new Set();
+        if (file) {
+            const start = Math.min(...candidates.map(item => item.start));
+            const input = createReadStream(file, { start });
+            try {
+                for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+                    if (!line.includes('background-completion-batch'))
+                        continue;
+                    let entry;
+                    try {
+                        entry = JSON.parse(line);
+                    }
+                    catch {
+                        continue;
+                    }
+                    for (const id of completionIds(entry)) {
+                        if (typeof id === 'string' && matches.get(id) === entry.id)
+                            saved.add(id);
+                    }
+                    if (saved.size === candidates.length)
+                        break;
+                }
+            }
+            finally {
+                input.destroy();
+            }
+        }
+        for (const item of candidates) {
+            if (waiting.get(item.id) !== item || (file && !saved.has(item.id)))
+                continue;
+            waiting.delete(item.id);
+            item.finish(item.active(matches.get(item.id)));
+        }
+        return candidates.some(item => waiting.get(item.id) === item);
+    }
+    function schedule() {
+        if (!waiting.size || scheduled)
+            return;
+        if (checking) {
+            dirty = true;
+            return;
+        }
+        scheduled = setImmediate(async () => {
+            scheduled = undefined;
+            checking = true;
+            let incomplete = true;
+            try {
+                incomplete = !!(await check());
+            }
+            catch { }
+            checking = false;
+            if (dirty) {
+                dirty = false;
+                schedule();
+            }
+            else if (waiting.size && incomplete && !retry && attempts < 5) {
+                retry = setTimeout(() => { retry = undefined; schedule(); }, 100 * 2 ** attempts++);
+                retry.unref();
+            }
+        });
+    }
+    pi.on?.('message_end', event => {
+        if (event.message.role === 'custom' && event.message.customType === 'background-completion-batch')
+            schedule();
+    });
+    pi.on?.('agent_settled', schedule);
+    return {
+        wait(item) { waiting.set(item.id, item); attempts = 0; schedule(); },
+        clear() {
+            waiting.clear();
+            clearImmediate(scheduled);
+            clearTimeout(retry);
+            scheduled = retry = undefined;
+            dirty = false;
+        },
+    };
+}
 export function createManagedBackgroundFrontend(pi, routing) {
     let directAvailability = { status: 'untested' };
     const profile = routing?.profile;
@@ -35,6 +140,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
     const managedOnly = new Set(['wait_for_operations', 'acknowledge_operation_result', 'bg_task_wait_cancel', 'bg_task_wait_list', 'watch_delivery']);
     const managedRegistrations = [];
     let ctx, generation = 0, refresh, dirty = false;
+    const confirmations = completionReceipts(pi, () => ctx);
     let rows = [], legacyRows = [];
     const details = new Map(), logs = new Map();
     let observationRevision = 0;
@@ -70,6 +176,8 @@ export function createManagedBackgroundFrontend(pi, routing) {
     const adoptContext = (context) => {
         const scope = scopeOf(context);
         if (adoptedScope !== undefined && adoptedScope !== scope) {
+            confirmations.clear();
+            queued.clear();
             branchIndex = undefined;
             ownership.clear();
             rows = [];
@@ -261,9 +369,9 @@ export function createManagedBackgroundFrontend(pi, routing) {
                 };
                 const proof = recovery ? recoveryProof() : captured.sessionManager.getBranch().some((entry) => {
                     const message = entry.type === 'custom_message' ? entry : entry.message;
-                    return item.notification.urgent ? message?.customType === item.notification.event.customType && message.details?.urgentEventId === item.receiptId : message?.customType === 'background-completion-batch' && message.details?.completionEventIds?.includes(item.receiptId);
+                    return n.urgent ? message?.customType === n.event.customType && message.details?.urgentEventId === item.receiptId : completionIds(entry).includes(item.receiptId);
                 });
-                if (proof) {
+                if (proof && n.urgent) {
                     receipt(true);
                     continue;
                 }
@@ -298,10 +406,31 @@ export function createManagedBackgroundFrontend(pi, routing) {
                         deliver();
                     continue;
                 }
+                const file = captured.sessionManager.getSessionFile?.();
+                let start = 0;
+                if (file && !proof) {
+                    try {
+                        start = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+                    }
+                    catch { }
+                }
+                const confirm = () => {
+                    if (!active(n.origin, n.branchId)) {
+                        receipt(false, 'Recipient changed during delivery');
+                        return;
+                    }
+                    confirmations.wait({ id: item.receiptId, start, active: entryId => active(n.origin, n.branchId)
+                            && (!file || (file === ctx?.sessionManager.getSessionFile() && onBranch(ctx.sessionManager, entryId))),
+                        finish: saved => receipt(saved, saved ? undefined : 'Recipient changed during delivery') });
+                };
+                if (proof) {
+                    confirm();
+                    continue;
+                }
                 getCallbackBatcher(pi).enqueue({ ...n.event, source: 'background-task', id: n.taskId, label: n.taskId, status: n.waitId ? `${n.status}; wait ${n.waitId} ready` : n.status,
                     detailTool: 'bg_task_status', outcome: n.outcome, callback: true, receiptId: item.receiptId,
                     getSuppressionReason: () => active(n.origin, n.branchId) ? undefined : 'The originating session or branch is no longer active',
-                    onDelivered: () => receipt(true), onSuppressed: (reason) => receipt(false, reason) });
+                    onDelivered: confirm, onSuppressed: (reason) => receipt(false, reason) });
             }
             pendingAttention = deferredAttention;
             if (pendingAttention.size) {
@@ -359,6 +488,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                 void reconcile().catch(() => undefined);
         },
         close() {
+            confirmations.clear();
             clearTimeout(handoffRetry);
             clearTimeout(attentionRetry);
             handoffRetry = attentionRetry = undefined;
