@@ -1,10 +1,12 @@
 import { appendFileSync, readFileSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { Server } from "node:net";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { PiUiHandle } from "../../src/interaction.ts";
+import { limits } from "../../src/jsx/limits.ts";
 
 const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
@@ -26,6 +28,24 @@ export default function (pi: ExtensionAPI) {
   let boundRef: string | undefined;
   let previousRef: string | undefined;
   let viewHandle: PiUiHandle | undefined;
+  if (jsxPage) {
+    const threads = createRequire(import.meta.url)("node:worker_threads") as typeof import("node:worker_threads");
+    const Worker = threads.Worker;
+    threads.Worker = new Proxy(Worker, {
+      construct(target, args, newTarget) {
+        const [file, options] = args;
+        if (file instanceof URL && file.pathname.endsWith("/runtime/compiler.mjs")) {
+          log("jsx-compiler-start", { bytes: Buffer.byteLength(options.workerData) });
+        }
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    syncBuiltinESMExports();
+    pi.on("session_shutdown", () => {
+      threads.Worker = Worker;
+      syncBuiltinESMExports();
+    });
+  }
   if (resultPage) {
     const listen = Server.prototype.listen;
     Server.prototype.listen = function (...args: unknown[]) {
@@ -61,7 +81,7 @@ export default function (pi: ExtensionAPI) {
       if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
       if (turns > 1 || scenario?.startsWith("page-opt-out-") || scenario?.startsWith("page-text-") ||
           ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-pasted-skill",
-            "page-jsx-ordinary", "page-jsx-unbound"].includes(scenario!)) ctx.shutdown();
+            "page-jsx-ordinary", "page-jsx-unbound", "page-jsx-invalid-fallback"].includes(scenario!)) ctx.shutdown();
     });
     if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
       pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
@@ -245,15 +265,22 @@ export default function (pi: ExtensionAPI) {
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
       if (jsxPage) {
+        const asciiOverflow = scenario === "page-jsx-ascii-limit" || scenario === "page-jsx-invalid-fallback";
+        const calculator = () => readFileSync(new URL("./local-calculator.jsx", import.meta.url), "utf8");
         const jsx = scenario === "page-jsx-invalid" ? 'import thing from "other"; export default () => <p>{thing}</p>;' :
+          asciiOverflow ? "export default () => <p/>".padEnd(limits.sourceBytes + 1) :
+          scenario === "page-jsx-at-limit" ? calculator().padEnd(limits.sourceBytes) :
           scenario === "page-jsx-limit" ? "/* " + "点".repeat(25_000) + " */ export default () => <p>Hello</p>;" :
           scenario === "page-jsx-dynamic" ? 'export default () => <button onClick={() => import("react")}>Load</button>;' :
           scenario === "page-jsx-dom" ? 'export default () => <p>{[typeof fetch, typeof document, typeof localStorage, typeof process].join(",")}</p>;' :
           scenario === "page-jsx-stall" ? 'export default () => <button onClick={() => { while (true) {} }}>Stall</button>;' :
-          readFileSync(new URL("./local-calculator.jsx", import.meta.url), "utf8");
-        content = requests === 1 ? [call("ui_render", { title: "Purchase amount", jsx,
+          calculator();
+        const publicTable = asciiOverflow
+          ? { columns: ["Guests"], rows: scenario === "page-jsx-invalid-fallback" ? [[4, 80]] : [[4]] }
+          : { columns: ["Guests", "Grams per guest"], rows: [[4, 80]] };
+        content = requests === 1 ? [call("ui_render", { title: asciiOverflow ? "Fallback" : "Purchase amount", jsx,
           ...(scenario === "page-jsx-ordinary" ? {} : { intent: "result-page" }),
-          publicTable: { columns: ["Guests", "Grams per guest"], rows: [[4, 80]] }, actions: ["reset"],
+          publicTable, actions: ["reset"],
           ...(scenario === "page-jsx" ? { ref: null, path: null, key: null, columns: null, details: null, fields: null, includeKeys: null, publicQuestion: null } : {}),
           ...(scenario === "page-jsx-unbound" ? { ref: "untrusted" } : {}),
         })] : [{ type: "text", text: requests === 2 ? "Four guests need 320 g at 80 g per guest." : "Next question answered." }];
