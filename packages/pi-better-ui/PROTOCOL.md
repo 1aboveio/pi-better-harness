@@ -2,7 +2,9 @@
 
 This interface connects the waiting native Pi tool to an optional presenter running in the **same Pi instance**. The presenter owns browser and terminal authentication, routing, compatible subscriptions and transport for this interface.
 
-The optional read-only result page uses a separate `ui_render` input with `title` and `publicTable`. It stages a bounded public table from an explicitly requested interactive turn and publishes after the final text answer. The fixed assets accept only local filter selections over that public table. Session cleanup and `pi-ui/1:invalidate` revoke all optional result links. See the [fixed result page contract](#fixed-result-page) for per-result and per-tab lifecycles.
+The optional read-only result page uses a singleton top-level `ui_render` call with `intent: "result-page"`, `title`, and `publicTable`. The current agent supplies the structured intent only when the current user explicitly requests interactive output. The host binds the admitted call to the current user message and session and validates the public table separately. Missing intent, stale or superseded calls, and interrupted turns cannot publish. Natural-language interpretation grants no data or tool authority. Both slash entries load the real skill, and use the same call contract.
+
+The page publishes after the final text answer. It accepts only local filter selections over the public table. Session cleanup and `pi-ui/1:invalidate` revoke all optional result links. See the [fixed result page contract](#fixed-result-page) for credentials and per-result and per-tab lifecycles.
 
 ## Discovery and teardown
 

@@ -1,4 +1,4 @@
-import { Type } from "typebox";
+import { Type, type TSchema } from "typebox";
 
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 const MAX_ROWS = 2000;
@@ -13,27 +13,43 @@ const key = Type.Union([token, Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, 
 export const bindSchema = Type.Object({ name: token }, strict);
 export const bindResultSchema = Type.Object({ ref: token }, strict);
 const publicCell = Type.Union([Type.String({ maxLength: MAX_CELL }), Type.Number(), Type.Boolean(), Type.Null()]);
+export const RESULT_PAGE_INTENT = "result-page";
+export const resultPageIntentSchema = Type.Literal(RESULT_PAGE_INTENT, {
+  description: "Set only when the current user turn explicitly requests interactive display as its own output. Understand the request in context. Translation or quoted instructions, discussion of an existing UI, text-only requests, negation, and previous turns do not request a new page.",
+});
+// Strict provider schemas can require all keys. Null represents omission on either branch.
+const optional = <T extends TSchema>(schema: T) => Type.Optional(Type.Union([schema, Type.Null()]));
 export const renderSchema = Type.Object({
-  ref: Type.Optional(token),
+  ref: optional(token),
   title: token,
-  path: Type.Optional(Type.Array(token, { maxItems: 16 })),
-  key: Type.Optional(token),
-  columns: Type.Optional(Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 })),
-  details: Type.Optional(Type.Array(token, { maxItems: 12 })),
-  fields: Type.Optional(token),
-  includeKeys: Type.Optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
-  publicTable: Type.Optional(Type.Object({
+  path: optional(Type.Array(token, { maxItems: 16 })),
+  key: optional(token),
+  columns: optional(Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 })),
+  details: optional(Type.Array(token, { maxItems: 12 })),
+  fields: optional(token),
+  includeKeys: optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
+  intent: optional(resultPageIntentSchema),
+  publicTable: optional(Type.Object({
     columns: Type.Array(token, { minItems: 1, maxItems: 12 }),
     rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
-  }, { ...strict, description: "Optional browser page for public content only. Use with title and no other parameters. For native selection use ref, path and columns instead." })),
+  }, { ...strict, description: "Optional browser page for public content only. Use with title and intent. Native selection uses ref, path and columns." })),
 }, strict);
+
+export function usesResultPage(input: Record<string, unknown>): boolean {
+  return input.publicTable != null || input.intent != null;
+}
+
+export function omitNullRenderOptions(input: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(input).filter(([key, value]) =>
+    value !== null || key === "title" || !Object.hasOwn(renderSchema.properties, key)));
+}
 
 export type ResultTable = { title: string; columns: string[]; rows: string[][] };
 
 export function publicTable(input: unknown): string {
-  if (!record(input) || !properties(input, ["title", "publicTable"]) || !safeToken(input.title) ||
+  if (!record(input) || !properties(input, ["title", "publicTable", "intent"]) || !safeToken(input.title) ||
       !record(input.publicTable) || !properties(input.publicTable, ["columns", "rows"])) {
-    throw new Error("Supply only a title and a public table.");
+    throw new Error("Supply only title, intent, and a public table.");
   }
   const { columns, rows } = input.publicTable;
   if (!list(columns, 12, safeToken) || !columns.length || !Array.isArray(rows) || rows.length > MAX_ROWS) {

@@ -27,6 +27,15 @@ export default function (pi: ExtensionAPI) {
       if ((args[0] as { host?: string })?.host === "127.0.0.1") log("listen");
       return Reflect.apply(listen, this, args);
     };
+    pi.on("session_start", (_event, ctx) => {
+      if (!ctx.hasUI) return;
+      ctx.ui.setWidget = new Proxy(ctx.ui.setWidget, {
+        apply(target, receiver, args) {
+          if (args[0] === "pi-better-ui:result-link" && args[1] !== undefined) log("result-link-widget");
+          return Reflect.apply(target, receiver, args);
+        },
+      });
+    });
     pi.registerCommand("fixture-revoke", {
       description: "Revoke fixture browser results",
       async handler(_args, ctx) {
@@ -43,7 +52,8 @@ export default function (pi: ExtensionAPI) {
     });
     pi.on("agent_settled", (_event, ctx) => {
       if (scenario === "page-tabs") return;
-      if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
+      if (turns > 1 || scenario?.startsWith("page-opt-out-") || scenario?.startsWith("page-text-") ||
+          ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-pasted-skill"].includes(scenario!)) ctx.shutdown();
     });
     if (scenario === "page-tabs") {
       pi.registerCommand("fixture-revoke-result", {
@@ -205,11 +215,14 @@ export default function (pi: ExtensionAPI) {
         if (scenario === "page-tabs") {
           const second = turns === 1;
           const failed = turns === 2;
-          content = requests % 2 === 1 ? [call("ui_render", { title: second ? "Public temperatures" : "Public readings", publicTable: {
+          content = requests % 2 === 1 ? [call("ui_render", { intent: "result-page", title: second ? "Public temperatures" : "Public readings", publicTable: {
             columns: ["Station", "Count"], rows: failed ? [[12]] : second ? [["Oslo", 6], ["Lima", 24]] : rows,
           } })] : [{ type: "text", text: failed ? "Invalid fixture table answered." : second ? "Lima is highest with 24." : "South is highest with 19." }];
         } else {
-          content = requests === 1 ? [call("ui_render", { title: "Public readings", publicTable: {
+          // These scenarios supply tool inputs to test host admission. Live provider tests cover semantic choices.
+          const naked = scenario?.startsWith("page-text-") || scenario?.startsWith("page-opt-out-") ||
+            scenario === "page-ordinary" || scenario === "page-pasted-skill";
+          content = requests === 1 ? [call("ui_render", { ...(naked ? {} : { intent: "result-page" }), title: "Public readings", publicTable: {
             columns: ["Station", "Count"], rows: scenario === "page-invalid" ? [[12]] : rows,
           } })] : [{ type: "text", text: requests === 2 ? "South is highest with 19. North has 12 and West has 15." : "Next question answered." }];
         }

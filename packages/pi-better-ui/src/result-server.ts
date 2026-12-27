@@ -102,7 +102,7 @@ export class ResultServer {
   #publications = new Map<string, Publication>();
   #listener?: Listener;
   #closed = false;
-  #publishing = 0;
+  #publishing = new Set<() => boolean>();
   #tabCount = 0;
   #nextResult = 0;
   #events = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: 1024, perMessageDeflate: false,
@@ -110,13 +110,14 @@ export class ResultServer {
 
   constructor(private readonly now = () => performance.now(), private readonly options: Options = {}) {}
 
-  async publish(body: string, available: () => boolean): Promise<{ reference: string; label: string }> {
-    if (this.#closed || !available()) throw new Error("Result is unavailable.");
+  async publish(body: string, available: () => boolean, current = available): Promise<{ reference: string; label: string }> {
+    const canPublish = () => !this.#closed && current();
+    if (!canPublish()) throw new Error("Result is unavailable.");
     const rowCount = JSON.parse(body).rows.length as number;
-    ++this.#publishing;
+    this.#publishing.add(canPublish);
     try {
       const host = await (this.#listener ??= this.#start()).ready;
-      if (this.#closed || !available()) throw new Error("Result is unavailable.");
+      if (!canPublish()) throw new Error("Result is unavailable.");
       if (this.#publications.size >= MAX_RESULTS) throw new Error("The local results limit has been reached.");
 
       const id = randomUUID();
@@ -128,7 +129,7 @@ export class ResultServer {
       this.#publications.set(id, { reference, label, body, rowCount, credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
       return { reference, label };
     } finally {
-      --this.#publishing;
+      this.#publishing.delete(canPublish);
       this.#stopWhenIdle();
     }
   }
@@ -200,7 +201,7 @@ export class ResultServer {
   }
 
   #stopWhenIdle() {
-    if (this.#publications.size === 0 && this.#publishing === 0) this.#stopListener();
+    if (this.#publications.size === 0 && this.#publishing.size === 0) this.#stopListener();
   }
 
   #stopListener() {
@@ -221,6 +222,8 @@ export class ResultServer {
       return [route, { type, body }] as const;
     })));
     signal.throwIfAborted();
+    // A newer admitted call can keep a shared startup live after the first call expires.
+    if (!Array.from(this.#publishing).some(current => current())) throw new Error("Result is unavailable.");
     let host: string;
     const server = createServer({ maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 5000 }, (request, response) => {
       void this.#serve(request, response, host, assets).catch(() => {
