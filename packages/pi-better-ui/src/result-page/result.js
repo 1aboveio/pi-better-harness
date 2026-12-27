@@ -18,7 +18,7 @@ let release = () => {};
 let mount;
 let closed = false;
 
-function unavailable() {
+function unavailable(message = "This link is missing, expired, or no longer available.") {
   closed = true;
   release();
   mount?.dispose();
@@ -35,7 +35,7 @@ function unavailable() {
   head.replaceChildren();
   body.replaceChildren();
   status.hidden = false;
-  status.textContent = "This link is missing, expired, or no longer available.";
+  status.textContent = message;
 }
 
 function renderInteractive(jsx, columns, rows, render, available, onReady) {
@@ -97,6 +97,11 @@ async function openResult() {
   const response = await fetch(route, {
     method: "POST", headers: { Authorization: `Bearer ${token}` }, credentials: "omit", cache: "no-store",
   });
+  if (response.status === 429) {
+    const { limit } = await response.json();
+    if (limit === "tabs") return unavailable("The local result tab limit has been reached. Close a result tab and reload this page.");
+    if (limit === "workers") return unavailable("The local interactive result tab limit has been reached. Close an interactive result tab and reload this page.");
+  }
   if (!response.ok) return unavailable();
   const { instance, expiresIn, controlled, binding, jsx, table: { title, columns, rows } } = await response.json();
   const deadline = requestStarted + expiresIn;
@@ -162,6 +167,7 @@ async function openResult() {
     body.replaceChildren();
     interactive.replaceChildren(staged.surface);
     mount = staged.mount;
+    staged.committed = true;
     interactive.hidden = interactive.inert = false;
     viewVersion = frame.viewVersion;
     version = frame.selectionVersion;
@@ -174,7 +180,7 @@ async function openResult() {
     heading.textContent = document.title = presented.title;
     generated = true;
     reset.hidden = !staged.frame.jsx.reset;
-    reset.onclick = reset.hidden ? null : () => {
+    reset.onclick = () => {
       mount?.dispose();
       mount = staged.start(selected);
     };
@@ -189,7 +195,7 @@ async function openResult() {
   async function prepareCandidate(frame) {
     if (candidate || frame.selectionVersion !== version || frame.connectionVersion !== connectionVersion) return;
     const surface = document.createElement("div");
-    const staged = candidate = { frame, surface, mount: undefined, acknowledging: false };
+    const staged = candidate = { frame, surface, mount: undefined, acknowledging: false, committed: false };
     const current = () => candidate === staged && !lifetime.signal.aborted && frame.connectionVersion === connectionVersion;
     const acknowledge = async ready => {
       if (!current()) return;
@@ -219,20 +225,22 @@ async function openResult() {
         generated = result.state === "ready";
         interactive.inert = !generated;
         interactiveStatus.hidden = generated;
-        interactiveStatus.textContent = result.state === "failed" ? "The updated view stopped. Use the terminal answer." : "Starting interactive view…";
+        const failed = result.state === "failed";
+        interactiveStatus.textContent = failed ? "The updated view stopped and its state was reset. Try again or use the terminal answer." : "Starting interactive view…";
+        reset.hidden = !failed && !(generated && frame.jsx.reset);
         if (generated) actions.connected(undefined, false);
         else actions.hidden();
         updateActions();
       };
       staged.start = selection => start(selection, installed);
       staged.mount = start(frame.rows, result => {
-        if (mount === staged.mount) return installed(result);
+        if (staged.committed) return installed(result);
         if (result.state === "ready") void acknowledge(true);
         if (result.state === "failed") void acknowledge(false);
       });
     } catch { void acknowledge(false); }
   }
-  const deadlineTimer = setTimeout(unavailable, Math.max(0, deadline - performance.now()));
+  const deadlineTimer = setTimeout(() => unavailable(), Math.max(0, deadline - performance.now()));
   let socket, retryTimer, connectTimer;
   release = () => {
     if (lifetime.signal.aborted) return;
@@ -450,7 +458,7 @@ async function openResult() {
   connect();
 }
 
-window.addEventListener("pagehide", unavailable);
+window.addEventListener("pagehide", () => unavailable());
 window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
 window.addEventListener("hashchange", () => { unavailable(); location.reload(); });
-openResult().catch(unavailable);
+openResult().catch(() => unavailable());

@@ -26,7 +26,15 @@ The host accepts basic text and layout elements, lists, tables, buttons, text an
 
 The source cap is 64 KiB and the compiled code and input are capped individually at 128 KiB. The compiler worker uses V8 heap and stack limits and a three-second watchdog. Each browser mount has one Worker and one QuickJS VM with a 16 MiB guest heap, a 512 KiB QuickJS stack cap, a one-second guest startup turn, and 75 ms per guest event turn. Host watchdogs allow up to four seconds for startup and 750 ms per interaction. Limits include 512 nodes, 256 SVG nodes, 512 path tokens, coordinate magnitude 100,000, a 160 KiB patch, a bounded materialized projection, and a 12 KiB event. The host keeps one turn in flight plus at most 32 queued events. Adjacent input and pointer motion for the same route may coalesce. Queue overflow fails closed for discrete events.
 
-These are per-instance enforcement values. QuickJS heap telemetry excludes Worker and browser overhead. Session totals and production capacity are owned by the consuming service and require separate measurements.
+These are per-instance enforcement values. QuickJS heap telemetry excludes Worker and browser overhead.
+
+### Session resource budget
+
+The result service admits up to 17 generated tabs plus one staged replacement, for an aggregate reservation of up to 288 MiB of QuickJS heap per session. The 16 publication and 32 tab ceilings also bound retained public payloads and fixed-table rendering. A Worker that stops or is reset releases the engine and mounted projection. Its tab retains the right to restart. See the [result service contract](PROTOCOL.md#fixed-result-page) for the admission and recovery behavior.
+
+Chrome manages renderer processes, the WebAssembly backing store, DOM and shared memory separately. The service controls their inputs and concurrency through the runtime and admission limits. Browser RSS depends on renderer process placement, the public payload, and browser and OS behavior. In the #1383 packed Pi 1.10.0 and Chrome 158 macOS probe, 17 open generated tabs showed about 3.6 GiB sampled Chrome process-tree RSS sum, with about 0.86 MiB in each guest for the small public fixture. The 32-tab fixed-table run showed about 4.1 GiB sampled Chrome RSS sum. Process RSS sums can count shared pages more than once. The measurements support the tested concurrency bounds and describe those workloads only.
+
+### Standalone runtime regression
 
 ```sh
 npm run build:runtime -w pi-better-ui

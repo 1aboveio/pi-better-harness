@@ -22,6 +22,8 @@ type Ticket = {
   error?: string;
 };
 const missing = "No current snapshot. Ask the user before reading again.";
+const updateFailure = "The result view could not be updated. The terminal answer remains available.";
+const updateCapacity = "The interactive result limit has been reached. Close an interactive result tab and try again.";
 const solo = (name: string) => `Call ${name} alone as a top-level tool.`;
 const output = (text: string, terminate = false) => ({ content: [{ type: "text" as const, text }], details: {}, ...(terminate ? { terminate } : {}) });
 const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
@@ -191,7 +193,7 @@ export default function (pi: ExtensionAPI) {
       const ok = update && update.admission.turn === pageTurn && pageTurn.latest === update.admission &&
         finalText && !("aborted" in event && event.aborted) && !update.signal?.aborted &&
         browser === update.target.server && await update.target.server.prepareReplacement(update.target.target, update.replacement);
-      if (!ok) ctx.ui.notify("The result view could not be updated. The terminal answer remains available.", "warning");
+      if (ok !== true) ctx.ui.notify(ok === "capacity" ? updateCapacity : updateFailure, "warning");
     }
     const page = pendingPage;
     pendingPage = undefined;
@@ -213,7 +215,7 @@ export default function (pi: ExtensionAPI) {
     if (process.env.PI_TUI_WRITE_LOG || process.env.PI_TUI_DEBUG === "1" || process.env.PI_TUI_DEBUG_REDRAW === "1") {
       throw new Error("Terminal render logging is enabled.");
     }
-    const [{ ResultServer }, { installResultLinks }] = await Promise.all([import("./result-server.ts"), import("./result-link.ts")]);
+    const [{ ResultServer, ResultCapacityError }, { installResultLinks }] = await Promise.all([import("./result-server.ts"), import("./result-link.ts")]);
     if (!current()) return;
     clearResultLinks ??= installResultLinks(ctx.ui, (url, id) => browser?.terminalTarget(url, id));
     browser ??= new ResultServer(undefined, {
@@ -229,8 +231,8 @@ export default function (pi: ExtensionAPI) {
       onDisconnect: followup.disconnected,
       onReconnect: followup.reconnected,
       onReplace: followup.replaced,
-      onUpdateFailure: () => {
-        if (scope === scopeOf(ctx)) ctx.ui.notify("The result view could not be updated. The terminal answer remains available.", "warning");
+      onUpdateFailure: capacity => {
+        if (scope === scopeOf(ctx)) ctx.ui.notify(capacity ? updateCapacity : updateFailure, "warning");
       },
       onSelection(selection) {
         try { followup.selected(selection); }
@@ -242,7 +244,12 @@ export default function (pi: ExtensionAPI) {
       approveData: (label, range, signal) => ctx.ui.confirm(`Authorize read for ${label}?`, range, { signal }),
       onData: (label, kind, count) => ctx.ui.notify(`${label}: ${count} ${kind === "iris-sample" ? "sample rows" : "linked issues"} delivered.`, "info"),
     });
-    const { reference, label } = await browser.publish(body, available, current, question, controlled, jsx);
+    const publication = await browser.publish(body, available, current, question, controlled, jsx).catch(error => {
+      if (!(error instanceof ResultCapacityError)) throw error;
+      if (current()) ctx.ui.notify(question ? `${error.message} Choose in Pi.` : error.message, "warning");
+    });
+    if (!publication) return;
+    const { reference, label } = publication;
     if (current()) ctx.ui.notify(`${question ? `${question.text} ` : ""}\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
   }
 

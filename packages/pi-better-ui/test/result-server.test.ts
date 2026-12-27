@@ -541,7 +541,9 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
   }
 
   const own = session();
-  const link = await publish(own.server, body, own.available);
+  const { reference } = await own.server.publish(body, own.available, undefined, undefined, undefined,
+    { code: "fixture", reset: false, actions: ["select"] });
+  const link = own.server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
   const { instance } = await open(link);
   const tab = connect(t, link, instance);
   const [ready] = await tab.ready;
@@ -556,7 +558,7 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     if (size !== 1 && size !== 16) continue;
     const before = { ...own.counts };
     const unrelated = others.map(session => ({ ...session.counts }));
-    const changed = await tabRequest(link, instance, "POST", change(target, size === 1 ? [] : null));
+    const changed = await tabRequest(link, instance, "POST", change(target, [0]));
     assert.equal(changed.status, 200);
     const stale = target;
     target = JSON.parse(changed.body);
@@ -566,6 +568,11 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     t.diagnostic(`${size} unrelated sessions: ${JSON.stringify(increments)} in the owner, all increments zero elsewhere`);
     assert.equal(await tabRequest(link, instance, "POST", change(stale, [0])).then(reply => reply.status), 409);
     assert.equal(own.counts.callbacks, before.callbacks + 1);
+    if (size === 1) {
+      const cleared = await tabRequest(link, instance, "POST", change(target, null));
+      assert.equal(cleared.status, 200);
+      target = JSON.parse(cleared.body);
+    }
   }
 
   const prompt = "/ui-ask current What is in this selection?";
@@ -697,6 +704,73 @@ test("failed publications leave healthy links and a new session rejects old resu
   replay.host = new URL(next).host;
   assert.equal((await resultRequest(replay.href)).status, 404);
   assert.equal((await tabRequest(next, instance, "DELETE")).status, 404);
+});
+
+test("capacity reserves generated tab and replacement Workers without evicting open tabs", async t => {
+  let now = 0;
+  const server = new ResultServer(() => now);
+  t.after(() => server.close());
+  const jsx = { code: "fixture", reset: true };
+  const generated = async () => {
+    const { reference } = await server.publish(body, () => true, undefined, undefined, undefined, jsx);
+    return server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  };
+  const original = await generated();
+  const { instance: old } = await open(original);
+  now++;
+  const link = await generated();
+  const fixed = await publish(server, body, () => true);
+  const active = await open(link);
+  const fixedTab = await open(fixed);
+  const fixedSocket = connect(t, fixed, fixedTab.instance);
+  const activeSocket = connect(t, link, active.instance);
+  await Promise.all([fixedSocket.ready, activeSocket.ready]);
+  await Promise.all(Array.from({ length: 14 }, () => open(link)));
+  const full = async (limit: string, url = link) => {
+    const response = await resultRequest(url);
+    assert.equal(response.status, 429);
+    assert.deepEqual(JSON.parse(response.body), { limit });
+  };
+  const stage = async (tab: Instance, connection: ReturnType<typeof connect>, url: string, ready: boolean,
+    whileStaged: () => Promise<void>) => {
+    const nextFrame = once(connection.socket, "message");
+    const outcome = server.prepareReplacement(server.targetForLabel(tab.label)!.target, { title: "Next", jsx });
+    const [frame] = await nextFrame;
+    const { kind, updateId } = JSON.parse(frame.toString());
+    assert.equal(kind, "prepare-ui");
+    await whileStaged();
+    assert.equal((await resultRequest(url, {
+      route: `/result/${tab.resultId}/instances/${tab.instanceId}/replacement`, headers: { Authorization: `Bearer ${tab.token}` },
+      body: JSON.stringify({ updateId, ready }),
+    })).status, 204);
+    assert.equal(await outcome, ready);
+  };
+  await stage(fixedTab.instance, fixedSocket, fixed, false, () => full("workers"));
+  const seventeenth = await open(link);
+  await connect(t, link, seventeenth.instance).ready;
+  await full("workers");
+  assert.equal(await server.prepareReplacement(fixedSocket.events[0], { title: "Next", jsx }), "capacity");
+  await stage(active.instance, activeSocket, link, true, () => full("workers"));
+  assert.equal(server.publicSummary(server.targetForLabel(active.instance.label)!.target)?.title, "Next");
+
+  // Expiring just one publication returns its Worker reservation without closing newer tabs.
+  now = RESULT_TTL_MS;
+  assert.equal((await resultRequest(original)).status, 404);
+  assert.equal((await tabRequest(original, old, "DELETE")).status, 404);
+  await stage(fixedTab.instance, fixedSocket, fixed, true, () => full("workers"));
+  await full("workers");
+  assert.equal((await tabRequest(link, seventeenth.instance, "DELETE")).status, 204);
+  const recovered = await open(link);
+
+  const fallback = await server.publish(body, () => true, undefined, undefined, undefined, { failure: "invalid" });
+  const fallbackLink = server.terminalTarget(fallback.reference, new URL(fallback.reference).hash.slice(1))!;
+  await open(fallbackLink);
+  await Promise.all(Array.from({ length: 14 }, () => open(fixed)));
+  await full("tabs", fixed);
+  assert.equal((await tabRequest(link, recovered.instance, "DELETE")).status, 204);
+  await open(link);
+  assert.ok(server.targetForLabel(active.instance.label));
+  assert.ok(server.targetForLabel(fixedTab.instance.label));
 });
 
 test("the renderer and its diagnostics see a reference while the terminal writer receives a clickable credential", async t => {

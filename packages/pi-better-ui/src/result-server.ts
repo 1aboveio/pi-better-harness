@@ -12,6 +12,8 @@ const LOOPBACK = "127.0.0.1";
 export const RESULT_TTL_MS = 15 * 60 * 1000;
 const MAX_RESULTS = 16;
 const MAX_TABS = 32;
+// One further Worker can stage a replacement without displacing the current view.
+const MAX_WORKER_TABS = 17;
 const MAX_SELECTION_BYTES = 16 * 1024;
 const TAB_LEASE_MS = 15_000;
 const EVENT_PROTOCOL = "pi-result-v1";
@@ -88,7 +90,7 @@ type Listener = { stop: AbortController; ready: Promise<string>; server?: Return
 type ActiveRequest = { request: ResultRequest; timer: NodeJS.Timeout; deadline: number; suppressed: boolean };
 type ActiveData = { target: ResultTarget; stop: AbortController };
 type Candidate = { target: ResultTarget; tab: Tab; id: string; table: ResultTable; jsx: CompiledResult;
-  rows: readonly number[] | null; timer: NodeJS.Timeout; finish: (success: boolean) => void };
+  addsWorker: boolean; rows: readonly number[] | null; timer: NodeJS.Timeout; finish: (success: boolean) => void };
 type ResultFrame = ResultActionFrame | ReplacementFrame | (RequestAddress & { kind: "data" } & DataReturn) | (ResultTarget & (
   { kind: "ready"; rows: ResultSelection["rows"]; updateId?: string; question?: { id: string; text: string } } | { kind: "selection" }
 ));
@@ -101,7 +103,7 @@ type Options = {
   onReconnect?: (selection: ResultSelection) => void;
   onSelection?: (selection: ResultSelection) => void;
   onReplace?: (selection: ResultSelection) => void;
-  onUpdateFailure?: () => void;
+  onUpdateFailure?: (capacity?: "capacity") => void;
   canExplain?: () => boolean;
   canReadData?: () => boolean;
   onExplain?: (request: ResultRequest) => boolean;
@@ -131,6 +133,8 @@ function rowsValid(rows: unknown, rowCount: number): rows is number[] | null {
   return true;
 }
 
+export class ResultCapacityError extends Error {}
+
 export class ResultServer {
   #publications = new Map<string, Publication>();
   #runtimeAssets = new Map<string, Promise<Buffer | undefined>>();
@@ -139,6 +143,7 @@ export class ResultServer {
   #closed = false;
   #publishing = new Set<() => boolean>();
   #tabCount = 0;
+  #workerTabs = 0;
   #nextResult = 0;
   #active?: ActiveRequest;
   #data?: ActiveData;
@@ -157,7 +162,8 @@ export class ResultServer {
     try {
       const host = await (this.#listener ??= this.#start()).ready;
       if (!canPublish()) throw new Error("Result is unavailable.");
-      if (this.#publications.size >= MAX_RESULTS) throw new Error("The local results limit has been reached.");
+      if (this.#publications.size >= MAX_RESULTS) throw new ResultCapacityError(
+        "The local results limit has been reached. Wait for a result link to expire, then try again.");
 
       const id = randomUUID();
       const reference = `http://${host}/#${id}`;
@@ -212,19 +218,21 @@ export class ResultServer {
     };
   }
 
-  prepareReplacement(target: ResultTarget, replacement: Replacement): Promise<boolean> {
+  prepareReplacement(target: ResultTarget, replacement: Replacement): Promise<boolean | "capacity"> {
     return new Promise(resolve => {
       if (this.#candidate || !this.currentTarget(target)) return resolve(false);
       const result = this.#publications.get(target.resultId)!;
       const tab = result.tabs.get(target.instanceId)!;
       if (result.controlled || result.question?.pending()) return resolve(false);
+      const addsWorker = !this.#usesWorker(result, tab);
+      if (addsWorker && this.#workerTabs >= MAX_WORKER_TABS) return resolve("capacity");
       const previous = tab.revision?.table ?? result.table;
       const table = replacement.table ?? { ...previous, title: replacement.title };
       const { jsx } = replacement;
       const { rows, cleared } = retainRows(previous, table, tab.rows, !!jsx.actions?.includes("select"));
       const id = randomUUID();
       const timer = setTimeout(() => this.#abortCandidate(tab), 10_000).unref();
-      this.#candidate = { target, tab, id, table, jsx, rows, timer, finish: resolve };
+      this.#candidate = { target, tab, id, table, jsx, addsWorker, rows, timer, finish: resolve };
       this.#send(tab, { kind: "prepare-ui", ...target, updateId: id, table, jsx, rows, cleared });
     });
   }
@@ -239,6 +247,11 @@ export class ResultServer {
   }
 
   #jsx(result: Publication, tab: Tab) { return tab.revision?.jsx ?? result.jsx; }
+
+  #usesWorker(result: Publication, tab: Tab) {
+    const jsx = this.#jsx(result, tab);
+    return !!jsx && "code" in jsx;
+  }
 
   selectionAuthorized(target: ResultTarget): boolean {
     const result = this.#publications.get(target.resultId);
@@ -283,6 +296,7 @@ export class ResultServer {
     this.#cancelData(instanceId);
     this.#abortCandidate(tab);
     --this.#tabCount;
+    if (this.#usesWorker(result, tab)) --this.#workerTabs;
     clearTimeout(tab.lease?.timer);
     const socket = tab.socket;
     if (socket) {
@@ -416,7 +430,10 @@ export class ResultServer {
     if (!result || !credential || !matches(authorization, credential) || !this.#available(resultId, result)) return reply(response, 404);
 
     if (!instanceId) {
-      if (this.#tabCount >= MAX_TABS) return reply(response, 429);
+      const limit = this.#tabCount >= MAX_TABS ? "tabs" :
+        result.jsx && "code" in result.jsx && this.#workerTabs + Number(this.#candidate?.addsWorker === true) >= MAX_WORKER_TABS
+          ? "workers" : undefined;
+      if (limit) return reply(response, 429, JSON.stringify({ limit }), "application/json; charset=utf-8");
       return this.#open(response, resultId, result);
     }
     if (!tab || !this.#tabAvailable(result, instanceId, tab)) return reply(response, 404);
@@ -441,6 +458,7 @@ export class ResultServer {
     result.tabs.set(id, tab);
     this.#labels.set(tab.label, { resultId, instanceId: id });
     ++this.#tabCount;
+    if (this.#usesWorker(result, tab)) ++this.#workerTabs;
     this.#lease(result, id, tab);
     const instance = JSON.stringify({ ...this.#selection(resultId, id, tab).target, label: tab.label, token });
     const expiresIn = Math.max(0, Math.floor(result.expires - this.now()));
@@ -523,6 +541,7 @@ export class ResultServer {
     }
     this.#candidate = undefined;
     clearTimeout(candidate.timer);
+    if (candidate.addsWorker) ++this.#workerTabs;
     tab.revision = { id: candidate.id, jsx: candidate.jsx, table: candidate.table };
     tab.rows = candidate.rows;
     ++tab.viewVersion;
@@ -594,7 +613,10 @@ export class ResultServer {
     const deliver = (result: Parameters<ResultRequest["finish"]>[0]) => {
       if (!current()) return;
       if (updating && result.kind === "ui") {
-        void this.prepareReplacement(target, result.replacement).then(ok => { if (!ok) this.options.onUpdateFailure?.(); });
+        void this.prepareReplacement(target, result.replacement).then(outcome => {
+          if (outcome === "capacity") this.#send(tab, { kind: "action", ...address, status: "capacity" });
+          if (outcome !== true) this.options.onUpdateFailure?.(outcome === "capacity" ? outcome : undefined);
+        });
         return;
       }
       const text = result.kind === "text" ? returnText(result.text) : undefined;
