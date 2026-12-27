@@ -73,12 +73,19 @@ test("actual slash alias preserves arguments and leaves Pi to expand the skill",
   const ctx = { mode: "tui", hasUI: true, cwd: "/fixture", sessionManager: { getSessionId: () => "one" } };
   const invoke = (text: string, source = "interactive", streamingBehavior?: string) => hooks.get("input")!({ text, source, streamingBehavior, images: [{ type: "image" }] }, ctx);
   const start = (owner = ctx) => hooks.get("before_agent_start")!({ systemPrompt: "System" }, owner);
+  const provenance = () => {
+    const change = start() as { message: { customType: string; content: string; display: boolean } };
+    assert.deepEqual(Object.keys(change), ["message"]);
+    assert.equal(change.message.customType, "pi-better-ui:skill-invocation");
+    assert.equal(change.message.display, true);
+    assert.match(change.message.content, /explicitly invoked the installed ui-gen skill/);
+  };
   assert.deepEqual(invoke("/ui-gen\t\"page query\""), { action: "transform", text: '/skill:ui-gen "page query"' });
-  assert.match((start() as { systemPrompt: string }).systemPrompt, /explicitly invoked the installed ui-gen skill/);
+  provenance();
   assert.equal(start(), undefined);
   assert.deepEqual(invoke("/ui-gen"), { action: "transform", text: "/skill:ui-gen" });
   assert.equal(invoke("/skill:ui-gen query"), undefined);
-  assert.match((start() as { systemPrompt: string }).systemPrompt, /explicitly invoked the installed ui-gen skill/);
+  provenance();
   for (const text of ["/ui-gen-more", "/skill:ui-gen-more", "Example:\n/ui-gen", '<skill name="ui-gen">foo</skill>']) {
     assert.equal(invoke(text), undefined);
     assert.equal(start(), undefined);

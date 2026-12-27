@@ -21,11 +21,11 @@ export function registerUiGen(pi: ExtensionAPI): void {
     // Pi expands the shipped skill on the original message, keeping its images and arguments.
     return { action: "transform", text: args ? `${skill} ${args}` : skill };
   });
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", (_event, ctx) => {
     const requested = pending;
     pending = undefined;
     if (requested?.session === ctx.sessionManager.getSessionId() && requested.workspace === ctx.cwd) {
-      return { systemPrompt: `${event.systemPrompt}\n\n${invocation}` };
+      return { message: { customType: "pi-better-ui:skill-invocation", content: invocation, display: true } };
     }
   });
   pi.on("session_shutdown", () => { pending = undefined; });
