@@ -352,6 +352,76 @@ def run_result_actions(root, standalone, pi, executable, browser_tmp):
     print(f"result-actions: PASS ({root})", flush=True)
 
 
+def run_result_overlap(root, standalone, pi, executable, browser_tmp):
+    env, command = FIXTURE.prepare(root, standalone, pi, "page-actions")
+    env.update(UI_TEST_ACTION_GATE="1", UI_TEST_ACTION_OVERLAP="1")
+    steer, follow_up = "My different question", "My queued terminal follow-up"
+    fixture = root / "overlap-frames.js"
+    fixture.write_text("""window.resultActionFrames = [];
+window.WebSocket = class extends WebSocket {
+  constructor(...args) {
+    super(...args);
+    this.addEventListener('message', ({data}) => {
+      const frame = JSON.parse(data);
+      if (frame.kind === 'action') window.resultActionFrames.push(frame);
+    });
+  }
+};
+""")
+
+    def explain(data):
+        link = FIXTURE.LINK.search(data)
+        assert link, "Missing local result link"
+        browser("open", link.group().decode())
+        browser("wait", "--text", "3 of 3 rows")
+        browser("fill", "#filter", "South")
+        browser("wait", "#explain:enabled")
+        browser("find", "role", "button", "click", "--name", "Explain visible rows", "--exact")
+        until(lambda: any(e["kind"] == "explanation" and e["turn"] == 3 for e in FIXTURE.trace(root)), "in-flight explanation")
+        return steer + "\r"
+
+    def release(_data):
+        assert [e["number"] for e in FIXTURE.trace(root) if e["kind"] == "request"] == [1, 2, 3]
+        (root / "release-3").touch()
+        return ""
+
+    def observe_page():
+        frames = json.loads(browser("eval", "window.resultActionFrames"))
+        frame, = frames
+        assert (frame["status"], frame["requestId"], frame["text"]) == ("text", 1, "Reading for South is 19.")
+        assert browser("get", "text", "#explanation") == frame["text"]
+        page = browser("get", "text", "body")
+        assert steer not in page and follow_up not in page and "Terminal reply for:" not in page
+
+    def observe_pending(_data):
+        until(lambda: any(e["kind"] == "request" and e["number"] == 5 for e in FIXTURE.trace(root)), "in-flight terminal follow-up")
+        browser("wait", "--text", "Reading for South is 19.")
+        assert [e["number"] for e in FIXTURE.trace(root) if e["kind"] == "turn"] == [1]
+        observe_page()
+        (root / "release-5").touch()
+        return ""
+
+    def observe_settled(_data):
+        requests = [e for e in FIXTURE.trace(root) if e["kind"] == "request"]
+        assert [e["lastPrompt"] for e in requests[3:]] == [steer, follow_up], f"terminal follow-up missing from model input: {requests[3:]}"
+        assert all(e["activeTools"] == ["ui_render"] for e in requests[3:]), requests
+        observe_page()
+        return "/fixture-exit\r"
+
+    steps = [("Open local result", explain), (f"Steering: {steer}", follow_up + "\x1b\r"),
+             (f"Follow-up: {follow_up}", release), (f"Terminal reply for: {steer}.", observe_pending),
+             ("FIXTURE_OVERLAP_SETTLED", observe_settled)]
+    with result_browser(root, env, executable, browser_tmp, init_script=fixture) as browser:
+        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show the public readings"], root, env,
+                                  steps, 140, timeout=40)
+    assert output.index(b"Reading for South is 19.") < output.index(f"Terminal reply for: {steer}.".encode()) < output.index(f"Terminal reply for: {follow_up}.".encode())
+    entries = FIXTURE.trace(root)
+    action, = [e for e in entries if e["kind"] == "explanation"]
+    assert action["rows"] == [["South", "19"]] and not action["tools"] and not action["prior"]
+    assert [e["requests"] for e in entries if e["kind"] == "turn"] == [2, 5]
+    print(f"result-overlap: PASS ({root})", flush=True)
+
+
 def run_result_question(root, standalone, pi, executable, browser_tmp):
     def check(root, env, link):
         browser = stack.enter_context(result_browser(root, env, executable, browser_tmp))
@@ -603,7 +673,7 @@ def main():
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
     cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect",
-             "result-actions", "result-question"]
+             "result-actions", "result-question", "result-overlap"]
     parser.add_argument("--case", choices=cases, action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
@@ -634,6 +704,8 @@ def main():
                         run_result_actions(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     elif case == "result-question":
                         run_result_question(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case == "result-overlap":
+                        run_result_overlap(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     else:
                         run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable, browser_tmp)
 

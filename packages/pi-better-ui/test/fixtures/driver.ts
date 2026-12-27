@@ -3,12 +3,13 @@ import { createHash } from "node:crypto";
 import { Server } from "node:net";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { PiUiHandle } from "../../src/interaction.ts";
 
 const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
 const resultPage = scenario?.startsWith("page-");
+const overlap = process.env.UI_TEST_ACTION_OVERLAP === "1";
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -44,6 +45,7 @@ export default function (pi: ExtensionAPI) {
     });
     pi.on("agent_settled", (_event, ctx) => {
       if (scenario === "page-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
+      if (overlap && turns === 2) ctx.ui.notify("FIXTURE_OVERLAP_SETTLED", "info");
       if (["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
       if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
     });
@@ -204,7 +206,9 @@ export default function (pi: ExtensionAPI) {
       log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
         skill: !!skill, question: skill?.[1], ...(resultPage ? { resultCredential: /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/.test(encoded) } : {}),
-        ...(scenario === "page-actions" ? { tools } : {}) });
+        ...(scenario === "page-actions" ? { tools, ...(overlap && requests > 2 ? {
+          lastPrompt, activeTools: getCurrentTools(context.messages).map(tool => tool.name),
+        } : {}) } : {}) });
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
       const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
       const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];
@@ -218,9 +222,17 @@ export default function (pi: ExtensionAPI) {
           log("explanation", { turn: requests, rows: frozen.rows, tools,
             prior: encoded.includes("South is highest with 19. North has 12") });
           content = [{ type: "text", text: `Reading for ${frozen.rows[0][0]} is ${frozen.rows[0][1]}.` }];
-        } else if (scenario === "page-question") {
+        } else if (scenario === "page-question" && requests === 1) {
           content = [call("ui_render", { title: "Public readings", publicQuestion: "Which station should Pi use?",
             publicTable: { columns: ["Station", "Count"], rows } })];
+        } else if (scenario === "page-question") {
+          const result = results.at(-1);
+          const selection = JSON.parse(resultText);
+          const row = rows[selection.ids?.[0]];
+          log("resumed-question", { request: requests, selection, toolCallId: result?.toolCallId, original: skill?.[1], userMessages: context.messages.filter(m => m.role === "user").length });
+          content = [{ type: "text", text: `Continuing the original task with ${row?.[0]} (${row?.[1]}).` }];
+        } else if (overlap && requests > 2) {
+          content = [{ type: "text", text: `Terminal reply for: ${lastPrompt}.` }];
         } else if (scenario === "page-tabs") {
           const second = turns === 1;
           const failed = turns === 2;
@@ -284,7 +296,8 @@ export default function (pi: ExtensionAPI) {
         stream.push({ type: "done", reason: message.stopReason, message });
         stream.end();
       };
-      if (scenario === "page-actions" && frozen && process.env.UI_TEST_ACTION_GATE === "1") {
+      if (scenario === "page-actions" && process.env.UI_TEST_ACTION_GATE === "1" &&
+          (overlap ? requests === 3 || (requests === 5 && !frozen) : !!frozen)) {
         const directory = dirname(trace);
         const name = `release-${requests}`;
         const watcher = watch(directory, (_kind, file) => {

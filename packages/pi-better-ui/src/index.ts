@@ -338,7 +338,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  async function present(ctx: ExtensionContext, signal: AbortSignal | undefined, view: Projection, stillAvailable: () => boolean, onReady?: () => void) {
+  async function present(ctx: ExtensionContext, signal: AbortSignal | undefined, view: Projection, stillAvailable: () => boolean, publishQuestion?: () => void) {
     const revision = generation;
     const authorized = () => revision === generation && scope === scopeOf(ctx) && stillAvailable();
     if (ctx.mode !== "tui" || !ctx.hasUI) return output(summary(view));
@@ -359,10 +359,10 @@ export default function (pi: ExtensionAPI) {
         interaction = active;
         signal?.addEventListener("abort", cancel, { once: true });
         if (signal?.aborted || !authorized()) active.cancel();
-        else { notify(); onReady?.(); }
+        else { notify(); publishQuestion?.(); }
         return component;
       });
-      return output(JSON.stringify(completion), true);
+      return output(JSON.stringify(completion), !publishQuestion || "cancelled" in completion);
     } catch {
       cancel();
       return output(JSON.stringify({ cancelled: true }), true);

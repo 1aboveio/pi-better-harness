@@ -4,50 +4,79 @@ import type { ResultRequest } from "./result-action.ts";
 
 const MESSAGE_TYPE = "pi-better-ui:explain-result";
 
+type Explanation = {
+  id: string;
+  request: ResultRequest;
+  tools?: string[];
+  started: boolean;
+  explaining: boolean;
+  finished: boolean;
+};
+
 export function resultTurns(pi: ExtensionAPI) {
   let blockedByPrompt = false;
-  let active: { id: string; request: ResultRequest; tools: string[]; response?: string; started: boolean; matched: boolean } | undefined;
+  let active: Explanation | undefined;
 
   const canStart = (ctx: ExtensionContext) => !active && !blockedByPrompt && ctx.isIdle() && !ctx.hasPendingMessages() && !!ctx.model;
   const owns = (message: { role: string }, id: string) => message.role === "custom" &&
     "customType" in message && message.customType === MESSAGE_TYPE && "details" in message && message.details === id;
+
+  function restrictTools(work: Explanation) {
+    if (work.tools) return;
+    work.tools = pi.getActiveTools();
+    pi.setActiveTools([]);
+  }
+
+  function restoreTools(work: Explanation) {
+    if (!work.tools) return;
+    const tools = work.tools;
+    work.tools = undefined;
+    pi.setActiveTools(tools);
+  }
+
+  function finish(work: Explanation, text?: string) {
+    if (work.finished) return;
+    work.finished = true;
+    work.request.finish(text ? { kind: "text", text } : { kind: "failed" });
+  }
 
   pi.on("ui_prompt_start", () => { blockedByPrompt = true; });
   pi.on("ui_prompt_end", () => { blockedByPrompt = false; });
   pi.on("session_start", () => { blockedByPrompt = false; });
   pi.on("agent_start", () => { if (active) active.started = true; });
   pi.on("context", ({ messages }, ctx) => {
-    if (!active) return;
-    const id = active.id;
-    const entry = messages.find(message => owns(message, id));
-    if (!entry) return;
-    active.matched = true;
-    if (!active.request.current()) ctx.abort();
-    // The explanation needs only the clicked public projection. Exclude prior turns from its model input.
-    return { messages: [entry] };
+    if (!active || active.finished) return;
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index];
+      if (message.role === "user") return;
+      if (!owns(message, active.id)) continue;
+      active.explaining = true;
+      restrictTools(active);
+      if (!active.request.current()) ctx.abort();
+      return { messages: [message] };
+    }
   });
   pi.on("tool_call", (_event, ctx) => {
-    if (!active) return;
+    if (!active?.explaining) return;
     ctx.abort();
     return { block: true, reason: "Tools are unavailable for result explanations." };
   });
-  pi.on("agent_end", ({ messages }) => {
-    if (!active) return;
-    const answer = messages.at(-1);
-    const start = messages.at(-2);
-    if (active.matched && start && owns(start, active.id) && answer?.role === "assistant" && answer.stopReason === "stop" &&
-        answer.content.every(part => part.type !== "toolCall")) {
-      active.response = answer.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
-    } else {
-      active.response = undefined;
-    }
+  pi.on("turn_end", ({ message }) => {
+    if (!active?.explaining) return;
+    active.explaining = false;
+    // Pi prepares the next queued terminal turn before the run settles.
+    restoreTools(active);
+    if (message.role !== "assistant" || message.stopReason === "error") return;
+    const text = message.stopReason === "stop" && message.content.every(part => part.type !== "toolCall")
+      ? message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n") : undefined;
+    finish(active, text);
   });
-  pi.on("agent_settled", event => {
+  pi.on("agent_settled", () => {
     if (!active?.started) return;
-    const { tools, request, response } = active;
+    const work = active;
     active = undefined;
-    pi.setActiveTools(tools);
-    request.finish(response && !("aborted" in event && event.aborted) ? { kind: "text", text: response } : { kind: "failed" });
+    restoreTools(work);
+    finish(work);
   });
 
   return {
@@ -55,15 +84,14 @@ export function resultTurns(pi: ExtensionAPI) {
     start(ctx: ExtensionContext, request: ResultRequest) {
       if (!canStart(ctx) || !request.current()) return false;
       const id = randomUUID();
-      const tools = pi.getActiveTools();
-      active = { id, request, tools, started: false, matched: false };
+      const work = active = { id, request, started: false, explaining: false, finished: false };
       try {
-        pi.setActiveTools([]);
+        restrictTools(work);
         pi.sendMessage({ customType: MESSAGE_TYPE, content: request.prompt, display: false, details: id }, { triggerTurn: true });
         return true;
       } catch (error) {
         active = undefined;
-        pi.setActiveTools(tools);
+        restoreTools(work);
         throw error;
       }
     },

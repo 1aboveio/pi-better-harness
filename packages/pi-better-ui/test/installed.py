@@ -417,14 +417,24 @@ def run_public_question(root, packaged, pi, browser_check=None):
         return "\x1b"
 
     steps = [("Open local result", open_link), ("FIXTURE_QUESTION_SETTLED", "/fixture-exit\r")]
-    terminal(command + ["--model", "synthetic-ui/fixture", prompt], root, env, steps, 140, timeout=50)
+    output = terminal(command + ["--model", "synthetic-ui/fixture", prompt], root, env, steps, 140, timeout=50)
     entries = trace(root)
     render, = [entry for entry in entries if entry["kind"] == "render"]
     result = json.loads(render["text"])
     wanted = {"action": "continue", "ids": [1], "fields": []} if browser_check else {"cancelled": True}
     assert all(result.get(key) == value for key, value in wanted.items()), result
-    assert len([entry for entry in entries if entry["kind"] == "request"]) == 1
-    assert len([entry for entry in entries if entry["kind"] == "turn"]) == 1
+    turns = [entry for entry in entries if entry["kind"] == "turn"]
+    requests = [entry for entry in entries if entry["kind"] == "request"]
+    resumed = [entry for entry in entries if entry["kind"] == "resumed-question"]
+    if browser_check:
+        assert len(requests) == 2, f"Expected one provider continuation after the winning selection, saw {len(requests) - 1}"
+        continuation, = resumed
+        assert continuation == {"kind": "resumed-question", "request": 2, "selection": result,
+                                "toolCallId": render["id"], "original": prompt.removeprefix("/ui-gen "), "userMessages": 1}
+        assert b"Continuing the original task with South (19)." in output
+    else:
+        assert len(requests) == 1 and not resumed
+    assert len(turns) == 1 and turns[0]["requests"] == len(requests)
     print(f"page-question: PASS ({root})", flush=True)
 
 
