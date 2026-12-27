@@ -66,7 +66,7 @@ If login opened the private terminal for a password, passphrase, MFA or another 
 
 The agent can close a silent login it opened for a task once all related work finishes, including background jobs, watches and verification. If you only asked to connect, requested that the connection stay open or already had it open, the agent leaves it open until you ask to disconnect.
 
-**Session lifetime.** Each `ssh_session` and `ssh_menu_session` login has a 24-hour limit from the moment its local tmux server starts. The limit includes time spent signing in and also applies to managed logins opened by `remote_bash`. Commands, background work and terminal views do not reset the timer. The private tmux server closes the login when Pi dies or the limit expires, even if Pi is unresponsive. Direct SSH multiplexing and `/ssh-login` use their own lifetimes.
+**Session lifetime.** Each `ssh_session` and `ssh_menu_session` login has a 24-hour limit from the moment its local tmux server starts. The limit includes time spent signing in and also applies to managed logins opened by `remote_bash`. Commands, background work and terminal views do not reset the timer. An independent local process closes the login and its private tmux server when Pi dies or the limit expires, even if Pi is unresponsive. Direct SSH multiplexing and `/ssh-login` use their own lifetimes.
 
 The `disconnect` action keeps the login open while a background job or watch uses it, even between checks. The 24-hour limit still applies. You can also disconnect manually in Work Navigator. A running remote tmux job continues, but Pi needs a new login to resume monitoring it.
 

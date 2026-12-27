@@ -68,7 +68,7 @@ esac
 const config = `set-option -g history-limit 0
 set-option -g status 3
 set-option -g status-interval 0
-set-hook -g client-detached[0] 'set-option -g status-interval 0'
+set-hook -g client-detached 'set-option -g status-interval 0'
 set-option -g status-style bg=green,fg=black
 set-option -g status-format[0] 'Done at the shell? SSH stays connected.'
 set-option -g status-format[1] 'Return to Pi   #[bold]F12'
@@ -99,7 +99,8 @@ function verifyTarget(identity: SshIdentity) {
   return `test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)}`;
 }
 
-export async function startManagedTerminal(host: string, cwd: string, lost: () => void, overrides?: ResolvedSshIdentity): Promise<ManagedTerminal> {
+export async function startManagedTerminal(host: string, cwd: string, lost: () => void, overrides?: ResolvedSshIdentity,
+  lifetimeSeconds?: number): Promise<ManagedTerminal> {
   const directory = await mkdtemp(join(process.env.TMUX_TMPDIR || "/tmp", "pi-ssh-"));
   const configPath = join(directory, "tmux.conf");
   const base = ["-S", join(directory, "socket"), "-f", configPath];
@@ -130,7 +131,8 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     await writeFile(askpassPath, askpass, { mode: 0o700 });
     const server = await startLoginServer(base, ["-s", "ssh", "-x", "90", "-y", "24",
       "-e", `SSH_ASKPASS=${askpassPath}`, "-e", "SSH_ASKPASS_REQUIRE=force",
-      "-e", "HISTFILE=/dev/null", "/bin/bash", "--noprofile", "--norc", "-pic", monitorLogin, "pi-ssh", control, ...ssh], cwd, disconnected);
+      "-e", "HISTFILE=/dev/null", "/bin/bash", "--noprofile", "--norc", "-pic", monitorLogin, "pi-ssh", control, ...ssh],
+      cwd, disconnected, { control, host }, lifetimeSeconds);
     observerExited = server.exited;
   } catch (error) {
     await tmux("kill-server").catch(() => undefined);

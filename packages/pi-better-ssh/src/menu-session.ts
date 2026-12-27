@@ -69,7 +69,7 @@ export function registerMenuSession(pi: ExtensionAPI) {
         sessions.set(id, s);
         const socket = s.socket;
         try {
-          await startLoginServer(["-L", socket, "-f", "/dev/null"], ["-s", "login", "ssh", "-tt", "--", host],
+          await startLoginServer(["-L", socket, "-f", "/dev/null"], ["-s", "login", "ssh", "-tt", "-o", "ControlMaster=no", "--", host],
             ctx.cwd, () => sessions.delete(id));
           const status = await ctx.ui.custom<number | null>((tui, _theme, _keys, done) => {
             tui.stop();
@@ -102,9 +102,9 @@ export function registerMenuSession(pi: ExtensionAPI) {
       try {
         const command = params.action === "disk" ? "df -Pk /" : "hostname && id -un";
         if (!await ctx.ui.confirm("Run diagnostic", `${s.identity}\n${command}`) || signal?.aborted) throw new Error("Diagnostic cancelled.");
-        return reply(await inspectMenuSession(s, params.action));
-      } catch (error) { close(s); throw error; }
-      finally { s.busy = false; }
+        try { return reply(await inspectMenuSession(s, params.action)); }
+        catch (error) { close(s); throw error; }
+      } finally { s.busy = false; }
     },
   });
 }

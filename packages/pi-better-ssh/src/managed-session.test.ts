@@ -243,22 +243,17 @@ IFS= read -r otp </dev/tty || exit 1
 exit 1
 `, { mode: 0o700 });
     // Record even a foreground attach too brief to see in a screen snapshot.
-    writeFileSync(join(root, "tmux"), `#!/bin/bash
+    writeFileSync(join(root, "tmux"), `#!/bin/sh
 if [ "$5" = attach-session ]; then
   echo attached >> "$PI_FIXTURE_ROOT/attachments"
 fi
-args=("$@")
-if [ -f "$PI_FIXTURE_ROOT/accelerate" ]; then
-  for i in "\${!args[@]}"; do
-    if [ "\${args[i]}" = 86400 ]; then args[i]=3; fi
-  done
-fi
-exec "${systemTmux}" "\${args[@]}"
+exec "${systemTmux}" "$@"
 `, { mode: 0o700 });
     writeFileSync(join(root, "ssh"), `#!/bin/sh
 if [ "$1" = -F ]; then
   if [ "$5" = -O ] && [ "$6" = exit ]; then
     [ -f "$4" ] || exit 1
+    rm "$4" || exit 1
     echo "$8" >> "$PI_FIXTURE_ROOT/closed-masters"
     exit 0
   fi
@@ -362,6 +357,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 2
     const fixtureExtension = join(root, "fixture.ts");
     writeFileSync(fixtureExtension, `import { readFileSync, writeFileSync } from 'node:fs';
 import sshExtension from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/index.ts"))};
+import { startManagedTerminal } from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/managed-terminal.ts"))};
 import { createDirectBackgroundFrontend } from ${JSON.stringify(join(repo, "packages/pi-better-background-tasks/src/direct-frontend.ts"))};
 export default function(pi) {
   writeFileSync(${JSON.stringify(join(root, "pi-pid"))}, String(process.pid));
@@ -383,6 +379,12 @@ export default function(pi) {
   pi.registerCommand('fixture-ssh', { description: 'Run a managed SSH fixture', handler: async (args, ctx) => {
     try {
       const params = JSON.parse(args);
+      if (params.action === 'short-login') {
+        const terminal = await startManagedTerminal('ops@prod:blue', ctx.cwd, () => {}, undefined, 3);
+        if (await terminal.needsLoginInput()) throw new Error('Expected silent login');
+        writeFileSync(${JSON.stringify(resultPath)}, 'short login ready');
+        return;
+      }
       const rows = () => globalThis[Symbol.for('pi-better-harness.navigator.state')].mainListRows;
       if (params.action === 'show-main') {
         pi.events.emit("pi-better-background-tasks:register-session-provider", { ctx, provider: {
@@ -808,6 +810,12 @@ export default function(pi) {
     })}`);
     menuAction("close");
     await expectResult(/connection remains open/);
+    for (const action of ["disk", "identity"]) {
+      menuAction(action);
+      await see(/Run diagnostic/);
+      key("Escape");
+      await expectResult(/Diagnostic cancelled/);
+    }
     menuAction("disk");
     await see(/Run diagnostic/);
     key("Enter");
@@ -817,33 +825,36 @@ export default function(pi) {
     menuAction("identity");
     await expectResult(/Session missing/);
 
-    // Accelerate only the real 24-hour tmux deadline. Pi cannot run timers or
+    // Accelerate only the login deadline. Pi cannot run timers or
     // process a disconnect while stopped. The private server must end SSH itself.
     const piPid = Number(readFileSync(join(root, "pi-pid"), "utf8"));
     expect(piPid).toBeGreaterThan(1);
     expect(piPid).toBe(Number(terminal("display-message", "-p", "-t", "pi", "#{pane_pid}")));
-    const openKeyLogin = async () => {
+    const openKeyLogin = async (short = false) => {
       rmSync(serial, { force: true });
-      line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
-      await expectResult(/SSH connected to ops@prod:blue/);
+      line(short ? '/fixture-ssh {"action":"short-login"}' : '/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
+      await expectResult(short ? /short login ready/ : /SSH connected to ops@prod:blue/);
       await expect.poll(() => existsSync(serial) && Number(readFileSync(serial, "utf8")) > 1).toBe(true);
       const pid = Number(readFileSync(serial, "utf8"));
       expect(isRunning(pid)).toBe(true);
-      return pid;
+      // The fixture master stays available after its terminal exits until
+      // ssh -O exit targets that login's control path.
+      const control = join(sshSockets()[0]!, "..", "control");
+      expect(existsSync(control)).toBe(true);
+      return { pid, control };
     };
-    writeFileSync(join(root, "accelerate"), "");
-    const expiring = await openKeyLogin();
+    const expiring = await openKeyLogin(true);
     process.kill(piPid, "SIGSTOP");
     try {
-      await expect.poll(() => isRunning(expiring), { timeout: 6000 }).toBe(false);
+      await expect.poll(() => isRunning(expiring.pid) || existsSync(expiring.control), { timeout: 6000 }).toBe(false);
       expect(isRunning(piPid)).toBe(true);
     } finally { process.kill(piPid, "SIGCONT"); }
     await expect.poll(() => sshSockets().length).toBe(0);
-    rmSync(join(root, "accelerate"));
+
 
     // Kill the actual fixture Pi with a managed login and a bastion terminal
     // still attached. No session_shutdown handler can run.
-    const managedPid = await openKeyLogin();
+    const managed = await openKeyLogin();
     rmSync(serial);
     line('/fixture-ssh {"toolName":"ssh_menu_session","action":"open","host":"menu.example"}');
     await see(/Open SSH login/);
@@ -852,9 +863,10 @@ export default function(pi) {
     await see(/target-fixture>/);
     const menuPid = Number(readFileSync(serial, "utf8"));
     expect(isRunning(menuPid)).toBe(true);
-    expect(isRunning(managedPid)).toBe(true);
+    expect(isRunning(managed.pid)).toBe(true);
     process.kill(piPid, "SIGKILL");
-    await expect.poll(() => [managedPid, menuPid].filter(isRunning), { timeout: 5000 }).toEqual([]);
+    await expect.poll(() => [managed.pid, menuPid].filter(isRunning), { timeout: 5000 }).toEqual([]);
+    await expect.poll(() => existsSync(managed.control)).toBe(false);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });
     spawnSync("tmux", ["-L", "fixture", "kill-server"], { env, stdio: "ignore", timeout: 3000 });
