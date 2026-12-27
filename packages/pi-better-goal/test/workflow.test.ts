@@ -90,8 +90,11 @@ test("workflow metadata opts in through Pi's skill command provenance", async (t
   await tools.get("release_workflow")!.execute("release", {}, undefined, undefined, toolContext(ctx));
   assert.equal(currentWorkflowOwner(entries), null);
   assert.equal(currentGoalSnapshot(ctx)?.status, "paused");
+  ctx.ui.confirm = async () => true;
   await handlers.get("input")?.({ source: "interactive", text: "/skill:fixture new task" }, ctx);
   assert.equal(currentWorkflowOwner(entries)?.name, "fixture");
+  assert.equal(currentGoalSnapshot(ctx)?.objective, "/skill:fixture new task");
+  await commands.get("goal")?.handler("pause", ctx);
   registeredSkillPath = join(dir, "replaced-skill.md");
   await handlers.get("session_start")?.({ reason: "resume" }, ctx);
   assert.equal(currentGoalSnapshot(ctx)?.status, "paused");
@@ -226,6 +229,19 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   assert.match(prompt.systemPrompt, /Complete the goal only after the workflow completion audit/);
   const synced = await harnessTools.get("update_todo")!.execute("bind", { workflow: { path: planPath, revision: 1 } }, undefined, undefined, toolContext(ctx));
   assert.equal((synced.details as { runId: string }).runId, "run-1");
+
+  const beforeRepeat = structuredClone(entries);
+  ctx.ui.confirm = async () => assert.fail("repeating the same run must preserve the existing binding");
+  for (const text of ["/skill:resolve-issues #312", "/skill:rush-issues #312"]) {
+    assert.deepEqual(await goalHandlers.get("input")!({ source: "interactive", text }, ctx), { action: "handled" });
+    await goalCommands.get("goal")!.handler(text, ctx);
+  }
+  assert.deepEqual(entries, beforeRepeat);
+  ctx.ui.confirm = async () => false;
+  assert.deepEqual(await goalHandlers.get("input")!({ source: "interactive", text: "/skill:resolve-issues #999" }, ctx), { action: "handled" });
+  assert.deepEqual(entries, beforeRepeat);
+  const kept = await harnessTools.get("get_todo")!.execute("kept", {}, undefined, undefined, toolContext(ctx));
+  assert.equal((kept.details as { plan: { runId: string } }).plan.runId, "run-1");
 
   await goalCommands.get("harness-settings")!.handler("workflow clear", ctx);
   // Invoking the alias already bound a goal; clear it so /goal creates the goal under test.

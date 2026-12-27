@@ -6,7 +6,7 @@ It ships one extension that:
 
 - reads `pi-better-subagents` durable run metadata from the temp registry
 - treats current-parent `running` and `orphaned` subagents as active background work
-- owns `/goal` plus the `get_goal` and `update_goal` tools; only `/goal <objective>` can create a goal
+- owns `/goal`, the `get_goal` and `update_goal` tools, and confirmation when switching workflows
 - shows the current goal with active and elapsed clocks in a right-aligned widget above custom footers such as `pi-observability`
 - pauses the active goal on `escape` by default (while still interrupting a running agent turn), keeps it paused while you talk to the agent, resumes it on a clear go-ahead, and never pokes a paused goal
 - tells the agent, right after a blocking `ask_user_question` is answered, which background work finished while the question was pending
@@ -36,6 +36,7 @@ start execution. A workflow-owned Goal keeps its coordinator and completion gate
 ```text
 /goal
 /goal <objective>
+/goal --replace <objective>
 /goal /skill:name <objective>
 /goal /template <objective>
 /goal pause
@@ -188,8 +189,7 @@ answer is needed.
 
 ## Goal Clock
 
-Only `/goal <objective>` can create or replace a goal; there is no model-callable
-goal creation tool. The right-aligned widget below the editor shows the objective,
+The right-aligned widget below the editor shows the objective,
 status, active time, and total elapsed time. Multiline objectives stay intact in
 stored state and `/goal` inspection, but the rail flattens them to one terminal
 row so dock height stays stable. Active time stops while paused. Both clocks
@@ -202,16 +202,25 @@ The widget does not replace Pi's footer, so custom footer extensions such as
 For a Goal bound to a coordinator skill (including an alias), `release_workflow`
 pauses the active Goal and clears coordinator ownership after the final handoff.
 The objective, incomplete status, and read-only workflow plan are retained;
-pending wakes are cancelled. Reinvoke the skill explicitly before `/goal resume`
+pending wakes are cancelled. Use `/goal resume`
 to restore ownership and writable planning. Synthetic continuation messages do
 not restore ownership. Releasing an unrelated workflow does not pause an ordinary
 Goal.
 
-Setting or clearing a goal while the agent is streaming avoids chat `notify`
-lines and confirm dialogs (both reflow the main-screen dock and can stack
-`Working...` / bash `Elapsed` frames into scrollback). Mid-stream non-error feedback
-is suppressed, and height transitions force a full TUI redraw so
-differential paints stay aligned.
+## Switch tasks in the same session
+
+Enter `/goal <objective>` or invoke a coordinator directly, for example
+`/skill:rush-issues #1372`. When a different Goal is unfinished, Pi shows the
+current and proposed objectives. Confirm to start the new Goal once. Press Esc
+to keep the current Goal, workflow and plan. During a run, Pi waits for the
+agent to settle before asking. If the original Goal finishes first, Pi starts the
+requested task once. Pi keeps one pending switch and warns you if you submit
+another. Switching branches or sessions drops the request.
+
+Repeating the same coordinator and arguments, including through an alias, keeps
+the existing run. For a paused Goal use `/goal resume`. RPC clients answer the
+same confirmation dialog. In print or JSON mode explicitly authorize a switch
+with `/goal --replace /skill:rush-issues #1372` or `/goal --replace <objective>`.
 
 Use `/goal settings auto-continue off` to disable automatic wakes persistently,
 or `PI_BETTER_GOAL_DISABLE_WAKE=1` for the process.

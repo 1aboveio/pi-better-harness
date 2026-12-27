@@ -83,7 +83,9 @@ open until its completion is recorded.
 
 Use `update_todo({ goal: { objective, doneWhen, boundaries }, todo })` to save
 work. Any of `doneWhen`, `boundaries` and `todo` may be omitted. Set
-`newTask: true` for an unrelated task. Existing session records, settings and
+`newTask: true` for an unrelated task when no unfinished Goal owns execution.
+To replace an unfinished Goal, enter `/goal <objective>` or invoke the new
+workflow skill and confirm. Existing session records, settings and
 clients using the legacy `outcome` field remain supported.
 
 Todo uses the same workflow view for a bound task plan and a dynamic workflow.

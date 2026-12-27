@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 import extension, { toolContext } from "./extension-fixture.js";
-import { currentContinuationState, currentGoalSnapshot } from "../src/goal-state.js";
+import { currentContinuationState, currentGoalSnapshot, goalSetEntry, goalWithStatus } from "../src/goal-state.js";
 import { currentWorkflowOwner } from "../src/workflow.js";
 import { completionGate, pauseGate, runScheduler, schedulerWaitUntil, waitUntil, workflowWake } from "../src/workflow-gates.js";
 
@@ -748,6 +748,163 @@ test("a refused release gives the caller its wake and probe key without another 
   assert.equal(wake.kind, "unknown");
   assert.equal(h.calls(), 1);
   assert.deepEqual(runFiles(h.runDir), before);
+});
+
+for (const [skill, status, source] of [
+  ["rush-issues", "paused", "interactive"], ["resolve-issues", "active", "rpc"],
+  ["rush-release", "budgetLimited", "interactive"], ["resolve-release", "paused", "rpc"],
+] as const) test(`${skill} requires consent before replacing a ${status} Goal via ${source}`, async t => {
+  const h = setup(t, skill);
+  await h.startGoal();
+  const old = currentGoalSnapshot(h.ctx)!;
+  if (status !== "active") h.entries.push({ type: "custom", customType: "pi-better-goal",
+    data: goalSetEntry(goalWithStatus(old, status, undefined, status === "paused" ? "interrupt" : undefined), "runtime") });
+  const before = structuredClone(h.entries);
+  const text = `/skill:${skill} #2`;
+  const prompts: string[] = [];
+  Object.assign(h.ctx, { hasUI: true });
+  h.ctx.ui.confirm = async (_title, message) => {
+    assert.deepEqual(h.entries, before);
+    prompts.push(message);
+    return prompts.length === 2;
+  };
+  const input = () => h.handlers.get("input")!({ source, text }, h.ctx);
+  assert.deepEqual(await input(), { action: "handled" });
+  assert.deepEqual(h.entries, before);
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0]!.includes(old.objective) && prompts[0]!.includes(text));
+  assert.notEqual((await input())?.action, "handled");
+  const next = currentGoalSnapshot(h.ctx)!;
+  assert.notEqual(next.goalId, old.goalId);
+  assert.equal(next.objective, text);
+  assert.equal(next.status, "active");
+  assert.equal(currentWorkflowOwner(h.entries)?.name, skill);
+  assert.deepEqual(h.userMessages, [old.objective], "Pi already delivers the accepted input");
+});
+
+test("ordinary skill prompts do not inherit the Goal length limit", async t => {
+  const h = setup(t, "summarize");
+  writeFileSync(join(h.skillDir, "SKILL.md"), "---\nname: summarize\ndescription: Summarize\n---\nSummarize");
+  for (const source of ["interactive", "rpc"]) {
+    const result = await h.handlers.get("input")!({ source, text: `/skill:summarize ${"a".repeat(8000)}` }, h.ctx);
+    assert.notEqual(result?.action, "handled");
+  }
+  assert.equal(currentGoalSnapshot(h.ctx), null);
+  assert.equal(currentWorkflowOwner(h.entries), null);
+});
+
+test("headless switches require explicit replacement via /goal", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const before = structuredClone(h.entries);
+  const text = "/skill:rush-issues #2";
+  assert.deepEqual(await h.handlers.get("input")!({ source: "interactive", text }, h.ctx), { action: "handled" });
+  await h.commands.get("goal")!.handler(text, h.ctx);
+  assert.deepEqual(h.entries, before);
+  await h.commands.get("goal")!.handler(`--replace ${text}`, h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx)?.objective, text);
+  assert.deepEqual(h.userMessages, ["/skill:rush-issues #1", text]);
+});
+
+test("busy skill input is consumed, confirmed when settled and sent once", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const before = structuredClone(h.entries);
+  let idle = false;
+  Object.assign(h.ctx, { hasUI: true, isIdle: () => idle });
+  let prompts = 0;
+  h.ctx.ui.confirm = async () => { prompts++; return true; };
+  const text = "/skill:rush-issues #2";
+  assert.deepEqual(await h.handlers.get("input")!({ source: "interactive", text }, h.ctx), { action: "handled" });
+  assert.deepEqual(h.entries, before);
+  assert.equal(prompts, 0);
+  idle = true;
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  assert.equal(prompts, 1);
+  assert.deepEqual(h.userMessages, ["/skill:rush-issues #1", text]);
+  assert.equal(currentGoalSnapshot(h.ctx)?.objective, text);
+});
+
+test("a second busy request is visibly refused without displacing the first", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  let idle = false;
+  Object.assign(h.ctx, { hasUI: true, isIdle: () => idle });
+  h.ctx.ui.confirm = async () => true;
+  await h.commands.get("goal")!.handler("/skill:rush-issues #2", h.ctx);
+  assert.deepEqual(await h.handlers.get("input")!({ source: "rpc", text: "/skill:rush-issues #3" }, h.ctx), { action: "handled" });
+  idle = true;
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  assert.ok(h.notices.some(message => message.includes("pending")));
+  assert.deepEqual(h.userMessages, ["/skill:rush-issues #1", "/skill:rush-issues #2"]);
+});
+
+test("a queued workflow still starts if its predecessor completes before settlement", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  let idle = false;
+  Object.assign(h.ctx, { hasUI: true, isIdle: () => idle });
+  const text = "/skill:rush-issues #2";
+  assert.deepEqual(await h.handlers.get("input")!({ source: "interactive", text }, h.ctx), { action: "handled" });
+  await h.commands.get("goal")!.handler("complete", h.ctx);
+  idle = true;
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx)?.objective, text);
+  assert.deepEqual(h.userMessages, ["/skill:rush-issues #1", text]);
+});
+
+test("a command during manual compaction can switch when Pi becomes idle without a model turn", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  let idle = false;
+  let finish!: () => void;
+  const ready = new Promise<void>(resolve => { finish = resolve; });
+  Object.assign(h.ctx, { hasUI: true, isIdle: () => idle, waitForIdle: () => ready });
+  const confirm = t.mock.fn(async () => true);
+  h.ctx.ui.confirm = confirm;
+  const command = h.commands.get("goal")!.handler("after compaction", h.ctx);
+  assert.equal(confirm.mock.callCount(), 0);
+  idle = true;
+  finish();
+  await command;
+  assert.equal(confirm.mock.callCount(), 1);
+  assert.equal(currentGoalSnapshot(h.ctx)?.objective, "after compaction");
+});
+
+test("repeating a coordinator with auto-start off leaves its plan bound", async t => {
+  const h = setup(t, "rush-release");
+  await h.handlers.get("session_start")!({}, h.ctx);
+  await h.commands.get("goal")!.handler("settings auto-run off", h.ctx);
+  const request = { source: "interactive", text: "/skill:rush-release v1" };
+  await h.handlers.get("input")!(request, h.ctx);
+  h.bindPlan();
+  assert.equal(currentGoalSnapshot(h.ctx), null);
+  const entries = structuredClone(h.entries);
+  assert.deepEqual(await h.handlers.get("input")!(request, h.ctx), { action: "handled" });
+  assert.deepEqual(h.entries, entries);
+});
+
+test("branch navigation drops a queued switch even when both branches have the same Goal", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  Object.assign(h.ctx, { hasUI: true, isIdle: () => false });
+  h.ctx.ui.confirm = async () => assert.fail("a stale request must not open a dialog");
+  await h.commands.get("goal")!.handler("switch tasks", h.ctx);
+  await h.handlers.get("session_tree")!({}, h.ctx);
+  Object.assign(h.ctx, { isIdle: () => true });
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx)?.objective, "/skill:rush-issues #1");
+  assert.deepEqual(h.userMessages, ["/skill:rush-issues #1"]);
+});
+
+test("a confirmation cannot replace a Goal cleared while the dialog was open", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  Object.assign(h.ctx, { hasUI: true });
+  h.ctx.ui.confirm = async () => { await h.commands.get("goal")!.handler("clear", h.ctx); return true; };
+  await h.commands.get("goal")!.handler("new objective", h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx), null);
+  assert.equal(h.userMessages.length, 1);
 });
 
 test("invoking rush-issues or resolve-issues with no goal binds one without re-running the skill", async (t) => {

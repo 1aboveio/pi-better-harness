@@ -5,6 +5,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import extension from "../../extensions/task-context/index.js";
+import { OUTCOME_ENTRY } from "../../extensions/task-context/outcome-state.js";
+import { planClearEntry } from "../../extensions/task-context/plan-state.js";
+import { EXTENSION_NAME as TODO_ENTRY } from "../../extensions/task-context/types.js";
 
 async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "todo-lifecycle-"));
@@ -62,12 +65,17 @@ test("refining a Goal outcome preserves its binding; branch restore reconciles c
   assert.equal(f.turns(), 0, "restoring task memory must not start or resume an agent turn");
 });
 
-test("starting unrelated work detaches the old Todo and Goal without letting the old trigger pause the new task", async t => {
+test("an old Goal cannot pause the unrelated task restored from a legacy switch", async t => {
   const f = await fixture(t);
   f.trigger("start", "active");
   await f.update({ todo: [{ id: "checkout", step: "Verify checkout", status: "completed" }] });
   assert.equal((await f.get()).outcome.status, "active", "checklist completion is not outcome completion");
-  await f.update({ newTask: true, outcome: { objective: "Investigate refunds" } });
+  f.entries.push({ type: "custom", customType: TODO_ENTRY, data: planClearEntry() }, {
+    type: "custom", customType: OUTCOME_ENTRY, data: { version: 1, newTask: true,
+      outcome: { objective: "Investigate refunds", status: "active" },
+      detached: { goalId: "goal-one", openSteps: [], ledgerId: null } },
+  });
+  await f.hooks.get("session_tree")({}, f.ctx);
   const task = await f.get();
   assert.equal(task.outcome.goalId, undefined);
   assert.equal(task.hasPlan, false);

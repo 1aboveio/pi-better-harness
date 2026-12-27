@@ -124,7 +124,7 @@ const UpdatePlanSchema = Type.Object({
     step: Type.String({ minLength: 1 }),
   }, { description: "Mark one exact open step of a detached Goal complete without changing the current Todo. Send alone." })),
   explanation: Type.Optional(Type.String()),
-  newTask: Type.Optional(Type.Boolean({ description: "Start an unrelated task: replace the previous Goal and detach its Todo. Omit for a correction or refinement of the current task." })),
+  newTask: Type.Optional(Type.Boolean({ description: "Start an unrelated task when no unfinished Goal is running, paused, or budget-limited. Omit for a correction or refinement of the current task." })),
   todo: Type.Optional(Type.Array(PlanStepSchema, { maxItems: 50 })),
   goal: Type.Optional(OutcomeSchema),
   outcome: Type.Optional(Type.Object(OutcomeSchema.properties, { description: "Legacy alias for goal. Send one field." })),
@@ -709,7 +709,8 @@ function taskContextExtension(pi: ExtensionAPI): void {
     promptSnippet: "Remember the accepted Goal and update Todo, workflow, or durable ledger progress",
     promptGuidelines: [
       "Capture the accepted Goal before substantive implementation, delegation, or investigation. A goal-only update is valid. Derive observable goal.doneWhen criteria from the requested result. For example, verifying and configuring access means checking current permissions, making any necessary authorized change, and verifying that change. After saving, continue the work the user already authorized in this turn.",
-      "Use newTask:true with its goal when the user switches to unrelated work. Omit newTask for a correction or refinement of the same task. For a running Goal, call update_goal after verifying delivery. For a saved Goal, set goal.status to complete after verification.",
+      "Use update_todo with newTask:true and its goal when the user switches to unrelated work and the session has no unfinished Goal execution. Omit newTask for a correction or refinement of the same task. To switch away from a running, paused, or budget-limited Goal, ask the user to run /goal <objective> (/goal --replace <objective> in headless mode) or /goal clear.",
+      "For a running Goal, call update_goal after verifying delivery. For a saved Goal, set goal.status to complete after verification.",
       "Use a Todo checklist when several meaningful milestones help track delivery. For generic plans, call update_todo as each step finishes, becomes blocked, or changes scope so the display stays current. Do not wait to batch several completions.",
       "Write each Todo label as a short action in plain language, usually 3-7 English words or a similarly short phrase in the task's language. For example: 'Add Todo toggle' or 'Test keyboard controls'. Put methods, file paths, rationale, and acceptance criteria in the goal, explanation, or workflow records, not the label. Apply this to workflow titles too; do not copy long issue headings.",
       "For generic plans only, mark distinct milestones in_progress when work is actually underway. Do not mark a delegated step completed until its result or failure has been inspected and integrated.",
@@ -723,7 +724,6 @@ function taskContextExtension(pi: ExtensionAPI): void {
     ],
     parameters: UpdatePlanSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const owner = workflowPlanOwner(ctx);
       const raw = params as {
         completeDetached?: { goalId: string; step: string };
         explanation?: string; newTask?: boolean; todo?: PlanStepInput[]; goal?: OutcomeInput; outcome?: OutcomeInput;
@@ -764,6 +764,14 @@ function taskContextExtension(pi: ExtensionAPI): void {
         }
         return result;
       }
+      const entries = ctx.sessionManager.getBranch();
+      if (input.newTask) {
+        const goal = reconstructGoalSnapshot(entries);
+        if (goal && goal.status !== "complete") {
+          throw new Error("The current Goal is unfinished. Ask the user to replace it with /goal <objective> (/goal --replace <objective> in headless mode) or run /goal clear before starting a new task.");
+        }
+      }
+      const owner = readWorkflowPlanOwner(entries);
       const activeRun = dynamic.run();
       if (!owner && activeRun && !activeRun.evidence && (input.newTask || input.todo || input.workflow || input.goal?.status === "complete")) {
         throw new Error("Dynamic workflow owns this Todo. Record its output using dynamic_workflow.");
@@ -1219,6 +1227,8 @@ function taskContextExtension(pi: ExtensionAPI): void {
         saveOutcome({ ...outcome, goalId: request.goalId });
         return;
       }
+      if (dynamic.run() || dynamic.pending()) dynamic.clear();
+      if (outcome && ledgerId && sessionContext) detachLedger(sessionContext);
       clearWorkflowPlan();
       if (currentPlan) clearPlan();
       saveOutcome({ objective: request.objective.trim(), status: "active", goalId: request.goalId, source: "goal" });

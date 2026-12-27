@@ -381,7 +381,12 @@ test("setting a goal while the agent is streaming avoids chat notify and confirm
   assert.equal(confirms, 0, "mid-stream goal replace must not open a confirm dialog");
   assert.equal(notifications.length, 0, "mid-stream goal feedback must not append chat status lines");
   assert.deepEqual(statuses, [], "mid-stream feedback does not write a status");
+  assert.equal(latestGoal(entries)?.objective, "first objective");
+  idle = true;
+  await handlers.get("agent_settled")!({}, ctx);
+  assert.equal(confirms, 1);
   assert.equal(latestGoal(entries)?.objective, "second objective");
+  await handlers.get("session_shutdown")!({}, ctx);
 });
 
 test("external active background providers suppress declared goal continuation", async (t) => {
@@ -1552,15 +1557,37 @@ test("a drain invalidates cached evidence until a fresh post-drain turn settles"
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
+test("a wake due during confirmation waits and runs once on cancellation", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const h = createContinuationHarness(undefined, { hasUI: true });
+  await h.handlers.get("session_start")!({}, h.ctx);
+  await h.commands.get("goal")!.handler("original", h.ctx);
+  await settleNetworkFailure(h, h.declareNextAction);
+  const count = h.messages.length;
+  const answer = deferred<boolean>();
+  h.ctx.ui.confirm = () => answer.promise;
+  const switching = h.commands.get("goal")!.handler("new objective", h.ctx);
+  t.mock.timers.tick(60_000);
+  await flushPromises();
+  assert.equal(h.messages.length, count);
+  answer.resolve(false);
+  await switching;
+  await flushPromises();
+  assert.equal(latestGoal(h.entries)?.objective, "original");
+  assert.equal(h.messages.length, count + 1);
+  await h.handlers.get("session_shutdown")!({}, h.ctx);
+});
+
 test("an outcome from the replaced goal cannot become the new goal's baseline", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const h = createContinuationHarness();
+  const h = createContinuationHarness(undefined, { hasUI: true });
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("old objective", h.ctx);
   await h.handlers.get("agent_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("new objective", h.ctx);
   await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
   await h.handlers.get("agent_settled")?.({}, h.ctx);
+  assert.equal(latestGoal(h.entries)?.objective, "new objective");
   assert.equal(latestContinuationState(h.entries)?.lastEvidenceSignature, null);
   await h.handlers.get("agent_start")?.({}, h.ctx);
   await h.handlers.get("agent_end")?.(answeredOutcome, h.ctx);
@@ -1711,7 +1738,7 @@ test("in-flight wake audits cannot survive pause, Escape, resume, replacement, c
       } else if (cause === "escape") {
         h.terminalInput("\x1b");
       } else {
-        await h.commands.get("goal")?.handler(cause === "replace" ? "replacement objective" : cause === "complete" ? "complete" : "pause", h.ctx);
+        await h.commands.get("goal")?.handler(cause === "replace" ? "--replace replacement objective" : cause === "complete" ? "complete" : "pause", h.ctx);
         if (cause === "resume") await h.commands.get("goal")?.handler("resume", h.ctx);
       }
       await flushPromises();
@@ -1892,7 +1919,7 @@ test("Escape suppression and stale signal callbacks cannot leak across runs or s
   }
 });
 
-test("replacing a goal after Escape Off does not exempt that goal from the current turn's abort", async (t) => {
+test("an abort after Escape Off cannot leak through a deferred replacement", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   isolatePreferences(t);
   const controller = new AbortController();
@@ -1905,8 +1932,11 @@ test("replacing a goal after Escape Off does not exempt that goal from the curre
   h.terminalInput("\x1b");
   await h.commands.get("goal")?.handler("replacement goal", h.ctx);
   controller.abort();
+  assert.equal(latestGoal(h.entries)?.objective, "keep watching");
+  h.setBusy(false);
+  await h.handlers.get("agent_settled")?.({ aborted: true }, h.ctx);
   assert.equal(latestGoal(h.entries)?.objective, "replacement goal");
-  assert.equal(latestGoal(h.entries)?.status, "paused", "the live turn's signal still protects a replacement goal");
+  assert.equal(latestGoal(h.entries)?.status, "active");
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
@@ -1948,7 +1978,7 @@ test("terminal Escape creates no goal and leaves manual/interrupt pauses and com
   assert.deepEqual(h.terminalInput("\x1b"), [undefined]);
   assert.equal(h.entries.length, 0);
   for (const state of ["manual", "interrupt", "complete"] as const) {
-    await h.commands.get("goal")?.handler("keep watching", h.ctx);
+    await h.commands.get("goal")?.handler(`keep watching ${state}`, h.ctx);
     if (state === "interrupt") h.terminalInput("\x1b");
     else await h.commands.get("goal")?.handler(state === "manual" ? "pause" : "complete", h.ctx);
     const before: number = h.entries.length;
