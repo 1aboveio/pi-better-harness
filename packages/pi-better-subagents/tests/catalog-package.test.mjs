@@ -33,6 +33,7 @@ describe("catalog package", () => {
             "roles/role.developer.md",
             "roles/role.reviewer.md",
             "roles/role.architect.md",
+            "roles/role.ux-designer.md",
             "roles/role.supervisor.md",
             "roles/role.writer.md",
         ]) {

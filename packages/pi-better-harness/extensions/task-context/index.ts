@@ -33,6 +33,10 @@ import {
 } from "./plan-state.js";
 import { renderCompactPlan } from "./plan-render.js";
 import { createPlanWidget } from "./plan-widget.js";
+import { goalAction, type GoalTarget } from "./goal-actions.js";
+import type { GoalAction, GoalBar } from "./goal-bar.js";
+import { AUTO_MODE_REFRESHED, publishAutoMode, readAutoMode, type AutoMode, type AutoModeRefresh } from "../user-proxy/settings.ts";
+import { goalModeSnapshot, setGoalMode } from "../user-proxy/goal-mode.ts";
 import { installLegacyPlanMask, type LegacyPlanMask } from "./legacy-plan-mask.js";
 import { COMPACT_PLAN_ROWS, plainPlanTheme } from "./plan-presentation.js";
 import {
@@ -136,6 +140,7 @@ type WorkflowPlanInput = Omit<RushPlanUpdate, "event"> & { path?: string; event?
 
 const goalHeaderRuntime = (goal: GoalSnapshot) => ({ status: goal.status, clock: formatClockDuration(goalTiming(goal).activeSeconds) });
 const PLAN_ACTIONS: readonly AutocompleteItem[] = [
+  { value: "controls", label: "controls", description: "Open the current Goal’s actions and decision mode" },
   { value: "clear", label: "clear", description: "Remove the current Todo and keep its Goal" },
   { value: "hide", label: "hide", description: "Hide the Todo widget" },
   { value: "show", label: "show", description: "Restore automatic Todo display" },
@@ -183,7 +188,8 @@ function workflowPlanOwner(ctx: ExtensionContext): string | null {
   return readWorkflowPlanOwner(ctx.sessionManager.getBranch());
 }
 
-type DisplayBranch = { goal: GoalSnapshot | null; owner: string | null; binding: WorkflowPlanBinding | null };
+type DisplayBranch = { goal: GoalSnapshot | null; owner: string | null; binding: WorkflowPlanBinding | null;
+  mode?: AutoMode; decisions: string[] };
 
 const OUTCOME_UPDATE = "pi-better-harness:outcome-update";
 const TODO_UPDATE = "pi-better-harness:todo-update";
@@ -245,11 +251,17 @@ function taskContextExtension(pi: ExtensionAPI): void {
   };
   const saveOutcome = (next: Outcome, newTask?: boolean, detached?: DetachedWork): void => {
     if (next.goalId) delete next.reopenedGoalId;
+    if (next.goalId && next.pendingMode && sessionContext) {
+      setGoalMode(pi, sessionContext, next.goalId, next.pendingMode);
+      delete next.pendingMode;
+    }
     outcome = next;
     pi.appendEntry(OUTCOME_ENTRY, { version: 1, outcome: next, ...(newTask && { newTask }), ...(detached && { detached }) });
     refresh(true);
   };
   let currentPlan: PlanSnapshot | null = null;
+  const savedOrTodo = (): Outcome | null => outcome ?? (currentPlan?.steps.some(step => step.status !== "completed")
+    ? { objective: "Complete the current Todo.", status: "active" } : null);
   let displayMode: PlanDisplayMode = "auto";
   let expanded = false;
   let leftShare = 0.5;
@@ -266,12 +278,22 @@ function taskContextExtension(pi: ExtensionAPI): void {
   let ledgerError: string | null = null;
   let agentLoopActive = false;
   let displayRevision = 0;
+  let defaultMode: AutoMode = "off";
+  let defaultModeAvailable = true;
+  let modeFeedback: { task: Outcome; message: string } | undefined;
+  let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let dialogOpen = false;
+  const questions = new Map<string, string>();
   const displayBranch = createDisplayBranch<DisplayBranch>((entries, previous) => {
     const goal = reconstructDisplayGoal(entries, previous?.goal);
     const owner = readWorkflowPlanOwner(entries, previous?.owner);
     const binding = workflowBinding(entries, previous?.binding);
-    return previous && previous.goal === goal && previous.owner === owner && previous.binding === binding
-      ? previous : { goal, owner, binding };
+    const prior = previous && previous.goal?.goalId === goal?.goalId ? previous : undefined;
+    const delta = goal && goalModeSnapshot(entries, goal.goalId);
+    const mode = delta?.mode ?? prior?.mode;
+    const decisions = delta?.decisions.length ? [...prior?.decisions ?? [], ...delta.decisions] : prior?.decisions ?? [];
+    return previous && previous.goal === goal && previous.owner === owner && previous.binding === binding &&
+      previous.mode === mode && previous.decisions === decisions ? previous : { goal, owner, binding, mode, decisions };
   });
   const cancelCancelledRowsTimer = (): void => {
     if (cancelledRowsTimer !== undefined) clearTimeout(cancelledRowsTimer);
@@ -310,6 +332,20 @@ function taskContextExtension(pi: ExtensionAPI): void {
     displayRevision++;
     refreshWidget?.(force);
   };
+  const modeListeners = [
+    pi.events.on("harness-user-proxy:recorded", event => {
+      if (sessionContext?.hasUI && (event as { sessionId?: string })?.sessionId === displaySessionId) refresh();
+    }),
+    pi.events.on(AUTO_MODE_REFRESHED, event => {
+      const settings = event as AutoModeRefresh | undefined;
+      if (!settings || !sessionContext?.hasUI || settings.sessionId !== displaySessionId) return;
+      settings.previousMode = defaultMode;
+      if (defaultMode === settings.mode && defaultModeAvailable === settings.available) return;
+      defaultMode = settings.mode;
+      defaultModeAvailable = settings.available;
+      refresh();
+    }),
+  ];
 
   const activeSessionEntries = (ctx: ExtensionContext): Array<{ type: string; customType?: string; data?: unknown; content?: string; details?: unknown }> => {
     const manager = ctx.sessionManager as unknown as {
@@ -527,7 +563,10 @@ function taskContextExtension(pi: ExtensionAPI): void {
       rushBinding.path === binding.path && rushBinding.runId === binding.runId &&
       (!owner || rushBinding.owner === owner) && rushPlan
       ? { plan: rushPlan, owner: rushBinding.owner, readOnly: !owner } : null;
-    return { goal, boundGoal, visible, hasWorkflow, workflow, run, outcome, currentPlan, expanded,
+    const startTarget = hasWorkflow || run ? outcome : savedOrTodo();
+    return { goal, boundGoal, visible, hasWorkflow, workflow, run, outcome, currentPlan, expanded, startTarget,
+      mode: (boundGoal ? (defaultModeAvailable ? branch.mode : "off") : outcome?.pendingMode) ?? defaultMode,
+      decisions: boundGoal ? branch.decisions : [],
       ledger: ledgerHeaderText() };
   };
   let displaySnapshot: { branch: DisplayBranch; revision: number; value: ReturnType<typeof projectDisplay> } | undefined;
@@ -542,6 +581,13 @@ function taskContextExtension(pi: ExtensionAPI): void {
 
   const restore = (ctx: ExtensionContext): void => {
     displayBranch.reset();
+    questions.clear();
+    modeFeedback = undefined;
+    if (ctx.hasUI) {
+      const settings = readAutoMode(ctx);
+      defaultMode = settings.mode;
+      defaultModeAvailable = settings.revision !== "unavailable";
+    }
     invalidateWidget?.();
     const entries = ctx.sessionManager.getBranch();
     sessionContext = ctx;
@@ -613,6 +659,41 @@ function taskContextExtension(pi: ExtensionAPI): void {
     refresh(true);
   };
 
+  type PanelSnapshot = ReturnType<typeof projectDisplay>;
+  const executionState = (snapshot: PanelSnapshot) => {
+    const state: GoalPanelStartRequest = { action: "state", goalId: snapshot.boundGoal?.goalId };
+    pi.events.emit(GOAL_PANEL_START_EVENT, state);
+    return state;
+  };
+  const activate = async (ctx: ExtensionContext, snapshot: PanelSnapshot, action: GoalAction) => {
+    const task = snapshot.startTarget;
+    if (dialogOpen || !task) return;
+    const current = () => sessionContext?.sessionManager === ctx.sessionManager && displaySessionId === ctx.sessionManager.getSessionId() &&
+      snapshot.outcome === outcome && (snapshot.outcome !== null || snapshot.currentPlan === currentPlan) && displayMode !== "hidden";
+    if (!current()) return;
+    const goal = snapshot.boundGoal;
+    const target: GoalTarget = {
+      task, goal, mode: snapshot.mode, decisions: snapshot.decisions, current, manual: executionState(snapshot).autoContinue === false,
+      save: next => {
+        if (current() || (goal && outcome?.goalId === goal.goalId && next.status === "cancelled")) saveOutcome(next);
+      },
+      changeMode(mode) {
+        if (goal) setGoalMode(pi, ctx, goal.goalId, mode);
+        else saveOutcome({ ...task, pendingMode: mode });
+        if (feedbackTimer) clearTimeout(feedbackTimer);
+        if (outcome) modeFeedback = { task: outcome, message: mode === "auto"
+          ? "AI handles routine questions. Approvals stay with you." : "You answer questions for this goal." };
+        feedbackTimer = setTimeout(() => { modeFeedback = undefined; refresh(true); }, 4000);
+        feedbackTimer.unref?.();
+        refresh(true);
+      },
+    };
+    dialogOpen = true;
+    try { await goalAction(pi, ctx, target, action); }
+    catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
+    finally { dialogOpen = false; }
+  };
+
   const installWidget = (ctx: ExtensionContext): void => {
     if (!ctx.hasUI) return;
     const startControl: GoalPanelStartRequest = { action: "probe" };
@@ -625,11 +706,12 @@ function taskContextExtension(pi: ExtensionAPI): void {
         let workflowFrame: WorkflowFrame | undefined;
         let renderedRun: string | undefined;
         let selectedStep: string | undefined;
-        let startButton: { y: number; left: number; right: number; task: Outcome } | undefined;
+        const buttons: { y: number; left: number; right: number; action: GoalAction; snapshot: PanelSnapshot }[] = [];
+        const buttonAt = (x: number, y: number) => buttons.find(b => b.y === y && x >= b.left && x < b.right);
         const widget = createPlanWidget(
           (width: number, disclosure?: string, previewShare = leftShare): string[] => {
             workflowFrame = undefined;
-            startButton = undefined;
+            buttons.length = 0;
             if (displayMode === "hidden") return [];
             const snapshot = readDisplay(ctx.sessionManager);
             if (!snapshot?.visible) return [];
@@ -640,8 +722,20 @@ function taskContextExtension(pi: ExtensionAPI): void {
                 : saved ? { status: saved.status === "active" ? "saved" : saved.status } : undefined,
               ledger: snapshot.ledger,
             };
-            if (startControl.available && saved?.status === "active" && !saved.goalId && (!goal || goal.status === "complete")) {
-              header.onStartButton = (y, left, right) => { startButton = { y, left, right, task: saved }; };
+            const target = snapshot.startTarget;
+            const ready = target?.status === "active" && !target.goalId && (!goal || goal.status === "complete");
+            const button: GoalBar["button"] = (action, y, left, right) => { buttons.push({ action, y, left, right, snapshot }); };
+            if (startControl.available && saved && (ready || (boundGoal && canRenderTaskRuntime(width, header.runtime)))) {
+              const state = executionState(snapshot);
+              header.goalBar = {
+                status: !boundGoal ? "ready" : boundGoal.status === "active" && state.held ? "held" : boundGoal.status,
+                clock: header.runtime?.clock, auto: snapshot.mode === "auto", manual: state.autoContinue === false,
+                canContinue: !!state.canContinue && !boundGoal?.workflowBinding && !snapshot.hasWorkflow,
+                waiting: !!boundGoal && [...questions.values()].includes(boundGoal.goalId),
+                decisions: snapshot.decisions.length, feedback: modeFeedback?.task === saved ? modeFeedback.message : undefined, button,
+              };
+            } else if (startControl.available && ready && !saved) {
+              header.onStartButton = (y, left, right) => button("start", y, left, right);
             }
             const heading = () => saved || snapshot.ledger
               ? renderCompactTaskHeader(undefined, width, theme as never, header) : [];
@@ -659,6 +753,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
               renderedRun = run.id;
               workflowFrame = renderDynamicFrame(run, width, theme, snapshot.expanded, {
                 disclosure, ledger: header.ledger, runtime: boundGoal ? goalHeaderRuntime(boundGoal) : undefined,
+                goalBar: boundGoal ? header.goalBar : undefined,
               }, selectedStep, previewShare);
               return workflowFrame.lines;
             }
@@ -672,27 +767,21 @@ function taskContextExtension(pi: ExtensionAPI): void {
           () => expanded,
           () => setExpanded(!expanded),
           (x, y) => {
-            const button = startButton;
-            if (button && button.y === y && x >= button.left && x < button.right) {
-              return () => {
-                if (button.task !== outcome || displayMode === "hidden") return;
-                const sessionId = ctx.sessionManager.getSessionId();
-                pi.events.emit(GOAL_PANEL_START_EVENT, { action: "start", sessionId, objective: button.task.objective } satisfies GoalPanelStartRequest);
-              };
-            }
+            const button = buttonAt(x, y);
+            if (button) return () => { void activate(ctx, button.snapshot, button.action); };
             const step = workflowFrame?.stepAt(x, y);
             if (!step || dynamic.run()?.id !== renderedRun) return undefined;
             return () => { selectedStep = selectedStep === step ? undefined : step; };
           },
           { resizeAt: (x, y) => workflowFrame?.resizeAt(x, y), save: saveWorkflowSplit },
           tui,
-          () => startButton,
+          buttonAt,
         );
         invalidateWidget = widget.invalidate;
         return {
           ...widget,
           dispose() {
-            startButton = undefined;
+            buttons.length = 0;
             widget.invalidate();
             if (refreshWidget === localRefresh) { refreshWidget = undefined; invalidateWidget = undefined; }
           },
@@ -997,6 +1086,15 @@ function taskContextExtension(pi: ExtensionAPI): void {
     getArgumentCompletions: planArgumentCompletions,
     handler: async (args, ctx) => {
       const input = args.trim().toLowerCase();
+      if (input === "controls") {
+        const snapshot = readDisplay(ctx.sessionManager);
+        if (ctx.mode !== "tui" || !snapshot?.visible || !snapshot.outcome || (!snapshot.boundGoal &&
+            (snapshot.outcome.status !== "active" || snapshot.outcome.goalId || (snapshot.goal && snapshot.goal.status !== "complete")))) {
+          ctx.ui.notify("No visible Goal to manage. Use /goal to check its status.", "warning");
+          return;
+        }
+        return activate(ctx, snapshot, "more");
+      }
       if (!input) {
         setDisplayMode("auto");
         return;
@@ -1134,6 +1232,12 @@ function taskContextExtension(pi: ExtensionAPI): void {
     if (!event || typeof event !== "object") return;
     const request = event as TaskContextRequest;
     request.enabled = true;
+    if (request.action === "edit") {
+      if (outcome && request.goalId && request.goalId === outcome.goalId && request.objective?.trim()) {
+        saveOutcome({ ...outcome, objective: request.objective.trim() });
+      }
+      return;
+    }
     if (request.action === "continuation") {
       const manager = sessionContext?.sessionManager;
       if (!request.goalId || outcome?.goalId !== request.goalId || outcome.status !== "active" || !currentPlan ||
@@ -1155,8 +1259,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
       return;
     }
     if (request.action === "saved" || request.action === "adopt") {
-      const saved = outcome ?? (currentPlan?.steps.some(step => step.status !== "completed")
-        ? { objective: "Complete the current Todo.", status: "active" as const } : null);
+      const saved = savedOrTodo();
       if (saved) request.savedGoal = saved;
       if (rushBinding && !displayedWorkflowOwner) request.handoffOwner = rushBinding.owner;
       if (request.action === "adopt" && saved && !saved.goalId && request.goalId && request.objective === saved.objective &&
@@ -1260,8 +1363,25 @@ function taskContextExtension(pi: ExtensionAPI): void {
     restore(ctx);
     sendLedgerReminder(ctx);
   });
-  pi.on("agent_start", () => { agentLoopActive = true; });
-  pi.on("agent_end", () => { agentLoopActive = false; });
+  pi.on("agent_start", (_event, ctx) => {
+    agentLoopActive = true;
+    if (ctx?.hasUI) publishAutoMode(pi, ctx);
+  });
+  pi.on("tool_execution_start", event => {
+    if (event.toolName === "ask_user_question" && outcome?.goalId) {
+      questions.set(event.toolCallId, outcome.goalId);
+      refresh();
+    }
+  });
+  pi.on("tool_execution_end", (event, ctx) => {
+    if (!questions.delete(event.toolCallId)) return;
+    if (ctx?.hasUI) publishAutoMode(pi, ctx);
+    refresh();
+  });
+  pi.on("agent_end", () => {
+    agentLoopActive = false;
+    if (questions.size) { questions.clear(); refresh(); }
+  });
   pi.on("session_compact", async (event, ctx) => {
     displayBranch.reset();
     sendLedgerReminder(ctx, event as { willRetry?: boolean });
@@ -1336,6 +1456,8 @@ function taskContextExtension(pi: ExtensionAPI): void {
     } };
   });
   pi.on("session_shutdown", async (_event, ctx) => {
+    if (feedbackTimer) clearTimeout(feedbackTimer);
+    for (const dispose of modeListeners) if (typeof dispose === "function") dispose();
     cancelCompletedPlanClear();
     cancelCancelledRowsTimer();
     dynamic.dispose();

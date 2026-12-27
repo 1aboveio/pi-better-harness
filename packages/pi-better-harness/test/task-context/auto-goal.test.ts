@@ -17,7 +17,7 @@ import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, type OutcomeInput } from
 import { planClearEntry, planSetEntry, reconstructPlanState, replacePlan } from "../../extensions/task-context/plan-state.js";
 import { EXTENSION_NAME as TODO_ENTRY, type PlanStepInput } from "../../extensions/task-context/types.js";
 
-async function fixture(t: TestContext, options: { autoStart?: boolean; ledger?: boolean; harnessFirst?: boolean; restored?: boolean; workflow?: "available" | "missing" | "invalid" } = {}) {
+async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boolean; ledger?: boolean; harnessFirst?: boolean; restored?: boolean; workflow?: "available" | "missing" | "invalid" } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const dir = mkdtempSync(join(tmpdir(), "outcome-auto-goal-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -45,10 +45,13 @@ async function fixture(t: TestContext, options: { autoStart?: boolean; ledger?: 
   const events = createEventBus();
   let active: string[] = [];
   let idle = false;
+  let panel: any;
   const ctx: any = {
-    cwd: dir, mode: "print", hasUI: false, isIdle: () => idle,
+    cwd: dir, mode: options.tui ? "tui" : "print", hasUI: !!options.tui, isIdle: () => idle,
     sessionManager: { getBranch: () => entries, getSessionId: () => "auto-goal-session" },
-    ui: { notify() {}, setWidget() {}, setStatus() {} },
+    ui: { notify() {}, setStatus() {}, setWidget(key: string, factory: any) {
+      if (key === "background-work-list") panel = factory?.({ requestRender() {} }, { fg: (_: string, text: string) => text });
+    } },
   };
   const pi: any = {
     events,
@@ -77,6 +80,16 @@ async function fixture(t: TestContext, options: { autoStart?: boolean; ledger?: 
   settings.refresh();
   return {
     entries, ctx, events, messages, emit, settings,
+    render: (): string[] => panel.render(80),
+    startButton(label = "Start Goal") {
+      const rows: string[] = panel.render(80);
+      const y = rows.findIndex(row => row.includes(label));
+      assert.ok(y >= 0, rows.join("\n"));
+      const x = rows[y]!.indexOf(label) + 1;
+      return () => {
+        for (const type of ["press", "click"]) panel.handleMouse({ type, button: "left", x, y, width: 80 });
+      };
+    },
     startWorkflow: () => commands.get("harness-settings").handler("dynamic-workflow", ctx),
     workflow: async (input: unknown) => (await tools.get("dynamic_workflow").execute("wf", input, undefined, undefined, ctx)).details.run,
     setIdle(value: boolean) { idle = value; },
@@ -195,23 +208,136 @@ for (const first of ["pause", "resume"] as const) {
   });
 }
 
-test("Resume starts a saved objective without a checklist or completion criteria", async t => {
-  const h = await fixture(t);
+test("Start Goal runs a saved objective without a checklist or criteria even with auto-start enabled", async t => {
+  const h = await fixture(t, { tui: true });
   const objective = "Verify the two test accounts' effective permissions";
   const result = await h.update({ goal: { objective } });
   assert.match(result.content[0].text, /Goal saved.*goal\.doneWhen.*\/goal resume/);
   assert.equal((await h.getGoal()).executionStatus, "saved");
   assert.equal(h.messages.length, 0);
-  h.ctx.hasUI = true;
-  h.events.emit(GOAL_PANEL_START_EVENT, { action: "start", sessionId: h.ctx.sessionManager.getSessionId(), objective });
+  const click = h.startButton();
+  click();
+  click();
   assert.equal((await h.getGoal()).executionStatus, "active");
   assert.equal(h.goal()?.objective, objective);
+  assert.doesNotMatch(h.render().join("\n"), /Start Goal|^todo/m);
   assert.equal(h.messages.length, 1);
 });
 
+test("Start Goal adopts only an unfinished Todo and keeps its progress", async t => {
+  const h = await fixture(t, { tui: true });
+  assert.doesNotMatch(h.render().join("\n"), /\[Start Goal\]/);
+  const done = { id: "build", step: "Build the patch", status: "completed" };
+  await h.update({ todo: [done] });
+  assert.doesNotMatch(h.render().join("\n"), /\[Start Goal\]/);
+  await h.update({ todo: [{ step: "Review the previous patch", status: "pending" }] });
+  const staleClick = h.startButton();
+  await h.update({ todo: [done, { step: "Test the patch", status: "in_progress", dependsOn: ["build"] }] });
+  staleClick();
+  const before = await h.getTodo();
+  assert.equal(h.outcome(), null);
+  assert.equal(h.goal(), null);
+  const click = h.startButton();
+  assert.equal(h.messages.length, 0);
+  click();
+  click();
+  assert.equal(h.goal()?.status, "active");
+  assert.equal(h.outcome()?.goalId, h.goal()?.goalId);
+  assert.deepEqual((await h.getTodo()).plan, before.plan);
+  assert.equal(h.messages.length, 1);
+  const frame = h.render().join("\n");
+  assert.match(frame, /goal  ● Active.*Ask me.*Pause/);
+  assert.match(frame, /todo  1\/2 complete/);
+  assert.doesNotMatch(frame, /\[Start Goal\]/);
+});
+
+test("a Ready Goal rejects an oversized edit before saving and starts at the exact limit", async t => {
+  const h = await fixture(t, { tui: true, autoStart: false });
+  const notices: string[] = [];
+  h.ctx.ui.notify = (text: string) => notices.push(text);
+  h.ctx.ui.select = async () => "Edit goal";
+  await h.update({ goal: accepted });
+  const original = h.outcome();
+  const edit = async (length: number) => {
+    h.ctx.ui.editor = async () => "a".repeat(length);
+    h.startButton("···")();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await edit(8001);
+  assert.match(notices.at(-1) ?? "", /limit is 8000/);
+  assert.deepEqual(h.outcome(), original);
+  await edit(8000);
+  h.startButton()();
+  assert.equal(h.goal()?.objective, "a".repeat(8000));
+  assert.equal(h.messages.length, 1);
+});
+
+test("the Goal bar keeps decisions with the selected task through start, pause, reload and completion", async t => {
+  const h = await fixture(t, { tui: true, autoStart: false });
+  const notices: string[] = [];
+  h.ctx.ui.notify = (text: string) => notices.push(text);
+  const choose = async (label: string, result: string) => {
+    h.ctx.ui.select = async (_: string, options: string[]) => options.find(item => item.includes(result));
+    h.startButton(label)();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await h.update({ goal: accepted });
+  await choose("Ask me", "Autopilot");
+  assert.match(h.render().join("\n"), /Approvals stay with you/);
+  assert.equal(h.goal(), null);
+  await h.emit("session_tree");
+  assert.match(h.render().join("\n"), /Ready.*Autopilot/);
+  await choose("Start Goal", "");
+  const goalId = h.goal()?.goalId;
+  assert.ok(goalId);
+  assert.match(h.render().join("\n"), /Active.*Autopilot/);
+  h.entries.push({ type: "custom", customType: "harness-user-proxy", data: {
+    goalId, requestId: "sort", receipt: "delivered", mode: "auto", source: "User Proxy",
+    questions: [{ question: "Sort order?", options: [{ label: "Newest first" }] }],
+    decision: { rationale: "Matches settings", answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+  } });
+  await choose("1 decision", "Sort order");
+  assert.match(notices.at(-1)!, /Newest first.*Matches settings/);
+  await choose("Pause", "");
+  assert.equal(h.goal()?.status, "paused");
+  await choose("Autopilot", "Ask me");
+  assert.equal(h.messages.length, 1, "mode changes do not resume work");
+  h.ctx.ui.editor = async () => "Confirm deployment";
+  await choose("···", "Edit goal");
+  assert.match(notices.at(-1)!, /Wait for the current turn/);
+  assert.equal(h.goal()?.objective, accepted.objective);
+  h.setIdle(true);
+  await h.emit("agent_settled");
+  await choose("···", "Edit goal");
+  assert.equal(h.goal()?.objective, "Confirm deployment");
+  assert.equal(h.outcome()?.objective, "Confirm deployment");
+  h.ctx.ui.input = async () => "3000";
+  await choose("···", "Set token budget");
+  assert.equal(h.goal()?.tokenBudget, 3000);
+  await choose("Resume", "");
+  assert.match(h.render().join("\n"), /Active.*Ask me.*1 decision/);
+  h.ctx.ui.confirm = async () => false;
+  await choose("···", "Mark as complete");
+  assert.equal(h.goal()?.status, "active");
+  h.ctx.ui.confirm = async () => true;
+  await choose("···", "Mark as complete");
+  assert.match(h.render().join("\n"), /Complete.*1 decision/);
+  assert.doesNotMatch(h.render().join("\n"), /Pause|Resume|Ask me/);
+  await h.update({ newTask: true, goal: { objective: "Another task" } });
+  assert.match(h.render().join("\n"), /Ready.*Ask me/);
+  assert.doesNotMatch(h.render().join("\n"), /1 decision/);
+  await choose("Start Goal", "");
+  h.ctx.ui.confirm = async () => false;
+  await choose("···", "Cancel goal");
+  assert.equal(h.goal()?.status, "active");
+  h.ctx.ui.confirm = async () => true;
+  await choose("···", "Cancel goal");
+  assert.equal(h.goal(), null);
+  assert.equal(h.outcome()?.status, "cancelled");
+});
+
 test("the panel starts only its current saved objective and ignores repeat clicks", async t => {
-  const h = await fixture(t, { autoStart: false });
-  h.ctx.hasUI = true;
+  const h = await fixture(t, { autoStart: false, tui: true });
   const sessionId = h.ctx.sessionManager.getSessionId();
   const result = await h.update({ goal: accepted, todo: [{ step: "Check payments", status: "pending" }] });
   assert.match(result.content[0].text, /Goal saved.*\/goal resume/);

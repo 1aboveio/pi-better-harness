@@ -97,8 +97,6 @@ const MAX_NO_PROGRESS_RETRIES = parseRetryLimit(
  */
 /** Model-callable resume, active only while an escape-paused goal waits. */
 export const GOAL_RESUME_TOOL = "goal_resume";
-/** Hotkey that resumes any paused goal, like `/goal resume`. */
-export const GOAL_RESUME_SHORTCUT = "alt+g";
 
 /** When the agent may call `goal_resume`; shared by the tool description and the paused prompt. */
 const GOAL_RESUME_RULE =
@@ -124,7 +122,7 @@ function pausedGoalPrompt(goal: GoalSnapshot, conversationalResume: boolean, inc
         ? `Pi Better Goal is paused because the user pressed escape.${includeObjective ? ` Goal: ${goal.objective}` : ""}`
         : `Pi Better Goal is paused.${includeObjective ? ` Goal: ${goal.objective}` : ""}`,
     "Treat the user's messages as ordinary conversation: answer them, but do not continue the goal's work until it is resumed.",
-    agentResumable(goal, conversationalResume) ? GOAL_RESUME_RULE : "Only the user can resume this goal, with /goal resume or alt+g. A conversational go-ahead does not resume it.",
+    agentResumable(goal, conversationalResume) ? GOAL_RESUME_RULE : "Only the user can resume this goal by running /goal resume. A conversational go-ahead does not resume it.",
   ].join("\n");
 }
 
@@ -268,7 +266,7 @@ function formatGoal(
   const budget = goal.tokenBudget === null ? "none" : String(goal.tokenBudget);
   const timing = goalTiming(goal);
   const continuationStatus = continuation?.wake?.reason
-    ? `Automatic continuation: ${continuation.wake.reason} (${continuation.wake.sends}/${MAX_NO_PROGRESS_RETRIES} sends). Use /goal resume or alt+g.`
+    ? `Automatic continuation: ${continuation.wake.reason} (${continuation.wake.sends}/${MAX_NO_PROGRESS_RETRIES} sends). Use /goal resume.`
     : continuation?.blocked
     ? `Automatic continuation: waiting after ${continuation.noProgressRetries} identical retries (${continuation.lastEvidenceSummary})`
     : `Automatic continuation: retry limit ${MAX_NO_PROGRESS_RETRIES}`;
@@ -287,11 +285,11 @@ function formatGoal(
     `Observable progress: ${stall?.state ?? "unknown"}`,
     continuationStatus,
     settings,
-    ...(continuation?.blocked && goal.status === "active" ? ["Resume: /goal resume or alt+g"] : []),
+    ...(continuation?.blocked && goal.status === "active" ? ["Resume: /goal resume"] : []),
     ...(goal.status === "paused"
       ? [agentResumable(goal, preferences.conversationalResume)
-        ? 'Resume: say "go" (the agent calls goal_resume), /goal resume, or alt+g'
-        : "Resume: /goal resume or alt+g"]
+        ? 'Resume: say "go" (the agent calls goal_resume) or use /goal resume'
+        : "Resume: /goal resume"]
       : []),
   ].join("\n");
 }
@@ -400,6 +398,13 @@ function installGoal(pi: ExtensionAPI): void {
   let releaseCheck: { goalId: string; turn: number; result: Awaited<ReturnType<typeof workflowWake>> } | undefined;
   let decisionGeneration = 0;
   let preferences: GoalPreferences = { autoContinue: true, conversationalResume: true, pauseOnEscape: true, autoStartFromOutcome: false };
+  const automaticContinuation = () => preferences.autoContinue && !WAKE_DISABLED;
+  // The panel reads this on redraw. History is replayed only when loading a branch.
+  let panelGoal: { goalId: string; held: boolean } | undefined;
+  let budgetedGoal: string | undefined;
+  // Pausing invalidates wake requests, but the run still owes its final usage.
+  let runBudgetOwner: string | undefined;
+  let panelWorkflowRecheck: number | undefined;
   /** Background items active when each pending blocking question started, keyed by tool call id. */
   const pendingQuestions = new Map<string, { turn: number; session: number; items: Map<string, BackgroundWorkItem> }>();
 
@@ -425,8 +430,17 @@ function installGoal(pi: ExtensionAPI): void {
   /** Only active goals receive autonomous pokes; paused, complete, and budget-limited goals never do. */
   const isPokeable = (goal: GoalSnapshot | null): goal is GoalSnapshot => goal?.status === "active";
 
+  const restorePanelGoal = (ctx: ExtensionContext, goal: GoalSnapshot | null): void => {
+    runBudgetOwner = undefined;
+    budgetedGoal = goal?.status === "active" && goal.tokenBudget ? goal.goalId : undefined;
+    panelGoal = goal && ctx.hasUI && ctx.mode === "tui"
+      ? { goalId: goal.goalId, held: currentContinuationState(ctx, goal.goalId)?.blocked === true }
+      : undefined;
+  };
+
   const appendContinuationState = (state: ReturnType<typeof createContinuationState>): void => {
     pi.appendEntry(EXTENSION_NAME, continuationStateEntry(state));
+    if (panelGoal?.goalId === state.goalId) panelGoal.held = state.blocked;
   };
 
   const resetContinuationState = (goal: GoalSnapshot, awaitingDetachedStep = false): void => {
@@ -462,6 +476,8 @@ function installGoal(pi: ExtensionAPI): void {
     const previous = getGoal(ctx);
     const wasVisible = previous !== null && isGoalClockVisible(previous);
     pi.appendEntry(EXTENSION_NAME, goalSetEntry(goal, source));
+    if (panelGoal?.goalId !== goal.goalId) panelGoal = { goalId: goal.goalId, held: false };
+    budgetedGoal = goal.status === "active" && goal.tokenBudget ? goal.goalId : undefined;
     // Bridge lifecycle after the raw Goal entry is durable. Harness may own the
     // structured outcome, but Goal still owns its trigger, clocks, pauses, and wakes.
     if (!previous || previous.goalId !== goal.goalId) {
@@ -499,6 +515,8 @@ function installGoal(pi: ExtensionAPI): void {
       detachPlan: !!release || (!owner && current.pauseReason === "handback"),
     } : "pause", current);
     pi.appendEntry(EXTENSION_NAME, goalClearEntry(current?.goalId ?? null, source));
+    panelGoal = undefined;
+    budgetedGoal = undefined;
     if (release) recordWorkflow(null);
     continuationQueuedFor = null;
     backgroundDrainTracker = null;
@@ -512,7 +530,7 @@ function installGoal(pi: ExtensionAPI): void {
   /**
    * An interrupt (escape, or anything else that aborts the running turn) pauses
    * the goal. It stays paused while the user talks: messages are ordinary
-   * conversation. It resumes through `/goal resume`, the hotkey, or the agent's
+   * conversation. It resumes through `/goal resume` or the agent's
    * `goal_resume` once the user clearly says to proceed.
    */
   const pauseGoalOnInterrupt = (ctx: ExtensionContext): void => {
@@ -524,7 +542,7 @@ function installGoal(pi: ExtensionAPI): void {
     setGoal(goalWithStatus(goal, "paused", undefined, held ? undefined : "interrupt"), ctx, "runtime");
     notifyGoal(ctx, preferences.conversationalResume && !held
       ? 'Goal paused. Say "go" to resume it, or use /goal resume.'
-      : "Goal paused. Use /goal resume or alt+g to resume it.");
+      : "Goal paused. Use /goal resume.");
   };
 
   const escapeAbortIsSuppressed = (): boolean =>
@@ -574,22 +592,44 @@ function installGoal(pi: ExtensionAPI): void {
   };
 
   /**
-   * The one resume path shared by `/goal resume`, the hotkey, and `goal_resume`:
+   * The resume path shared by `/goal resume` and `goal_resume`:
    * reactivate a paused goal or reopen an active no-progress hold.
    */
   const resumeGoal = (
     ctx: ExtensionContext,
     source: GoalEntrySource,
+    current = getGoal(ctx),
+    fromPanel = false,
   ): { ok: true; goal: GoalSnapshot } | { ok: false; message: string } => {
-    const current = getGoal(ctx);
     if (!current) return { ok: false, message: "No Goal is set." };
+    if (current.status === "paused" && runBudgetOwner === current.goalId) {
+      return { ok: false, message: "Wait for the current run to finish counting tokens before resuming." };
+    }
+    if (fromPanel && (continuationQueuedFor === current.goalId || panelWorkflowRecheck === executionGeneration)) {
+      return { ok: false, message: "This Goal already has a resume in progress." };
+    }
     const continuation = currentContinuationState(ctx, current.goalId);
     const held = current.status === "active" && continuation?.blocked === true;
+    if (!automaticContinuation() && current.status === "active" && !held && source === "command" &&
+        !isForegroundBusy(ctx) && continuationQueuedFor !== current.goalId && !current.workflowBinding && !boundWorkflow(current, ctx)) {
+      if (!boundCommandReady(current, ctx)) return { ok: false, message: "Restore the bound command before continuing." };
+      continuationQueuedFor = current.goalId;
+      sendGoalContinuation(current, continuationPrompt(current, getWorkflow(ctx)), "continuation");
+      return { ok: true, goal: current };
+    }
     if (current.status === "active" && !held && continuation?.wake?.reason && source === "command" && !isForegroundBusy(ctx)) {
       if (current.workflowBinding || boundWorkflow(current, ctx)) {
         if (!boundWorkflow(current, ctx)) return { ok: false, message: "Restore the original workflow binding before resuming." };
         if (!preferences.autoContinue || WAKE_DISABLED) return { ok: false, message: "Enable automatic continuation to recheck the workflow." };
-        void considerWake(current, ctx, true);
+        if (fromPanel) {
+          const execution = executionGeneration;
+          panelWorkflowRecheck = execution;
+          void considerWake(current, ctx, true).catch(error => {
+            notifyGoal(ctx, `Cannot recheck workflow: ${error instanceof Error ? error.message : String(error)}`, "error");
+          }).finally(() => {
+            if (panelWorkflowRecheck === execution) panelWorkflowRecheck = undefined;
+          });
+        } else void considerWake(current, ctx, true);
       } else if (continuationQueuedFor !== current.goalId && boundCommandReady(current, ctx)) {
         clearIdleContinuation();
         const wake = wakeState(continuation.wake);
@@ -604,7 +644,7 @@ function installGoal(pi: ExtensionAPI): void {
       return { ok: false, message: current.status === "active" ? "This Goal is already running." : `This Goal is ${current.status}.` };
     }
     if (source === "tool" && continuation?.blocked) {
-      return { ok: false, message: "Only /goal resume or alt+g can reopen a no-progress hold." };
+      return { ok: false, message: "Only /goal resume can reopen a no-progress hold." };
     }
     const owner = resolveResumeOwner(current, ctx);
     if (typeof owner === "string") return { ok: false, message: owner };
@@ -1294,9 +1334,10 @@ function installGoal(pi: ExtensionAPI): void {
       awaitingDetachedStep: event.hasRemaining });
   });
 
-  const inspectGoal = (ctx: ExtensionContext) => {
-    const current = getGoal(ctx);
-    const saved = requestTaskContext(pi, "saved").savedGoal;
+  const inspectGoal = (ctx: ExtensionContext, target?: GoalSnapshot) => {
+    const current = target ?? getGoal(ctx);
+    const savedGoal = requestTaskContext(pi, "saved").savedGoal;
+    const saved = !target || savedGoal?.goalId === target.goalId ? savedGoal : undefined;
     const goal = current?.status === "complete" && saved && saved.goalId !== current.goalId ? null : current;
     const bound = saved && goal && saved.goalId === goal.goalId;
     const continuation = goal ? currentContinuationState(ctx, goal.goalId) : null;
@@ -1312,9 +1353,32 @@ function installGoal(pi: ExtensionAPI): void {
     };
   };
 
+  const finishGoalControl = (action: "pause" | "resume", ctx: ExtensionContext): void => {
+    if (action === "pause" && isForegroundBusy(ctx)) ctx.abort?.();
+    notifyGoal(ctx, action === "pause" ? "Goal paused." : "Goal resumed.");
+  };
+
+  const controlCurrentGoal = (action: "pause" | "resume", ctx: ExtensionContext, current: GoalSnapshot, fromPanel = false): boolean => {
+    if (action === "resume") {
+      const result = resumeGoal(ctx, "command", current, fromPanel);
+      if (!result.ok) {
+        ctx.ui.notify(result.message, "warning");
+        return false;
+      }
+    } else {
+      if (current.status !== "active") {
+        ctx.ui.notify(`Goal is already ${current.status}.`, "warning");
+        return false;
+      }
+      setGoal(goalWithStatus(current, "paused"), ctx, "command");
+    }
+    finishGoalControl(action, ctx);
+    return true;
+  };
+
   // Explicit controls can attach execution to a saved Goal or legacy checklist.
   // Pausing writes a paused snapshot directly, so it cannot queue a kickoff.
-  const controlGoal = (action: "pause" | "resume", ctx: ExtensionContext, expectedSavedObjective?: string): void => {
+  const controlGoal = (action: "pause" | "resume", ctx: ExtensionContext, expectedSavedObjective?: string): GoalSnapshot | undefined => {
     const current = getGoal(ctx);
     const { savedGoal, handoffOwner } = requestTaskContext(pi, "saved");
     if (expectedSavedObjective !== undefined &&
@@ -1343,28 +1407,116 @@ function installGoal(pi: ExtensionAPI): void {
       if (prepared.restore) recordWorkflow(prepared.restore, prepared.plan);
       setGoal(action === "pause" ? goalWithStatus(goal, "paused") : goal, ctx, "command", "adopt");
       if (action === "resume") queueGoalContinuation(goal, ctx);
-    } else if (action === "resume") {
-      if (!current) { warn("No saved Goal or unfinished Todo to resume."); return; }
-      const result = resumeGoal(ctx, "command");
-      if (!result.ok) { warn(result.message); return; }
-    } else {
-      if (!current) { warn("No saved Goal or unfinished Todo to pause."); return; }
-      if (current.status !== "active") { warn(`Goal is already ${current.status}.`); return; }
-      setGoal(goalWithStatus(current, "paused"), ctx, "command");
+      finishGoalControl(action, ctx);
+      return goal;
     }
-    if (action === "pause" && isForegroundBusy(ctx)) ctx.abort?.();
-    notifyGoal(ctx, action === "pause" ? "Goal paused." : "Goal resumed.");
+    if (current) controlCurrentGoal(action, ctx, current);
+    else warn(`No saved Goal or unfinished Todo to ${action}.`);
   };
 
-  const unsubscribePanelStart = pi.events.on(GOAL_PANEL_START_EVENT, value => {
+  const completeGoalByCommand = (ctx: ExtensionContext, goal: GoalSnapshot): void => {
+    const releaseOwner = goal.status !== "complete" ? boundWorkflow(goal, ctx) : null;
+    const release = releaseOwner && ownsCurrentRun(ctx.sessionManager.getBranch(), releaseOwner, goal.goalId);
+    setGoal(goalWithStatus(goal, "complete"), ctx, "command");
+    if (release) recordWorkflow(null);
+    notifyGoal(ctx, "Goal marked complete.");
+  };
+
+  const editGoal = (ctx: ExtensionContext, goal: GoalSnapshot, action: "edit" | "budget", value?: string): boolean => {
+    const warn = (message: string): false => {
+      ctx.ui.notify(message, "warning");
+      return false;
+    };
+    if (goal.status !== "active" && goal.status !== "paused" && !(action === "budget" && goal.status === "budgetLimited")) return warn(`This Goal is ${goal.status}.`);
+    if (goal.command || goal.workflowBinding || goal.objective.startsWith("/") ||
+        (goal.workflowBinding === undefined && currentWorkflowOwner(ctx.sessionManager.getBranch(), goal.goalId))) {
+      return warn("This Goal is bound to a command or workflow. Change it through the original command or workflow.");
+    }
+    if (isForegroundBusy(ctx) || continuationQueuedFor === goal.goalId) return warn("Wait for the current turn to finish before changing this Goal.");
+    if (typeof value !== "string") return false;
+    const text = value.trim();
+    const updated = { ...goal, updatedAt: Math.floor(Date.now() / 1000) };
+    if (action === "edit") {
+      const invalid = validateObjective(text);
+      if (invalid) return warn(invalid);
+      if (text.startsWith("/")) return warn("Use /goal to start a command-bound Goal.");
+      if (text === goal.objective) return false;
+      updated.objective = text;
+    } else {
+      const budget = text === "" ? null : /^\d+$/.test(text) ? Number(text) : NaN;
+      if (budget !== null && (!Number.isSafeInteger(budget) || validateTokenBudget(budget))) {
+        return warn("Token budget must be a positive whole number, or empty to remove it.");
+      }
+      if (budget !== null && budget <= goal.usage.tokensUsed) return warn("Token budget must be greater than tokens already used.");
+      if (budget === goal.tokenBudget) return false;
+      updated.tokenBudget = budget;
+      budgetedGoal = goal.status === "active" && budget ? goal.goalId : undefined;
+      if (goal.status === "budgetLimited") {
+        setGoal(goalWithStatus(updated, "paused"), ctx, "command");
+        return true;
+      }
+    }
+    // An edit on the same Goal leaves its pending wake, retry state, and clock intact.
+    pi.appendEntry(EXTENSION_NAME, goalSetEntry(updated, "command"));
+    if (action === "edit") requestTaskContext(pi, "edit", updated);
+    refreshGoalWidget?.();
+    return true;
+  };
+
+  const unsubscribePanel = pi.events.on(GOAL_PANEL_START_EVENT, value => {
     const request = value as GoalPanelStartRequest | undefined;
     if (request?.action === "probe") {
       request.available = true;
       return;
     }
     const ctx = currentCtx;
-    if (request?.action !== "start" || !ctx?.hasUI || request.sessionId !== ctx.sessionManager.getSessionId()) return;
-    if (typeof request.objective === "string") controlGoal("resume", ctx, request.objective);
+    if (!request || !ctx?.hasUI || (ctx.mode !== "tui" && request.action !== "start")) return;
+    if (request.action === "state") {
+      request.autoContinue = automaticContinuation();
+      request.canContinue = !request.autoContinue && !isForegroundBusy(ctx) && continuationQueuedFor !== panelGoal?.goalId;
+      if (panelGoal) Object.assign(request, panelGoal);
+      else {
+        delete request.goalId;
+        delete request.held;
+      }
+      return;
+    }
+    if (typeof request.sessionId !== "string" || request.sessionId !== ctx.sessionManager.getSessionId?.()) return;
+    if (request.action === "start") {
+      delete request.startedGoalId;
+      if (typeof request.objective === "string") {
+        const started = controlGoal("resume", ctx, request.objective);
+        if (started) request.startedGoalId = started.goalId;
+      }
+      return;
+    }
+    delete request.handled;
+    const goal = getGoal(ctx);
+    if (!goal || goal.goalId !== request.goalId) return;
+    switch (request.action) {
+      case "pause":
+      case "resume":
+        if (!controlCurrentGoal(request.action, ctx, goal, true)) return;
+        break;
+      case "complete":
+        if (goal.status === "complete") return;
+        completeGoalByCommand(ctx, goal);
+        break;
+      case "cancel":
+        clearGoal(ctx, "command");
+        notifyGoal(ctx, "Goal cleared.");
+        break;
+      case "details":
+        ctx.ui.notify(inspectGoal(ctx, goal).content[0]!.text, "info");
+        break;
+      case "edit":
+      case "budget":
+        if (!editGoal(ctx, goal, request.action, request.value)) return;
+        break;
+      default:
+        return;
+    }
+    request.handled = true;
   });
 
   const changePreference = async (ctx: ExtensionCommandContext, key: keyof GoalPreferences, enabled: boolean): Promise<void> => {
@@ -1462,11 +1614,7 @@ function installGoal(pi: ExtensionAPI): void {
           notifyGoal(ctx, "No goal is set.", "warning");
           return;
         }
-        const releaseOwner = current.status !== "complete" ? boundWorkflow(current, ctx) : null;
-        const release = releaseOwner && ownsCurrentRun(ctx.sessionManager.getBranch(), releaseOwner, current.goalId);
-        setGoal(goalWithStatus(current, "complete"), ctx, "command");
-        if (release) recordWorkflow(null);
-        notifyGoal(ctx, "Goal marked complete.");
+        completeGoalByCommand(ctx, current);
         return;
       }
 
@@ -1631,7 +1779,7 @@ function installGoal(pi: ExtensionAPI): void {
       const current = getGoal(ctx);
       if (!preferences.conversationalResume) {
         return {
-          content: [{ type: "text", text: "Conversational goal resume is disabled. Only the user can resume with /goal resume or alt+g." }],
+          content: [{ type: "text", text: "Conversational goal resume is disabled. Only the user can resume with /goal resume." }],
           details: { ok: false, goal: current },
         };
       }
@@ -1649,14 +1797,6 @@ function installGoal(pi: ExtensionAPI): void {
         content: [{ type: "text", text: "Goal resumed. Its continuation runs after this turn." }],
         details: { ok: true, goal: result.goal, ...(reason ? { reason } : {}) },
       };
-    },
-  });
-
-  pi.registerShortcut?.(GOAL_RESUME_SHORTCUT, {
-    description: "Start or resume work on the current Goal and Todo",
-    handler: (ctx) => {
-      currentCtx = ctx;
-      controlGoal("resume", ctx);
     },
   });
 
@@ -1800,6 +1940,7 @@ function installGoal(pi: ExtensionAPI): void {
       });
     }
     const restoredGoal = getGoal(ctx);
+    restorePanelGoal(ctx, restoredGoal);
     if (restoredGoal?.status === "active" && !restoredGoal.command && skillCommandName(restoredGoal.objective)) {
       setGoal(goalWithStatus(restoredGoal, "paused"), ctx, "runtime");
       notifyGoal(ctx, "Goal paused: invoke its skill directly before resuming.", "error");
@@ -1853,8 +1994,9 @@ function installGoal(pi: ExtensionAPI): void {
     continuationQueuedFor = null;
     providerCache.clear();
     latestSnapshot = null;
-    setSessionIdle(false);
     currentCtx = ctx;
+    restorePanelGoal(ctx, getGoal(ctx));
+    setSessionIdle(false);
     await publishSnapshot(ctx);
     syncPollingState();
   });
@@ -1878,7 +2020,7 @@ function installGoal(pi: ExtensionAPI): void {
       }
     }
     // A paused goal stays paused while the user talks: the message is ordinary
-    // conversation. Only /goal resume, the hotkey, or goal_resume resume it.
+    // conversation. Resume requires /goal resume or an eligible goal_resume call.
     const goal = getGoal(ctx);
     if (goal?.status === "active") {
       const state = currentContinuationState(ctx, goal.goalId);
@@ -1910,7 +2052,7 @@ function installGoal(pi: ExtensionAPI): void {
       ? " A blocking user question (ask_user_question) holds this whole turn until the user answers, and background completions wait behind it. Harvest finished background results before asking, and ask only when the answer is needed to proceed."
       : "";
     const heldInstruction = goal?.status === "active" && currentContinuationState(ctx, goal.goalId)?.blocked
-      ? "Automatic Goal continuation is held for no progress. Answer the current user message or inspect delivered background results without restarting autonomous Goal work. Only /goal resume or alt+g reopens this hold."
+      ? "Automatic Goal continuation is held for no progress. Answer the current user message or inspect delivered background results without restarting autonomous Goal work. Only /goal resume reopens this hold."
       : "";
 
     if (owner) {
@@ -1962,6 +2104,7 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_start", async (_event, ctx) => {
+    runBudgetOwner = budgetedGoal;
     executionGeneration += 1;
     turnGeneration += 1;
     escapeAbortSuppression = undefined;
@@ -1993,6 +2136,19 @@ function installGoal(pi: ExtensionAPI): void {
 
   pi.on("agent_end", async (event, ctx) => {
     agentLoopActive = false;
+    const owner = runBudgetOwner;
+    runBudgetOwner = undefined;
+    if (owner) {
+      const active = getGoal(ctx);
+      if (active?.goalId === owner && active.tokenBudget) {
+        const used = event.messages.reduce((sum, message) => message.role === "assistant" && Number.isFinite(message.usage?.totalTokens)
+          ? sum + Math.max(0, message.usage.totalTokens) : sum, 0);
+        const tokensUsed = active.usage.tokensUsed + used;
+        const updated = { ...active, usage: { ...active.usage, tokensUsed } };
+        if (active.status !== "complete" && tokensUsed >= active.tokenBudget) setGoal(goalWithStatus(updated, "budgetLimited"), ctx, "runtime");
+        else if (used) pi.appendEntry(EXTENSION_NAME, goalSetEntry(updated, "runtime"));
+      }
+    }
     lastAgentEvidence = agentGeneration === executionGeneration ? continuationEvidence(event.messages) : null;
     // Only an observed editor Escape with pause disabled exempts this abort.
     // Unknown interrupt sources retain the safety fallback on every host.
@@ -2203,7 +2359,7 @@ function installGoal(pi: ExtensionAPI): void {
       clearIdleContinuation();
       syncPollingState();
       refreshGoalWidget?.();
-      if (previous.wake?.reason !== reason) notifyGoal(ctx, `${reason}. Use /goal resume or alt+g.`, "warning");
+      if (previous.wake?.reason !== reason) notifyGoal(ctx, `${reason}. Use /goal resume.`, "warning");
       return;
     }
     scheduleIdleContinuation(goal, ctx, { cause, valid, ...(drainSnapshot && { drainSnapshot }) });
@@ -2242,7 +2398,7 @@ function installGoal(pi: ExtensionAPI): void {
     displayBranch.reset();
     if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();
     if (typeof unsubscribeOperationAdmission === "function") unsubscribeOperationAdmission();
-    if (typeof unsubscribePanelStart === "function") unsubscribePanelStart();
+    if (typeof unsubscribePanel === "function") unsubscribePanel();
     if (typeof unsubscribeOutcomeAccepted === "function") unsubscribeOutcomeAccepted();
     if (typeof unsubscribeDetachedStep === "function") unsubscribeDetachedStep();
 
@@ -2263,6 +2419,9 @@ function installGoal(pi: ExtensionAPI): void {
     pendingQuestions.clear();
     clearIdleContinuation();
     currentCtx = undefined;
+    panelGoal = undefined;
+    budgetedGoal = undefined;
+    runBudgetOwner = undefined;
     latestSnapshot = null;
     if (typeof stopIdleInspection === "function") stopIdleInspection();
     stopIdleInspection = undefined;

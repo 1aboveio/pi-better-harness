@@ -5,9 +5,10 @@ import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { check, decisionPrompt, Manual, normalizeQuestions, questionText, respectReservation, sensitiveText, validateDecision, type Decision, type Question } from "./decision.ts";
 import { capture, ENTRY } from "./evidence.ts";
+import { createProxyModeReader, GOAL_MODE_CHANGED, type ProxyMode } from "./goal-mode.ts";
 import { resolveProxy, type ResolvedProxy } from "./model.ts";
 import { ASK_TOOL, installLegacyReceiptRenderer, registerReceiptRenderer, USER_PROXY_SOURCE } from "./renderer.ts";
-import { readAutoMode, type EffectiveAutoMode } from "./settings.ts";
+import { publishAutoMode, readAutoMode } from "./settings.ts";
 
 const CHANNEL = "rpiv:ask-user:";
 
@@ -24,13 +25,14 @@ function provider(pi: ExtensionAPI) {
 
 interface Review {
   sessionId: string;
+  goalId?: string;
   source: string; mode: string; scope: string; settingsRevision: string; toolCallId: string;
   at: number; receipt: string; reason?: string; requestId?: string; startedAt: number;
   questions?: Question[]; decision?: Decision; roleRevision?: string; model?: string; thinking?: string;
 }
 
 interface Pending {
-  ctx: ExtensionContext; event: ToolCallEvent; settings: EffectiveAutoMode; review: Review;
+  ctx: ExtensionContext; event: ToolCallEvent; settings: ProxyMode; review: Review;
   writer: ExtensionContext["sessionManager"]; signal?: AbortSignal; provider?: string;
   anchor: string | null;
   controller: AbortController; questions?: Question[]; blocked?: boolean; sent?: string;
@@ -40,6 +42,7 @@ interface Pending {
 export default async function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (ctx: ExtensionContext) => ResolvedProxy; timeoutMs?: number } = {}) {
   const pending = new Map<string, Pending>();
   const resolve = options.resolveProxy ?? resolveProxy;
+  const readMode = createProxyModeReader();
   let disposeRenderer: (() => void) | undefined;
 
   function record(p: Pending, receipt: string, reason?: string) {
@@ -62,16 +65,31 @@ export default async function userProxy(pi: ExtensionAPI, options: { resolveProx
   pi.on("session_tree", reset);
   pi.on("agent_end", reset);
 
+  const offGoalMode = pi.events.on(GOAL_MODE_CHANGED, value => {
+    const changed = value as { sessionId?: string; goalId?: string } | undefined;
+    if (!changed?.goalId) return;
+    for (const p of pending.values()) {
+      if (p.review.goalId !== changed.goalId || p.review.sessionId !== changed.sessionId || p.sent || p.review.receipt) continue;
+      stop(p);
+      record(p, "manual", "Goal mode changed");
+    }
+  });
+
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName !== ASK_TOOL) return;
-    const settings = readAutoMode(ctx);
+    const base = readAutoMode(ctx);
+    const previousMode = ctx.hasUI ? publishAutoMode(pi, ctx, base) : undefined;
+    const settings = readMode(ctx, base);
     if (settings.mode !== "auto") return;
+    // An inherited opt-in first seen at admission applies to subsequent questions.
+    if (previousMode === "off" && settings.goalId && (settings.scope === "workspace" || settings.scope === "all")) return;
     const { toolCallId } = event;
     const previous = pending.get(toolCallId);
     if (previous) { stop(previous); return; }
     const now = Date.now();
     const p: Pending = { ctx, event, settings, writer: ctx.sessionManager, anchor: ctx.sessionManager.getLeafId(), signal: ctx.signal, controller: new AbortController(),
       review: { source: USER_PROXY_SOURCE, mode: settings.mode, scope: settings.scope, settingsRevision: settings.revision, toolCallId,
+        ...(settings.goalId && { goalId: settings.goalId }),
         sessionId: ctx.sessionManager.getSessionId(), at: now, startedAt: now, receipt: "" } };
     pending.set(toolCallId, p);
     try {
@@ -89,10 +107,13 @@ export default async function userProxy(pi: ExtensionAPI, options: { resolveProx
 
   function current(p: Pending) {
     const { ctx, event } = p;
-    const settings = readAutoMode(ctx);
     check(p.blocked && pending.get(event.toolCallId) === p && !p.controller.signal.aborted && !p.signal?.aborted &&
-      ctx.sessionManager === p.writer && p.writer.getSessionId() === p.review.sessionId && ctx.signal === p.signal &&
-      ctx.mode === "tui" && !ctx.isIdle() && provider(pi) === p.provider &&
+      ctx.sessionManager === p.writer && p.writer.getSessionId() === p.review.sessionId && ctx.signal === p.signal,
+    "Question, owner or settings changed");
+    const base = readAutoMode(ctx);
+    publishAutoMode(pi, ctx, base);
+    const settings = readMode(ctx, base);
+    check(ctx.mode === "tui" && !ctx.isIdle() && provider(pi) === p.provider &&
       isDeepStrictEqual(p.settings, settings) && event.toolName === ASK_TOOL && isDeepStrictEqual(Object.keys(event.input), ["questions"]) &&
       isDeepStrictEqual(normalizeQuestions(event.input.questions), p.questions),
     "Question, owner or settings changed");
@@ -175,6 +196,7 @@ export default async function userProxy(pi: ExtensionAPI, options: { resolveProx
   });
   pi.on("session_shutdown", () => {
     reset();
+    offGoalMode();
     off.forEach(unsubscribe => unsubscribe());
     disposeRenderer?.();
     disposeRenderer = undefined;

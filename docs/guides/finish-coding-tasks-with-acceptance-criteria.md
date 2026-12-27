@@ -47,7 +47,7 @@ An agent completion request with an open Todo step or missing criterion evidence
 
 ## Pause or pick up the same Goal
 
-Use `/goal pause` to hold the Goal and `/goal resume` to continue it. Resume the same saved Pi session and branch to recover its Goal and Todo after a reload. Already delegated work keeps its execution owner when the Goal is paused. A ready Todo step with a stable ID can trigger a follow-up once. If no next step is known, check `/goal` and use `/goal resume` for one manual turn. A workflow rechecks its scheduler first. A retry hold requires `/goal resume` or `alt+g`.
+Use `/goal pause` to hold the Goal and `/goal resume` to continue it. Resume the same saved Pi session and branch to recover its Goal and Todo after a reload. Already delegated work keeps its execution owner when the Goal is paused. A ready Todo step with a stable ID can trigger a follow-up once. If no next step is known, check `/goal` and use `/goal resume` for one manual turn. A workflow rechecks its scheduler first. A retry hold requires `/goal resume`.
 
 To switch tasks in this session, enter `/goal <new objective>` or invoke the new workflow skill. Check both objectives in the confirmation dialog. Press Esc to keep the current task and plan. For headless sessions, see [switching tasks](../../packages/pi-better-goal/docs/usage.md#switch-tasks-in-the-same-session).
 

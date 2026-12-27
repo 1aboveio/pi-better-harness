@@ -294,7 +294,7 @@ test("Harness presence keeps the no-progress hold without repeating the objectiv
 
   const update = await harness.prompt();
   assert.match(update?.systemPrompt ?? "", /Automatic Goal continuation is held for no progress/);
-  assert.match(update?.systemPrompt ?? "", /Only \/goal resume or alt\+g reopens this hold/);
+  assert.match(update?.systemPrompt ?? "", /Only \/goal resume reopens this hold/);
   assert.ok(!(update?.systemPrompt ?? "").includes("hold this objective"));
   assert.doesNotMatch(update?.systemPrompt ?? "", /Pi Better Goal active objective/);
 

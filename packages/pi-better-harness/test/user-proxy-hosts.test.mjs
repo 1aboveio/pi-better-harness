@@ -5,11 +5,13 @@ import { test } from "node:test";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import backgroundTasks from "pi-better-background-tasks/src/index.ts";
+import { currentGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
 import { startSharedEmbeddedBackground } from "pi-better-server/src/runtime/embedded.ts";
 import { socketPathFor } from "pi-better-server/src/runtime/work-client.mjs";
 import { startWorkRuntimeFixture } from "../../pi-better-subagents/tests/work-runtime-fixture.mjs";
 import { updateHarnessSetting } from "../extensions/shared-harness-settings.ts";
 import { foregroundProfile } from "../extensions/shared-runtime-profile.ts";
+import { setGoalMode } from "../extensions/user-proxy/goal-mode.ts";
 import userProxy from "../extensions/user-proxy/index.ts";
 import { setAutoMode } from "../extensions/user-proxy/settings.ts";
 import { nativeQuestionSession, question, questionCallId } from "./fixtures/user-proxy-native.mjs";
@@ -51,10 +53,14 @@ function registerDecisionModel(pi, agentDir, decide) {
 }
 
 for (const backend of ["embedded", "managed", "direct"]) {
-  for (const scenario of ["automatic", "disable", "reservation", "credential"]) {
+  for (const scenario of ["automatic", "disable", "goal-automatic", "goal-disable", "reservation", "credential"]) {
+    const activeGoal = scenario.startsWith("goal-");
+    const disable = scenario.endsWith("disable");
     const outcome = {
       automatic: `lets native Pi resolve the question ${backend === "managed" ? "after daemon shutdown" : "at startup"}`,
       disable: "keeps the original question manual after a live disable",
+      "goal-automatic": "uses Goal Autopilot with the default Off",
+      "goal-disable": "keeps the original question manual after switching the Goal to Ask me",
       reservation: "retains safe review context for a reserved question",
       credential: "withholds credential context from a manual review",
     }[scenario];
@@ -81,7 +87,7 @@ for (const backend of ["embedded", "managed", "direct"]) {
           }
         });
 
-        const owner = await nativeQuestionSession(t, { questions, extensions: [async pi => {
+        const owner = await nativeQuestionSession(t, { questions, activeGoal, extensions: [async pi => {
           const agentDir = getAgentDir();
           updateHarnessSetting("runtime", () => ({ executionMode: backend === "embedded" ? "auto" : backend }));
           profile = foregroundProfile(agentDir);
@@ -93,8 +99,11 @@ for (const backend of ["embedded", "managed", "direct"]) {
             deciding.resolve();
             return decision.promise;
           });
-          pi.on("session_start", (_event, ctx) => setAutoMode(ctx, "auto"));
+          if (!activeGoal) pi.on("session_start", (_event, ctx) => setAutoMode(ctx, "auto"));
         }, userProxy] });
+
+        const goalId = activeGoal ? currentGoalSnapshot(owner.ctx).goalId : undefined;
+        if (goalId) setGoalMode(owner.pi, owner.ctx, goalId, "auto");
 
         const startup = await profile.start();
         assert.equal(startup.backends.backgroundTasks, backend, JSON.stringify(startup));
@@ -132,13 +141,17 @@ for (const backend of ["embedded", "managed", "direct"]) {
           return;
         }
         await owner.duringQuestion(deciding.promise, "User Proxy inference");
-        if (scenario === "disable") setAutoMode(owner.ctx, "off");
+        if (disable) {
+          if (goalId) setGoalMode(owner.pi, owner.ctx, goalId, "off");
+          else setAutoMode(owner.ctx, "off");
+        }
         decision.resolve(recommendation);
 
-        if (scenario === "disable") {
+        if (disable) {
           const fallback = await owner.waitForAudit();
           assert.equal(fallback.receipt, "manual");
-          assert.match(fallback.reason, /settings changed/i);
+          assert.match(fallback.reason, goalId ? /Goal mode changed/ : /settings changed/i);
+          assert.equal(fallback.goalId, goalId);
           owner.assertPending();
           await owner.manualAnswer();
           const { result } = await owner.finish([{ questionIndex: 0, kind: "option", answer: "Offset" }]);
@@ -153,6 +166,7 @@ for (const backend of ["embedded", "managed", "direct"]) {
           const review = delivered.details.userProxy;
           assert.equal(review.source, "User Proxy");
           assert.equal(review.sessionId, owner.manager.getSessionId());
+          assert.equal(review.goalId, goalId);
           assert.equal(review.toolCallId, questionCallId);
           assert.equal(review.requestId, requestId);
           assert.equal(review.receipt, "delivered");

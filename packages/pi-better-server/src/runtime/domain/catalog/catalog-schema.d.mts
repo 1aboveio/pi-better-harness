@@ -73,6 +73,12 @@ export declare const APPROVED_ROLE_DEFAULTS: readonly [{
     readonly effort: "high";
     readonly tier: "frontier";
 }, {
+    readonly id: "role.ux-designer";
+    readonly name: "UX Designer";
+    readonly model: "openai/gpt-6.3-astra";
+    readonly effort: "high";
+    readonly tier: "frontier";
+}, {
     readonly id: "role.supervisor";
     readonly name: "Supervisor";
     readonly model: "openai/gpt-6.3-astra";

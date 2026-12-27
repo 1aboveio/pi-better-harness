@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { replacePlan } from "../../extensions/task-context/plan-state.js";
 import { renderCompactPlan } from "../../extensions/task-context/plan-render.js";
@@ -18,18 +19,24 @@ function useGhostty(t: TestContext) {
 test("the Goal button changes pointer and highlight only at its visible edges on Ghostty", t => {
   useGhostty(t);
   const writes: string[] = [];
-  const button = { y: 0, left: 2, right: 8 };
-  const widget = createPlanWidget(() => ["  [Goal]"], () => false, () => false, () => {},
-    (x, y) => y === 0 && x >= 2 && x < 8 ? () => assert.fail("hover must not start a Goal") : undefined,
+  const prefix = "\x1b[33mtodo\x1b[39m  1/2 complete   ";
+  const label = "[Start Goal]";
+  const width = visibleWidth(prefix + label);
+  const button = { y: 0, left: visibleWidth(prefix), right: width };
+  const widget = createPlanWidget(() => [prefix + label], () => false, () => false, () => {},
+    (x, y) => y === 0 && x >= button.left && x < button.right ? () => assert.fail("hover must not start a Goal") : undefined,
     undefined, { terminal: { write: text => writes.push(text) } }, () => button);
-  const move = (x: number) => widget.handleMouse({ type: "move", button: "none", x, y: 1, width: 12 });
-  widget.render(12);
-  assert.equal(move(1), undefined);
-  assert.equal(move(2)?.render, true);
-  assert.equal(widget.render(12)[1], "  \x1b[7m[Goal]\x1b[27m");
-  assert.equal(move(7)?.render, false);
-  assert.equal(move(8)?.render, true);
-  assert.equal(widget.render(12)[1], "  [Goal]");
+  const move = (x: number) => widget.handleMouse({ type: "move", button: "none", x, y: 1, width });
+  widget.render(width);
+  assert.equal(move(button.left - 1), undefined);
+  assert.equal(move(button.left)?.render, true);
+  const hovered = widget.render(width)[1]!;
+  assert.equal(stripVTControlCharacters(hovered), stripVTControlCharacters(prefix) + label);
+  const highlight = /\x1b\[7m(.*?)\x1b\[27m/.exec(hovered);
+  assert.equal(stripVTControlCharacters(highlight?.[1] ?? ""), label);
+  assert.equal(move(button.right - 1)?.render, false);
+  assert.equal(move(button.right)?.render, true);
+  assert.equal(widget.render(width)[1], prefix + label);
   assert.deepEqual(writes, ["\x1b]22;pointer\x1b\\", "\x1b]22;default\x1b\\"]);
 });
 
