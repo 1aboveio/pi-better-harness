@@ -38,6 +38,7 @@ window.mount = (name, data = null, code = fixtures[name]) => {
     outer.dataset.reason = value.reason || '';
     status.textContent = value.state + (value.reset ? ' / component state reset' : '');
     restart.hidden = value.state !== 'failed';
+    window.onMountStatus?.(name, value);
   }, onTurn(sample) { samples.push(sample); }});
   restart.onclick = () => handle.restart();
   mounts[name] = { handle, samples };
@@ -68,10 +69,11 @@ const browser = await chromium.launch({ executablePath, chromiumSandbox: true })
 const context = await browser.newContext({ viewport: { width: 1000, height: 940 } });
 await context.addInitScript(() => {
   const NativeWorker = window.Worker;
-  window.workerAudit = { launches: 0, terminations: 0, held: 0 };
+  window.workerAudit = { launches: 0, boots: 0, terminations: 0, held: 0 };
   window.Worker = class extends NativeWorker {
     constructor(...args) { super(...args); workerAudit.launches++; }
     postMessage(message) {
+      if (message.seq === 0) workerAudit.boots++;
       if (message.seq > 0 && window.holdTurn) {
         window.holdTurn = false;
         window.releaseTurn = () => super.postMessage(message);
@@ -326,10 +328,22 @@ try {
   await state("faults", "failed", "interrupted");
   await page.getByRole("button", { name: "Standalone control" }).click();
   await page.getByRole("button", { name: "Standalone control works" }).waitFor();
+  const normalRestart = await page.evaluate(() => {
+    window.onMountStatus = (name, value) => {
+      if (name === "faults" && value.state === "starting" && value.reset) mounts[name].handle.restart();
+    };
+    return { ...workerAudit };
+  });
   await page.locator("#faults").getByRole("button", { name: "Restart" }).click();
   await state("faults", "ready");
   await page.getByRole("button", { name: "Count 0" }).waitFor();
   assert.match(await page.locator("#faults > output").textContent(), /state reset/);
+  const afterNormalRestart = await page.evaluate(() => {
+    window.onMountStatus = undefined;
+    return { ...workerAudit };
+  });
+  assert.equal(afterNormalRestart.launches - normalRestart.launches, 1);
+  assert.equal(afterNormalRestart.boots - normalRestart.boots, 1);
   await page.getByRole("button", { name: "Allocate" }).click();
   await state("faults", "failed", "allocation");
   await state("hooks", "ready");
@@ -357,6 +371,65 @@ try {
   await page.evaluate(() => window.mounts.faults.handle.restart());
   await state("faults", "disposed");
   assert.equal(await page.locator("#faults > div").innerHTML(), "");
+
+  step = "synchronous status callbacks can permanently dispose the mount";
+  const invalid = await compile("export default () => <unknown/>");
+  await mount("restart-disposal", null, invalid);
+  await state("restart-disposal", "failed", "invalid-patch");
+  const revokedRestart = await page.evaluate(() => {
+    const before = { ...workerAudit };
+    const { handle } = mounts["restart-disposal"];
+    window.onMountStatus = (name, value) => {
+      if (name === "restart-disposal" && value.state === "starting" && value.reset) handle.dispose();
+    };
+    handle.restart();
+    handle.restart();
+    handle.dispose();
+    window.onMountStatus = undefined;
+    return { before, after: { ...workerAudit } };
+  });
+  measurements.disposal = { revokedRestart, normalRestart, afterNormalRestart };
+  await state("restart-disposal", "disposed");
+  assert.deepEqual(revokedRestart.after, revokedRestart.before, "revocation during starting must prevent launch and boot");
+
+  await mount("ready-disposal", null, faults);
+  await state("ready-disposal", "ready");
+  await page.locator("#ready-disposal").getByRole("button", { name: "Loop" }).click();
+  await state("ready-disposal", "failed", "interrupted");
+  const beforeReady = await page.evaluate(() => {
+    const mount = mounts["ready-disposal"];
+    window.onMountStatus = (name, value) => {
+      if (name === "ready-disposal" && value.state === "ready" && value.reset) mount.handle.dispose();
+    };
+    return { ...workerAudit, turns: mount.samples.length };
+  });
+  await page.locator("#ready-disposal").getByRole("button", { name: "Restart" }).click();
+  await state("ready-disposal", "disposed");
+  const afterReady = await page.evaluate(() => {
+    window.onMountStatus = undefined;
+    return { ...workerAudit, turns: mounts["ready-disposal"].samples.length };
+  });
+  measurements.disposal.ready = { before: beforeReady, after: afterReady };
+  assert.equal(afterReady.boots - beforeReady.boots, 1);
+  assert.equal(afterReady.terminations - beforeReady.terminations, 1);
+  assert.equal(afterReady.turns, beforeReady.turns, "a revoked ready callback must prevent delivery of the boot turn");
+  assert.equal(await page.locator("#ready-disposal > div").innerHTML(), "");
+
+  await page.evaluate(() => {
+    window.onMountStatus = (name, value) => {
+      if (name === "failed-disposal" && value.state === "failed") mounts[name].handle.dispose();
+    };
+  });
+  await mount("failed-disposal", null, invalid);
+  await state("failed-disposal", "disposed");
+  const disposedFailure = await page.evaluate(() => {
+    window.onMountStatus = undefined;
+    const before = { ...workerAudit };
+    mounts["failed-disposal"].handle.restart();
+    return { before, after: { ...workerAudit } };
+  });
+  measurements.disposal.failed = disposedFailure;
+  assert.deepEqual(disposedFailure.after, disposedFailure.before);
 
   step = "compiler allowlist and isolated guest capabilities";
   for (const source of [

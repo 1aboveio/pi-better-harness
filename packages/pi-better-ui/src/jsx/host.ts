@@ -36,16 +36,20 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
 
   function fail(reason: Failure) {
     stop();
+    if (state === "disposed") return;
     reset = true;
     status({ state: "failed", reason, reset: true });
   }
 
   function send(body: { code: string; data: string } | { event: string }, event?: ViewEvent) {
+    const active = worker;
+    if (!active) return;
     const sequence = seq++;
-    flight = { seq: sequence, sent: performance.now(), event };
-    timer = setTimeout(() => fail("terminated"), sequence === 0 ? limits.startupWatchdogMs : limits.watchdogMs);
-    try { worker!.postMessage({ ...body, seq: sequence }); }
-    catch { fail(sequence === 0 ? "unavailable" : "terminated"); }
+    const pending = flight = { seq: sequence, sent: performance.now(), event };
+    const failTurn = (reason: Failure) => { if (worker === active && flight === pending) fail(reason); };
+    timer = setTimeout(() => failTurn("terminated"), sequence === 0 ? limits.startupWatchdogMs : limits.watchdogMs);
+    try { active.postMessage({ ...body, seq: sequence }); }
+    catch { failTurn(sequence === 0 ? "unavailable" : "terminated"); }
   }
 
   function drain() {
@@ -79,6 +83,7 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
   function start() {
     seq = 0;
     status({ state: "starting", reset });
+    if (state !== "starting") return;
     if (!fits(code, limits.codeBytes) || !fits(data, limits.dataBytes)) return fail("limit");
     let active: Worker;
     try { active = new Worker(new URL("./worker.js", import.meta.url), { type: "module", name: "pi-better-ui" }); }
@@ -100,8 +105,9 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
       try { patch = surface.apply(message.raw, completed.event?.id); }
       catch (error) { return fail(error instanceof Error && error.message === "limit" ? "limit" : "invalid-patch"); }
       if (completed.seq === 0) status({ state: "ready", reset });
+      if (worker !== active) return;
       onTurn?.({ seq: completed.seq, workerMs: message.elapsedMs, roundTripMs: performance.now() - completed.sent, heapBytes: message.heapBytes, queued: queue.length, ...patch });
-      drain();
+      if (worker === active) drain();
     };
     send({ code, data });
   }
@@ -111,9 +117,10 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
     restart() { if (state === "failed") start(); },
     dispose() {
       if (state === "disposed") return;
-      stop();
+      state = "disposed";
       code = data = "";
-      status({ state: "disposed" });
+      stop();
+      onStatus({ state: "disposed" });
     },
   };
 }
