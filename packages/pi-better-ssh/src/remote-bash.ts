@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,7 +12,7 @@ import {
   resolveSshCommand,
   wrapRemoteBashCommand,
 } from "./shared-ssh-core/index.js";
-import type { CommandResult, CommandSpec, RemoteRunner, SshConnectionParams } from "./shared-ssh-core/index.js";
+import type { CommandResult, CommandSpec, RemoteRunner, ResolvedSshIdentity, SshConnectionParams } from "./shared-ssh-core/index.js";
 import type { SshMuxRegistry } from "./mux-registry.js";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -40,6 +40,10 @@ export type RunManagedCommand = (
 
 export interface RemoteBashDependencies {
   runManaged?: RunManagedCommand;
+  automaticLogin?: (identity: ResolvedSshIdentity) => {
+    existingId?: string;
+    open(): Promise<string>;
+  } | undefined;
   runner: RemoteRunner;
   sessionScope: string;
   controlPathRoot?: string;
@@ -79,28 +83,33 @@ export async function executeRemoteBash(
     for (const key of ["host", "user", "port", "identity_file", "jump", "options"] as const) {
       if (params[key] !== undefined) throw new Error(`remote_bash cannot combine session_id with ${key}.`);
     }
-    if (!dependencies.runManaged) throw new Error("Managed SSH sessions are unavailable.");
-    const timeoutMs = resolveTimeoutMs(params.timeout);
-    const command = wrapRemoteBashCommand({ command: params.command, workdir: params.workdir, env: params.env });
-    if (/[\p{Cc}\p{Cf}]/u.test(command.replaceAll("\n", "").replaceAll("\t", ""))) {
-      throw new Error("Managed SSH commands cannot contain hidden control characters.");
-    }
-    const { target, result } = await dependencies.runManaged(params.session_id, command,
-      spec => dependencies.runner.runOnce(spec, REMOTE_CAPTURE_BYTES, timeoutMs, signal));
-    return formatRemoteResult(result, {
-      session_id: params.session_id, target, mux: { state: "up", reused: true }, workdir: params.workdir,
-    }, signal);
   }
-
-  const effectiveParams = applyActiveProfile(params, dependencies.activeProfile);
-  const ssh = resolveRemoteBashConnection(effectiveParams);
+  const effectiveParams = params.session_id === undefined ? applyActiveProfile(params, dependencies.activeProfile) : params;
   const timeoutMs = resolveTimeoutMs(effectiveParams.timeout);
   const remoteCommand = wrapRemoteBashCommand({
-    command: effectiveParams.command,
-    workdir: effectiveParams.workdir,
-    env: effectiveParams.env,
+    command: effectiveParams.command, workdir: effectiveParams.workdir, env: effectiveParams.env,
   });
+  const run = (spec: CommandSpec) => dependencies.runner.runOnce(spec, REMOTE_CAPTURE_BYTES, timeoutMs, signal);
+  const managed = async (session: string | (() => Promise<string>)) => {
+    if (!dependencies.runManaged) throw new Error("Managed SSH sessions are unavailable.");
+    if (/[\p{Cc}\p{Cf}]/u.test(remoteCommand.replaceAll("\n", "").replaceAll("\t", ""))) {
+      throw new Error("Managed SSH commands cannot contain hidden control characters.");
+    }
+    signal?.throwIfAborted();
+    const id = typeof session === "string" ? session : await session();
+    signal?.throwIfAborted();
+    const { target, result } = await dependencies.runManaged(id, remoteCommand, run);
+    return formatRemoteResult(result, {
+      session_id: id, target, mux: { state: "up", reused: typeof session === "string" }, workdir: effectiveParams.workdir,
+    }, signal);
+  };
+  if (params.session_id !== undefined) return managed(params.session_id);
+
+  const ssh = resolveRemoteBashConnection(effectiveParams);
   const resolved = resolveSshCommand({ command: remoteCommand, ssh });
+  const login = (dependencies.platform ?? process.platform) !== "win32" && dependencies.runManaged
+    ? dependencies.automaticLogin?.(resolved.identity) : undefined;
+  if (login?.existingId) return managed(login.existingId);
   const mux = dependencies.muxRegistry
     ? dependencies.muxRegistry.controllerFor(resolved, dependencies.sessionScope)
     : createSshMuxController({
@@ -110,18 +119,54 @@ export async function executeRemoteBash(
       ...(dependencies.platform !== undefined ? { platform: dependencies.platform } : {}),
       ...(dependencies.controlPathRoot ? { controlPathRoot: dependencies.controlPathRoot } : {}),
     });
-  const muxState = await mux.ensure();
-  const commandResult = await dependencies.runner.runOnce(
-    mux.withMux(resolved.commandSpec),
-    REMOTE_CAPTURE_BYTES,
-    timeoutMs,
-    signal,
-  );
+  signal?.throwIfAborted();
+  let muxState;
+  try {
+    muxState = await mux.ensure(login ? spec => openWithPromptDetection(spec, dependencies.runner, signal) : undefined);
+  } catch (error) {
+    if (!(error instanceof LoginInputRequired) || !login) throw error;
+    signal?.throwIfAborted();
+    return managed(login.open);
+  }
+  signal?.throwIfAborted();
+  const commandResult = await run(mux.withMux(resolved.commandSpec));
   return formatRemoteResult(commandResult, {
     target: resolved.identity.target,
     mux: { state: muxState.state, reused: muxState.reused },
     workdir: effectiveParams.workdir,
   }, signal);
+}
+
+class LoginInputRequired extends Error {}
+
+// OpenSSH can submit an empty password if askpass just exits unsuccessfully.
+// Stop the requesting SSH process while it is still waiting on the pipe.
+// This helper is private to the command-free master launch (including jumps).
+const detectPrompt = `#!/bin/bash -p
+[ "$SSH_ASKPASS_PROMPT" = none ] && exit 0
+[ "$PPID" -gt 1 ] || exit 1
+: > "$0.request"
+kill -TERM "$PPID"
+exit 1
+`;
+
+async function openWithPromptDetection(spec: CommandSpec, runner: RemoteRunner, signal?: AbortSignal) {
+  const directory = mkdtempSync(join(tmpdir(), "pi-ssh-askpass-"));
+  const helper = join(directory, "askpass");
+  try {
+    writeFileSync(helper, detectPrompt, { mode: 0o700 });
+    const argv = spec.argv?.slice();
+    if (!argv || argv[1] !== "-o" || argv[2] !== "BatchMode=yes") throw new Error("Unexpected SSH master arguments.");
+    argv.splice(1, 2); // Let OpenSSH honor the user's configured BatchMode.
+    const result = await runner.runOnce({
+      ...spec, argv, env: { ...spec.env, SSH_ASKPASS: helper, SSH_ASKPASS_REQUIRE: "force" },
+    }, undefined, undefined, signal);
+    signal?.throwIfAborted();
+    if (result.exitCode !== 0 && existsSync(`${helper}.request`)) throw new LoginInputRequired();
+    return result;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 function formatRemoteResult(
