@@ -6,14 +6,20 @@ const LOGIN_LIFETIME_SECONDS = 24 * 60 * 60;
 // deliberate closure or the deadline, even when Pi's event loop is stopped.
 // A multiplexing master can survive a hangup, so close its private socket too.
 const guardLogin = `
-seconds=$1 control=$2 host=$3
-shift 3
+seconds=$1 control=$2 host=$3 node=$4
+shift 4
 tmux "$@" </dev/null >/dev/null || exit 1
 trap '' PIPE
 printf 'ready\\n'
 IFS= read -r -t "$seconds"
 if [ -n "$control" ] && [ -e "$control" ]; then
-  ssh -F /dev/null -S "$control" -O exit -- "$host" </dev/null >/dev/null 2>&1
+  # A wedged master can accept the socket and never reply. Bound this local
+  # request without depending on a platform-specific timeout executable.
+  "$node" --input-type=commonjs -e '
+    require("node:child_process").spawnSync("ssh", process.argv.slice(1), {
+      stdio: "ignore", timeout: 1000, killSignal: "SIGKILL"
+    });
+  ' -- -F /dev/null -S "$control" -O exit -- "$host" </dev/null >/dev/null 2>&1
 fi
 exec tmux "$1" "$2" kill-server </dev/null >/dev/null
 `;
@@ -22,7 +28,7 @@ export async function startLoginServer(base: string[], session: string[], cwd: s
   master?: { control: string; host: string }, lifetimeSeconds = LOGIN_LIFETIME_SECONDS) {
   const env = { ...process.env, TMUX: "" };
   const guard = spawn("/bin/bash", ["-pc", guardLogin, "pi-ssh-owner", String(lifetimeSeconds),
-    master?.control ?? "", master?.host ?? "", ...base, "new-session", "-d", ...session],
+    master?.control ?? "", master?.host ?? "", process.execPath, ...base, "new-session", "-d", ...session],
     { cwd, env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
   const exited = new Promise<void>(resolve => guard.once("close", () => resolve()));
   const release = () => guard.stdin.destroy();

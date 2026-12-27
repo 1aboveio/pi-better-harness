@@ -1,4 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer, type Socket } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
@@ -6,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { expect, it, vi } from "vitest";
 import { startManagedTerminal } from "./managed-terminal.js";
+import { startLoginServer } from "./login-server.js";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
@@ -20,6 +23,34 @@ function isRunning(pid: number) {
     throw error;
   }
 }
+
+it.skipIf(!hasTmux)("expires even when the master accepts the exit request but never replies", async () => {
+  const root = mkdtempSync("/tmp/pi-ssh-stall-");
+  const control = join(root, "control");
+  const base = ["-S", join(root, "socket"), "-f", "/dev/null"];
+  let client: Socket | undefined;
+  const server = createServer(socket => {
+    client = socket;
+    socket.on("error", () => {});
+    socket.resume();
+  });
+  try {
+    server.listen(control);
+    await once(server, "listening");
+    const guard = await startLoginServer(base, ["-s", "login", "/bin/sh"], root, () => {},
+      { control, host: "fixture.invalid" }, 1);
+    expect(spawnSync("tmux", [...base, "has-session"]).status).toBe(0);
+    await guard.exited;
+    expect(client).toBeDefined();
+    await expect.poll(() => client?.destroyed).toBe(true);
+    expect(spawnSync("tmux", [...base, "has-session"]).status).toBe(1);
+  } finally {
+    client?.destroy();
+    server.close();
+    spawnSync("tmux", [...base, "kill-server"], { stdio: "ignore" });
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 8000);
 
 it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any prompt or control socket (%s)", async reason => {
   const root = mkdtempSync("/tmp/pi-ssh-cancel-");
