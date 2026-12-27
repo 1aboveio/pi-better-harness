@@ -29,7 +29,7 @@ function completionIds(entry: ReturnType<ExtensionContext['sessionManager']['get
 // runs before the session writer appends the entry. Check the branch on the next
 // event-loop turn, sharing the saved transcript delta across the whole batch.
 function completionReceipts(pi: ExtensionAPI, current: () => ExtensionContext | undefined) {
-    type Pending = { id: string; start: number; active(entryId: string): boolean; finish(saved: boolean): void };
+    type Pending = { id: string; start: number; active(entryId: string): boolean; finish(): void };
     const waiting = new Map<string, Pending>();
     let scheduled: NodeJS.Immediate | undefined;
     let retry: NodeJS.Timeout | undefined;
@@ -62,9 +62,9 @@ function completionReceipts(pi: ExtensionAPI, current: () => ExtensionContext | 
             } finally { input.destroy(); }
         }
         for (const item of candidates) {
-            if (waiting.get(item.id) !== item || (file && !saved.has(item.id))) continue;
+            if (waiting.get(item.id) !== item || (file && !saved.has(item.id)) || !item.active(matches.get(item.id)!)) continue;
             waiting.delete(item.id);
-            item.finish(item.active(matches.get(item.id)!));
+            item.finish();
         }
         return candidates.some(item => waiting.get(item.id) === item);
     }
@@ -90,6 +90,7 @@ function completionReceipts(pi: ExtensionAPI, current: () => ExtensionContext | 
     pi.on?.('agent_settled', schedule);
     return {
         wait(item: Pending) { waiting.set(item.id, item); attempts = 0; schedule(); },
+        recheck: schedule,
         clear() {
             waiting.clear(); clearImmediate(scheduled); clearTimeout(retry);
             scheduled = retry = undefined; dirty = false;
@@ -350,7 +351,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                     if (!active(n.origin, n.branchId)) { receipt(false, 'Recipient changed during delivery'); return; }
                     confirmations.wait({ id: item.receiptId, start, active: entryId => active(n.origin, n.branchId)
                             && (!file || (file === ctx?.sessionManager.getSessionFile() && onBranch(ctx.sessionManager, entryId))),
-                        finish: saved => receipt(saved, saved ? undefined : 'Recipient changed during delivery') });
+                        finish: () => receipt(true) });
                 };
                 if (proof) { confirm(); continue; }
                 getCallbackBatcher(pi).enqueue({ ...n.event, source: 'background-task', id: n.taskId, label: n.taskId, status: n.waitId ? `${n.status}; wait ${n.waitId} ready` : n.status,
@@ -390,11 +391,14 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
         start(context: ExtensionContext, restore = true) {
             branchIndex = undefined;
             adoptContext(context); generation++; observing = false; requestedNavigatorObservation = false;
+            confirmations.recheck();
             if (restore) activate();
         },
         noteParentContext(context: ExtensionContext) {
             branchIndex = undefined;
             adoptContext(context); generation++;
+            // A queued token is not offered again when its branch becomes active.
+            confirmations.recheck();
             if (managedSelected()) void reconcile().catch(() => undefined);
         },
         close() {

@@ -68,10 +68,10 @@ function completionReceipts(pi, current) {
             }
         }
         for (const item of candidates) {
-            if (waiting.get(item.id) !== item || (file && !saved.has(item.id)))
+            if (waiting.get(item.id) !== item || (file && !saved.has(item.id)) || !item.active(matches.get(item.id)))
                 continue;
             waiting.delete(item.id);
-            item.finish(item.active(matches.get(item.id)));
+            item.finish();
         }
         return candidates.some(item => waiting.get(item.id) === item);
     }
@@ -108,6 +108,7 @@ function completionReceipts(pi, current) {
     pi.on?.('agent_settled', schedule);
     return {
         wait(item) { waiting.set(item.id, item); attempts = 0; schedule(); },
+        recheck: schedule,
         clear() {
             waiting.clear();
             clearImmediate(scheduled);
@@ -421,7 +422,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                     }
                     confirmations.wait({ id: item.receiptId, start, active: entryId => active(n.origin, n.branchId)
                             && (!file || (file === ctx?.sessionManager.getSessionFile() && onBranch(ctx.sessionManager, entryId))),
-                        finish: saved => receipt(saved, saved ? undefined : 'Recipient changed during delivery') });
+                        finish: () => receipt(true) });
                 };
                 if (proof) {
                     confirm();
@@ -477,6 +478,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
             generation++;
             observing = false;
             requestedNavigatorObservation = false;
+            confirmations.recheck();
             if (restore)
                 activate();
         },
@@ -484,6 +486,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
             branchIndex = undefined;
             adoptContext(context);
             generation++;
+            confirmations.recheck();
             if (managedSelected())
                 void reconcile().catch(() => undefined);
         },

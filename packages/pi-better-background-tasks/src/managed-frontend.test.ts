@@ -227,7 +227,7 @@ describe('managed native UI boundary', () => {
             expect(fixture.enqueue).toHaveBeenCalledTimes(2);
         } finally { host.close(); rmSync(dir, { recursive: true, force: true }); }
     });
-    it('keeps a deferred completion pending until the owning branch records the batch', async () => {
+    it.each([false, true])('keeps a deferred completion pending until its branch records it (navigate=%s)', async navigate => {
         const handlers = new Map<string, Function>();
         const pi = { registerTool() {}, on: (name: string, handler: Function) => handlers.set(name, handler) } as any;
         const { host } = createManagedBackgroundFrontend(pi);
@@ -253,7 +253,16 @@ describe('managed native UI boundary', () => {
             handlers.get('message_end')!({ message }, ctx);
             expect(receipts).toEqual([]);
             branch.push({ id: 'saved', type: 'custom_message', ...message });
+            if (navigate) {
+                host.noteParentContext(context([{ id: 'sibling' }]));
+                await host.reconcileNow();
+                await new Promise(resolve => setImmediate(resolve));
+                expect(receipts).toEqual([]);
+                host.noteParentContext(ctx);
+                await host.reconcileNow();
+            }
             await vi.waitFor(() => expect(receipts).toEqual([{ token: item.token, delivered: true }]));
+            expect(fixture.enqueue).toHaveBeenCalledOnce();
         } finally { host.close(); }
     });
     it('captures poll, queue, handoff, receipt and failure without changing delivery', async () => {
