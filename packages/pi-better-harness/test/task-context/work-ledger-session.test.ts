@@ -6,8 +6,11 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createGoalSnapshot, goalSetEntry } from "pi-better-goal/src/goal-state.ts";
+import { EXTENSION_NAME as GOAL_ENTRY } from "pi-better-goal/src/types.ts";
 
 import extension, { ledgerArgumentCompletions } from "../../extensions/task-context/index.js";
+import { OUTCOME_ENTRY } from "../../extensions/task-context/outcome-state.js";
 import { openWorkLedgerStore, type WorkLedger } from "../../extensions/task-context/work-ledger.js";
 import {
   WORK_LEDGER_ASSOCIATION_ENTRY,
@@ -629,30 +632,41 @@ test("durable reminders stay bounded and carry no execution authorization", (t) 
   assert.doesNotMatch(formatted, /Item 19/);
 });
 
-test("a detached Goal audits its original ledger without replacing the new association", async t => {
-  const f = fixture(t);
-  const first = createLedger(f);
-  const second = createLedger(f);
-  const h = harness(t, f, { preferences: { enabled: true, display: true, ledger: true } });
-  await h.start();
-  const event = (action: string) => {
-    const request = { action, goalId: "goal-one", objective: "Checkout", ledgerBlocker: undefined };
-    h.events.emit("pi-better-harness:task-context", request);
-    return request;
-  };
-  event("start");
-  await h.command(`attach ${first.id}`);
-  await h.update({ newTask: true, outcome: { objective: "Refunds" } });
-  await h.command(`attach ${second.id}`);
-  assert.match(event("audit").ledgerBlocker ?? "", new RegExp(first.id));
-  for (const entry of h.session.branch) {
-    if (entry.customType === "pi-better-harness:outcome") delete (entry.data as any).detached;
-  }
-  assert.match(event("audit").ledgerBlocker ?? "", new RegExp(first.id), "older sessions retain the original association");
-  openWorkLedgerStore({ cwd: f.cwd, agentDir: f.agentDir, now: clock() }).update({
-    ledgerId: first.id, revision: 1,
-    changes: [{ id: "api", status: "cancelled" }, { id: "docs", status: "cancelled" }],
+for (const format of ["recorded snapshot", "historical association"] as const) {
+  test(`a detached Goal audits its original ledger from the ${format}`, async t => {
+    const f = fixture(t);
+    const first = createLedger(f);
+    const second = createLedger(f);
+    const goal = createGoalSnapshot("Checkout");
+    const { goalId } = goal;
+    const association = (ledgerId: string | null) => ({
+      type: "custom", customType: WORK_LEDGER_ASSOCIATION_ENTRY, data: workLedgerAssociationEntry(ledgerId),
+    });
+    const h = harness(t, f, { preferences: { enabled: true, display: true, ledger: true }, branch: [
+      { type: "custom", customType: GOAL_ENTRY, data: goalSetEntry(goal, "command") },
+      { type: "custom", customType: OUTCOME_ENTRY, data: {
+        version: 1, outcome: { goalId, objective: goal.objective, status: "active", source: "goal" },
+      } },
+      association(first.id),
+      association(null),
+      { type: "custom", customType: OUTCOME_ENTRY, data: {
+        version: 1, newTask: true, outcome: { objective: "Refunds", status: "active" },
+        ...(format === "recorded snapshot" ? { detached: { goalId, openSteps: [], ledgerId: first.id } } : {}),
+      } },
+      association(second.id),
+    ] });
+    await h.start("resume");
+    const audit = () => {
+      const request: { action: "audit"; goalId: string; ledgerBlocker?: string } = { action: "audit", goalId };
+      h.events.emit("pi-better-harness:task-context", request);
+      return request;
+    };
+    assert.match(audit().ledgerBlocker ?? "", new RegExp(first.id));
+    openWorkLedgerStore({ cwd: f.cwd, agentDir: f.agentDir, now: clock() }).update({
+      ledgerId: first.id, revision: 1,
+      changes: [{ id: "api", status: "cancelled" }, { id: "docs", status: "cancelled" }],
+    });
+    assert.equal(audit().ledgerBlocker, undefined);
+    assert.equal((await h.get()).details.ledger.id, second.id);
   });
-  assert.equal(event("audit").ledgerBlocker, undefined);
-  assert.equal((await h.get()).details.ledger.id, second.id);
-});
+}

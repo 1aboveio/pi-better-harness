@@ -219,6 +219,11 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   const replacementHooks = await mountGoal(t, f);
   assert.match(screen(), /Resumed session/);
   assert.doesNotMatch(screen(), /Verify receipt|goal complete/);
+  f.ctx.ui.confirm = async () => false;
+  await goalCommand("Cancelled switch");
+  assert.match(screen(), /Resumed session/);
+  assert.doesNotMatch(screen(), /Cancelled switch/);
+  f.ctx.ui.confirm = async () => true;
   await goalCommand("Start resumed work");
   assert.match(screen(), /goal  ● Active.*Ask me.*Pause.*0:00/);
   await goalCommand("clear");

@@ -24,9 +24,11 @@
   },
   "dependencies": {
     "acorn": "8.16.0",
-    "sucrase": "3.35.1"
+    "sucrase": "3.35.1",
+    "ws": "8.21.1"
   },
   "devDependencies": {
+    "@types/ws": "8.18.1",
     "esbuild": "0.28.1",
     "quickjs-wasi": "3.6.2",
     "react": "19.3.1",

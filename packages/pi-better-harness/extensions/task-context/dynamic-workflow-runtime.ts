@@ -1,5 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
+import { requestTaskContext } from "pi-better-goal/src/task-context.ts";
+import type { GoalSnapshot } from "pi-better-goal/src/types.ts";
 import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.js";
 import { advanceWorkflow, defineWorkflow, DYNAMIC_ENTRY, dynamicParameters, phase, readDynamic,
   type Attempt, type CatalogChoice, type DynamicState, type WorkflowRun } from "./dynamic-workflow.js";
@@ -10,8 +12,15 @@ import { describeRun } from "./dynamic-workflow-view.js";
 
 const modes = ["off", "on"] as const;
 type Mode = typeof modes[number];
-const planning = "Analyze the user's current intent. Use dynamic_workflow action define with the actual objective, observable criteria and task-specific steps. Express real dependencies and parallel branches. Give diagram nodes distinct one- or two-word names using diagramLabel or a shared stage. Where delegation is permitted, inspect suitable entries with agents_catalog before selecting their canonical ids. Use stages and review/revision only where the task needs them. Bind goalId only for the Goal this work delivers.";
+const switchGoal = "To switch from an unfinished Goal, ask the user to enter /goal <objective>.";
+const planning = "Analyze the user's current intent. Use dynamic_workflow action define with the actual objective, observable criteria and task-specific steps. Express real dependencies and parallel branches. Give diagram nodes distinct one- or two-word names using diagramLabel or a shared stage. Where delegation is permitted, inspect suitable entries with agents_catalog before selecting their canonical ids. Use stages and review/revision only where the task needs them. If an unfinished Goal exists, plan for it only while it is active. Use its exact current objective from get_goal and its goalId. " + switchGoal;
 const execution = "Read get_todo to resume the accepted workflow. Work each ready step, then submit its required output using the current runId and revision. For a catalog item, call subagent_spawn with workflow:{runId,step}, its selected role or agent, inheriting catalog settings. Inspect subagent_result after its callback. For review or revision, submit the current artifactVersion and findings or output. Finish with evidence for each objective criterion.";
+
+function goalWorkBlocker(goal: GoalSnapshot | null): string | undefined {
+  if (goal?.status === "paused") return "The current Goal is paused. Use /goal resume to continue it or /goal <objective> to switch Goals.";
+  if (goal?.status === "budgetLimited") return "The current Goal has reached its token budget. Use /goal to inspect it or /goal <objective> to switch Goals.";
+  return undefined;
+}
 
 function catalogChoice(ctx: ExtensionContext, id: string): CatalogChoice {
   for (const entry of [...ctx.sessionManager.getBranch()].reverse()) {
@@ -34,6 +43,10 @@ function catalogChoice(ctx: ExtensionContext, id: string): CatalogChoice {
 }
 
 export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: ExtensionContext) => string | null, changed: () => void) {
+  const currentObjective = (goal: GoalSnapshot) => {
+    const saved = requestTaskContext(pi, "saved").savedGoal;
+    return saved?.goalId === goal.goalId ? saved.objective : goal.objective;
+  };
   let mode: Mode = "off";
   let state: DynamicState | undefined;
   let activeContext: ExtensionContext | undefined;
@@ -41,7 +54,9 @@ export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: Extension
   const pending = () => !!state && "pending" in state;
   const restore = (ctx: ExtensionContext) => {
     activeContext = ctx;
-    state = readDynamic(ctx.sessionManager.getBranch());
+    const entries = ctx.sessionManager.getBranch();
+    state = readDynamic(entries);
+    return entries;
   };
   const save = (next: DynamicState) => {
     pi.appendEntry(DYNAMIC_ENTRY, next);
@@ -73,13 +88,25 @@ export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: Extension
   pi.registerCommand("dynamic-workflow", {
     description: "Plan one workflow for the current task, or continue its active run",
     handler: async (args, ctx) => {
-      restore(ctx);
+      const entries = restore(ctx);
       const existingOwner = owner(ctx);
       if (existingOwner) { ctx.ui.notify(existingOwner + " owns this Todo.", "warning"); return; }
-      const resume = active();
+      const goal = reconstructGoalSnapshot(entries);
+      const blocked = goalWorkBlocker(goal);
+      if (blocked) { ctx.ui.notify(blocked, "warning"); return; }
+      const current = run();
+      const resume = current && !current.evidence;
+      if (goal?.status === "active" && resume && current.goalId !== goal.goalId) {
+        ctx.ui.notify("The unfinished workflow belongs to a different task. Inspect the current Goal with /goal. Use /harness-settings todo clear to clear the old workflow.", "warning");
+        return;
+      }
       if (!resume && !pending()) save({ version: 1, pending: true });
+      const scope = goal?.status === "active"
+        ? `Use workflow instructions only for the current Goal ${JSON.stringify(currentObjective(goal))} (goalId ${goal.goalId}). ${switchGoal}`
+        : undefined;
       pi.sendMessage({ customType: DYNAMIC_ENTRY + ":requested", display: true,
-        content: [resume ? "Continue the current dynamic workflow." : "Plan a dynamic workflow for the current task.", args.trim()].filter(Boolean).join("\n") },
+        content: [resume ? "Continue the current dynamic workflow." : "Plan a dynamic workflow for the current task.",
+          scope, args.trim()].filter(Boolean).join("\n") },
         { triggerTurn: true, deliverAs: "followUp" });
     },
   });
@@ -87,17 +114,23 @@ export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: Extension
     name: "dynamic_workflow", label: "Dynamic workflow", description: "Define the task workflow once, record step results and versioned review verdicts, retry a failed assignment, or finish with objective evidence.",
     parameters: dynamicParameters,
     async execute(_key, input, _signal, _update, ctx) {
-      restore(ctx);
-      if (owner(ctx)) throw new Error(owner(ctx) + " owns the Todo.");
+      const entries = restore(ctx);
+      const existingOwner = owner(ctx);
+      if (existingOwner) throw new Error(existingOwner + " owns the Todo.");
       const current = run();
       let next: WorkflowRun;
       if (input.action === "define") {
+        if (!input.definition) throw new Error("Supply a workflow definition.");
+        const goal = reconstructGoalSnapshot(entries);
+        const blocked = goalWorkBlocker(goal);
+        if (blocked) throw new Error(blocked);
+        const goalId = input.definition.goalId ?? (goal?.status === "active" ? goal.goalId : undefined);
+        if (goal?.status === "active" && (goalId !== goal.goalId || input.definition.objective !== currentObjective(goal))) {
+          throw new Error("Use the current Goal's exact objective and ID from get_goal. " + switchGoal);
+        }
+        if (goal?.status !== "active" && goalId !== undefined) throw new Error("Bind only to the active Goal. Use /goal <objective> to start a Goal.");
         if (current && !current.evidence) throw new Error("A workflow is already active.");
         if (mode === "off" && !pending()) throw new Error("Automatic workflows are off. Use /harness-settings dynamic-workflow for this task.");
-        if (!input.definition) throw new Error("Supply a workflow definition.");
-        const goal = reconstructGoalSnapshot(ctx.sessionManager.getBranch());
-        const goalId = input.definition.goalId ?? (goal?.status === "active" && goal.objective === input.definition.objective ? goal.goalId : undefined);
-        if (goalId && (goal?.goalId !== goalId || goal.status !== "active")) throw new Error("Bind only to the active Goal.");
         const ids = [...new Set(input.definition.steps.flatMap(s => s.catalog ? [s.catalog] : []))];
         next = defineWorkflow({ ...input.definition, goalId }, ids.map(id => catalogChoice(ctx, id)));
       } else {

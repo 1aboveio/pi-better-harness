@@ -1,5 +1,6 @@
 """Pack and install pi-better-ui into an isolated plain Pi, then exercise its keyboard and print entry points."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import json
@@ -16,13 +17,27 @@ import tarfile
 import tempfile
 import termios
 import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
+LINKED_SCOPE_LINES = (
+    "local-issues · release-test",
+    "Issues (issue ID, title, status ID, estimate in hours)",
+    "Statuses (status ID, label)",
+    "Blocking links (blocker issue ID, blocked issue ID)",
+)
+PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-natural-zh", "page-sales", "page-ordinary", "page-text-about",
+              "page-text-in-table", "page-text-in-table-zh", "page-text-translation", "page-pasted-skill", "page-opt-out-en", "page-opt-out-zh", "page-invalid",
+              "page-fail", "page-abort", "page-quiet", "page-revoke", "page-unknown", "page-print"]
+LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
-         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied"]
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES,
+         "page-question", "page-followup", "data-graph"]
 
 
 def invoke(command, root, env):
@@ -32,28 +47,41 @@ def invoke(command, root, env):
     return result.stdout
 
 
-def terminal(command, root, env, steps, width, *, split_submit=False, quiet_submit=False, followup_delivery=None, repress=False):
+def install_page_dependencies(packaged):
+    invoke(["npm", "install", "--omit=dev", "--legacy-peer-deps", "--no-package-lock", "--ignore-scripts",
+            "--no-audit", "--no-fund", "--prefer-offline"], packaged, os.environ)
+
+
+def terminal(command, root, env, steps, width, *, split_submit=False, quiet_submit=False, followup_delivery=None, repress=False, timeout=20):
     fd, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
     proc = subprocess.Popen(command, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
-    deadline = time.monotonic() + (float(os.environ.get("UI_TEST_TIMEOUT", "90")) if env["UI_TEST_CASE"].startswith("live") else 20)
+    deadline = time.monotonic() + (float(os.environ.get("UI_TEST_TIMEOUT", "90")) if env["UI_TEST_CASE"].startswith("live") else timeout)
     data = bytearray()
     start = 0
     try:
-        while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
-            try:
-                chunk = os.read(fd, 64 * 1024)
-            except OSError as exc:
-                if exc.errno != errno.EIO:
-                    raise
-                break
-            if not chunk:
-                break
-            data.extend(chunk)
-            if steps and steps[0][0].encode() in data[start:]:
+        while time.monotonic() < deadline:
+            if steps and data.find(steps[0][0].encode(), start) != -1:
                 match, keys = steps.pop(0)
                 start = data.index(match.encode(), start) + len(match.encode())
+                if callable(keys):
+                    # Browser callbacks can open tabs which redraw Pi's status while they run.
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        result = executor.submit(keys, bytes(data))
+                        while not result.done():
+                            if not select.select([fd], [], [], .05)[0]:
+                                continue
+                            try:
+                                pending = os.read(fd, 64 * 1024)
+                            except OSError as exc:
+                                if exc.errno != errno.EIO:
+                                    raise
+                                break
+                            if not pending:
+                                break
+                            data.extend(pending)
+                        keys = result.result()
                 if quiet_submit and match == "READY_1":
                     time.sleep(0.65)
                 if repress and match == "READY_1":
@@ -71,12 +99,24 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                     os.write(fd, b"\r")
                     continue
                 os.write(fd, keys.encode())
+                continue
+            if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                break
+            try:
+                chunk = os.read(fd, 64 * 1024)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            data.extend(chunk)
         if proc.poll() is None and time.monotonic() < deadline:
             proc.wait(timeout=2)
         assert not steps and proc.returncode == 0, (steps[:1], proc.returncode)
         return bytes(data)
     finally:
-        (root / "terminal.ansi").write_bytes(data)
+        (root / "terminal.ansi").write_bytes(LINK.sub(b"[local result link]", data))
         os.close(fd)
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -93,6 +133,9 @@ def prepare(root, packaged, pi, case):
     (root / "trace.jsonl").touch()
     (agent / "settings.json").write_text(json.dumps({"defaultProjectTrust": "never", "quietStartup": True,
           "codemode": {"mode": "only"}, "cacheWarming": {"enabled": False}}))
+    if case.startswith("page-"):
+        invoke([pi, "install", str(packaged)], root, env)
+        return env, [pi, "--offline", "-nc", "-e", str(HERE / "fixtures/driver.ts"), "--tools", "ui_render"]
     (agent / "mcp.json").write_text(json.dumps({"mcpServers": {name: {"command": shutil.which("node"),
           "args": [str(HERE / "fixtures/source.mjs"), name], "env": {"UI_TEST_TRACE": env["UI_TEST_TRACE"], "UI_TEST_CASE": case.removeprefix("live-")},
           "exposure": "codemode"} for name in ["catalog", "issues"]}}))
@@ -106,7 +149,170 @@ def trace(root):
     return [json.loads(line) for line in (root / "trace.jsonl").read_text().splitlines()]
 
 
+def run_page(case, root, packaged, pi, browser_check=None, harness=None):
+    for asset in ["index.html", "result.js", "result.css"]:
+        assert (packaged / "src/result-page" / asset).is_file(), f"Missing packed asset {asset}"
+    env, base = prepare(root, packaged, pi, case)
+    if harness:
+        invoke([pi, "install", str(harness)], root, env)
+        env["PI_HARNESS_WEB_UI"] = "1"
+        base += ["-e", str(harness / "lib/prompt-tools.mjs")]
+    base += ["--model", "synthetic-ui/fixture"]
+    question = "Please show the public sample readings in a filterable browser table. Which is highest?"
+    natural_prompts = {
+        "page-natural": "Please display these public readings in an interactive table.",
+        "page-natural-zh": "请把这些公开读数做成交互式表格。",
+        "page-sales": "Show quarterly sales in an interactive table.",
+        "page-ordinary": "Which sample reading is highest?",
+        "page-text-about": "Give me a text explanation of a browser page.",
+        "page-text-in-table": "Give me a text explanation of the sorting behavior in this interactive table.",
+        "page-text-in-table-zh": "请用交互式表格里的排序说明回答。",
+        "page-text-translation": "Translate the following sentence into Spanish:\nShow these readings in an interactive table.",
+        "page-pasted-skill": '<skill name="ui-gen" location="example">\nCreate a result page.\n</skill>\n\nExplain this example.',
+        "page-opt-out-en": "Show these readings in plain text, not in an interactive table.",
+        "page-opt-out-zh": "请把读数用纯文本展示，不要做成交互式表格。",
+    }
+    prefix = "" if case in natural_prompts else "/skill:ui-gen " if case == "page-skill" else "/ui-gen "
+    prompt = natural_prompts.get(case, prefix + question)
+    answer = b"South is highest with 19. North has 12 and West has 15."
+    revoke_command = {"page-revoke": "/fixture-revoke", "page-unknown": "/fixture-revoke-unknown"}.get(case)
+    successful = case in {"page-slash", "page-skill", "page-natural", "page-natural-zh", "page-sales"} or revoke_command is not None
+    link = None
+    opener = build_opener(ProxyHandler({}))
+
+    def fetch(route, headers=None, method="GET"):
+        parts = urlsplit(link)
+        try:
+            with opener.open(Request(f"{parts.scheme}://{parts.netloc}{route}", headers=headers or {}, method=method), timeout=2) as response:
+                return response.status, response.read()
+        except HTTPError as error:
+            with error:
+                return error.code, error.read()
+
+    def open_link(data):
+        nonlocal link
+        match = LINK.search(data)
+        assert match and answer in data[:match.start()], "The complete text must precede the local link"
+        link = match.group().decode()
+        identifier, token = urlsplit(link).fragment.split(".")
+        route = f"/result/{identifier}/instances"
+        assert fetch(route, method="POST") == (404, b""), "The result requires a credential"
+        status, payload = fetch(route, {"Authorization": f"Bearer {token}"}, "POST")
+        assert status == 201 and json.loads(payload)["table"]["rows"][1] == ["South", "19"], "Wrong result payload"
+        instance = json.loads(payload)["instance"]
+        assert fetch(f"{route}/{instance['instanceId']}", {"Authorization": f"Bearer {instance['token']}"}, "DELETE")[0] == 204
+        assert all(fetch(asset)[0] == 200 for asset in ["/", "/result.js", "/result.css"]), "Missing served assets"
+        if browser_check:
+            browser_check(root, env, link)
+        return f"{revoke_command}\r" if revoke_command else "Next terminal question\r"
+
+    def revoked(_data):
+        try:
+            fetch("/")
+        except URLError as error:
+            assert isinstance(error.reason, ConnectionRefusedError), "Revocation did not close the listener"
+        else:
+            raise AssertionError("Revoked result listener still accepts connections")
+        return "Next terminal question\r"
+
+    if case == "page-print":
+        output = invoke(base + ["-p", prompt], root, env)
+    else:
+        steps = [("Open local result", open_link)] if successful else []
+        if revoke_command:
+            steps.append(("FIXTURE_REVOKED", revoked))
+        if case == "page-quiet":
+            env["PI_TUI_DEBUG_REDRAW"] = "1"
+        output = terminal(base + [prompt], root, env, steps, 140)
+    entries = trace(root)
+    by = lambda kind: [entry for entry in entries if entry["kind"] == kind]
+    assert len(by("listen")) == int(successful), "Unexpected number of result listeners"
+    assert len(by("result-link-widget")) == int(successful), "Unexpected number of terminal link widget installs"
+    assert len(by("request")) == (3 if successful else 1 if case == "page-abort" else 2), "Unexpected model requests"
+    assert not any(event["resultCredential"] for event in by("request")), "Model request contains a result credential"
+    assert not by("mcp") and not by("capture"), "The page performed a source read"
+    assert by("request")[0]["skill"] == (bool(prefix) or case == "page-pasted-skill"), "Unexpected skill-shaped input"
+    session, = (root / "agent/sessions").rglob("*.jsonl")
+    assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
+    render, = by("render")
+    naked = case.startswith(("page-text-", "page-opt-out-")) or case in {"page-ordinary", "page-pasted-skill"}
+    expected = {"page-invalid": "match the table columns", "page-print": "requires interactive"}
+    assert ("explicit page intent" if naked else expected.get(case, "Public table prepared")) in render["text"], "Unexpected tool result"
+    if successful:
+        assert b"Next question answered." in output, "Next terminal question did not finish"
+        revoked(output)
+    else:
+        assert not LINK.search(output), "A link was published for an unavailable result"
+        if naked or case in expected:
+            assert answer in output, "The complete text answer was missing"
+    print(f"{case}: PASS ({root})", flush=True)
+
+
+def assert_followup_requests(root, expected, *, initial_count):
+    entries = trace(root)
+    assert not any(entry["kind"] in {"mcp", "capture"} for entry in entries)
+    assert not any(entry["resultCredential"] for entry in entries if entry["kind"] == "request")
+    requests = [entry for entry in entries if entry["kind"] == "followup-request"]
+    assert len(requests) == initial_count + len(expected), requests
+    assert all(not entry["summaries"] for entry in requests[:initial_count]), requests
+    for actual, (prompt, scopes) in zip(requests[initial_count:], expected, strict=True):
+        assert actual["prompt"] == prompt, actual
+        assert actual["entireRequestSummaryCount"] == int(bool(scopes)), actual
+        if not scopes:
+            assert actual["summaries"] == [], actual
+            continue
+        summary, = actual["summaries"]
+        summaries = json.loads(summary.split("\n", 1)[1])
+        assert [(part["tab"], part["selectedRows"], part["sample"]) for part in summaries] == scopes, summaries
+        assert all(set(part) == {"tab", "title", "selectedRows", "totalRows", "columns", "sample"} for part in summaries)
+    sessions = list((root / "agent/sessions").rglob("*.jsonl"))
+    assert sessions and all(b"Public result selection for this question." not in session.read_bytes() and not LINK.search(session.read_bytes()) for session in sessions)
+    user_messages = [entry["message"] for session in sessions for entry in map(json.loads, session.read_text().splitlines())
+                     if entry.get("message", {}).get("role") == "user"]
+    assert len(user_messages) == initial_count // 2 + len(expected), user_messages
+
+
+def run_followup(root, packaged, pi):
+    env, base = prepare(root, packaged, pi, "page-followup")
+    base += ["--model", "synthetic-ui/fixture"]
+    probe = HERE / "fixtures/result-tab.mjs"
+    ws = packaged / "node_modules/ws/wrapper.mjs"
+    with subprocess.Popen(["node", str(probe), str(ws)], cwd=root, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        def select_tab(data):
+            links = list(dict.fromkeys(LINK.findall(data)))
+            assert len(links) == 2
+            child.stdin.write(links[0].decode() + "\n")
+            child.stdin.flush()
+            assert select.select([child.stdout], [], [], 5)[0], "Timed out waiting for fixture selection"
+            assert child.stdout.readline().strip() == "COMMITTED", "Fixture selection failed"
+            return ""
+
+        question = "/ui-ask current What is in this selection?"
+        steps = [("Open local result R1", "/ui-gen Show another public table\r"), ("Open local result R2", select_tab),
+                 ("Result target R1.1", question + "\r"), ("FIXTURE_READY_3", "What is 2 + 2?\r"),
+                 ("FIXTURE_READY_4", "/fixture-revoke\r"), ("FIXTURE_REVOKED", question + "\r"),
+                 ("Choose an available result tab.", "\x15/fixture-exit\r")]
+        try:
+            terminal(base + ["/ui-gen Show the public readings"], root, env, steps, 140)
+        finally:
+            child.stdin.close()
+            child.wait(timeout=8)
+            (root / "tab.log").write_text(child.stderr.read())
+        assert child.returncode == 0, f"Fixture tab failed: {root / 'tab.log'}"
+    assert_followup_requests(root, [(question, [("R1.1", 1, [["South", "19"]])]), ("What is 2 + 2?", [])], initial_count=4)
+    print(f"page-followup: PASS ({root})", flush=True)
+
+
 def run(case, root, packaged, pi):
+    if case == "page-followup":
+        return run_followup(root, packaged, pi)
+    if case in PAGE_CASES:
+        return run_page(case, root, packaged, pi)
+    if case == "page-question":
+        return run_public_question(root, packaged, pi)
+    if case == "data-graph":
+        return run_controlled_registration(root, packaged, pi)
     label = case
     if case in ("reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress"):
         case = "reuse"
@@ -274,6 +480,80 @@ def run(case, root, packaged, pi):
     print(f"{label}: PASS ({root})", flush=True)
 
 
+def run_public_question(root, packaged, pi, browser_check=None):
+    env, command = prepare(root, packaged, pi, "page-question")
+    prompt = "/ui-gen Ask me which public station to use in a local result page."
+
+    def open_link(data):
+        link = LINK.search(data)
+        assert link, "Missing pending question link"
+        assert b"Which station should Pi use?" in data[:link.start()], "The question must appear in Pi before its link"
+        if browser_check:
+            browser_check(root, env, link.group().decode())
+            return ""
+        return "\x1b"
+
+    steps = [("Open local result", open_link), ("FIXTURE_QUESTION_SETTLED", "/fixture-exit\r")]
+    output = terminal(command + ["--model", "synthetic-ui/fixture", prompt], root, env, steps, 140, timeout=50)
+    entries = trace(root)
+    render, = [entry for entry in entries if entry["kind"] == "render"]
+    result = json.loads(render["text"])
+    wanted = {"action": "continue", "ids": [1], "fields": []} if browser_check else {"cancelled": True}
+    assert all(result.get(key) == value for key, value in wanted.items()), result
+    turns = [entry for entry in entries if entry["kind"] == "turn"]
+    requests = [entry for entry in entries if entry["kind"] == "request"]
+    resumed = [entry for entry in entries if entry["kind"] == "resumed-question"]
+    if browser_check:
+        assert len(requests) == 2, f"Expected one provider continuation after the winning selection, saw {len(requests) - 1}"
+        continuation, = resumed
+        assert continuation == {"kind": "resumed-question", "request": 2, "selection": result,
+                                "toolCallId": render["id"], "original": prompt.removeprefix("/ui-gen "), "userMessages": 1}
+        assert b"Continuing the original task with South (19)." in output
+    else:
+        assert len(requests) == 1 and not resumed
+    assert len(turns) == 1 and turns[0]["requests"] == len(requests)
+    print(f"page-question: PASS ({root})", flush=True)
+
+
+def prepare_data(root, packaged, pi, case):
+    env, _ = prepare(root, packaged, pi, f"page-data-{case}")
+    env.update(UI_DATA_PACKAGE=str(packaged), UI_DATA_CASE_FILE=str(root / "source.json"))
+    if case == "iris":
+        env["UI_IRIS_CSV"] = str(Path(os.environ["UI_IRIS_CSV"]).resolve(strict=True))
+    command = [pi, "--offline", "-nc", "-e", str(HERE / "fixtures/data-driver.ts"),
+               "--tools", "ui_render", "--model", "data-proof/proof", "Start the data fixture."]
+    return env, command
+
+
+def run_controlled_registration(root, packaged, pi):
+    env, command = prepare_data(root, packaged, pi, "graph")
+    opener = build_opener(ProxyHandler({}))
+
+    def open_link(data):
+        link = LINK.search(data)
+        assert link, "Missing local result link"
+        parts = urlsplit(link.group().decode())
+        result_id, credential = parts.fragment.split(".")
+        base = f"{parts.scheme}://{parts.netloc}/result/{result_id}/instances"
+        with opener.open(Request(base, headers={"Authorization": f"Bearer {credential}"}, method="POST"), timeout=2) as response:
+            payload = json.load(response)
+        assert payload["binding"] == {"action": "refresh", "scope": "\n".join(LINKED_SCOPE_LINES)}
+        assert payload["controlled"] is True and payload["table"]["rows"] == []
+        endpoint = f"{base}/{payload['instance']['instanceId']}/action"
+        try:
+            opener.open(Request(endpoint, headers={"Authorization": f"Bearer {credential}"}, method="POST"), timeout=2)
+        except HTTPError as error:
+            with error:
+                assert error.code == 404 and error.read() == b""
+        else:
+            raise AssertionError("Publication credential admitted a Data action")
+        return "/fixture-data-exit\r"
+
+    terminal(command, root, env, [("DATA_FIXTURE_READY", "/fixture-data\r"), ("Open local result", open_link)], 140)
+    assert trace(root) == [{"kind": "model", "restricted": False}], "Registration or opening triggered additional work"
+    print(f"data-graph: PASS ({root})", flush=True)
+
+
 def live(root, env, base):
     if not os.environ.get("OPENAI_API_KEY") or not os.environ.get("OPENAI_BASE_URL"):
         raise RuntimeError("Live case requires OPENAI_API_KEY and OPENAI_BASE_URL for the selected OpenAI-compatible provider")
@@ -335,6 +615,7 @@ def main():
         pack = json.loads(invoke(["npm", "pack", "--workspaces=false", "--json", "--pack-destination", str(root)], HERE.parent, os.environ))
         with tarfile.open(root / pack[0]["filename"]) as tar:
             tar.extractall(root, filter="data")
+        install_page_dependencies(root / "package")
         print(invoke([args.pi, "--version"], root, os.environ).decode().strip(), flush=True)
         for case in args.cases:
             try:
@@ -344,13 +625,16 @@ def main():
                     run_iris(case, root / case, root / "package", args.pi, invoke)
                 else:
                     run(case, root / case, root / "package", args.pi)
-            except Exception:
+            except Exception as error:
                 case_root = root / case
                 print(f"{case}: FAIL ({case_root})", flush=True)
-                print((case_root / "trace.jsonl").read_text()[-4000:], flush=True)
+                trace_log = case_root / "trace.jsonl"
+                if trace_log.exists():
+                    print(trace_log.read_text()[-4000:], flush=True)
                 screen = case_root / "terminal.ansi"
                 if screen.exists():
                     print(re.sub(rb"\x1b\[[0-9?;:]*[A-Za-z]", b"", screen.read_bytes())[-2000:].decode(errors="replace"), flush=True)
+                error.add_note(f"Installed case evidence: {case_root}")
                 raise
 
 

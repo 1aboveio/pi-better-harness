@@ -1,11 +1,17 @@
 import { appendFileSync, readFileSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
+import { Server } from "node:net";
+import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { PiUiHandle } from "../../src/interaction.ts";
 
 const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
+const resultPage = scenario?.startsWith("page-");
+const overlap = process.env.UI_TEST_ACTION_OVERLAP === "1";
+const staleLabel = scenario === "page-stale-label";
+const followup = scenario === "page-followup" || staleLabel;
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -19,6 +25,72 @@ export default function (pi: ExtensionAPI) {
   let boundRef: string | undefined;
   let previousRef: string | undefined;
   let viewHandle: PiUiHandle | undefined;
+  if (resultPage) {
+    const listen = Server.prototype.listen;
+    Server.prototype.listen = function (...args: unknown[]) {
+      if ((args[0] as { host?: string })?.host === "127.0.0.1") log("listen");
+      return Reflect.apply(listen, this, args);
+    };
+    pi.on("session_start", (_event, ctx) => {
+      if (!ctx.hasUI) return;
+      ctx.ui.setWidget = new Proxy(ctx.ui.setWidget, {
+        apply(target, receiver, args) {
+          if (args[0] === "pi-better-ui:result-link" && args[1] !== undefined) log("result-link-widget");
+          return Reflect.apply(target, receiver, args);
+        },
+      });
+    });
+    pi.registerCommand("fixture-revoke", {
+      description: "Revoke fixture browser results",
+      async handler(_args, ctx) {
+        pi.events.emit("pi-ui/1:invalidate", undefined);
+        ctx.ui.notify("FIXTURE_REVOKED", "info");
+      },
+    });
+    pi.registerCommand("fixture-revoke-unknown", {
+      description: "Report an unscoped fixture authority change",
+      async handler(_args, ctx) {
+        pi.events.emit("pi-ui/result:invalidate", { resultId: "unknown" });
+        ctx.ui.notify("FIXTURE_REVOKED", "info");
+      },
+    });
+    pi.on("agent_settled", (_event, ctx) => {
+      if (scenario === "page-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
+      if (overlap && turns === 2) ctx.ui.notify("FIXTURE_OVERLAP_SETTLED", "info");
+      if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
+      if (turns > 1 || scenario?.startsWith("page-opt-out-") || scenario?.startsWith("page-text-") ||
+          ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-pasted-skill"].includes(scenario!)) ctx.shutdown();
+    });
+    if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
+      pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
+    }
+    if (scenario === "page-tabs" || followup) {
+      pi.registerCommand("fixture-revoke-result", {
+        description: "Revoke one fixture result",
+        async handler(args, ctx) {
+          pi.events.emit("pi-ui/result:invalidate", { resultId: args });
+          ctx.ui.notify("FIXTURE_SCOPED_REVOKED", "info");
+        },
+      });
+      if (followup) {
+        pi.on("agent_settled", (_event, ctx) => ctx.ui.notify(`FIXTURE_READY_${turns}`, "info"));
+        pi.on("input", (event, ctx) => {
+          if (event.text === "fixture-draft") {
+            ctx.ui.setEditorText("/ui-ask current What is in this selection?");
+            ctx.ui.notify("FIXTURE_DRAFT", "info");
+            return { action: "handled" as const };
+          }
+        });
+      }
+      pi.on("session_start", (event, ctx) => {
+        if (event.reason === "new") ctx.ui.notify("FIXTURE_NEW_SESSION", "info");
+      });
+      pi.events.on("pi-ui/result:selection", value => {
+        const selection = value as { label: string; rows: number[]; target: { selectionVersion: number } };
+        log("selection", { label: selection.label, rows: selection.rows, version: selection.target.selectionVersion });
+      });
+    }
+  }
   pi.events.on("pi-ui/1:register", value => {
     const { handle } = value as { handle: PiUiHandle };
     if (viewHandle === handle) return;
@@ -102,9 +174,11 @@ export default function (pi: ExtensionAPI) {
         markerTemp: path ? readFileSync(path, "utf8").includes(marker) : false });
     }
     if (event.toolName === "ui_render" || event.toolName === "ui_capabilities") log("render", { id: event.toolCallId, text, draft: ctx.ui.getEditorText(), closed: !viewHandle?.current() });
+    if (scenario === "page-abort" && event.toolName === "ui_render") ctx.abort();
   });
   pi.on("agent_end", (event, ctx) => {
     log("turn", { number: ++turns, requests, draft: ctx.ui.getEditorText() });
+    if (resultPage) return;
     const last = event.messages.at(-1);
     if (scenario?.startsWith("live") && last?.role === "assistant" && last.stopReason === "error") {
       log("provider-error", { message: (last.errorMessage ?? "Unknown provider error").replaceAll(process.env.OPENAI_API_KEY ?? "<unset>", "[redacted]").slice(0, 250) });
@@ -144,9 +218,23 @@ export default function (pi: ExtensionAPI) {
       const prompt = typeof user?.content === "string" ? user.content :
         user?.content.map(block => block.type === "text" ? block.text : "").join("");
       const skill = prompt?.match(/^<skill name="ui-gen" [^>]+>\n[\s\S]+?\n<\/skill>\n\n([\s\S]+)$/);
+      const lastUser = context.messages.filter(message => message.role === "user").at(-1);
+      const [lastPrompt, ...summaries] = typeof lastUser?.content === "string" ? [lastUser.content] :
+        lastUser?.content.flatMap(block => block.type === "text" ? [block.text] : []) ?? [];
+      const frozen = scenario === "page-actions" && lastPrompt?.startsWith("What do the visible rows show?\nExplain only") ?
+        JSON.parse(lastPrompt.split("\n").at(-1)!) : undefined;
+      const tools = scenario === "page-actions" && [...new Set(context.messages.flatMap(message =>
+        message.role === "system" ? (message.toolsAdded ?? []).map(tool => tool.name) : []))];
       log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
-        skill: !!skill, question: skill?.[1] });
+        skill: !!skill, question: skill?.[1], ...(resultPage ? { resultCredential: /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/.test(encoded) } : {}),
+        ...(scenario === "page-actions" ? { tools, ...(overlap && requests > 2 ? {
+          lastPrompt, summaries, activeTools: getCurrentTools(context.messages).map(tool => tool.name),
+        } : {}) } : {}) });
+      if (followup) {
+        log("followup-request", { prompt: lastPrompt, summaries,
+          entireRequestSummaryCount: encoded.split("Public result selection for this question.").length - 1 });
+      }
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
       const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
       const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];
@@ -154,7 +242,44 @@ export default function (pi: ExtensionAPI) {
       const ref = (reopeningPrevious ? previousRef : currentRef ??
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
-      if (scenario === "capabilities" && requests === 1) {
+      if (resultPage) {
+        const rows = [["North", 12], ["South", 19], ["West <img src=x>", 15]];
+        if (scenario === "page-actions" && frozen) {
+          log("explanation", { turn: requests, rows: frozen.rows, tools,
+            prior: encoded.includes("South is highest with 19. North has 12") });
+          content = [{ type: "text", text: `Reading for ${frozen.rows[0][0]} is ${frozen.rows[0][1]}.` }];
+        } else if (scenario === "page-question" && requests === 1) {
+          content = [call("ui_render", { intent: "result-page", title: "Public readings", publicQuestion: "Which station should Pi use?",
+            publicTable: { columns: ["Station", "Count"], rows } })];
+        } else if (scenario === "page-question") {
+          const result = results.at(-1);
+          const selection = JSON.parse(resultText);
+          const row = rows[selection.ids?.[0]];
+          log("resumed-question", { request: requests, selection, toolCallId: result?.toolCallId, original: skill?.[1], userMessages: context.messages.filter(m => m.role === "user").length });
+          content = [{ type: "text", text: `Continuing the original task with ${row?.[0]} (${row?.[1]}).` }];
+        } else if (overlap && requests > 2) {
+          content = [{ type: "text", text: `Terminal reply for: ${lastPrompt}.` }];
+        } else if (followup && turns >= 2) {
+          content = [{ type: "text", text: "Follow-up answered." }];
+        } else if (staleLabel) {
+          const title = turns === 0 ? "Original" : "Replacement";
+          content = requests % 2 === 1 ? [call("ui_render", { intent: "result-page", title, publicTable: { columns: ["Value"], rows: [[title]] } })] :
+            [{ type: "text", text: `${title} is ready.` }];
+        } else if (scenario === "page-tabs" || followup) {
+          const second = turns === 1;
+          const failed = turns === 2;
+          content = requests % 2 === 1 ? [call("ui_render", { intent: "result-page", title: second ? "Public temperatures" : "Public readings", publicTable: {
+            columns: ["Station", "Count"], rows: failed ? [[12]] : second ? [["Oslo", 6], ["Lima", 24]] : rows,
+          } })] : [{ type: "text", text: failed ? "Invalid fixture table answered." : second ? "Lima is highest with 24." : "South is highest with 19." }];
+        } else {
+          // These scenarios supply tool inputs to test host admission. Live provider tests cover semantic choices.
+          const naked = scenario?.startsWith("page-text-") || scenario?.startsWith("page-opt-out-") ||
+            scenario === "page-ordinary" || scenario === "page-pasted-skill";
+          content = requests === 1 ? [call("ui_render", { ...(naked ? {} : { intent: "result-page" }), title: "Public readings", publicTable: {
+            columns: ["Station", "Count"], rows: scenario === "page-invalid" ? [[12]] : rows,
+          } })] : [{ type: "text", text: requests === 2 ? "South is highest with 19. North has 12 and West has 15." : "Next question answered." }];
+        }
+      } else if (scenario === "capabilities" && requests === 1) {
         content = [call("codemode", { code: 'return await describeNamespace("mcp__catalog")' })];
       } else if (requests === 2 && (scenario === "capabilities" || scenario?.startsWith("catalog-"))) {
         const block = results.at(-1)?.content.at(-1);
@@ -193,7 +318,7 @@ export default function (pi: ExtensionAPI) {
       }
       const message = { role: "assistant", content: [], api: model.api, model: model.id, provider: model.provider,
         timestamp: Date.now(), stopReason: "pending", usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } } } as any;
-      queueMicrotask(() => {
+      const respond = () => {
         stream.push({ type: "start", partial: message });
         for (const block of content) {
           const contentIndex = message.content.length;
@@ -202,10 +327,23 @@ export default function (pi: ExtensionAPI) {
           stream.push({ type: `${kind}_start`, contentIndex, partial: message } as any);
           stream.push({ type: `${kind}_end`, contentIndex, partial: message, toolCall: block, content: (block as any).text } as any);
         }
-        message.stopReason = content[0].type === "toolCall" ? "toolUse" : "stop";
+        message.stopReason = content[0].type === "toolCall" ? "toolUse" : scenario === "page-fail" ? "length" : "stop";
         stream.push({ type: "done", reason: message.stopReason, message });
         stream.end();
-      });
+      };
+      if (scenario === "page-actions" && process.env.UI_TEST_ACTION_GATE === "1" &&
+          (overlap ? requests === 3 || (requests === 5 && !frozen) : !!frozen)) {
+        const directory = dirname(trace);
+        const name = `release-${requests}`;
+        const watcher = watch(directory, (_kind, file) => {
+          if (file !== name) return;
+          watcher.close();
+          clearTimeout(deadline);
+          respond();
+        });
+        const deadline = setTimeout(() => { watcher.close(); respond(); }, 12_000);
+        try { readFileSync(join(directory, name)); watcher.close(); clearTimeout(deadline); queueMicrotask(respond); } catch { /* Wait for the browser. */ }
+      } else queueMicrotask(respond);
       return stream;
     },
   });
