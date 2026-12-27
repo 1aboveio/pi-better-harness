@@ -10,6 +10,28 @@ const executeRemoteBash: typeof executeRemoteBashProduction = (params, dependenc
 // @covers pi-better-ssh.remote-bash
 // @level integration
 describe("executeRemoteBash", () => {
+  it("keeps silent key login direct and never repeats a command returning 255 or a failed network connection", async () => {
+    const root = mkdtempSync("/tmp/pi-ssh-direct-");
+    try {
+      const runner = new FakeRemoteRunner([
+        failedResult(255), successfulResult(""), successfulResult("up"), failedResult(255, "Password: Permission denied"),
+        failedResult(255), failedResult(255, "Could not resolve hostname invalid"),
+      ]);
+      const deps = {
+        runner, controlPathRoot: root, sessionScope: "pi",
+        automaticLogin: () => ({ async open(): Promise<string> { throw new Error("unexpected login"); } }),
+        async runManaged(): Promise<never> { throw new Error("unexpected managed execution"); },
+      };
+      const result = await executeRemoteBash({ host: "key", command: "do-work" }, deps);
+      expect(result).toMatchObject({ exitCode: 255, output: "Password: Permission denied" });
+      expect(result.session_id).toBeUndefined();
+      await expect(executeRemoteBash({ host: "invalid", command: "do-work" }, deps)).rejects.toThrow(/Could not resolve/);
+      expect(runner.runCalls.filter(call => call.command)).toHaveLength(1);
+      expect(runner.runCalls[3]?.argv).toContain("BatchMode=yes");
+      expect(runner.runCalls[3]?.env?.SSH_ASKPASS).toBeUndefined();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("runs only on the selected managed connection, ignoring profile defaults and preserving timeout handling", async () => {
     const runner = new FakeRemoteRunner([{ ...failedResult(1, "partial"), timedOut: true }]);
     const result = await executeRemoteBash({ session_id: "managed", command: "pwd", timeout: 3 }, {

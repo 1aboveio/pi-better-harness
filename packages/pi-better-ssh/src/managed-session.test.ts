@@ -9,7 +9,9 @@ import { startManagedTerminal } from "./managed-terminal.js";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
+const systemTmux = hasTmux ? execFileSync("which", ["tmux"], { encoding: "utf8" }).trim() : "";
 const fixtureKey = "synthetic-menu-password";
+const fixtureMfa = "synthetic-menu-mfa";
 
 it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any prompt or control socket (%s)", async reason => {
   const root = mkdtempSync("/tmp/pi-ssh-cancel-");
@@ -44,24 +46,39 @@ it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any 
   }
 });
 
-it.skipIf(!hasTmux).each(["answer", "eof", "notice"])("only a password read pauses the login timeout (%s)", async mode => {
+// Process startup takes real time even though the SSH deadline uses a fake clock.
+it.skipIf(!hasTmux).for(["answer", "eof", "notice"])("only a password read pauses the login timeout (%s)", {
+  timeout: 15_000,
+}, async (mode, { signal, onTestFinished }) => {
+  const run = exercisePrompt(mode, signal);
+  // Vitest can time out before the test body's finally blocks complete. Wait
+  // for them so the next case never inherits this one's PATH or fake clock.
+  onTestFinished(async () => { await Promise.allSettled([run]); });
+  await run;
+});
+
+async function exercisePrompt(mode: string, signal: AbortSignal) {
   const root = mkdtempSync("/tmp/pi-ssh-prompt-");
-  const tmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
   try {
     vi.stubEnv("TMUX_TMPDIR", root);
     vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
     // Vitest has no foreground tty. Keep the client attached to the same
     // server with wait-for and send the fixture answer to its real pane.
     writeFileSync(join(root, "tmux"), `#!/bin/sh
-if [ "$5" = attach-session ]; then exec "${tmux}" -S "$2" wait-for detach; fi
-exec "${tmux}" "$@"
+if [ "$5" = attach-session ]; then exec "${systemTmux}" -S "$2" wait-for detach; fi
+exec "${systemTmux}" "$@"
 `, { mode: 0o700 });
     writeFileSync(join(root, "ssh"), `#!/bin/sh
+# If the attached client exits before the observer, Pi checks the master.
+if [ "$5" = -O ] && [ "$6" = check ]; then echo 'Fixture master closed' >&2; exit 1; fi
 case '${mode}' in
   notice)
     tmux wait-for show-notice || exit 1
     SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'Fixture notice' || exit 1 ;;
-  eof) "$SSH_ASKPASS" 'Fixture password: ' && exit 1 ;;
+  eof)
+    trap 'touch "${root}/cancelled"; exit 1' TERM
+    "$SSH_ASKPASS" 'Fixture password: '
+    touch '${root}/submitted-after-eof' ;;
   answer)
     answer=$("$SSH_ASKPASS" 'Fixture password: ') || exit 1
     [ "$answer" = '${fixtureKey}' ] || exit 1 ;;
@@ -73,13 +90,13 @@ exec tmux wait-for stalled-login
     try {
       const socket = join(root, readdirSync(root).find(name => name.startsWith("pi-ssh-"))!, "socket");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
-      const opening = terminal.needsLoginInput();
+      const opening = terminal.needsLoginInput(signal);
       if (mode === "notice") {
         await vi.advanceTimersByTimeAsync(20_000);
-        execFileSync(tmux, ["-S", socket, "wait-for", "-S", "show-notice"]);
+        execFileSync(systemTmux, ["-S", socket, "wait-for", "-S", "show-notice"]);
       }
       expect(await opening).toBe(true);
-      const outcome = terminal.login().catch(error => error.message);
+      const outcome = terminal.login(signal).catch(error => error.message);
       if (mode === "notice") {
         await vi.advanceTimersByTimeAsync(9_999);
         expect(await Promise.race([outcome, "pending"])).toBe("pending");
@@ -88,7 +105,14 @@ exec tmux wait-for stalled-login
         await vi.advanceTimersByTimeAsync(60_000);
         expect(await Promise.race([outcome, "pending"])).toBe("pending");
         const keys = mode === "eof" ? ["C-d"] : [fixtureKey, "Enter"];
-        execFileSync(tmux, ["-S", socket, "send-keys", "-t", "ssh", ...keys]);
+        execFileSync(systemTmux, ["-S", socket, "send-keys", "-t", "ssh", ...keys]);
+        if (mode === "eof") {
+          await expect(outcome).resolves.toMatch(/terminal|disconnected|closed/);
+          expect(existsSync(join(root, "cancelled"))).toBe(true);
+          expect(existsSync(join(root, "submitted-after-eof"))).toBe(false);
+          expect(vi.getTimerCount()).toBe(0);
+          return;
+        }
         await vi.waitFor(() => {
           expect(existsSync(join(root, "finished"))).toBe(true);
           expect(vi.getTimerCount()).toBe(1);
@@ -105,7 +129,7 @@ exec tmux wait-for stalled-login
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   }
-});
+}
 
 it.skipIf(!hasTmux)("shares the authenticated master with scoped foreground and background commands", async () => {
   const root = mkdtempSync("/tmp/pi-managed-ssh-");
@@ -117,6 +141,9 @@ it.skipIf(!hasTmux)("shares the authenticated master with scoped foreground and 
   const resultPath = join(root, "result.json");
   const backgroundGate = join(root, "release-background");
   const forbidden = join(root, "unexpected-background-command");
+  const mfaHost = "2001:db8::1";
+  const mfaCommands = join(root, "mfa-commands");
+  const mfaLogins = join(root, "mfa-logins");
   const tmuxConfig = join(root, "fixture-tmux.conf");
   const terminal = (...args: string[]) => execFileSync("tmux", ["-L", "fixture", "-f", tmuxConfig, ...args], {
     env, encoding: "utf8", timeout: args[0] === "new-session" ? 10_000 : 3000,
@@ -133,12 +160,13 @@ it.skipIf(!hasTmux)("shares the authenticated master with scoped foreground and 
       await setTimeout(50);
     }
 
-    throw new Error(`Expected ${pattern} in the fixture terminal:\n${latest.replaceAll(fixtureKey, "[fixture input]")}`);
+    throw new Error(`Expected ${pattern} in the fixture terminal:\n${latest.replaceAll(fixtureKey, "[fixture input]").replaceAll(fixtureMfa, "[fixture input]")}`);
   }
   async function expectResult(pattern: RegExp) {
     await expect.poll(() => existsSync(resultPath) ? readFileSync(resultPath, "utf8") : "", { timeout: 10_000 }).toMatch(pattern);
     const result = readFileSync(resultPath, "utf8");
     expect(result).not.toContain(fixtureKey);
+    expect(result).not.toContain(fixtureMfa);
     expect(result).not.toContain("Fixture password");
     rmSync(resultPath);
     return result;
@@ -191,12 +219,13 @@ it.skipIf(!hasTmux)("shares the authenticated master with scoped foreground and 
 
   try {
     mkdirSync(env.PI_CODING_AGENT_DIR);
+    mkdirSync(join(root, ".ssh"));
+    writeFileSync(join(root, ".ssh/config"), "Host prod+blue\n  HostName fixture.invalid\n");
     writeFileSync(tmuxConfig, "set-option -g remain-on-exit on\n");
     const serial = join(root, "shell-pid");
 
     const diskPid = join(root, "disk-pid");
     const diskCalls = join(root, "disk-calls");
-    const realTmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
     const realSsh = execFileSync("which", ["ssh"], { encoding: "utf8" }).trim();
     // A proxy may read the controlling tty itself, bypassing OpenSSH askpass.
     writeFileSync(join(root, "gateway"), `#!/bin/sh
@@ -210,12 +239,18 @@ exit 1
 if [ "$5" = attach-session ]; then
   echo attached >> "$PI_FIXTURE_ROOT/attachments"
 fi
-exec "${realTmux}" "$@"
+exec "${systemTmux}" "$@"
 `, { mode: 0o700 });
     writeFileSync(join(root, "ssh"), `#!/bin/sh
 if [ "$1" = -F ]; then
+  if [ "$5" = -O ] && [ "$6" = exit ]; then
+    [ -f "$4" ] || exit 1
+    echo "$8" >> "$PI_FIXTURE_ROOT/closed-masters"
+    exit 0
+  fi
   if [ "$5" = -O ] && [ "$6" = check ]; then
     [ -f "$4" ] || exit 1
+    if [ "$8" = '${mfaHost}' ] || [ "$8" = prod+blue ]; then exit 0; fi
     [ -f "$PI_FIXTURE_ROOT/manual" ] && exit 0
     # The control path can appear before the master accepts a local check.
     echo check >> "$PI_FIXTURE_ROOT/control-checks"
@@ -231,10 +266,38 @@ if [ "$1" = -F ]; then
   exec /bin/sh -c "$command"
 fi
 for target do :; done
+case " $* " in
+  *' -- notice.invalid '*)
+    case " $* " in
+      *' -O check '*) test -f "$PI_FIXTURE_ROOT/notice-master"; exit $? ;;
+      *' -N -f '*)
+        SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'Key notification' || exit 1
+        touch "$PI_FIXTURE_ROOT/notice-master"; exit 0 ;;
+    esac
+    [ -f "$PI_FIXTURE_ROOT/notice-master" ] || exit 1
+    exec /bin/sh -c "$target" ;;
+esac
 if [ "$target" = gateway.example ]; then
   exec "${realSsh}" -F /dev/null -o ProxyCommand=gateway "$@"
 fi
-if [ "$target" = 'fast-key.example' ]; then
+if [ "$target" = '${mfaHost}' ] || [ "$target" = prod+blue ]; then
+  case " $* " in
+    *' -O check '*) exit 1 ;;
+    *' -N -f '*)
+      "$SSH_ASKPASS" 'Fixture password: '
+      touch "$PI_FIXTURE_ROOT/empty-answer"
+      exit 255 ;;
+  esac
+  [ "$1" = -tt ] && [ "$2" = -M ] && [ "$3" = -S ] || exit 1
+  echo login >> "$PI_FIXTURE_ROOT/mfa-logins"
+  password=$("$SSH_ASKPASS" 'Fixture password: ') || exit 1
+  [ "$password" = '${fixtureKey}' ] || exit 1
+  mfa=$("$SSH_ASKPASS" 'Fixture MFA code: ') || exit 1
+  [ "$mfa" = '${fixtureMfa}' ] || exit 1
+  touch "$4"
+  exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
+fi
+if [ "$target" = 'ops@prod:blue' ]; then
   echo login >> "$PI_FIXTURE_ROOT/key-logins"
   touch "$4"
   exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
@@ -564,7 +627,7 @@ export default function(pi) {
     await start("buildbot$@jump-target.example");
     const jumpId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
     const [socket] = sshSockets();
-    expect(execFileSync(realTmux, ["-S", socket!, "show-options", "-gv", "status-interval"],
+    expect(execFileSync(systemTmux, ["-S", socket!, "show-options", "-gv", "status-interval"],
       { env, encoding: "utf8" }).trim()).toBe("0");
     line(`/fixture-ssh ${JSON.stringify({ action: "background", session_id: jumpId })}`);
     const background = JSON.parse(await expectResult(/"after":/));
@@ -643,8 +706,13 @@ export default function(pi) {
     await expectResult(/"error":/);
     await expect.poll(() => sshSockets().length).toBe(0);
     expect(existsSync(attachments)).toBe(false);
-    line('/fixture-ssh {"action":"open","host":"fast-key.example"}');
-    const fastId = JSON.parse(await expectResult(/SSH connected to fast-key/)).details.session_id;
+    line('/fixture-ssh {"toolName":"remote_bash","host":"notice.invalid","command":"printf direct"}');
+    const notice = JSON.parse(await expectResult(/"exitCode":0|"error":/));
+    expect(notice.details.output).toBe("direct");
+    expect(notice.details.session_id).toBeUndefined();
+    expect(existsSync(attachments)).toBe(false);
+    line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
+    const fastId = JSON.parse(await expectResult(/SSH connected to ops@prod:blue/)).details.session_id;
     expect(existsSync(attachments)).toBe(false);
     expect(readFileSync(join(root, "key-logins"), "utf8")).toBe("login\n");
     line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: fastId, foreign: "session" })}`);
@@ -655,6 +723,49 @@ export default function(pi) {
     const watches = JSON.parse(await expectResult(/SSH connection closed|"error":/));
     expect(watches).toMatchObject({ both: expect.stringMatching(/jobs or watches/), one: expect.stringMatching(/jobs or watches/),
       closed: { details: { session_id: fastId } } });
+    await expect.poll(() => sshSockets().length).toBe(0);
+
+    const runByHost = (marker: string) => line(`/fixture-ssh ${JSON.stringify({
+      toolName: "remote_bash", host: mfaHost,
+      command: `echo '${marker}' >> "$PI_FIXTURE_ROOT/mfa-commands"; printf '%s' '${marker}'`,
+    })}`);
+    line('/fixture-ssh {"toolName":"ssh_profile","action":"use","host":"prod+blue"}');
+    await expectResult(/Active SSH profile/);
+    line('/fixture-ssh {"toolName":"remote_bash","command":"touch mfa-commands"}');
+    await see(/Fixture password:/);
+    line(fixtureKey);
+    await see(/Fixture MFA code:/);
+    detach("F12");
+    await expectResult(/SSH terminal closed before handoff/);
+    await expect.poll(() => sshSockets().length).toBe(0);
+    expect(existsSync(mfaCommands)).toBe(false);
+
+    line('/fixture-ssh {"toolName":"ssh_profile","action":"clear"}');
+    await expectResult(/profile cleared/);
+    runByHost("first");
+    await see(/Fixture password:/);
+    line(fixtureKey);
+    await see(/Fixture MFA code:/);
+    expect(existsSync(mfaCommands)).toBe(false);
+    line(fixtureMfa);
+    const first = JSON.parse(await expectResult(/"exitCode":0|"error":/));
+    expect(first).toMatchObject({ details: {
+      session_id: expect.stringMatching(/\S/), target: mfaHost, output: "first", exitCode: 0,
+    } });
+    expect(readFileSync(mfaCommands, "utf8")).toBe("first\n");
+
+    runByHost("second");
+    const second = JSON.parse(await expectResult(/"exitCode":0|"error":/));
+    expect(second).toMatchObject({ details: {
+      session_id: first.details.session_id, target: mfaHost, output: "second", exitCode: 0,
+    } });
+    expect(readFileSync(mfaCommands, "utf8")).toBe("first\nsecond\n");
+    expect(readFileSync(mfaLogins, "utf8")).toBe("login\nlogin\n");
+    expect(existsSync(join(root, "empty-answer"))).toBe(false);
+
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id })}`);
+    await expectResult(/SSH connection closed/);
+    expect(readFileSync(join(root, "closed-masters"), "utf8").split("\n").filter(host => host === mfaHost)).toHaveLength(1);
     await expect.poll(() => sshSockets().length).toBe(0);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });
