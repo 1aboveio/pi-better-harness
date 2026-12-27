@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { startLoginServer } from "./login-server.js";
 import { createProcessRemoteRunner } from "./process-runner.js";
 import type { CommandResult, CommandSpec, ResolvedSshIdentity } from "./shared-ssh-core/index.js";
 
@@ -67,7 +68,7 @@ esac
 const config = `set-option -g history-limit 0
 set-option -g status 3
 set-option -g status-interval 0
-set-hook -g client-detached 'set-option -g status-interval 0'
+set-hook -g client-detached[0] 'set-option -g status-interval 0'
 set-option -g status-style bg=green,fg=black
 set-option -g status-format[0] 'Done at the shell? SSH stays connected.'
 set-option -g status-format[1] 'Return to Pi   #[bold]F12'
@@ -120,26 +121,22 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     ...(overrides?.identityFile ? ["-i", overrides.identityFile] : []),
     ...(overrides?.jump ? ["-J", overrides.jump] : []),
     "--", host];
+  const closed = new AbortController();
+  let closing = false;
+  let closure: Promise<void> | undefined;
+  let observerExited: Promise<void>;
   try {
     await writeFile(configPath, config, { mode: 0o600 });
     await writeFile(askpassPath, askpass, { mode: 0o700 });
-    await tmux("new-session", "-d", "-s", "ssh", "-x", "90", "-y", "24",
+    const server = await startLoginServer(base, ["-s", "ssh", "-x", "90", "-y", "24",
       "-e", `SSH_ASKPASS=${askpassPath}`, "-e", "SSH_ASKPASS_REQUIRE=force",
-      "-e", "HISTFILE=/dev/null", "/bin/bash", "--noprofile", "--norc", "-pic", monitorLogin, "pi-ssh", control, ...ssh);
+      "-e", "HISTFILE=/dev/null", "/bin/bash", "--noprofile", "--norc", "-pic", monitorLogin, "pi-ssh", control, ...ssh], cwd, disconnected);
+    observerExited = server.exited;
   } catch (error) {
     await tmux("kill-server").catch(() => undefined);
     await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
-
-  // Observe connection lifetime without receiving any terminal output.
-  const observer = spawn("tmux", [...base, "-C", "attach-session", "-f", "no-output,ignore-size", "-t", "=ssh"], {
-    cwd, env, stdio: ["pipe", "ignore", "ignore"],
-  });
-  const observerExited = new Promise<void>(resolve => observer.once("exit", () => resolve()));
-  const closed = new AbortController();
-  let closing = false;
-  let closure: Promise<void> | undefined;
 
   function close(): Promise<void> {
     if (closure) return closure;
@@ -169,11 +166,6 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     void close().catch(() => undefined);
     lost();
   }
-
-  observer.on("error", disconnected);
-  observer.on("exit", disconnected);
-  observer.stdin.on("error", disconnected);
-  observer.stdin.write("set-option -s exit-unattached on\n");
 
   // ProxyCommand=false blocks a fresh connection if this master disappears.
   function channelArgs(command: string) {

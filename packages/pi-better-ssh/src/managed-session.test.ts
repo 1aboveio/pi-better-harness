@@ -13,6 +13,14 @@ const systemTmux = hasTmux ? execFileSync("which", ["tmux"], { encoding: "utf8" 
 const fixtureKey = "synthetic-menu-password";
 const fixtureMfa = "synthetic-menu-mfa";
 
+function isRunning(pid: number) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
 it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any prompt or control socket (%s)", async reason => {
   const root = mkdtempSync("/tmp/pi-ssh-cancel-");
   try {
@@ -235,11 +243,17 @@ IFS= read -r otp </dev/tty || exit 1
 exit 1
 `, { mode: 0o700 });
     // Record even a foreground attach too brief to see in a screen snapshot.
-    writeFileSync(join(root, "tmux"), `#!/bin/sh
+    writeFileSync(join(root, "tmux"), `#!/bin/bash
 if [ "$5" = attach-session ]; then
   echo attached >> "$PI_FIXTURE_ROOT/attachments"
 fi
-exec "${systemTmux}" "$@"
+args=("$@")
+if [ -f "$PI_FIXTURE_ROOT/accelerate" ]; then
+  for i in "\${!args[@]}"; do
+    if [ "\${args[i]}" = 86400 ]; then args[i]=3; fi
+  done
+fi
+exec "${systemTmux}" "\${args[@]}"
 `, { mode: 0o700 });
     writeFileSync(join(root, "ssh"), `#!/bin/sh
 if [ "$1" = -F ]; then
@@ -350,6 +364,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 2
 import sshExtension from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/index.ts"))};
 import { createDirectBackgroundFrontend } from ${JSON.stringify(join(repo, "packages/pi-better-background-tasks/src/direct-frontend.ts"))};
 export default function(pi) {
+  writeFileSync(${JSON.stringify(join(root, "pi-pid"))}, String(process.pid));
   const tools = {};
   let policy;
   let savedChannel;
@@ -801,6 +816,45 @@ export default function(pi) {
     await expectResult(/Connection closed/);
     menuAction("identity");
     await expectResult(/Session missing/);
+
+    // Accelerate only the real 24-hour tmux deadline. Pi cannot run timers or
+    // process a disconnect while stopped. The private server must end SSH itself.
+    const piPid = Number(readFileSync(join(root, "pi-pid"), "utf8"));
+    expect(piPid).toBeGreaterThan(1);
+    expect(piPid).toBe(Number(terminal("display-message", "-p", "-t", "pi", "#{pane_pid}")));
+    const openKeyLogin = async () => {
+      rmSync(serial, { force: true });
+      line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
+      await expectResult(/SSH connected to ops@prod:blue/);
+      await expect.poll(() => existsSync(serial) && Number(readFileSync(serial, "utf8")) > 1).toBe(true);
+      const pid = Number(readFileSync(serial, "utf8"));
+      expect(isRunning(pid)).toBe(true);
+      return pid;
+    };
+    writeFileSync(join(root, "accelerate"), "");
+    const expiring = await openKeyLogin();
+    process.kill(piPid, "SIGSTOP");
+    try {
+      await expect.poll(() => isRunning(expiring), { timeout: 6000 }).toBe(false);
+      expect(isRunning(piPid)).toBe(true);
+    } finally { process.kill(piPid, "SIGCONT"); }
+    await expect.poll(() => sshSockets().length).toBe(0);
+    rmSync(join(root, "accelerate"));
+
+    // Kill the actual fixture Pi with a managed login and a bastion terminal
+    // still attached. No session_shutdown handler can run.
+    const managedPid = await openKeyLogin();
+    rmSync(serial);
+    line('/fixture-ssh {"toolName":"ssh_menu_session","action":"open","host":"menu.example"}');
+    await see(/Open SSH login/);
+    key("Enter");
+    await see(/Pi SSH .*F12/);
+    await see(/target-fixture>/);
+    const menuPid = Number(readFileSync(serial, "utf8"));
+    expect(isRunning(menuPid)).toBe(true);
+    expect(isRunning(managedPid)).toBe(true);
+    process.kill(piPid, "SIGKILL");
+    await expect.poll(() => [managedPid, menuPid].filter(isRunning), { timeout: 5000 }).toEqual([]);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });
     spawnSync("tmux", ["-L", "fixture", "kill-server"], { env, stdio: "ignore", timeout: 3000 });

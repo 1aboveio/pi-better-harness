@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { keepInteractiveLogin, requireUserRequestedClose, userRequestedClose } from "./login-policy.js";
+import { startLoginServer } from "./login-server.js";
 
 const exec = promisify(execFile);
 type Session = { id: string; owner: string; socket: string; identity: string; busy: boolean };
@@ -68,12 +69,13 @@ export function registerMenuSession(pi: ExtensionAPI) {
         sessions.set(id, s);
         const socket = s.socket;
         try {
+          await startLoginServer(["-L", socket, "-f", "/dev/null"], ["-s", "login", "ssh", "-tt", "--", host],
+            ctx.cwd, () => sessions.delete(id));
           const status = await ctx.ui.custom<number | null>((tui, _theme, _keys, done) => {
             tui.stop();
             try {
               const result = spawnSync("tmux", [
-                "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "login", "ssh", "-tt", "--", host,
-                ";", "bind-key", "-n", "F12", "detach-client",
+                "-L", socket, "bind-key", "-n", "F12", "detach-client",
                 ";", "set-option", "status-left-length", "40",
                 ";", "set-option", "status-left", "[Pi SSH | F12: return to Pi] ",
                 ";", "attach-session", "-t", "login",

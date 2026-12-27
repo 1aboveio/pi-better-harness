@@ -58,7 +58,7 @@ Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and a
 2. Pi stays on screen when your SSH key works without input. If OpenSSH asks you to verify a host key, enter a passphrase, password or MFA code, or touch a security key, Pi opens the private tmux terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
 3. Once Pi is idle, press **Left** in an empty editor, select the SSH row and press **Enter**. The live terminal opens read-only. Keystrokes never reach the remote shell in this view. Press **Esc** to return to Pi and keep the connection open. Press **x** twice on the navigator row to disconnect.
 
-Pi allows 30 seconds for login, including silent SSH key authentication. When OpenSSH prompts you to type a password, passphrase, verification code or host key confirmation, Pi waits for your input without a time limit. After you answer, Pi allows another 30 seconds for login. A security key notice alone does not pause the timer. The login timeout ends once you connect. OpenSSH and the server can still enforce their own limits.
+Pi allows 30 seconds for login, including silent SSH key authentication. When OpenSSH prompts you to type a password, passphrase, verification code or host key confirmation, Pi pauses the login timer. After you answer, Pi allows another 30 seconds for login. A security key notice alone does not pause the timer. The login timeout ends once you connect. OpenSSH and the server can still enforce their own limits.
 
 If a `ProxyCommand` reads directly from the terminal, Pi can detect the read but cannot tell when you finish typing. In that case the timer can stay paused until login completes or you cancel.
 
@@ -66,7 +66,9 @@ If login opened the private terminal for a password, passphrase, MFA or another 
 
 The agent can close a silent login it opened for a task once all related work finishes, including background jobs, watches and verification. If you only asked to connect, requested that the connection stay open or already had it open, the agent leaves it open until you ask to disconnect.
 
-The `disconnect` action keeps the login open while a background job or watch uses it, even between checks. You can still disconnect manually in Work Navigator. A running remote tmux job continues, but Pi needs a new login to resume monitoring it.
+**Session lifetime.** Each `ssh_session` and `ssh_menu_session` login has a 24-hour limit from the moment its local tmux server starts. The limit includes time spent signing in and also applies to managed logins opened by `remote_bash`. Commands, background work and terminal views do not reset the timer. The private tmux server closes the login when Pi dies or the limit expires, even if Pi is unresponsive. Direct SSH multiplexing and `/ssh-login` use their own lifetimes.
+
+The `disconnect` action keeps the login open while a background job or watch uses it, even between checks. The 24-hour limit still applies. You can also disconnect manually in Work Navigator. A running remote tmux job continues, but Pi needs a new login to resume monitoring it.
 
 For interactive input, explicitly request the `terminal` action with the session ID and confirm. Return with **F12** or **Ctrl+B**, then **D**.
 
