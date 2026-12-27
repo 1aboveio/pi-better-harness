@@ -29,7 +29,7 @@ PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
-         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES, "page-question"]
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES, "page-question", "page-followup"]
 
 
 def invoke(command, root, env):
@@ -231,7 +231,65 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     print(f"{case}: PASS ({root})", flush=True)
 
 
+def assert_followup_requests(root, expected, *, initial_count):
+    entries = trace(root)
+    assert not any(entry["kind"] in {"mcp", "capture"} for entry in entries)
+    assert not any(entry["resultCredential"] for entry in entries if entry["kind"] == "request")
+    requests = [entry for entry in entries if entry["kind"] == "followup-request"]
+    assert len(requests) == initial_count + len(expected), requests
+    assert all(not entry["summaries"] for entry in requests[:initial_count]), requests
+    for actual, (prompt, scopes) in zip(requests[initial_count:], expected, strict=True):
+        assert actual["prompt"] == prompt, actual
+        assert actual["entireRequestSummaryCount"] == int(bool(scopes)), actual
+        if not scopes:
+            assert actual["summaries"] == [], actual
+            continue
+        summary, = actual["summaries"]
+        summaries = json.loads(summary.split("\n", 1)[1])
+        assert [(part["tab"], part["selectedRows"], part["sample"]) for part in summaries] == scopes, summaries
+        assert all(set(part) == {"tab", "title", "selectedRows", "totalRows", "columns", "sample"} for part in summaries)
+    sessions = list((root / "agent/sessions").rglob("*.jsonl"))
+    assert sessions and all(b"Public result selection for this question." not in session.read_bytes() and not LINK.search(session.read_bytes()) for session in sessions)
+    user_messages = [entry["message"] for session in sessions for entry in map(json.loads, session.read_text().splitlines())
+                     if entry.get("message", {}).get("role") == "user"]
+    assert len(user_messages) == initial_count // 2 + len(expected), user_messages
+
+
+def run_followup(root, packaged, pi):
+    env, base = prepare(root, packaged, pi, "page-followup")
+    base += ["--model", "synthetic-ui/fixture"]
+    probe = HERE / "fixtures/result-tab.mjs"
+    ws = packaged / "node_modules/ws/wrapper.mjs"
+    with subprocess.Popen(["node", str(probe), str(ws)], cwd=root, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        def select_tab(data):
+            links = list(dict.fromkeys(LINK.findall(data)))
+            assert len(links) == 2
+            child.stdin.write(links[0].decode() + "\n")
+            child.stdin.flush()
+            assert select.select([child.stdout], [], [], 5)[0], "Timed out waiting for fixture selection"
+            assert child.stdout.readline().strip() == "COMMITTED", "Fixture selection failed"
+            return ""
+
+        question = "/ui-ask current What is in this selection?"
+        steps = [("Open local result R1", "/ui-gen Show another public table\r"), ("Open local result R2", select_tab),
+                 ("Result target R1.1", question + "\r"), ("FIXTURE_READY_3", "What is 2 + 2?\r"),
+                 ("FIXTURE_READY_4", "/fixture-revoke\r"), ("FIXTURE_REVOKED", question + "\r"),
+                 ("Choose an available result tab.", "\x15/fixture-exit\r")]
+        try:
+            terminal(base + ["/ui-gen Show the public readings"], root, env, steps, 140)
+        finally:
+            child.stdin.close()
+            child.wait(timeout=8)
+            (root / "tab.log").write_text(child.stderr.read())
+        assert child.returncode == 0, f"Fixture tab failed: {root / 'tab.log'}"
+    assert_followup_requests(root, [(question, [("R1.1", 1, [["South", "19"]])]), ("What is 2 + 2?", [])], initial_count=4)
+    print(f"page-followup: PASS ({root})", flush=True)
+
+
 def run(case, root, packaged, pi):
+    if case == "page-followup":
+        return run_followup(root, packaged, pi)
     if case in PAGE_CASES:
         return run_page(case, root, packaged, pi)
     if case == "page-question":

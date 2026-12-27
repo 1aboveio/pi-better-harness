@@ -4,6 +4,8 @@ const heading = document.querySelector("h1");
 const label = document.querySelector("#instance-label");
 const controls = document.querySelector("#controls");
 const filter = document.querySelector("#filter");
+const apply = document.querySelector("#apply");
+const clear = document.querySelector("#clear");
 const status = document.querySelector("#status");
 const results = document.querySelector("#results");
 const head = document.querySelector("thead");
@@ -17,6 +19,8 @@ function unavailable() {
   label.hidden = controls.hidden = results.hidden = true;
   label.textContent = filter.value = "";
   filter.oninput = null;
+  controls.onsubmit = null;
+  clear.onclick = null;
   delete status.dataset.selectionVersion;
   head.replaceChildren();
   body.replaceChildren();
@@ -43,11 +47,17 @@ async function openResult() {
   let sendingEpoch = 0;
   let committedFilter = "";
   let submitted;
+  let preview = null;
+  let committed = null;
   let queued;
   const actions = resultActions(path, headers, lifetime.signal, instance.label, rows, () => ({
     resultId, instanceId: instance.instanceId, viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion,
   }));
-  const updateActions = () => actions.available(!!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined);
+  const updateActions = () => {
+    const matches = preview === committed || (preview !== null && committed !== null &&
+      preview.length === committed.length && preview.every((row, i) => row === committed[i]));
+    actions.available(!!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined && matches);
+  };
   const deadlineTimer = setTimeout(unavailable, Math.max(0, deadline - performance.now()));
   let socket, retryTimer, connectTimer;
   release = () => {
@@ -132,6 +142,7 @@ async function openResult() {
       }
       committedFilter = text;
       submitted = undefined;
+      committed = rows;
     } catch {
       if (current()) unavailable();
     } finally {
@@ -145,8 +156,20 @@ async function openResult() {
 
   filter.oninput = () => {
     if (performance.now() >= deadline) return unavailable();
-    queued = { text: filter.value, rows: render() };
+    preview = render();
+    updateActions();
+  };
+  const commit = () => {
+    if (performance.now() >= deadline) return unavailable();
+    if (!connectionVersion) return;
+    queued = { text: filter.value, rows: preview };
     void send();
+  };
+  controls.onsubmit = event => { event.preventDefault(); commit(); };
+  clear.onclick = () => {
+    filter.value = "";
+    preview = render();
+    commit();
   };
 
   let retries = 0;
@@ -168,14 +191,17 @@ async function openResult() {
         submitted = queued = undefined;
         filter.value = committedFilter;
         retries = 0;
-        filter.disabled = false;
+        filter.disabled = apply.disabled = clear.disabled = false;
         controls.hidden = false;
+        committed = event.rows;
         actions.connected(event.question);
-        render();
+        preview = render();
         updateActions();
       } else if (event.connectionVersion !== connectionVersion) return unavailable();
       else if (event.kind === "action") return actions.receive(event);
       else if (event.kind !== "selection") return unavailable();
+      else if (event.selectionVersion <= Number(status.dataset.selectionVersion)) return;
+      version = Math.max(version, event.selectionVersion);
       status.dataset.selectionVersion = String(event.selectionVersion);
     };
     ws.onclose = ({ code }) => {
@@ -183,7 +209,8 @@ async function openResult() {
       clearTimeout(connectTimer);
       connectionVersion = 0;
       actions.disconnected();
-      filter.disabled = true;
+      queued = undefined;
+      filter.disabled = apply.disabled = clear.disabled = true;
       if (code === 4001 || retries === 3) return unavailable();
       retryTimer = setTimeout(connect, 200 * 2 ** retries++);
     };
