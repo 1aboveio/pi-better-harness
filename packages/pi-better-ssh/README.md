@@ -102,6 +102,14 @@ With `pi-better-background-tasks`, pass `{"ssh":{"session_id":"<connection-id>"}
 
 Closing the login leaves a started job on the remote host. To resume observation after a disconnect or Pi reload, open the same target and [rebind the original task](../pi-better-background-tasks/README.md#run-work-over-an-existing-login) using the new connection ID.
 
+## Test SSH login cleanup
+
+Run `npm run test:ssh-master` from the repository root after `npm ci`. Use a regular macOS or Linux account with OpenSSH (`ssh`, `ssh-keygen` and `/usr/sbin/sshd`), tmux, `ps` and `lsof`. The suite starts its own SSH server on `127.0.0.1` with temporary keys. It needs no remote account, secrets or `PI_LIVE_SSH_HOST`.
+
+The tests verify graceful shutdown on a responsive master, then suspend a detached master to check cleanup on owner death and an accelerated deadline. They check the original TCP connection, master process, control socket and private tmux session before fixture cleanup. A changed process start time or a replacement control socket must leave the original connection intact.
+
+For pull requests that change SSH, its shared test fixtures or CI inputs, the required `ci` check includes this suite on Ubuntu and macOS. Missing tools fail the check. You can also run the CI workflow manually.
+
 ## SSH Hosts
 
 Prefer a literal `Host` alias in `~/.ssh/config`; OpenSSH applies its configured hostname, user, port, key, jump host, and other policy. Wildcard entries are honored by OpenSSH but are not listed by `ssh_profile`.

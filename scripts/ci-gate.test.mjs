@@ -66,8 +66,10 @@ const green = {
   CHANGES_RESULT: "success",
   WORKSPACE_AREA: "true",
   SERVER_AREA: "true",
+  SSH_AREA: "true",
   WORKSPACE_RESULT: "success",
   SERVER_RESULT: "success",
+  SSH_RESULT: "success",
 };
 
 test("ci passes when every affected lane succeeded", () => {
@@ -101,6 +103,16 @@ test("ci fails when a lane failed or was cancelled", () => {
 
 test("ci fails when the selector job did not run", () => {
   assert.equal(exitCode(ciGate, { ...green, CHANGES_RESULT: "failure" }), 1);
+});
+
+test("ci requires the OpenSSH matrix unless the selector explicitly excluded it", () => {
+  for (const SSH_RESULT of ["skipped", "failure", "cancelled", ""]) {
+    assert.equal(exitCode(ciGate, { ...green, SSH_RESULT }), 1, SSH_RESULT);
+  }
+  for (const SSH_AREA of ["", "invalid"]) {
+    assert.equal(exitCode(ciGate, { ...green, SSH_AREA, SSH_RESULT: "skipped" }), 1);
+  }
+  assert.equal(exitCode(ciGate, { ...green, SSH_AREA: "false", SSH_RESULT: "skipped" }), 0);
 });
 
 test("the ci gate does not read the resource measurement", () => {

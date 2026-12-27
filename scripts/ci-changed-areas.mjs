@@ -21,7 +21,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
-export const AREA_NAMES = ["workspace", "sandbox", "windows", "server", "extensions", "resources"];
+export const AREA_NAMES = ["workspace", "sandbox", "windows", "server", "extensions", "resources", "ssh"];
 
 /** A change here can invalidate any lane's assumptions. */
 const SHARED = [
@@ -41,6 +41,14 @@ const SHARED = [
 /** Paths whose change exercises a lane. Glob `**` spans directories. */
 const AREA_PATTERNS = {
   workspace: ["packages/**", "scripts/**", "bin/**"],
+  ssh: [
+    "packages/pi-better-ssh/**",
+    "packages/ssh-core/**",
+    "packages/pi-better-harness/extensions/ssh/**",
+    "packages/pi-better-server/test/support/installed-embedded-ssh.mjs",
+    "packages/pi-better-server/test/support/installed-embedded-tui.mjs",
+    "scripts/sync-shared-ssh-core.mjs",
+  ],
   sandbox: [
     "packages/sandbox-core/**",
     "packages/task-sandbox/**",
