@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
-import { ACTION_TIMEOUT_MS, explanation, parseResultAction, returnText, updatePrompt, type RequestAddress, type ResultActionFrame, type ResultQuestion, type ResultRequest } from "./result-action.ts";
+import { ACTION_TIMEOUT_MS, MAX_UPDATE_ACTION_BYTES, explanation, parseResultAction, returnText, updatePrompt, type RequestAddress, type ResultActionFrame, type ResultQuestion, type ResultRequest } from "./result-action.ts";
 import type { DataBinding, DataReturn } from "./result-data.ts";
 import { limits } from "./jsx/limits.ts";
 import { publicationBytes, replacementBytes, RESULT_DATA_ROWS, RESULT_MEMORY_LIMIT, RESULT_PAYLOAD_LIMIT,
@@ -18,6 +18,7 @@ const MAX_TABS = 32;
 // One further Worker can stage a replacement without displacing the current view.
 const MAX_WORKER_TABS = 17;
 const MAX_SELECTION_BYTES = 16 * 1024;
+const MAX_ACTION_BYTES = 1024;
 const TAB_LEASE_MS = 15_000;
 const EVENT_PROTOCOL = "pi-result-v1";
 const TAB_RELEASED = 4000;
@@ -592,11 +593,14 @@ export class ResultServer {
 
   async #action(input: IncomingMessage, response: ServerResponse, resultId: string, instanceId: string, result: Publication, tab: Tab) {
     const length = Number(input.headers["content-length"]);
-    if (input.headers["content-type"] !== "application/json" || !(length > 0 && length <= 1024)) return reply(response, 400);
+    const view = this.#jsx(result, tab);
+    const limit = view && "code" in view && view.actions?.includes("update") ? MAX_UPDATE_ACTION_BYTES : MAX_ACTION_BYTES;
+    if (input.headers["content-type"] !== "application/json" || !(length > 0 && length <= limit)) return reply(response, 400);
     const chunks: Buffer[] = [];
     for await (const chunk of input) chunks.push(chunk);
     const action = parseResultAction(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-    if (!action || action.resultId !== resultId || action.instanceId !== instanceId) return reply(response, 400);
+    if (!action || action.resultId !== resultId || action.instanceId !== instanceId ||
+        (action.action !== "update" && length > MAX_ACTION_BYTES)) return reply(response, 400);
     if (response.destroyed || !this.#available(resultId, result) || result.tabs.get(instanceId) !== tab) return reply(response, 404);
     if (tab.socket?.readyState !== WebSocket.OPEN || !this.#versionsMatch(tab, action)) return reply(response, 409);
 

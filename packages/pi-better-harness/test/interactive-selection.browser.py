@@ -497,7 +497,8 @@ def run_result_question(root, standalone, pi, executable, browser_tmp, *, genera
             browser("wait", "--text", "Which year should Pi use?" if generated else "Which station should Pi use?")
             row = "1" if tab == "first" else "0"
             if generated:
-                browser("find", "role", "button", "click", "--name", "Select 2025 (19)" if tab == "first" else "Select 2024 (12)", "--exact")
+                name = "2025: 19 public night sessions" if tab == "first" else "2024: 12 public night sessions"
+                browser("find", "role", "button", "click", "--name", name, "--exact")
                 browser("wait", "--fn", "document.querySelector('#status').dataset.selectionVersion === '1'")
                 assert json.loads(browser("eval", "Array.from(document.querySelector('#answer-row').options, option => option.value)")) == ["", row]
             browser("select", "#answer-row", row)
@@ -516,13 +517,15 @@ def run_result_question(root, standalone, pi, executable, browser_tmp, *, genera
 
 def run_generated_update(root, standalone, pi, executable, browser_tmp):
     env, command = FIXTURE.prepare(root, standalone, pi, "page-generated")
+    long_instruction = "按年份比较" * 80
+    action_receipts = "performance.getEntriesByType('resource').filter(entry => new URL(entry.name).pathname.endsWith('/action'))"
     link = None
 
     def button(name):
         browser("find", "role", "button", "click", "--name", name, "--exact")
 
     def select_year(year, version):
-        button("Select 2024 (12)" if year == 2024 else "Select 2025 (19)")
+        button("2024: 12 public night sessions" if year == 2024 else "2025: 19 public night sessions")
         browser("wait", "--fn", f"document.querySelector('#status').dataset.selectionVersion === '{version}'")
 
     def start(data):
@@ -530,7 +533,7 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
         link = FIXTURE.LINK.search(data).group().decode()
         for tab in ("first", "second"):
             browser("tab", "new", "--label", tab, link)
-            browser("wait", "--text", "Initial readings")
+            browser("wait", "--text", "Observatory public night sessions")
         browser("tab", "first")
         browser("eval", "document.querySelector('button[data-pi-row]').click()")
         assert browser("get", "text", "#action-scope") == "R1.1 · 2 visible rows"
@@ -540,13 +543,35 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
         browser("wait", "--fn", "document.querySelector('#status').dataset.selectionVersion === '3'")
         assert len([entry for entry in FIXTURE.trace(root) if entry["kind"] == "request"]) == 2
         select_year(2025, 4)
-        return "/ui-ask R1.1 What stands out in this selection?\r"
+        return "/ui-ask current What stands out in this selection?\r"
 
     def from_browser(_data):
         button("Explain visible rows")
+        explanation = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "generated-explanation"), None), "directed explanation")
+        assert explanation["rows"] == [["2025", "19"]]
+        browser("tab", "second")
+        (root / f"release-{explanation['request']}").touch()
+        browser("tab", "first")
         browser("wait", "--text", "Selected year is 2025.")
-        browser("fill", "#update-instruction", "Compare by year")
+        browser("tab", "second")
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+        browser("tab", "first")
+        button("Explain visible rows")
+        cancelled = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "generated-explanation"
+                                       and e["request"] > explanation["request"]), None), "explanation to cancel")
+        browser("wait", "#cancel-reply:not([hidden])")
+        button("Cancel page reply")
+        browser("wait", "--text", "Page reply cancelled.")
+        browser("wait", "--fn", f"{action_receipts}.at(-1)?.responseStatus === 204")
+        (root / f"release-{cancelled['request']}").touch()
+        until(lambda: any(e["kind"] == "turn" and e["requests"] == cancelled["request"] for e in FIXTURE.trace(root)),
+              "cancelled explanation turn")
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+        browser("fill", "#update-instruction", long_instruction)
         button("Update view")
+        browser("wait", "--fn", f"{action_receipts}.length === 4")
+        status = browser("eval", f"{action_receipts}.at(-1).responseStatus")
+        assert status == "202", f"400-character update POST returned HTTP {status}, expected 202"
         admitted = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "generated-update"), None), "browser update admission")
         assert admitted["summary"]["sample"] == [["2025", "19"]], admitted
         number = len([e for e in FIXTURE.trace(root) if e["kind"] == "request"])
@@ -557,10 +582,10 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
         browser("wait", "--text", "Carried selection: 1")
         assert browser("get", "text", "h1") == "By year"
         browser("tab", "second")
-        assert browser("get", "text", "h1") == "Generated readings"
+        assert browser("get", "text", "h1") == "Observatory public night sessions"
         assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
         browser("tab", "new", "--label", "copy", link)
-        browser("wait", "--text", "Initial readings")
+        browser("wait", "--text", "Observatory public night sessions")
         assert browser("get", "text", "#action-scope") == "R1.3 · 2 visible rows"
         return "/ui-update R1.1 Change startup\r"
 
@@ -606,7 +631,7 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
     assert output.rfind(b"Result target R1.2") > output.rfind(b"Result target R1.1")
     entries = FIXTURE.trace(root)
     updates = [entry for entry in entries if entry["kind"] == "generated-update" and not entry["precedingTool"]]
-    assert [entry["instruction"] for entry in updates] == ["Compare by year", "Change startup", "Change compile", "Change with oversized JSX", "Change and clear"]
+    assert [entry["instruction"] for entry in updates] == [long_instruction, "Change startup", "Change compile", "Change with oversized JSX", "Change and clear"]
     assert all(entry["summary"]["tab"] == "R1.1" and entry["summary"]["sample"] == [["2025", "19"]] for entry in updates)
     oversized_index, = [i for i, e in enumerate(entries) if e["kind"] == "declaration" and len(e["input"].get("jsx", "").encode()) == 65_537]
     oversized = entries[oversized_index]

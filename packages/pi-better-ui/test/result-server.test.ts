@@ -8,7 +8,7 @@ import { WebSocket } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installResultFollowup } from "../src/result-followup.ts";
 import { installResultLinks } from "../src/result-link.ts";
-import type { ResultRequest } from "../src/result-action.ts";
+import { MAX_UPDATE_ACTION_BYTES, type ResultRequest } from "../src/result-action.ts";
 import type { DataRequest, ResultData } from "../src/result-data.ts";
 import type { ReplacementFrame } from "../src/result-replacement.ts";
 import { RESULT_TTL_MS, ResultServer, type ResultTarget } from "../src/result-server.ts";
@@ -76,6 +76,52 @@ function actionRequest(link: string, tab: Instance, target: ResultTarget, reques
   return resultRequest(link, { route: `/result/${tab.resultId}/instances/${tab.instanceId}/action`, headers: { Authorization: `Bearer ${token}` },
     body: JSON.stringify({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion, component: "table", requestId, action: "explain", ...extra }) });
 }
+
+test("update POST bounds account for UTF-8 and JSON escapes without enlarging other actions", async t => {
+  const admitted: ResultRequest[] = [];
+  const server = new ResultServer(undefined, { onExplain: work => { admitted.push(work); return true; } });
+  t.after(() => server.close());
+  const { reference } = await server.publish(body, () => true, undefined, undefined, undefined,
+    { code: "fixture", reset: false, actions: ["update", "explain"] });
+  const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  const { instance: tab } = await open(link);
+  const connected = connect(t, link, tab);
+  await connected.ready;
+  const { resultId, instanceId, viewVersion, selectionVersion, connectionVersion } = connected.events[0];
+  const address = { resultId, instanceId, viewVersion, selectionVersion, connectionVersion, component: "table" };
+  const post = (raw: string, token = tab.token) => resultRequest(link, {
+    route: `/result/${resultId}/instances/${instanceId}/action`, headers: { Authorization: `Bearer ${token}` }, body: raw,
+  });
+  const action = (requestId: number, instruction: string) => ({ ...address, requestId, action: "update", instruction });
+  const controls = ["界".repeat(512), '"\\'.repeat(256), "\ud800".repeat(512)];
+  for (const [index, instruction] of controls.entries()) {
+    const requestId = Number.MAX_SAFE_INTEGER - controls.length + index;
+    const raw = JSON.stringify(action(requestId, instruction));
+    assert.ok(Buffer.byteLength(raw) > 1024 && Buffer.byteLength(raw) <= MAX_UPDATE_ACTION_BYTES);
+    assert.equal((await post(raw, "invalid")).status, 404);
+    assert.equal((await post(raw)).status, 202);
+    assert.equal(admitted.length, index + 1);
+    const work = admitted[index];
+    assert.equal(work.mode, "update");
+    assert.equal(JSON.parse(work.prompt.split("\n").at(-1)!).instruction, instruction);
+    assert.equal(work.current(), true);
+    assert.equal((await post(JSON.stringify({ ...address, requestId, action: "cancel" }))).status, 204);
+    assert.equal(work.current(), false);
+    work.finish({ kind: "failed" });
+  }
+  const next = action(Number.MAX_SAFE_INTEGER, "界".repeat(512));
+  const malformed = [
+    JSON.stringify({ ...next, instruction: next.instruction + "界" }),
+    JSON.stringify({ ...next, instruction: next.instruction.slice(1) + "\n" }),
+    JSON.stringify({ ...next, extra: "unexpected" }),
+    JSON.stringify(next).slice(0, -1),
+    JSON.stringify(next).padEnd(MAX_UPDATE_ACTION_BYTES + 1),
+    JSON.stringify({ ...address, requestId: next.requestId, action: "explain" }).padEnd(1025),
+  ];
+  for (const raw of malformed) assert.equal((await post(raw)).status, 400);
+  assert.equal(admitted.length, controls.length);
+  assert.deepEqual(connected.events.map(frame => frame.kind), ["ready"]);
+});
 
 const snapshot = { type: "linked-issues", source: "issues", version: "v1", readAt: "2026-01-01T00:00:00Z", completeness: "complete",
   units: { estimateHours: "h" }, issues: [], statuses: [], blocks: [] } satisfies ResultData;
