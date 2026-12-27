@@ -15,10 +15,24 @@
     "skills": ["./skills"],
     "prompts": ["./prompts"]
   },
-  "files": ["src", "skills", "prompts", "README.md", "PROTOCOL.md"],
+  "files": ["src", "runtime", "skills", "prompts", "README.md", "PROTOCOL.md", "JSX-RUNTIME.md"],
   "scripts": {
+    "build:runtime": "node scripts/build-runtime.mjs",
+    "prepack": "npm run build:runtime",
     "test": "node --import tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "acorn": "8.16.0",
+    "sucrase": "3.35.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.1",
+    "quickjs-wasi": "3.6.2",
+    "react": "19.3.1",
+    "react-reconciler": "0.34.0",
+    "scheduler": "0.28.0",
+    "playwright-core": "1.59.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.0.0",
