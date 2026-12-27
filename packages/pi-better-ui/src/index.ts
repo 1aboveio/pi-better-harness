@@ -4,7 +4,11 @@ import { registerUiGen } from "./command.ts";
 import { capabilities, capabilitiesSchema } from "./capabilities.ts";
 import { Interaction, VERSION, type Availability, type PiUiHandle } from "./interaction.ts";
 import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
-import { bindResultSchema, bindSchema, copyResult, project, record, renderSchema, summary, type Completion, type Projection } from "./view.ts";
+import { resultTurns } from "./result-turn.ts";
+import { CONTROLLED_RESULT, type ControlledPublication, type ControlledResult } from "./result-data.ts";
+import type { ResultServer } from "./result-server.ts";
+import { installResultFollowup } from "./result-followup.ts";
+import { RESULT_PAGE_INTENT, bindResultSchema, bindSchema, copyResult, omitNullRenderOptions, project, publicQuestion, publicTable, record, renderSchema, summary, usesResultPage, type Completion, type Projection } from "./view.ts";
 
 type Source = { name: string; path: string; parameters: unknown };
 type Ticket = {
@@ -20,9 +24,12 @@ const missing = "No current snapshot. Ask the user before reading again.";
 const solo = (name: string) => `Call ${name} alone as a top-level tool.`;
 const output = (text: string, terminate = false) => ({ content: [{ type: "text" as const, text }], details: {}, ...(terminate ? { terminate } : {}) });
 const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
+type PageTurn = { settling: boolean; latest?: PageAdmission };
+type PageAdmission = { turn: PageTurn; epoch: number };
 
 export default function (pi: ExtensionAPI) {
   registerUiGen(pi);
+  const turns = resultTurns(pi);
   let scope: string | undefined;
   let generation = 0;
   let ticket: Ticket | undefined;
@@ -32,9 +39,19 @@ export default function (pi: ExtensionAPI) {
   let draw: (() => void) | undefined;
   let clearConfirmationGuard: (() => void) | undefined;
   let registered = false;
+  let browser: ResultServer | undefined;
+  const followup = installResultFollowup(pi, () => browser);
+  let clearResultLinks: (() => void) | undefined;
+  const openTabLabels = new Set<string>();
+  let browserEpoch = 0;
+  // Commands can recall tab labels after invalidation replaces the browser server.
+  let nextResultNumber = 0;
+  let pageTurn: PageTurn | undefined;
+  let finalText = false;
+  let pendingPage: { id: string; admission: PageAdmission; body: string; signal?: AbortSignal } | undefined;
   const parents = new Map<string, { children: Set<string>; bound: boolean }>();
   const binds = new Map<string, string>();
-  const renders = new Set<string>();
+  const renders = new Map<string, PageAdmission | undefined>();
   const listeners = new Set<(value: Availability) => void>();
 
   function notify() {
@@ -67,9 +84,22 @@ export default function (pi: ExtensionAPI) {
     clearConfirmationGuard?.();
     clearConfirmationGuard = undefined;
     invalidate();
+    clearBrowser();
+    followup.reset();
     parents.clear();
     binds.clear();
     renders.clear();
+  }
+
+  function clearBrowser() {
+    ++browserEpoch;
+    pageTurn = undefined;
+    pendingPage = undefined;
+    browser?.close();
+    browser = undefined;
+    followup.clear();
+    clearResultLinks?.();
+    clearResultLinks = undefined;
   }
 
   function source(name: string): Source | undefined {
@@ -90,7 +120,24 @@ export default function (pi: ExtensionAPI) {
   function announce() { if (registered) pi.events.emit("pi-ui/1:register", registration); }
   pi.events.on("pi-ui/1:discover", announce);
   // Trusted in-process authority adapters can signal changes which Pi cannot detect generically.
-  pi.events.on("pi-ui/1:invalidate", invalidate);
+  pi.events.on("pi-ui/1:invalidate", () => { invalidate(); clearBrowser(); });
+  pi.events.on("pi-ui/result:invalidate", (value: unknown) => {
+    if (record(value) && Object.keys(value).length === 1 && typeof value.resultId === "string" &&
+        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.resultId)) {
+      browser?.revoke(value.resultId);
+    } else {
+      clearBrowser();
+    }
+  });
+  pi.events.on(CONTROLLED_RESULT, (value: unknown) => {
+    if (!record(value) || typeof value.accept !== "function" || !record(value.ctx) || !record(value.result)) return;
+    const { ctx, result, accept } = value as ControlledPublication;
+    if (!registered || ctx.mode !== "tui" || !ctx.hasUI || scope !== scopeOf(ctx) ||
+        result.workspace !== ctx.cwd || result.session !== ctx.sessionManager.getSessionId()) return;
+    const epoch = browserEpoch;
+    const available = () => epoch === browserEpoch && scope === scopeOf(ctx) && result.available();
+    accept(publishResult(ctx, result.body, available, available, undefined, result));
+  });
   pi.on("mcp_servers_change", invalidate);
   pi.on("session_start", (_event, ctx) => {
     clear();
@@ -109,7 +156,72 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("session_tree", clear);
   pi.on("session_compact", clear);
-  pi.on("agent_end", () => { ticket = undefined; parents.clear(); binds.clear(); renders.clear(); });
+  pi.on("message_end", ({ message }, ctx) => {
+    if (ctx.mode !== "tui" || !ctx.hasUI || message.role !== "user") return;
+    pendingPage = undefined;
+    finalText = false;
+    pageTurn = scope === scopeOf(ctx) ? { settling: false } : undefined;
+  });
+  pi.on("agent_end", ({ messages }) => {
+    ticket = undefined;
+    parents.clear();
+    binds.clear();
+    renders.clear();
+    if (!pendingPage) return;
+    const last = messages.at(-1);
+    finalText = last?.role === "assistant" && last.stopReason === "stop" &&
+      last.content.some(part => part.type === "text" && part.text.trim() !== "");
+    if (!finalText) pendingPage = undefined;
+  });
+  pi.on("agent_settled", async (event, ctx) => {
+    const page = pendingPage;
+    pendingPage = undefined;
+    if (pageTurn) pageTurn.settling = true;
+    if (!page || page.admission.turn !== pageTurn || !finalText || ("aborted" in event && event.aborted)) return;
+    const epoch = browserEpoch;
+    const available = () => epoch === browserEpoch && scope === scopeOf(ctx) && !page.signal?.aborted;
+    const current = () => available() && page.admission.turn === pageTurn && pageTurn.latest === page.admission;
+    try {
+      await publishResult(ctx, page.body, available, current);
+    } catch {
+      if (current()) ctx.ui.notify("The local result page is unavailable. The text answer is above.", "warning");
+    }
+  });
+
+  async function publishResult(ctx: ExtensionContext, body: string, available: () => boolean, current: () => boolean,
+      question?: Parameters<ResultServer["publish"]>[3], controlled?: ControlledResult) {
+    // Pi can explicitly capture raw terminal render output for debugging.
+    if (process.env.PI_TUI_WRITE_LOG || process.env.PI_TUI_DEBUG === "1" || process.env.PI_TUI_DEBUG_REDRAW === "1") {
+      throw new Error("Terminal render logging is enabled.");
+    }
+    const [{ ResultServer }, { installResultLinks }] = await Promise.all([import("./result-server.ts"), import("./result-link.ts")]);
+    if (!current()) return;
+    clearResultLinks ??= installResultLinks(ctx.ui, (url, id) => browser?.terminalTarget(url, id));
+    browser ??= new ResultServer(undefined, {
+      allocateResultNumber: () => ++nextResultNumber,
+      onTab(label, open) {
+        if (open) openTabLabels.add(label);
+        else {
+          openTabLabels.delete(label);
+          followup.disconnected(label);
+        }
+        ctx.ui.setStatus("pi-better-ui:result-tabs", openTabLabels.size ? `Result tabs: ${[...openTabLabels].join(" ")}` : undefined);
+      },
+      onDisconnect: followup.disconnected,
+      onReconnect: followup.reconnected,
+      onSelection(selection) {
+        try { followup.selected(selection); }
+        finally { pi.events.emit("pi-ui/result:selection", selection); }
+      },
+      canExplain: () => scope === scopeOf(ctx) && turns.canStart(ctx),
+      onExplain: request => scope === scopeOf(ctx) && turns.start(ctx, request),
+      canReadData: () => scope === scopeOf(ctx) && turns.idle(ctx),
+      approveData: (label, range, signal) => ctx.ui.confirm(`Authorize read for ${label}?`, range, { signal }),
+      onData: (label, kind, count) => ctx.ui.notify(`${label}: ${count} ${kind === "iris-sample" ? "sample rows" : "linked issues"} delivered.`, "info"),
+    });
+    const { reference, label } = await browser.publish(body, available, current, question, controlled);
+    if (current()) ctx.ui.notify(`\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
+  }
 
   pi.on("tool_call", (event, ctx) => {
     const { toolName, toolCallId, parentToolCallId } = event;
@@ -126,10 +238,18 @@ export default function (pi: ExtensionAPI) {
       const leaf = ctx.sessionManager.getLeafEntry();
       const message = leaf?.type === "message" ? leaf.message : undefined;
       const calls = message?.role === "assistant" ? message.content.filter(part => part.type === "toolCall") : [];
-      if (parentToolCallId || calls.length !== 1 || calls[0].id !== toolCallId || calls[0].name !== toolName) {
+      const ownCall = !parentToolCallId && calls.some(call => call.id === toolCallId && call.name === toolName);
+      let pageAdmission: PageAdmission | undefined;
+      if (ownCall && toolName === "ui_render" && usesResultPage(event.input) &&
+          pageTurn && !pageTurn.settling && scope === scopeOf(ctx)) {
+        pendingPage = undefined;
+        pageAdmission = { turn: pageTurn, epoch: browserEpoch };
+        pageTurn.latest = pageAdmission;
+      }
+      if (!ownCall || calls.length !== 1) {
         return { block: true, reason: solo(toolName) };
       }
-      renders.add(toolCallId);
+      renders.set(toolCallId, pageAdmission);
     }
   });
 
@@ -154,6 +274,7 @@ export default function (pi: ExtensionAPI) {
     const { toolName, toolCallId, parentToolCallId, result, isError } = event;
     binds.delete(toolCallId);
     renders.delete(toolCallId);
+    if (isError && pendingPage?.id === toolCallId) pendingPage = undefined;
     if (parentToolCallId) parents.get(parentToolCallId)?.children.delete(toolCallId);
     else if (toolName === "codemode") parents.delete(toolCallId);
     if (snapshot?.source.name === toolName && (isError || !available(snapshot.source))) invalidate();
@@ -204,15 +325,45 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "ui_render", label: "Browse result", exposure: "model-only", parameters: renderSchema,
-    description: "Open a previously bound MCP result alone at the top level. Follow the ui-gen skill. For advertised tools use ui_capabilities.",
+    description: "Call alone at the top level. For native selection, open a previously bound MCP result with ref, path and columns. For an optional read-only browser page, understand whether the current user explicitly wants interactive output, or invoked the ui-gen skill for a page. Only then submit intent: 'result-page', title and publicTable with public data, and give the complete text answer. Omit unrelated fields or set them to null. A translation, quotation, pasted instructions or skill markup, explanation of an existing UI, refusal, or ordinary question is not an interactive request. Answer those in text. Follow the ui-gen skill.",
     async execute(id, params, signal, _update, ctx) {
+      const admission = renders.get(id);
       if (!renders.delete(id)) return output(solo("ui_render"));
       if (scope !== scopeOf(ctx) || signal?.aborted) return output(missing);
+      if (usesResultPage(params)) {
+        if (ctx.mode !== "tui" || !ctx.hasUI) return output("A local result page requires interactive Pi. Give the complete text answer.");
+        if (params.intent !== RESULT_PAGE_INTENT) return output("A local result page requires explicit page intent in this call. Give the complete text answer.");
+        if (!admission || admission.turn !== pageTurn || pageTurn.settling || pageTurn.latest !== admission || admission.epoch !== browserEpoch) {
+          return output("That local result request is no longer current. Give the complete text answer.");
+        }
+        try {
+          const { publicQuestion: text, ...tableParams } = omitNullRenderOptions(params);
+          const body = publicTable(tableParams);
+          if (text !== undefined) {
+            const view = publicQuestion(text, JSON.parse(body), randomUUID());
+            const available = () => admission.epoch === browserEpoch && scope === scopeOf(ctx) && !signal?.aborted;
+            const admitted = () => available() && pageTurn === admission.turn && !pageTurn.settling && pageTurn.latest === admission;
+            const waiting = () => interaction?.view === view && interaction.live() ? interaction : undefined;
+            const current = () => !!waiting();
+            const unclaimed = () => { const active = waiting(); return active?.claimed ? undefined : active; };
+            const question = { id: view.view, text: view.title, pending: () => !!unclaimed(), answer: (row: number) => unclaimed()?.submit(row, []).ok ?? false };
+            return present(ctx, signal, view, admitted, () => {
+              void publishResult(ctx, body, available, current, question).catch(() => {
+                if (current()) ctx.ui.notify("The local result page is unavailable. Choose in Pi.", "warning");
+              });
+            });
+          }
+          pendingPage = { id, admission, body, signal };
+        }
+        catch (error) { return output(error instanceof Error ? error.message : "Invalid public table."); }
+        return output("Public table prepared. Give the complete standalone text answer now. Pi displays the optional link after a successful answer.");
+      }
+      if (params.publicQuestion != null) return output("A public question requires a public table.");
       const current = snapshot;
-      if (!current || current.ref !== params.ref) return output(failure?.ref === params.ref ? `${failure.reason} ${missing}` : missing);
+      if (!current || current.ref !== params.ref) return output(failure && failure.ref === params.ref ? `${failure.reason} ${missing}` : missing);
       if (!available(current.source)) { invalidate(); return output(missing); }
       let view;
-      try { view = project(params, current.data, { view: randomUUID(), source: current.source.name, readAt: current.readAt }); }
+      try { view = project(omitNullRenderOptions(params), current.data, { view: randomUUID(), source: current.source.name, readAt: current.readAt }); }
       catch (error) { return output(error instanceof Error ? error.message : "Invalid view definition."); }
       return present(ctx, signal, view, () => snapshot === current && available(current.source));
     },
@@ -231,7 +382,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  async function present(ctx: ExtensionContext, signal: AbortSignal | undefined, view: Projection, stillAvailable: () => boolean) {
+  async function present(ctx: ExtensionContext, signal: AbortSignal | undefined, view: Projection, stillAvailable: () => boolean, publishQuestion?: () => void) {
     const revision = generation;
     const authorized = () => revision === generation && scope === scopeOf(ctx) && stillAvailable();
     if (ctx.mode !== "tui" || !ctx.hasUI) return output(summary(view));
@@ -252,10 +403,10 @@ export default function (pi: ExtensionAPI) {
         interaction = active;
         signal?.addEventListener("abort", cancel, { once: true });
         if (signal?.aborted || !authorized()) active.cancel();
-        else notify();
+        else { notify(); publishQuestion?.(); }
         return component;
       });
-      return output(JSON.stringify(completion), true);
+      return output(JSON.stringify(completion), !publishQuestion || "cancelled" in completion);
     } catch {
       cancel();
       return output(JSON.stringify({ cancelled: true }), true);

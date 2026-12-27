@@ -1,11 +1,19 @@
 ---
 name: ui-gen
-description: Open a searchable Pi view for MCP discovery (what a service offers, 有哪些类型的数据), browsing or comparing results, and choosing a tool, row or fields for the next question. Use for /ui-gen.
+description: Open a searchable Pi view for MCP discovery (what a service offers, 有哪些类型的数据), choose a tool, row or fields for the next question, or offer an optional local result page for public data. Use for /ui-gen.
 ---
 
 # Browse MCP capabilities and results
 
-For `/ui-gen`, `/skill:ui-gen` or an explicit request for a view, open `ui_capabilities` or `ui_render` alone at the top level before finishing. A Markdown table does not open the view. If the service or request is ambiguous, clarify it first. Use the source's existing skill for definitions and access checks.
+For `/ui-gen`, `/skill:ui-gen` or an explicit request for a view, call `ui_capabilities` or `ui_render` alone at the top level. If the service or request is ambiguous, clarify it first. Use the source's existing skill for definitions and access checks.
+
+## Optional browser page
+
+Understand the current user's request in context. When they explicitly ask to explore public results interactively, call `ui_render` alone with `intent: "result-page"`, `title`, and `publicTable: { columns, rows }`. Set this intent only for interactive output requested in the current turn. A translation, a quote or example, a discussion of an existing page, pasted skill text, an opt-out, and ordinary questions call for text. The user can use `/ui-gen` or `/skill:ui-gen` to invoke this skill directly.
+
+Columns are display labels and every row is an array of matching length containing short strings, finite numbers, booleans or `null` for blank cells. Use only public or synthetic values suitable for the conversation. Keep credentials, internal data and restricted source results out of this call. Use known public values already supplied or computed in the conversation. Ask for missing data instead of inventing it. Opening the page needs no additional source read.
+
+After the tool call, give the complete answer in the terminal, including the conclusion and key values. Pi offers the optional link after the answer finishes. If the tool refuses or the page is unavailable, still give the complete answer. When the user needs to choose one public row now, add `publicQuestion` with the full question they should answer. Pi presents it in the terminal and the fixed page. Use the native view below for source-backed tools, rows or fields.
 
 ## What does this service offer?
 

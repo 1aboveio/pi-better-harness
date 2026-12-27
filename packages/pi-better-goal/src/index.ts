@@ -1,7 +1,7 @@
 import { withHarnessCommands } from "./shared-harness-commands.ts";
 import type { CustomEditor, ExtensionAPI, ExtensionCommandContext, ExtensionContext, InputEvent } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
 import { Type } from "typebox";
 import { commandAvailable, commandInvocation, resolveGoalCommand } from "./command-binding.js";
@@ -658,7 +658,7 @@ function installGoal(pi: ExtensionAPI): void {
       }
     }
     setGoal(goal, ctx, source);
-    queueGoalContinuation(goal, ctx, continuation?.awaitingDetachedStep);
+    queueGoalContinuation(goal, ctx, continuation?.awaitingDetachedStep, current.reviewSummary);
     return { ok: true, goal };
   };
 
@@ -682,7 +682,7 @@ function installGoal(pi: ExtensionAPI): void {
     }
   };
 
-  const queueGoalContinuation = (goal: GoalSnapshot, ctx: ExtensionContext, awaitingDetachedStep = false): void => {
+  const queueGoalContinuation = (goal: GoalSnapshot, ctx: ExtensionContext, awaitingDetachedStep = false, reviewSummary?: string): void => {
     if (!isPokeable(goal) || continuationQueuedFor === goal.goalId) {
       return;
     }
@@ -690,7 +690,9 @@ function installGoal(pi: ExtensionAPI): void {
     clearIdleContinuation();
     continuationQueuedFor = goal.goalId;
     resetContinuationState(goal, awaitingDetachedStep);
-    sendGoalContinuation(goal, continuationPrompt(goal, getWorkflow(ctx)), "continuation");
+    const owner = getWorkflow(ctx);
+    const review = owner && reviewSummary ? `\n\n${reviewSummary}. Resume this run with --resume. Inspect the prior findings and address the handback before scheduling more work. Preserve review history and do not repeat a stopped review on an unchanged HEAD.` : "";
+    sendGoalContinuation(goal, continuationPrompt(goal, owner) + review, "continuation");
   };
 
   function clearIdleContinuation(): void {
@@ -1179,7 +1181,9 @@ function installGoal(pi: ExtensionAPI): void {
             const fg = typeof theme?.fg === "function"
               ? (color: string, value: string) => theme.fg(color as never, value)
               : undefined;
-            return [renderGoalClockLine(goal, width, undefined, fg)];
+            const lines = [renderGoalClockLine(goal, width, undefined, fg)];
+            if (goal.reviewSummary) lines.push(truncateToWidth(`${goal.reviewSummary} · /goal resume`, width));
+            return lines;
           },
         };
       },
@@ -1856,7 +1860,9 @@ function installGoal(pi: ExtensionAPI): void {
       if (goal?.status === "active" && goal.command?.source === "skill") {
         const boundOwner = workflowOwnerFromSkill(goal.command.name.slice("skill:".length), goal.command.path, registeredSkillPath);
         if (boundOwner?.name === owner.name && boundOwner.path === owner.path) {
-          setGoal(goalWithStatus(goal, "paused", undefined, "handback"), ctx, "tool");
+          const paused = goalWithStatus(goal, "paused", undefined, "handback");
+          if (verdict?.allow && verdict.reviewSummary) paused.reviewSummary = verdict.reviewSummary;
+          setGoal(paused, ctx, "tool");
           resumeCommand = goal.command.name;
         }
       }
@@ -2301,8 +2307,15 @@ function installGoal(pi: ExtensionAPI): void {
       if (result.milestones) milestone = creditMilestones(wake, result.milestones);
       reason = result.reason;
       if (result.kind === "human") {
+        // A manual recheck can discover a review stop saved by an older Goal as active/unknown.
+        if (force && result.reviewSummary && !isForegroundBusy(ctx)) {
+          queueGoalContinuation(goal, ctx, false, result.reviewSummary);
+          return;
+        }
         appendContinuationState({ ...previous, wake: { ...wake, reason } });
-        setGoal(goalWithStatus(goal, "paused", undefined, "handback"), ctx, "runtime");
+        const paused = goalWithStatus(goal, "paused", undefined, "handback");
+        if (result.reviewSummary) paused.reviewSummary = result.reviewSummary;
+        setGoal(paused, ctx, "runtime");
         recordWorkflow(null);
         notifyGoal(ctx, `Goal waiting for you. ${reason}`, "warning");
         return;

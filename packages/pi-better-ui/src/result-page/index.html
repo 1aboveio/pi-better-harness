@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Pi result</title>
+  <link rel="stylesheet" href="/result.css">
+  <script src="/result.js" type="module"></script>
+</head>
+<body>
+  <main>
+    <h1>Local Pi result</h1>
+    <p id="instance-label" hidden></p>
+    <form id="controls" hidden>
+      <label for="filter">Filter results</label>
+      <input id="filter" type="search" autocomplete="off" spellcheck="false">
+      <button id="apply" type="submit">Apply filter</button>
+      <button id="clear" type="button">Clear filter</button>
+    </form>
+    <p id="status" role="status">Loading result…</p>
+    <div id="results" hidden role="region" aria-label="Results" tabindex="0">
+      <table><thead></thead><tbody></tbody></table>
+    </div>
+    <section id="actions" aria-label="Pi actions" hidden>
+      <form id="question" hidden>
+        <label id="question-text" for="answer-row"></label>
+        <select id="answer-row" required></select>
+        <button type="submit">Submit answer</button>
+      </form>
+      <p id="explain-question">What do the visible rows show?</p>
+      <p id="action-scope"></p>
+      <button id="explain" type="button" aria-describedby="explain-question action-scope">Explain visible rows</button>
+      <button id="cancel-reply" type="button" hidden>Cancel page reply</button>
+      <p id="action-status" role="status"></p>
+      <p id="explanation" aria-live="polite" hidden></p>
+    </section>
+    <section id="bound-data" aria-labelledby="data-title" hidden>
+      <h2 id="data-title"></h2>
+      <p id="data-scope"></p>
+      <button id="read-data" type="button" aria-describedby="data-scope" disabled></button>
+      <p id="data-status" role="status"></p>
+      <div id="data-content" hidden>
+        <label for="data-filter">Filter data</label>
+        <input id="data-filter" type="search" autocomplete="off" spellcheck="false">
+        <p id="data-version"></p>
+        <div id="data-scroll" role="region" aria-label="Bound data" tabindex="0">
+          <table><thead></thead><tbody></tbody></table>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

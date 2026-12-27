@@ -272,6 +272,20 @@ test("a Ready Goal rejects an oversized edit before saving and starts at the exa
   assert.equal(h.messages.length, 1);
 });
 
+test("the Goal bar restores a review stop and clears it on resume", async t => {
+  const h = await fixture(t, { tui: true });
+  await h.update({ goal: accepted });
+  const paused = goalWithStatus(h.goal()!, "paused", undefined, "handback");
+  paused.reviewSummary = "Review stopped on #1373 · 5 dependent tasks blocked";
+  h.entries.push({ type: "custom", customType: EXTENSION_NAME, data: goalSetEntry(paused, "runtime") });
+  await h.emit("session_tree");
+  assert.match(h.render().join("\n"), /Paused.*Resume[\s\S]*#1373.*5 dependent tasks/);
+  h.setIdle(true);
+  await h.command("resume");
+  assert.match(h.render().join("\n"), /Active/);
+  assert.doesNotMatch(h.render().join("\n"), /#1373/);
+});
+
 test("the Goal bar keeps decisions with the selected task through start, pause, reload and completion", async t => {
   const h = await fixture(t, { tui: true, autoStart: false });
   const notices: string[] = [];
