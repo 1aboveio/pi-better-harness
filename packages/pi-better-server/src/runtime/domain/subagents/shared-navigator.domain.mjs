@@ -813,6 +813,8 @@ function highlightPointerTarget(theme, line, width) {
     return colors?.inverse?.(padded) ?? themeFgFromTheme(theme)("accent", padded);
 }
 const VIEW_TARGET = "navigator-layout";
+const VIEW_ICON = "≡ ";
+const SWITCH_GAP = "  ";
 const STYLE_TARGET = "navigator-tool-style";
 const AUTOPILOT_TARGET = "navigator-autopilot";
 function switchNavigatorView() {
@@ -827,7 +829,8 @@ function switchNavigatorView() {
 function viewSwitch(width, theme, hovered = false) {
     const tree = getNavigatorView() === "tree";
     const fg = themeFgFromTheme(theme);
-    const label = (width >= 9 ? fg("dim", "View ") : "") + fg("accent", tree ? "Tree" : "Flat");
+    const prefix = width >= 11 ? VIEW_ICON + "View " : width >= 6 ? VIEW_ICON : "";
+    const label = fg("dim", prefix) + fg("accent", tree ? "Tree" : "Flat");
     const size = piVisibleWidth(label);
     const text = hovered ? highlightPointerTarget(theme, label, size) : label;
     return { start: width - size, text };
@@ -1466,14 +1469,14 @@ function editorSwitches(tui = {}) {
         paintedWidth = width;
         targets.clear();
         const strokes = /─+$/u.exec(stripVTControlCharacters(top))?.[0].length ?? 0;
-        const room = strokes - 5;
+        const room = strokes - 4;
         const fg = themeFgFromTheme(theme);
-        const items = [{ id: VIEW_TARGET, name: "View ", value: tree ? "Tree" : "Flat" }];
+        const items = [{ id: VIEW_TARGET, icon: VIEW_ICON, name: "View ", value: tree ? "Tree" : "Flat" }];
         if (style)
-            items.push({ id: STYLE_TARGET, name: "Tools ", value: (compact ? "Compact" : "Full").padEnd(7) });
+            items.push({ id: STYLE_TARGET, icon: "⚒ ", name: "Tools ", value: (compact ? "Compact" : "Full").padEnd(7) });
         if (pilot)
-            items.push({ id: AUTOPILOT_TARGET, name: "Autopilot ", value: (on ? "● On" : "○ Off").padEnd(5) });
-        const size = () => items.reduce((n, item) => n + item.name.length + piVisibleWidth(item.value) + 3, -3);
+            items.push({ id: AUTOPILOT_TARGET, icon: "✈ ", name: "Autopilot ", value: (on ? "● On" : "○ Off").padEnd(5) });
+        const size = () => items.reduce((n, item) => n + piVisibleWidth(item.icon + item.name + item.value) + SWITCH_GAP.length, -SWITCH_GAP.length);
         if (size() > room)
             for (const item of items)
                 if (item.id !== AUTOPILOT_TARGET)
@@ -1486,14 +1489,14 @@ function editorSwitches(tui = {}) {
         }
         const start = width - size() - 2;
         let x = start;
-        const labels = items.map(({ id, name, value }) => {
-            const text = (name && fg("dim", name)) + fg(id === AUTOPILOT_TARGET && !on ? "dim" : "accent", value);
+        const labels = items.map(({ id, icon, name, value }) => {
+            const text = fg("dim", icon + name) + fg(id === AUTOPILOT_TARGET && !on ? "dim" : "accent", value);
             const length = piVisibleWidth(text);
             targets.set(id, { start: x, end: x + length });
-            x += length + 3;
+            x += length + SWITCH_GAP.length;
             return pointer.hovered === id ? highlightPointerTarget(theme, text, length) : text;
         });
-        const line = piTruncateToWidth(top, start - 1, "") + " " + labels.join(fg("dim", " · ")) + " " + sliceByColumn(top, width - 1, 1);
+        const line = piTruncateToWidth(top, start - 1, "") + " " + labels.join(SWITCH_GAP) + " " + sliceByColumn(top, width - 1, 1);
         last = { top, line, theme, colors, hover: pointer.hovered, style, pilot, tree, compact, on };
         return line;
     }

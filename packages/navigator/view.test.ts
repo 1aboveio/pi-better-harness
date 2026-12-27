@@ -54,11 +54,11 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     const input = editor({requestRender(){},terminal:{write:(data:string)=>writes.push(data)}},theme,{});
     const border = (width=100): string => input.render(width)[0];
     assert.doesNotMatch(render(100).join('\n'), /View Flat/, "layout control does not take a task row");
-    const move = {type:'move', button:'none', x:border().indexOf("View Flat"), y:0, width:100};
+    const move = {type:'move', button:'none', x:border().indexOf("≡"), y:0, width:100};
     assert.ok(move.x > 0);
     const reads = providerReads;
     assert.deepEqual(input.handleMouse(move), {handled:true, render:true});
-    assert.match(border(), /\x1b\[7mView Flat\x1b\[27m/);
+    assert.match(border(), /\x1b\[7m≡ View Flat\x1b\[27m/);
     assert.deepEqual(input.handleMouse(move), {handled:true, render:false});
     assert.deepEqual(writes, [pointer]);
     assert.deepEqual(input.handleMouse({...move, type:'leave', y:-1}), {handled:true, render:true});
@@ -105,13 +105,13 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
         assert.deepEqual(input.handleMouse({ ...event, type: 'press' }), { handled: true, render: false });
         assert.deepEqual(input.handleMouse({ ...event, type: 'click' }), { handled: true, render: true });
       };
-      clickSwitch('View Flat');
-      assert.match(border(), /View Tree · Tools Compact · Autopilot ○ Off/);
-      clickSwitch('Compact');
-      assert.match(border(), /View Tree · Tools Full +· Autopilot ○ Off/);
-      clickSwitch('Autopilot', 40);
+      clickSwitch('≡');
+      assert.match(border(), /≡ View Tree  ⚒ Tools Compact  ✈ Autopilot ○ Off/);
+      clickSwitch('⚒');
+      assert.match(border(), /≡ View Tree  ⚒ Tools Full +✈ Autopilot ○ Off/);
+      clickSwitch('✈', 40);
       assert.equal(on, true);
-      assert.match(border(40), /Tree · Full +· Autopilot ● On/);
+      assert.match(border(40), /≡ Tree  ⚒ Full +✈ Autopilot ● On/);
       assert.equal(compact, false);
       assert.equal(getNavigatorView(), "tree");
       for (const width of [1, 8, 16, 24, 32, 40, 48, 80, 120]) {
@@ -119,7 +119,7 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
         assert.equal(visibleWidth(lines[0]), width);
         assert.deepEqual(lines.slice(1), ["draft", '─'.repeat(width)]);
       }
-      assert.match(border(24), /Autopilot ● On/);
+      assert.match(border(24), /✈ Autopilot ● On/);
       heading = '── ↑ 4 more ';
       assert.ok(border(48).startsWith(heading), 'never overwrite the scroll indicator');
       const event = { button: "left", x: border(80).indexOf("Autopilot"), y: 0, width: 80 };

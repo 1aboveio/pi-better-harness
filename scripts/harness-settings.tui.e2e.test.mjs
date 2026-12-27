@@ -185,12 +185,13 @@ export default function(pi){
     wait(pane => /Tool output\s+Compact/.test(pane) && pane.includes("Setting saved"));
     key("Escape");
     wait(pane => !pane.includes("Harness settings"));
-    const navigator = wait(pane => pane.includes("View Flat · Tools Compact · Autopilot ● On"));
-    assert.match(navigator, /^─+ View Flat · Tools Compact · Autopilot ● On  ─$/m);
+    const compactBorder = "≡ View Flat  ⚒ Tools Compact  ✈ Autopilot ● On";
+    const navigator = wait(pane => pane.includes(compactBorder));
+    assert.match(navigator, /^─+ ≡ View Flat  ⚒ Tools Compact  ✈ Autopilot ● On  ─$/m);
     const border = pane => pane.split("\n").find(line => line.startsWith("─") && line.includes("Autopilot"));
     t.diagnostic(border(navigator));
     tmux("resize-window", "-t", "test", "-x", "40", "-y", "28");
-    const narrow = wait(pane => border(pane)?.includes("Flat · Compact · Autopilot ● On"));
+    const narrow = wait(pane => border(pane)?.includes("≡ Flat  ⚒ Compact  ✈ Autopilot ● On"));
     assert.equal(border(narrow).length, 40);
     t.diagnostic(border(narrow));
     tmux("resize-window", "-t", "test", "-x", "100", "-y", "32");
@@ -205,13 +206,13 @@ export default function(pi){
       };
       send("keep this draft");
       wait(pane => pane.includes("keep this draft"));
-      clickBorder("Autopilot");
+      clickBorder("✈");
       const off = wait(pane => pane.includes("Autopilot ○ Off") && pane.includes("keep this draft"));
       assert.equal(border(off).indexOf("Autopilot"), border(navigator).indexOf("Autopilot"));
       t.diagnostic(border(off));
       clickBorder("Autopilot");
       wait(pane => pane.includes("Autopilot ● On") && pane.includes("keep this draft"));
-      clickBorder("Tools Compact");
+      clickBorder("⚒");
       const full = wait(pane => pane.includes("Tools Full") && !pane.includes("2 tool calls"));
       assert.equal(border(full).indexOf("Tools"), border(navigator).indexOf("Tools"));
       t.diagnostic(border(full));
@@ -221,9 +222,9 @@ export default function(pi){
       wait(pane => !pane.includes("keep this draft"));
     }
     send("\x1b[200~/harness-settings tool-output normal\x1b[201~"); key("Enter");
-    wait(pane => pane.includes("View Flat · Tools Full    · Autopilot ● On") && !pane.includes("2 tool calls"));
+    wait(pane => /≡ View Flat  ⚒ Tools Full +✈ Autopilot ● On/.test(pane) && !pane.includes("2 tool calls"));
     send("\x1b[200~/harness-settings tool-output minimal\x1b[201~"); key("Enter");
-    const folded = wait(pane => pane.includes("View Flat · Tools Compact · Autopilot ● On") && pane.includes("2 tool calls") && pane.includes("Settings journey answer"));
+    const folded = wait(pane => pane.includes(compactBorder) && pane.includes("2 tool calls") && pane.includes("Settings journey answer"));
     assert.equal(folded.includes("TOOL_DETAIL_SENTINEL"), false);
     assert.match(folded, /^ {3}\u25b8 2 tool calls/m);
     if (mouseRouting) {

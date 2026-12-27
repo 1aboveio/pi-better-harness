@@ -203,7 +203,7 @@ need interactive confirmation. Full policy: [pi-better-sandbox](https://github.c
 ## Minimal Tool Output
 
 In the interactive TUI, **Tool output** defaults to **Compact**. In fullscreen Pi,
-click **Tools Compact** or **Tools Full** on the top edge of the input box to switch styles.
+click **⚒ Tools Compact** or **⚒ Tools Full** on the top edge of the input box to switch styles.
 Use **Tool output** in `/harness-settings` to switch from the keyboard.
 
 Minimal mode folds each tool call into a single-line header, including running
@@ -306,7 +306,7 @@ stops when its owning foreground exits. An admitted Background runner can
 finish under its own supervisor, and a later foreground can recover its result.
 Use the Managed execution mode for an unattended Daemon.
 
-Click **View Flat** or **View Tree** on the top edge of the input box, or press **v** while the Navigator has focus.
+Click **≡ View Flat** or **≡ View Tree** on the top edge of the input box, or press **v** while the Navigator has focus.
 **Flat** (the default) keeps the Subagents
 and Background Tasks groups and includes tasks launched by subagents. Tree puts
 Main and subagents at the same level, with each agent's background tasks indented
@@ -595,7 +595,7 @@ pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 
 ### Autopilot
 
-Autopilot starts **Off**. In fullscreen Pi, click **Autopilot ○ Off** on the input border to turn it **On** for the current session. Click **Autopilot ● On** to turn it off. The switch leaves your draft and other sessions alone. From the keyboard, open `/harness-settings` and choose **Autopilot → Current session**. Older Shadow settings count as Off, even if a wider scope is On.
+Autopilot starts **Off**. In fullscreen Pi, click **✈ Autopilot ○ Off** on the input border to turn it **On** for the current session. Click **✈ Autopilot ● On** to turn it off. The switch leaves your draft and other sessions alone. From the keyboard, open `/harness-settings` and choose **Autopilot → Current session**. Older Shadow settings count as Off, even if a wider scope is On.
 
 When Autopilot is On, User Proxy answers ordinary implementation questions within your existing instructions. It cannot grant permission. You can answer in the original dialog until it accepts a response. The question tool shows **Autopilot** when it answered for you. Expand the tool to see the question, recommendation, choice and reason.
 
