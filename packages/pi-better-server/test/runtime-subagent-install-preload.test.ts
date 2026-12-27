@@ -197,12 +197,35 @@ test("managed workers and a later retry deliver to the original session after th
   const preload = join(cwd, ".tmp", "pi-update-use-cached-node-20261207.mjs");
   const witness = join(root, "preload-ran");
   const installer = join(packageDir, "scripts/install-local.mjs");
+  const envProbe = join(cwd, "env-probe.mjs");
+  const npmCredentials = {
+    NPM_TOKEN: "fixture-only",
+    Node_Auth_Token: "fixture-only",
+    "npm_config_//mirror.example.invalid/npm/:_authToken": "fixture-only",
+    NPM_CONFIG_HTTPS_PROXY: "http://fixture-user:fixture-pass@127.0.0.1:9",
+  };
+  const credentialNames = Object.keys(npmCredentials);
+  writeFileSync(envProbe, `import {writeFileSync} from "node:fs";
+    import {join} from "node:path";
+    function record(role) {
+      writeFileSync(join(${JSON.stringify(root)}, role + "-env.json"), JSON.stringify({
+        credentials: ${JSON.stringify(credentialNames)}.filter(key => Object.hasOwn(process.env, key)),
+        workspace: process.env.LAUNCH_WORKSPACE,
+      }));
+    }
+    if (process.argv[1] === ${JSON.stringify(installer)}) record("installer");
+    if (process.argv[1] === ${JSON.stringify(runtime.entrypoint)}) {
+      if (process.argv[2] === "activate") record("activation");
+      if (process.argv[2] === "--agent") record("daemon");
+    }
+  `);
   mkdirSync(dirname(preload));
   writeFileSync(preload, `import {writeFileSync} from "node:fs";
     if (process.argv[1] === ${JSON.stringify(installer)}) writeFileSync(${JSON.stringify(witness)}, String(process.pid));
   `);
   const { stdout } = await promisify(execFile)(node, [installer], {
-    cwd, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }, timeout: 25_000, signal: t.signal,
+    cwd, env: { ...env, ...npmCredentials, NODE_OPTIONS: `--import=${pathToFileURL(preload).href} --import=${pathToFileURL(envProbe).href}` },
+    timeout: 25_000, signal: t.signal,
   });
   assert.ok(existsSync(witness), "the explicit installer loaded the temporary module");
   const installed = JSON.parse(stdout) as ActivationResult;
@@ -211,6 +234,11 @@ test("managed workers and a later retry deliver to the original session after th
   const initialOwner = inspectDaemonOwner(serverDir);
   assert.equal(initialOwner.status, "live");
   assert.equal(initialOwner.owner.token, installed.readiness.hello.instanceId);
+  const observedEnv = (role: string) => JSON.parse(readFileSync(join(root, `${role}-env.json`), "utf8"));
+  assert.deepEqual(observedEnv("installer"), { credentials: credentialNames, workspace: cwd });
+  for (const role of ["activation", "daemon"]) {
+    assert.deepEqual(observedEnv(role), { credentials: [], workspace: cwd }, `${role} environment`);
+  }
   unlinkSync(preload);
 
   const foreground = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], {

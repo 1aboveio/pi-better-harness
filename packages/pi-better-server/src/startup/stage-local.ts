@@ -4,8 +4,9 @@ import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirec
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
+import { createInterface } from "node:readline";
 import { windowsSystemRoot } from "../runtime/windows-native.ts";
-import { digest, isSupportedManagedNode, knownNodeIntegrity, localStageIdentity, managedNodeDownload, nodeDistribution, validateStaged } from "../../scripts/private-runtime/format.ts";
+import { digest, isSupportedManagedNode, knownNodeIntegrity, localStageIdentity, managedNodeDownload, nodeDistribution, validateStaged, type ArtifactPayload } from "../../scripts/private-runtime/format.ts";
 import { decodeServerArtifact } from "./artifact.ts";
 import { download, MAX_DOWNLOAD_BYTES, type StageRuntimeOptions } from "./install.ts";
 import type { RuntimePlatform, ServerBuild, StagedRuntime } from "./managed-types.ts";
@@ -226,48 +227,46 @@ function cacheVerifiedArchive(source: string, destination: string): void {
   }
 }
 
-// Use npm's config loader without dispatching a CLI command. The CLI refuses
-// global commands when a user or global npmrc selects a workspace.
-const readRegistry = `
-  const { dirname } = require('node:path');
-  const cli = process.argv[1];
-  const fromNpm = require('node:module').createRequire(cli);
-  const Config = fromNpm('@npmcli/config');
-  const config = new Config({
-    ...fromNpm('@npmcli/config/lib/definitions'),
-    npmPath: dirname(dirname(cli)), argv: [process.execPath, cli, '--global'],
-  });
-  config.load().then(() => process.stdout.write(config.get('registry')));
-`;
-
-async function localNpmRegistry(bundledNpm: string, cwd?: string, signal?: AbortSignal): Promise<string> {
-  let registry = process.env.npm_config_registry?.trim() || process.env.NPM_CONFIG_REGISTRY?.trim();
-  if (!registry) {
-    // Use the host Node prefix and npm's own user/global precedence. Never run a
-    // project binary from PATH or read a project .npmrc for the shared runtime.
-    const hostNpm = join(dirname(process.execPath), windows ? "node_modules/npm/bin/npm-cli.js" : "npm");
-    const resolved = existsSync(hostNpm) ? realpathSync(hostNpm) : undefined;
-    const cli = resolved && basename(resolved) === "npm-cli.js" ? resolved : bundledNpm;
-    // Keep the caller's cwd for relative userconfig and globalconfig paths.
-    const env = { ...process.env };
-    for (const key of Object.keys(env)) {
-      if (/^(NODE_OPTIONS|NODE_PATH|NODE_CHANNEL_FD)$/i.test(key)) delete env[key];
-    }
-    try {
-      const { stdout } = await execute(process.execPath, ["--input-type=commonjs", "-e", readRegistry, cli], {
-        cwd, env, windowsHide: true, encoding: "utf8", signal, timeout: 5_000, maxBuffer: 64 * 1024,
-      });
-      registry = stdout.trim();
-    } catch {
-      signal?.throwIfAborted();
-      throw new Error("Runtime staging: cannot read the npm registry. Set npm_config_registry explicitly.");
-    }
+async function prepareLocalNpm(payload: ArtifactPayload, work: string, bundledNpm: string, cwd?: string, signal?: AbortSignal) {
+  const hostNpm = join(dirname(process.execPath), windows ? "node_modules/npm/bin/npm-cli.js" : "npm");
+  const resolved = existsSync(hostNpm) ? realpathSync(hostNpm) : undefined;
+  const cli = resolved && basename(resolved) === "npm-cli.js" ? resolved : bundledNpm;
+  const helper = join(work, "npm-network.mjs");
+  for (const [source, destination] of [["src/startup/npm-network.mjs", helper],
+    ["scripts/private-runtime/package-lock.json", join(work, "npm-lock.json")]] as const) {
+    const file = payload.files.find(entry => entry.path === source);
+    if (!file) throw new Error(`Runtime staging: missing ${source} in Server package`);
+    writeFileSync(destination, Buffer.from(file.data, "base64"), { mode: 0o600, flag: "wx" });
   }
-  const url = URL.parse(registry);
-  if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash || /[\r\n]/.test(registry)) {
-    throw new Error("Runtime staging: npm registry must be an HTTP(S) URL without credentials, query or fragment.");
+  // Keep the original cwd and environment for npmrc path and variable expansion.
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(NODE_OPTIONS|NODE_PATH|NODE_CHANNEL_FD|NODE_DEBUG|NODE_TLS_REJECT_UNAUTHORIZED)$/i.test(key)) delete env[key];
   }
-  return url.href;
+  let result: { offline?: boolean; registry?: string; error?: string };
+  try {
+    const { stdout } = await execute(process.execPath, [helper, cli, bundledNpm, String(MAX_DOWNLOAD_BYTES)], {
+      cwd, env, windowsHide: true, encoding: "utf8", signal, timeout: 240_000, maxBuffer: 64 * 1024,
+    });
+    result = JSON.parse(stdout);
+  } catch {
+    signal?.throwIfAborted();
+    throw new Error("Runtime staging: cannot prepare npm dependencies. Check the npm configuration and network.");
+  }
+  if (result.offline) return { mode: "offline" };
+  if (result.registry) return { mode: "online", registry: result.registry };
+  const messages: Record<string, string> = {
+    registry: "npm registry must be an HTTP(S) URL without credentials, query or fragment.",
+    insecure: "npm registry authentication requires HTTPS.",
+    ca: "npm TLS verification failed. Check the certificate and npm cafile.",
+    redirect: "npm registry redirect refused. Configure the final registry URL.",
+    integrity: "npm archive integrity mismatch. Check the mirror against the locked package.",
+    401: "npm registry authentication failed (401). Check the scoped npm credentials.",
+    403: "npm registry denied access (403). Check read access to the package.",
+    404: "npm archive missing (404). Check the mirror path and package version.",
+    407: "npm proxy authentication failed (407). Check the proxy credentials.",
+  };
+  throw new Error(`Runtime staging: ${messages[result.error ?? ""] ?? "npm download failed. Check the registry, CA and proxy settings."}`);
 }
 
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot & { npmConfigCwd?: string }): Promise<StagedRuntime> {
@@ -360,17 +359,40 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     if (!reuse) onProgress?.("dependencies");
     const home = join(work, "home");
     const env = { HOME: home, ...(systemRoot ? { SystemRoot: systemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
-      PATH: dirname(node), npm_config_registry: reuse ? undefined : await localNpmRegistry(join(work, distribution.npmPath), options.npmConfigCwd, signal) };
+      PATH: dirname(node) };
     // A POSIX cold installer can unlink its own executable and outlive this caller.
     const handoff = !reuse && workIdentity ? ["--clean-local-stage", workIdentity] : [];
     installerCleans = handoff.length > 0;
-    const result = await execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "online", artifact.build.contentId, "--caller-cleans", ...handoff],
-      { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }).catch(error => {
-        if (windows && ["EPERM", "EACCES"].includes(error.code)) {
-          throw new Error(`permission: Windows refused to start the verified runtime in ${root}: ${error.message}`, { cause: error });
+    const installation = execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "local", artifact.build.contentId, "--caller-cleans", ...handoff],
+      { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    let preparationError: unknown;
+    if (!reuse && installation.child.stdin && installation.child.stderr) {
+      const { stdin, stderr } = installation.child;
+      const closed = new AbortController();
+      installation.child.once("exit", () => closed.abort());
+      stdin.on("error", () => {}); // Installer exit is reported by execFile.
+      const lines = createInterface({ input: stderr });
+      lines.on("line", async line => {
+        if (line !== "prepare-local-npm") return;
+        lines.close();
+        stderr.resume(); // Keep draining installer diagnostics after the handshake.
+        const stop = signal ? AbortSignal.any([closed.signal, signal]) : closed.signal;
+        try {
+          const plan = await prepareLocalNpm(payload, work, join(work, distribution.npmPath), options.npmConfigCwd, stop);
+          stdin.end(JSON.stringify(plan));
+        } catch (error) {
+          preparationError = error;
+          stdin.end();
         }
-        throw error;
       });
+    }
+    const result = await installation.catch(error => {
+      if (preparationError) throw preparationError;
+      if (windows && ["EPERM", "EACCES"].includes(error.code)) {
+        throw new Error(`permission: Windows refused to start the verified runtime in ${root}: ${error.message}`, { cause: error });
+      }
+      throw error;
+    });
     signal?.throwIfAborted();
     const runtime = validateStaged(JSON.parse(result.stdout));
     if (runtime.root !== finalRoot) throw new Error("Runtime staging: unexpected published identity");

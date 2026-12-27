@@ -2,13 +2,17 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, re
 import { readFile } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
+import { json } from "node:stream/consumers";
 import { gunzipSync } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
 import { digest, localStageIdentity, nodeDistribution, stable, validatePayload, validateStaged } from "./format.ts";
 
-const [work, installRoot, expectedSha, mode, expectedBuildId] = process.argv.slice(2) as [string, string, string, string, string | undefined];
+const [work, installRoot, expectedSha, requestedMode, expectedBuildId] = process.argv.slice(2) as [string, string, string, string, string | undefined];
 const callerCleans = process.argv[7] === "--caller-cleans";
 const cleanLocalStage = callerCleans && process.argv[8] === "--clean-local-stage";
+// A detached caller can close its pipes before a waiting installer acquires
+// the build lock. EOF on stdin cancels preparation and reaches finally.
+if (requestedMode === "local") process.stderr.on("error", () => {});
 const expectedStage = process.argv[9];
 let lock: string | undefined;
 let acquired = false;
@@ -81,7 +85,7 @@ function removeOwned(path: string) {
 }
 
 try {
-  if (cleanLocalStage && (mode !== "online" || !expectedStage || dirname(work) !== installRoot || !basename(work).startsWith(".stage-") ||
+  if (cleanLocalStage && (!["online", "local"].includes(requestedMode) || !expectedStage || dirname(work) !== installRoot || !basename(work).startsWith(".stage-") ||
       process.cwd() !== work || localStageIdentity(work) !== expectedStage)) throw new Error("permission: unexpected private stage identity");
   writeFileSync(join(work, "installer.pid"), String(process.pid), { flag: "wx", mode: 0o600 });
   ownsWork = true;
@@ -92,7 +96,7 @@ try {
   const bytes = readFileSync(archivePath);
   if (bytes.length > 32 * 1024 * 1024 || digest(bytes) !== expectedSha) throw new Error("artifact integrity mismatch or size limit");
   const payload = validatePayload(JSON.parse(gunzipSync(bytes, { maxOutputLength: 64 * 1024 * 1024 }).toString()));
-  if ((mode === "reuse-only" || expectedBuildId !== undefined) && payload.build.contentId !== expectedBuildId) throw new Error("cached artifact build identity mismatch");
+  if ((requestedMode === "reuse-only" || expectedBuildId !== undefined) && payload.build.contentId !== expectedBuildId) throw new Error("cached artifact build identity mismatch");
   if (`${process.platform}-${process.arch}` !== payload.build.platform || process.versions.node !== payload.build.nodeVersion) throw new Error("unsupported platform or Node version mismatch");
   if (realpathSync(installRoot) !== resolve(installRoot)) throw new Error("permission: install root contains symlink");
   const releases = join(installRoot, "releases");
@@ -107,13 +111,13 @@ try {
     cancelled();
     // Published releases are immutable. A verifier can wait for an active
     // publisher without leaving a writer lock if the verifier is terminated.
-    if (mode !== "reuse-only") {
+    if (requestedMode !== "reuse-only") {
       try { mkdirSync(lock, { mode: 0o700 }); acquired = true; break; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     }
     const owner = lstatSync(lock, { throwIfNoEntry: false });
     if (!owner) {
-      if (mode === "reuse-only") break;
+      if (requestedMode === "reuse-only") break;
       continue;
     }
     if (!owner.isDirectory() || owner.isSymbolicLink()) throw new Error("permission: unsafe build lock");
@@ -138,7 +142,19 @@ try {
     cancelled();
     process.stdout.write(JSON.stringify(runtime));
   } else {
-    if (mode === "reuse-only") throw new Error("reuse-only: release absent");
+    if (requestedMode === "reuse-only") throw new Error("reuse-only: release absent");
+    // Only the lock owner can request downloads. A disconnected caller leaves
+    // EOF instead of a plan, so we release the lock without starting npm.
+    let mode = requestedMode;
+    let registry = process.env.npm_config_registry;
+    if (requestedMode === "local") {
+      process.stderr.write("prepare-local-npm\n");
+      const plan = await json(process.stdin) as { mode: string; registry?: string };
+      cancelled();
+      if (plan.mode !== "offline" && !(plan.mode === "online" && plan.registry)) throw new Error("Local npm preparation failed");
+      mode = plan.mode;
+      registry = plan.registry;
+    }
     candidate = join(work, "release");
     removeOwned(candidate);
     mkdirSync(candidate, { mode: 0o700 });
@@ -162,14 +178,17 @@ try {
     function npmRun(args: string[]) {
       cancelled();
       const child = spawnSync(node, [npm, ...args, "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: deps,
-        env: { ...env, npm_config_registry: mode === "online" ? process.env.npm_config_registry : undefined },
+        env: { ...env, npm_config_registry: mode === "online" ? registry : undefined },
         windowsHide: true, encoding: "utf8", timeout: 240_000, maxBuffer: 4 * 1024 * 1024 });
       cancelled();
       return child;
     }
     if (mode === "offline") {
-      for (const archive of readdirSync(join(work, "archives"))) {
-        const result = npmRun(["cache", "add", join(work, "archives", archive), "--offline"]);
+      const archives = readdirSync(join(work, "archives")).map(name => join(work, "archives", name));
+      // Bound parallel reads without starting a fresh npm process per dependency.
+      const batch = callerCleans ? 12 : 1;
+      for (let i = 0; i < archives.length; i += batch) {
+        const result = npmRun(["cache", "add", ...archives.slice(i, i + batch), "--offline"]);
         if (result.status !== 0) throw new Error(`dependency cache import: ${result.stderr}`);
       }
     }

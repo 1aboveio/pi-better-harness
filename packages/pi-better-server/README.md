@@ -21,7 +21,19 @@ The installer returns `ready` after verifying the live socket, or `deferred` whi
 
 For local runtime dependencies, the installer uses `npm_config_registry` or `NPM_CONFIG_REGISTRY` when set. Otherwise it asks npm for the registry from your user or global configuration. For example, set `npm_config_registry=https://mirror.example.org/npm/` before installing or starting Pi.
 
-The private install receives only the registry URL. It ignores project `.npmrc` files and does not forward npm credentials, proxy settings or custom CA settings. Use a mirror accessible without authentication. The installer still verifies locked package integrity and downloads Node separately from `nodejs.org` when needed.
+For authenticated mirrors, use your existing user or global `.npmrc`. An administrator can configure the mirror and CA globally. Each user can supply a read-only token in their user configuration.
+
+```ini
+registry=https://mirror.example.org/npm/
+//mirror.example.org/npm/:_authToken=${NPM_TOKEN}
+cafile=/absolute/path/to/company-ca.pem
+```
+
+For environment substitution, use `NPM_TOKEN` or `NODE_AUTH_TOKEN`. Managed activation and daemon startup remove these variables, npm authentication overrides and proxy URLs containing credentials. Arbitrary variable names such as `COMPANY_SECRET` remain in the inherited environment. Keep custom secrets out of the Pi environment. Restart an existing daemon to apply the new launch settings.
+
+The local installer honors npm's `@scope:registry`, `ca`, `cafile`, `proxy`, `https-proxy` and `noproxy` settings, including npm environment overrides. Use HTTPS and scope credentials to the mirror host, port and path. Bearer tokens and npm Basic credentials are supported. Keep credentials out of registry URLs. Project `.npmrc` files are ignored.
+
+When a mirror needs credentials, scoped routing, custom trust or a proxy, the installer downloads the locked tarballs directly with npm's transport. Configure the final mirror URL because this path refuses redirects and always checks TLS certificates. The installer verifies each tarball against the packaged lock before running an isolated `npm ci --offline --ignore-scripts`. It skips optional packages for other platforms. A verified runtime can be reused without reading npm configuration. Node downloads still use `nodejs.org` separately.
 
 ### Shared Embedded Background execution
 
