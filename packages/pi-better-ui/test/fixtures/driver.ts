@@ -12,6 +12,7 @@ const resultPage = scenario?.startsWith("page-");
 const jsxPage = scenario?.startsWith("page-jsx");
 const followup = scenario === "page-followup";
 const generated = scenario === "page-generated" || scenario === "page-generated-question";
+const questionPage = scenario === "page-question" || scenario === "page-generated-question";
 const generatedRows = { columns: ["Year", "Count"], rows: [[2024, 12], [2025, 19]] };
 const generatedActions = ["select", "answer", "explain", "update"];
 const generatedView = (title: string) => `import { useState } from 'react';
@@ -55,7 +56,7 @@ export default function (pi: ExtensionAPI) {
       },
     });
     pi.on("agent_settled", (_event, ctx) => {
-      if (scenario === "page-question" || scenario === "page-generated-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
+      if (questionPage) ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
       if (generated || ["page-tabs", "page-actions", "page-question"].includes(scenario!) || followup) return;
       if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet",
         "page-jsx-ordinary", "page-jsx-unbound"].includes(scenario!)) ctx.shutdown();
@@ -240,13 +241,21 @@ export default function (pi: ExtensionAPI) {
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
       let updateGate = false;
-      if (generated) {
+      if (questionPage && requests > 1) {
+        const result = results.at(-1);
+        const selection = JSON.parse(resultText);
+        const rows = generated ? generatedRows.rows : [["North", 12], ["South", 19], ["West <img src=x>", 15]];
+        const row = rows[selection.ids?.[0]];
+        log("resumed-question", { request: requests, selection, toolCallId: result?.toolCallId, original: skill?.[1],
+          userMessages: context.messages.filter(message => message.role === "user").length });
+        content = [{ type: "text", text: `Continuing the original task with ${row?.[0]} (${row?.[1]}).` }];
+      } else if (generated) {
         const text = latestText.join("\n");
         const update = latestText.find(part => part.startsWith("The user explicitly requests an in-place update"));
         const precedingTool = context.messages.at(-1)?.role === "toolResult";
         if (scenario === "page-generated-question") {
           content = [call("ui_render", { title: "Generated question", jsx: generatedView("Year selection"), actions: generatedActions,
-            publicTable: generatedRows, publicQuestion: "Which station should Pi use?" })];
+            publicTable: generatedRows, publicQuestion: "Which year should Pi use?" })];
         } else if (update) {
           const { instruction, summary } = JSON.parse(update.split("\n").at(-1)!);
           const title = instruction.includes("year") ? "By year" : "Revised readings";
@@ -259,7 +268,7 @@ export default function (pi: ExtensionAPI) {
         } else if (text.startsWith("What do the visible rows show?\n")) {
           const { rows } = JSON.parse(text.split("\n").at(-1)!);
           content = [{ type: "text", text: `Selected year is ${rows[0][0]}.` }];
-        } else if (latestText[0]?.startsWith("What stands out")) {
+        } else if (latestText.length === 2) {
           const [summary] = JSON.parse(latestText[1].split("\n").at(-1)!);
           content = [{ type: "text", text: `Pi sees ${summary.tab}: ${summary.sample[0][0]}.` }];
         } else {

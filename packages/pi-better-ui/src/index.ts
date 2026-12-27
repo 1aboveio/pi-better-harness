@@ -435,7 +435,7 @@ export default function (pi: ExtensionAPI) {
         else { notify(); onReady?.(); }
         return component;
       });
-      return output(JSON.stringify(completion), true);
+      return output(JSON.stringify(completion), !onReady || "cancelled" in completion);
     } catch {
       cancel();
       return output(JSON.stringify({ cancelled: true }), true);

@@ -489,26 +489,47 @@ def run(case, root, packaged, pi):
 
 def run_public_question(root, packaged, pi, browser_check=None, *, case="page-question"):
     env, command = prepare(root, packaged, pi, case)
-    prompt = "/ui-gen Ask me which public station to use in a local result page."
+    generated = case == "page-generated-question"
+    subject, winner = ("year", "2025") if generated else ("station", "South")
+    question = f"Which {subject} should Pi use?"
+    prompt = f"/ui-gen Ask me which public {subject} to use in a local result page."
 
     def open_link(data):
         link = LINK.search(data)
         assert link, "Missing pending question link"
-        assert b"Which station should Pi use?" in data[:link.start()], "The question must appear in Pi before its link"
+        assert question.encode() in data[:link.start()], "The question must appear in Pi before its link"
         if browser_check:
             browser_check(root, env, link.group().decode())
             return ""
         return "\x1b"
 
     steps = [("Open local result", open_link), ("FIXTURE_QUESTION_SETTLED", "/fixture-exit\r")]
-    terminal(command + ["--model", "synthetic-ui/fixture", prompt], root, env, steps, 140, timeout=50)
+    output = terminal(command + ["--model", "synthetic-ui/fixture", prompt], root, env, steps, 140, timeout=50)
     entries = trace(root)
     render, = [entry for entry in entries if entry["kind"] == "render"]
     result = json.loads(render["text"])
     wanted = {"action": "continue", "ids": [1], "fields": []} if browser_check else {"cancelled": True}
     assert all(result.get(key) == value for key, value in wanted.items()), result
-    assert len([entry for entry in entries if entry["kind"] == "request"]) == 1
-    assert len([entry for entry in entries if entry["kind"] == "turn"]) == 1
+    requests = [entry for entry in entries if entry["kind"] == "request"]
+    turns = [entry for entry in entries if entry["kind"] == "turn"]
+    resumed = [entry for entry in entries if entry["kind"] == "resumed-question"]
+    if browser_check:
+        assert len(requests) == 2, f"Expected one provider continuation after the winning selection, saw {len(requests) - 1}"
+        assert resumed == [{"kind": "resumed-question", "request": 2, "selection": result, "toolCallId": render["id"],
+                            "original": prompt.removeprefix("/ui-gen "), "userMessages": 1}], resumed
+        assert f"Continuing the original task with {winner} (19).".encode() in output
+    else:
+        assert len(requests) == 1 and not resumed
+    assert len(turns) == 1 and turns[0]["requests"] == len(requests)
+    assert all(not request["resultCredential"] for request in requests)
+    if generated:
+        session, = (root / "agent/sessions").rglob("*.jsonl")
+        messages = [entry["message"] for entry in map(json.loads, session.read_text().splitlines()) if entry["type"] == "message"]
+        assert sum(message["role"] == "user" for message in messages) == 1
+        retained, = [message for message in messages if message["role"] == "toolResult"]
+        assert retained["toolCallId"] == render["id"] and not retained["isError"]
+        assert json.loads(retained["content"][0]["text"]) == result
+        assert not LINK.search(session.read_bytes()), "The result credential reached the saved conversation"
     print(f"{case}: PASS ({root})", flush=True)
 
 

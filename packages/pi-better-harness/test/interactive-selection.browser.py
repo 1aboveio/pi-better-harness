@@ -364,10 +364,14 @@ def run_result_question(root, standalone, pi, executable, browser_tmp, *, genera
         browser = stack.enter_context(result_browser(root, env, executable, browser_tmp))
         for tab in ("first", "second"):
             browser("tab", "new", "--label", tab, link)
-            browser("wait", "--text", "Which station should Pi use?")
+            browser("wait", "--text", "Which year should Pi use?" if generated else "Which station should Pi use?")
+            row = "1" if tab == "first" else "0"
             if generated:
                 browser("find", "role", "button", "click", "--name", "Select 2025 (19)" if tab == "first" else "Select 2024 (12)", "--exact")
-            browser("select", "#answer-row", "1" if tab == "first" else "0")
+                browser("wait", "--fn", "document.querySelector('#status').dataset.selectionVersion === '1'")
+                assert json.loads(browser("eval", "Array.from(document.querySelector('#answer-row').options, option => option.value)")) == ["", row]
+            browser("select", "#answer-row", row)
+        assert sum(e["kind"] == "request" for e in FIXTURE.trace(root)) == 1
         browser("tab", "first")
         browser("find", "role", "button", "click", "--name", "Submit answer", "--exact")
         browser("wait", "--text", "Answer submitted to Pi.")
@@ -406,7 +410,7 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
         browser("wait", "--fn", "document.querySelector('#status').dataset.selectionVersion === '3'")
         assert len([entry for entry in FIXTURE.trace(root) if entry["kind"] == "request"]) == 2
         select_year(2025, 4)
-        return "What stands out in this selection?\r"
+        return "/ui-ask R1.1 What stands out in this selection?\r"
 
     def from_browser(_data):
         button("Explain visible rows")
@@ -436,16 +440,21 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
         browser("wait", "--text", "The result view could not be updated.")
         assert browser("get", "text", "h1") == "By year"
         assert browser("get", "text", "#action-scope") == "R1.1 · 1 visible row"
+        assert browser("get", "text", "#interactive output") == "Local clicks: 0"
+        button("Select 2025 (19)")
+        browser("wait", "--text", "Local clicks: 1")
+        assert browser("get", "text", "#action-scope") == "R1.1 · 1 visible row"
         return "/ui-update R1.1 Change compile\r"
 
     def compile_failed(_data):
         assert browser("get", "text", "h1") == "By year"
         return "/ui-update R1.1 Change and clear\r"
 
-    def finish(_data):
+    def finish(data):
         browser("wait", "--text", "The new view cleared an incompatible selection.")
         assert browser("get", "text", "h1") == "Revised readings"
-        return "What stands out in this selection?\r"
+        assert data.rfind(b"Result target R1.2") > data.rfind(b"Result target R1.1"), "Updating A changed the terminal target"
+        return "/ui-ask R1.2 What stands out in this selection?\r"
 
     with result_browser(root, env, executable, browser_tmp) as browser:
         output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show an interactive chart of public years"],
@@ -455,7 +464,12 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
                                   ("The public readings remain 12 and 19.", finish), ("Pi sees R1.2: 2024.", "/fixture-exit\r")],
                                   140, timeout=55)
     assert len(set(FIXTURE.LINK.findall(output))) == 1
-    assert not any(e["kind"] in {"mcp", "capture"} or e.get("resultCredential") for e in FIXTURE.trace(root))
+    assert output.rfind(b"Result target R1.2") > output.rfind(b"Result target R1.1")
+    entries = FIXTURE.trace(root)
+    updates = [entry for entry in entries if entry["kind"] == "generated-update" and not entry["precedingTool"]]
+    assert [entry["instruction"] for entry in updates] == ["Compare by year", "Change startup", "Change compile", "Change and clear"]
+    assert all(entry["summary"]["tab"] == "R1.1" and entry["summary"]["sample"] == [["2025", "19"]] for entry in updates)
+    assert not any(e["kind"] in {"mcp", "capture"} or e.get("resultCredential") for e in entries)
     print(f"result-generated: PASS ({root})", flush=True)
 
 def run_result_followup(root, standalone, pi, executable, browser_tmp):
