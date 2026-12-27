@@ -29,7 +29,7 @@ import {
   goalWithStatus,
   reconstructDisplayGoal,
   validateObjective,
-
+  validateTokenBudget,
   type GoalEntrySource,
 } from "./goal-state.js";
 import { continuationEvidence, type ContinuationEvidence } from "./continuation.js";
