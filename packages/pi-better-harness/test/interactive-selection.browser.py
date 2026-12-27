@@ -602,6 +602,63 @@ def run_result_followup(root, standalone, pi, executable, browser_tmp):
     print(f"result-followup: PASS ({root})", flush=True)
 
 
+def run_result_stale_label(root, standalone, pi, executable, browser_tmp):
+    env, command = FIXTURE.prepare(root, standalone, pi, "page-stale-label")
+    stale = "/ui-ask R1.1 Describe the original."
+    question = "/ui-ask current Describe the pinned result."
+    tabs = []
+
+    def open_result(data, title, tab):
+        link = list(dict.fromkeys(FIXTURE.LINK.findall(data)))[-1].decode()
+        browser("tab", "new", "--label", tab, link)
+        browser("wait", "#status[data-selection-version='0']")
+        assert browser("get", "text", "h1") == title
+        return link
+
+    def original(data):
+        open_result(data, "Original", "original")
+        assert browser("get", "text", "#instance-label") == "R1.1"
+        return "/fixture-revoke\r"
+
+    def revoked(_data):
+        browser("wait", "--text", "This link is missing, expired, or no longer available.")
+        return "/ui-gen Show the Replacement public table\r"
+
+    def replacement(data):
+        link = open_result(data, "Replacement", "replacement")
+        tabs.append(browser("get", "text", "#instance-label"))
+        browser("tab", "new", "--label", "copy", link)
+        browser("wait", "#status[data-selection-version='0']")
+        tabs.append(browser("get", "text", "#instance-label"))
+        return stale + "\r"
+
+    def refuse_then(keys):
+        def refused(_data):
+            assert sum(e["kind"] == "request" for e in FIXTURE.trace(root)) == 4, "A stale target reached the provider"
+            return "\x15" + keys() + "\r"
+        return refused
+
+    compare = lambda: f"/ui-compare {tabs[0]} {tabs[1]} Compare the live tabs."
+    steps = [
+        ("Open local result R1", original), ("FIXTURE_REVOKED", revoked), ("Open local result", replacement),
+        ("Result tab R1.1 is unavailable.", refuse_then(lambda: f"/ui-compare r1.1 {tabs[0]} Compare first.")),
+        ("Result tab r1.1 is unavailable.", refuse_then(lambda: f"/ui-compare {tabs[0]} R1.1 Compare second.")),
+        ("Result tab R1.1 is unavailable.", refuse_then(lambda: "/ui-target R1.1")),
+        ("Choose an open result tab with /ui-target", refuse_then(lambda: f"/ui-target {tabs[0]}")),
+        ("(pinned)", question + "\r"), ("FIXTURE_READY_3", lambda _data: compare() + "\r"),
+        ("FIXTURE_READY_4", lambda _data: f"/ui-ask {tabs[0]} Describe Replacement.\r"),
+        ("FIXTURE_READY_5", "/fixture-exit\r"),
+    ]
+    with result_browser(root, env, executable, browser_tmp) as browser:
+        FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show the Original public table"],
+                         root, env, steps, 140, timeout=30)
+    assert tabs == ["R2.1", "R2.2"], tabs
+    first, second = [(tab, 1, [["Replacement"]]) for tab in tabs]
+    FIXTURE.assert_followup_requests(root, [(question, [first]), (compare(), [first, second]),
+        (f"/ui-ask {tabs[0]} Describe Replacement.", [first])], initial_count=4)
+    print(f"result-stale-label: PASS ({root})", flush=True)
+
+
 def run_result_data(root, standalone, pi, executable, browser_tmp, case):
     env, command = FIXTURE.prepare_data(root, standalone, pi, case)
     reconnect_fixture = HARNESS / "test/fixtures/result-reconnect.js" if case == "iris" else None
@@ -1028,7 +1085,7 @@ def main():
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
     cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect",
-             "result-actions", "result-question", "result-overlap", "result-followup", "result-data-graph"]
+             "result-actions", "result-question", "result-overlap", "result-followup", "result-stale-label", "result-data-graph"]
     parser.add_argument("--case", choices=[*cases, "result-data-iris"], action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
@@ -1063,6 +1120,8 @@ def main():
                         run_result_overlap(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     elif case == "result-followup":
                         run_result_followup(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case == "result-stale-label":
+                        run_result_stale_label(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     elif case in {"result-data-graph", "result-data-iris"}:
                         run_result_data(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp, case.removeprefix("result-data-"))
                     else:

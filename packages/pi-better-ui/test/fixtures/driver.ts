@@ -10,7 +10,8 @@ const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
 const resultPage = scenario?.startsWith("page-");
 const overlap = process.env.UI_TEST_ACTION_OVERLAP === "1";
-const followup = scenario === "page-followup";
+const staleLabel = scenario === "page-stale-label";
+const followup = scenario === "page-followup" || staleLabel;
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -47,10 +48,10 @@ export default function (pi: ExtensionAPI) {
     pi.on("agent_settled", (_event, ctx) => {
       if (scenario === "page-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
       if (overlap && turns === 2) ctx.ui.notify("FIXTURE_OVERLAP_SETTLED", "info");
-      if (["page-tabs", "page-actions", "page-question", "page-followup"].includes(scenario!)) return;
+      if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
       if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
     });
-    if (["page-tabs", "page-actions", "page-question", "page-followup"].includes(scenario!)) {
+    if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
       pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
     }
     if (scenario === "page-tabs" || followup) {
@@ -250,6 +251,10 @@ export default function (pi: ExtensionAPI) {
           content = [{ type: "text", text: `Terminal reply for: ${lastPrompt}.` }];
         } else if (followup && turns >= 2) {
           content = [{ type: "text", text: "Follow-up answered." }];
+        } else if (staleLabel) {
+          const title = turns === 0 ? "Original" : "Replacement";
+          content = requests % 2 === 1 ? [call("ui_render", { title, publicTable: { columns: ["Value"], rows: [[title]] } })] :
+            [{ type: "text", text: `${title} is ready.` }];
         } else if (scenario === "page-tabs" || followup) {
           const second = turns === 1;
           const failed = turns === 2;

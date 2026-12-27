@@ -87,6 +87,7 @@ type ResultFrame = ResultActionFrame | (RequestAddress & { kind: "data" } & Data
 type Options = {
   leaseMs?: number;
   actionTimeoutMs?: number;
+  allocateResultNumber?: () => number;
   onTab?: (label: string, open: boolean) => void;
   onDisconnect?: (label: string) => void;
   onReconnect?: (selection: ResultSelection) => void;
@@ -146,7 +147,7 @@ export class ResultServer {
 
       const id = randomUUID();
       const reference = `http://${host}/#${id}`;
-      const label = `R${++this.#nextResult}`;
+      const label = `R${this.options.allocateResultNumber?.() ?? ++this.#nextResult}`;
       const expires = this.now() + RESULT_TTL_MS;
       const timer = setTimeout(() => this.revoke(id), RESULT_TTL_MS).unref();
       const credential = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);

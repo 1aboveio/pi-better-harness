@@ -42,6 +42,8 @@ export default function (pi: ExtensionAPI) {
   let clearResultLinks: (() => void) | undefined;
   const openTabLabels = new Set<string>();
   let browserEpoch = 0;
+  // Commands can recall tab labels after invalidation replaces the browser server.
+  let nextResultNumber = 0;
   let optedIn = false;
   let finalText = false;
   let pendingPage: { id: string; body: string; signal?: AbortSignal } | undefined;
@@ -193,6 +195,7 @@ export default function (pi: ExtensionAPI) {
     if (!available()) return;
     clearResultLinks ??= installResultLinks(ctx.ui, (url, id) => browser?.terminalTarget(url, id));
     browser ??= new ResultServer(undefined, {
+      allocateResultNumber: () => ++nextResultNumber,
       onTab(label, open) {
         if (open) openTabLabels.add(label);
         else {
