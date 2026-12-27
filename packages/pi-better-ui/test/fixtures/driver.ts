@@ -45,7 +45,7 @@ export default function (pi: ExtensionAPI) {
     });
     pi.on("agent_settled", (_event, ctx) => {
       if (turns > 1 || scenario?.startsWith("page-opt-out-") || scenario?.startsWith("page-text-") ||
-          ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
+          ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-pasted-skill"].includes(scenario!)) ctx.shutdown();
     });
   }
   pi.events.on("pi-ui/1:register", value => {
@@ -187,7 +187,10 @@ export default function (pi: ExtensionAPI) {
       let content;
       if (resultPage) {
         const rows = [["North", 12], ["South", 19], ["West <img src=x>", 15]];
-        content = requests === 1 ? [call("ui_render", { title: "Public readings", publicTable: {
+        // These scenarios supply tool inputs to test host admission. Live provider tests cover semantic choices.
+        const naked = scenario?.startsWith("page-text-") || scenario?.startsWith("page-opt-out-") ||
+          scenario === "page-ordinary" || scenario === "page-pasted-skill";
+        content = requests === 1 ? [call("ui_render", { ...(naked ? {} : { intent: "result-page" }), title: "Public readings", publicTable: {
           columns: ["Station", "Count"], rows: scenario === "page-invalid" ? [[12]] : rows,
         } })] : [{ type: "text", text: requests === 2 ? "South is highest with 19. North has 12 and West has 15." : "Next question answered." }];
       } else if (scenario === "capabilities" && requests === 1) {

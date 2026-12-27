@@ -40,14 +40,14 @@ export class ResultServer {
 
   constructor(private readonly now = () => performance.now()) {}
 
-  async publish(body: string, available: () => boolean): Promise<string> {
-    if (this.#stop.signal.aborted || !available()) throw new Error("Result is unavailable.");
-    this.#listener ??= this.#listen().catch(error => {
+  async publish(body: string, available: () => boolean, current = available): Promise<string> {
+    if (this.#stop.signal.aborted || !current()) throw new Error("Result is unavailable.");
+    this.#listener ??= this.#listen(current).catch(error => {
       this.#listener = undefined;
       throw error;
     });
     const host = await this.#listener;
-    if (this.#stop.signal.aborted || !available()) throw new Error("Result is unavailable.");
+    if (this.#stop.signal.aborted || !current()) throw new Error("Result is unavailable.");
     if (this.#publications.size >= MAX_RESULTS) throw new Error("The local results limit has been reached.");
 
     const id = randomUUID();
@@ -72,13 +72,14 @@ export class ResultServer {
     this.#publications.clear();
   }
 
-  async #listen(): Promise<string> {
+  async #listen(current: () => boolean): Promise<string> {
     const assets = new Map(await Promise.all(Object.entries(assetFiles).map(async ([route, [file, type]]) => {
       const body = await readFile(new URL(`./result-page/${file}`, import.meta.url));
       return [route, { type, body }] as const;
     })));
     const signal = this.#stop.signal;
     signal.throwIfAborted();
+    if (!current()) throw new Error("Result is unavailable.");
     let host: string;
     const server = this.#server = createServer({ maxHeaderSize: 8192 }, (request, response: ServerResponse) => {
       const { status, type, body, expiresIn } = this.#serve(request, host, assets);
