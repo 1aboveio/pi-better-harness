@@ -1,5 +1,4 @@
 import { Type, type Static, type TSchema } from "typebox";
-import { limits } from "./jsx/limits.ts";
 
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 const MAX_ROWS = 2000;
@@ -36,7 +35,8 @@ export const renderSchema = Type.Object({
     columns: Type.Array(token, { minItems: 1, maxItems: 12 }),
     rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
   }, { ...strict, description: "Public table, or the optional static fallback and public data for JSX. Use with title and intent." })),
-  jsx: optional(Type.String({ maxLength: limits.sourceBytes, description: "One JSX module with a default React component for a local interactive result. Use with title and intent. Omit for native selection or a fixed page." })),
+  // The compiler checks the byte limit before starting a worker so a valid table can still reach the fallback.
+  jsx: optional(Type.String({ description: "One JSX module of at most 64 KiB with a default React component for a local interactive result. Use with title and intent. Omit for native selection or a fixed page." })),
   actions: optional(Type.Array(Type.Union([Type.Literal("reset"), Type.Literal("select"), Type.Literal("explain"), Type.Literal("answer"), Type.Literal("update")]), {
     maxItems: 5, uniqueItems: true, description: "Registered JSX actions. Use select with numeric data-pi-row buttons and a public table. Pi actions require an explicit gesture on host controls.",
   })),

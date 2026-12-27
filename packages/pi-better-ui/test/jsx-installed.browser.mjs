@@ -22,18 +22,20 @@ const fallback = page.getByRole("table");
 const state = page.locator("#interactive-status");
 const reset = page.getByRole("button", { name: "Reset interactive view" });
 const text = async (locator, value) => locator.getByText(value, { exact: true }).or(locator.filter({ hasText: value })).waitFor();
-async function waitForFallback(message) {
+async function waitForFallback(message, cell = "80") {
   await text(state, message);
-  await fallback.getByRole("cell", { name: "80" }).waitFor();
+  await fallback.getByRole("cell", { name: cell }).waitFor();
 }
 
 try {
   const started = performance.now();
   const response = await page.goto(link);
   assert.match(response.headers()["content-security-policy"], /worker-src 'self'/);
-  await page.getByRole("heading", { name: "Purchase amount" }).waitFor();
-  if (["page-jsx-invalid", "page-jsx-limit", "page-jsx-dynamic"].includes(scenario)) {
-    await waitForFallback("could not be prepared");
+  const asciiOverflow = scenario === "page-jsx-ascii-limit";
+  await page.getByRole("heading", { name: asciiOverflow ? "Fallback" : "Purchase amount" }).waitFor();
+  if (asciiOverflow || ["page-jsx-invalid", "page-jsx-limit", "page-jsx-dynamic"].includes(scenario)) {
+    await waitForFallback("could not be prepared", asciiOverflow ? "4" : "80");
+    if (asciiOverflow) await fallback.getByRole("columnheader", { name: "Sort by Guests" }).waitFor();
     assert.equal(workers.length, 0);
     assert.ok(!requests.includes("/runtime/host.js"));
   } else if (scenario === "page-jsx-dom") {

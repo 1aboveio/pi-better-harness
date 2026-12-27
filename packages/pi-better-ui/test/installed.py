@@ -33,7 +33,10 @@ LINKED_SCOPE_LINES = (
 PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-natural-zh", "page-sales", "page-ordinary", "page-text-about",
               "page-text-in-table", "page-text-in-table-zh", "page-text-translation", "page-pasted-skill", "page-opt-out-en", "page-opt-out-zh", "page-invalid",
               "page-fail", "page-abort", "page-quiet", "page-revoke", "page-unknown", "page-print"]
-JSX_CASES = ["page-jsx", "page-jsx-ordinary", "page-jsx-unbound", "page-jsx-invalid", "page-jsx-limit", "page-jsx-dynamic", "page-jsx-dom", "page-jsx-stall"]
+JSX_LIMIT_CASES = {"page-jsx-ascii-limit", "page-jsx-limit"}
+JSX_REFUSED_CASES = {"page-jsx-ordinary", "page-jsx-unbound", "page-jsx-invalid-fallback"}
+JSX_CASES = ["page-jsx", "page-jsx-ordinary", "page-jsx-unbound", "page-jsx-invalid", "page-jsx-at-limit",
+             "page-jsx-ascii-limit", "page-jsx-limit", "page-jsx-invalid-fallback", "page-jsx-dynamic", "page-jsx-dom", "page-jsx-stall"]
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
@@ -183,7 +186,7 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     answer = b"Four guests need 320 g at 80 g per guest." if jsx else b"South is highest with 19. North has 12 and West has 15."
     revoke_command = {"page-revoke": "/fixture-revoke", "page-unknown": "/fixture-revoke-unknown"}.get(case)
     successful = (case in {"page-slash", "page-skill", "page-natural", "page-natural-zh", "page-sales"} or revoke_command is not None or
-                  jsx and case not in {"page-jsx-ordinary", "page-jsx-unbound"})
+                  jsx and case not in JSX_REFUSED_CASES)
     link = None
     opener = build_opener(ProxyHandler({}))
 
@@ -208,8 +211,8 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         assert status == 201, "Result unavailable with its own credential"
         value = json.loads(payload)
         if jsx:
-            failure = {"page-jsx-invalid": "invalid", "page-jsx-limit": "limit", "page-jsx-dynamic": "invalid"}.get(case)
-            assert value["table"]["rows"] == [["4", "80"]]
+            failure = "limit" if case in JSX_LIMIT_CASES else {"page-jsx-invalid": "invalid", "page-jsx-dynamic": "invalid"}.get(case)
+            assert value["table"]["rows"] == ([["4"]] if case == "page-jsx-ascii-limit" else [["4", "80"]])
             view = value["jsx"]
             assert view.get("failure") == failure and bool(view.get("code")) == (failure is None), view.keys()
         else:
@@ -246,13 +249,17 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     assert len(by("request")) == (3 if successful else 1 if case == "page-abort" else 2), "Unexpected model requests"
     assert not any(event["resultCredential"] for event in by("request")), "Model request contains a result credential"
     assert not by("mcp") and not by("capture"), "The page performed a source read"
+    assert len(by("jsx-compiler-start")) == int(jsx and case not in JSX_REFUSED_CASES | JSX_LIMIT_CASES), "Unexpected compiler Worker starts"
+    if case == "page-jsx-at-limit":
+        assert by("jsx-compiler-start")[0]["bytes"] == 65_536
     assert by("request")[0]["skill"] == (bool(prefix) or case == "page-pasted-skill"), "Unexpected skill-shaped input"
     session, = (root / "agent/sessions").rglob("*.jsonl")
     assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
     render, = by("render")
     naked = case.startswith(("page-text-", "page-opt-out-")) or case in {"page-ordinary", "page-pasted-skill", "page-jsx-ordinary"}
     expected = {"page-invalid": "match the table columns", "page-print": "requires interactive", "page-jsx-unbound": "Supply only title",
-                "page-jsx-invalid": "(invalid)", "page-jsx-limit": "(limit)", "page-jsx-dynamic": "(invalid)"}
+                "page-jsx-invalid-fallback": "match the table columns", "page-jsx-invalid": "(invalid)", "page-jsx-dynamic": "(invalid)",
+                **dict.fromkeys(JSX_LIMIT_CASES, "(limit)")}
     prepared = "Interactive page prepared" if jsx else "Public table prepared"
     assert ("explicit page intent" if naked else expected.get(case, prepared)) in render["text"], "Unexpected tool result"
     if successful:

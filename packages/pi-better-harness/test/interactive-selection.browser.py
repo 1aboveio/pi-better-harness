@@ -578,6 +578,14 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
 
     def compile_failed(_data):
         assert browser("get", "text", "h1") == "By year"
+        browser("eval", "window.fixturePreviousView = document.querySelector('#interactive output')")
+        return "/ui-update R1.1 Change with oversized JSX\r"
+
+    def oversized_failed(_data):
+        assert browser("get", "text", "h1") == "By year"
+        assert browser("eval", "window.fixturePreviousView === document.querySelector('#interactive output')") == "true"
+        assert browser("get", "text", "#interactive output") == "Local clicks: 1"
+        assert browser("get", "text", "#action-scope") == "R1.1 · 1 visible row"
         return "/ui-update R1.1 Change and clear\r"
 
     def finish(data):
@@ -591,14 +599,20 @@ def run_generated_update(root, standalone, pi, executable, browser_tmp):
                                   root, env, [("Open local result R1", start), ("Pi sees R1.1: 2025.", from_browser),
                                   ("The result view could not be updated.", startup_failed),
                                   ("The result view could not be updated.", compile_failed),
+                                  ("The oversized update leaves the public readings at 12 and 19.", oversized_failed),
                                   ("The public readings remain 12 and 19.", finish), ("Pi sees R1.2: 2024.", "/fixture-exit\r")],
                                   140, timeout=55)
     assert len(set(FIXTURE.LINK.findall(output))) == 1
     assert output.rfind(b"Result target R1.2") > output.rfind(b"Result target R1.1")
     entries = FIXTURE.trace(root)
     updates = [entry for entry in entries if entry["kind"] == "generated-update" and not entry["precedingTool"]]
-    assert [entry["instruction"] for entry in updates] == ["Compare by year", "Change startup", "Change compile", "Change and clear"]
+    assert [entry["instruction"] for entry in updates] == ["Compare by year", "Change startup", "Change compile", "Change with oversized JSX", "Change and clear"]
     assert all(entry["summary"]["tab"] == "R1.1" and entry["summary"]["sample"] == [["2025", "19"]] for entry in updates)
+    oversized_index, = [i for i, e in enumerate(entries) if e["kind"] == "declaration" and len(e["input"].get("jsx", "").encode()) == 65_537]
+    oversized = entries[oversized_index]
+    render_index = next(i for i, e in enumerate(entries) if e["kind"] == "render" and e["id"] == oversized["id"])
+    assert entries[render_index]["text"] == "The update could not be prepared. Give the terminal answer."
+    assert not any(e["kind"] == "jsx-compiler-start" for e in entries[oversized_index:render_index])
     assert not any(e["kind"] in {"mcp", "capture"} or e.get("resultCredential") for e in entries)
     print(f"result-generated: PASS ({root})", flush=True)
 
