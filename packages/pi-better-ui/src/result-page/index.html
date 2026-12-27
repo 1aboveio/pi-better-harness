@@ -11,10 +11,12 @@
   <main>
     <h1>Local Pi result</h1>
     <p id="instance-label" hidden></p>
-    <div id="controls" hidden>
+    <form id="controls" hidden>
       <label for="filter">Filter results</label>
       <input id="filter" type="search" autocomplete="off" spellcheck="false">
-    </div>
+      <button id="apply" type="submit">Apply filter</button>
+      <button id="clear" type="button">Clear filter</button>
+    </form>
     <p id="status" role="status">Loading result…</p>
     <div id="results" hidden role="region" aria-label="Results" tabindex="0">
       <table><thead></thead><tbody></tbody></table>

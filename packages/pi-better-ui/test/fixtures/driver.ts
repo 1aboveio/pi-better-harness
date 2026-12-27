@@ -8,6 +8,7 @@ import type { PiUiHandle } from "../../src/interaction.ts";
 const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
 const resultPage = scenario?.startsWith("page-");
+const followup = scenario === "page-followup";
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -42,10 +43,10 @@ export default function (pi: ExtensionAPI) {
       },
     });
     pi.on("agent_settled", (_event, ctx) => {
-      if (scenario === "page-tabs") return;
+      if (scenario === "page-tabs" || followup) return;
       if (turns > 1 || ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
     });
-    if (scenario === "page-tabs") {
+    if (scenario === "page-tabs" || followup) {
       pi.registerCommand("fixture-revoke-result", {
         description: "Revoke one fixture result",
         async handler(args, ctx) {
@@ -54,6 +55,16 @@ export default function (pi: ExtensionAPI) {
         },
       });
       pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
+      if (followup) {
+        pi.on("agent_settled", (_event, ctx) => ctx.ui.notify(`FIXTURE_READY_${turns}`, "info"));
+        pi.on("input", (event, ctx) => {
+          if (event.text === "fixture-draft") {
+            ctx.ui.setEditorText("What is in this selection?");
+            ctx.ui.notify("FIXTURE_DRAFT", "info");
+            return { action: "handled" as const };
+          }
+        });
+      }
       pi.on("session_start", (event, ctx) => {
         if (event.reason === "new") ctx.ui.notify("FIXTURE_NEW_SESSION", "info");
       });
@@ -187,12 +198,16 @@ export default function (pi: ExtensionAPI) {
       const results = context.messages.filter(message => message.role === "toolResult");
       const resultText = results.map(message => message.content.map(block => block.type === "text" ? block.text : "").join("")).join("\n");
       const user = context.messages.find(message => message.role === "user");
+      const latestUser = [...context.messages].reverse().find(message => message.role === "user");
+      const latestText = typeof latestUser?.content === "string" ? [latestUser.content] : latestUser?.content.flatMap(block => block.type === "text" ? [block.text] : []) ?? [];
       const prompt = typeof user?.content === "string" ? user.content :
         user?.content.map(block => block.type === "text" ? block.text : "").join("");
       const skill = prompt?.match(/^<skill name="ui-gen" [^>]+>\n[\s\S]+?\n<\/skill>\n\n([\s\S]+)$/);
       log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
         skill: !!skill, question: skill?.[1], ...(resultPage ? { resultCredential: /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/.test(encoded) } : {}) });
+      if (followup) log("followup-request", { prompt: latestText[0], summaries: latestText.slice(1),
+        entireRequestSummaryCount: encoded.split("Public result selection for this question.").length - 1 });
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
       const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
       const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];
@@ -202,7 +217,9 @@ export default function (pi: ExtensionAPI) {
       let content;
       if (resultPage) {
         const rows = [["North", 12], ["South", 19], ["West <img src=x>", 15]];
-        if (scenario === "page-tabs") {
+        if (followup && turns >= 2) {
+          content = [{ type: "text", text: "Follow-up answered." }];
+        } else if (scenario === "page-tabs" || followup) {
           const second = turns === 1;
           const failed = turns === 2;
           content = requests % 2 === 1 ? [call("ui_render", { title: second ? "Public temperatures" : "Public readings", publicTable: {

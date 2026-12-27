@@ -2,6 +2,8 @@ const heading = document.querySelector("h1");
 const label = document.querySelector("#instance-label");
 const controls = document.querySelector("#controls");
 const filter = document.querySelector("#filter");
+const apply = document.querySelector("#apply");
+const clear = document.querySelector("#clear");
 const status = document.querySelector("#status");
 const results = document.querySelector("#results");
 const head = document.querySelector("thead");
@@ -15,6 +17,8 @@ function unavailable() {
   label.hidden = controls.hidden = results.hidden = true;
   label.textContent = filter.value = "";
   filter.oninput = null;
+  controls.onsubmit = null;
+  clear.onclick = null;
   delete status.dataset.selectionVersion;
   head.replaceChildren();
   body.replaceChildren();
@@ -81,21 +85,25 @@ async function openResult() {
   let version = instance.selectionVersion;
   let connectionVersion = 0;
   let sending = false;
+  let preview = null;
   let queued;
   async function send() {
     if (sending || queued === undefined || !connectionVersion || lifetime.signal.aborted) return;
     const rows = queued;
     queued = undefined;
     sending = true;
+    const connection = connectionVersion;
     try {
       const response = await fetch(`${path}/selection`, {
         method: "POST", headers: { ...headers, "Content-Type": "application/json" }, credentials: "omit", signal: lifetime.signal,
         body: JSON.stringify({ viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion, rows }),
       });
+      if (connectionVersion !== connection) return;
+      if (response.status === 409) return;
       if (!response.ok) return unavailable();
       if (response.status !== 204) version = Math.max(version, (await response.json()).selectionVersion);
     } catch {
-      if (!lifetime.signal.aborted) unavailable();
+      if (connectionVersion === connection && !lifetime.signal.aborted) unavailable();
     } finally {
       sending = false;
       void send();
@@ -104,8 +112,19 @@ async function openResult() {
 
   filter.oninput = () => {
     if (performance.now() >= deadline) return unavailable();
-    queued = render();
+    preview = render();
+  };
+  const commit = () => {
+    if (performance.now() >= deadline) return unavailable();
+    if (!connectionVersion) return;
+    queued = preview;
     void send();
+  };
+  controls.onsubmit = event => { event.preventDefault(); commit(); };
+  clear.onclick = () => {
+    filter.value = "";
+    preview = render();
+    commit();
   };
 
   let retries = 0;
@@ -123,18 +142,20 @@ async function openResult() {
         connectionVersion = event.connectionVersion;
         version = event.selectionVersion;
         retries = 0;
-        filter.disabled = false;
+        filter.disabled = apply.disabled = clear.disabled = false;
         controls.hidden = false;
-        render();
-        void send();
+        preview = render();
       } else if (event.kind !== "selection" || event.connectionVersion !== connectionVersion) return unavailable();
+      else if (event.selectionVersion <= Number(status.dataset.selectionVersion)) return;
+      version = Math.max(version, event.selectionVersion);
       status.dataset.selectionVersion = String(event.selectionVersion);
     };
     ws.onclose = ({ code }) => {
       if (lifetime.signal.aborted || socket !== ws) return;
       clearTimeout(connectTimer);
       connectionVersion = 0;
-      filter.disabled = true;
+      queued = undefined;
+      filter.disabled = apply.disabled = clear.disabled = true;
       if (code === 4001 || retries === 3) return unavailable();
       retryTimer = setTimeout(connect, 200 * 2 ** retries++);
     };

@@ -5,6 +5,7 @@ import { capabilities, capabilitiesSchema } from "./capabilities.ts";
 import { Interaction, VERSION, type Availability, type PiUiHandle } from "./interaction.ts";
 import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
 import type { ResultServer } from "./result-server.ts";
+import { installResultFollowup } from "./result-followup.ts";
 import { bindResultSchema, bindSchema, copyResult, project, publicTable, record, renderSchema, summary, type Completion, type Projection } from "./view.ts";
 
 type Source = { name: string; path: string; parameters: unknown };
@@ -34,6 +35,7 @@ export default function (pi: ExtensionAPI) {
   let clearConfirmationGuard: (() => void) | undefined;
   let registered = false;
   let browser: ResultServer | undefined;
+  const followup = installResultFollowup(pi, () => browser);
   let clearResultLinks: (() => void) | undefined;
   const openTabLabels = new Set<string>();
   let browserEpoch = 0;
@@ -76,6 +78,7 @@ export default function (pi: ExtensionAPI) {
     clearConfirmationGuard = undefined;
     invalidate();
     clearBrowser();
+    followup.reset();
     optedIn = false;
     parents.clear();
     binds.clear();
@@ -87,6 +90,7 @@ export default function (pi: ExtensionAPI) {
     pendingPage = undefined;
     browser?.close();
     browser = undefined;
+    followup.clear();
     clearResultLinks?.();
     clearResultLinks = undefined;
   }
@@ -172,10 +176,17 @@ export default function (pi: ExtensionAPI) {
       browser ??= new ResultServer(undefined, {
         onTab(label, open) {
           if (open) openTabLabels.add(label);
-          else openTabLabels.delete(label);
+          else {
+            openTabLabels.delete(label);
+            followup.disconnected(label);
+          }
           ctx.ui.setStatus("pi-better-ui:result-tabs", openTabLabels.size ? `Result tabs: ${[...openTabLabels].join(" ")}` : undefined);
         },
-        onSelection: selection => pi.events.emit("pi-ui/result:selection", selection),
+        onDisconnect: followup.disconnected,
+        onSelection(selection) {
+          try { followup.selected(selection); }
+          finally { pi.events.emit("pi-ui/result:selection", selection); }
+        },
       });
       const { reference, label } = await browser.publish(page.body, available);
       if (available()) ctx.ui.notify(`\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");

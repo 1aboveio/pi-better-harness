@@ -18,6 +18,14 @@ Pi gives the complete text answer and then shows **Open local result**. Click th
 
 The link is private to whoever has it on this machine. It expires 15 minutes after publication or when its Pi session is cleared. You can keep different results open or copy the same link into another tab. Each tab starts with its own filter and shows a short ID that also appears in Pi. Reloading starts a fresh tab without extending the result's expiry. Pi delivers the link in the terminal UI outside conversation history and keeps the result in memory. The browser receives public values only. Use the native flow for MCP data and selections.
 
+Type in the filter to preview matching rows. Apply the filter or press Enter to select those rows for Pi. **Clear filter** selects the full public table. Pi's **Result target** status follows the most recent committed change. To ask about it, type a question such as `What stands out in this selection?` in the original terminal. General questions go through normally.
+
+- `/ui-ask R1.1 What stands out?` uses that tab for one question.
+- `/ui-target R1.1` pins that tab for page-related questions. `/ui-target auto` resumes following browser selections.
+- `/ui-compare R1.1 R2.1 How do they differ?` uses both named tabs.
+
+Use the tab IDs shown in your own session. Pi preserves your draft during browser changes and asks you to confirm the intended scope if it changed while drafting or became unavailable. A page-related question receives the public title, column labels, row counts and up to three short rows per requested tab. Pi attaches that sample to the current request, outside the saved conversation.
+
 ### Native browsing and selection
 
 Keep the existing business package, skill and MCP configuration. Enable Pi's built-in MCP and Codemode extensions for that source. If you use an explicit tool allowlist, include `codemode`, `ui_capabilities`, `ui_bind`, `ui_render` and the exact permitted MCP tools.
