@@ -239,29 +239,54 @@ def run_result_reconnect(root, standalone, pi, executable, browser_tmp):
 
     def check(root, env, link):
         browser = stack.enter_context(result_browser(root, env, executable, browser_tmp, init_script=fixture))
+        requests_before = FIXTURE.trace(root)
         browser("open", link)
         browser("wait", "--fn", "window.resultReconnect?.epoch === 1 && !document.querySelector('#filter').disabled")
         label = browser("get", "text", "#instance-label")
+        browser("focus", "#results")
 
-        for epoch, expected in [(1, 409), (2, "rejected")]:
-            new_filter = "North" if epoch == 1 else "West"
-            browser("eval", "resultReconnect.hold()")
-            edit_filter(browser, "South")
+        def reconnect(epoch):
             browser("wait", "--fn", f"resultReconnect.heldEpoch === {epoch}")
             browser("eval", "resultReconnect.disconnect()")
             browser("wait", "--fn", f"resultReconnect.epoch === {epoch + 1} && !document.querySelector('#filter').disabled")
-            edit_filter(browser, new_filter)
+
+        def settle(epoch, expected, version, ready_version, filter_value, visible_rows):
             browser("eval", f"resultReconnect.release({json.dumps(expected)})")
             browser("wait", "--fn", "resultReconnect.settled !== null")
-            state = json.loads(browser("eval", "({epoch: resultReconnect.epoch, settled: resultReconnect.settled, deletes: resultReconnect.deletes, "
+            browser("wait", f"#status[data-selection-version='{version}']")
+            state = json.loads(browser("eval", "({epoch: resultReconnect.epoch, readyVersion: resultReconnect.readyVersion, "
+                                       "settled: resultReconnect.settled, deletes: resultReconnect.deletes, focus: document.activeElement.id, "
                                        "label: document.querySelector('#instance-label').textContent, filter: document.querySelector('#filter').value, "
-                                       "status: document.querySelector('#status').textContent})"))
+                                       "rows: [...document.querySelectorAll('tbody tr:not([hidden])')].map(row => row.cells[0].textContent)})"))
             print(f"result-reconnect: settled epoch {epoch} on epoch {epoch + 1}: {state}", flush=True)
-            assert state == {"epoch": epoch + 1, "settled": expected, "deletes": 0, "label": label,
-                             "filter": new_filter, "status": "1 of 3 rows"}, state
-            browser("wait", f"#status[data-selection-version='{epoch}']")
-            cell = browser("get", "text", "tbody tr:not([hidden]) td:first-child")
-            assert cell.startswith(new_filter), cell
+            assert state == {"epoch": epoch + 1, "readyVersion": ready_version, "settled": expected, "deletes": 0,
+                             "focus": "results", "label": label, "filter": filter_value, "rows": visible_rows}, state
+
+        browser("eval", "resultReconnect.hold()")
+        edit_filter(browser, "South")
+        browser("wait", "--text", "1 of 3 rows")
+        reconnect(1)
+        settle(1, 409, 0, 0, "", ["North", "South", "West <img src=x>"])
+        assert json.loads(browser("eval", "({posts: resultReconnect.posts, selections: resultReconnect.selections})")) == {
+            "posts": [[1, [1]]], "selections": [],
+        }, "The reconnect must not send or commit an edit"
+
+        for epoch, expected, new_filter, row in [(2, 409, "North", "North"), (3, "rejected", "West", "West <img src=x>")]:
+            browser("eval", "resultReconnect.hold()")
+            edit_filter(browser, "South")
+            reconnect(epoch)
+            edit_filter(browser, new_filter)
+            settle(epoch, expected, epoch - 1, epoch - 2, new_filter, [row])
+
+        browser("eval", "resultReconnect.hold('response')")
+        edit_filter(browser, "South")
+        browser("wait", "#status[data-selection-version='3']")
+        reconnect(4)
+        settle(4, 200, 3, 3, "South", ["South"])
+        assert json.loads(browser("eval", "({posts: resultReconnect.posts, selections: resultReconnect.selections})")) == {
+            "posts": [[1, [1]], [2, [1]], [3, [0]], [3, [1]], [4, [2]], [4, [1]]], "selections": [[3, 1], [4, 2], [4, 3]],
+        }, "Only explicit edits may send selection changes"
+        assert FIXTURE.trace(root) == requests_before, "The browser caused extra model or tool work in Pi"
 
     with ExitStack() as stack:
         FIXTURE.run_page("page-slash", root, standalone, pi, browser_check=check)
@@ -357,7 +382,8 @@ def run_result_overlap(root, standalone, pi, executable, browser_tmp):
     env.update(UI_TEST_ACTION_GATE="1", UI_TEST_ACTION_OVERLAP="1")
     steer, follow_up = "My different question", "My queued terminal follow-up"
     fixture = root / "overlap-frames.js"
-    fixture.write_text("""window.resultActionFrames = [];
+    reconnect_fixture = HARNESS / "test/fixtures/result-reconnect.js"
+    fixture.write_text(reconnect_fixture.read_text() + """window.resultActionFrames = [];
 window.WebSocket = class extends WebSocket {
   constructor(...args) {
     super(...args);
@@ -374,8 +400,29 @@ window.WebSocket = class extends WebSocket {
         assert link, "Missing local result link"
         browser("open", link.group().decode())
         browser("wait", "--text", "3 of 3 rows")
-        browser("fill", "#filter", "South")
+
+        def edit_filter(value):
+            browser("eval", f"(() => {{ const input = document.querySelector('#filter'); input.value = {json.dumps(value)}; "
+                    "input.dispatchEvent(new Event('input', { bubbles: true })); })()")
+
+        edit_filter("South")
+        browser("wait", "#status[data-selection-version='1']")
         browser("wait", "#explain:enabled")
+        label = browser("get", "text", "#instance-label")
+        browser("eval", "resultReconnect.hold()")
+        edit_filter("North")
+        browser("wait", "--fn", "resultReconnect.heldEpoch === 1 && document.querySelector('#explain').disabled")
+        browser("eval", "resultReconnect.disconnect()")
+        browser("wait", "--fn", "resultReconnect.epoch === 2 && !document.querySelector('#explain').disabled")
+        browser("eval", "resultReconnect.release(409)")
+        browser("wait", "--fn", "resultReconnect.settled === 409")
+        assert browser("get", "text", "#instance-label") == label
+        assert browser("get", "text", "tbody tr:not([hidden]) td:first-child") == "South"
+        restored = json.loads(browser("eval", "({filter: document.querySelector('#filter').value, version: resultReconnect.readyVersion, "
+                                      "deletes: resultReconnect.deletes, posts: resultReconnect.posts, selections: resultReconnect.selections})"))
+        assert restored == {
+            "filter": "South", "version": 1, "deletes": 0, "posts": [[1, [1]], [1, [0]]], "selections": [[1, 1]],
+        }, restored
         browser("find", "role", "button", "click", "--name", "Explain visible rows", "--exact")
         until(lambda: any(e["kind"] == "explanation" and e["turn"] == 3 for e in FIXTURE.trace(root)), "in-flight explanation")
         return steer + "\r"
@@ -388,7 +435,9 @@ window.WebSocket = class extends WebSocket {
     def observe_page():
         frames = json.loads(browser("eval", "window.resultActionFrames"))
         frame, = frames
-        assert (frame["status"], frame["requestId"], frame["text"]) == ("text", 1, "Reading for South is 19.")
+        assert (frame["status"], frame["requestId"], frame["connectionVersion"], frame["selectionVersion"], frame["text"]) == (
+            "text", 1, 2, 1, "Reading for South is 19.",
+        )
         assert browser("get", "text", "#explanation") == frame["text"]
         page = browser("get", "text", "body")
         assert steer not in page and follow_up not in page and "Terminal reply for:" not in page
