@@ -7,9 +7,9 @@ export const RESULT_COMPONENT = "table";
 export const ACTION_TIMEOUT_MS = 45_000;
 const MAX_EXPLANATION_BYTES = 16 * 1024;
 
-type RequestAddress = ResultTarget & { component: typeof RESULT_COMPONENT; requestId: number };
+export type RequestAddress = ResultTarget & { component: typeof RESULT_COMPONENT; requestId: number };
 export type ResultAction = RequestAddress & (
-  { action: "explain" | "cancel" } | { action: "answer"; questionId: string; row: number } | { action: "update"; instruction: string }
+  { action: "explain" | "cancel" | "sample" | "refresh" } | { action: "answer"; questionId: string; row: number } | { action: "update"; instruction: string }
 );
 
 export type ResultReturn = { kind: "text"; text: string } | { kind: "ui"; replacement: Replacement } | { kind: "failed" | "timeout" };
@@ -44,7 +44,7 @@ export function parseResultAction(value: unknown): ResultAction | undefined {
         !Number.isSafeInteger(value.row) || Number(value.row) < 0) return;
   } else if (value.action === "update") {
     if (Object.keys(value).length !== 9 || !validInstruction(value.instruction)) return;
-  } else if ((value.action !== "explain" && value.action !== "cancel") || Object.keys(value).length !== 8) return;
+  } else if (!["explain", "cancel", "sample", "refresh"].some(action => action === value.action) || Object.keys(value).length !== 8) return;
   return value as ResultAction;
 }
 
@@ -52,7 +52,7 @@ export const validInstruction = (text: unknown): text is string =>
   typeof text === "string" && text.trim().length > 0 && text.length <= 512 && plain(text) === text;
 
 export const updatePrompt = (instruction: string, summary: unknown) =>
-  `The user explicitly requests an in-place update of the selected public result. Use only ui_render with title and JSX, optional publicTable and registered actions. The host chooses the target. Preserve compatible row selection. Give a complete terminal answer after the tool call.\n${JSON.stringify({ instruction, summary })}`;
+  `The user explicitly requests an in-place update of the selected public result. Use only ui_render with intent: "result-page", title and JSX, optional publicTable and registered actions. The host chooses the target. Preserve compatible row selection. Give a complete terminal answer after the tool call.\n${JSON.stringify({ instruction, summary })}`;
 
 export function explanation(table: ResultTable, rows: readonly number[] | null): string | undefined {
   if ((rows?.length ?? table.rows.length) === 0) return;

@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
-import { ACTION_TIMEOUT_MS, explanation, parseResultAction, returnText, updatePrompt, type ResultActionFrame, type ResultQuestion, type ResultRequest } from "./result-action.ts";
+import { ACTION_TIMEOUT_MS, explanation, parseResultAction, returnText, updatePrompt, type RequestAddress, type ResultActionFrame, type ResultQuestion, type ResultRequest } from "./result-action.ts";
+import type { DataBinding, DataReturn } from "./result-data.ts";
 import { retainRows, type CompiledResult, type Replacement, type ReplacementFrame } from "./result-replacement.ts";
 import type { ResultTable } from "./view.ts";
 
@@ -32,6 +33,7 @@ const assetFiles = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/result.js": ["result.js", "text/javascript; charset=utf-8"],
   "/actions.js": ["actions.js", "text/javascript; charset=utf-8"],
+  "/data.js": ["data.js", "text/javascript; charset=utf-8"],
   "/result.css": ["result.css", "text/css; charset=utf-8"],
 } as const;
 const RESULT_ROUTE = /^\/result\/([a-f0-9-]{36})\/instances(?:\/([a-f0-9-]{36})(?:\/(events|selection|action|replacement))?)?$/;
@@ -69,9 +71,11 @@ type Publication = {
   reference: string;
   label: string;
   body: string;
+  jsx?: ResultJsx;
   table: ResultTable;
   question?: ResultQuestion;
-  jsx?: ResultJsx;
+  binding?: DataBinding;
+  controlled: boolean;
   credential: Buffer;
   available: () => boolean;
   expires: number;
@@ -82,21 +86,27 @@ type Publication = {
 
 type Listener = { stop: AbortController; ready: Promise<string>; server?: ReturnType<typeof createServer> };
 type ActiveRequest = { request: ResultRequest; timer: NodeJS.Timeout; deadline: number; suppressed: boolean };
+type ActiveData = { target: ResultTarget; stop: AbortController };
 type Candidate = { target: ResultTarget; tab: Tab; id: string; table: ResultTable; jsx: CompiledResult;
   rows: readonly number[] | null; timer: NodeJS.Timeout; finish: (success: boolean) => void };
-type ResultFrame = ResultActionFrame | ReplacementFrame | (ResultTarget & (
-  { kind: "ready"; updateId?: string; rows?: readonly number[] | null; question?: { id: string; text: string } } | { kind: "selection" }
+type ResultFrame = ResultActionFrame | ReplacementFrame | (RequestAddress & { kind: "data" } & DataReturn) | (ResultTarget & (
+  { kind: "ready"; rows: ResultSelection["rows"]; updateId?: string; question?: { id: string; text: string } } | { kind: "selection" }
 ));
 type Options = {
   leaseMs?: number;
   actionTimeoutMs?: number;
+  allocateResultNumber?: () => number;
   onTab?: (label: string, open: boolean) => void;
   onDisconnect?: (label: string) => void;
+  onReconnect?: (selection: ResultSelection) => void;
   onSelection?: (selection: ResultSelection) => void;
   onReplace?: (selection: ResultSelection) => void;
   onUpdateFailure?: () => void;
   canExplain?: () => boolean;
+  canReadData?: () => boolean;
   onExplain?: (request: ResultRequest) => boolean;
+  approveData?: (label: string, scope: string, signal: AbortSignal) => Promise<boolean>;
+  onData?: (label: string, kind: "iris-sample" | "linked-issues", count: number) => void;
 };
 
 function matches(authorization: string | undefined, expected: Buffer) {
@@ -127,35 +137,39 @@ export class ResultServer {
   #labels = new Map<string, { resultId: string; instanceId: string }>();
   #listener?: Listener;
   #closed = false;
-  #publishing = 0;
+  #publishing = new Set<() => boolean>();
   #tabCount = 0;
   #nextResult = 0;
   #active?: ActiveRequest;
+  #data?: ActiveData;
   #candidate?: Candidate;
   #events = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: 1024, perMessageDeflate: false,
     handleProtocols: () => EVENT_PROTOCOL });
 
   constructor(private readonly now = () => performance.now(), private readonly options: Options = {}) {}
 
-  async publish(body: string, available: () => boolean, question?: ResultQuestion, jsx?: ResultJsx): Promise<{ reference: string; label: string }> {
-    if (this.#closed || !available()) throw new Error("Result is unavailable.");
+  async publish(body: string, available: () => boolean, current = available, question?: ResultQuestion,
+      controlled?: { binding?: DataBinding }, jsx?: ResultJsx): Promise<{ reference: string; label: string }> {
+    const canPublish = () => !this.#closed && current();
+    if (!canPublish()) throw new Error("Result is unavailable.");
     const table = JSON.parse(body) as ResultTable;
-    ++this.#publishing;
+    this.#publishing.add(canPublish);
     try {
       const host = await (this.#listener ??= this.#start()).ready;
-      if (this.#closed || !available()) throw new Error("Result is unavailable.");
+      if (!canPublish()) throw new Error("Result is unavailable.");
       if (this.#publications.size >= MAX_RESULTS) throw new Error("The local results limit has been reached.");
 
       const id = randomUUID();
       const reference = `http://${host}/#${id}`;
-      const label = `R${++this.#nextResult}`;
+      const label = `R${this.options.allocateResultNumber?.() ?? ++this.#nextResult}`;
       const expires = this.now() + RESULT_TTL_MS;
       const timer = setTimeout(() => this.revoke(id), RESULT_TTL_MS).unref();
       const credential = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
-      this.#publications.set(id, { reference, label, body, table, question, jsx, credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
+      this.#publications.set(id, { reference, label, body, jsx, table, question, binding: controlled?.binding, controlled: !!controlled,
+        credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
       return { reference, label };
     } finally {
-      --this.#publishing;
+      this.#publishing.delete(canPublish);
       this.#stopWhenIdle();
     }
   }
@@ -203,7 +217,7 @@ export class ResultServer {
       if (this.#candidate || !this.currentTarget(target)) return resolve(false);
       const result = this.#publications.get(target.resultId)!;
       const tab = result.tabs.get(target.instanceId)!;
-      if (result.question?.pending()) return resolve(false);
+      if (result.controlled || result.question?.pending()) return resolve(false);
       const previous = tab.revision?.table ?? result.table;
       const table = replacement.table ?? { ...previous, title: replacement.title };
       const { jsx } = replacement;
@@ -248,6 +262,7 @@ export class ResultServer {
     this.#closed = true;
     if (this.#active) clearTimeout(this.#active.timer);
     this.#active = undefined;
+    this.#data?.stop.abort();
     for (const id of this.#publications.keys()) this.revoke(id);
     this.#stopListener();
   }
@@ -265,6 +280,7 @@ export class ResultServer {
     if (!tab) return;
     result.tabs.delete(instanceId);
     this.#labels.delete(tab.label);
+    this.#cancelData(instanceId);
     this.#abortCandidate(tab);
     --this.#tabCount;
     clearTimeout(tab.lease?.timer);
@@ -292,7 +308,7 @@ export class ResultServer {
   }
 
   #stopWhenIdle() {
-    if (this.#publications.size === 0 && this.#publishing === 0) this.#stopListener();
+    if (this.#publications.size === 0 && this.#publishing.size === 0) this.#stopListener();
   }
 
   #stopListener() {
@@ -313,6 +329,8 @@ export class ResultServer {
       return [route, { type, body }] as const;
     })));
     signal.throwIfAborted();
+    // A newer admitted call can keep a shared startup live after the first call expires.
+    if (!Array.from(this.#publishing).some(current => current())) throw new Error("Result is unavailable.");
     let host: string;
     const server = createServer({ maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 5000 }, (request, response) => {
       void this.#serve(request, response, host, assets).catch(() => {
@@ -406,7 +424,8 @@ export class ResultServer {
     const registered = jsx && "code" in jsx ? jsx.actions : undefined;
     if (action === "selection") return jsx === undefined || registered?.includes("select")
       ? this.#select(request, response, resultId, instanceId, result, tab) : reply(response, 404);
-    if (action === "action") return this.#action(request, response, resultId, instanceId, result, tab);
+    if (action === "action") return jsx === undefined || registered?.some(name => name === "answer" || name === "explain" || name === "update")
+      ? this.#action(request, response, resultId, instanceId, result, tab) : reply(response, 404);
     if (action === "replacement") return this.#ackReplacement(request, response, resultId, instanceId, tab);
     this.#release(result, instanceId);
     reply(response, 204);
@@ -425,8 +444,10 @@ export class ResultServer {
     this.#lease(result, id, tab);
     const instance = JSON.stringify({ ...this.#selection(resultId, id, tab).target, label: tab.label, token });
     const expiresIn = Math.max(0, Math.floor(result.expires - this.now()));
+    const binding = result.binding ? `,"binding":${JSON.stringify(result.binding.descriptor)}` : "";
+    const controlled = result.controlled ? ',"controlled":true' : "";
     const jsx = result.jsx === undefined ? "" : `,"jsx":${JSON.stringify(result.jsx)}`;
-    reply(response, 201, `{"instance":${instance},"expiresIn":${expiresIn},"table":${result.body}${jsx}}`, "application/json; charset=utf-8");
+    reply(response, 201, `{"instance":${instance},"expiresIn":${expiresIn},"table":${result.body}${controlled}${binding}${jsx}}`, "application/json; charset=utf-8");
     this.#tabChanged(tab.label, true);
   }
 
@@ -441,6 +462,7 @@ export class ResultServer {
     socket.once("close", code => {
       if (result.tabs.get(instanceId) !== tab || tab.socket !== socket) return;
       tab.socket = undefined;
+      this.#cancelData(instanceId);
       this.#abortCandidate(tab);
       if (code === TAB_RELEASED) this.#release(result, instanceId);
       else {
@@ -449,11 +471,13 @@ export class ResultServer {
       }
     });
     const question = tab.revision ? undefined : result.question;
-    const jsx = this.#jsx(result, tab);
-    this.#send(tab, { kind: "ready", ...this.#selection(resultId, instanceId, tab).target,
+    const selection = this.#selection(resultId, instanceId, tab);
+    this.#send(tab, { kind: "ready", ...selection.target, rows: tab.rows,
       ...(tab.revision ? { updateId: tab.revision.id } : {}),
-      ...(jsx && "code" in jsx && jsx.actions?.includes("select") ? { rows: tab.rows } : {}),
       ...(question?.pending() ? { question: { id: question.id, text: question.text } } : {}) });
+    if (tab.connectionVersion > 1) {
+      try { this.options.onReconnect?.(selection); } catch { /* A UI observer cannot interrupt connection setup. */ }
+    }
   }
 
   async #select(request: IncomingMessage, response: ServerResponse, resultId: string, instanceId: string, result: Publication, tab: Tab) {
@@ -473,6 +497,7 @@ export class ResultServer {
     if (same) return reply(response, 204);
     tab.rows = rows === null ? null : Object.freeze(rows);
     ++tab.selectionVersion;
+    this.#cancelData(instanceId);
     const selection = this.#selection(resultId, instanceId, tab);
     this.#send(tab, { kind: "selection", ...selection.target });
     try { this.options.onSelection?.(selection); } catch { /* A trusted observer cannot interrupt delivery. */ }
@@ -520,7 +545,11 @@ export class ResultServer {
     if (tab.socket?.readyState !== WebSocket.OPEN || !this.#versionsMatch(tab, action)) return reply(response, 409);
 
     const jsx = this.#jsx(result, tab);
-    if (action.action !== "cancel" && jsx !== undefined && (!("code" in jsx) || !jsx.actions?.includes(action.action))) return reply(response, 404);
+    if (action.action === "sample" || action.action === "refresh") {
+      if (jsx !== undefined) return reply(response, 404);
+    } else if (action.action !== "cancel" && jsx !== undefined && (!("code" in jsx) || !jsx.actions?.includes(action.action))) {
+      return reply(response, 404);
+    }
     if (action.action === "update" && jsx === undefined) return reply(response, 404);
     const active = this.#active;
     if (action.action === "cancel") {
@@ -533,13 +562,27 @@ export class ResultServer {
     }
     if (action.requestId <= tab.lastRequest) return reply(response, 409);
     tab.lastRequest = action.requestId;
-    if (active || this.#candidate?.tab === tab) return reply(response, 423);
+    if (active || this.#data || this.#candidate?.tab === tab) return reply(response, 423);
     if (action.action === "answer") {
       const question = tab.revision ? undefined : result.question;
       if (!question || question.id !== action.questionId || !question.pending()) return reply(response, 410);
       if (action.row >= result.table.rows.length || (tab.rows !== null && !tab.rows.includes(action.row))) return reply(response, 400);
       return reply(response, question.answer(action.row) ? 204 : 410);
     }
+
+    if (action.action === "sample" || action.action === "refresh") {
+      const { binding } = result;
+      if (binding?.descriptor.action !== action.action || !this.options.approveData) return reply(response, 403);
+      if (this.options.canReadData?.() === false) return reply(response, 423);
+      const { target } = this.#selection(resultId, instanceId, tab);
+      const address = Object.freeze({ ...target, component: action.component, requestId: action.requestId });
+      reply(response, 202);
+      void this.#readData(tab, target, address, binding);
+      return;
+    }
+
+    // Controlled publications do not route work to the model.
+    if (result.controlled) return reply(response, 403);
 
     if (!this.options.onExplain || this.options.canExplain?.() === false) return reply(response, 423);
     const { target } = this.#selection(resultId, instanceId, tab);
@@ -579,6 +622,53 @@ export class ResultServer {
     reply(response, 423);
   }
 
+  #cancelData(instanceId: string) {
+    if (this.#data?.target.instanceId === instanceId) this.#data.stop.abort();
+  }
+
+  async #readData(tab: Tab, target: ResultTarget, address: RequestAddress, binding: DataBinding) {
+    const stop = new AbortController();
+    const work = this.#data = { target, stop };
+    const duration = this.options.actionTimeoutMs ?? ACTION_TIMEOUT_MS;
+    const deadline = this.now() + duration;
+    let finished = false;
+    let approved = false;
+    const live = () => this.#data === work && !finished && !stop.signal.aborted && !!this.currentTarget(target);
+    const current = () => this.now() < deadline && live();
+    const finish = (value: DataReturn) => {
+      if (!live()) return;
+      finished = true;
+      if (this.now() >= deadline || (!approved && "data" in value)) value = { failure: "unavailable" };
+      const frame = JSON.stringify({ kind: "data", ...address, ...value });
+      if (Buffer.byteLength(frame) > 512 * 1024) {
+        this.#send(tab, { kind: "data", ...address, failure: "incomplete" });
+        return;
+      }
+      if (this.#sendEncoded(tab, frame) && "data" in value) {
+        const data = value.data;
+        try { this.options.onData?.(tab.label, data.type, data.type === "iris-sample" ? data.rows.length : data.issues.length); }
+        catch { /* A terminal observer cannot interrupt data delivery. */ }
+      }
+    };
+    const timer = setTimeout(() => {
+      finish({ failure: "unavailable" });
+      stop.abort();
+    }, duration).unref();
+    try {
+      const approve = async () => {
+        approved = current() && !!await this.options.approveData?.(tab.label, binding.descriptor.scope, stop.signal) && current();
+        return approved;
+      };
+      await binding.read({ target, label: tab.label, signal: stop.signal, current, approve, finish });
+    } catch { /* Adapter errors may contain private details. */ }
+    finally {
+      finish({ failure: "unavailable" });
+      stop.abort();
+      clearTimeout(timer);
+      if (this.#data === work) this.#data = undefined;
+    }
+  }
+
   #versionsMatch(tab: Tab, target: Pick<ResultTarget, "viewVersion" | "selectionVersion" | "connectionVersion">) {
     return target.viewVersion === tab.viewVersion && target.selectionVersion === tab.selectionVersion &&
       target.connectionVersion === tab.connectionVersion;
@@ -590,10 +680,18 @@ export class ResultServer {
   }
 
   #send(tab: Tab, frame: ResultFrame) {
+    return this.#sendEncoded(tab, JSON.stringify(frame));
+  }
+
+  #sendEncoded(tab: Tab, frame: string) {
     const socket = tab.socket;
     // Keep at most one pending frame. A slow client can reconnect for its current version.
-    if (socket?.readyState !== WebSocket.OPEN) return;
-    if (socket.bufferedAmount > 0) socket.terminate();
-    else socket.send(JSON.stringify(frame));
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    if (socket.bufferedAmount > 0) {
+      socket.terminate();
+      return false;
+    }
+    socket.send(frame);
+    return true;
   }
 }

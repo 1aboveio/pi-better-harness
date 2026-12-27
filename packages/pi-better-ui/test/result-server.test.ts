@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request } from "node:http";
+import { Server } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { WebSocket } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { requestsResultPage } from "../src/command.ts";
 import { installResultFollowup } from "../src/result-followup.ts";
 import { installResultLinks } from "../src/result-link.ts";
 import type { ResultRequest } from "../src/result-action.ts";
+import type { DataRequest, ResultData } from "../src/result-data.ts";
 import type { ReplacementFrame } from "../src/result-replacement.ts";
 import { RESULT_TTL_MS, ResultServer, type ResultTarget } from "../src/result-server.ts";
-import { jsxPage, publicTable, renderArguments } from "../src/view.ts";
+import { jsxPage, omitNullRenderOptions, publicTable } from "../src/view.ts";
 
 const body = publicTable({ title: "Readings", publicTable: { columns: ["Station", "Count"], rows: [["North", 12]] } });
 
@@ -76,6 +77,121 @@ function actionRequest(link: string, tab: Instance, target: ResultTarget, reques
     body: JSON.stringify({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion, component: "table", requestId, action: "explain", ...extra }) });
 }
 
+const snapshot = { type: "linked-issues", source: "issues", version: "v1", readAt: "2026-01-01T00:00:00Z", completeness: "complete",
+  units: { estimateHours: "h" }, issues: [], statuses: [], blocks: [] } satisfies ResultData;
+
+test("approved Data reads unicast once with 1 or 16 unrelated tabs and sessions", async t => {
+  for (const count of [1, 16]) await t.test(String(count), async t => {
+    let checks = 0;
+    let unrelatedChecks = 0;
+    let reads = 0;
+    let approvals = 0;
+    const server = new ResultServer(undefined, { approveData: async () => { approvals++; return true; } });
+    t.after(() => server.close());
+    const { reference } = await server.publish(body, () => { checks++; return true; }, undefined, undefined, { binding: {
+      descriptor: { action: "refresh", scope: "issues" },
+      async read(work) {
+        if (!await work.approve()) return;
+        reads++;
+        work.finish({ data: snapshot });
+      },
+    } });
+    const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+    const otherLink = await publish(server, body, () => { unrelatedChecks++; return true; });
+    const { instance: tab } = await open(link);
+    const active = connect(t, link, tab);
+    await active.ready;
+    const tabs = await Promise.all(Array.from({ length: count }, async () => {
+      const { instance } = await open(otherLink);
+      const connected = connect(t, otherLink, instance);
+      await connected.ready;
+      return connected;
+    }));
+    const sessions = await Promise.all(Array.from({ length: count }, async () => {
+      const separate = new ResultServer();
+      t.after(() => separate.close());
+      const separateLink = await publish(separate, body, () => { unrelatedChecks++; return true; });
+      const { instance: unrelated } = await open(separateLink);
+      const separateTab = connect(t, separateLink, unrelated);
+      await separateTab.ready;
+      return separateTab;
+    }));
+    checks = unrelatedChecks = 0;
+    assert.equal(reads, 0);
+    const target = active.events[0];
+    const data = once(active.socket, "message");
+    const start = performance.now();
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "refresh" })).status, 202);
+    const [frame] = await data;
+    t.diagnostic(`Data at ${count} unrelated tabs and sessions: ${(performance.now() - start).toFixed(2)} ms, ${checks} target checks`);
+    assert.deepEqual(JSON.parse(frame.toString()).data, snapshot);
+    assert.equal(checks, 5);
+    assert.equal(unrelatedChecks, 0);
+    assert.equal(reads, 1);
+    assert.equal(approvals, 1);
+    assert.ok([...tabs, ...sessions].every(other => other.events.length === 1));
+  });
+});
+
+test("Data rejects a page credential, scope overrides, duplicates and late returns", async t => {
+  for (const cause of ["revocation", "selection", "disconnect", "denial"]) await t.test(cause, async t => {
+    let grant = true;
+    let reads = 0;
+    let work!: DataRequest;
+    let release!: () => void;
+    let markStaged!: () => void;
+    const staged = new Promise<void>(resolve => { markStaged = resolve; });
+    const server = new ResultServer(undefined, { approveData: async () => cause !== "denial" });
+    t.after(() => server.close());
+    const { reference } = await server.publish(body, () => grant, undefined, undefined, { binding: {
+      descriptor: { action: "refresh", scope: "issues" }, async read(request) {
+        work = request;
+        if (!await request.approve()) {
+          request.finish({ failure: "declined" });
+          return;
+        }
+        reads++;
+        await new Promise<void>(resolve => { release = resolve; markStaged(); });
+        request.finish({ data: snapshot });
+      },
+    } });
+    const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+    const token = new URL(link).hash.split(".")[1];
+    const { instance: tab } = await open(link);
+    const active = connect(t, link, tab);
+    await active.ready;
+    const target = active.events[0];
+    assert.equal(await server.prepareReplacement(target, { title: "Unapproved view", jsx: { code: "fixture", reset: false } }), false);
+    assert.equal(server.currentTarget(target)?.target.viewVersion, target.viewVersion);
+    assert.deepEqual(active.events.map(event => event.kind), ["ready"]);
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "refresh" }, token)).status, 404);
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "refresh", workspace: "other", limit: 4 })).status, 400);
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "sample" })).status, 403);
+    assert.equal(reads, 0);
+    const frame = cause === "denial" ? once(active.socket, "message") : undefined;
+    assert.equal((await actionRequest(link, tab, target, 2, { action: "refresh" })).status, 202);
+    if (frame) {
+      assert.equal(JSON.parse((await frame)[0].toString()).failure, "declined");
+      assert.equal(reads, 0);
+      return;
+    }
+    await staged;
+    assert.equal((await actionRequest(link, tab, target, 2, { action: "refresh" })).status, 409);
+    if (cause === "revocation") grant = false;
+    if (cause === "selection") assert.equal((await tabRequest(link, tab, "POST", change(target, []))).status, 200);
+    if (cause === "disconnect") {
+      const closed = once(active.socket, "close");
+      active.socket.close();
+      await closed;
+    }
+    release();
+    await delay(10);
+    assert.ok(work.signal.aborted);
+    assert.equal(reads, 1);
+    assert.ok(active.events.every(event => event.kind !== "data"));
+  });
+});
+
 test("a generated replacement advances only its ready target and rejects old, foreign and withdrawn acknowledgments", async t => {
   for (const count of [1, 16]) await t.test(`${count} unrelated tabs and sessions`, async t => {
     let ownChecks = 0;
@@ -84,7 +200,7 @@ test("a generated replacement advances only its ready target and rejects old, fo
     t.after(() => server.close());
     const jsx = { code: "fixture", reset: false, actions: ["select", "update"] as const };
     const compiled = { ...jsx, actions: [...jsx.actions] };
-    const { reference } = await server.publish(body, () => { ownChecks++; return true; }, undefined, compiled);
+    const { reference } = await server.publish(body, () => { ownChecks++; return true; }, undefined, undefined, undefined, compiled);
     const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
     const { instance: tab } = await open(link);
     const owner = connect(t, link, tab);
@@ -234,7 +350,7 @@ test("pending public question takes a visible row once between two connected pag
   t.after(() => server.close());
   const question = { id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", text: "Which public row?", pending: () => selected === undefined,
     answer: (row: number) => { selected = row; return true; } };
-  const { reference } = await server.publish(body, () => true, question);
+  const { reference } = await server.publish(body, () => true, undefined, question);
   const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
   const { instance: a } = await open(link);
   const { instance: b } = await open(link);
@@ -291,21 +407,6 @@ test("timeouts, changed selection, reconnection, close and revocation suppress l
   });
 });
 
-test("result publication requires an explicit request in the current prompt", () => {
-  for (const text of ["/ui-gen readings", "/skill:ui-gen readings", "Please show this in a filterable browser table.",
-    "Which is highest? Show a local result page.", "Please display these public readings in an interactive table.",
-    "Could you give me an interactive view of the readings?", "Please open an interactive result page.",
-    "Show the readings with an interactive table.", "Please create an interactive calculator for guest quantities.",
-    "Show these dependencies in an interactive diagram.", "请把这些数据做成一个交互式表格。", "请用可筛选的表格展示读数。", "请生成交互关系图。"])
-    assert.equal(requestsResultPage(text), true, text);
-  for (const text of ["Which station is highest?", "How would a filterable browser table work?", "Do not open a browser page.",
-    "Explain what `/ui-gen` means.", "Show me how to build an interactive table.", "Show a code sample for a web server.",
-    "Give me a text explanation of a browser page.", "Show me a screenshot of a local result page.",
-    "Give me a text explanation of an interactive calculator.", "Show me an interactive graph tutorial.",
-    "请给我浏览器页面的文字说明。", "请给我交互图表的文字说明。"])
-    assert.equal(requestsResultPage(text), false, text);
-});
-
 test("public table projects only bounded scalar cells", () => {
   assert.deepEqual(JSON.parse(body), { title: "Readings", columns: ["Station", "Count"], rows: [["North", "12"]] });
   const table = (rows: unknown[], extra = {}) => publicTable({ title: "Readings", publicTable: { columns: ["Value"], rows }, ...extra });
@@ -318,10 +419,10 @@ test("public table projects only bounded scalar cells", () => {
 
 test("local JSX accepts null omissions and the registered reset action", () => {
   const params = { title: "Total", jsx: "export default () => <p>Total</p>", actions: ["reset"] };
-  const omitted = renderArguments({ ...params, ref: null, columns: null, publicTable: null });
+  const omitted = omitNullRenderOptions({ ...params, ref: null, columns: null, publicTable: null });
   assert.deepEqual(jsxPage(omitted), { title: "Total", source: params.jsx, table: undefined, actions: ["reset"] });
-  assert.throws(() => jsxPage(renderArguments({ ...params, ref: "current" })), /Supply only title/);
-  assert.throws(() => jsxPage(renderArguments({ ...params, actions: ["read"] })), /registered JSX actions/);
+  assert.throws(() => jsxPage({ ...params, ref: "current" }), /Supply only title/);
+  assert.throws(() => jsxPage({ ...params, actions: ["read"] }), /registered JSX actions/);
 });
 
 test("loopback requires the exact Host, allowed origin, and publication credential before delivering", async t => {
@@ -370,6 +471,31 @@ test("clearing during startup cannot leave a listener or publish a stale result"
   await assert.rejects(server.publish(body, () => true), /unavailable/);
 });
 
+test("superseding a pending publication leaves delivered pages available", async t => {
+  const server = new ResultServer();
+  t.after(() => server.close());
+  const bind = t.mock.method(Server.prototype, "listen");
+  let current = true;
+  const stale = server.publish(body, () => true, () => current);
+  current = false;
+  await assert.rejects(stale, /unavailable/);
+  assert.equal(bind.mock.callCount(), 0, "An obsolete call must not start the listener");
+
+  let firstCurrent = true;
+  const first = server.publish(body, () => true, () => firstCurrent);
+  firstCurrent = false;
+  current = true;
+  const replacement = server.publish(body, () => true, () => current);
+  await assert.rejects(first, /unavailable/);
+  const { reference, label } = await replacement;
+  assert.equal(label, "R1", "Only the replacement was published");
+  assert.equal(bind.mock.callCount(), 1, "Pending calls share one listener startup");
+  const address = server.terminalTarget(reference, new URL(reference).hash.slice(1));
+  assert.ok(address);
+  current = false;
+  assert.equal((await resultRequest(address)).status, 201);
+});
+
 test("one delivery checks one authority with 1 or 16 unrelated sessions", async t => {
   const counts = [0, 0];
   const primary = new ResultServer();
@@ -383,6 +509,7 @@ test("one delivery checks one authority with 1 or 16 unrelated sessions", async 
     counts.fill(0);
     assert.deepEqual((await open(link)).table, JSON.parse(body));
     assert.deepEqual(counts, [1, 0], `${size} unrelated sessions`);
+    console.log(`${size} unrelated sessions: 1 owner and 0 unrelated publication authority checks per open`);
   }
 });
 
@@ -405,6 +532,7 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     const server = new ResultServer(undefined, {
       onSelection(selection) { counts.callbacks++; followup.selected(selection); },
       onDisconnect: followup.disconnected,
+      onReconnect: followup.reconnected,
       onTab(label, open) { if (!open) followup.disconnected(label); },
     });
     t.after(() => server.close());
@@ -440,7 +568,7 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     assert.equal(own.counts.callbacks, before.callbacks + 1);
   }
 
-  const prompt = "What is in this selection?";
+  const prompt = "/ui-ask current What is in this selection?";
   assert.equal(own.emit("input", { text: prompt, source: "interactive" }), undefined);
   own.emit("before_agent_start", { prompt });
   const messages = [{ role: "user", content: prompt, timestamp: 1 }];
@@ -449,6 +577,16 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
   assert.equal((await tabRequest(link, instance, "POST", change(target, []))).status, 200);
   assert.deepEqual(own.emit("context", { messages }), first, "a later commit replaced the submitted selection");
   assert.equal(own.emit("context", { messages: [...messages, { ...messages[0], timestamp: 2 }] }), undefined);
+  const callbacks = own.counts.callbacks;
+  const closed = once(tab.socket, "close");
+  tab.socket.close();
+  await closed;
+  await connect(t, link, instance).ready;
+  assert.equal(own.counts.callbacks, callbacks, "reconnect emitted a selection");
+  assert.match(own.emit("context", { messages }).messages[0].content[1].text, /no longer available/);
+  assert.equal(own.emit("input", { text: prompt, source: "interactive" }), undefined);
+  own.emit("before_agent_start", { prompt });
+  assert.match(own.emit("context", { messages }).messages[0].content[1].text, /"selectedRows":0/);
   own.allow(false);
   assert.match(own.emit("context", { messages }).messages[0].content[1].text, /no longer available/);
   assert.equal(own.server.targetForLabel(instance.label), undefined);

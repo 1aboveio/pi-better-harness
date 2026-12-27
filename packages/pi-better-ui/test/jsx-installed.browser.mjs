@@ -110,9 +110,13 @@ try {
     const copyWorker = copy.workers()[0];
     assert.ok(copyWorker);
     const workerClosed = copyWorker.waitForEvent("close", { timeout: 4500 });
-    const released = await copy.request.delete(`${instanceResponse.url()}/${instance.instanceId}`, {
-      headers: { Authorization: `Bearer ${instance.token}` },
-    });
+    const tabUrl = `${instanceResponse.url()}/${instance.instanceId}`;
+    const headers = { Authorization: `Bearer ${instance.token}` };
+    for (const route of ["selection", "action"]) {
+      const refused = await copy.request.post(`${tabUrl}/${route}`, { headers, data: {} });
+      assert.equal(refused.status(), 404);
+    }
+    const released = await copy.request.delete(tabUrl, { headers });
     assert.equal(released.status(), 204);
     await workerClosed;
     await copy.getByText("This link is missing, expired, or no longer available.").waitFor();

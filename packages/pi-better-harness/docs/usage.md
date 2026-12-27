@@ -49,7 +49,7 @@ again. The explicit installer removes the selected registration instead.
 
 Save a Goal using `update_todo` with a `goal` object containing an `objective`,
 optional `doneWhen` criteria and `boundaries`. Supply `todo` to record the steps.
-Use `newTask: true` when switching to unrelated work. The previous `outcome`
+Use `newTask: true` for unrelated work when no unfinished Goal owns execution. The previous `outcome`
 field remains an alias for `goal`. Old sessions and settings work without migration.
 
 The panel shows the objective and task progress. **Ready** means work is
@@ -87,8 +87,13 @@ Harness packages do not write to Pi's status bar. Goal holds and resume
 instructions remain available through `/goal`; permission checks are unchanged.
 
 Workflow task plans retain their own schema, revision checks and source requirements.
-Use `newTask: true` with a Goal when switching to unrelated work; omit it for
-corrections to the current task. Session state follows the active branch and survives
+To replace a running, paused or budget-limited Goal, enter `/goal <objective>` or
+invoke the new coordinator skill and confirm the switch. In headless mode use
+`/goal --replace <objective>`. The `update_todo` and `dynamic_workflow` tools
+cannot authorize a switch. When defining a dynamic workflow for an active Goal,
+use the exact objective returned by `get_goal`. If you provide `goalId`, it must
+also match. Omit `newTask` for corrections to the current task.
+Session state follows the active branch and survives
 compaction and reload. Existing Plan histories remain readable as Todo.
 
 ### Durable work ledgers

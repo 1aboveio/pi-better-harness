@@ -104,7 +104,8 @@ const fiber = renderer.createContainer(root, ConcurrentRoot, null, false, null, 
 const published = new Map<number, { node: GuestNode; children: number[]; serialized: string }>();
 const handlers = new Map<number, Map<EventName, Handler>>();
 let roots: number[] | undefined;
-let captureRoute: { id: number; start: Pointer; cancel: Handler; retired: boolean } | undefined;
+let captureRoute: { id: number; gesture: number; start: Pointer; cancel: Handler; retired: boolean } | undefined;
+const completedGestures = new Set<number>();
 
 export function flush() {
   for (let i = 0; i < limits.queue; i++) {
@@ -210,22 +211,28 @@ export function dispatch(raw: string) {
   const event: ViewEvent = parse(raw);
   if (!validEvent(event)) throw Error("BETTER_UI_RENDER");
   let { value } = event;
+  const { gesture } = event;
   const routes = handlers.get(event.id);
   let handler = routes?.get(event.name);
-  if (event.capture) {
+  if (gesture?.phase === "activate") {
+    if (!completedGestures.delete(gesture.id)) return;
+  } else if (gesture) {
     const pointer = value as Pointer;
-    if (event.capture === "begin") {
+    if (gesture.phase === "begin") {
       const cancel = routes?.get("pointercancel");
-      if (cancel) captureRoute = { id: event.id, start: pointer, cancel, retired: false };
+      if (cancel) captureRoute = { id: event.id, gesture: gesture.id, start: { ...pointer }, cancel, retired: false };
     } else {
       const active = captureRoute;
-      if (!active || active.id !== event.id || active.start.pointerId !== pointer.pointerId) return;
+      if (!active || active.gesture !== gesture.id || active.id !== event.id || active.start.pointerId !== pointer.pointerId) return;
       captureRoute = undefined;
-      // The host can queue an up before the down commit changes the route.
-      if (event.capture === "end" && (active.retired || !handler)) {
+      if (gesture.phase === "end" && !active.retired && handler) {
+        // Capture outcomes only authorize activation for the same gesture, once.
+        if (completedGestures.size >= limits.queue) completedGestures.delete(completedGestures.values().next().value!);
+        completedGestures.add(gesture.id);
+      } else {
         handler = routes?.get("pointercancel") ?? active.cancel;
-        value = { ...active.start, button: -1, buttons: 0 };
-      } else if (event.capture === "cancel") handler ??= active.cancel;
+        if (gesture.phase === "end") value = { ...active.start, button: -1, buttons: 0 };
+      }
     }
   }
   if (handler) renderer.flushSyncFromReconciler(() => handler(value));

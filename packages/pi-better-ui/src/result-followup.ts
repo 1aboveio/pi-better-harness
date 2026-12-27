@@ -3,13 +3,16 @@ import type { ResultSelection, ResultServer, ResultTarget } from "./result-serve
 import { updatePrompt, validInstruction } from "./result-action.ts";
 
 const STATUS = "pi-better-ui:result-target";
-const LABEL = /^R[1-9]\d*\.[1-9]\d*$/i;
-const PAGE_REFERENCE = /\b(?:this|these|current)\s+(?:selection|selected rows|rows|part|subset|tab|result|table|page)\b|这(?:个|些|一)?(?:选区|选中|几行|部分|结果|表格|页面)|当前(?:选区|选中|结果|表格|页面)/i;
-const COMPARISON = /\b(?:compare|versus|vs\.?|differ\w*|other (?:group|tab|page|selection))\b|比较|对比|区别|差异|另(?:一|个)/i;
-const ASK = "Use /ui-ask R1.1 <question> or /ui-compare R1.1 R2.1 <question> with your tab IDs.";
+const ASK = "Use /ui-ask current <question>, /ui-ask R1.1 <question>, or /ui-compare R1.1 R2.1 <question>.";
 
 type TargetState = { selection: ResultSelection; unavailable?: true };
 type Capture = { prompt: string; server: ResultServer; targets: ResultTarget[]; context: string; update?: true; userTimestamp?: number };
+
+function takeToken(text: string): [string, string] {
+  let end = 0;
+  while (end < text.length && text[end].trim()) end++;
+  return [text.slice(0, end), text.slice(end).trimStart()];
+}
 
 export function installResultFollowup(pi: ExtensionAPI, browser: () => ResultServer | undefined) {
   let ui: ExtensionUIContext | undefined;
@@ -51,7 +54,7 @@ export function installResultFollowup(pi: ExtensionAPI, browser: () => ResultSer
       if (choice === "auto") {
         pinned = undefined;
       } else {
-        const selection = LABEL.test(choice) ? browser()?.targetForLabel(choice.toUpperCase()) : undefined;
+        const selection = browser()?.targetForLabel(choice.toUpperCase());
         if (!selection) {
           ui.notify("Choose an open result tab with /ui-target R1.1, or use /ui-target auto.", "warning");
           return;
@@ -66,10 +69,8 @@ export function installResultFollowup(pi: ExtensionAPI, browser: () => ResultSer
   pi.on("input", (event, ctx) => {
     pending = undefined;
     if (!ui || ctx.mode !== "tui" || event.source !== "interactive") return;
-    const text = event.text.trim();
-    const explicit = /^\/(ui-ask|ui-compare|ui-update)(?:\s|$)/.exec(text);
-    const implicit = (target() || browser()) && !text.startsWith("/") && PAGE_REFERENCE.test(text);
-    if (!explicit && !implicit) {
+    const [command, args] = takeToken(event.text.trim());
+    if (command !== "/ui-ask" && command !== "/ui-compare" && command !== "/ui-update") {
       draftChanged = false;
       draw();
       return;
@@ -82,30 +83,25 @@ export function installResultFollowup(pi: ExtensionAPI, browser: () => ResultSer
     if (!ctx.isIdle() || event.streamingBehavior) return clarify("Pi is busy. Submit this question again when it is idle.");
 
     const server = browser();
+    const [first, rest] = takeToken(args);
+    const compare = command === "/ui-compare";
+    const [second, question] = compare ? takeToken(rest) : [undefined, rest];
+    if (!first || !question || (compare && !second)) return clarify("Specify the tab IDs and a question.");
     const selections: ResultSelection[] = [];
-    let instruction: string | undefined;
-    if (explicit) {
-      const compare = explicit[1] === "ui-compare";
-      const args = text.slice(explicit[0].length).trim();
-      const match = (compare ? /^(\S+)\s+(\S+)\s+\S/ : /^(\S+)\s+\S/).exec(args);
-      if (!match || match.slice(1).some(label => !LABEL.test(label))) return clarify("Specify the tab IDs and a question.");
-      const labels = match.slice(1);
-      if (explicit[1] === "ui-update") {
-        instruction = args.slice(labels[0].length).trim();
-        if (!validInstruction(instruction)) return clarify("Describe the requested view in up to 512 characters.");
-      }
-      for (const label of labels) {
+    const instruction = command === "/ui-update" ? question : undefined;
+    if (instruction !== undefined && !validInstruction(instruction)) return clarify("Describe the requested view in up to 512 characters.");
+    if (!compare && !instruction && first === "current") {
+      const state = target();
+      if (!state || state.unavailable) return clarify("Choose an available result tab.");
+      if (draftChanged) return clarify("The result selection changed while you were drafting. Confirm the intended tab.");
+      selections.push(state.selection);
+    } else {
+      for (const label of second ? [first, second] : [first]) {
         const selection = server?.targetForLabel(label.toUpperCase());
         if (!selection) return clarify(`Result tab ${label} is unavailable.`);
         if (selections[0]?.label === selection.label) return clarify("Choose two different tabs to compare.");
         selections.push(selection);
       }
-    } else {
-      if (COMPARISON.test(text)) return clarify("Which two result tabs should Pi compare?");
-      const state = target();
-      if (!state || state.unavailable) return clarify("Choose an available result tab.");
-      if (draftChanged) return clarify("The result selection changed while you were drafting. Confirm the intended tab.");
-      selections.push(state.selection);
     }
 
     if (!server) return clarify("Choose an available result tab.");
@@ -166,6 +162,19 @@ export function installResultFollowup(pi: ExtensionAPI, browser: () => ResultSer
       if (latest?.selection.label === label) latest.unavailable = true;
       if (pinned?.selection.label === label) pinned.unavailable = true;
       if (target()?.selection.label === label) draw();
+    },
+    reconnected(selection: ResultSelection) {
+      const next = selection.target;
+      for (const state of [latest, pinned]) {
+        if (!state?.unavailable) continue;
+        const previous = state.selection.target;
+        if (previous.resultId !== next.resultId || previous.instanceId !== next.instanceId ||
+            previous.viewVersion !== next.viewVersion || previous.selectionVersion !== next.selectionVersion ||
+            previous.connectionVersion >= next.connectionVersion) continue;
+        state.selection = selection;
+        delete state.unavailable;
+        if (target() === state) draw();
+      }
     },
     clear() {
       // Keep the invalid identity until a new session or a deliberate selection. This prevents

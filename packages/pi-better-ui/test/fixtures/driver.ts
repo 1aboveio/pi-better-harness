@@ -3,14 +3,16 @@ import { createHash } from "node:crypto";
 import { Server } from "node:net";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { PiUiHandle } from "../../src/interaction.ts";
 
 const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
 const resultPage = scenario?.startsWith("page-");
 const jsxPage = scenario?.startsWith("page-jsx");
-const followup = scenario === "page-followup";
+const overlap = process.env.UI_TEST_ACTION_OVERLAP === "1";
+const staleLabel = scenario === "page-stale-label";
+const followup = scenario === "page-followup" || staleLabel;
 const generated = scenario === "page-generated" || scenario === "page-generated-question";
 const questionPage = scenario === "page-question" || scenario === "page-generated-question";
 const generatedRows = { columns: ["Year", "Count"], rows: [[2024, 12], [2025, 19]] };
@@ -41,6 +43,15 @@ export default function (pi: ExtensionAPI) {
       if ((args[0] as { host?: string })?.host === "127.0.0.1") log("listen");
       return Reflect.apply(listen, this, args);
     };
+    pi.on("session_start", (_event, ctx) => {
+      if (!ctx.hasUI) return;
+      ctx.ui.setWidget = new Proxy(ctx.ui.setWidget, {
+        apply(target, receiver, args) {
+          if (args[0] === "pi-better-ui:result-link" && args[1] !== undefined) log("result-link-widget");
+          return Reflect.apply(target, receiver, args);
+        },
+      });
+    });
     pi.registerCommand("fixture-revoke", {
       description: "Revoke fixture browser results",
       async handler(_args, ctx) {
@@ -57,11 +68,13 @@ export default function (pi: ExtensionAPI) {
     });
     pi.on("agent_settled", (_event, ctx) => {
       if (questionPage) ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
-      if (generated || ["page-tabs", "page-actions", "page-question"].includes(scenario!) || followup) return;
-      if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet",
-        "page-jsx-ordinary", "page-jsx-unbound"].includes(scenario!)) ctx.shutdown();
+      if (overlap && turns === 2) ctx.ui.notify("FIXTURE_OVERLAP_SETTLED", "info");
+      if (generated || followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
+      if (turns > 1 || scenario?.startsWith("page-opt-out-") || scenario?.startsWith("page-text-") ||
+          ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-pasted-skill",
+            "page-jsx-ordinary", "page-jsx-unbound"].includes(scenario!)) ctx.shutdown();
     });
-    if (generated || ["page-tabs", "page-actions", "page-question"].includes(scenario!) || followup) {
+    if (generated || followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
       pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
     }
     if (generated || scenario === "page-tabs" || followup) {
@@ -76,7 +89,7 @@ export default function (pi: ExtensionAPI) {
         pi.on("agent_settled", (_event, ctx) => ctx.ui.notify(`FIXTURE_READY_${turns}`, "info"));
         pi.on("input", (event, ctx) => {
           if (event.text === "fixture-draft") {
-            ctx.ui.setEditorText("What is in this selection?");
+            ctx.ui.setEditorText("/ui-ask current What is in this selection?");
             ctx.ui.notify("FIXTURE_DRAFT", "info");
             return { action: "handled" as const };
           }
@@ -215,14 +228,12 @@ export default function (pi: ExtensionAPI) {
       const results = context.messages.filter(message => message.role === "toolResult");
       const resultText = results.map(message => message.content.map(block => block.type === "text" ? block.text : "").join("")).join("\n");
       const user = context.messages.find(message => message.role === "user");
-      const latestUser = [...context.messages].reverse().find(message => message.role === "user");
-      const latestText = typeof latestUser?.content === "string" ? [latestUser.content] : latestUser?.content.flatMap(block => block.type === "text" ? [block.text] : []) ?? [];
       const prompt = typeof user?.content === "string" ? user.content :
         user?.content.map(block => block.type === "text" ? block.text : "").join("");
       const skill = prompt?.match(/^<skill name="ui-gen" [^>]+>\n[\s\S]+?\n<\/skill>\n\n([\s\S]+)$/);
       const lastUser = context.messages.filter(message => message.role === "user").at(-1);
-      const lastPrompt = typeof lastUser?.content === "string" ? lastUser.content :
-        lastUser?.content.map(block => block.type === "text" ? block.text : "").join("");
+      const [lastPrompt, ...summaries] = typeof lastUser?.content === "string" ? [lastUser.content] :
+        lastUser?.content.flatMap(block => block.type === "text" ? [block.text] : []) ?? [];
       const frozen = scenario === "page-actions" && lastPrompt?.startsWith("What do the visible rows show?\nExplain only") ?
         JSON.parse(lastPrompt.split("\n").at(-1)!) : undefined;
       const tools = scenario === "page-actions" && [...new Set(context.messages.flatMap(message =>
@@ -230,9 +241,13 @@ export default function (pi: ExtensionAPI) {
       log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
         skill: !!skill, question: skill?.[1], ...(resultPage ? { resultCredential: /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/.test(encoded) } : {}),
-        ...(scenario === "page-actions" ? { tools } : {}) });
-      if (followup) log("followup-request", { prompt: latestText[0], summaries: latestText.slice(1),
-        entireRequestSummaryCount: encoded.split("Public result selection for this question.").length - 1 });
+        ...(scenario === "page-actions" ? { tools, ...(overlap && requests > 2 ? {
+          lastPrompt, summaries, activeTools: getCurrentTools(context.messages).map(tool => tool.name),
+        } : {}) } : {}) });
+      if (followup) {
+        log("followup-request", { prompt: lastPrompt, summaries,
+          entireRequestSummaryCount: encoded.split("Public result selection for this question.").length - 1 });
+      }
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
       const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
       const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];
@@ -250,11 +265,11 @@ export default function (pi: ExtensionAPI) {
           userMessages: context.messages.filter(message => message.role === "user").length });
         content = [{ type: "text", text: `Continuing the original task with ${row?.[0]} (${row?.[1]}).` }];
       } else if (generated) {
-        const text = latestText.join("\n");
-        const update = latestText.find(part => part.startsWith("The user explicitly requests an in-place update"));
+        const text = lastPrompt ?? "";
+        const update = [text, ...summaries].find(part => part.startsWith("The user explicitly requests an in-place update"));
         const precedingTool = context.messages.at(-1)?.role === "toolResult";
         if (scenario === "page-generated-question") {
-          content = [call("ui_render", { title: "Generated question", jsx: generatedView("Year selection"), actions: generatedActions,
+          content = [call("ui_render", { intent: "result-page", title: "Generated question", jsx: generatedView("Year selection"), actions: generatedActions,
             publicTable: generatedRows, publicQuestion: "Which year should Pi use?" })];
         } else if (update) {
           const { instruction, summary } = JSON.parse(update.split("\n").at(-1)!);
@@ -262,18 +277,18 @@ export default function (pi: ExtensionAPI) {
           log("generated-update", { instruction, summary, precedingTool });
           updateGate = !precedingTool && instruction === "Compare by year";
           content = precedingTool ? [{ type: "text", text: "The public readings remain 12 and 19." }] :
-            [call("ui_render", { title, actions: instruction.includes("clear") ? ["update"] : generatedActions,
+            [call("ui_render", { intent: "result-page", title, actions: instruction.includes("clear") ? ["update"] : generatedActions,
               jsx: instruction.includes("startup") ? "export default function Broken() { throw new Error('fixture startup'); }" :
                 instruction.includes("compile") ? 'import x from "other"; export default () => <p>{x}</p>;' : generatedView(title) })];
         } else if (text.startsWith("What do the visible rows show?\n")) {
           const { rows } = JSON.parse(text.split("\n").at(-1)!);
           content = [{ type: "text", text: `Selected year is ${rows[0][0]}.` }];
-        } else if (latestText.length === 2) {
-          const [summary] = JSON.parse(latestText[1].split("\n").at(-1)!);
+        } else if (summaries.length === 1) {
+          const [summary] = JSON.parse(summaries[0].split("\n").at(-1)!);
           content = [{ type: "text", text: `Pi sees ${summary.tab}: ${summary.sample[0][0]}.` }];
         } else {
           content = precedingTool ? [{ type: "text", text: "Public fixture: 2024 has 12 and 2025 has 19." }] :
-            [call("ui_render", { title: "Generated readings", jsx: generatedView("Initial readings"), publicTable: generatedRows, actions: generatedActions })];
+            [call("ui_render", { intent: "result-page", title: "Generated readings", jsx: generatedView("Initial readings"), publicTable: generatedRows, actions: generatedActions })];
         }
       } else if (jsxPage) {
         const jsx = scenario === "page-jsx-invalid" ? 'import thing from "other"; export default () => <p>{thing}</p>;' :
@@ -283,8 +298,9 @@ export default function (pi: ExtensionAPI) {
           scenario === "page-jsx-stall" ? 'export default () => <button onClick={() => { while (true) {} }}>Stall</button>;' :
           readFileSync(new URL("./local-calculator.jsx", import.meta.url), "utf8");
         content = requests === 1 ? [call("ui_render", { title: "Purchase amount", jsx,
+          ...(scenario === "page-jsx-ordinary" ? {} : { intent: "result-page" }),
           publicTable: { columns: ["Guests", "Grams per guest"], rows: [[4, 80]] }, actions: ["reset"],
-          ...(scenario === "page-jsx" ? { ref: null, path: null, key: null, columns: null, details: null, fields: null, includeKeys: null } : {}),
+          ...(scenario === "page-jsx" ? { ref: null, path: null, key: null, columns: null, details: null, fields: null, includeKeys: null, publicQuestion: null } : {}),
           ...(scenario === "page-jsx-unbound" ? { ref: "untrusted" } : {}),
         })] : [{ type: "text", text: requests === 2 ? "Four guests need 320 g at 80 g per guest." : "Next question answered." }];
       } else if (resultPage) {
@@ -293,20 +309,28 @@ export default function (pi: ExtensionAPI) {
           log("explanation", { turn: requests, rows: frozen.rows, tools,
             prior: encoded.includes("South is highest with 19. North has 12") });
           content = [{ type: "text", text: `Reading for ${frozen.rows[0][0]} is ${frozen.rows[0][1]}.` }];
-        } else if (scenario === "page-question") {
-          content = [call("ui_render", { title: "Public readings", publicQuestion: "Which station should Pi use?",
+        } else if (scenario === "page-question" && requests === 1) {
+          content = [call("ui_render", { intent: "result-page", title: "Public readings", publicQuestion: "Which station should Pi use?",
             publicTable: { columns: ["Station", "Count"], rows } })];
+        } else if (overlap && requests > 2) {
+          content = [{ type: "text", text: `Terminal reply for: ${lastPrompt}.` }];
         } else if (followup && turns >= 2) {
           content = [{ type: "text", text: "Follow-up answered." }];
+        } else if (staleLabel) {
+          const title = turns === 0 ? "Original" : "Replacement";
+          content = requests % 2 === 1 ? [call("ui_render", { intent: "result-page", title, publicTable: { columns: ["Value"], rows: [[title]] } })] :
+            [{ type: "text", text: `${title} is ready.` }];
         } else if (scenario === "page-tabs" || followup) {
-
           const second = turns === 1;
           const failed = turns === 2;
-          content = requests % 2 === 1 ? [call("ui_render", { title: second ? "Public temperatures" : "Public readings", publicTable: {
+          content = requests % 2 === 1 ? [call("ui_render", { intent: "result-page", title: second ? "Public temperatures" : "Public readings", publicTable: {
             columns: ["Station", "Count"], rows: failed ? [[12]] : second ? [["Oslo", 6], ["Lima", 24]] : rows,
           } })] : [{ type: "text", text: failed ? "Invalid fixture table answered." : second ? "Lima is highest with 24." : "South is highest with 19." }];
         } else {
-          content = requests === 1 ? [call("ui_render", { title: "Public readings", publicTable: {
+          // These scenarios supply tool inputs to test host admission. Live provider tests cover semantic choices.
+          const naked = scenario?.startsWith("page-text-") || scenario?.startsWith("page-opt-out-") ||
+            scenario === "page-ordinary" || scenario === "page-pasted-skill";
+          content = requests === 1 ? [call("ui_render", { ...(naked ? {} : { intent: "result-page" }), title: "Public readings", publicTable: {
             columns: ["Station", "Count"], rows: scenario === "page-invalid" ? [[12]] : rows,
           } })] : [{ type: "text", text: requests === 2 ? "South is highest with 19. North has 12 and West has 15." : "Next question answered." }];
         }
@@ -362,7 +386,8 @@ export default function (pi: ExtensionAPI) {
         stream.push({ type: "done", reason: message.stopReason, message });
         stream.end();
       };
-      if (updateGate || scenario === "page-actions" && frozen && process.env.UI_TEST_ACTION_GATE === "1") {
+      if (updateGate || scenario === "page-actions" && process.env.UI_TEST_ACTION_GATE === "1" &&
+          (overlap ? requests === 3 || (requests === 5 && !frozen) : !!frozen)) {
         const directory = dirname(trace);
         const name = `release-${requests}`;
         const watcher = watch(directory, (_kind, file) => {
