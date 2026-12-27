@@ -1,7 +1,9 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { PlanRenderTheme } from "./plan-presentation.js";
+import { renderGoalBar, type GoalBar } from "./goal-bar.js";
 
 export interface CompactTaskHeader {
+  goalBar?: GoalBar;
   subtitle?: string;
   disclosure?: string;
   onStartButton?: (row: number, left: number, right: number) => void;
@@ -24,21 +26,33 @@ export function renderCompactTaskHeader(summary: string | undefined, width: numb
   let left = theme.fg("warning", "todo") + (header.disclosure ? theme.fg("accent", ` ${header.disclosure}`) : "") +
     (summary ? theme.fg("dim", `  ${summary}`) : "");
   const runtime = header.runtime;
+  if (header.goalBar) {
+    const lines = renderGoalBar(header.goalBar, size, theme);
+    for (const detail of [header.subtitle, header.ledger]) {
+      if (detail) lines.push(" ".repeat(Math.min(2, size)) + theme.fg("muted", truncateToWidth(detail.replace(/\s+/g, " ").trim(), Math.max(0, size - 2))));
+    }
+    if (summary) lines.push("", truncateToWidth(left + (inProgress ? theme.fg("accent", " · ●") : ""), size));
+    return lines;
+  }
   const tone = runtime?.status === "complete" ? "success" : runtime?.status === "active" ? "accent" : "warning";
-  const right = runtime ? theme.fg(tone, runtimeLabel(runtime)) + (runtime.clock ? theme.fg("dim", `  ${runtime.clock}`) : "") : "";
+  const indent = Math.min(2, size - 1);
+  const label = size >= indent + "[Start Goal]".length ? "[Start Goal]" : "[Start]";
+  const inline = !runtime && header.onStartButton && size >= visibleWidth(left) + 2 + label.length;
+  const right = runtime ? theme.fg(tone, runtimeLabel(runtime)) + (runtime.clock ? theme.fg("dim", `  ${runtime.clock}`) : "")
+    : inline ? theme.fg("accent", label) : "";
   const rightWidth = visibleWidth(right);
-  const showRuntime = right && canRenderTaskRuntime(size, runtime);
-  const leftWidth = showRuntime ? Math.max(4, size - rightWidth - 2) : size;
+  const showRight = inline || canRenderTaskRuntime(size, runtime);
+  const leftWidth = showRight ? Math.max(4, size - rightWidth - 2) : size;
   const progressMark = " · ●";
   if (inProgress && visibleWidth(left) + visibleWidth(progressMark) <= leftWidth) {
     left += theme.fg("accent", progressMark);
   }
   const title = truncateToWidth(left, leftWidth);
-  const heading = showRuntime
+  const heading = showRight
     ? title + " ".repeat(Math.max(2, size - visibleWidth(title) - rightWidth)) + right
     : title;
   const lines = [truncateToWidth(heading, size)];
-  const indent = Math.min(2, size - 1);
+  if (inline) header.onStartButton?.(0, size - rightWidth, size);
   const details: string[] = [];
   if (header.subtitle) {
     const text = header.subtitle.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
@@ -48,16 +62,12 @@ export function renderCompactTaskHeader(summary: string | undefined, width: numb
     const text = header.ledger.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
     details.push(" ".repeat(indent) + theme.fg("dim", truncateToWidth(text, size - indent)));
   }
-  if (details.length > 0) {
-    lines.push(...details);
-    const fullLabel = "[Goal · Alt+G]";
-    const label = indent + fullLabel.length <= size ? fullLabel : "[Goal]";
-    if (header.onStartButton && size >= indent + label.length) {
-      header.onStartButton(lines.length, indent, indent + label.length);
-      lines.push(" ".repeat(indent) + theme.fg("accent", label));
-    } else {
-      lines.push("");
-    }
+  lines.push(...details);
+  if (!inline && header.onStartButton && size >= indent + label.length) {
+    header.onStartButton(lines.length, indent, indent + label.length);
+    lines.push(" ".repeat(indent) + theme.fg("accent", label));
+  } else if (details.length) {
+    lines.push("");
   }
   return lines;
 }

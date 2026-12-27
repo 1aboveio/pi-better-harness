@@ -13,6 +13,8 @@ export interface OutcomeInput {
 
 export interface Outcome extends OutcomeInput {
   status: "active" | "paused" | "complete" | "cancelled";
+  /** User selection before execution has an id. Never accepted from update_todo input. */
+  pendingMode?: "auto" | "off";
   goalId?: string;
   reopenedGoalId?: string;
 }
@@ -52,6 +54,7 @@ export function restoreOutcome(
     if (boundGoalId !== undefined && data.outcome.goalId !== boundGoalId) continue;
     try {
       const parsed = prepareOutcome(null, data.outcome);
+      if (!data.outcome.goalId && (data.outcome.pendingMode === "auto" || data.outcome.pendingMode === "off")) parsed.pendingMode = data.outcome.pendingMode;
       if (typeof data.outcome.goalId === "string") parsed.goalId = data.outcome.goalId;
       if (typeof data.outcome.reopenedGoalId === "string") parsed.reopenedGoalId = data.outcome.reopenedGoalId;
       outcome = parsed;
