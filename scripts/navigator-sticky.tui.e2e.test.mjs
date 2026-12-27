@@ -249,7 +249,7 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
 function assertPinned(pane, label, newestChatRow) {
   const rows = pane.split("\n");
   const newest = rows.findLastIndex((line) => line.includes(newestChatRow));
-  const editorTop = rows.findIndex((line) => /^─{20,}$/u.test(line));
+  const editorTop = rows.findIndex(isEditorTop);
   const matches = rowsContaining(pane, todoStep);
   assert.ok(newest >= 0, `${label}: ${newestChatRow} must be in the transcript:\n${pane}`);
   assert.ok(editorTop > newest, `${label}: the input frame must be below the transcript:\n${pane}`);
@@ -280,12 +280,17 @@ function rowsContaining(pane, needle) {
   return pane.split("\n").flatMap((line, index) => (line.includes(needle) ? [index] : []));
 }
 
+function isEditorTop(line) {
+  return /^─+ ≡ View (?:Flat|Tree)  ✈ Autopilot (?:○ Off|● On ) ─$/u.test(line);
+}
+
 /** The text currently sitting in the input frame, between its two border rows. */
 function editorText(pane) {
   const rows = pane.split("\n");
-  const borders = rows.flatMap((line, index) => (/^─{20,}$/u.test(line) ? [index] : []));
-  if (borders.length < 2) return null;
-  return rows.slice(borders[0] + 1, borders[1]).join("\n");
+  const top = rows.findIndex(isEditorTop);
+  const bottom = rows.findIndex((line, index) => index > top && /^─{20,}$/u.test(line));
+  if (top < 0 || bottom < 0) return null;
+  return rows.slice(top + 1, bottom).join("\n");
 }
 
 function fixtureExtension({ log, ready, steps }) {

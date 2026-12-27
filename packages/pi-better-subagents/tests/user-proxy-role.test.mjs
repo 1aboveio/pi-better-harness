@@ -44,7 +44,7 @@ Named agent instructions.
                 prompt: "Run an ordinary worker", tools: "read,bash,write", model: "test/available", ...selector,
             }, host);
             assert.equal(prepared.status, "blocked");
-            assert.match(prepared.message, /reserved for Auto Mode decisions/);
+            assert.match(prepared.message, /reserved for Autopilot decisions/);
         }
     }
 });

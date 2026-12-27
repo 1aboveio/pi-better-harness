@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime,
+import { createAgentSession, DefaultResourceLoader, initTheme, InteractiveMode, ModelRuntime,
   SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, TuiMainScreen } from "@earendil-works/pi-tui";
 import { ASK_USER_ANSWER_EVENT, ASK_USER_ANSWER_RESULT_EVENT,
@@ -34,7 +34,7 @@ export function textOf(content) {
   return typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n");
 }
 
-export async function nativeQuestionSession(t, { questions = [question], extensions = [], activeGoal = false, instruction = intent, prior = [], mirrorTerminal = false } = {}) {
+export async function nativeQuestionSession(t, { questions = [question], extensions = [], activeGoal = false, instruction = intent, prior = [], mirrorTerminal = false, observeTranscript = false } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "user-proxy-native-")));
   const cwd = join(root, "workspace");
   const agentDir = join(root, "agent");
@@ -97,6 +97,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   let prompt, blocked, mounted, auditAppended;
   const lifecycle = [];
   const receipts = [];
+  const reviewEvents = [];
   const notifications = [];
   const results = [];
   const errors = [];
@@ -114,6 +115,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
         if (event.active) blocked.resolve(event);
       });
       pi.events.on(ASK_USER_ANSWER_RESULT_EVENT, event => receipts.push(event));
+      pi.events.on("harness-user-proxy:recorded", event => reviewEvents.push(event));
       // Observe the delivered result in an extension registered after the one under test.
     }, ...(activeGoal ? [goalExtension] : []), ...extensions, api => {
       api.on("tool_result", event => { if (event.toolName === toolName) results.push(event); });
@@ -153,6 +155,21 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
   if (activeGoal) assert.equal(goal()?.status, "active");
   else assert.equal(goal(), null);
 
+  let transcript;
+  if (observeTranscript) {
+    transcript = new InteractiveMode({ session, setBeforeSessionInvalidate() {}, setRebindSession() {} }, { terminal });
+    // The fixture already binds rpiv's keyboard dialog to its own terminal surface.
+    // Feed the real transcript renderer only the events that add or update a tool row.
+    transcript.isInitialized = true;
+    const unsubscribeTranscript = session.subscribe(event => {
+      if (event.type === "tool_execution_start" || event.type === "tool_execution_end" ||
+          (event.type === "entry_appended" && event.entry.type === "custom")) {
+        void transcript.handleEvent(event).catch(error => errors.push(error.message));
+      }
+    });
+    t.after(() => { unsubscribeTranscript(); transcript.ui.stop(); });
+  }
+
   const auditRows = [];
   const unsubscribe = session.subscribe(event => {
     if (event.type === "entry_appended" && event.entry.customType === auditEntryType) {
@@ -173,7 +190,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
     blocked = Promise.withResolvers();
     mounted = Promise.withResolvers();
     auditAppended = Promise.withResolvers();
-    for (const events of [requests, lifecycle, receipts, results, auditRows, notifications]) events.length = 0;
+    for (const events of [requests, lifecycle, receipts, results, auditRows, notifications, reviewEvents]) events.length = 0;
     instructions.push(text);
     running = session.prompt(text);
     // Several assertions can run before finish() observes the original rejection.
@@ -247,7 +264,7 @@ export async function nativeQuestionSession(t, { questions = [question], extensi
       audit: entries.filter(entry => entry.type === "custom" && entry.customType === auditEntryType).map(entry => entry.data) };
   }
 
-  return { pi, session, manager, ctx, requests, receipts, results, notifications, appendUserInstruction, start, duringQuestion, pending, manualAnswer, assertPending, finish,
+  return { pi, session, manager, ctx, requests, receipts, results, notifications, reviewEvents, transcript, appendUserInstruction, start, duringQuestion, pending, manualAnswer, assertPending, finish,
     waitForAudit: () => duringQuestion(auditAppended.promise, "User Proxy audit entry") };
 }
 

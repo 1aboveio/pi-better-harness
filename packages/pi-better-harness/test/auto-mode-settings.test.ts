@@ -27,7 +27,7 @@ function settingsFixture(t: TestContext) {
   return { root, agentDir, workspace, siblingWorkspace, session };
 }
 
-test("Auto Mode starts Off and resolves explicit session, workspace, and agent-directory selections", t => {
+test("Autopilot starts Off and resolves explicit session, workspace, and agent-directory selections", t => {
   const { root, agentDir, siblingWorkspace, session } = settingsFixture(t);
   const current = session("current");
   const sibling = session("sibling");
@@ -37,22 +37,22 @@ test("Auto Mode starts Off and resolves explicit session, workspace, and agent-d
   assert.deepEqual(readHarnessSettings(), {});
 
   updateHarnessSetting("unrelated", () => "keep");
-  setAutoMode(current, "shadow");
-  assert.equal(readAutoMode(session("current")).mode, "shadow");
+  setAutoMode(current, "off");
+  assert.equal(readAutoMode(session("current")).mode, "off");
   assert.equal(readAutoMode(current).scope, "session");
   assert.equal(readAutoMode(sibling).mode, "off");
-  const shadow = readAutoMode(current);
+  const explicitOff = readAutoMode(current);
 
   setAutoModeForScope(current, "workspace", "auto");
-  assert.deepEqual(readAutoMode(current), shadow);
+  assert.deepEqual(readAutoMode(current), explicitOff);
   assert.equal(readAutoMode(sibling).mode, "auto");
   assert.equal(readAutoMode(sibling).scope, "workspace");
   assert.equal(readAutoMode(elsewhere).mode, "off");
   const workspaceAuto = readAutoMode(sibling);
 
-  setAutoModeForScope(current, "all", "shadow");
+  setAutoModeForScope(current, "all", "auto");
   assert.deepEqual(readAutoMode(sibling), workspaceAuto);
-  assert.equal(readAutoMode(elsewhere).mode, "shadow");
+  assert.equal(readAutoMode(elsewhere).mode, "auto");
   assert.equal(readAutoMode(elsewhere).scope, "all");
   setAutoMode(sibling, "off");
   assert.equal(readAutoMode(sibling).mode, "off");
@@ -65,7 +65,24 @@ test("Auto Mode starts Off and resolves explicit session, workspace, and agent-d
   mkdirSync(process.env.PI_CODING_AGENT_DIR);
   assert.equal(readAutoMode(elsewhere).mode, "off");
   process.env.PI_CODING_AGENT_DIR = agentDir;
-  assert.equal(readAutoMode(elsewhere).mode, "shadow");
+  assert.equal(readAutoMode(elsewhere).mode, "auto");
+});
+
+test("retired Shadow selections stay Off even under an enabled parent", t => {
+  const { agentDir, workspace, session } = settingsFixture(t);
+  const current = session("current");
+  const legacy = { mode: "shadow", revision: "previous" };
+  const enabled = { mode: "auto", revision: "enabled" };
+  for (const scopes of [
+    { all: legacy },
+    { all: enabled, [`workspace:${realpathSync(workspace)}`]: legacy },
+    { all: enabled, "session:current": legacy },
+  ]) {
+    updateHarnessSetting("autoMode", () => ({ [realpathSync(agentDir)]: { scopes } }));
+    assert.equal(readAutoMode(current).mode, "off");
+    setAutoMode(current, "auto");
+    assert.equal(readAutoMode(current).mode, "auto");
+  }
 });
 
 test("a live Off from another process invalidates the pending revision and re-enabling cannot restore it", t => {

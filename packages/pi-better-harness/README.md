@@ -203,7 +203,7 @@ need interactive confirmation. Full policy: [pi-better-sandbox](https://github.c
 ## Minimal Tool Output
 
 In the interactive TUI, **Tool output** defaults to **Compact**. In fullscreen Pi,
-click **Compact / Full** beside **Flat / Tree** on the right of the Navigator.
+click **⚒ Tools Compact** or **⚒ Tools Full** on the top edge of the input box to switch styles.
 Use **Tool output** in `/harness-settings` to switch from the keyboard.
 
 Minimal mode folds each tool call into a single-line header, including running
@@ -277,7 +277,7 @@ The navigation stays in place while the selection scrolls. Esc returns from a pa
 | Remote | Connect to a host, pull a session or move it to a host |
 | Audio | Read a reply or selected text aloud and stop playback |
 | Runtime | Global execution default, Subagents override and Background Tasks override |
-| Auto Mode | Delegate ordinary task decisions for the session, workspace or all sessions in this Pi agent directory |
+| Autopilot | Delegate ordinary task decisions for the session, workspace or all sessions in this Pi agent directory |
 
 The menu shows actions from loaded extensions. Remote appears when remote sessions are enabled.
 Audio appears when `pi-better-read-aloud` is installed. For scripts and direct access, both settings
@@ -306,7 +306,7 @@ stops when its owning foreground exits. An admitted Background runner can
 finish under its own supervisor, and a later foreground can recover its result.
 Use the Managed execution mode for an unattended Daemon.
 
-Click **Flat / Tree** at the right of the Navigator or press **v** while it has focus to switch layouts.
+Click **≡ View Flat** or **≡ View Tree** on the top edge of the input box, or press **v** while the Navigator has focus.
 **Flat** (the default) keeps the Subagents
 and Background Tasks groups and includes tasks launched by subagents. Tree puts
 Main and subagents at the same level, with each agent's background tasks indented
@@ -593,13 +593,15 @@ The hub is TUI-only and is included by the installer. To load the settings exten
 pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 ```
 
-### Auto Mode
+### Autopilot
 
-Auto Mode starts **Off**. In `/harness-settings` choose **Auto Mode → Current session**. **Shadow** records a proposal while you answer normally. **Auto** lets User Proxy answer ordinary implementation questions within your existing instructions. Your own answer wins until the questionnaire accepts a response. Press Ctrl+Alt+U during inference to turn delegation off for this session. You can always use the original dialog.
+Autopilot starts **Off**. In fullscreen Pi, click **✈ Autopilot ○ Off** on the input border to turn it **On** for the current session. Click **✈ Autopilot ● On** to turn it off. The switch leaves your draft and other sessions alone. From the keyboard, open `/harness-settings` and choose **Autopilot → Current session**. Older Shadow settings count as Off, even if a wider scope is On.
 
-The session selection overrides **This workspace**, which overrides **All sessions** in the same Pi agent directory. Choose **Inherit** to clear a narrower override. Use **User Proxy preferences** for explicit decision preferences. Edit `role.user-proxy` in the Agent Catalog for model, effort and instructions. This role cannot launch as a worker.
+When Autopilot is On, User Proxy answers ordinary implementation questions within your existing instructions. It cannot grant permission. You can answer in the original dialog until it accepts a response. The question tool shows **Autopilot** when it answered for you. Expand the tool to see the question, recommendation, choice and reason.
 
-Install `@juicesharp/rpiv-ask-user-question@2.16.0` separately in your Pi user profile. Auto Mode listens to the existing `ask_user_question` dialog in native Pi TUI sessions with Embedded, Managed or Direct work providers. It needs neither Goal nor Supervisor. RPC dialogs, missing provider provenance, a paused Goal, a changed branch or settings, an unavailable model and invalid or late answers leave the decision with you.
+The session selection overrides **This workspace**, which overrides **All sessions** in the same Pi agent directory. Choose **Inherit** to clear a narrower override. Use **Decision preferences** to tell User Proxy how to weigh trade-offs. Edit `role.user-proxy` in the Agent Catalog for model, effort and instructions. This role cannot launch as a worker.
+
+Install `@juicesharp/rpiv-ask-user-question@2.16.0` separately in your Pi user profile. Autopilot listens to the existing `ask_user_question` dialog in native Pi TUI sessions with Embedded, Managed or Direct work providers. It needs neither Goal nor Supervisor. RPC dialogs, missing provider provenance, a paused Goal, a changed branch or settings, an unavailable model and invalid or late answers leave the decision with you.
 
 Each eligible question makes one tool-free model request with the current task, options, scoped evidence and preferences. The role interprets ordinary engineering questions in that context. It can accept an explicit recommendation, choose another option, suggest a direction, request a specific check or leave the question open for you. Say “Ask me before choosing” to reserve a decision. Harness verifies owner and question identity and keeps detected credential material out of the role request and proxy review. When Pi records task completion, a new user instruction and the new task, Harness uses that boundary to scope prior evidence.
 

@@ -1,4 +1,4 @@
-# Auto Mode qualification
+# Autopilot qualification
 
 ## Native Pi
 
@@ -17,13 +17,26 @@ node --import tsx --test scripts/harness-settings.tui.e2e.test.mjs
 
 ## Local Web integration
 
+### Historical results
+
 After merging `181dd149`, Chrome opened a live Shadow proposal in the local Conversation view while the original question was pending. The review showed the recommendation, rationale and role revision, and the original user message kept its `You` label. The Conversation protocol test also distinguished manual results from attributed Auto results and dropped the review when the owner switched branches.
 
-The packaged manual selection browser test from #1350 passed all four cases. Pi received the selected result and continued, handled a lost receipt without submitting again, and accepted a corrected selection after an oversized submission was rejected. The browser lane runs both the manual selection and the Shadow review checks.
+The packaged manual selection browser test from #1350 passed all four cases. Pi received the selected result and continued, handled a lost receipt without submitting again, and accepted a corrected selection after an oversized submission was rejected. The browser lane ran both the manual selection and the Shadow review checks.
 
 ```sh
 PI_CONSOLE_BROWSER_ACCEPTANCE=1 node --import tsx --import ./scripts/isolate-registry.mjs --test --test-name-pattern='browser opens a live Shadow review' packages/pi-better-harness/test/local-session-console.test.mjs
 python3 packages/pi-better-harness/test/interactive-selection.browser.py --evidence .work/local-conversation
+```
+
+### Autopilot On/Off
+
+The live Shadow browser case is superseded by a native Auto delivery through the installed question provider. In Chrome, the pending question updated to show `Autopilot` on the original tool row. Pressing Enter opened its receipt, showing `User Proxy` as the source, the delivered answer, and the recorded rationale. The native owner continued with the same result and the transcript kept the original `You` heading. The reserved-question case showed the recommendation and reason while pending. The keyboard answer removed that review and appeared as an ordinary tool result.
+
+The Conversation protocol test reopened a saved session with Shadow and Auto records. It retained the historical proposal under the original question, kept the human answer unattributed, recognized attributed results from both saved formats, and dropped the records on a branch switch. The browser lane retains both Conversation cases and the packaged manual selection check.
+
+```sh
+npm run build:web --workspace pi-better-harness
+PI_CONSOLE_BROWSER_ACCEPTANCE=1 node --import tsx --import ./scripts/isolate-registry.mjs --test packages/pi-better-harness/test/local-session-console.test.mjs
 ```
 
 ## Offline model evaluation

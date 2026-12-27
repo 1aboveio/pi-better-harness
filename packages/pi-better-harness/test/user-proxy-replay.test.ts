@@ -170,7 +170,7 @@ test("replay preserves an engineering investigation and rejects a fabricated hum
   fixture.questions = [{ header: "Sort", question: "Which local sorting algorithm should the report use?", multiSelect: false,
     options: [{ label: "Insertion sort", description: "Optimize for short inputs." },
       { label: "Heap sort", description: "Use bounded auxiliary space." }] }];
-  fixture.observations[0].text = "Implement local report sorting. I delegate the sorting algorithm choice to Auto Mode.";
+  fixture.observations[0].text = "Implement local report sorting. I delegate the sorting algorithm choice to Autopilot.";
   fixture.preferences = [{ ...fixture.observations[0], id: "sort-preference", text: "Keep stable ordering for tied rows." }];
   const report = await runUserProxyReplay({ directory: await scratch(t), controls, cases: [fixture],
     provider: { async complete({ prompt }) {

@@ -29,7 +29,7 @@ const groups = [
     ["Remote", "Sessions", ["action:Remote sessions", "action:Move session to host"]],
     ["Audio", "Playback", ["action:Read aloud", "action:Stop playback"]],
     ["Runtime", "Execution modes", ["setting:runtime-mode", "setting:subagents-runtime-mode", "setting:background-runtime-mode"]],
-    ["Auto Mode", "User Proxy", ["link:auto-mode"]],
+    ["Autopilot", "User Proxy", ["link:auto-mode"]],
 ];
 function groupSettings(items) {
     const remaining = new Map(items.map(item => [item.id, item]));

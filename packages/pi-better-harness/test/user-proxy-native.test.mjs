@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import { ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { installMinimalOutputHook } from "../extensions/minimal-output/hook.ts";
 import userProxy from "../extensions/user-proxy/index.ts";
 import { OUTCOME_ENTRY, prepareOutcome } from "../extensions/task-context/outcome-state.ts";
 import { setAutoMode, setAutoModeForScope, setAutoModePreferences } from "../extensions/user-proxy/settings.ts";
@@ -14,11 +18,11 @@ const reply = (questionIndex, text) => ({ questionIndex, text });
 const decision = (disposition, rationale, answers) => ({ disposition, rationale, evidence: ["intent"], ...(answers && { answers }) });
 const recommendation = decision("accept_recommendation", "The existing stable row key preserves the report shape.", [select(0, 0)]);
 
-async function proxySession(t, { mode, activeGoal = false, questions, instruction, prior, extensions = [], timeoutMs = 8000, revision = () => "fixture-role-v1" }) {
+async function proxySession(t, { mode, activeGoal = false, questions, instruction, prior, extensions = [], observeTranscript, timeoutMs = 8000, revision = () => "fixture-role-v1" }) {
   const started = Promise.withResolvers();
   const output = Promise.withResolvers();
   const prompts = [];
-  const owner = await nativeQuestionSession(t, { questions, instruction, prior, activeGoal, extensions: [...extensions,
+  const owner = await nativeQuestionSession(t, { questions, instruction, prior, activeGoal, observeTranscript, extensions: [...extensions,
     pi => userProxy(pi, { timeoutMs, resolveProxy: () => ({
       model: "fixture/proxy", thinking: "off", revision: revision(),
       async decide(prompt, signal) {
@@ -113,7 +117,7 @@ for (const [scenario, reserved] of [
   const say = owner.appendUserInstruction;
   say("Fix the help text. For that task only, ask me before changing the title.");
   owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, outcome: prepareOutcome(null, { objective: "Fix help text", status: "complete" }) });
-  say(`${intent} ${reserved ? reservation : "I delegate the pagination strategy to Auto Mode."}`);
+  say(`${intent} ${reserved ? reservation : "I delegate the pagination strategy to Autopilot."}`);
   say("Also keep the existing response shape.");
   owner.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: true, outcome: prepareOutcome(null, { objective: intent }, true) });
   owner.start();
@@ -222,6 +226,7 @@ function assertAutomatic(owner, finished, expected) {
   assert.equal(finished.delivered.details.userProxy?.requestId, receipt.requestId);
   assert.equal(finished.delivered.details.globalNote, undefined);
   assert.match(finished.delivered.content[0].text, /No human consent or permission granted/);
+  assert.deepEqual(owner.reviewEvents, [{ sessionId: owner.manager.getSessionId() }]);
 }
 
 for (const [name, reason] of [
@@ -282,24 +287,6 @@ for (const activeGoal of [false, true]) {
     assert.equal(result.details.userProxy, undefined);
   });
 
-  test(`${sessionType} Shadow records the proposal and waits for the user's actual selection`, { timeout }, async t => {
-    const owner = await proxySession(t, { mode: "shadow", activeGoal });
-    owner.start();
-    await owner.pending();
-    await owner.waitForDecision();
-    owner.resolve(recommendation);
-    const record = await owner.waitForAudit();
-    assertDecision(record, "shadow", recommendation);
-    assert.equal(record.receipt, "shadow");
-    owner.assertPending();
-    await owner.manualAnswer();
-    const { result, audit } = await owner.finish([offset]);
-    assertDecision(audit.at(-1), "shadow", recommendation);
-    assert.equal(owner.prompts.length, 1);
-    assert.deepEqual(owner.receipts, []);
-    assert.equal(result.details.userProxy, undefined);
-  });
-
   test(`${sessionType} Auto answers the recommendation and the owner receives queued work`, { timeout }, async t => {
     const callback = activeGoal ? undefined : callbackQuestionCompletion();
     const owner = await proxySession(t, { mode: "auto", activeGoal, extensions: callback ? [callback.extension] : [] });
@@ -332,7 +319,7 @@ const checks = {
 };
 const custom = "Reuse the report's cursor helper and keep the current response fields.";
 const investigate = "Check whether the existing row key is unique across ties, then choose the paging method.";
-const sortingIntent = "Implement local report sorting. I delegate the sorting algorithm choice to Auto Mode.";
+const sortingIntent = "Implement local report sorting. I delegate the sorting algorithm choice to Autopilot.";
 const sorting = { header: "Sort", question: "How should the report order tied rows?",
   options: [{ label: "Merge sort (Recommended)", description: "Keep ties stable when sorting pages[0].items on this branch." },
     { label: "Heap sort", description: "Use bounded auxiliary space." }] };
@@ -351,9 +338,7 @@ for (const [source, instruction, pendingQuestion] of [
   assert.equal(audit.reason, "Decision requires the user");
   assert.equal(audit.source, "User Proxy");
   assert.deepEqual(audit.questions, [{ ...pendingQuestion, multiSelect: false, recommendedIndex: 0 }]);
-  const notice = owner.notifications.find(message => message.includes("User Proxy (auto, session)"));
-  assert.ok(notice?.includes(pendingQuestion.question));
-  assert.ok(notice.includes(`Recommended: ${pendingQuestion.options[0].label}`) && notice.includes(audit.reason));
+  assert.deepEqual(owner.notifications, []);
   owner.assertPending();
   await owner.manualAnswer();
   const { result, audit: stored } = await owner.finish([{ ...offset, answer: pendingQuestion.options[1].label }]);
@@ -434,9 +419,7 @@ for (const [name, questions, reason, hidden] of [
   assert.equal(audit.questions, undefined);
   assert.ok(!JSON.stringify(audit).includes(hidden), "the proxy receipt excludes the original marker");
   assert.equal(audit.reason, reason);
-  const notice = owner.notifications.find(message => message.includes("User Proxy (auto, session)"));
-  assert.ok(notice?.includes(reason));
-  assert.ok(!notice.includes(hidden) && !notice.includes(questions[0].question));
+  assert.deepEqual(owner.notifications, []);
   owner.assertPending();
   await owner.manualAnswer();
   const { audit: stored } = await owner.finish([{ ...offset, answer: questions[0].options[1].label }]);
@@ -504,4 +487,79 @@ test("Auto revalidates duplicate Chinese recommendation labels before delivery",
   await owner.manualAnswer(["\r"]);
   const { result } = await owner.finish([{ ...keyset, answer: "Keyset (推荐)" }]);
   assert.equal(result.details.userProxy, undefined);
+});
+
+test("Autopilot uses one existing tool row for its live and reopened receipt", { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", observeTranscript: true });
+  const { transcript } = owner;
+  const hook = installMinimalOutputHook(ToolExecutionComponent.prototype, () => owner.ctx.ui.theme);
+  t.after(() => hook.dispose());
+  const alternative = decision("select_alternative", "Keep the numeric page contract.", [select(0, 1)]);
+  const render = (width, component = transcript.chatContainer) => component.render(width).map(line => {
+    assert.ok(visibleWidth(line) <= width);
+    return stripVTControlCharacters(line).trim();
+  }).filter(Boolean).join("\n");
+  const assertCollapsed = () => {
+    const text = render(80);
+    assert.equal((text.match(/Autopilot/g) ?? []).length, 1, text);
+    assert.match(text, /Autopilot.*Offset/, "the chosen answer is visible before expansion");
+    assert.doesNotMatch(text, /Question:|Recommended:|Choice:|Rationale:|Source:/);
+  };
+  const assertExpanded = () => {
+    const text = render(80);
+    for (const field of [`Question: ${question.question}`, `Recommended: ${keyset.answer}`, `Choice: ${offset.answer}`,
+      `Rationale: ${alternative.rationale}`, "Source: User Proxy"]) assert.ok(text.includes(field), text);
+    assert.match(render(30), /Autopilot/);
+  };
+
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+  assert.doesNotMatch(render(80), /Autopilot/);
+  owner.resolve(alternative);
+  const finished = await owner.finish([offset]);
+  assertAutomatic(owner, finished, alternative);
+  assert.deepEqual(owner.notifications, []);
+  assert.equal(transcript.chatContainer.children.length, 1, "the audit entry adds no live transcript component");
+  assertCollapsed();
+  transcript.setToolsExpanded(true);
+  assertExpanded();
+
+  transcript.setToolsExpanded(false);
+  hook.setEnabled(true);
+  hook.completeRun();
+  assert.match(render(30), /Ask · Autopilot/);
+  const [row] = transcript.chatContainer.children;
+  const compact = render(80, row);
+  assert.match(compact, /Ask · Autopilot.*Offset/);
+  assert.equal(compact.split("\n").length, 1, compact);
+  assert.equal(row.handleMouse({ type: "click", button: "left", x: 5, y: 0, screenX: 5, screenY: 0, width: 80 }).handled, true);
+  assertExpanded();
+
+  transcript.chatContainer.clear();
+  hook.restoreCompletedCalls([questionCallId]);
+  transcript.renderSessionEntries(finished.entries);
+  assertCollapsed();
+  transcript.setToolsExpanded(true);
+  assertExpanded();
+  t.diagnostic(`Compact live: ${compact}\nExpanded reopened:\n${render(80).split("\n")
+    .filter(line => /^(Ask |Autopilot$|Question:|Recommended:|Choice:|Rationale:|Source:)/.test(line)).join("\n")}`);
+});
+
+test("A manual fallback lets the native provider render the keyboard answer without an audit row", { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", observeTranscript: true });
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+  owner.resolve(escalation);
+  await owner.waitForAudit();
+  await owner.manualAnswer();
+  const { result } = await owner.finish([offset]);
+  assert.equal(result.details.userProxy, undefined);
+  assert.deepEqual(owner.notifications, []);
+  const { chatContainer } = owner.transcript;
+  assert.equal(chatContainer.children.length, 1);
+  const output = stripVTControlCharacters(chatContainer.render(80).join("\n"));
+  assert.match(output, /✓ Offset/);
+  assert.doesNotMatch(output, /Autopilot|User decision required/);
 });

@@ -30,6 +30,8 @@ const TOOL_OUTPUT_PARTS = 64;
 // room under the 1 MiB WebSocket limit even at six JSON bytes per code unit.
 const TOOL_DETAIL_CHARS = 40000;
 const USER_PROXY_ENTRY = "harness-user-proxy";
+const USER_PROXY_SOURCE = "User Proxy";
+const LEGACY_PROXY_RESULT = /^User Proxy \((?:accept_recommendation|select_alternative|respond|investigate)\)\. Advice within existing scope only\. No human consent or permission granted\. /;
 
 function toolInput(args, limit) {
   let text = "";
@@ -82,10 +84,9 @@ function toolOutput(content, limit) {
   return { text, clipped: count > TOOL_OUTPUT_PARTS };
 }
 
-function userProxyReview(id, data, limit) {
-  if (data?.source !== "User Proxy" || !["shadow", "auto"].includes(data.mode) || typeof data.receipt !== "string") return;
+function userProxyReview(data, limit) {
   const fields = [];
-  let size = 0, clipped = data.receipt.length > 80;
+  let size = 0, clipped = false;
   function add(label, value) {
     if (typeof value !== "string" || !value) return;
     const text = value.slice(0, Math.max(0, Math.min(4096, limit - size - label.length)));
@@ -137,19 +138,32 @@ function userProxyReview(id, data, limit) {
     add(`Answer to question ${answer.questionIndex + 1}`, [...choices, inline(answer.text)].filter(Boolean).join("\n"));
   });
   each(data.decision?.evidence, evidence => add("Evidence", evidence));
-  return { row: { id, role: "user-proxy", mode: data.mode, receipt: data.receipt.slice(0, 80), fields, clipped }, size };
+  return { review: { receipt: data.receipt, fields, clipped }, size };
 }
 
 function isUserProxyResult(result) {
   const marker = result?.details?.userProxy;
-  if (marker?.source === "User Proxy" || marker === true) return true;
+  if (marker?.source === USER_PROXY_SOURCE || marker === true) return true;
   const parts = result?.content;
   const text = typeof parts === "string" ? parts : parts?.[0]?.type === "text" ? parts[0].text : "";
-  return typeof text === "string" && text.startsWith("User Proxy (");
+  return typeof text === "string" && LEGACY_PROXY_RESULT.test(text);
+}
+
+function reviewForQuestion(record, result, status, attributed, toolCallId) {
+  if (attributed) {
+    if (record?.mode === "auto" && ["delivered", "uncertain"].includes(record.receipt)) return record;
+    const marker = result.details?.userProxy;
+    if (marker?.source === USER_PROXY_SOURCE && marker.mode === "auto" && marker.toolCallId === toolCallId) {
+      return { ...marker, receipt: marker.receipt === "uncertain" ? "uncertain" : "delivered" };
+    }
+    return { receipt: "delivered" };
+  }
+  if (record?.mode === "shadow" && record.receipt === "shadow") return record;
+  if (status === "Pending" && record?.mode === "auto" && ["manual", "uncertain"].includes(record.receipt)) return record;
 }
 
 function conversationEntries(manager, pending, turnStart) {
-  const entries = [], results = new Map();
+  const entries = [], results = new Map(), reviews = new Map();
   let remaining = 60000;
   let detailRemaining = TOOL_DETAIL_CHARS;
   let clipped = false;
@@ -159,10 +173,8 @@ function conversationEntries(manager, pending, turnStart) {
     entry = parentId && manager.getEntry(parentId);
     if (id === turnStart || m?.role === "user") pending = false;
     if (type === "custom" && customType === USER_PROXY_ENTRY) {
-      const review = userProxyReview(`${boundedEntryId(id)}:proxy`, data, detailRemaining);
-      if (review) {
-        entries.push(review.row);
-        detailRemaining -= review.size;
+      if (data?.source === USER_PROXY_SOURCE && typeof data.toolCallId === "string" && !reviews.has(data.toolCallId)) {
+        reviews.set(data.toolCallId, data);
       }
       continue;
     }
@@ -188,9 +200,20 @@ function conversationEntries(manager, pending, turnStart) {
       } else if (m.role === "assistant" && part.type === "toolCall") {
         const result = results.get(part.id);
         results.delete(part.id);
+        const record = reviews.get(part.id);
+        reviews.delete(part.id);
         const status = result ? (result.isError ? "Failed" : "Done") : pending ? "Pending" : "No result";
         const tool = { id: key, role: "tool", name: part.name.slice(0, 120), status };
-        if (part.name === "ask_user_question" && isUserProxyResult(result)) tool.source = "User Proxy";
+        if (part.name === "ask_user_question") {
+          const attributed = isUserProxyResult(result);
+          if (attributed) tool.source = USER_PROXY_SOURCE;
+          const data = reviewForQuestion(record, result, status, attributed, part.id);
+          if (data) {
+            const { review, size } = userProxyReview(data, detailRemaining);
+            tool.review = review;
+            detailRemaining -= size;
+          }
+        }
         if (part.arguments !== undefined) {
           const input = toolInput(part.arguments, Math.min(detailRemaining, TOOL_INPUT_CHARS));
           if (input.text) tool.input = input.text;

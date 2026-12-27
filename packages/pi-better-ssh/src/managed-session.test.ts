@@ -549,8 +549,8 @@ export default function(pi) {
     await see(/main.*idle/);
     key("Left");
     await see(/Enter detail/);
-    if (!stripVTControlCharacters(screen()).includes("[Tree]")) key("v");
-    await see(/\[Tree\]/);
+    if (!stripVTControlCharacters(screen()).includes("View Tree")) key("v");
+    await see(/View Tree/);
     key("Down");
     const sheet = stripVTControlCharacters(await see(/Enter View read-only/));
     expect(sheet).not.toMatch(/folded|Enter expand|10\/25|Login stays/);

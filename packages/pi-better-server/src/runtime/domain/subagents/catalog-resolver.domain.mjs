@@ -353,7 +353,7 @@ function blockedEntry(snapshot, entry, diagnostics) {
     };
 }
 function userProxyLaunchDiagnostic(entry) {
-    return blockedDiagnostic(DiagnosticCodes.notLaunchable, `${USER_PROXY_ROLE_ID} is reserved for Auto Mode decisions and cannot be launched as a subagent.`, entry.id, entry.path, entry.scope);
+    return blockedDiagnostic(DiagnosticCodes.notLaunchable, `${USER_PROXY_ROLE_ID} is reserved for Autopilot decisions and cannot be launched as a subagent.`, entry.id, entry.path, entry.scope);
 }
 function blockedDiagnostic(code, message, id, path, scope) {
     return {

@@ -540,7 +540,7 @@ function blockedEntry(snapshot: CatalogSnapshot, entry: CatalogEntry, diagnostic
 
 function userProxyLaunchDiagnostic(entry: CatalogEntry): Diagnostic {
     return blockedDiagnostic(DiagnosticCodes.notLaunchable,
-        `${USER_PROXY_ROLE_ID} is reserved for Auto Mode decisions and cannot be launched as a subagent.`,
+        `${USER_PROXY_ROLE_ID} is reserved for Autopilot decisions and cannot be launched as a subagent.`,
         entry.id, entry.path, entry.scope);
 }
 
