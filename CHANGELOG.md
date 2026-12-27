@@ -6,6 +6,38 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.86.0] - 2026-12-27
+
+- Live Agent Supervisor is now off by default, even if you previously enabled it. To use saved scenarios again, start Pi, the Web Console and any Managed server with `PI_BETTER_HARNESS_ENABLE_SUPERVISOR=1`. Offline replay remains available.
+- Turn on Autopilot from the Pi editor border or `/harness-settings` to delegate routine questions. It starts off and leaves approvals to you. The question row shows what Autopilot chose and why.
+- Wait for Pi to save background completions before acknowledging them. On macOS and Linux, `remote_bash` can open a private terminal for interactive SSH login.
+- Update Server to 0.22.0, Background Tasks to 0.28.0, Subagents to 0.51.0, SSH to 0.8.0, Goal to 0.21.1 and Sandbox to 0.17.2.
+
+## [pi-better-server@0.22.0] - 2026-12-27
+
+- Require `PI_BETTER_HARNESS_ENABLE_SUPERVISOR=1` for live Agent Supervisor in Managed and Embedded hosts. Ordinary background task supervision continues without it.
+- Honor scoped npm credentials, corporate certificate authorities and proxies during local runtime installation.
+
+## [pi-better-background-tasks@0.28.0] - 2026-12-27
+
+- Confirm completion callbacks after Pi saves them on the owning branch. Keep ordinary callbacks active when live Supervisor and CI consultation are off. Use Server 0.22.0.
+
+## [pi-better-subagents@0.51.0] - 2026-12-27
+
+- Configure the User Proxy role in Agent Catalog for Autopilot. Navigator reflects the current session's Autopilot setting. Use Server 0.22.0.
+
+## [pi-better-ssh@0.8.0] - 2026-12-27
+
+- On macOS and Linux, `remote_bash` reuses a matching managed session or opens private local tmux for password and MFA prompts. The remote command runs once after login.
+
+## [pi-better-goal@0.21.1] - 2026-12-27
+
+- Show the current Autopilot setting when Goal hosts the shared Harness menu.
+
+## [pi-better-sandbox@0.17.2] - 2026-12-27
+
+- Show the current Autopilot setting when Sandbox hosts the shared Harness menu.
+
 ## [pi-better-ui@0.2.0] - 2026-12-26
 
 - Use `/ui-gen` or `/skill:ui-gen` in place of `/skill:gen-ui`. Add `ui_capabilities` to explicit tool allowlists for capability browsing.
