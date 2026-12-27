@@ -22,7 +22,7 @@ MARKER = "中段_81X"
 REDRAW_PAIRS = 30
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
-         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable"]
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied"]
 
 
 def invoke(command, root, env):
@@ -338,7 +338,12 @@ def main():
         print(invoke([args.pi, "--version"], root, os.environ).decode().strip(), flush=True)
         for case in args.cases:
             try:
-                run(case, root / case, root / "package", args.pi)
+                if case in ("iris", "iris-admission", "iris-denied"):
+                    from iris_installed import run_iris
+
+                    run_iris(case, root / case, root / "package", args.pi, invoke)
+                else:
+                    run(case, root / case, root / "package", args.pi)
             except Exception:
                 case_root = root / case
                 print(f"{case}: FAIL ({case_root})", flush=True)
