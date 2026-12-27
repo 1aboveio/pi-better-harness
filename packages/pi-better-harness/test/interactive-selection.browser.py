@@ -61,14 +61,17 @@ def stop(proc):
 
 
 @contextmanager
-def result_browser(root, env, executable):
+def result_browser(root, env, executable, *, init_script=None):
     (root / "browser.json").write_text("{}")
     browser_env = dict(env, AGENT_BROWSER_SOCKET_DIR="browser-socket",
                        AGENT_BROWSER_EXECUTABLE_PATH=executable or os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH", ""))
+    cli = ["agent-browser", "--config", str(root / "browser.json")]
+    if init_script:
+        cli.extend(["--init-script", str(init_script)])
 
     def browser(*args):
         try:
-            result = subprocess.run(["agent-browser", "--config", str(root / "browser.json"), *args], cwd=root,
+            result = subprocess.run([*cli, *args], cwd=root,
                                     env=browser_env, capture_output=True, text=True, timeout=20)
         except subprocess.TimeoutExpired:
             raise AssertionError(f"Result browser {args[0]} timed out after 20 seconds") from None
@@ -214,6 +217,44 @@ def run_result_tabs(root, standalone, pi, executable):
         (labels["first"], [1], 1), (labels["second"], [1], 1), (labels["copy"], [0], 1),
     ]
     print(f"result-tabs: PASS ({root})", flush=True)
+
+
+def run_result_reconnect(root, standalone, pi, executable):
+    fixture = HARNESS / "test/fixtures/result-reconnect.js"
+
+    def edit_filter(browser, value):
+        browser("eval", f"(() => {{ const input = document.querySelector('#filter'); input.value = {json.dumps(value)}; "
+                        "input.dispatchEvent(new Event('input', { bubbles: true })); })()")
+
+    def check(root, env, link):
+        browser = stack.enter_context(result_browser(root, env, executable, init_script=fixture))
+        browser("open", link)
+        browser("wait", "--fn", "window.resultReconnect?.epoch === 1 && !document.querySelector('#filter').disabled")
+        label = browser("get", "text", "#instance-label")
+
+        for epoch, expected in [(1, 409), (2, "rejected")]:
+            new_filter = "North" if epoch == 1 else "West"
+            browser("eval", "resultReconnect.hold()")
+            edit_filter(browser, "South")
+            browser("wait", "--fn", f"resultReconnect.heldEpoch === {epoch}")
+            browser("eval", "resultReconnect.disconnect()")
+            browser("wait", "--fn", f"resultReconnect.epoch === {epoch + 1} && !document.querySelector('#filter').disabled")
+            edit_filter(browser, new_filter)
+            browser("eval", f"resultReconnect.release({json.dumps(expected)})")
+            browser("wait", "--fn", "resultReconnect.settled !== null")
+            state = json.loads(browser("eval", "({epoch: resultReconnect.epoch, settled: resultReconnect.settled, deletes: resultReconnect.deletes, "
+                                       "label: document.querySelector('#instance-label').textContent, filter: document.querySelector('#filter').value, "
+                                       "status: document.querySelector('#status').textContent})"))
+            print(f"result-reconnect: settled epoch {epoch} on epoch {epoch + 1}: {state}", flush=True)
+            assert state == {"epoch": epoch + 1, "settled": expected, "deletes": 0, "label": label,
+                             "filter": new_filter, "status": "1 of 3 rows"}, state
+            browser("wait", f"#status[data-selection-version='{epoch}']")
+            cell = browser("get", "text", "tbody tr:not([hidden]) td:first-child")
+            assert cell.startswith(new_filter), cell
+
+    with ExitStack() as stack:
+        FIXTURE.run_page("page-slash", root, standalone, pi, browser_check=check)
+    print(f"result-reconnect: PASS ({root})", flush=True)
 
 
 def run(root, harness, standalone, pi, case, screenshots, executable):
@@ -450,7 +491,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
-    cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs"]
+    cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect"]
     parser.add_argument("--case", choices=cases, action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
@@ -471,6 +512,8 @@ def main():
                 run_result_page(evidence / case, standalone, args.pi, args.browser_executable, "page-natural", harness=harness)
             elif case == "result-tabs":
                 run_result_tabs(evidence / case, standalone, args.pi, args.browser_executable)
+            elif case == "result-reconnect":
+                run_result_reconnect(evidence / case, standalone, args.pi, args.browser_executable)
             else:
                 run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable)
 

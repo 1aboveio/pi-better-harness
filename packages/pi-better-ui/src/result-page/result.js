@@ -80,25 +80,33 @@ async function openResult() {
 
   let version = instance.selectionVersion;
   let connectionVersion = 0;
-  let sending = false;
+  let sendingEpoch = 0;
   let queued;
   async function send() {
-    if (sending || queued === undefined || !connectionVersion || lifetime.signal.aborted) return;
+    const epoch = connectionVersion;
+    if (!epoch || sendingEpoch === epoch || queued === undefined || lifetime.signal.aborted) return;
+    const current = () => connectionVersion === epoch && !lifetime.signal.aborted;
     const rows = queued;
     queued = undefined;
-    sending = true;
+    sendingEpoch = epoch;
     try {
       const response = await fetch(`${path}/selection`, {
         method: "POST", headers: { ...headers, "Content-Type": "application/json" }, credentials: "omit", signal: lifetime.signal,
-        body: JSON.stringify({ viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion, rows }),
+        body: JSON.stringify({ viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion: epoch, rows }),
       });
+      if (!current()) return;
       if (!response.ok) return unavailable();
-      if (response.status !== 204) version = Math.max(version, (await response.json()).selectionVersion);
+      if (response.status !== 204) {
+        const { selectionVersion } = await response.json();
+        if (current()) version = Math.max(version, selectionVersion);
+      }
     } catch {
-      if (!lifetime.signal.aborted) unavailable();
+      if (current()) unavailable();
     } finally {
-      sending = false;
-      void send();
+      if (current()) {
+        sendingEpoch = 0;
+        void send();
+      }
     }
   }
 
