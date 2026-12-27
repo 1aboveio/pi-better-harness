@@ -12,6 +12,9 @@ const token = Type.String({ minLength: 1, maxLength: MAX_TOKEN });
 const key = Type.Union([token, Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER })]);
 export const bindSchema = Type.Object({ name: token }, strict);
 export const bindResultSchema = Type.Object({ ref: token }, strict);
+export const resultContextSchema = Type.Object({
+  mode: Type.Union([Type.Literal("inspect"), Type.Literal("update")]),
+}, strict);
 const publicCell = Type.Union([Type.String({ maxLength: MAX_CELL }), Type.Number(), Type.Boolean(), Type.Null()]);
 export const RESULT_PAGE_INTENT = "result-page";
 export const resultPageIntentSchema = Type.Literal(RESULT_PAGE_INTENT, {

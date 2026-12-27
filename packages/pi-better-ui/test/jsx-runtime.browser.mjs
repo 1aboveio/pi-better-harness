@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { compileJsx } from "../src/jsx/compiler.ts";
+import { ResultServer } from "../src/result-server.ts";
 
 const evidence = process.env.UI_RUNTIME_EVIDENCE;
 const executablePath = process.env.UI_CHROME;
@@ -152,6 +153,40 @@ try {
     [baseline[0], baseline[1], baseline[2] + 1]);
   assert.equal(await refreshFilter.evaluate(field => field === document.activeElement), true);
   await page.evaluate(() => { mounts.refresh.handle.dispose(); document.querySelector("#refresh").remove(); });
+
+  step = "generated public row selection leaves directed Data refresh available";
+  {
+    const results = new ResultServer(undefined, { approveData: async () => true });
+    const copies = await browser.newContext();
+    const [a, b] = await Promise.all([copies.newPage(), copies.newPage()]);
+    try {
+      const code = await compile(`export default function View({data}) {
+        return <section><button data-pi-row={0}>North</button>
+          <output aria-label="Version">{data.snapshot?.version ?? 'Initial'}</output></section>;
+      }`);
+      const { reference } = await results.publish(JSON.stringify({ title: "Readings", columns: ["Station"], rows: [["North"]] }),
+        () => true, undefined, undefined, undefined, { code, reset: false, actions: ["select"] }, {
+          descriptor: { action: "refresh", scope: "Public fixture", publicView: "linked-issues" },
+          async read(request) {
+            if (await request.approve()) request.finish({ data: { type: "linked-issues", completeness: "complete", source: "Fixture",
+              version: "Updated", readAt: "2026-01-01T00:00:00Z", units: { estimateHours: "h" }, issues: [], statuses: [], blocks: [] } });
+          },
+        });
+      const link = results.terminalTarget(reference, new URL(reference).hash.slice(1));
+      assert.ok(link);
+      await Promise.all([a.goto(link), b.goto(link)]);
+      await b.getByLabel("Version").filter({ hasText: "Initial" }).waitFor();
+      const selected = a.waitForResponse(response => new URL(response.url()).pathname.endsWith("/selection"));
+      await a.getByRole("button", { name: "North" }).click();
+      assert.equal((await selected).status(), 200);
+      await a.getByRole("button", { name: "Refresh data" }).click({ timeout: 3000 });
+      await a.getByLabel("Version").filter({ hasText: "Updated" }).waitFor();
+      assert.equal(await b.getByLabel("Version").textContent(), "Initial");
+    } finally {
+      await copies.close();
+      results.close();
+    }
+  }
 
   step = "controlled select follows option value, fallback text and child edits";
   const selectCase = await compile(`import {useCallback,useState} from "react"; export default function A({data}) {

@@ -8,6 +8,15 @@ const node = (id: number, tag: string, children: number[] = [], props: ViewNode[
 const apply = (projection: ReturnType<typeof createProjection>, frame: Partial<Frame>) =>
   projection.apply(JSON.stringify({ changed: [], removed: [], inspected: 0, ...frame }));
 
+test("generated toggle buttons project only Boolean aria-pressed values", () => {
+  const view = createProjection();
+  apply(view, { roots: [1], changed: [node(1, "button", [], { "aria-pressed": false })] });
+  apply(view, { changed: [node(1, "button", [], { "aria-pressed": true })] });
+  assert.equal(view.node(1)?.props["aria-pressed"], true);
+  assert.throws(() => apply(createProjection(), { roots: [1], changed: [node(1, "button", [], { "aria-pressed": "true" })] }), /invalid-patch/);
+  assert.throws(() => apply(createProjection(), { roots: [1], changed: [node(1, "div", [], { "aria-pressed": true })] }), /invalid-patch/);
+});
+
 test("patches reject orphaning, double-parenting and disconnected cycles without mutating the live tree", () => {
   const view = createProjection();
   const original = [node(1, "main", [2, 3]), node(2, "section", [4]), node(3, "section"), node(4, "div", [5]), node(5, "p")];

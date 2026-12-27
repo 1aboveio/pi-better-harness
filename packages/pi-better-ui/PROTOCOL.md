@@ -97,6 +97,8 @@ The fixed table applies a successful Data frame to the original tab and binding 
 
 A trusted tool can also call `bindResultData(pi, ctx, result)` and return the opaque `dataRef` beside its public summary. A new JSX publication admits that reference only in the same session, workspace and user turn. It rechecks the grant before and after compilation, again at publication, and through normal read and delivery checks. The reference is never part of guest props or browser credentials. Text, Data, and UI controls share one request counter per connection.
 
+For a plain terminal turn, Pi captures the followed or pinned tab at submission when its selection is unambiguous. The current Agent may call `ui_result_context` alone with `mode: "inspect"` for a contextual question or `mode: "update"` for an in-place change. The tool releases one bounded public summary after rechecking authority. Update also fixes the target of one subsequent admitted `ui_render`. Ordinary messages receive no injected selection summary. A single generated selection displays the first public cell alongside its tab label in the TUI.
+
 Restricted Data on a generated page stays in the trusted Data panel. A trusted `refresh` binding can explicitly declare `publicView: "linked-issues"` for snapshots suitable for public disclosure. Only this declared type reaches JSX as `data.snapshot`. The host applies it through the current Worker's bounded update path so React selection, filter, and layout state can survive. The separate trusted panel retains the source and snapshot version. Tab copies start without a refreshed snapshot, disconnect clears it, and revocation disposes the view.
 
 ### Generated selections and replacement

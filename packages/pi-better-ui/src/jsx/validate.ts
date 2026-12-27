@@ -100,6 +100,7 @@ function svgProp(tag: string, key: string, value: Attribute): boolean {
 
 function htmlProp(tag: string, key: string, value: Attribute): boolean {
   if (tag === "button" && key === "data-pi-row") return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (tag === "button" && key === "aria-pressed") return typeof value === "boolean";
   if (tag === "input" && key === "type") return typeof value === "string" && ["text", "search", "number", "range", "checkbox"].includes(value);
   if (key === "value" && ["input", "select", "option", "textarea", "meter"].includes(tag)) return typeof value === "string" || coordinate(value);
   if (["min", "max", "step"].includes(key) && ["input", "meter"].includes(tag)) return coordinate(value);

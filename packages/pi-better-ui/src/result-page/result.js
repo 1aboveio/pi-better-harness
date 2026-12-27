@@ -136,9 +136,10 @@ async function openResult() {
   const updateActions = () => {
     const matches = preview === committed || (preview !== null && committed !== null &&
       preview.length === committed.length && preview.every((row, i) => row === committed[i]));
-    const ready = !!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined && matches;
+    const connected = !!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined;
+    const ready = connected && (generated || matches);
     reset.disabled = !!candidate?.acknowledging;
-    actions?.available((generated ? !!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined : ready && !jsx) && !candidate?.acknowledging);
+    actions?.available((generated ? connected : ready && !jsx) && !candidate?.acknowledging);
     data?.available(ready && (!jsx || generated) && !candidate?.acknowledging);
   };
   const showSelection = changed => actions.selection(selected ?? presented.rows.map((_, i) => i), changed);

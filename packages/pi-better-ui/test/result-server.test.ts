@@ -566,6 +566,7 @@ test("one delivery checks one authority with 1 or 16 unrelated sessions", async 
 test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", { timeout: 5000 }, async t => {
   function session() {
     const counts = { callbacks: 0, status: 0, draftReads: 0, authority: 0, historyScans: 0, tools: 0 };
+    const statuses: (string | undefined)[] = [];
     const handlers = new Map<string, Function>();
     const pi = {
       on(name: string, handler: Function) { handlers.set(name, handler); },
@@ -574,7 +575,7 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     };
     const emit = (name: string, event = {}, context = ctx) => handlers.get(name)!(event, context);
     const ctx = { mode: "tui", hasUI: true, isIdle: () => true,
-      ui: { setStatus() { counts.status++; }, getEditorText() { counts.draftReads++; return ""; } },
+      ui: { setStatus(_key: string, status?: string) { counts.status++; statuses.push(status); }, getEditorText() { counts.draftReads++; return ""; } },
       sessionManager: { getBranch() { counts.historyScans++; throw new Error("unexpected history scan"); } },
     };
     let allowed = true;
@@ -587,7 +588,7 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     });
     t.after(() => server.close());
     emit("session_start");
-    return { counts, emit, server, allow: (value: boolean) => { allowed = value; }, available: () => { counts.authority++; return allowed; } };
+    return { counts, statuses, emit, followup, server, allow: (value: boolean) => { allowed = value; }, available: () => { counts.authority++; return allowed; } };
   }
 
   const own = session();
@@ -614,6 +615,7 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     target = JSON.parse(changed.body);
     const increments = Object.fromEntries(Object.entries(own.counts).map(([key, value]) => [key, value - before[key as keyof typeof before]]));
     assert.deepEqual(increments, { callbacks: 1, status: 1, draftReads: 1, authority: 2, historyScans: 0, tools: 0 });
+    assert.equal(own.statuses.at(-1), `Result target ${instance.label} · 1 selected · North`);
     assert.deepEqual(others.map(session => session.counts), unrelated);
     t.diagnostic(`${size} unrelated sessions: ${JSON.stringify(increments)} in the owner, all increments zero elsewhere`);
     assert.equal(await tabRequest(link, instance, "POST", change(stale, [0])).then(reply => reply.status), 409);
@@ -624,6 +626,15 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
       target = JSON.parse(cleared.body);
     }
   }
+
+  const natural = "What is in this selection?";
+  own.emit("input", { text: natural, source: "interactive" });
+  own.emit("before_agent_start", { prompt: natural });
+  assert.equal(own.emit("context", { messages: [{ role: "user", content: natural, timestamp: 0 }] }), undefined);
+  assert.equal((await tabRequest(link, instance, "POST", change(target, []))).status, 200);
+  assert.match(own.followup.resolve("inspect")!, /"sample":\[\["North","12"\]\]/);
+  assert.equal(own.followup.resolve("update"), undefined, "a captured turn authorizes at most one operation");
+  target = JSON.parse((await tabRequest(link, instance, "POST", change(tab.events.at(-1)!, [0]))).body);
 
   const prompt = "/ui-ask current What is in this selection?";
   assert.equal(own.emit("input", { text: prompt, source: "interactive" }), undefined);

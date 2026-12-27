@@ -52,6 +52,7 @@ export type ResultSelection = Readonly<{
   target: ResultTarget;
   label: string;
   rows: readonly number[] | null;
+  item?: string;
 }>;
 
 export type ResultJsx = CompiledResult | { failure: "invalid" | "limit" | "unavailable" };
@@ -702,7 +703,12 @@ export class ResultServer {
 
   #selection(resultId: string, instanceId: string, tab: Tab): ResultSelection {
     const { label, rows, viewVersion, selectionVersion, connectionVersion } = tab;
-    return Object.freeze({ label, rows, target: Object.freeze({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion }) });
+    const result = rows?.length === 1 ? this.#publications.get(resultId) : undefined;
+    const jsx = result && !result.controlled ? this.#jsx(result, tab) : undefined;
+    const item = result && rows && jsx && "code" in jsx && jsx.actions?.includes("select")
+      ? (tab.revision?.table ?? result.table).rows[rows[0]]?.[0]?.slice(0, 48) : undefined;
+    return Object.freeze({ label, rows, ...(item ? { item } : {}),
+      target: Object.freeze({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion }) });
   }
 
   #send(tab: Tab, frame: ResultFrame) {
