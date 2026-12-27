@@ -4,8 +4,8 @@ import { registerUiGen, requestsResultPage } from "./command.ts";
 import { capabilities, capabilitiesSchema } from "./capabilities.ts";
 import { Interaction, VERSION, type Availability, type PiUiHandle } from "./interaction.ts";
 import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
-import type { ResultServer } from "./result-server.ts";
-import { bindResultSchema, bindSchema, copyResult, project, publicTable, record, renderSchema, summary, type Completion, type Projection } from "./view.ts";
+import type { ResultJsx, ResultServer } from "./result-server.ts";
+import { bindResultSchema, bindSchema, copyResult, jsxPage, project, publicTable, record, renderArguments, renderSchema, summary, type Completion, type Projection } from "./view.ts";
 
 type Source = { name: string; path: string; parameters: unknown };
 type Ticket = {
@@ -21,6 +21,7 @@ const missing = "No current snapshot. Ask the user before reading again.";
 const solo = (name: string) => `Call ${name} alone as a top-level tool.`;
 const output = (text: string, terminate = false) => ({ content: [{ type: "text" as const, text }], details: {}, ...(terminate ? { terminate } : {}) });
 const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
+const browserInput = (value: unknown) => record(value) && ["publicTable", "jsx", "actions"].some(name => Object.hasOwn(value, name) && value[name] !== null);
 
 export default function (pi: ExtensionAPI) {
   registerUiGen(pi);
@@ -39,7 +40,7 @@ export default function (pi: ExtensionAPI) {
   let browserEpoch = 0;
   let optedIn = false;
   let finalText = false;
-  let pendingPage: { id: string; body: string; signal?: AbortSignal } | undefined;
+  let pendingPage: { id: string; body: string; jsx?: ResultJsx; signal?: AbortSignal } | undefined;
   const parents = new Map<string, { children: Set<string>; bound: boolean }>();
   const binds = new Map<string, string>();
   const renders = new Set<string>();
@@ -177,7 +178,7 @@ export default function (pi: ExtensionAPI) {
         },
         onSelection: selection => pi.events.emit("pi-ui/result:selection", selection),
       });
-      const { reference, label } = await browser.publish(page.body, available);
+      const { reference, label } = await browser.publish(page.body, available, page.jsx);
       if (available()) ctx.ui.notify(`\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
     } catch {
       if (available()) ctx.ui.notify("The local result page is unavailable. The text answer is above.", "warning");
@@ -196,7 +197,7 @@ export default function (pi: ExtensionAPI) {
       binds.set(toolCallId, parentToolCallId);
     }
     if (toolName === "ui_render" || toolName === "ui_capabilities") {
-      if (toolName === "ui_render" && record(event.input) && Object.hasOwn(event.input, "publicTable")) pendingPage = undefined;
+      if (toolName === "ui_render" && browserInput(event.input)) pendingPage = undefined;
       const leaf = ctx.sessionManager.getLeafEntry();
       const message = leaf?.type === "message" ? leaf.message : undefined;
       const calls = message?.role === "assistant" ? message.content.filter(part => part.type === "toolCall") : [];
@@ -279,15 +280,31 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "ui_render", label: "Browse result", exposure: "model-only", parameters: renderSchema,
-    description: "Call alone at the top level. For native selection, open a previously bound MCP result with ref, path and columns. For an explicitly requested optional browser page, submit title and publicTable with public data only, then give a complete text answer. Follow the ui-gen skill.",
+    description: "Call alone at the top level. For native selection, open a previously bound MCP result with ref, path and columns. For an explicitly requested local browser page, use title with jsx for local interaction or publicTable for a static view. JSX imports only react or react/jsx-runtime, must default-export a component, and may include a publicTable fallback. Use public or synthetic data only. Then give a complete text answer. Follow the ui-gen skill.",
+    prepareArguments: renderArguments,
     async execute(id, params, signal, _update, ctx) {
       if (!renders.delete(id)) return output(solo("ui_render"));
       if (scope !== scopeOf(ctx) || signal?.aborted) return output(missing);
-      if (Object.hasOwn(params, "publicTable")) {
+      if (browserInput(params)) {
         if (ctx.mode !== "tui" || !ctx.hasUI) return output("A local result page requires interactive Pi. Give the complete text answer.");
         if (!optedIn) return output("A local result page requires an explicit request in this turn. Give the complete text answer.");
-        try { pendingPage = { id, body: publicTable(params), signal }; }
-        catch (error) { return output(error instanceof Error ? error.message : "Invalid public table."); }
+        try {
+          if (Object.hasOwn(params, "jsx")) {
+            const { title, source, table, reset } = jsxPage(params);
+            const epoch = browserEpoch;
+            const { compileJsx } = await import("./jsx/compiler.ts");
+            const compiled = await compileJsx(source, signal);
+            if (epoch !== browserEpoch || scope !== scopeOf(ctx) || signal?.aborted) return output(missing);
+            const jsx = compiled.ok ? { code: compiled.code, reset } : compiled.reason === "cancelled" ? undefined : { failure: compiled.reason };
+            if (!jsx) return output(missing);
+            const body = JSON.stringify(table ?? { title, columns: [], rows: [] });
+            pendingPage = { id, body, jsx, signal };
+            return output(compiled.ok
+              ? "Interactive page prepared. Give the complete standalone text answer now. Pi displays the optional link after a successful answer."
+              : `Interactive JSX could not be prepared (${compiled.reason}). The optional page will show the fallback. Give the complete standalone text answer now.`);
+          }
+          pendingPage = { id, body: publicTable(params), signal };
+        } catch (error) { return output(error instanceof Error ? error.message : "Invalid local result."); }
         return output("Public table prepared. Give the complete standalone text answer now. Pi displays the optional link after a successful answer.");
       }
       const current = snapshot;

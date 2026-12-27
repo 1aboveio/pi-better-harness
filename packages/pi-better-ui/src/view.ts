@@ -1,4 +1,5 @@
-import { Type } from "typebox";
+import { Type, type Static, type TSchema } from "typebox";
+import { limits } from "./jsx/limits.ts";
 
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 const MAX_ROWS = 2000;
@@ -13,22 +14,43 @@ const key = Type.Union([token, Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, 
 export const bindSchema = Type.Object({ name: token }, strict);
 export const bindResultSchema = Type.Object({ ref: token }, strict);
 const publicCell = Type.Union([Type.String({ maxLength: MAX_CELL }), Type.Number(), Type.Boolean(), Type.Null()]);
+// Some providers require a value for every field in a function schema. Null is omission.
+const optional = <T extends TSchema>(schema: T & { description?: string }) => Type.Optional(Type.Union([schema, Type.Null()], {
+  description: typeof schema.description === "string" ? `${schema.description} Use null when omitted.` : "Use null when omitted.",
+}));
 export const renderSchema = Type.Object({
-  ref: Type.Optional(token),
+  ref: optional(token),
   title: token,
-  path: Type.Optional(Type.Array(token, { maxItems: 16 })),
-  key: Type.Optional(token),
-  columns: Type.Optional(Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 })),
-  details: Type.Optional(Type.Array(token, { maxItems: 12 })),
-  fields: Type.Optional(token),
-  includeKeys: Type.Optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
-  publicTable: Type.Optional(Type.Object({
+  path: optional(Type.Array(token, { maxItems: 16 })),
+  key: optional(token),
+  columns: optional(Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 })),
+  details: optional(Type.Array(token, { maxItems: 12 })),
+  fields: optional(token),
+  includeKeys: optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
+  publicTable: optional(Type.Object({
     columns: Type.Array(token, { minItems: 1, maxItems: 12 }),
     rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
-  }, { ...strict, description: "Optional browser page for public content only. Use with title and no other parameters. For native selection use ref, path and columns instead." })),
+  }, { ...strict, description: "Public table, or optional static fallback and public data for JSX. Use with title. Never include restricted data." })),
+  jsx: optional(Type.String({ maxLength: limits.sourceBytes, description: "One standard JSX module exporting a default React component. Public or synthetic inputs only. For an explicitly requested local interactive result." })),
+  actions: optional(Type.Array(Type.Literal("reset"), { maxItems: 1, description: "Optional registered local JSX action: reset to the initial state. No actions call Pi or a source." })),
 }, strict);
 
+export function renderArguments(input: unknown): Static<typeof renderSchema> {
+  if (!record(input)) throw new Error("Supply a local result or native selection object.");
+  return Object.fromEntries(Object.entries(input).filter(([name, value]) =>
+    value !== null || name === "title" || !Object.hasOwn(renderSchema.properties, name))) as Static<typeof renderSchema>;
+}
+
 export type ResultTable = { title: string; columns: string[]; rows: string[][] };
+
+export function jsxPage(input: unknown) {
+  if (!record(input) || !properties(input, ["title", "jsx", "publicTable", "actions"]) ||
+      !safeToken(input.title) || typeof input.jsx !== "string") throw new Error("Supply only title, JSX, optional public table and registered local actions.");
+  if (input.actions !== undefined && (!Array.isArray(input.actions) || input.actions.length > 1 ||
+      input.actions.some(action => action !== "reset"))) throw new Error("This result only supports the registered local reset action.");
+  const table = input.publicTable === undefined ? undefined : JSON.parse(publicTable({ title: input.title, publicTable: input.publicTable })) as ResultTable;
+  return { title: input.title, source: input.jsx, table, reset: input.actions?.includes("reset") === true };
+}
 
 export function publicTable(input: unknown): string {
   if (!record(input) || !properties(input, ["title", "publicTable"]) || !safeToken(input.title) ||

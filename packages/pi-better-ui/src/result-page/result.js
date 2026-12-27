@@ -6,11 +6,21 @@ const status = document.querySelector("#status");
 const results = document.querySelector("#results");
 const head = document.querySelector("thead");
 const body = document.querySelector("tbody");
+const interactive = document.querySelector("#interactive");
+const interactiveStatus = document.querySelector("#interactive-status");
+const reset = document.querySelector("#reset");
 
 let release = () => {};
+let mount;
+let closed = false;
 
 function unavailable() {
+  closed = true;
   release();
+  mount?.dispose();
+  mount = undefined;
+  reset.onclick = null;
+  interactive.hidden = interactiveStatus.hidden = reset.hidden = true;
   heading.textContent = document.title = "Local Pi result";
   label.hidden = controls.hidden = results.hidden = true;
   label.textContent = filter.value = "";
@@ -18,7 +28,86 @@ function unavailable() {
   delete status.dataset.selectionVersion;
   head.replaceChildren();
   body.replaceChildren();
+  status.hidden = false;
   status.textContent = "This link is missing, expired, or no longer available.";
+}
+
+function renderInteractive(jsx, table, available) {
+  const render = table.columns.length ? renderTable(table) : undefined;
+  const showFallback = () => {
+    controls.hidden = status.hidden = !render;
+    render?.();
+  };
+  filter.disabled = false;
+  filter.oninput = () => { if (available()) render?.(); };
+  interactiveStatus.hidden = false;
+  showFallback();
+  if (jsx.failure) {
+    interactiveStatus.textContent = "The interactive view could not be prepared. Use the terminal answer or any public table below.";
+    return;
+  }
+
+  interactiveStatus.textContent = "Starting interactive view…";
+  const runtime = import("/runtime/host.js");
+  const data = render ? JSON.stringify({ columns: table.columns, rows: table.rows }) : undefined;
+  async function start() {
+    reset.hidden = true;
+    try {
+      const { mountJsx } = await runtime;
+      if (!available()) return;
+      mount?.dispose();
+      mount = mountJsx(interactive, {
+        code: jsx.code, data,
+        onStatus(result) {
+          if (result.state === "disposed") return;
+          const ready = result.state === "ready";
+          const failed = result.state === "failed";
+          interactive.hidden = !ready;
+          interactiveStatus.hidden = ready;
+          interactiveStatus.textContent = failed
+            ? `The interactive view stopped (${result.reason}) and its state was reset. Try again or use the terminal answer or public table.`
+            : "Starting interactive view…";
+          if (ready) controls.hidden = results.hidden = status.hidden = true;
+          else showFallback();
+          reset.hidden = !failed && !(ready && jsx.reset);
+        },
+      });
+    } catch {
+      if (!available()) return;
+      interactiveStatus.textContent = "The interactive engine is unavailable. Use the terminal answer or any public table below.";
+      showFallback();
+    }
+  }
+  reset.onclick = start;
+  void start();
+}
+
+function renderTable({ columns, rows }) {
+  const columnsRow = head.insertRow();
+  for (const column of columns) {
+    const cell = document.createElement("th");
+    cell.scope = "col";
+    cell.textContent = column;
+    columnsRow.append(cell);
+  }
+
+  // Index the displayed rows once. Only their positions can leave this document.
+  const indexed = rows.map(cells => {
+    const row = body.insertRow();
+    for (const cell of cells) row.insertCell().textContent = cell;
+    return { row, text: cells.join(" ").toLocaleLowerCase() };
+  });
+  return () => {
+    const query = filter.value.trim().toLocaleLowerCase();
+    const visible = [];
+    indexed.forEach(({ row, text }, index) => {
+      row.hidden = !text.includes(query);
+      if (!row.hidden) visible.push(index);
+    });
+    results.hidden = visible.length === 0;
+    status.textContent = `${visible.length} of ${indexed.length} rows`;
+    return visible.length === indexed.length ? null : visible;
+  };
 }
 
 async function openResult() {
@@ -31,7 +120,7 @@ async function openResult() {
     method: "POST", headers: { Authorization: `Bearer ${token}` }, credentials: "omit", cache: "no-store",
   });
   if (!response.ok) return unavailable();
-  const { instance, expiresIn, table: { title, columns, rows } } = await response.json();
+  const { instance, expiresIn, table, jsx } = await response.json();
   const deadline = requestStarted + expiresIn;
   const path = `${route}/${instance.instanceId}`;
   const headers = { Authorization: `Bearer ${instance.token}` };
@@ -47,36 +136,12 @@ async function openResult() {
     socket?.close(4000);
     void fetch(path, { method: "DELETE", headers, credentials: "omit", keepalive: true }).catch(() => {});
   };
-  if (!Number.isFinite(expiresIn) || performance.now() >= deadline) return unavailable();
+  if (closed || !Number.isFinite(expiresIn) || performance.now() >= deadline) return unavailable();
 
-  heading.textContent = document.title = title;
+  heading.textContent = document.title = table.title;
   label.textContent = instance.label;
   label.hidden = false;
-  const columnsRow = head.insertRow();
-  for (const column of columns) {
-    const cell = document.createElement("th");
-    cell.scope = "col";
-    cell.textContent = column;
-    columnsRow.append(cell);
-  }
-
-  // Index the displayed rows once. Only their positions leave this document on input.
-  const indexed = rows.map(cells => {
-    const row = body.insertRow();
-    for (const cell of cells) row.insertCell().textContent = cell;
-    return { row, text: cells.join(" ").toLocaleLowerCase() };
-  });
-  const render = () => {
-    const query = filter.value.trim().toLocaleLowerCase();
-    const visible = [];
-    indexed.forEach(({ row, text }, index) => {
-      row.hidden = !text.includes(query);
-      if (!row.hidden) visible.push(index);
-    });
-    results.hidden = visible.length === 0;
-    status.textContent = `${visible.length} of ${indexed.length} rows`;
-    return visible.length === indexed.length ? null : visible;
-  };
+  const render = jsx ? undefined : renderTable(table);
 
   let version = instance.selectionVersion;
   let connectionVersion = 0;
@@ -110,13 +175,14 @@ async function openResult() {
     }
   }
 
-  filter.oninput = () => {
+  if (render) filter.oninput = () => {
     if (performance.now() >= deadline) return unavailable();
     queued = render();
     void send();
   };
 
   let retries = 0;
+  let interactiveStarted = false;
   const connect = () => {
     if (lifetime.signal.aborted || performance.now() >= deadline) return unavailable();
     const ws = socket = new WebSocket(`ws://${location.host}${path}/events`, ["pi-result-v1", `tab.${instance.token}`]);
@@ -131,10 +197,20 @@ async function openResult() {
         connectionVersion = event.connectionVersion;
         version = event.selectionVersion;
         retries = 0;
-        filter.disabled = false;
-        controls.hidden = false;
-        render();
-        void send();
+        if (render) {
+          filter.disabled = false;
+          controls.hidden = false;
+          render();
+          void send();
+        } else if (!interactiveStarted) {
+          interactiveStarted = true;
+          renderInteractive(jsx, table, () => {
+            if (lifetime.signal.aborted) return false;
+            if (performance.now() < deadline) return true;
+            unavailable();
+            return false;
+          });
+        }
       } else if (event.kind !== "selection" || event.connectionVersion !== connectionVersion) return unavailable();
       status.dataset.selectionVersion = String(event.selectionVersion);
     };
@@ -142,7 +218,7 @@ async function openResult() {
       if (lifetime.signal.aborted || socket !== ws) return;
       clearTimeout(connectTimer);
       connectionVersion = 0;
-      filter.disabled = true;
+      if (render) filter.disabled = true;
       if (code === 4001 || retries === 3) return unavailable();
       retryTimer = setTimeout(connect, 200 * 2 ** retries++);
     };

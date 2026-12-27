@@ -12,6 +12,12 @@ h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1.25rem; overflow-wrap: a
 label { display: block; font-weight: 600; margin-bottom: .25rem; }
 input { box-sizing: border-box; width: min(100%, 26rem); min-height: 2.5rem; font: inherit; padding: .375rem .625rem; border: 1px solid var(--line); border-radius: .25rem; }
 #status { color: var(--muted); margin: .75rem 0; }
+#interactive-status { color: var(--muted); }
+#interactive { overflow-x: auto; overflow-wrap: anywhere; }
+#interactive input[type="checkbox"] { width: auto; min-height: auto; }
+#interactive svg { max-width: 100%; touch-action: none; }
+#interactive button, #interactive select, #reset { font: inherit; }
+#reset { margin-block: .5rem; }
 #results { overflow-x: auto; border: 1px solid var(--line); border-radius: .25rem; }
 table { border-collapse: collapse; width: 100%; }
 th, td { padding: .5rem .75rem; text-align: start; vertical-align: top; min-width: 5rem; max-width: 26rem; overflow-wrap: anywhere; }

@@ -26,10 +26,11 @@ MARKER = "中段_81X"
 REDRAW_PAIRS = 30
 PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-text-about", "page-invalid",
               "page-fail", "page-abort", "page-quiet", "page-revoke", "page-unknown", "page-print"]
+JSX_CASES = ["page-jsx", "page-jsx-ordinary", "page-jsx-unbound", "page-jsx-invalid", "page-jsx-limit", "page-jsx-dynamic", "page-jsx-dom", "page-jsx-stall"]
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
-         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES]
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES, *JSX_CASES]
 
 
 def invoke(command, root, env):
@@ -67,6 +68,7 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                 match, keys = steps.pop(0)
                 start = data.index(match.encode(), start) + len(match.encode())
                 if callable(keys):
+                    callback_start = time.monotonic()
                     # Browser callbacks can open tabs which redraw Pi's status while they run.
                     with ThreadPoolExecutor(max_workers=1) as executor:
                         result = executor.submit(keys, bytes(data))
@@ -83,6 +85,7 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                                 break
                             data.extend(pending)
                         keys = result.result()
+                    deadline += time.monotonic() - callback_start
                 if quiet_submit and match == "READY_1":
                     time.sleep(0.65)
                 if repress and match == "READY_1":
@@ -147,17 +150,22 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         env["PI_HARNESS_WEB_UI"] = "1"
         base += ["-e", str(harness / "lib/prompt-tools.mjs")]
     base += ["--model", "synthetic-ui/fixture"]
-    question = "Please show the public sample readings in a filterable browser table. Which is highest?"
+    jsx = case in JSX_CASES
+    calculator_request = "Please create an interactive calculator for guest quantities."
+    question = calculator_request if jsx else "Please show the public sample readings in a filterable browser table. Which is highest?"
     natural_prompts = {
         "page-natural": "Please display these public readings in an interactive table.",
         "page-ordinary": "Which sample reading is highest?",
         "page-text-about": "Give me a text explanation of a browser page.",
+        "page-jsx": calculator_request,
+        "page-jsx-ordinary": "Give me a text explanation of an interactive calculator.",
     }
     prefix = "" if case in natural_prompts else "/skill:ui-gen " if case == "page-skill" else "/ui-gen "
     prompt = natural_prompts.get(case, prefix + question)
-    answer = b"South is highest with 19. North has 12 and West has 15."
+    answer = b"Four guests need 320 g at 80 g per guest." if jsx else b"South is highest with 19. North has 12 and West has 15."
     revoke_command = {"page-revoke": "/fixture-revoke", "page-unknown": "/fixture-revoke-unknown"}.get(case)
-    successful = case in {"page-slash", "page-skill", "page-natural"} or revoke_command is not None
+    successful = (case in {"page-slash", "page-skill", "page-natural"} or revoke_command is not None or
+                  jsx and case not in {"page-jsx-ordinary", "page-jsx-unbound"})
     link = None
     opener = build_opener(ProxyHandler({}))
 
@@ -179,8 +187,16 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         route = f"/result/{identifier}/instances"
         assert fetch(route, method="POST") == (404, b""), "The result requires a credential"
         status, payload = fetch(route, {"Authorization": f"Bearer {token}"}, "POST")
-        assert status == 201 and json.loads(payload)["table"]["rows"][1] == ["South", "19"], "Wrong result payload"
-        instance = json.loads(payload)["instance"]
+        assert status == 201, "Result unavailable with its own credential"
+        value = json.loads(payload)
+        if jsx:
+            failure = {"page-jsx-invalid": "invalid", "page-jsx-limit": "limit", "page-jsx-dynamic": "invalid"}.get(case)
+            assert value["table"]["rows"] == [["4", "80"]]
+            view = value["jsx"]
+            assert (view.get("failure") == failure and bool(view.get("code")) == (failure is None)), view.keys()
+        else:
+            assert value["table"]["rows"][1] == ["South", "19"] and "jsx" not in value, "Wrong result payload"
+        instance = value["instance"]
         assert fetch(f"{route}/{instance['instanceId']}", {"Authorization": f"Bearer {instance['token']}"}, "DELETE")[0] == 204
         assert all(fetch(asset)[0] == 200 for asset in ["/", "/result.js", "/result.css"]), "Missing served assets"
         if browser_check:
@@ -216,8 +232,10 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
     render, = by("render")
     expected = {"page-ordinary": "explicit request", "page-text-about": "explicit request",
-                "page-invalid": "match the table columns", "page-print": "requires interactive"}
-    assert expected.get(case, "Public table prepared") in render["text"], "Unexpected tool result"
+                "page-invalid": "match the table columns", "page-print": "requires interactive",
+                "page-jsx-ordinary": "explicit request", "page-jsx-unbound": "Supply only title", "page-jsx-invalid": "(invalid)",
+                "page-jsx-limit": "(limit)", "page-jsx-dynamic": "(invalid)"}
+    assert expected.get(case, "Interactive page prepared" if jsx else "Public table prepared") in render["text"], "Unexpected tool result"
     if successful:
         assert b"Next question answered." in output, "Next terminal question did not finish"
         revoked(output)
@@ -229,7 +247,7 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
 
 
 def run(case, root, packaged, pi):
-    if case in PAGE_CASES:
+    if case in PAGE_CASES or case in JSX_CASES:
         return run_page(case, root, packaged, pi)
     label = case
     if case in ("reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress"):
@@ -447,28 +465,49 @@ def live(root, env, base):
     print(f"live: PASS ({root})", flush=True)
 
 
+def install_packed_runtime(root, tarball):
+    destination = root / "npm-install"
+    invoke(["npm", "install", "--prefix", str(destination), "--prefer-offline", "--no-audit", "--no-fund",
+            "--legacy-peer-deps", "--omit=dev", str(tarball)], root, os.environ)
+    return destination / "node_modules" / "pi-better-ui"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*", default=CASES)
     parser.add_argument("--pi", default=shutil.which("pi"))
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--browser-executable", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pi-ui-installed-") as tmp:
         root = args.evidence.resolve() if args.evidence else Path(tmp)
         root.mkdir(parents=True, exist_ok=True)
         pack = json.loads(invoke(["npm", "pack", "--workspaces=false", "--json", "--pack-destination", str(root)], HERE.parent, os.environ))
-        with tarfile.open(root / pack[0]["filename"]) as tar:
+        tarball = root / pack[0]["filename"]
+        with tarfile.open(tarball) as tar:
             tar.extractall(root, filter="data")
-        install_page_dependencies(root / "package")
+        packaged = (install_packed_runtime(root, tarball) if any(case in JSX_CASES for case in args.cases)
+                    else root / "package")
+        if packaged == root / "package":
+            install_page_dependencies(packaged)
         print(invoke([args.pi, "--version"], root, os.environ).decode().strip(), flush=True)
         for case in args.cases:
             try:
                 if case in ("iris", "iris-admission", "iris-denied"):
                     from iris_installed import run_iris
 
-                    run_iris(case, root / case, root / "package", args.pi, invoke)
+                    run_iris(case, root / case, packaged, args.pi, invoke)
+                elif case in JSX_CASES and args.browser_executable:
+                    def check(case_root, env, link):
+                        before = trace(case_root)
+                        result = subprocess.run(["node", str(HERE / "jsx-installed.browser.mjs"), case, str(args.browser_executable), str(case_root)],
+                                                input=link, text=True, env=env, cwd=case_root, capture_output=True, timeout=45)
+                        (case_root / "browser.log").write_text(LINK.sub(b"[local result link]", (result.stdout + result.stderr).encode()).decode())
+                        assert result.returncode == 0, f"Installed browser failed. See {case_root / 'browser.log'}"
+                        assert trace(case_root) == before, "Browser interaction triggered Pi work"
+                    run_page(case, root / case, packaged, args.pi, browser_check=check)
                 else:
-                    run(case, root / case, root / "package", args.pi)
+                    run(case, root / case, packaged, args.pi)
             except Exception as error:
                 case_root = root / case
                 print(f"{case}: FAIL ({case_root})", flush=True)
