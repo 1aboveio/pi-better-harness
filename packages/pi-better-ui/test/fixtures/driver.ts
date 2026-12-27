@@ -31,6 +31,15 @@ export default function (pi: ExtensionAPI) {
       if ((args[0] as { host?: string })?.host === "127.0.0.1") log("listen");
       return Reflect.apply(listen, this, args);
     };
+    pi.on("session_start", (_event, ctx) => {
+      if (!ctx.hasUI) return;
+      ctx.ui.setWidget = new Proxy(ctx.ui.setWidget, {
+        apply(target, receiver, args) {
+          if (args[0] === "pi-better-ui:result-link" && args[1] !== undefined) log("result-link-widget");
+          return Reflect.apply(target, receiver, args);
+        },
+      });
+    });
     pi.registerCommand("fixture-revoke", {
       description: "Revoke fixture browser results",
       async handler(_args, ctx) {
@@ -49,7 +58,8 @@ export default function (pi: ExtensionAPI) {
       if (scenario === "page-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
       if (overlap && turns === 2) ctx.ui.notify("FIXTURE_OVERLAP_SETTLED", "info");
       if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
-      if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
+      if (turns > 1 || scenario?.startsWith("page-opt-out-") || scenario?.startsWith("page-text-") ||
+          ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-pasted-skill"].includes(scenario!)) ctx.shutdown();
     });
     if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
       pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
@@ -239,7 +249,7 @@ export default function (pi: ExtensionAPI) {
             prior: encoded.includes("South is highest with 19. North has 12") });
           content = [{ type: "text", text: `Reading for ${frozen.rows[0][0]} is ${frozen.rows[0][1]}.` }];
         } else if (scenario === "page-question" && requests === 1) {
-          content = [call("ui_render", { title: "Public readings", publicQuestion: "Which station should Pi use?",
+          content = [call("ui_render", { intent: "result-page", title: "Public readings", publicQuestion: "Which station should Pi use?",
             publicTable: { columns: ["Station", "Count"], rows } })];
         } else if (scenario === "page-question") {
           const result = results.at(-1);
@@ -253,16 +263,19 @@ export default function (pi: ExtensionAPI) {
           content = [{ type: "text", text: "Follow-up answered." }];
         } else if (staleLabel) {
           const title = turns === 0 ? "Original" : "Replacement";
-          content = requests % 2 === 1 ? [call("ui_render", { title, publicTable: { columns: ["Value"], rows: [[title]] } })] :
+          content = requests % 2 === 1 ? [call("ui_render", { intent: "result-page", title, publicTable: { columns: ["Value"], rows: [[title]] } })] :
             [{ type: "text", text: `${title} is ready.` }];
         } else if (scenario === "page-tabs" || followup) {
           const second = turns === 1;
           const failed = turns === 2;
-          content = requests % 2 === 1 ? [call("ui_render", { title: second ? "Public temperatures" : "Public readings", publicTable: {
+          content = requests % 2 === 1 ? [call("ui_render", { intent: "result-page", title: second ? "Public temperatures" : "Public readings", publicTable: {
             columns: ["Station", "Count"], rows: failed ? [[12]] : second ? [["Oslo", 6], ["Lima", 24]] : rows,
           } })] : [{ type: "text", text: failed ? "Invalid fixture table answered." : second ? "Lima is highest with 24." : "South is highest with 19." }];
         } else {
-          content = requests === 1 ? [call("ui_render", { title: "Public readings", publicTable: {
+          // These scenarios supply tool inputs to test host admission. Live provider tests cover semantic choices.
+          const naked = scenario?.startsWith("page-text-") || scenario?.startsWith("page-opt-out-") ||
+            scenario === "page-ordinary" || scenario === "page-pasted-skill";
+          content = requests === 1 ? [call("ui_render", { ...(naked ? {} : { intent: "result-page" }), title: "Public readings", publicTable: {
             columns: ["Station", "Count"], rows: scenario === "page-invalid" ? [[12]] : rows,
           } })] : [{ type: "text", text: requests === 2 ? "South is highest with 19. North has 12 and West has 15." : "Next question answered." }];
         }

@@ -9,7 +9,9 @@ For `/ui-gen`, `/skill:ui-gen` or an explicit request for a view, call `ui_capab
 
 ## Optional browser page
 
-For a public comparison, list or calculation the user wants to explore in a browser, use `ui_render` with `title` and `publicTable: { columns, rows }`. Columns are display labels and every row is an array of matching length containing short strings, finite numbers, booleans or `null` for blank cells. Use only public or synthetic values suitable for the conversation. Keep credentials, internal data and restricted source results out of this call. Keep known public values already in the prompt or computed in the turn. Opening the page needs no additional source read.
+Understand the current user's request in context. When they explicitly ask to explore public results interactively, call `ui_render` alone with `intent: "result-page"`, `title`, and `publicTable: { columns, rows }`. Set this intent only for interactive output requested in the current turn. A translation, a quote or example, a discussion of an existing page, pasted skill text, an opt-out, and ordinary questions call for text. The user can use `/ui-gen` or `/skill:ui-gen` to invoke this skill directly.
+
+Columns are display labels and every row is an array of matching length containing short strings, finite numbers, booleans or `null` for blank cells. Use only public or synthetic values suitable for the conversation. Keep credentials, internal data and restricted source results out of this call. Use known public values already supplied or computed in the conversation. Ask for missing data instead of inventing it. Opening the page needs no additional source read.
 
 After the tool call, give the complete answer in the terminal, including the conclusion and key values. Pi offers the optional link after the answer finishes. If the tool refuses or the page is unavailable, still give the complete answer. When the user needs to choose one public row now, add `publicQuestion` with the full question they should answer. Pi presents it in the terminal and the fixed page. Use the native view below for source-backed tools, rows or fields.
 

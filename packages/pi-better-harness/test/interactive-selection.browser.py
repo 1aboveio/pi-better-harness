@@ -220,7 +220,7 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
     steps = [("Open local result R1", first), ("Open local result R2", second),
              ("Invalid fixture table answered.", failed), ("FIXTURE_SCOPED_REVOKED", revoked), ("FIXTURE_NEW_SESSION", new_session)]
     with result_browser(root, env, executable, browser_tmp) as browser:
-        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show the public readings"],
+        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "Please display these public readings in an interactive table."],
                                   root, env, steps, 140, timeout=60)
     assert len(set(FIXTURE.LINK.findall(output))) == 2, "Failed publication emitted a link"
     trace = FIXTURE.trace(root)
@@ -622,7 +622,7 @@ def run_result_stale_label(root, standalone, pi, executable, browser_tmp):
 
     def revoked(_data):
         browser("wait", "--text", "This link is missing, expired, or no longer available.")
-        return "/ui-gen Show the Replacement public table\r"
+        return "Show the Replacement public table in the browser.\r"
 
     def replacement(data):
         link = open_result(data, "Replacement", "replacement")
@@ -653,6 +653,13 @@ def run_result_stale_label(root, standalone, pi, executable, browser_tmp):
         FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show the Original public table"],
                          root, env, steps, 140, timeout=30)
     assert tabs == ["R2.1", "R2.2"], tabs
+    entries = FIXTURE.trace(root)
+    assert [e["prompt"] for e in entries if e["kind"] == "followup-request"][2:4] == [
+        "Show the Replacement public table in the browser.", "Show the Replacement public table in the browser.",
+    ]
+    assert [(e["input"]["intent"], e["input"]["title"]) for e in entries if e["kind"] == "declaration"] == [
+        ("result-page", "Original"), ("result-page", "Replacement"),
+    ]
     first, second = [(tab, 1, [["Replacement"]]) for tab in tabs]
     FIXTURE.assert_followup_requests(root, [(question, [first]), (compare(), [first, second]),
         (f"/ui-ask {tabs[0]} Describe Replacement.", [first])], initial_count=4)
