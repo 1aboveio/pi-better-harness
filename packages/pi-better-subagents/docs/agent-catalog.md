@@ -152,12 +152,14 @@ agent list to change an existing choice.
 | `developer` | `role.developer` | Developer | `openai/gpt-6.1-sol` | high | balanced |
 | `reviewer` | `role.reviewer` | Reviewer | `openai/gpt-6.3-astra` | medium | frontier |
 | `architect` | `role.architect` | Architect | `openai/gpt-6.3-astra` | high | frontier |
+| `ux-designer` | `role.ux-designer` | UX Designer | `openai/gpt-6.3-astra` | high | frontier |
 | `supervisor` | `role.supervisor` | Supervisor | `openai/gpt-6.3-astra` | high | frontier |
 | `writer` | `role.writer` | Writer | `openai/gpt-6.1-terra` | medium | unset |
 
 Bundled descriptions are routing boundaries for coordinator mode. Researcher owns
 external and documentary evidence; Explorer maps repository code paths; Product
-Manager owns user-visible requirements; Architect owns technical boundaries;
+Manager owns user-visible requirements. Architect owns technical boundaries.
+UX Designer designs or critiques how people navigate and complete tasks.
 Developer owns implementation and focused tests; Reviewer owns independent change
 review; Writer owns drafting, editing, and polishing written content. Writer has
 no configured fallback tier. Each role's instruction body names excluded work and the neighboring role

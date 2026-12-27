@@ -118,6 +118,7 @@ test("current model fills only unavailable bundled roles with no explicit prefer
     assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).defaults, {
         "role.developer": { model: "other/custom" }, "role.supervisor": { bundled: true },
         "role.reviewer": { model: "local/reason" }, "role.product-manager": { model: "local/reason" },
+        "role.ux-designer": { model: "local/reason" },
     });
     assert.equal(readFileSync(personal, "utf8"), text);
 });
