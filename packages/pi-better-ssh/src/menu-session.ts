@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { keepInteractiveLogin, requireUserRequestedClose, userRequestedClose } from "./login-policy.js";
 
 const exec = promisify(execFile);
 type Session = { id: string; owner: string; socket: string; identity: string; busy: boolean };
@@ -48,8 +49,11 @@ export function registerMenuSession(pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: "ssh_menu_session", label: "Bastion diagnostics",
-    description: "Open an interactive bastion login, then read identity or root filesystem usage in that same session. Reuse it across steps and turns. Close a task-specific login without asking once all related work is complete or on user request. Local Pi terminal with tmux required.",
-    parameters: Type.Object({ action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("close")]), host: Type.Optional(Type.String()), session_id: Type.Optional(Type.String()) }),
+    description: "Open an interactive bastion login, then read identity or root filesystem usage in that same session. Reuse across tasks. Close with user_requested:true only on explicit user request. Local Pi terminal with tmux required.",
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("close")]),
+      host: Type.Optional(Type.String()), session_id: Type.Optional(Type.String()), user_requested: userRequestedClose,
+    }),
     async execute(_call, params, signal, _update, ctx) {
       if (ctx.mode !== "tui" || !process.stdin.isTTY || !process.stdout.isTTY) throw new Error("A local interactive Pi terminal is required.");
       const owner = ctx.sessionManager.getSessionId();
@@ -83,11 +87,15 @@ export function registerMenuSession(pi: ExtensionAPI) {
           s.identity = await inspectMenuSession(s, "identity", true);
           if (!await ctx.ui.confirm("Confirm diagnostic target", s.identity)) throw new Error("Target declined.");
           s.busy = false;
-          return reply(`Session ${id}\n${s.identity}`);
+          return reply(`Session ${id}\n${s.identity}\n${keepInteractiveLogin}`);
         } catch (error) { close(s); throw error; }
       }
       if (!s || s.owner !== owner || s.busy) throw new Error("Session missing or busy.");
-      if (params.action === "close") { close(s); return reply("Connection closed."); }
+      if (params.action === "close") {
+        requireUserRequestedClose(params.user_requested);
+        close(s);
+        return reply("Connection closed.");
+      }
       s.busy = true;
       try {
         const command = params.action === "disk" ? "df -Pk /" : "hostname && id -un";

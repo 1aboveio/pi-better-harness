@@ -62,7 +62,9 @@ Pi allows 30 seconds for login, including silent SSH key authentication. When Op
 
 If a `ProxyCommand` reads directly from the terminal, Pi can detect the read but cannot tell when you finish typing. In that case the timer can stay paused until login completes or you cancel.
 
-The agent reuses the connection across turns while it waits for background jobs, monitors progress and verifies results. Once all related work is complete, it can disconnect a login it opened for the task without asking. If you only asked to connect, requested that the connection stay open or already had it open, the agent leaves it open until you ask to disconnect.
+If login opened the private terminal for a password, passphrase, MFA or another prompt, the agent keeps the connection open across tasks until you ask to disconnect. This also applies to interactive logins started by `remote_bash` and to `ssh_menu_session` bastion logins. When you explicitly request a disconnect, the agent passes `user_requested: true` to `ssh_session` with `disconnect` or to `ssh_menu_session` with `close`.
+
+The agent can close a silent login it opened for a task once all related work finishes, including background jobs, watches and verification. If you only asked to connect, requested that the connection stay open or already had it open, the agent leaves it open until you ask to disconnect.
 
 The `disconnect` action keeps the login open while a background job or watch uses it, even between checks. You can still disconnect manually in Work Navigator. A running remote tmux job continues, but Pi needs a new login to resume monitoring it.
 

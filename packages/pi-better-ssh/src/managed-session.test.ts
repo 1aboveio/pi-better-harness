@@ -280,6 +280,10 @@ esac
 if [ "$target" = gateway.example ]; then
   exec "${realSsh}" -F /dev/null -o ProxyCommand=gateway "$@"
 fi
+if [ "$target" = menu.example ]; then
+  export FIXTURE_ACCOUNT='menu-user'
+  exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
+fi
 if [ "$target" = '${mfaHost}' ] || [ "$target" = prod+blue ]; then
   case " $* " in
     *' -O check '*) exit 1 ;;
@@ -626,6 +630,8 @@ export default function(pi) {
     rmSync(manual);
     await start("buildbot$@jump-target.example");
     const jumpId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: jumpId })}`);
+    await expectResult(/connection remains open/);
     const [socket] = sshSockets();
     expect(execFileSync(systemTmux, ["-S", socket!, "show-options", "-gv", "status-interval"],
       { env, encoding: "utf8" }).trim()).toBe("0");
@@ -754,6 +760,8 @@ export default function(pi) {
     } });
     expect(readFileSync(mfaCommands, "utf8")).toBe("first\n");
 
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id, user_requested: false })}`);
+    await expectResult(/connection remains open/);
     runByHost("second");
     const second = JSON.parse(await expectResult(/"exitCode":0|"error":/));
     expect(second).toMatchObject({ details: {
@@ -763,10 +771,36 @@ export default function(pi) {
     expect(readFileSync(mfaLogins, "utf8")).toBe("login\nlogin\n");
     expect(existsSync(join(root, "empty-answer"))).toBe(false);
 
-    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id })}`);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id, user_requested: true })}`);
     await expectResult(/SSH connection closed/);
     expect(readFileSync(join(root, "closed-masters"), "utf8").split("\n").filter(host => host === mfaHost)).toHaveLength(1);
     await expect.poll(() => sshSockets().length).toBe(0);
+
+    line('/fixture-ssh {"toolName":"ssh_menu_session","action":"open","host":"menu.example"}');
+    await see(/Open SSH login/);
+    key("Enter");
+    await see(/Pi SSH .*F12/);
+    await see(/target-fixture>/);
+    detach("F12");
+    await see(/Verify selected server/);
+    key("Enter");
+    await see(/Confirm diagnostic target/);
+    key("Enter");
+    const menu = JSON.parse(await expectResult(/menu-user/));
+    const menuId = menu.content[0].text.match(/Session (\S+)/)[1];
+    const menuAction = (action: string, extra = {}) => line(`/fixture-ssh ${JSON.stringify({
+      toolName: "ssh_menu_session", action, session_id: menuId, ...extra,
+    })}`);
+    menuAction("close");
+    await expectResult(/connection remains open/);
+    menuAction("disk");
+    await see(/Run diagnostic/);
+    key("Enter");
+    await expectResult(/fixture 100 20 80/);
+    menuAction("close", { user_requested: true });
+    await expectResult(/Connection closed/);
+    menuAction("identity");
+    await expectResult(/Session missing/);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });
     spawnSync("tmux", ["-L", "fixture", "kill-server"], { env, stdio: "ignore", timeout: 3000 });
