@@ -1,5 +1,6 @@
 """Pack and install pi-better-ui into an isolated plain Pi, then exercise its keyboard and print entry points."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import json
@@ -23,7 +24,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
-PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-revoke", "page-print"]
+PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-revoke", "page-unknown", "page-print"]
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
@@ -37,12 +38,17 @@ def invoke(command, root, env):
     return result.stdout
 
 
-def terminal(command, root, env, steps, width, *, split_submit=False, quiet_submit=False, followup_delivery=None, repress=False):
+def install_page_dependencies(packaged):
+    invoke(["npm", "install", "--omit=dev", "--legacy-peer-deps", "--no-package-lock", "--ignore-scripts",
+            "--no-audit", "--no-fund", "--prefer-offline"], packaged, os.environ)
+
+
+def terminal(command, root, env, steps, width, *, split_submit=False, quiet_submit=False, followup_delivery=None, repress=False, timeout=20):
     fd, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
     proc = subprocess.Popen(command, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
-    deadline = time.monotonic() + (float(os.environ.get("UI_TEST_TIMEOUT", "90")) if env["UI_TEST_CASE"].startswith("live") else 20)
+    deadline = time.monotonic() + (float(os.environ.get("UI_TEST_TIMEOUT", "90")) if env["UI_TEST_CASE"].startswith("live") else timeout)
     data = bytearray()
     start = 0
     try:
@@ -60,7 +66,22 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                 match, keys = steps.pop(0)
                 start = data.index(match.encode(), start) + len(match.encode())
                 if callable(keys):
-                    keys = keys(bytes(data))
+                    # Browser callbacks can open tabs which redraw Pi's status while they run.
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        result = executor.submit(keys, bytes(data))
+                        while not result.done():
+                            if not select.select([fd], [], [], .05)[0]:
+                                continue
+                            try:
+                                pending = os.read(fd, 64 * 1024)
+                            except OSError as exc:
+                                if exc.errno != errno.EIO:
+                                    raise
+                                break
+                            if not pending:
+                                break
+                            data.extend(pending)
+                        keys = result.result()
                 if quiet_submit and match == "READY_1":
                     time.sleep(0.65)
                 if repress and match == "READY_1":
@@ -129,14 +150,15 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     prefix = {"page-skill": "/skill:ui-gen ", "page-natural": "", "page-ordinary": ""}.get(case, "/ui-gen ")
     prompt = "Which sample reading is highest?" if case == "page-ordinary" else prefix + question
     answer = b"South is highest with 19. North has 12 and West has 15."
-    successful = case in {"page-slash", "page-skill", "page-natural", "page-revoke"}
+    revoke_command = {"page-revoke": "/fixture-revoke", "page-unknown": "/fixture-revoke-unknown"}.get(case)
+    successful = case in {"page-slash", "page-skill", "page-natural"} or revoke_command is not None
     link = None
     opener = build_opener(ProxyHandler({}))
 
-    def fetch(route, headers=None):
+    def fetch(route, headers=None, method="GET"):
         parts = urlsplit(link)
         try:
-            with opener.open(Request(f"{parts.scheme}://{parts.netloc}{route}", headers=headers or {}), timeout=2) as response:
+            with opener.open(Request(f"{parts.scheme}://{parts.netloc}{route}", headers=headers or {}, method=method), timeout=2) as response:
                 return response.status, response.read()
         except HTTPError as error:
             with error:
@@ -148,14 +170,16 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         assert match and answer in data[:match.start()], "The complete text must precede the local link"
         link = match.group().decode()
         identifier, token = urlsplit(link).fragment.split(".")
-        route = f"/result/{identifier}"
-        assert fetch(route) == (404, b""), "The result requires a credential"
-        status, payload = fetch(route, {"Authorization": f"Bearer {token}"})
-        assert status == 200 and json.loads(payload)["rows"][1] == ["South", "19"], "Wrong result payload"
+        route = f"/result/{identifier}/instances"
+        assert fetch(route, method="POST") == (404, b""), "The result requires a credential"
+        status, payload = fetch(route, {"Authorization": f"Bearer {token}"}, "POST")
+        assert status == 201 and json.loads(payload)["table"]["rows"][1] == ["South", "19"], "Wrong result payload"
+        instance = json.loads(payload)["instance"]
+        assert fetch(f"{route}/{instance['instanceId']}", {"Authorization": f"Bearer {instance['token']}"}, "DELETE")[0] == 204
         assert all(fetch(asset)[0] == 200 for asset in ["/", "/result.js", "/result.css"]), "Missing served assets"
         if browser_check:
             browser_check(root, env, link)
-        return "/fixture-revoke\r" if case == "page-revoke" else "Next terminal question\r"
+        return f"{revoke_command}\r" if revoke_command else "Next terminal question\r"
 
     def revoked(_data):
         try:
@@ -170,7 +194,7 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         output = invoke(base + ["-p", prompt], root, env)
     else:
         steps = [("Open local result", open_link)] if successful else []
-        if case == "page-revoke":
+        if revoke_command:
             steps.append(("FIXTURE_REVOKED", revoked))
         if case == "page-quiet":
             env["PI_TUI_DEBUG_REDRAW"] = "1"
@@ -428,6 +452,7 @@ def main():
         pack = json.loads(invoke(["npm", "pack", "--workspaces=false", "--json", "--pack-destination", str(root)], HERE.parent, os.environ))
         with tarfile.open(root / pack[0]["filename"]) as tar:
             tar.extractall(root, filter="data")
+        install_page_dependencies(root / "package")
         print(invoke([args.pi, "--version"], root, os.environ).decode().strip(), flush=True)
         for case in args.cases:
             try:
@@ -437,13 +462,16 @@ def main():
                     run_iris(case, root / case, root / "package", args.pi, invoke)
                 else:
                     run(case, root / case, root / "package", args.pi)
-            except Exception:
+            except Exception as error:
                 case_root = root / case
                 print(f"{case}: FAIL ({case_root})", flush=True)
-                print((case_root / "trace.jsonl").read_text()[-4000:], flush=True)
+                trace_log = case_root / "trace.jsonl"
+                if trace_log.exists():
+                    print(trace_log.read_text()[-4000:], flush=True)
                 screen = case_root / "terminal.ansi"
                 if screen.exists():
                     print(re.sub(rb"\x1b\[[0-9?;:]*[A-Za-z]", b"", screen.read_bytes())[-2000:].decode(errors="replace"), flush=True)
+                error.add_note(f"Installed case evidence: {case_root}")
                 raise
 
 

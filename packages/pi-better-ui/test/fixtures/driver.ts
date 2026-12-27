@@ -34,9 +34,34 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("FIXTURE_REVOKED", "info");
       },
     });
+    pi.registerCommand("fixture-revoke-unknown", {
+      description: "Report an unscoped fixture authority change",
+      async handler(_args, ctx) {
+        pi.events.emit("pi-ui/result:invalidate", { resultId: "unknown" });
+        ctx.ui.notify("FIXTURE_REVOKED", "info");
+      },
+    });
     pi.on("agent_settled", (_event, ctx) => {
+      if (scenario === "page-tabs") return;
       if (turns > 1 || ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
     });
+    if (scenario === "page-tabs") {
+      pi.registerCommand("fixture-revoke-result", {
+        description: "Revoke one fixture result",
+        async handler(args, ctx) {
+          pi.events.emit("pi-ui/result:invalidate", { resultId: args });
+          ctx.ui.notify("FIXTURE_SCOPED_REVOKED", "info");
+        },
+      });
+      pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
+      pi.on("session_start", (event, ctx) => {
+        if (event.reason === "new") ctx.ui.notify("FIXTURE_NEW_SESSION", "info");
+      });
+      pi.events.on("pi-ui/result:selection", value => {
+        const selection = value as { label: string; rows: number[]; target: { selectionVersion: number } };
+        log("selection", { label: selection.label, rows: selection.rows, version: selection.target.selectionVersion });
+      });
+    }
   }
   pi.events.on("pi-ui/1:register", value => {
     const { handle } = value as { handle: PiUiHandle };
@@ -177,9 +202,17 @@ export default function (pi: ExtensionAPI) {
       let content;
       if (resultPage) {
         const rows = [["North", 12], ["South", 19], ["West <img src=x>", 15]];
-        content = requests === 1 ? [call("ui_render", { title: "Public readings", publicTable: {
-          columns: ["Station", "Count"], rows: scenario === "page-invalid" ? [[12]] : rows,
-        } })] : [{ type: "text", text: requests === 2 ? "South is highest with 19. North has 12 and West has 15." : "Next question answered." }];
+        if (scenario === "page-tabs") {
+          const second = turns === 1;
+          const failed = turns === 2;
+          content = requests % 2 === 1 ? [call("ui_render", { title: second ? "Public temperatures" : "Public readings", publicTable: {
+            columns: ["Station", "Count"], rows: failed ? [[12]] : second ? [["Oslo", 6], ["Lima", 24]] : rows,
+          } })] : [{ type: "text", text: failed ? "Invalid fixture table answered." : second ? "Lima is highest with 24." : "South is highest with 19." }];
+        } else {
+          content = requests === 1 ? [call("ui_render", { title: "Public readings", publicTable: {
+            columns: ["Station", "Count"], rows: scenario === "page-invalid" ? [[12]] : rows,
+          } })] : [{ type: "text", text: requests === 2 ? "South is highest with 19. North has 12 and West has 15." : "Next question answered." }];
+        }
       } else if (scenario === "capabilities" && requests === 1) {
         content = [call("codemode", { code: 'return await describeNamespace("mcp__catalog")' })];
       } else if (requests === 2 && (scenario === "capabilities" || scenario?.startsWith("catalog-"))) {

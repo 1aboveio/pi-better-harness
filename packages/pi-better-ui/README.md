@@ -16,7 +16,7 @@ Show these public sample readings in a filterable browser table: North 12, South
 
 Pi gives the complete text answer and then shows **Open local result**. Click the link in a terminal that supports OSC 8 hyperlinks. You can keep using the terminal with the page open or closed. Filtering uses the table already delivered to that page. The optional page needs only `ui_render` on your Pi tool allowlist and works in standalone Pi or alongside Harness, with no MCP configuration required. Ordinary questions use the usual text flow.
 
-The link is private to whoever has it on this machine. It expires 15 minutes after publication or when its Pi session is cleared. Pi delivers the link in the terminal UI outside conversation history and keeps the result in memory. The browser receives public values only. Use the native flow for MCP data and selections.
+The link is private to whoever has it on this machine. It expires 15 minutes after publication or when its Pi session is cleared. You can keep different results open or copy the same link into another tab. Each tab starts with its own filter and shows a short ID that also appears in Pi. Reloading starts a fresh tab without extending the result's expiry. Pi delivers the link in the terminal UI outside conversation history and keeps the result in memory. The browser receives public values only. Use the native flow for MCP data and selections.
 
 ### Native browsing and selection
 

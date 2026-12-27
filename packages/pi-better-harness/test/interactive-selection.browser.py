@@ -1,5 +1,6 @@
 """Drive packaged local Conversation against installed Pi and two synthetic MCP sources."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import fcntl
 import importlib.util
 import json
@@ -15,6 +16,9 @@ import tarfile
 import tempfile
 import termios
 import time
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
 
 HARNESS = Path(__file__).resolve().parents[1]
 ROOT = HARNESS.parents[1]
@@ -56,25 +60,45 @@ def stop(proc):
             proc.wait(timeout=3)
 
 
-def run_result_page(root, standalone, pi, executable, entry, harness=None):
-    browser_env = None
+@contextmanager
+def result_browser(root, env, executable):
+    (root / "browser.json").write_text("{}")
+    browser_env = dict(env, AGENT_BROWSER_SOCKET_DIR="browser-socket",
+                       AGENT_BROWSER_EXECUTABLE_PATH=executable or os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH", ""))
 
     def browser(*args):
-        result = subprocess.run(["agent-browser", "--config", str(root / "browser.json"), *args], cwd=root,
-                                env=browser_env, capture_output=True, text=True, timeout=20)
+        try:
+            result = subprocess.run(["agent-browser", "--config", str(root / "browser.json"), *args], cwd=root,
+                                    env=browser_env, capture_output=True, text=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"Result browser {args[0]} timed out after 20 seconds") from None
         if result.returncode:
             error = FIXTURE.LINK.sub(b"[local result link]", (result.stderr or result.stdout).encode()).decode()
             raise AssertionError(f"Result browser {args[0]} failed: {error}")
         return result.stdout.strip()
 
+    try:
+        yield browser
+    except BaseException as error:
+        try:
+            browser("close")
+        except Exception as cleanup:
+            error.add_note(f"Browser cleanup failed: {cleanup}")
+        raise
+    else:
+        browser("close")
+
+
+def run_result_page(root, standalone, pi, executable, entry, harness=None):
     def check(root, env, link):
-        nonlocal browser_env
-        (root / "browser.json").write_text("{}")
-        browser_env = dict(env, AGENT_BROWSER_SOCKET_DIR="browser-socket",
-                           AGENT_BROWSER_EXECUTABLE_PATH=executable or os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH", ""))
+        browser = stack.enter_context(result_browser(root, env, executable))
         requests_before = FIXTURE.trace(root)
         browser("open", link)
-        browser("wait", "--text", "3 of 3 rows")
+        browser("wait", "--fn", "document.querySelector('#status').textContent !== 'Loading result…'")
+        if browser("get", "text", "#status") != "3 of 3 rows":
+            errors = FIXTURE.LINK.sub(b"[local result link]", browser("console").encode()).decode()
+            resources = browser("eval", "performance.getEntriesByType('resource').map(r => [new URL(r.name).pathname, r.responseStatus])")
+            raise AssertionError(f"Result page did not connect: {errors}\nResources: {resources}")
         browser("set", "viewport", "390", "844")
         assert browser("get", "text", "h1") == "Public readings"
         assert browser("eval", "document.documentElement.scrollWidth === innerWidth") == "true"
@@ -89,21 +113,107 @@ def run_result_page(root, standalone, pi, executable, entry, harness=None):
         browser("fill", "#filter", "")
         browser("wait", "--text", "3 of 3 rows")
         resources = json.loads(browser("eval", "performance.getEntriesByType('resource').map(r => new URL(r.name).pathname)"))
-        assert sum(path.startswith("/result/") for path in resources) == 1, "Filtering fetched the result again"
+        assert sum(path.endswith("/instances") for path in resources) == 1, "Filtering fetched the result again"
         assert FIXTURE.trace(root) == requests_before, "The browser caused extra Pi work"
         browser("screenshot", str(root.parent / f"{root.name}.png"))
 
-    try:
+    with ExitStack() as stack:
         FIXTURE.run_page(entry, root, standalone, pi, browser_check=check, harness=harness)
-    except BaseException as error:
-        if browser_env:
-            try:
-                browser("close")
-            except Exception as cleanup:
-                error.add_note(f"Browser cleanup failed: {cleanup}")
-        raise
-    else:
-        browser("close")
+
+
+def run_result_tabs(root, standalone, pi, executable):
+    env, command = FIXTURE.prepare(root, standalone, pi, "page-tabs")
+    links = []
+    labels = {}
+    check_text = "This link is missing, expired, or no longer available."
+
+    def observe(count, tab, title, query, cell, version):
+        browser("tab", tab)
+        browser("wait", "--text", count)
+        browser("wait", f"#status[data-selection-version='{version}']")
+        assert browser("get", "text", "h1") == title
+        actual = json.loads(browser("eval", "({value: document.querySelector('#filter').value})"))
+        assert actual["value"] == query, (tab, actual)
+        first_column = json.loads(browser("eval", "[...document.querySelectorAll('tbody tr:not([hidden])')].map(row => row.cells[0].textContent)"))
+        assert first_column == cell, (tab, first_column)
+        return browser("get", "text", "#instance-label")
+
+    def capture(data, text):
+        found = list(dict.fromkeys(FIXTURE.LINK.findall(data)))
+        assert len(found) == len(links) + 1, "Expected a new terminal result destination"
+        assert text.encode() in data[:data.rfind(found[-1])], "Result link arrived before its text answer"
+        links.append(found[-1].decode())
+
+    def first(data):
+        capture(data, "South is highest with 19.")
+        browser("tab", "new", "--label", "first", links[0])
+        browser("wait", "--text", "3 of 3 rows")
+        browser("fill", "#filter", "South")
+        labels["first"] = observe("1 of 3 rows", "first", "Public readings", "South", ["South"], 1)
+        return "/ui-gen Show another public table\r"
+
+    def second(data):
+        capture(data, "Lima is highest with 24.")
+        assert urlsplit(links[0]).netloc == urlsplit(links[1]).netloc, "The two results used different listeners"
+        browser("tab", "new", "--label", "second", links[1])
+        browser("wait", "--text", "2 of 2 rows")
+        browser("fill", "#filter", "Lima")
+        labels["second"] = observe("1 of 2 rows", "second", "Public temperatures", "Lima", ["Lima"], 1)
+        browser("tab", "new", "--label", "copy", links[0])
+        labels["copy"] = observe("3 of 3 rows", "copy", "Public readings", "", ["North", "South", "West <img src=x>"], 0)
+        assert len(set(labels.values())) == 3
+        browser("fill", "#filter", "North")
+        observe("1 of 3 rows", "copy", "Public readings", "North", ["North"], 1)
+        return "/ui-gen Show the invalid fixture table\r"
+
+    def failed(data):
+        assert len(set(FIXTURE.LINK.findall(data))) == 2
+        assert all(label.encode() in data for label in labels.values()), "TUI did not identify every open instance"
+        observe("1 of 3 rows", "first", "Public readings", "South", ["South"], 1)
+        observe("1 of 2 rows", "second", "Public temperatures", "Lima", ["Lima"], 1)
+        observe("1 of 3 rows", "copy", "Public readings", "North", ["North"], 1)
+        browser("reload")
+        refreshed = observe("3 of 3 rows", "copy", "Public readings", "", ["North", "South", "West <img src=x>"], 0)
+        assert refreshed not in labels.values(), "Refresh reused an existing tab identity"
+        observe("1 of 3 rows", "first", "Public readings", "South", ["South"], 1)
+        browser("tab", "close", "copy")
+        return f"/fixture-revoke-result {urlsplit(links[0]).fragment.split('.')[0]}\r"
+
+    def revoked(_data):
+        browser("tab", "first")
+        browser("wait", "--text", check_text)
+        assert browser("eval", "document.querySelector('tbody').childElementCount") == "0"
+        observe("1 of 2 rows", "second", "Public temperatures", "Lima", ["Lima"], 1)
+        return "/new\r"
+
+    def new_session(_data):
+        browser("tab", "second")
+        browser("wait", "--text", check_text)
+        assert browser("eval", "document.querySelector('tbody').childElementCount") == "0"
+        parts = urlsplit(links[1])
+        try:
+            build_opener(ProxyHandler({})).open(f"{parts.scheme}://{parts.netloc}/", timeout=2).close()
+        except URLError as error:
+            assert isinstance(error.reason, ConnectionRefusedError), "Old listener was not released"
+        else:
+            raise AssertionError("Old listener still accepts connections")
+        return "/fixture-exit\r"
+
+    steps = [("Open local result R1", first), ("Open local result R2", second),
+             ("Invalid fixture table answered.", failed), ("FIXTURE_SCOPED_REVOKED", revoked), ("FIXTURE_NEW_SESSION", new_session)]
+    with result_browser(root, env, executable) as browser:
+        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show the public readings"],
+                                  root, env, steps, 140, timeout=60)
+    assert len(set(FIXTURE.LINK.findall(output))) == 2, "Failed publication emitted a link"
+    trace = FIXTURE.trace(root)
+    assert len([event for event in trace if event["kind"] == "listen"]) == 1
+    requests = [event for event in trace if event["kind"] == "request"]
+    assert len(requests) == 6 and all(not request["resultCredential"] for request in requests)
+    assert not any(event["kind"] in {"mcp", "capture"} for event in trace)
+    assert [(event["label"], event["rows"], event["version"]) for event in trace if event["kind"] == "selection"] == [
+        (labels["first"], [1], 1), (labels["second"], [1], 1), (labels["copy"], [0], 1),
+    ]
+    print(f"result-tabs: PASS ({root})", flush=True)
 
 
 def run(root, harness, standalone, pi, case, screenshots, executable):
@@ -340,7 +450,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
-    cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page"]
+    cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs"]
     parser.add_argument("--case", choices=cases, action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
@@ -350,6 +460,7 @@ def main():
         base = Path(temp)
         harness = pack(HARNESS, base / "harness")
         standalone = pack(STANDALONE, base / "standalone")
+        FIXTURE.install_page_dependencies(standalone)
         (harness.parent / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
         assert (harness / "lib/session-chat.bundle.mjs").is_file()
         for case in args.case or cases:
@@ -358,6 +469,8 @@ def main():
                     run_result_page(evidence / f"standalone-{entry}", standalone, args.pi, args.browser_executable, entry)
             elif case == "harness-page":
                 run_result_page(evidence / case, standalone, args.pi, args.browser_executable, "page-natural", harness=harness)
+            elif case == "result-tabs":
+                run_result_tabs(evidence / case, standalone, args.pi, args.browser_executable)
             else:
                 run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable)
 

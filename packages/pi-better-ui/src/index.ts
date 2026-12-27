@@ -35,6 +35,7 @@ export default function (pi: ExtensionAPI) {
   let registered = false;
   let browser: ResultServer | undefined;
   let clearResultLinks: (() => void) | undefined;
+  const openTabLabels = new Set<string>();
   let browserEpoch = 0;
   let optedIn = false;
   let finalText = false;
@@ -109,6 +110,14 @@ export default function (pi: ExtensionAPI) {
   pi.events.on("pi-ui/1:discover", announce);
   // Trusted in-process authority adapters can signal changes which Pi cannot detect generically.
   pi.events.on("pi-ui/1:invalidate", () => { invalidate(); clearBrowser(); });
+  pi.events.on("pi-ui/result:invalidate", (value: unknown) => {
+    if (record(value) && Object.keys(value).length === 1 && typeof value.resultId === "string" &&
+        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.resultId)) {
+      browser?.revoke(value.resultId);
+    } else {
+      clearBrowser();
+    }
+  });
   pi.on("mcp_servers_change", invalidate);
   pi.on("session_start", (_event, ctx) => {
     clear();
@@ -160,9 +169,16 @@ export default function (pi: ExtensionAPI) {
       const [{ ResultServer }, { installResultLinks }] = await Promise.all([import("./result-server.ts"), import("./result-link.ts")]);
       if (!available()) return;
       clearResultLinks ??= installResultLinks(ctx.ui, (url, id) => browser?.terminalTarget(url, id));
-      browser ??= new ResultServer();
-      const url = await browser.publish(page.body, available);
-      if (available()) ctx.ui.notify(`\x1b]8;;${url}\x1b\\Open local result\x1b]8;;\x1b\\ (15 min)`, "info");
+      browser ??= new ResultServer(undefined, {
+        onTab(label, open) {
+          if (open) openTabLabels.add(label);
+          else openTabLabels.delete(label);
+          ctx.ui.setStatus("pi-better-ui:result-tabs", openTabLabels.size ? `Result tabs: ${[...openTabLabels].join(" ")}` : undefined);
+        },
+        onSelection: selection => pi.events.emit("pi-ui/result:selection", selection),
+      });
+      const { reference, label } = await browser.publish(page.body, available);
+      if (available()) ctx.ui.notify(`\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
     } catch {
       if (available()) ctx.ui.notify("The local result page is unavailable. The text answer is above.", "warning");
     }
