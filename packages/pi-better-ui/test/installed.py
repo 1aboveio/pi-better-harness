@@ -24,7 +24,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
-PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-revoke", "page-unknown", "page-print"]
+PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-text-about", "page-invalid",
+              "page-fail", "page-abort", "page-quiet", "page-revoke", "page-unknown", "page-print"]
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
@@ -147,8 +148,13 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         base += ["-e", str(harness / "lib/prompt-tools.mjs")]
     base += ["--model", "synthetic-ui/fixture"]
     question = "Please show the public sample readings in a filterable browser table. Which is highest?"
-    prefix = {"page-skill": "/skill:ui-gen ", "page-natural": "", "page-ordinary": ""}.get(case, "/ui-gen ")
-    prompt = "Which sample reading is highest?" if case == "page-ordinary" else prefix + question
+    natural_prompts = {
+        "page-natural": "Please display these public readings in an interactive table.",
+        "page-ordinary": "Which sample reading is highest?",
+        "page-text-about": "Give me a text explanation of a browser page.",
+    }
+    prefix = "" if case in natural_prompts else "/skill:ui-gen " if case == "page-skill" else "/ui-gen "
+    prompt = natural_prompts.get(case, prefix + question)
     answer = b"South is highest with 19. North has 12 and West has 15."
     revoke_command = {"page-revoke": "/fixture-revoke", "page-unknown": "/fixture-revoke-unknown"}.get(case)
     successful = case in {"page-slash", "page-skill", "page-natural"} or revoke_command is not None
@@ -209,14 +215,15 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     session, = (root / "agent/sessions").rglob("*.jsonl")
     assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
     render, = by("render")
-    expected = {"page-ordinary": "explicit request", "page-invalid": "match the table columns", "page-print": "requires interactive"}
+    expected = {"page-ordinary": "explicit request", "page-text-about": "explicit request",
+                "page-invalid": "match the table columns", "page-print": "requires interactive"}
     assert expected.get(case, "Public table prepared") in render["text"], "Unexpected tool result"
     if successful:
         assert b"Next question answered." in output, "Next terminal question did not finish"
         revoked(output)
     else:
         assert not LINK.search(output), "A link was published for an unavailable result"
-        if case in {"page-ordinary", "page-invalid", "page-print"}:
+        if case in expected:
             assert answer in output, "The complete text answer was missing"
     print(f"{case}: PASS ({root})", flush=True)
 

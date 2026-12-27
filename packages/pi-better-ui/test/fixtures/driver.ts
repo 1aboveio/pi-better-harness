@@ -43,7 +43,7 @@ export default function (pi: ExtensionAPI) {
     });
     pi.on("agent_settled", (_event, ctx) => {
       if (scenario === "page-tabs") return;
-      if (turns > 1 || ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
+      if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
     });
     if (scenario === "page-tabs") {
       pi.registerCommand("fixture-revoke-result", {
