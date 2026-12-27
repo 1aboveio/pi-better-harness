@@ -27,6 +27,15 @@ export default function (pi: ExtensionAPI) {
       if ((args[0] as { host?: string })?.host === "127.0.0.1") log("listen");
       return Reflect.apply(listen, this, args);
     };
+    pi.on("session_start", (_event, ctx) => {
+      if (!ctx.hasUI) return;
+      ctx.ui.setWidget = new Proxy(ctx.ui.setWidget, {
+        apply(target, receiver, args) {
+          if (args[0] === "pi-better-ui:result-link" && args[1] !== undefined) log("result-link-widget");
+          return Reflect.apply(target, receiver, args);
+        },
+      });
+    });
     pi.registerCommand("fixture-revoke", {
       description: "Revoke fixture browser results",
       async handler(_args, ctx) {
@@ -35,7 +44,8 @@ export default function (pi: ExtensionAPI) {
       },
     });
     pi.on("agent_settled", (_event, ctx) => {
-      if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
+      if (turns > 1 || scenario?.startsWith("page-opt-out-") ||
+          ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
     });
   }
   pi.events.on("pi-ui/1:register", value => {

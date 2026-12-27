@@ -23,7 +23,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
-PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-revoke", "page-print"]
+PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-text-about", "page-opt-out-en",
+              "page-opt-out-zh", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-revoke", "page-print"]
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
@@ -130,6 +131,8 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         "page-natural": "Please display these public readings in an interactive table.",
         "page-ordinary": "Which sample reading is highest?",
         "page-text-about": "Give me a text explanation of a browser page.",
+        "page-opt-out-en": "Show these readings in plain text, not in an interactive table.",
+        "page-opt-out-zh": "请把读数用纯文本展示，不要做成交互式表格。",
     }
     prefix = "" if case in natural_prompts else "/skill:ui-gen " if case == "page-skill" else "/ui-gen "
     prompt = natural_prompts.get(case, prefix + question)
@@ -183,6 +186,7 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     entries = trace(root)
     by = lambda kind: [entry for entry in entries if entry["kind"] == kind]
     assert len(by("listen")) == int(successful), "Unexpected number of result listeners"
+    assert len(by("result-link-widget")) == int(successful), "Unexpected number of terminal link widget installs"
     assert len(by("request")) == (3 if successful else 1 if case == "page-abort" else 2), "Unexpected model requests"
     assert not any(event["resultCredential"] for event in by("request")), "Model request contains a result credential"
     assert not by("mcp") and not by("capture"), "The page performed a source read"
@@ -191,6 +195,7 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
     render, = by("render")
     expected = {"page-ordinary": "explicit request", "page-text-about": "explicit request",
+                "page-opt-out-en": "explicit request", "page-opt-out-zh": "explicit request",
                 "page-invalid": "match the table columns", "page-print": "requires interactive"}
     assert expected.get(case, "Public table prepared") in render["text"], "Unexpected tool result"
     if successful:

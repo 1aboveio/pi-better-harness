@@ -45,6 +45,27 @@ test("result publication requires an explicit request in the current prompt", ()
     assert.equal(requestsResultPage(text), false, text);
 });
 
+for (const [label, text] of [
+  ["English negated format", "Show these readings in plain text, not in an interactive table."],
+  ["English replacement format", "Show these readings in plain text instead of in an interactive table."],
+  ["English later opt-out", "Show these readings in an interactive table. Actually, don't make a browser page."],
+  ["English text only", "Show these readings in an interactive table. Plain text only, please."],
+  ["English request without a page", "Show these readings in an interactive table. Please display them without a browser page."],
+  ["Chinese negated format", "请把读数用纯文本展示，不要做成交互式表格。"],
+  ["Chinese later opt-out", "请用交互式表格展示读数。改用纯文本，不要生成交互式表格。"],
+  ["Chinese text only", "请用交互式表格展示读数。仅用纯文本。"],
+]) {
+  test(`result publication respects ${label}`, () => {
+    assert.equal(requestsResultPage(text), false, text);
+  });
+}
+
+test("result publication preserves a requested page when the user declines text", () => {
+  assert.equal(requestsResultPage("Show these readings in an interactive table, not in plain text."), true);
+  assert.equal(requestsResultPage("Show these readings in an interactive table. Without an interactive table, I can't compare them."), true);
+  assert.equal(requestsResultPage("不要只给纯文本；请用交互式表格展示读数。"), true);
+});
+
 test("public table projects only bounded scalar cells", () => {
   assert.deepEqual(JSON.parse(body), { title: "Readings", columns: ["Station", "Count"], rows: [["North", "12"]] });
   const table = (rows: unknown[], extra = {}) => publicTable({ title: "Readings", publicTable: { columns: ["Value"], rows }, ...extra });
