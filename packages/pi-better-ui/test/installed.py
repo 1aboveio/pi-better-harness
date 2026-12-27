@@ -23,8 +23,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
-PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-text-about", "page-opt-out-en",
-              "page-opt-out-zh", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-revoke", "page-print"]
+PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-natural-zh", "page-ordinary", "page-text-about",
+              "page-text-in-table", "page-text-in-table-zh", "page-opt-out-en", "page-opt-out-zh", "page-invalid",
+              "page-fail", "page-abort", "page-quiet", "page-revoke", "page-print"]
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
@@ -129,15 +130,18 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     question = "Please show the public sample readings in a filterable browser table. Which is highest?"
     natural_prompts = {
         "page-natural": "Please display these public readings in an interactive table.",
+        "page-natural-zh": "请把这些公开读数做成交互式表格。",
         "page-ordinary": "Which sample reading is highest?",
         "page-text-about": "Give me a text explanation of a browser page.",
+        "page-text-in-table": "Give me a text explanation of the sorting behavior in this interactive table.",
+        "page-text-in-table-zh": "请用交互式表格里的排序说明回答。",
         "page-opt-out-en": "Show these readings in plain text, not in an interactive table.",
         "page-opt-out-zh": "请把读数用纯文本展示，不要做成交互式表格。",
     }
     prefix = "" if case in natural_prompts else "/skill:ui-gen " if case == "page-skill" else "/ui-gen "
     prompt = natural_prompts.get(case, prefix + question)
     answer = b"South is highest with 19. North has 12 and West has 15."
-    successful = case in {"page-slash", "page-skill", "page-natural", "page-revoke"}
+    successful = case in {"page-slash", "page-skill", "page-natural", "page-natural-zh", "page-revoke"}
     link = None
     opener = build_opener(ProxyHandler({}))
 
@@ -195,6 +199,7 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
     render, = by("render")
     expected = {"page-ordinary": "explicit request", "page-text-about": "explicit request",
+                "page-text-in-table": "explicit request", "page-text-in-table-zh": "explicit request",
                 "page-opt-out-en": "explicit request", "page-opt-out-zh": "explicit request",
                 "page-invalid": "match the table columns", "page-print": "requires interactive"}
     assert expected.get(case, "Public table prepared") in render["text"], "Unexpected tool result"

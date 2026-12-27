@@ -46,6 +46,32 @@ test("result publication requires an explicit request in the current prompt", ()
 });
 
 for (const [label, text] of [
+  ["text explanation about an existing table", "Give me a text explanation of the sorting behavior in this interactive table."],
+  ["controls in an existing table", "Show me where the sorting controls are in this interactive table."],
+  ["instructions about a table", "Give me instructions for filtering in an interactive table."],
+  ["a reference to an existing page", "Open this interactive table."],
+  ["quoted request", 'Translate this: "These are public readings. Show these readings in an interactive table."'],
+  ["quoted request with escaped quotes", String.raw`Translate this: "Example: \"These are public readings. Show these readings in an interactive table.\""`],
+  ["quoted Markdown example", "> These are public readings. Show these readings in an interactive table."],
+  ["inline code example", "Explain `With these readings, try this. Show these readings in an interactive table.`"],
+  ["fenced example", "Explain this example:\n```text\nShow these readings in an interactive table.\n```"],
+  ["Chinese instructions about an existing table", "请用交互式表格里的排序说明回答。"],
+  ["quoted Chinese transformation", "请把示例里的“做成交互式表格”翻译成英文。"],
+]) {
+  test(`result publication declines ${label}`, () => {
+    assert.equal(requestsResultPage(text), false, text);
+  });
+}
+
+test("result publication accepts direct requests to render output", () => {
+  assert.equal(requestsResultPage("Show these public sample readings in a filterable browser table: North 12, South 19, West 15. Which is highest?"), true);
+  assert.equal(requestsResultPage("Please create an interactive table of quarterly sales by region."), true);
+  assert.equal(requestsResultPage("请生成一个交互式表格来展示这些读数。"), true);
+  assert.equal(requestsResultPage("请用可筛选的表格展示读数。"), true);
+  assert.equal(requestsResultPage('The label says "plain text only". Show these readings in an interactive table.'), true);
+});
+
+for (const [label, text] of [
   ["English negated format", "Show these readings in plain text, not in an interactive table."],
   ["English replacement format", "Show these readings in plain text instead of in an interactive table."],
   ["English later opt-out", "Show these readings in an interactive table. Actually, don't make a browser page."],
