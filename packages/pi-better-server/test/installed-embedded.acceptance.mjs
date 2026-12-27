@@ -1496,8 +1496,12 @@ async function runObservationBudget(coordinatorPath) {
       assert.ok(changed[0].redraws > before[0].redraws);
       await delay(1200);
       const idle = await readings("idle");
-      for (const sample of [...before, ...changed, ...idle]) {
-        assert.equal(sample.renderHookActive, true, `Navigator redraw observer missing for ${sample.sessionId}`);
+      for (const readings of [before, changed, idle]) {
+        for (const [index, sample] of readings.entries()) {
+          assert.equal(sample.editorHookActive, true, `Editor redraw observer missing for ${sample.sessionId}`);
+          assert.equal(sample.mounted, index === 0, "only the task owner has a Navigator list");
+          assert.equal(sample.renderHookActive, sample.mounted, `Navigator redraw hook mismatch for ${sample.sessionId}`);
+        }
       }
       const work = changed.map((sample, index) => delta(before[index], sample));
       const idleWork = idle.map((sample, index) => delta(changed[index], sample));
@@ -1547,11 +1551,11 @@ async function runObservationBudget(coordinatorPath) {
         const rowVisible = (pane, name, state) => pane.split("\n").some(line => line.includes(name) && state.test(line));
         assert.equal(idle[0].mounted, true);
         assert.equal(idle[0].observesMutations, true);
-        prompt("/fixture-observation-task-rail");
         await until("target task rail hidden after terminal retention expires", () => !rowVisible(screen(), label, /completed|succeeded/), 40000);
         const [hidden] = await readings("hidden", [target]);
         assert.equal(hidden.mounted, false);
         assert.equal(hidden.renderHookActive, false);
+        assert.equal(hidden.editorHookActive, true);
         assert.equal(hidden.observesMutations, false);
         prompt("/fixture-observation-hidden-append");
         await until("session appended while the task rail was hidden", () => existsSync(join(target.directory, "hidden-append")));

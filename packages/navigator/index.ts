@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stripVTControlCharacters } from "node:util";
-import { sliceByColumn, truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
 import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
 import type { Component } from "@earendil-works/pi-tui";
 import { createRenderScheduler, type RenderScheduler } from "./shared-render-scheduler.ts";
@@ -1507,7 +1507,8 @@ function editorSwitches(tui: NavigatorPointerHost = {}) {
     paintedWidth = width;
     targets.clear();
     // Replace only trailing strokes, never Pi's spinner, scroll count or draft.
-    const strokes = /─+$/u.exec(stripVTControlCharacters(top))?.[0].length ?? 0;
+    const plain = stripVTControlCharacters(top);
+    const strokes = plain.startsWith("─") && piVisibleWidth(plain) === width ? /─+$/u.exec(plain)?.[0].length ?? 0 : 0;
     const room = strokes - 4; // Keep a stroke and a space on each side.
     const fg = themeFgFromTheme(theme);
     const items = [{ id: VIEW_TARGET, icon: VIEW_ICON, name: "View ", value: tree ? "Tree" : "Flat" }];
@@ -1529,7 +1530,7 @@ function editorSwitches(tui: NavigatorPointerHost = {}) {
       x += length + SWITCH_GAP.length;
       return pointer.hovered === id ? highlightPointerTarget(theme, text, length) : text;
     });
-    const line = piTruncateToWidth(top, start - 1, "") + " " + labels.join(SWITCH_GAP) + " " + sliceByColumn(top, width - 1, 1);
+    const line = piTruncateToWidth(top, start - 1, "") + " " + labels.join(SWITCH_GAP) + " " + piTruncateToWidth(top, 1, "");
     last = { top, line, theme, colors, hover: pointer.hovered, style, pilot, tree, compact, on };
     return line;
   }

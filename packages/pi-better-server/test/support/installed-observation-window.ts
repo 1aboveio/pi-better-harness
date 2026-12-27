@@ -12,10 +12,6 @@ export default function (pi: ExtensionAPI) {
       appendFileSync(join(directory, "remount-tools.jsonl"), JSON.stringify(event) + "\n");
     }
   });
-  pi.registerCommand("fixture-observation-task-rail", {
-    description: "Remove the decorative tool-style control from the fixture task rail",
-    async handler() { navigator().toolStyle = undefined; },
-  });
   pi.registerCommand("fixture-observation-hidden-append", {
     description: "Append an entry while the fixture task rail is hidden",
     async handler() {
@@ -31,8 +27,10 @@ export default function (pi: ExtensionAPI) {
     const profile = () => globals[Symbol.for("pi-better-harness.foreground-profile.v1")]?.get(agent);
     const window = () => globals[Symbol.for("pi-better-harness:embedded-preflight-windows-v1")]?.get(agent);
     let client: any, notifications = 0, redraws = 0, sequence = "", running = false;
+    // Idle sessions have editor controls but no task list. Count both paths.
     let renderMounts = 0;
-    let render: (() => void) | undefined, wrapped: (() => void) | undefined;
+    let listHook: (() => void) | undefined, editorHook: (() => void) | undefined;
+    const countRender = (render: (() => void) | undefined) => render && (() => { redraws++; render(); });
     const publish = (name: string, value: unknown) => {
       const path = join(directory, name);
       writeFileSync(path + ".tmp", JSON.stringify(value));
@@ -49,11 +47,14 @@ export default function (pi: ExtensionAPI) {
           publish("startup.json", { agent, host: Boolean(host), navigator: Boolean(state), scope: Boolean(state?.visibleScope), preflight: Boolean(preflight) });
           return;
         }
-        if (state.mainListRequestRender !== wrapped) {
-          render = state.mainListRequestRender;
-          if (render) renderMounts++;
-          wrapped = render && (() => { redraws++; render!(); });
-          state.mainListRequestRender = wrapped;
+        if (state.mainListRequestRender !== listHook) {
+          listHook = countRender(state.mainListRequestRender);
+          if (listHook) renderMounts++;
+          state.mainListRequestRender = listHook;
+        }
+        if (state.editorRequestRender !== editorHook) {
+          editorHook = countRender(state.editorRequestRender);
+          state.editorRequestRender = editorHook;
         }
         if (!client) {
           client = profile().connectEmbeddedObservation();
@@ -72,7 +73,8 @@ export default function (pi: ExtensionAPI) {
         if (next === sequence) return;
         const metrics = await host.client.request("runtime_get_metrics");
         publish(`sample-${next}.json`, { at: performance.timeOrigin + performance.now(), pid: process.pid, sessionId, notifications, redraws,
-          renderHookActive: typeof wrapped === "function" && state.mainListRequestRender === wrapped,
+          renderHookActive: typeof listHook === "function" && state.mainListRequestRender === listHook,
+          editorHookActive: typeof editorHook === "function" && state.editorRequestRender === editorHook,
           renderMounts, mounted: state.mainListWidgetInstalled === true,
           observesMutations: Object.hasOwn(ctx.sessionManager, "appendCustomEntry"),
           upgradeChecks: preflight.metrics().reconciliations, rows: state.mainListRows ?? [],

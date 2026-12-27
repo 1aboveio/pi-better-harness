@@ -1,6 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-navigator.ts. Do not edit directly.
 import { stripVTControlCharacters } from "node:util";
-import { sliceByColumn, truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
 import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
 import { createRenderScheduler } from "./shared-render-scheduler.domain.mjs";
 import { createNavigatorPointer, setNavigatorPanel } from "./shared-navigator-panels.domain.mjs";
@@ -1468,7 +1468,8 @@ function editorSwitches(tui = {}) {
             reset();
         paintedWidth = width;
         targets.clear();
-        const strokes = /─+$/u.exec(stripVTControlCharacters(top))?.[0].length ?? 0;
+        const plain = stripVTControlCharacters(top);
+        const strokes = plain.startsWith("─") && piVisibleWidth(plain) === width ? /─+$/u.exec(plain)?.[0].length ?? 0 : 0;
         const room = strokes - 4;
         const fg = themeFgFromTheme(theme);
         const items = [{ id: VIEW_TARGET, icon: VIEW_ICON, name: "View ", value: tree ? "Tree" : "Flat" }];
@@ -1496,7 +1497,7 @@ function editorSwitches(tui = {}) {
             x += length + SWITCH_GAP.length;
             return pointer.hovered === id ? highlightPointerTarget(theme, text, length) : text;
         });
-        const line = piTruncateToWidth(top, start - 1, "") + " " + labels.join(SWITCH_GAP) + " " + sliceByColumn(top, width - 1, 1);
+        const line = piTruncateToWidth(top, start - 1, "") + " " + labels.join(SWITCH_GAP) + " " + piTruncateToWidth(top, 1, "");
         last = { top, line, theme, colors, hover: pointer.hovered, style, pilot, tree, compact, on };
         return line;
     }

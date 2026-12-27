@@ -120,6 +120,8 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
         assert.deepEqual(lines.slice(1), ["draft", '─'.repeat(width)]);
       }
       assert.match(border(24), /✈ Autopilot ● On/);
+      heading = 'draft ';
+      assert.equal(border(80), heading + '─'.repeat(80 - heading.length), 'a custom editor line is not a border');
       heading = '── ↑ 4 more ';
       assert.ok(border(48).startsWith(heading), 'never overwrite the scroll indicator');
       const event = { button: "left", x: border(80).indexOf("Autopilot"), y: 0, width: 80 };
