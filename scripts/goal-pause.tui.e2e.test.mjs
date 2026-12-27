@@ -19,6 +19,7 @@ const piAiPath = process.env.PI_GOAL_PAUSE_AI_ENTRY ||
   join(repoRoot, "node_modules", "@earendil-works", "pi-ai", "dist", "index.js");
 const fixtures = mkdtempSync(join(tmpdir(), "pi-goal-pause-"));
 const probePath = join(fixtures, "scripted-model.mjs");
+const skillPath = join(fixtures, "switch-fixture.md");
 const readyPath = join(fixtures, "ready");
 const logPath = join(fixtures, "model-calls.jsonl");
 // A private tmux server (-L) keeps the test off the user's default server.
@@ -36,6 +37,7 @@ after(() => {
 test("golden path: escape pauses the goal, a question does not resume it, go does", () => {
   assert.equal(spawnSync("tmux", ["-V"], { stdio: "ignore" }).status, 0, "real TUI goal checks require tmux");
   writeFileSync(probePath, scriptedModelExtension());
+  writeFileSync(skillPath, "---\nname: switch-fixture\ndescription: Exercise workflow switching\nmetadata:\n  workflow-role: coordinator\n---\nCoordinate the switch fixture.\n");
   startPiSession();
   waitForFile(readyPath);
 
@@ -168,6 +170,19 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
   assertScreenStays((screen) => screen.includes("goal paused"), 2_000);
   assert.equal(modelCalls().length, beforeIdlePause + 1, "idle Escape survives reload and ordinary questions cannot restart it");
 
+  for (const key of ["Escape", "Enter"]) {
+    sendLiteral("/skill:switch-fixture #1372");
+    sendKey("Enter");
+    waitForScreen(screen => screen.includes("Replace active goal?") && screen.includes("#1372"));
+    assert.equal(modelCalls().length, beforeIdlePause + 1);
+    sendKey(key);
+    if (key === "Escape") {
+      waitForScreen(screen => !screen.includes("Replace active goal?") && screen.includes("goal paused"));
+    }
+  }
+  waitForScreen(screen => screen.includes("goal active") && screen.includes("Workflow started."));
+  assert.deepEqual(modelCalls().slice(beforeIdlePause + 1).map(call => call.kind), ["switch"]);
+
   sendLiteral("/goal clear");
   sendKey("Tab");
   sendKey("Enter");
@@ -203,6 +218,7 @@ function startPiSession() {
     `-e ${shellQuote(probePath)}`,
     "--approve",
     "--no-skills",
+    `--skill ${shellQuote(skillPath)}`,
     "--no-context-files",
     `--session-dir ${shellQuote(join(fixtures, "sessions"))}`,
     "--name goal-pause-e2e",
@@ -256,6 +272,9 @@ function respond(context) {
       kind = "continuation";
       reply = fauxAssistantMessage([fauxToolCall("update_goal", { status: "complete" })], { stopReason: "toolUse" });
     }
+  } else if (textOf(last).includes("Coordinate the switch fixture.") && textOf(last).includes("#1372")) {
+    kind = "switch";
+    reply = fauxAssistantMessage("Workflow started.");
   } else if (textOf(last).trim() === "go") {
     kind = "go";
     reply = fauxAssistantMessage([fauxToolCall("goal_resume", { reason: "user said go" })], { stopReason: "toolUse" });

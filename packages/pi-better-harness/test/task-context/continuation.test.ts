@@ -5,6 +5,9 @@ import { createGoalSnapshot, goalSetEntry, goalWithStatus } from "pi-better-goal
 import { requestTaskContext } from "pi-better-goal/src/task-context.ts";
 import extension from "../../extensions/task-context/index.js";
 import { defineWorkflow, DYNAMIC_ENTRY } from "../../extensions/task-context/dynamic-workflow.js";
+import { OUTCOME_ENTRY } from "../../extensions/task-context/outcome-state.js";
+import { planSetEntry, replacePlan } from "../../extensions/task-context/plan-state.js";
+import { EXTENSION_NAME as TODO_ENTRY } from "../../extensions/task-context/types.js";
 import { WORKFLOW_PLAN_ENTRY } from "../../extensions/task-context/workflow-plan.js";
 
 async function fixture(t: TestContext, events = createEventBus()) {
@@ -170,7 +173,12 @@ test("omits Todo evidence without a matching active Goal and stable IDs", async 
     await f.update({ todo: [...todo, { step, status: "pending" }] });
     assert.deepEqual(f.request(), absent, "generated IDs make the projection unavailable even after rewording");
   }
-  await f.update({ newTask: true, goal: { objective: "Investigate refunds" }, todo });
+  f.manager.appendCustomEntry(TODO_ENTRY, planSetEntry(replacePlan(null, [
+    { id: "verify-refunds", step: "Verify refunds", status: "pending" },
+  ])));
+  f.manager.appendCustomEntry(OUTCOME_ENTRY, { version: 1, newTask: true,
+    outcome: { objective: "Investigate refunds", status: "active" } });
+  await f.restore();
   assert.deepEqual(f.request(), absent, "a detached plan does not qualify");
 });
 

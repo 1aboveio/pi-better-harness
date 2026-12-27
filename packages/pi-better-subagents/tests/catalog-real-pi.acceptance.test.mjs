@@ -5,7 +5,7 @@
  * coordinating model must choose tool arguments. A scripted provider that
  * returns a prefilled tool call is not used and would not count.
  *
- * Default npm test skips this file. A skip is not T13/T14/T26 evidence.
+ * Only the live coordinator test is opt-in. A skip is not T13/T14/T26 evidence.
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, fork } from "node:child_process";
@@ -160,6 +160,16 @@ describe("catalog real SDK host admission", { concurrency: false }, () => {
     });
 });
 
+function hasRoleRow(listText, name) {
+    return listText.split("\n").some(line => line.startsWith(`role ${name} `));
+}
+
+it("checks the complete role name at the start of a catalog row", () => {
+    const nearMiss = 'role ux-designer-alt "Alternate"\n  description: "role ux-designer is absent"';
+    assert.equal(hasRoleRow(nearMiss, "ux-designer"), false);
+    assert.equal(hasRoleRow(`${nearMiss}\nrole ux-designer "UX Designer"`, "ux-designer"), true);
+});
+
 describe("catalog real Pi acceptance", { concurrency: false }, () => {
     (enabled ? it : it.skip)("proves instruction to child launch with a real coordinator", { timeout: 780_000 }, async () => {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -289,8 +299,8 @@ describe("catalog real Pi acceptance", { concurrency: false }, () => {
             };
             writeReport(report);
             const listText = report.phases.commands.list.join("\n");
-            for (const id of ["role.researcher", "role.explorer", "role.product-manager", "role.developer", "role.reviewer", "role.architect", "role.writer"]) {
-                assert.match(listText, new RegExp(id));
+            for (const name of ["researcher", "explorer", "product-manager", "developer", "reviewer", "architect", "ux-designer", "writer"]) {
+                assert.ok(hasRoleRow(listText, name), `Missing catalog row for role ${name}`);
             }
             assert.match(report.phases.commands.create.join("\n"), /Created agent\.acceptance-dev/);
             assert.match(report.phases.commands.show.join("\n"), /Acceptance Dev/);

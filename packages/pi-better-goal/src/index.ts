@@ -1,5 +1,5 @@
 import { withHarnessCommands } from "./shared-harness-commands.ts";
-import type { CustomEditor, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CustomEditor, ExtensionAPI, ExtensionCommandContext, ExtensionContext, InputEvent } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
@@ -739,10 +739,10 @@ function installGoal(pi: ExtensionAPI): void {
     const wake = idleContinuation;
     const ctx = currentCtx;
     const execution = executionGeneration;
-    if (!wake?.due || wake.auditing || !ctx || foregroundRunning || settlingExecution === execution ||
+    if (!wake?.due || wake.auditing || !ctx || foregroundRunning || switchDialog || settlingExecution === execution ||
         continuationQueuedFor === wake.goalId) return;
     const eligibleGoal = (): GoalSnapshot | null => {
-      if (idleContinuation !== wake || execution !== executionGeneration) return null;
+      if (idleContinuation !== wake || execution !== executionGeneration || switchDialog) return null;
       const goal = getGoal(ctx);
       if (isPokeable(goal) && goal.goalId === wake.goalId && !currentContinuationState(ctx, wake.goalId)?.blocked) return goal;
       clearIdleContinuation();
@@ -805,41 +805,126 @@ function installGoal(pi: ExtensionAPI): void {
     }
   }
 
-  const startOrReplaceGoal = (
-    objective: string,
-    tokenBudget: number | null,
-    ctx: ExtensionContext,
-    source: "command",
-    /** False when the user's own message already invoked the command, so the goal must not send it again. */
-    dispatch = true,
-  ): GoalSnapshot => {
-    const objectiveError = validateObjective(objective);
-    if (objectiveError) {
-      throw new Error(objectiveError);
-    }
-    const budgetError = validateTokenBudget(tokenBudget);
-    if (budgetError) {
-      throw new Error(budgetError);
-    }
+  type StartRequest = {
+    objective: string;
+    direct?: boolean;
+    images?: InputEvent["images"];
+    explicit?: boolean;
+  };
+  let deferredStart: { request: StartRequest; previous: string } | undefined;
+  let switchDialog: AbortController | undefined;
+  const cancelStart = () => {
+    deferredStart = undefined;
+    switchDialog?.abort();
+    switchDialog = undefined;
+  };
+
+  // The caller consumes direct input unless Pi should expand and deliver it itself.
+  const requestStart = async (ctx: ExtensionContext, request: StartRequest, deferredFrom?: string): Promise<boolean> => {
+    const { objective, direct, images } = request;
     const command = resolveGoalCommand(pi, objective);
     if (command && !commandAvailable(pi, command)) {
       throw new Error(`Command /${command.name} is unavailable at its registered source.`);
     }
-    const goal = createGoalSnapshot(objective.trim(), tokenBudget, undefined, command ?? undefined);
     const owner = command?.source === "skill"
       ? workflowOwnerFromSkill(command.name.slice("skill:".length), command.path, registeredSkillPath)
       : null;
+    if (direct && !owner) return deferredFrom === undefined;
+    const objectiveError = validateObjective(objective);
+    if (objectiveError) throw new Error(objectiveError);
+    const current = getGoal(ctx);
+    const saved = requestTaskContext(pi, "saved").savedGoal;
+    const unfinished = current && current.status !== "complete" ? current : undefined;
+    const prior = unfinished ?? (saved && (saved.status === "active" || saved.status === "paused") ? saved : undefined);
+    // Completing the original Goal while busy removes the conflict, not the request.
+    const identity = prior?.goalId ?? prior?.objective ?? current?.goalId;
+    if (deferredFrom !== undefined && deferredFrom !== identity) return false;
+    if (switchDialog || deferredStart) {
+      const message = "A Goal switch is already pending. This request was not queued. Try again after the first switch.";
+      if (ctx.hasUI) ctx.ui.notify(message, "warning");
+      else console.error(message);
+      return false;
+    }
+    if (owner && !unfinished) {
+      const active = getWorkflow(ctx);
+      if (active?.name === owner.name && active.path === owner.path && active.invocationArgs === command?.args &&
+          boundPlanEntry(ctx.sessionManager.getBranch(), active)) {
+        notifyGoal(ctx, "This workflow already owns the current plan.");
+        return false;
+      }
+    }
+    if (unfinished && (owner && unfinished.command?.source === "skill"
+      ? unfinished.workflowBinding?.name === owner.name && unfinished.workflowBinding.path === owner.path &&
+        unfinished.command.args === command?.args
+      : unfinished.objective === objective)) {
+      notifyGoal(ctx, unfinished.status === "paused" ? "Goal paused. Use /goal resume to continue." :
+        unfinished.status === "budgetLimited" ? "Goal reached its token budget." : "This Goal is already running.");
+      return false;
+    }
+    const switching = !!prior && (!!unfinished || prior.objective !== objective);
+    if (switching) {
+      if (!ctx.hasUI && !request.explicit) {
+        console.error("Goal unchanged. Use /goal --replace <objective> to authorize a headless switch.");
+        return false;
+      }
+      // A dialog swaps the editor. A model run settles via agent_settled, but manual
+      // compaction has no such event. Only slash commands have waitForIdle().
+      if (isForegroundBusy(ctx)) {
+        const pending = { request, previous: prior.goalId ?? prior.objective };
+        deferredStart = pending;
+        if (!direct && !foregroundRunning && "waitForIdle" in ctx && typeof ctx.waitForIdle === "function") {
+          try {
+            await ctx.waitForIdle();
+            if (deferredStart !== pending) return false;
+          } finally {
+            if (deferredStart === pending) deferredStart = undefined;
+          }
+          return requestStart(ctx, request, pending.previous);
+        }
+        return false;
+      }
+      if (ctx.hasUI) {
+        const dialog = switchDialog = new AbortController();
+        const generation = executionGeneration;
+        try {
+          const confirmed = await ctx.ui.confirm("Replace active goal?",
+            `Current goal: ${flattenObjectiveForRail(prior.objective)}\nNew goal: ${flattenObjectiveForRail(objective)}`,
+            { signal: dialog.signal });
+          if (!confirmed || dialog.signal.aborted || generation !== executionGeneration || isForegroundBusy(ctx) ||
+              getGoal(ctx)?.goalId !== current?.goalId || requestTaskContext(pi, "saved").savedGoal?.objective !== saved?.objective) return false;
+          if (command && !commandAvailable(pi, command)) return false;
+          if (owner && command) {
+            const latest = workflowOwnerFromSkill(command.name.slice("skill:".length), command.path, registeredSkillPath);
+            if (latest?.name !== owner.name || latest.path !== owner.path) return false;
+          }
+        } finally {
+          if (switchDialog === dialog) {
+            switchDialog = undefined;
+            // A successful switch clears the old wake synchronously before this microtask.
+            if (idleContinuation?.due) queueMicrotask(() => void tryIdleContinuation());
+          }
+        }
+      }
+    } else if (direct && deferredFrom === undefined && owner && command && (!preferences.autoStartFromOutcome || !AUTO_BIND_SKILLS.has(owner.name))) {
+      recordWorkflow({ ...owner, invocationArgs: command.args });
+      return true;
+    }
+    const goal = createGoalSnapshot(objective, null, undefined, command ?? undefined);
     if (command?.source === "skill") goal.workflowBinding = owner ? { name: owner.name, path: owner.path } : null;
     if (getWorkflow(ctx)) recordWorkflow(null);
-    setGoal(goal, ctx, source);
+    setGoal(goal, ctx, "command");
     if (command) {
       if (owner) recordWorkflow(owner);
-      if (dispatch) pi.sendUserMessage(commandInvocation(command), { deliverAs: "followUp", expandPromptTemplates: true });
-      if (dispatch && command.source === "extension") void considerWake(goal, ctx);
+      if (direct && deferredFrom === undefined) return true;
+      const text = commandInvocation(command);
+      pi.sendUserMessage(images?.length ? [{ type: "text", text }, ...images] : text,
+        { deliverAs: "followUp", expandPromptTemplates: true });
+      if (command.source === "extension") void considerWake(goal, ctx);
     } else {
       queueGoalContinuation(goal, ctx);
     }
-    return goal;
+    notifyGoal(ctx, `Goal set: ${flattenObjectiveForRail(goal.objective)}`);
+    return false;
   };
 
   const publishSnapshot = async (
@@ -1533,22 +1618,9 @@ function installGoal(pi: ExtensionAPI): void {
         return;
       }
 
-      // Confirm dialogs swap the editor and reflow the dock. While the agent is
-      // streaming that desyncs main-screen differential paints, so replace
-      // silently mid-turn and only confirm when idle.
-      if (current && current.status !== "complete" && ctx.hasUI && !isForegroundBusy(ctx)) {
-        const replace = await ctx.ui.confirm(
-          "Replace active goal?",
-          `Current goal: ${flattenObjectiveForRail(current.objective)}`,
-        );
-        if (!replace) {
-          return;
-        }
-      }
-
       try {
-        const goal = startOrReplaceGoal(trimmed, null, ctx, "command");
-        notifyGoal(ctx, `Goal set: ${flattenObjectiveForRail(goal.objective)}`);
+        const explicit = /^--replace(?:\s|$)/.test(trimmed);
+        await requestStart(ctx, { objective: explicit ? trimmed.slice(9).trim() : trimmed, explicit });
       } catch (error) {
         notifyGoal(ctx, error instanceof Error ? error.message : String(error), "error");
       }
@@ -1816,6 +1888,7 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    cancelStart();
     launchGoals = new Map();
     releaseCheck = undefined;
     displayBranch.reset();
@@ -1911,6 +1984,7 @@ function installGoal(pi: ExtensionAPI): void {
 
   pi.on("ui_prompt_start", () => { uiPromptDepth += 1; });
   pi.on("session_tree", async (_event, ctx) => {
+    cancelStart();
     launchGoals = new Map();
     releaseCheck = undefined;
     displayBranch.reset();
@@ -1937,21 +2011,8 @@ function installGoal(pi: ExtensionAPI): void {
       const command = pi.getCommands?.().find((item) => item.name === `skill:${skillName}` && item.source === "skill");
       if (command) {
         try {
-          const owner = workflowOwnerFromSkill(skillName, command.sourceInfo.path, registeredSkillPath);
-          if (owner) {
-            // The input already runs the skill. Opt-in supervision must not send it twice.
-            const existing = getGoal(ctx);
-            if (preferences.autoStartFromOutcome && AUTO_BIND_SKILLS.has(skillName) && (!existing || existing.status === "complete")) {
-              try {
-                startOrReplaceGoal(event.text.trim(), null, ctx, "command", false);
-              } catch (error) {
-                recordWorkflow(owner);
-                notifyGoal(ctx, `Could not bind a goal to /skill:${skillName}: ${error instanceof Error ? error.message : String(error)}`, "warning");
-              }
-            } else {
-              recordWorkflow(owner);
-            }
-          }
+          const deliver = await requestStart(ctx, { objective: event.text.trim(), direct: true, images: event.images });
+          if (!deliver) return { action: "handled" as const };
         } catch (error) {
           notifyGoal(ctx, error instanceof Error ? error.message : String(error), "error");
           return { action: "handled" as const };
@@ -2171,6 +2232,16 @@ function installGoal(pi: ExtensionAPI): void {
     const verify = verifyIdleOnSettle;
     verifyIdleOnSettle = false;
     try {
+      const pending = deferredStart;
+      if (pending) {
+        deferredStart = undefined;
+        try {
+          await requestStart(ctx, pending.request, pending.previous);
+        } catch (error) {
+          notifyGoal(ctx, error instanceof Error ? error.message : String(error), "error");
+        }
+        if (execution !== executionGeneration) return;
+      }
       await scheduleAfterSettlement(ctx, verify);
     } finally {
       if (settlingExecution === execution) settlingExecution = undefined;
@@ -2323,6 +2394,7 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    cancelStart();
     displayBranch.reset();
     if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();
     if (typeof unsubscribeOperationAdmission === "function") unsubscribeOperationAdmission();
