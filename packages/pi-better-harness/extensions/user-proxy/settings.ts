@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, statSync } from "node:fs";
-import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { harnessSettingsPath, readHarnessSettings, updateHarnessSetting } from "../shared-harness-settings.ts";
 
 export const autoModeValues = ["off", "auto"] as const;
@@ -14,11 +14,20 @@ export interface EffectiveAutoMode {
   scope: AutoModeScope | "default";
   revision: string;
   preferences: string;
+  preferencesRevision: string;
+}
+
+export const AUTO_MODE_REFRESHED = "harness-user-proxy:effective-default-refreshed";
+export interface AutoModeRefresh {
+  sessionId: string;
+  mode: AutoMode;
+  available: boolean;
+  previousMode?: AutoMode;
 }
 
 const key = "autoMode";
 const scopes = ["session", "workspace", "all"] as const;
-const unavailable: EffectiveAutoMode = { mode: "off", scope: "default", revision: "unavailable", preferences: "" };
+const unavailable: EffectiveAutoMode = { mode: "off", scope: "default", revision: "unavailable", preferences: "", preferencesRevision: "" };
 
 function record(raw: unknown): SettingsRecord {
   if (raw === undefined) return {};
@@ -79,19 +88,29 @@ function currentProfile(): SettingsRecord {
 function effective(ctx: ExtensionContext, profile: SettingsRecord): EffectiveAutoMode {
   const configured = record(profile.scopes);
   const prefs = preferences(profile.preferences);
+  const shared = { preferences: prefs.text, preferencesRevision: prefs.revision };
   const revisions = [prefs.revision];
   for (const scope of scopes) {
     const { mode, revision } = selection(configured[scopeKey(ctx, scope)]);
     // Include explicit resets to inheritance so returning to the same wider setting invalidates old attempts.
     revisions.push(revision);
-    if (mode !== "inherit") return { mode, scope, revision: JSON.stringify(revisions), preferences: prefs.text };
+    if (mode !== "inherit") return { ...shared, mode, scope, revision: JSON.stringify(revisions) };
   }
-  return { mode: "off", scope: "default", revision: JSON.stringify(revisions), preferences: prefs.text };
+  return { ...shared, mode: "off", scope: "default", revision: JSON.stringify(revisions) };
 }
 
 export function readAutoMode(ctx: ExtensionContext): EffectiveAutoMode {
   try { return effective(ctx, currentProfile()); }
   catch { return { ...unavailable }; }
+}
+
+export function publishAutoMode(pi: ExtensionAPI, ctx: ExtensionContext, settings = readAutoMode(ctx)): AutoMode | undefined {
+  const refresh: AutoModeRefresh = {
+    sessionId: ctx.sessionManager.getSessionId(), mode: settings.mode, available: settings.revision !== "unavailable",
+  };
+  // The Goal panel takes this snapshot and returns its prior value synchronously.
+  pi.events.emit(AUTO_MODE_REFRESHED, refresh);
+  return refresh.previousMode;
 }
 
 export function readAutoModeSettings(ctx: ExtensionContext) {

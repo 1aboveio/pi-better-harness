@@ -249,7 +249,7 @@ test("real TUI: Pin work panels pins the shared host, moves it into chat when Of
 function assertPinned(pane, label, newestChatRow) {
   const rows = pane.split("\n");
   const newest = rows.findLastIndex((line) => line.includes(newestChatRow));
-  const editorTop = rows.findIndex(isEditorTop);
+  const { top: editorTop } = editorFrame(rows);
   const matches = rowsContaining(pane, todoStep);
   assert.ok(newest >= 0, `${label}: ${newestChatRow} must be in the transcript:\n${pane}`);
   assert.ok(editorTop > newest, `${label}: the input frame must be below the transcript:\n${pane}`);
@@ -280,15 +280,19 @@ function rowsContaining(pane, needle) {
   return pane.split("\n").flatMap((line, index) => (line.includes(needle) ? [index] : []));
 }
 
-function isEditorTop(line) {
-  return /^─+ ≡ View (?:Flat|Tree)  ✈ Autopilot (?:○ Off|● On ) ─$/u.test(line);
+function editorFrame(rows) {
+  const plainBorder = /^─{20,}$/u;
+  const bottom = rows.findLastIndex((line) => plainBorder.test(line));
+  // View only appears when Navigator has work rows. Todo can pin on its own.
+  const top = rows.findLastIndex((line, index) => index < bottom &&
+    (plainBorder.test(line) || /^─+ ≡ View (?:Flat|Tree) ─$/u.test(line)));
+  return { top, bottom };
 }
 
 /** The text currently sitting in the input frame, between its two border rows. */
 function editorText(pane) {
   const rows = pane.split("\n");
-  const top = rows.findIndex(isEditorTop);
-  const bottom = rows.findIndex((line, index) => index > top && /^─{20,}$/u.test(line));
+  const { top, bottom } = editorFrame(rows);
   if (top < 0 || bottom < 0) return null;
   return rows.slice(top + 1, bottom).join("\n");
 }

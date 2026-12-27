@@ -76,7 +76,7 @@ function isPauseReason(value: unknown): value is GoalPauseReason {
 /**
  * Goals persisted by older releases can carry `permission-blocker`. Reports no
  * longer pause a goal, so such a goal resumes like `/goal pause` (human-only
- * `/goal resume` or alt+g); loading grants no permission and rewrites nothing.
+ * `/goal resume`); loading grants no permission and rewrites nothing.
  */
 function normalizedPauseReason(value: unknown): GoalPauseReason | undefined {
   return isPauseReason(value) ? value : undefined;
