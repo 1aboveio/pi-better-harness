@@ -16,19 +16,21 @@ export type ViewNode = {
   events: EventName[];
   children: number[];
 };
-export type Frame = { roots: number[]; changed: ViewNode[]; removed: number[] };
+export type Frame = { roots?: number[]; changed: ViewNode[]; removed: number[]; inspected: number };
 export type Pointer = { x: number; y: number; parentX: number; parentY: number; pointerId: number; button: number; buttons: number };
 export type Wheel = { x: number; y: number; parentX: number; parentY: number; deltaX: number; deltaY: number; deltaMode: number };
 export type Value = null | string | boolean | Pointer | Wheel;
-export type ViewEvent = { id: number; name: EventName; value: Value };
+export type ViewEvent = { id: number; name: EventName; value: Value; capture?: "begin" | "cancel" | "end" };
 
 export function coordinate(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= limits.coords;
 }
 
 export function validEvent(event: ViewEvent): boolean {
-  const { name, value } = event;
+  const { name, value, capture } = event;
   if (!Number.isSafeInteger(event.id) || event.id < 1 || !eventNames.has(name)) return false;
+  if (capture !== undefined && !(capture === "begin" && name === "pointerdown" ||
+      capture === "cancel" && name === "pointercancel" || capture === "end" && name === "pointerup")) return false;
   if (name === "click" && value === null) return true;
   if (name === "input" || name === "change") {
     return typeof value === "boolean" || typeof value === "string" && value.length <= limits.text;

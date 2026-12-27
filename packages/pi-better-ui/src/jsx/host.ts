@@ -96,11 +96,11 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
       if (reasons.has(message.reason)) return fail(message.reason);
       if (!fits(message.raw, limits.frameBytes) || typeof message.elapsedMs !== "number" || !Number.isFinite(message.elapsedMs) || message.elapsedMs < 0 ||
           !Number.isSafeInteger(message.heapBytes) || message.heapBytes < 0 || message.heapBytes > limits.heapBytes) return fail("invalid-message");
-      let changed: number;
-      try { changed = surface.apply(message.raw, completed.event?.id); }
+      let patch: ReturnType<typeof surface.apply>;
+      try { patch = surface.apply(message.raw, completed.event?.id); }
       catch (error) { return fail(error instanceof Error && error.message === "limit" ? "limit" : "invalid-patch"); }
       if (completed.seq === 0) status({ state: "ready", reset });
-      onTurn?.({ seq: completed.seq, workerMs: message.elapsedMs, roundTripMs: performance.now() - completed.sent, heapBytes: message.heapBytes, queued: queue.length, changed });
+      onTurn?.({ seq: completed.seq, workerMs: message.elapsedMs, roundTripMs: performance.now() - completed.sent, heapBytes: message.heapBytes, queued: queue.length, ...patch });
       drain();
     };
     send({ code, data });

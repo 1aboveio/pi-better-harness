@@ -10,7 +10,8 @@ export interface RuntimeOptions {
   /** Already-authorized JSON. It is visible to the component. */
   data?: string;
   onStatus(status: RuntimeStatus): void;
-  onTurn?(sample: { seq: number; workerMs: number; roundTripMs: number; heapBytes: number; queued: number; changed: number }): void;
+  onTurn?(sample: { seq: number; workerMs: number; roundTripMs: number; heapBytes: number; queued: number; changed: number;
+    guestInspected: number; hostInspected: number }): void;
 }
 export interface RuntimeHandle {
   /** Start a fresh VM after a failure. All component state is reset. */

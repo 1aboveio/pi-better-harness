@@ -116,76 +116,172 @@ function supportedEvent(node: ViewNode, event: string, insideSvg: boolean): bool
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const id = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const ids = (value: unknown): value is number[] => Array.isArray(value) && value.length <= limits.nodes && value.every(id);
-const invalid = () => { throw Error("invalid-patch"); };
-const overLimit = () => { throw Error("limit"); };
+function invalid(): never { throw Error("invalid-patch"); }
+function overLimit(): never { throw Error("limit"); }
 
-export function validatePatch(raw: string, previous: Map<number, ViewNode>) {
-  const frame: Frame = JSON.parse(raw);
-  if (!record(frame) || Object.keys(frame).length !== 3 || !ids(frame.roots) || !ids(frame.removed) || !Array.isArray(frame.changed)) invalid();
-  if (frame.changed.length > limits.nodes) overLimit();
-  const nodes = new Map(previous);
-  for (const remove of frame.removed) if (!nodes.delete(remove)) invalid();
-  const changed = new Set<number>();
-  for (const node of frame.changed) {
-    if (!record(node) || !id(node.id) || typeof node.tag !== "string" || !record(node.props) || !Array.isArray(node.events) ||
-        !ids(node.children) || changed.has(node.id) || previous.has(node.id) && (!nodes.has(node.id) || previous.get(node.id)!.tag !== node.tag) ||
-        Object.keys(node).some(key => !["id", "tag", "text", "props", "events", "children"].includes(key))) invalid();
-    changed.add(node.id);
-    nodes.set(node.id, node);
-  }
-  if (nodes.size > limits.nodes) overLimit();
+type Entry = { node: ViewNode; scope?: number; bytes: number; marker?: string; references: string[] };
 
-  const visited = new Set<number>();
-  const scopes = new Map<number, number>();
-  const markers = new Set<string>();
-  const references: string[] = [];
-  let svgNodes = 0;
-  let projectionSize = 0;
-  function visit(key: number, depth: number, parent?: ViewNode, scope?: number, inMarker = false) {
-    if (depth > limits.depth) overLimit();
-    const node = nodes.get(key) ?? invalid();
-    if (visited.has(key)) invalid();
-    visited.add(key);
-    projectionSize += 64 + (node.text?.length ?? 0) * 3 + node.children.length * 16 + node.events.length * 16;
-    if (node.tag === "#") {
-      if (typeof node.text !== "string" || node.text.length > limits.text || Object.keys(node.props).length || node.events.length || node.children.length ||
-          scope !== undefined && !["text", "title"].includes(parent?.tag ?? "")) invalid();
-      return;
-    }
-    if (node.text !== undefined || parent && htmlVoid.has(parent.tag)) invalid();
-    if (node.tag === "svg") {
-      if (scope !== undefined) invalid();
-      scope = key;
-    }
-    if (scope !== undefined) {
-      if (!svg.has(node.tag) || node.tag === "marker" && parent?.tag !== "defs" ||
-          parent?.tag === "defs" && node.tag !== "marker" || parent && ["path", "line", "rect", "circle", "text", "title"].includes(parent.tag)) invalid();
-      if (++svgNodes > limits.svgNodes) overLimit();
-      if (node.tag === "marker") inMarker = true;
-      scopes.set(key, scope);
-    } else if (!html.has(node.tag)) invalid();
-    if (inMarker && node.events.length || new Set(node.events).size !== node.events.length ||
-        node.events.some(event => !supportedEvent(node, event, scope !== undefined))) invalid();
-    if (Object.keys(node.props).length > 24) overLimit();
-    for (const [prop, value] of Object.entries(node.props)) {
-      projectionSize += prop.length + (typeof value === "string" ? value.length * 3 : 32);
-      if (typeof value === "string" && value.length > limits.text) overLimit();
-      if (common.has(prop) && typeof value === "string") continue;
-      if (!(scope === undefined ? htmlProp(node.tag, prop, value) : svgProp(node.tag, prop, value))) invalid();
-      if (prop === "id") {
-        const name = `${scope}:${value}`;
-        if (markers.has(name)) invalid();
-        markers.add(name);
-      }
-      if (prop === "markerStart" || prop === "markerEnd") {
-        if (inMarker) invalid();
-        references.push(`${scope}:${markerReference(String(value))}`);
-      }
-    }
-    for (const child of node.children) visit(child, depth + 1, node, scope, inMarker);
+function validateNode(node: ViewNode, parent: ViewNode | undefined, scope: number | undefined, inMarker: boolean): Entry {
+  const { tag } = node;
+  const result: Entry = { node, scope, bytes: 64 + node.children.length * 16 + node.events.length * 16, references: [] };
+  if (parent && htmlVoid.has(parent.tag)) invalid();
+  if (tag === "#") {
+    if (typeof node.text !== "string" || node.text.length > limits.text || Object.keys(node.props).length || node.events.length || node.children.length ||
+        scope !== undefined && !["text", "title"].includes(parent?.tag ?? "")) invalid();
+    result.bytes += (node.text?.length ?? 0) * 3;
+    return result;
   }
-  for (const key of frame.roots) visit(key, 1);
-  if (projectionSize > limits.projectionBytes) overLimit();
-  if (visited.size !== nodes.size || references.some(name => !markers.has(name))) invalid();
-  return { ...frame, nodes, scopes };
+  if (node.text !== undefined) invalid();
+  if (scope !== undefined) {
+    if (!svg.has(tag) || tag === "marker" && parent?.tag !== "defs" || parent?.tag === "defs" && tag !== "marker" ||
+        parent && ["path", "line", "rect", "circle", "text", "title"].includes(parent.tag)) invalid();
+  } else if (!html.has(tag)) invalid();
+  if (inMarker && node.events.length || new Set(node.events).size !== node.events.length ||
+      node.events.some(event => !supportedEvent(node, event, scope !== undefined))) invalid();
+  if (Object.keys(node.props).length > 24) overLimit();
+  for (const [prop, value] of Object.entries(node.props)) {
+    result.bytes += prop.length + (typeof value === "string" ? value.length * 3 : 32);
+    if (typeof value === "string" && value.length > limits.text) overLimit();
+    if (common.has(prop) && typeof value === "string") continue;
+    if (!(scope === undefined ? htmlProp(tag, prop, value) : svgProp(tag, prop, value))) invalid();
+    if (prop === "id") result.marker = `${scope}:${value}`;
+    if (prop === "markerStart" || prop === "markerEnd") {
+      if (inMarker) invalid();
+      result.references.push(`${scope}:${markerReference(String(value))}`);
+    }
+  }
+  return result;
+}
+
+export function createProjection() {
+  const entries = new Map<number, Entry>();
+  const parents = new Map<number, number>();
+  const markers = new Map<string, { definitions: number; references: number }>();
+  let roots: number[] | undefined;
+  let bytes = 0;
+  let svgCount = 0;
+
+  function apply(raw: string) {
+    const frame: Frame = JSON.parse(raw);
+    if (!record(frame) || Object.keys(frame).some(key => !["roots", "changed", "removed", "inspected"].includes(key)) ||
+        (!roots || frame.roots !== undefined) && !ids(frame.roots) || !ids(frame.removed) || !Array.isArray(frame.changed) ||
+        !Number.isSafeInteger(frame.inspected) || frame.inspected < 0 || frame.inspected > limits.nodes * 2) invalid();
+    if (frame.changed.length > limits.nodes) overLimit();
+    const removed = new Set(frame.removed);
+    if (removed.size !== frame.removed.length) invalid();
+    for (const key of removed) if (!entries.has(key)) invalid();
+    const changed = new Map<number, ViewNode>();
+    let count = entries.size - removed.size;
+    for (const node of frame.changed) {
+      if (!record(node) || !id(node.id) || typeof node.tag !== "string" || !record(node.props) || !Array.isArray(node.events) ||
+          !ids(node.children) || changed.has(node.id) || removed.has(node.id) ||
+          Object.keys(node).some(key => !["id", "tag", "text", "props", "events", "children"].includes(key))) invalid();
+      const prior = entries.get(node.id);
+      if (prior && prior.node.tag !== node.tag) invalid();
+      if (!prior) count++;
+      changed.set(node.id, node);
+    }
+    if (count > limits.nodes) overLimit();
+
+    // Compare only the child lists supplied by the patch. Unchanged parents retain their edges.
+    const unlinked = new Map<number, number>();
+    const linked = new Map<number, number>();
+    function edges(parent: number, before: number[], after: number[]) {
+      if (before.length === after.length && before.every((key, index) => key === after[index])) return;
+      const old = new Set(before);
+      const next = new Set(after);
+      if (next.size !== after.length) invalid();
+      for (const key of before) if (!next.has(key)) unlinked.set(key, parent);
+      for (const key of after) {
+        if (old.has(key)) continue;
+        if (linked.has(key)) invalid();
+        linked.set(key, parent);
+      }
+    }
+    if (frame.roots) edges(0, roots ?? [], frame.roots);
+    for (const node of changed.values()) edges(node.id, entries.get(node.id)?.node.children ?? [], node.children);
+    for (const key of removed) edges(key, entries.get(key)!.node.children, []);
+    for (const [key] of unlinked) if (!linked.has(key) && !removed.has(key)) invalid();
+    for (const key of removed) if (!unlinked.has(key) || linked.has(key)) invalid();
+    for (const [key] of linked) {
+      if (removed.has(key) || !changed.has(key) && !entries.has(key) || parents.has(key) && !unlinked.has(key)) invalid();
+    }
+
+    const parentOf = (key: number) => linked.get(key) ?? (unlinked.has(key) ? undefined : parents.get(key));
+    const nodeOf = (key: number) => changed.get(key) ?? entries.get(key)?.node ?? invalid();
+    const affected = new Set(changed.keys());
+    // A move can change depth and marker ancestry for descendants. Sibling reorder has no edge changes.
+    for (const key of linked.keys()) {
+      const branch = [key];
+      const visited = new Set<number>();
+      for (const descendant of branch) {
+        if (visited.has(descendant)) invalid();
+        visited.add(descendant);
+        affected.add(descendant);
+        const node = nodeOf(descendant);
+        for (const child of node.children) if (!linked.has(child)) branch.push(child);
+      }
+    }
+    const updates = new Map<number, Entry>();
+    for (const key of affected) {
+      const node = nodeOf(key);
+      let scope = node.tag === "svg" ? key : undefined;
+      let inMarker = node.tag === "marker";
+      let parent: ViewNode | undefined;
+      for (let child = key, depth = 1; ; depth++) {
+        const ancestor = parentOf(child);
+        if (ancestor === undefined || removed.has(ancestor)) invalid();
+        if (ancestor === 0) break;
+        if (depth >= limits.depth) overLimit();
+        const entry = nodeOf(ancestor);
+        if (child === key) parent = entry;
+        if (entry.tag === "svg") {
+          if (scope !== undefined) invalid();
+          scope = ancestor;
+        }
+        inMarker ||= entry.tag === "marker";
+        child = ancestor;
+      }
+      const before = entries.get(key);
+      if (before && before.scope !== scope) invalid();
+      updates.set(key, validateNode(node, parent, scope, inMarker));
+    }
+
+    let nextBytes = bytes;
+    let nextSvg = svgCount;
+    const markerChanges = new Map<string, { definitions: number; references: number }>();
+    function marker(name: string) {
+      let counts = markerChanges.get(name);
+      if (!counts) {
+        counts = { ...(markers.get(name) ?? { definitions: 0, references: 0 }) };
+        markerChanges.set(name, counts);
+      }
+      return counts;
+    }
+    function account(entry: Entry | undefined, sign: number) {
+      if (!entry) return;
+      nextBytes += sign * entry.bytes;
+      if (entry.scope !== undefined && entry.node.tag !== "#") nextSvg += sign;
+      if (entry.marker) marker(entry.marker).definitions += sign;
+      for (const ref of entry.references) marker(ref).references += sign;
+    }
+    for (const key of removed) account(entries.get(key), -1);
+    for (const [key, next] of updates) { account(entries.get(key), -1); account(next, 1); }
+    if (nextBytes > limits.projectionBytes || nextSvg > limits.svgNodes) overLimit();
+    for (const { definitions, references } of markerChanges.values()) if (definitions > 1 || references && definitions !== 1) invalid();
+
+    const nodes = frame.changed.map(node => ({ node, before: entries.get(node.id)?.node, scope: updates.get(node.id)!.scope }));
+    for (const key of removed) { entries.delete(key); parents.delete(key); }
+    for (const [key, parent] of linked) parents.set(key, parent);
+    for (const [key, entry] of updates) entries.set(key, entry);
+    for (const [name, counts] of markerChanges) {
+      if (counts.definitions || counts.references) markers.set(name, counts);
+      else markers.delete(name);
+    }
+    if (frame.roots) roots = frame.roots;
+    bytes = nextBytes;
+    svgCount = nextSvg;
+    return { roots: frame.roots, nodes, removed: frame.removed, guestInspected: frame.inspected, hostInspected: updates.size + removed.size };
+  }
+  return { apply, node: (key: number) => entries.get(key)?.node };
 }

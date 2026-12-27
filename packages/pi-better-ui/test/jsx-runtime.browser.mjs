@@ -46,6 +46,12 @@ window.mounts = Object.create(null);
 document.querySelector('#outside').onclick = event => { event.currentTarget.textContent = 'Standalone control works'; };`;
 const csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'";
 const requests = [];
+const canaryRequests = [];
+const canary = createServer((req, res) => {
+  canaryRequests.push(req.url);
+  res.writeHead(200, { "Content-Type": "text/html" });
+  res.end('<link rel="icon" href="data:,">Browser request observer control');
+});
 const server = createServer((req, res) => {
   requests.push(req.url);
   const [path] = req.url.split("?");
@@ -55,7 +61,9 @@ const server = createServer((req, res) => {
   res.end(body);
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+await new Promise(resolve => canary.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
+const canaryOrigin = `http://127.0.0.1:${canary.address().port}`;
 const browser = await chromium.launch({ executablePath, chromiumSandbox: true });
 const context = await browser.newContext({ viewport: { width: 1000, height: 940 } });
 await context.addInitScript(() => {
@@ -79,8 +87,12 @@ await context.tracing.start({ screenshots: true, snapshots: true });
 const page = await context.newPage();
 page.setDefaultTimeout(4000);
 const logs = [];
+const browserRequests = [];
 const measurements = {};
-for (const name of ["pageerror", "console", "requestfailed"]) page.on(name, value => logs.push([name, value.message ?? value.text?.() ?? value.url?.()]));
+context.on("request", request => browserRequests.push({ url: request.url(), type: request.resourceType() }));
+context.on("requestfailed", request => logs.push(["requestfailed", request.url(), request.failure()?.errorText]));
+page.on("pageerror", error => logs.push(["pageerror", error.message]));
+page.on("console", message => logs.push(["console", message.type(), message.text()]));
 const state = async (name, expected, reason = "") => {
   await page.locator(`#${name}[data-status="${expected}"][data-reason="${reason}"]`).waitFor();
 };
@@ -149,6 +161,50 @@ try {
   await text("graph", "Graph state", "false/false/idle/40,40/35,30,2");
   await native(115, 110);
   await text("graph", "Graph state", "true/false/idle/40,40/35,30,2");
+
+  step = "captured target or cancellation handler removed during the gesture";
+  const captureCase = await compile(`import {useState} from "react"; export default function A({data}) {
+    const [drag,set]=useState(false); const [cancels,cancelled]=useState(0);
+    return <section><svg width={100} height={80}>{(!drag || data) && <rect aria-label="Target" width={100} height={80}
+      onPointerDown={()=>set(true)} onPointerUp={()=>set(false)}
+      onPointerCancel={drag && data ? undefined : () => {set(false); cancelled(n => n+1);}}/>}</svg>
+      <output aria-label="Capture state">{(drag ? "dragging" : "idle") + "/" + cancels}</output></section>;
+  }`);
+  for (const [name, preserveNode] of [["capture-removed", false], ["cancel-unregistered", true]]) {
+    await mount(name, preserveNode, captureCase);
+    await state(name, "ready");
+    await page.locator(`#${name}`).getByLabel("Target").hover();
+    await page.mouse.down();
+    await text(name, "Capture state", "dragging/0");
+    assert.equal(await page.locator(`#${name} rect`).count(), Number(preserveNode));
+    await page.mouse.up();
+    await text(name, "Capture state", "idle/1");
+    await page.evaluate(id => { mounts[id].handle.dispose(); document.getElementById(id).remove(); }, name);
+  }
+
+  step = "a second pointer cancels the old gesture before beginning the new one";
+  await mount("two-pointers", null, await compile(`import {useState} from "react"; export default function A() {
+    const [side,set]=useState("idle"); const [count,increment]=useState(0); const [ends,end]=useState(0);
+    const cancel=()=>{set("idle"); increment(n=>n+1);};
+    const finish=()=>{set("idle"); end(n=>n+1);};
+    return <section><svg width={180} height={80} aria-label="Two targets"><rect x={0} width={70} height={80}
+      onPointerDown={()=>set("left")} onPointerCancel={cancel} onPointerUp={finish}/><rect x={100} width={70} height={80}
+      onPointerDown={()=>set("right")} onPointerCancel={cancel} onPointerUp={finish}/></svg>
+      <output aria-label="Active pointer">{side + "/" + count + "/" + ends}</output></section>;
+  }`));
+  await state("two-pointers", "ready");
+  const touch = await context.newCDPSession(page);
+  const targets = await page.getByLabel("Two targets").boundingBox();
+  const left = { x: targets.x + 20, y: targets.y + 30, id: 1 };
+  const right = { x: targets.x + 120, y: left.y, id: 2 };
+  await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [left] });
+  await text("two-pointers", "Active pointer", "left/0/0");
+  await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [left, right] });
+  await text("two-pointers", "Active pointer", "right/1/0");
+  await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await text("two-pointers", "Active pointer", "idle/1/1");
+  await touch.detach();
+  await page.evaluate(() => { mounts["two-pointers"].handle.dispose(); document.getElementById("two-pointers").remove(); });
 
   step = "pointer motion burst coalesces behind one in-flight event";
   await mount("burst", null, await compile(`import { useState } from 'react'; export default function Answer() {
@@ -244,11 +300,17 @@ try {
   await text("isolated", "Guest capabilities", "unavailable");
 
   step = "bound SVG and reject unsafe nodes, props and references";
+  const observer = await context.newPage();
+  await observer.goto(`${canaryOrigin}/observer-control`);
+  await observer.close();
+  assert.deepEqual(canaryRequests, ["/observer-control"]);
+  assert(browserRequests.some(({ url }) => url === `${canaryOrigin}/observer-control`));
+  const beforeInvalid = { browser: browserRequests.length, receiver: canaryRequests.length, diagnostics: logs.length };
   const invalidViews = [
     ["foreign", `<svg><foreignObject/></svg>`], ["script", `<svg><script/></svg>`],
     ["inline", `<svg><rect onClick="console.log(1)"/></svg>`], ["wrong-event", `<p onPointerDown={() => {}}>text</p>`],
-    ["external", `<svg><path d="M 0 0 L 1 1" markerEnd="url(https://example.invalid/marker.svg#a)"/></svg>`],
-    ["resource", `<svg><image href="https://example.invalid/image.svg"/></svg>`],
+    ["external", `<svg><path d="M 0 0 L 1 1" markerEnd="url(${canaryOrigin}/marker.svg#a)"/></svg>`],
+    ["resource", `<svg><image href="${canaryOrigin}/image.svg"/></svg>`],
     ["missing-marker", `<svg><line markerEnd="url(#missing)"/></svg>`],
     ["huge-coordinate", `<svg><circle cx={100001}/></svg>`], ["infinite", `<svg><circle cx={Infinity}/></svg>`, "render"],
     ["bad-transform", `<svg><g transform="translate(1e999)"/></svg>`],
@@ -263,6 +325,10 @@ try {
     assert.equal(await page.locator(`#${name} > div`).innerHTML(), "", name);
   }
   assert.deepEqual([...new Set(requests)].sort(), ["/", "/fixture.js", "/host.js", "/worker.js"]);
+  const invalidRequests = browserRequests.slice(beforeInvalid.browser);
+  assert.deepEqual(invalidRequests.filter(({ url }) => url !== `${origin}/worker.js`), []);
+  assert.deepEqual(canaryRequests.slice(beforeInvalid.receiver), []);
+  assert.deepEqual(logs.slice(beforeInvalid.diagnostics), []);
   await state("graph", "ready");
   assert.equal(await page.locator("#graph line").getAttribute("x1"), "40");
 
@@ -273,8 +339,33 @@ try {
   await state("engine-off", "failed", "unavailable");
   await context.unroute(`${origin}/worker.js`);
 
+  step = "one text update and an empty patch beside many stable rows";
+  const delta = await compile(`import {useCallback,useState} from "react"; export default function A({data}) {
+    const [count,set]=useState(0); const inc=useCallback(()=>set(n=>n+1),[]); const noop=useCallback(()=>{},[]);
+    return <section><button onClick={inc}>Increment counter</button><button onClick={noop}>Empty turn</button>
+      <output aria-label="Counter">{count}</output><ul>{Array.from({length:data}, (_, i) => <li key={i}>Row {i}</li>)}</ul></section>;
+  }`);
+  measurements.delta = [];
+  for (const size of [1, 100]) {
+    const name = `delta-${size}`;
+    await mount(name, size, delta);
+    await state(name, "ready");
+    const surface = page.locator(`#${name}`);
+    assert.equal(await surface.getByRole("listitem").count(), size);
+    await surface.getByRole("button", { name: "Increment counter" }).click();
+    await text(name, "Counter", "1");
+    await surface.getByRole("button", { name: "Empty turn" }).click();
+    await page.waitForFunction(name => mounts[name].samples.length === 3, name);
+    const [boot, changed, empty] = await page.evaluate(name => mounts[name].samples, name);
+    for (const [sample, expected] of [[changed, 1], [empty, 0]]) {
+      assert.deepEqual([sample.changed, sample.guestInspected, sample.hostInspected], [expected, expected, expected]);
+    }
+    measurements.delta.push({ rows: size, boot, changed, empty });
+    await page.evaluate(id => { mounts[id].handle.dispose(); document.getElementById(id).remove(); }, name);
+  }
+
   step = "one target turn with one and sixteen unrelated instances";
-  await page.evaluate(() => { for (const id of Object.keys(mounts)) { mounts[id].handle.dispose(); document.getElementById(id).remove(); } });
+  await page.evaluate(() => { for (const id of Object.keys(mounts)) { mounts[id].handle.dispose(); document.getElementById(id)?.remove(); } });
   const count = await compile(`import { useState } from 'react'; export default function Answer() {
     const [n, set] = useState(0); return <button onClick={() => set(n + 1)}>Count {n}</button>;
   }`);
@@ -309,8 +400,9 @@ try {
   await page.screenshot({ path: join(evidence, "failure.png") }).catch(() => {});
   process.exitCode = 1;
 } finally {
-  await writeFile(join(evidence, "browser.json"), JSON.stringify({ browser: browser.version(), step, requests, logs, ...measurements }, null, 2));
+  await writeFile(join(evidence, "browser.json"), JSON.stringify({ browser: browser.version(), step, requests, browserRequests, canaryRequests, logs, ...measurements }, null, 2));
   await context.tracing.stop({ path: join(evidence, "trace.zip") });
   await browser.close();
   await new Promise(resolve => server.close(resolve));
+  await new Promise(resolve => canary.close(resolve));
 }

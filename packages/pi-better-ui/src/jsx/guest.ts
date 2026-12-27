@@ -9,17 +9,19 @@ import React from "react";
 // @ts-expect-error Runtime entry point from the pinned React package.
 import jsxRuntime from "react/jsx-runtime";
 import { limits } from "./limits.ts";
-import { events, validEvent, type EventName, type Frame, type ViewEvent, type ViewNode } from "./protocol.ts";
+import { events, validEvent, type EventName, type Frame, type Pointer, type ViewEvent, type ViewNode } from "./protocol.ts";
 
 export { React as react, jsxRuntime };
-type GuestNode = { id: number; tag: string; props: Record<string, unknown>; text?: string; children: GuestNode[]; hidden?: boolean };
-type Parent = { children: GuestNode[] };
+type Parent = { children: GuestNode[]; id: 0 } | GuestNode;
+type GuestNode = { id: number; tag: string; props: Record<string, unknown>; text?: string; children: GuestNode[]; parent?: Parent; hidden?: boolean };
 type Handler = (value: unknown) => void;
 const stringify = JSON.stringify.bind(JSON);
 const parse = JSON.parse.bind(JSON);
 const noop = () => {};
 const no = () => false;
-const root: Parent = { children: [] };
+const root = { id: 0 as const, children: [] as GuestNode[] };
+const dirty = new Set<Parent>();
+const dirtyChildren = new Set<Parent>();
 const context = {};
 let serial = 0;
 let priority = 0;
@@ -30,17 +32,39 @@ function create(tag: string, props: GuestNode["props"], text?: string): GuestNod
   if (++created > limits.nodes) throw Error("BETTER_UI_LIMIT");
   return { id: ++serial, tag, props, text, children: [] };
 }
+function changedChildren(parent: Parent) {
+  dirty.add(parent);
+  dirtyChildren.add(parent);
+}
 function remove(parent: Parent, child: GuestNode) {
   const index = parent.children.indexOf(child);
-  if (index >= 0) parent.children.splice(index, 1);
+  if (index < 0) return;
+  parent.children.splice(index, 1);
+  child.parent = undefined;
+  changedChildren(parent);
 }
 function append(parent: Parent, child: GuestNode) {
-  remove(parent, child);
+  if (child.parent) remove(child.parent, child);
   parent.children.push(child);
+  child.parent = parent;
+  changedChildren(parent);
 }
 function insert(parent: Parent, child: GuestNode, before: GuestNode) {
-  remove(parent, child);
+  if (child.parent) remove(child.parent, child);
   parent.children.splice(parent.children.indexOf(before), 0, child);
+  child.parent = parent;
+  changedChildren(parent);
+}
+function updateProps(node: GuestNode, props: GuestNode["props"]) {
+  const previous = node.props;
+  node.props = props;
+  const relevant = (key: string) => key !== "children" && key !== "ref";
+  if (Object.keys(previous).some(key => relevant(key) && previous[key] !== props[key]) ||
+      Object.keys(props).some(key => relevant(key) && props[key] !== previous[key])) dirty.add(node);
+}
+function hide(node: GuestNode, hidden: boolean) {
+  node.hidden = hidden;
+  if (node.parent) changedChildren(node.parent);
 }
 
 const renderer = Reconciler({
@@ -52,13 +76,15 @@ const renderer = Reconciler({
   createTextInstance: (text: string) => create("#", {}, text),
   appendInitialChild: append, appendChild: append, appendChildToContainer: append,
   removeChild: remove, removeChildFromContainer: remove, insertBefore: insert, insertInContainerBefore: insert,
-  finalizeInitialChildren: no, commitUpdate: (node: GuestNode, _tag: string, _previous: unknown, props: GuestNode["props"]) => { node.props = props; },
-  commitTextUpdate: (node: GuestNode, _previous: string, text: string) => { node.text = text; },
-  clearContainer: (container: Parent) => { container.children.length = 0; },
-  hideInstance: (node: GuestNode) => { node.hidden = true; },
-  hideTextInstance: (node: GuestNode) => { node.hidden = true; },
-  unhideInstance: (node: GuestNode) => { node.hidden = false; },
-  unhideTextInstance: (node: GuestNode) => { node.hidden = false; },
+  finalizeInitialChildren: no, commitUpdate: (node: GuestNode, _tag: string, _previous: unknown, props: GuestNode["props"]) => updateProps(node, props),
+  commitTextUpdate: (node: GuestNode, _previous: string, text: string) => { node.text = text; dirty.add(node); },
+  clearContainer: (container: Parent) => {
+    for (const child of container.children) child.parent = undefined;
+    container.children.length = 0;
+    changedChildren(container);
+  },
+  hideInstance: (node: GuestNode) => hide(node, true), hideTextInstance: (node: GuestNode) => hide(node, true),
+  unhideInstance: (node: GuestNode) => hide(node, false), unhideTextInstance: (node: GuestNode) => hide(node, false),
   resetTextContent: noop, detachDeletedInstance: noop,
   scheduleTimeout: schedule, cancelTimeout: cancel, noTimeout: -1,
   getCurrentUpdatePriority: () => priority, setCurrentUpdatePriority: (value: number) => { priority = value; },
@@ -75,8 +101,10 @@ function onError(error: unknown) {
   resourceFault = error instanceof Error && /^(BETTER_UI_LIMIT|out of memory)$/.test(error.message);
 }
 const fiber = renderer.createContainer(root, ConcurrentRoot, null, false, null, "", onError, onError, noop, noop);
-let previous = new Map<number, string>();
-let handlers = new Map<number, Map<EventName, Handler>>();
+const published = new Map<number, { node: GuestNode; children: number[]; serialized: string }>();
+const handlers = new Map<number, Map<EventName, Handler>>();
+let roots: number[] | undefined;
+let captureRoute: { id: number; pointerId: number; cancel: Handler } | undefined;
 
 export function flush() {
   for (let i = 0; i < limits.queue; i++) {
@@ -93,12 +121,36 @@ export function flush() {
 }
 
 export function capture() {
-  const nodes = new Map<number, string>();
-  const routes = new Map<number, Map<EventName, Handler>>();
-  const frame: Frame = { roots: [], changed: [], removed: [] };
-  let count = 0;
-  function visit(node: GuestNode, depth: number): number {
-    if (++count > limits.nodes || depth > limits.depth) throw Error("BETTER_UI_LIMIT");
+  const frame: Frame = { changed: [], removed: [], inspected: 0 };
+  const seen = new Set<number>();
+  const possiblyRemoved = new Set<number>();
+  function visible(node: GuestNode) {
+    let current: Parent | undefined = node;
+    for (let depth = 0; current && current !== root; depth++) {
+      if (depth >= limits.depth) throw Error("BETTER_UI_LIMIT");
+      const child = current as GuestNode;
+      if (child.hidden || !child.parent) return false;
+      current = child.parent;
+    }
+    return true;
+  }
+  function children(parent: Parent, before: number[], depth: number) {
+    const ids = [];
+    const retained = new Set<number>();
+    for (const child of parent.children) {
+      if (child.hidden) continue;
+      ids.push(child.id);
+      retained.add(child.id);
+      if (!published.has(child.id)) visit(child, depth);
+    }
+    for (const id of before) if (!retained.has(id)) possiblyRemoved.add(id);
+    return ids;
+  }
+  function visit(node: GuestNode, depth = 0) {
+    if (seen.has(node.id)) return;
+    if (depth >= limits.depth || ++frame.inspected > limits.nodes * 2) throw Error("BETTER_UI_LIMIT");
+    seen.add(node.id);
+    const before = published.get(node.id);
     const row: ViewNode = { id: node.id, tag: node.tag, text: node.text,
       props: Object.create(null), events: [], children: [] };
     if (node.text !== undefined && node.text.length > limits.text) throw Error("BETTER_UI_LIMIT");
@@ -116,20 +168,33 @@ export function capture() {
         row.props[key] = value;
       }
     }
-    if (route.size) routes.set(node.id, route);
-    for (const child of node.children) if (!child.hidden) row.children.push(visit(child, depth + 1));
+    if (route.size) handlers.set(node.id, route);
+    else handlers.delete(node.id);
+    row.children = before && !dirtyChildren.has(node) ? before.children : children(node, before?.children ?? [], depth + 1);
     const serialized = stringify(row);
-    nodes.set(node.id, serialized);
-    if (previous.get(node.id) !== serialized) frame.changed.push(row);
-    return node.id;
+    published.set(node.id, { node, children: row.children, serialized });
+    if (before?.serialized !== serialized) frame.changed.push(row);
   }
-  for (const node of root.children) if (!node.hidden) frame.roots.push(visit(node, 1));
-  for (const id of previous.keys()) if (!nodes.has(id)) frame.removed.push(id);
+  if (!roots || dirty.has(root)) {
+    roots = children(root, roots ?? [], 0);
+    frame.roots = roots;
+  }
+  for (const parent of dirty) if (parent !== root && visible(parent as GuestNode)) visit(parent as GuestNode);
+  dirty.clear();
+  dirtyChildren.clear();
+  for (const id of possiblyRemoved) {
+    const entry = published.get(id);
+    if (!entry || visible(entry.node)) continue;
+    if (++frame.inspected > limits.nodes * 2) throw Error("BETTER_UI_LIMIT");
+    published.delete(id);
+    handlers.delete(id);
+    frame.removed.push(id);
+    for (const child of entry.children) possiblyRemoved.add(child);
+  }
+  if (published.size > limits.nodes) throw Error("BETTER_UI_LIMIT");
   const raw = stringify(frame);
   // The Worker enforces the UTF-8 budget before postMessage.
   if (raw.length > limits.frameBytes) throw Error("BETTER_UI_LIMIT");
-  previous = nodes;
-  handlers = routes;
   return raw;
 }
 
@@ -143,6 +208,19 @@ export function dispatch(raw: string) {
   if (raw.length > limits.eventBytes) throw Error("BETTER_UI_LIMIT");
   const event: ViewEvent = parse(raw);
   if (!validEvent(event)) throw Error("BETTER_UI_RENDER");
-  const handler = handlers.get(event.id)?.get(event.name);
+  const routes = handlers.get(event.id);
+  let handler = routes?.get(event.name);
+  if (event.capture) {
+    const { pointerId } = event.value as Pointer;
+    if (event.capture === "begin") {
+      const cancel = routes?.get("pointercancel");
+      if (cancel) captureRoute = { id: event.id, pointerId, cancel };
+    } else {
+      const active = captureRoute;
+      if (!active || active.id !== event.id || active.pointerId !== pointerId) return;
+      captureRoute = undefined;
+      if (event.capture === "cancel") handler ??= active.cancel;
+    }
+  }
   if (handler) renderer.flushSyncFromReconciler(() => handler(event.value));
 }

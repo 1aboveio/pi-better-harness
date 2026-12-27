@@ -1,6 +1,6 @@
 import { limits } from "./limits.ts";
 import { validEvent, type EventName, type Pointer, type Value, type ViewEvent, type ViewNode } from "./protocol.ts";
-import { markerReference, validatePatch } from "./validate.ts";
+import { createProjection, markerReference } from "./validate.ts";
 
 const SVG = "http://www.w3.org/2000/svg";
 const svgAttributes: Record<string, string> = {
@@ -8,7 +8,7 @@ const svgAttributes: Record<string, string> = {
 };
 const pointerEvents = ["pointerdown", "pointerup", "pointermove", "pointercancel", "pointerenter", "pointerleave"];
 type DomNode = { element: Node; listeners: Map<string, EventListener>; resetClick?: EventListener };
-type Capture = { element: SVGGraphicsElement; id: number; cancel: (event?: Event) => void };
+type Capture = { node: number; element: SVGGraphicsElement; start: Pointer; retired: boolean };
 let nextInstance = 0;
 
 function point(element: SVGGraphicsElement, event: MouseEvent) {
@@ -39,26 +39,63 @@ function children(parent: Node, ordered: Node[]) {
 export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) => boolean, pendingInput: (id: number) => boolean) {
   const prefix = `pi-better-ui-marker-${++nextInstance}-`;
   const dom = new Map<number, DomNode>();
-  let nodes = new Map<number, ViewNode>();
-  let scopes = new Map<number, number>();
+  let projection = createProjection();
   let capture: Capture | undefined;
-  let cancelledPointer: number | undefined;
+  const cancelledPointers = new Set<number>();
   const view = container.ownerDocument.defaultView;
   const document = container.ownerDocument;
 
   function release() {
     if (!capture) return;
-    const { element, id, cancel } = capture;
+    const { element, start } = capture;
     capture = undefined;
-    element.removeEventListener("lostpointercapture", cancel);
-    view?.removeEventListener("blur", cancel);
-    if (element.hasPointerCapture(id)) element.releasePointerCapture(id);
+    element.removeEventListener("lostpointercapture", captureLost);
+    view?.removeEventListener("blur", cancelCapture);
+    document.removeEventListener("pointerup", pointerFinished, true);
+    document.removeEventListener("pointercancel", pointerFinished, true);
+    if (element.hasPointerCapture(start.pointerId)) element.releasePointerCapture(start.pointerId);
+  }
+
+  function cancelCapture() {
+    if (!capture) return;
+    const { node, start } = capture;
+    release();
+    rememberCancelled(start.pointerId);
+    enqueue({ id: node, name: "pointercancel", capture: "cancel", value: { ...start, button: -1, buttons: 0 } });
+  }
+
+  function rememberCancelled(pointerId: number) {
+    if (cancelledPointers.size >= limits.queue) cancelledPointers.delete(cancelledPointers.values().next().value!);
+    cancelledPointers.add(pointerId);
+  }
+
+  function captureLost(event: Event) {
+    const { pointerId } = event as PointerEvent;
+    if (event.isTrusted && capture?.start.pointerId === pointerId && !capture.element.hasPointerCapture(pointerId)) cancelCapture();
+  }
+
+  function pointerFinished(event: PointerEvent) {
+    const active = capture;
+    if (!event.isTrusted || !active || active.start.pointerId !== event.pointerId) return;
+    if (active.retired || !active.element.contains(event.target as Node) ||
+        !projection.node(active.node)?.events.includes(event.type as EventName)) cancelCapture();
+  }
+
+  function retireCapture(element: Node) {
+    if (capture?.element !== element || capture.retired) return;
+    capture.retired = true;
+    // The gesture keeps its original VM cancellation route until the pointer ends,
+    // even when the DOM target or its handler disappears during pointer-down.
+    element.removeEventListener("lostpointercapture", captureLost);
+    if (capture.element.hasPointerCapture(capture.start.pointerId)) capture.element.releasePointerCapture(capture.start.pointerId);
   }
 
   function listener(id: number, element: Element, name: EventName): EventListener {
     return event => {
       if (!event.isTrusted) return;
-      if (name === "click" && (event as MouseEvent).detail > 0 && (event as PointerEvent).pointerId === cancelledPointer) {
+      const pointerId = (event as PointerEvent).pointerId;
+      if (cancelledPointers.has(pointerId) && (name === "pointerup" || name === "pointercancel" ||
+          name === "pointermove" && (event as PointerEvent).buttons !== 0 || name === "click" && (event as MouseEvent).detail > 0)) {
         event.stopPropagation();
         return;
       }
@@ -71,7 +108,7 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
         const mouse = event as PointerEvent;
         const coords = point(graphic, mouse);
         if (!coords) {
-          if (name === "pointercancel" && capture?.id === mouse.pointerId) capture.cancel();
+          if ((name === "pointercancel" || name === "pointerup") && capture?.start.pointerId === mouse.pointerId) cancelCapture();
           return;
         }
         if (name === "wheel") {
@@ -79,35 +116,37 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
           value = { ...coords, deltaX, deltaY, deltaMode };
         } else value = { ...coords, pointerId: mouse.pointerId, buttons: mouse.buttons, button: mouse.button };
       }
-      const packet = { id, name, value };
+      const packet: ViewEvent = { id, name, value };
       if (!validEvent(packet)) {
-        if (name === "pointercancel" && capture?.id === (event as PointerEvent).pointerId) capture.cancel();
+        if ((name === "pointercancel" || name === "pointerup") && capture?.start.pointerId === (event as PointerEvent).pointerId) cancelCapture();
         return;
+      }
+      const begin = name === "pointerdown" && projection.node(id)?.events.includes("pointercancel");
+      const terminal = (name === "pointerup" || name === "pointercancel") && capture?.node === id &&
+        capture.start.pointerId === (value as Pointer).pointerId;
+      if (begin) {
+        cancelCapture();
+        cancelledPointers.delete(pointerId);
+        packet.capture = "begin";
+      } else if (terminal) {
+        release();
+        packet.capture = name === "pointerup" ? "end" : "cancel";
       }
       if (!enqueue(packet)) return;
       event.stopPropagation();
       if (name === "wheel") event.preventDefault();
-      if (name === "pointerdown" && nodes.get(id)?.events.includes("pointercancel")) {
-        const pointer = event as PointerEvent;
+      if (begin) {
+        const start = value as Pointer;
         const graphic = element as SVGGraphicsElement;
-        if (capture) capture.cancel();
-        try { graphic.setPointerCapture(pointer.pointerId); }
-        catch { /* The browser can end the pointer before capture is acquired. */ }
-        const cancel = (native?: Event) => {
-          if (native?.type === "lostpointercapture" && (native as PointerEvent).pointerId !== pointer.pointerId) return;
-          release();
-          cancelledPointer = pointer.pointerId;
-          const packet = { id, name: "pointercancel" as const, value: {
-            ...(value as Pointer), button: -1, buttons: 0,
-          } };
-          if (validEvent(packet)) enqueue(packet);
-        };
-        capture = { element: graphic, id: pointer.pointerId, cancel };
-        graphic.addEventListener("lostpointercapture", cancel);
-        view?.addEventListener("blur", cancel);
+        capture = { element: graphic, node: id, start, retired: false };
+        try { graphic.setPointerCapture(start.pointerId); }
+        catch { cancelCapture(); return; }
+        graphic.addEventListener("lostpointercapture", captureLost);
+        view?.addEventListener("blur", cancelCapture);
+        document.addEventListener("pointerup", pointerFinished, true);
+        document.addEventListener("pointercancel", pointerFinished, true);
       }
-      if (name === "pointercancel") cancelledPointer = (event as PointerEvent).pointerId;
-      if ((name === "pointerup" || name === "pointercancel") && capture?.id === (event as PointerEvent).pointerId) release();
+      if (name === "pointercancel") rememberCancelled(pointerId);
     };
   }
 
@@ -157,27 +196,28 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
       rendered.listeners.set(name, handler);
       element.addEventListener(name, handler, { passive: name !== "wheel" });
     }
-    if (capture?.element === element && !node.events.includes("pointercancel")) release();
+    if (!node.events.includes("pointercancel")) retireCapture(element);
   }
 
   return {
-    accepts(event: ViewEvent) { return nodes.get(event.id)?.events.includes(event.name) === true; },
+    accepts(event: ViewEvent) {
+      const registered = projection.node(event.id)?.events;
+      // Terminal gesture packets are matched in QuickJS against its single admitted capture.
+      return event.capture === "cancel" || event.capture === "end" ||
+        registered?.includes(event.name) === true && (event.capture !== "begin" || registered.includes("pointercancel"));
+    },
     apply(raw: string, inputId?: number) {
-      const patch = validatePatch(raw, nodes);
-      for (const [id, scope] of patch.scopes) {
-        if (scopes.has(id) && scopes.get(id) !== scope) throw Error("invalid-patch");
-      }
+      const patch = projection.apply(raw);
       for (const id of patch.removed) {
         const rendered = dom.get(id)!;
         const { element } = rendered;
-        if (capture?.element === element) release();
+        retireCapture(element);
         detach(rendered);
         element.parentNode?.removeChild(element);
         dom.delete(id);
       }
-      for (const node of patch.changed) {
+      for (const { node, before, scope } of patch.nodes) {
         let rendered = dom.get(node.id);
-        const scope = patch.scopes.get(node.id);
         if (!rendered) {
           const element = node.tag === "#" ? document.createTextNode(node.text!) : scope !== undefined
             ? document.createElementNS(SVG, node.tag) : document.createElement(node.tag);
@@ -186,33 +226,33 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
           if (node.tag === "svg") {
             (element as SVGSVGElement).style.touchAction = "none";
             (element as SVGSVGElement).style.userSelect = "none";
-            const resetClick = (event: Event) => { if (event.isTrusted) cancelledPointer = undefined; };
+            const resetClick = (event: Event) => { if (event.isTrusted) cancelledPointers.delete((event as PointerEvent).pointerId); };
             element.addEventListener("pointerdown", resetClick, true);
             rendered.resetClick = resetClick;
           }
           dom.set(node.id, rendered);
         }
-        update(node, nodes.get(node.id), rendered, scope);
+        update(node, before, rendered, scope);
       }
-      for (const node of patch.changed) {
+      for (const { node, before } of patch.nodes) {
         if (node.tag === "#") continue;
-        if (node.children.length !== nodes.get(node.id)?.children.length || node.children.some((id, i) => nodes.get(node.id)?.children[i] !== id)) {
+        if (node.children.length !== before?.children.length || node.children.some((id, i) => before.children[i] !== id)) {
           children(dom.get(node.id)!.element, node.children.map(id => dom.get(id)!.element));
         }
       }
-      children(container, patch.roots.map(id => dom.get(id)!.element));
-      nodes = patch.nodes;
-      scopes = patch.scopes;
-      for (const id of new Set([...patch.changed.map(node => node.id), inputId])) {
-        if (id !== undefined && nodes.has(id)) control(nodes.get(id)!, dom.get(id)!.element as Element);
+      if (patch.roots) children(container, patch.roots.map(id => dom.get(id)!.element));
+      for (const id of new Set([...patch.nodes.map(({ node }) => node.id), inputId])) {
+        const node = id === undefined ? undefined : projection.node(id);
+        if (node) control(node, dom.get(node.id)!.element as Element);
       }
-      return patch.changed.length;
+      return { changed: patch.nodes.length, guestInspected: patch.guestInspected, hostInspected: patch.hostInspected };
     },
     clear() {
       release();
-      cancelledPointer = undefined;
+      cancelledPointers.clear();
       for (const rendered of dom.values()) detach(rendered);
-      dom.clear(); nodes.clear(); scopes.clear();
+      dom.clear();
+      projection = createProjection();
       container.replaceChildren();
     },
   };
