@@ -1,11 +1,33 @@
 ---
 name: ui-gen
-description: Open a searchable Pi view for MCP discovery (what a service offers, 有哪些类型的数据), choose a tool, row or fields for the next question, or offer an optional local result page for public data. Use for /ui-gen.
+description: Build optional local interactive answers for explicitly requested calculators or visualizations, or open searchable Pi views for MCP discovery and selection. Use for /ui-gen.
 ---
 
 # Browse MCP capabilities and results
 
 For `/ui-gen`, `/skill:ui-gen` or an explicit request for a view, call `ui_capabilities` or `ui_render` alone at the top level. If the service or request is ambiguous, clarify it first. Use the source's existing skill for definitions and access checks.
+
+## Local interactive answer
+
+For an explicitly requested interactive answer with public or synthetic inputs, submit `ui_render({ title, jsx })` alone at the top level. Leave native selection parameters out or set them to `null` when required by the provider. No MCP or frontend setup is needed. `jsx` is the source of one standard JavaScript JSX module. It must default-export a React component. The only imports are `react` and `react/jsx-runtime`. For example, this module adjusts a quantity priced at 3 units each.
+
+```jsx
+import { useState } from 'react';
+export default function Total() {
+  const [count, setCount] = useState('2');
+  return <section>
+    <label>Quantity <input type="number" value={count} onInput={setCount} /></label>
+    <p>Total: {Number(count) * 3}</p>
+  </section>;
+}
+```
+
+- Use `section`, `div`, `span`, `p`, `strong`, `h2`–`h4`, `ul`, `ol`, `li`, table elements, `button`, `input`, `select`, `option`, `label` and `output`, or compose your own React components. Use stable keys so repeated input keeps focus. Use `onInput` or `onChange` with the string or checkbox boolean directly. `onClick` receives `null`.
+- For original graphics, use `svg`, `g`, `defs`, `marker`, `path`, `line`, `rect`, `circle`, `text` and `title`. Derive geometry from the current input. Pass geometry props as JSX numbers (`width={640}`, `height={360}`, `markerWidth={8}`, `x={12}`); `viewBox` is a four-number string. Use `translate`, `scale` or `rotate` transforms, and use `fill`, `stroke`, `strokeWidth` or `opacity` to distinguish states. Local arrows can use `markerEnd="url(#arrow)"` with a declared `marker`.
+- Labels can use `aria-label` or `title`. Omit unsupported elements and attributes such as `dl`, `dt`, `dd`, `aria-live`, `role`, `style`, `className`, `pointerEvents`, `strokeDasharray`, and percentage dimensions. Use ordinary text or a list for details.
+- Pointer handlers receive `x`, `y` in root SVG coordinates and `parentX`, `parentY` in the receiving element's parent coordinates, plus `pointerId`, `button` and `buttons`. Handle `onPointerUp` and `onPointerCancel` to finish drags. `onWheel` adds `deltaX`, `deltaY` and `deltaMode`. Use React state for every interaction. There is no DOM, native event, arbitrary CSS, network, storage, dynamic import, or tool access.
+- An optional `publicTable` holds safe static fallback content. Small tables also reach the component as `data: { columns, rows }`, with rows of display strings. The optional `actions: ["reset"]` adds a host button to restore initial state. Keep credentials, private data, source references and restricted results out of the JSX and fallback.
+- Give the complete text answer after submitting the module, including conclusions, starting values and formulas as applicable. Pi publishes the optional link after the answer completes. Keep the answer useful if compilation fails or the browser falls back to the static table. Do not reread sources to recover a page. Answer ordinary factual questions in text.
 
 ## Optional browser page
 

@@ -9,6 +9,7 @@ import type { PiUiHandle } from "../../src/interaction.ts";
 const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
 const resultPage = scenario?.startsWith("page-");
+const jsxPage = scenario?.startsWith("page-jsx");
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -45,7 +46,8 @@ export default function (pi: ExtensionAPI) {
     pi.on("agent_settled", (_event, ctx) => {
       if (scenario === "page-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
       if (["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
-      if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
+      if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet",
+        "page-jsx-ordinary", "page-jsx-unbound"].includes(scenario!)) ctx.shutdown();
     });
     if (["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
       pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
@@ -212,7 +214,19 @@ export default function (pi: ExtensionAPI) {
       const ref = (reopeningPrevious ? previousRef : currentRef ??
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
-      if (resultPage) {
+      if (jsxPage) {
+        const jsx = scenario === "page-jsx-invalid" ? 'import thing from "other"; export default () => <p>{thing}</p>;' :
+          scenario === "page-jsx-limit" ? "/* " + "点".repeat(25_000) + " */ export default () => <p>Hello</p>;" :
+          scenario === "page-jsx-dynamic" ? 'export default () => <button onClick={() => import("react")}>Load</button>;' :
+          scenario === "page-jsx-dom" ? 'export default () => <p>{[typeof fetch, typeof document, typeof localStorage, typeof process].join(",")}</p>;' :
+          scenario === "page-jsx-stall" ? 'export default () => <button onClick={() => { while (true) {} }}>Stall</button>;' :
+          readFileSync(new URL("./local-calculator.jsx", import.meta.url), "utf8");
+        content = requests === 1 ? [call("ui_render", { title: "Purchase amount", jsx,
+          publicTable: { columns: ["Guests", "Grams per guest"], rows: [[4, 80]] }, actions: ["reset"],
+          ...(scenario === "page-jsx" ? { ref: null, path: null, key: null, columns: null, details: null, fields: null, includeKeys: null } : {}),
+          ...(scenario === "page-jsx-unbound" ? { ref: "untrusted" } : {}),
+        })] : [{ type: "text", text: requests === 2 ? "Four guests need 320 g at 80 g per guest." : "Next question answered." }];
+      } else if (resultPage) {
         const rows = [["North", 12], ["South", 19], ["West <img src=x>", 15]];
         if (scenario === "page-actions" && frozen) {
           log("explanation", { turn: requests, rows: frozen.rows, tools,

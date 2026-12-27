@@ -8,11 +8,21 @@ const status = document.querySelector("#status");
 const results = document.querySelector("#results");
 const head = document.querySelector("thead");
 const body = document.querySelector("tbody");
+const interactive = document.querySelector("#interactive");
+const interactiveStatus = document.querySelector("#interactive-status");
+const reset = document.querySelector("#reset");
 
 let release = () => {};
+let mount;
+let closed = false;
 
 function unavailable() {
+  closed = true;
   release();
+  mount?.dispose();
+  mount = undefined;
+  reset.onclick = null;
+  interactive.hidden = interactiveStatus.hidden = reset.hidden = true;
   heading.textContent = document.title = "Local Pi result";
   label.hidden = controls.hidden = results.hidden = true;
   label.textContent = filter.value = "";
@@ -20,7 +30,107 @@ function unavailable() {
   delete status.dataset.selectionVersion;
   head.replaceChildren();
   body.replaceChildren();
+  status.hidden = false;
   status.textContent = "This link is missing, expired, or no longer available.";
+}
+
+function renderInteractive(jsx, table, available) {
+  const render = table.columns.length ? renderTable(table) : undefined;
+  const showFallback = () => {
+    controls.hidden = status.hidden = !render;
+    render?.();
+  };
+  filter.disabled = false;
+  filter.oninput = () => { if (available()) render?.(); };
+  interactiveStatus.hidden = false;
+  showFallback();
+  if (jsx.failure) {
+    interactiveStatus.textContent = "The interactive view could not be prepared. Use the terminal answer or any public table below.";
+    return;
+  }
+
+  interactiveStatus.textContent = "Starting interactive view…";
+  const runtime = import("/runtime/host.js");
+  const data = render ? JSON.stringify({ columns: table.columns, rows: table.rows }) : undefined;
+  async function start() {
+    reset.hidden = true;
+    try {
+      const { mountJsx } = await runtime;
+      if (!available()) return;
+      mount?.dispose();
+      mount = mountJsx(interactive, {
+        code: jsx.code, data,
+        onStatus(result) {
+          if (result.state === "disposed") return;
+          const ready = result.state === "ready";
+          const failed = result.state === "failed";
+          interactive.hidden = !ready;
+          interactiveStatus.hidden = ready;
+          interactiveStatus.textContent = failed
+            ? `The interactive view stopped (${result.reason}) and its state was reset. Try again or use the terminal answer or public table.`
+            : "Starting interactive view…";
+          if (ready) controls.hidden = results.hidden = status.hidden = true;
+          else showFallback();
+          reset.hidden = !failed && !(ready && jsx.reset);
+        },
+      });
+    } catch {
+      if (!available()) return;
+      interactiveStatus.textContent = "The interactive engine is unavailable. Use the terminal answer or any public table below.";
+      showFallback();
+    }
+  }
+  reset.onclick = start;
+  void start();
+}
+
+function renderTable({ columns, rows }, actions) {
+  const columnsRow = head.insertRow();
+  let sortColumn = -1;
+  let descending = false;
+  const collator = actions && new Intl.Collator(undefined, { numeric: true });
+  for (const [index, column] of columns.entries()) {
+    const cell = document.createElement("th");
+    cell.scope = "col";
+    if (actions) {
+      const sort = document.createElement("button");
+      sort.type = "button";
+      sort.textContent = column;
+      sort.setAttribute("aria-label", `Sort by ${column}`);
+      sort.onclick = () => {
+        columnsRow.cells[sortColumn]?.removeAttribute("aria-sort");
+        descending = index === sortColumn && !descending;
+        sortColumn = index;
+        cell.setAttribute("aria-sort", descending ? "descending" : "ascending");
+        const ordered = indexed.slice().sort((a, b) => (descending ? -1 : 1) * collator.compare(a.cells[index], b.cells[index]));
+        body.append(...ordered.map(entry => entry.row));
+      };
+      cell.append(sort);
+    } else cell.textContent = column;
+    columnsRow.append(cell);
+  }
+
+  // Index the displayed rows once. Only their positions can leave this document.
+  const indexed = rows.map(cells => {
+    const row = body.insertRow();
+    for (const cell of cells) row.insertCell().textContent = cell;
+    return { row, cells, text: cells.join(" ").toLocaleLowerCase() };
+  });
+  let lastVisible;
+  return () => {
+    const query = filter.value.trim().toLocaleLowerCase();
+    const visible = [];
+    indexed.forEach(({ row, text }, index) => {
+      row.hidden = !text.includes(query);
+      if (!row.hidden) visible.push(index);
+    });
+    results.hidden = visible.length === 0;
+    status.textContent = `${visible.length} of ${indexed.length} rows`;
+    const changed = !lastVisible || lastVisible.length !== visible.length || visible.some((row, i) => row !== lastVisible[i]);
+    lastVisible = visible;
+    actions?.selection(visible, changed);
+    return visible.length === indexed.length ? null : visible;
+  };
 }
 
 async function openResult() {
@@ -33,7 +143,7 @@ async function openResult() {
     method: "POST", headers: { Authorization: `Bearer ${token}` }, credentials: "omit", cache: "no-store",
   });
   if (!response.ok) return unavailable();
-  const { instance, expiresIn, table: { title, columns, rows } } = await response.json();
+  const { instance, expiresIn, table, jsx } = await response.json();
   const deadline = requestStarted + expiresIn;
   const path = `${route}/${instance.instanceId}`;
   const headers = { Authorization: `Bearer ${instance.token}` };
@@ -42,7 +152,7 @@ async function openResult() {
   let connectionVersion = 0;
   let sendingEpoch = 0;
   let queued;
-  const actions = resultActions(path, headers, lifetime.signal, instance.label, rows, () => ({
+  const actions = resultActions(path, headers, lifetime.signal, instance.label, table.rows, () => ({
     resultId, instanceId: instance.instanceId, viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion,
   }));
   const updateActions = () => actions.available(!!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined);
@@ -57,55 +167,12 @@ async function openResult() {
     socket?.close(4000);
     void fetch(path, { method: "DELETE", headers, credentials: "omit", keepalive: true }).catch(() => {});
   };
-  if (!Number.isFinite(expiresIn) || performance.now() >= deadline) return unavailable();
+  if (closed || !Number.isFinite(expiresIn) || performance.now() >= deadline) return unavailable();
 
-  heading.textContent = document.title = title;
+  heading.textContent = document.title = table.title;
   label.textContent = instance.label;
   label.hidden = false;
-  const columnsRow = head.insertRow();
-  let sortColumn = -1;
-  let descending = false;
-  const collator = new Intl.Collator(undefined, { numeric: true });
-  for (const [index, column] of columns.entries()) {
-    const cell = document.createElement("th");
-    const sort = document.createElement("button");
-    sort.type = "button";
-    sort.textContent = column;
-    sort.setAttribute("aria-label", `Sort by ${column}`);
-    sort.onclick = () => {
-      columnsRow.cells[sortColumn]?.removeAttribute("aria-sort");
-      descending = index === sortColumn && !descending;
-      sortColumn = index;
-      cell.setAttribute("aria-sort", descending ? "descending" : "ascending");
-      const ordered = indexed.slice().sort((a, b) => (descending ? -1 : 1) * collator.compare(a.cells[index], b.cells[index]));
-      body.append(...ordered.map(entry => entry.row));
-    };
-    cell.scope = "col";
-    cell.append(sort);
-    columnsRow.append(cell);
-  }
-
-  // Index the displayed rows once. Only their positions leave this document on input.
-  const indexed = rows.map(cells => {
-    const row = body.insertRow();
-    for (const cell of cells) row.insertCell().textContent = cell;
-    return { row, cells, text: cells.join(" ").toLocaleLowerCase() };
-  });
-  let lastVisible;
-  const render = () => {
-    const query = filter.value.trim().toLocaleLowerCase();
-    const visible = [];
-    indexed.forEach(({ row, text }, index) => {
-      row.hidden = !text.includes(query);
-      if (!row.hidden) visible.push(index);
-    });
-    results.hidden = visible.length === 0;
-    status.textContent = `${visible.length} of ${indexed.length} rows`;
-    const changed = !lastVisible || lastVisible.length !== visible.length || visible.some((row, i) => row !== lastVisible[i]);
-    lastVisible = visible;
-    actions.selection(visible, changed);
-    return visible.length === indexed.length ? null : visible;
-  };
+  const render = jsx ? undefined : renderTable(table, actions);
 
   async function send() {
     const epoch = connectionVersion;
@@ -137,13 +204,14 @@ async function openResult() {
     }
   }
 
-  filter.oninput = () => {
+  if (render) filter.oninput = () => {
     if (performance.now() >= deadline) return unavailable();
     queued = render();
     void send();
   };
 
   let retries = 0;
+  let interactiveStarted = false;
   const connect = () => {
     if (lifetime.signal.aborted || performance.now() >= deadline) return unavailable();
     const ws = socket = new WebSocket(`ws://${location.host}${path}/events`, ["pi-result-v1", `tab.${instance.token}`]);
@@ -158,12 +226,22 @@ async function openResult() {
         connectionVersion = event.connectionVersion;
         version = event.selectionVersion;
         retries = 0;
-        filter.disabled = false;
-        controls.hidden = false;
-        actions.connected(event.question);
-        render();
-        updateActions();
-        void send();
+        if (render) {
+          filter.disabled = false;
+          controls.hidden = false;
+          actions.connected(event.question);
+          render();
+          updateActions();
+          void send();
+        } else if (!interactiveStarted) {
+          interactiveStarted = true;
+          renderInteractive(jsx, table, () => {
+            if (lifetime.signal.aborted) return false;
+            if (performance.now() < deadline) return true;
+            unavailable();
+            return false;
+          });
+        }
       } else if (event.connectionVersion !== connectionVersion) return unavailable();
       else if (event.kind === "action") return actions.receive(event);
       else if (event.kind !== "selection") return unavailable();
@@ -174,7 +252,7 @@ async function openResult() {
       clearTimeout(connectTimer);
       connectionVersion = 0;
       actions.disconnected();
-      filter.disabled = true;
+      if (render) filter.disabled = true;
       if (code === 4001 || retries === 3) return unavailable();
       retryTimer = setTimeout(connect, 200 * 2 ** retries++);
     };

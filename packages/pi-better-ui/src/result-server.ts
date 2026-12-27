@@ -17,6 +17,7 @@ const TAB_RELEASED = 4000;
 const TAB_UNAVAILABLE = 4001;
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; worker-src 'none'";
+const WORKER_CSP = "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'";
 const HEADERS = {
   "Cache-Control": "no-store",
   "Content-Security-Policy": CSP,
@@ -48,6 +49,8 @@ export type ResultSelection = Readonly<{
   rows: readonly number[] | null;
 }>;
 
+export type ResultJsx = { code: string; reset: boolean } | { failure: "invalid" | "limit" | "unavailable" };
+
 type Tab = {
   credential: Buffer;
   label: string;
@@ -66,6 +69,7 @@ type Publication = {
   body: string;
   table: ResultTable;
   question?: ResultQuestion;
+  jsx?: string;
   credential: Buffer;
   available: () => boolean;
   expires: number;
@@ -112,6 +116,7 @@ function rowsValid(rows: unknown, rowCount: number): rows is number[] | null {
 
 export class ResultServer {
   #publications = new Map<string, Publication>();
+  #runtimeAssets = new Map<string, Promise<Buffer | undefined>>();
   #listener?: Listener;
   #closed = false;
   #publishing = 0;
@@ -123,7 +128,7 @@ export class ResultServer {
 
   constructor(private readonly now = () => performance.now(), private readonly options: Options = {}) {}
 
-  async publish(body: string, available: () => boolean, question?: ResultQuestion): Promise<{ reference: string; label: string }> {
+  async publish(body: string, available: () => boolean, question?: ResultQuestion, jsx?: ResultJsx): Promise<{ reference: string; label: string }> {
     if (this.#closed || !available()) throw new Error("Result is unavailable.");
     const table = JSON.parse(body) as ResultTable;
     ++this.#publishing;
@@ -138,7 +143,7 @@ export class ResultServer {
       const expires = this.now() + RESULT_TTL_MS;
       const timer = setTimeout(() => this.revoke(id), RESULT_TTL_MS).unref();
       const credential = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
-      this.#publications.set(id, { reference, label, body, table, question, credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
+      this.#publications.set(id, { reference, label, body, table, question, jsx: jsx && JSON.stringify(jsx), credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
       return { reference, label };
     } finally {
       --this.#publishing;
@@ -294,8 +299,20 @@ export class ResultServer {
     const asset = assets.get(route);
     if (asset) {
       if (request.method !== "GET") return reply(response, 405);
-      const csp = route === "/" ? CSP.replace("connect-src 'self'", `connect-src 'self' ws://${host}`) : CSP;
+      const csp = route === "/" ? CSP.replace("connect-src 'self'", `connect-src 'self' ws://${host}`)
+        .replace("worker-src 'none'", "worker-src 'self'") : CSP;
       return reply(response, 200, asset.body, asset.type, csp);
+    }
+    if (route === "/runtime/host.js" || route === "/runtime/worker.js") {
+      if (request.method !== "GET") return reply(response, 405);
+      let runtime = this.#runtimeAssets.get(route);
+      if (!runtime) {
+        runtime = readFile(new URL(`..${route}`, import.meta.url)).catch(() => undefined);
+        this.#runtimeAssets.set(route, runtime);
+      }
+      const body = await runtime;
+      if (!body) return reply(response, 404);
+      return reply(response, 200, body, "text/javascript; charset=utf-8", route === "/runtime/worker.js" ? WORKER_CSP : CSP);
     }
     const match = RESULT_ROUTE.exec(route);
     if (!match) return reply(response, 404);
@@ -313,8 +330,10 @@ export class ResultServer {
       return this.#open(response, resultId, result);
     }
     if (!tab || !this.#tabAvailable(result, instanceId, tab)) return reply(response, 404);
-    if (action === "selection") return this.#select(request, response, resultId, instanceId, result, tab);
-    if (action === "action") return this.#action(request, response, resultId, instanceId, result, tab);
+    if (action === "selection") return result.jsx === undefined
+      ? this.#select(request, response, resultId, instanceId, result, tab) : reply(response, 404);
+    if (action === "action") return result.jsx === undefined
+      ? this.#action(request, response, resultId, instanceId, result, tab) : reply(response, 404);
     this.#release(result, instanceId);
     reply(response, 204);
   }
@@ -331,7 +350,8 @@ export class ResultServer {
     this.#lease(result, id, tab);
     const instance = JSON.stringify({ ...this.#selection(resultId, id, tab).target, label: tab.label, token });
     const expiresIn = Math.max(0, Math.floor(result.expires - this.now()));
-    reply(response, 201, `{"instance":${instance},"expiresIn":${expiresIn},"table":${result.body}}`, "application/json; charset=utf-8");
+    const jsx = result.jsx === undefined ? "" : `,"jsx":${result.jsx}`;
+    reply(response, 201, `{"instance":${instance},"expiresIn":${expiresIn},"table":${result.body}${jsx}}`, "application/json; charset=utf-8");
     this.#tabChanged(tab.label, true);
   }
 
