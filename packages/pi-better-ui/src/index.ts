@@ -7,6 +7,7 @@ import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
 import { resultTurns } from "./result-turn.ts";
 import type { ResultJsx, ResultServer } from "./result-server.ts";
 import { bindResultSchema, bindSchema, copyResult, jsxPage, project, publicQuestion, publicTable, record, renderArguments, renderSchema, summary, type Completion, type Projection } from "./view.ts";
+import { installResultFollowup } from "./result-followup.ts";
 
 type Source = { name: string; path: string; parameters: unknown };
 type Ticket = {
@@ -37,6 +38,7 @@ export default function (pi: ExtensionAPI) {
   let clearConfirmationGuard: (() => void) | undefined;
   let registered = false;
   let browser: ResultServer | undefined;
+  const followup = installResultFollowup(pi, () => browser);
   let clearResultLinks: (() => void) | undefined;
   const openTabLabels = new Set<string>();
   let browserEpoch = 0;
@@ -79,6 +81,7 @@ export default function (pi: ExtensionAPI) {
     clearConfirmationGuard = undefined;
     invalidate();
     clearBrowser();
+    followup.reset();
     optedIn = false;
     parents.clear();
     binds.clear();
@@ -90,6 +93,7 @@ export default function (pi: ExtensionAPI) {
     pendingPage = undefined;
     browser?.close();
     browser = undefined;
+    followup.clear();
     clearResultLinks?.();
     clearResultLinks = undefined;
   }
@@ -182,10 +186,17 @@ export default function (pi: ExtensionAPI) {
     browser ??= new ResultServer(undefined, {
       onTab(label, open) {
         if (open) openTabLabels.add(label);
-        else openTabLabels.delete(label);
+        else {
+          openTabLabels.delete(label);
+          followup.disconnected(label);
+        }
         ctx.ui.setStatus("pi-better-ui:result-tabs", openTabLabels.size ? `Result tabs: ${[...openTabLabels].join(" ")}` : undefined);
       },
-      onSelection: selection => pi.events.emit("pi-ui/result:selection", selection),
+      onDisconnect: followup.disconnected,
+      onSelection(selection) {
+        try { followup.selected(selection); }
+        finally { pi.events.emit("pi-ui/result:selection", selection); }
+      },
       canExplain: () => scope === scopeOf(ctx) && turns.canStart(ctx),
       onExplain: request => scope === scopeOf(ctx) && turns.start(ctx, request),
     });

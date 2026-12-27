@@ -119,12 +119,13 @@ def run_result_page(root, standalone, pi, executable, entry, browser_tmp, harnes
         assert browser("eval", "document.querySelector('tbody img') === null && document.querySelector('tbody').textContent.includes('<img src=x>')") == "true"
         assert browser("eval", "getComputedStyle(document.documentElement).getPropertyValue('--header').trim().length > 0") == "true"
         browser("fill", "#filter", "South")
+        browser("press", "Enter")
         browser("wait", "--text", "1 of 3 rows")
         cells = json.loads(browser("eval", "Array.from(document.querySelectorAll('tbody tr:not([hidden]) td'), td => td.textContent)"))
         assert cells == ["South", "19"], cells
         browser("fill", "#filter", "unmatched")
         browser("wait", "--text", "0 of 3 rows")
-        browser("fill", "#filter", "")
+        browser("find", "role", "button", "click", "--name", "Clear filter", "--exact")
         browser("wait", "--text", "3 of 3 rows")
         resources = json.loads(browser("eval", "performance.getEntriesByType('resource').map(r => new URL(r.name).pathname)"))
         assert sum(path.endswith("/instances") for path in resources) == 1, "Filtering fetched the result again"
@@ -163,6 +164,7 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
         browser("tab", "new", "--label", "first", links[0])
         browser("wait", "--text", "3 of 3 rows")
         browser("fill", "#filter", "South")
+        browser("press", "Enter")
         labels["first"] = observe("1 of 3 rows", "first", "Public readings", "South", ["South"], 1)
         return "/ui-gen Show another public table\r"
 
@@ -172,11 +174,13 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
         browser("tab", "new", "--label", "second", links[1])
         browser("wait", "--text", "2 of 2 rows")
         browser("fill", "#filter", "Lima")
+        browser("press", "Enter")
         labels["second"] = observe("1 of 2 rows", "second", "Public temperatures", "Lima", ["Lima"], 1)
         browser("tab", "new", "--label", "copy", links[0])
         labels["copy"] = observe("3 of 3 rows", "copy", "Public readings", "", ["North", "South", "West <img src=x>"], 0)
         assert len(set(labels.values())) == 3
         browser("fill", "#filter", "North")
+        browser("press", "Enter")
         observe("1 of 3 rows", "copy", "Public readings", "North", ["North"], 1)
         return "/ui-gen Show the invalid fixture table\r"
 
@@ -235,7 +239,7 @@ def run_result_reconnect(root, standalone, pi, executable, browser_tmp):
 
     def edit_filter(browser, value):
         browser("eval", f"(() => {{ const input = document.querySelector('#filter'); input.value = {json.dumps(value)}; "
-                        "input.dispatchEvent(new Event('input', { bubbles: true })); })()")
+                        "input.dispatchEvent(new Event('input', { bubbles: true })); input.form.requestSubmit(); })()")
 
     def check(root, env, link):
         browser = stack.enter_context(result_browser(root, env, executable, browser_tmp, init_script=fixture))
@@ -292,6 +296,7 @@ def run_result_actions(root, standalone, pi, executable, browser_tmp):
         click("Sort by Count")
         assert browser("get", "text", "tbody tr:last-child td:first-child") == "South"
         browser("fill", "#filter", "South")
+        browser("press", "Enter")
         browser("wait", "#explain:enabled")
         assert browser("get", "text", "#explain-question") == "What do the visible rows show?"
         assert browser("get", "text", "#action-scope").endswith("1 visible row")
@@ -300,6 +305,7 @@ def run_result_actions(root, standalone, pi, executable, browser_tmp):
         browser("tab", "new", "--label", "copy", link)
         browser("wait", "--text", "3 of 3 rows")
         browser("fill", "#filter", "North")
+        browser("press", "Enter")
         browser("wait", "#explain:enabled")
         click("Explain visible rows")
         browser("wait", "--text", "Pi is busy.")
@@ -325,6 +331,7 @@ def run_result_actions(root, standalone, pi, executable, browser_tmp):
         click("Explain visible rows")
         assert wait_for_request(5)["rows"] == [["North", "12"]]
         browser("fill", "#filter", "South")
+        browser("press", "Enter")
         browser("wait", "#explain:enabled")
         browser("reload")
         browser("wait", "--text", "3 of 3 rows")
@@ -368,6 +375,100 @@ def run_result_question(root, standalone, pi, executable, browser_tmp):
 
     with ExitStack() as stack:
         FIXTURE.run_public_question(root, standalone, pi, browser_check=check)
+
+def run_result_followup(root, standalone, pi, executable, browser_tmp):
+    env, command = FIXTURE.prepare(root, standalone, pi, "page-followup")
+    question = "What is in this selection?"
+    comparison = "/ui-compare R1.1 R2.1 Compare the readings"
+    override = "/ui-ask R2.1 Explain this table"
+    ordinary = "What is 2 + 2?"
+    north = ("R1.1", 1, [["North", "12"]])
+    south = ("R1.1", 1, [["South", "19"]])
+    lima = ("R2.1", 1, [["Lima", "24"]])
+    trace = lambda: FIXTURE.trace(root)
+
+    def wait_version(version):
+        browser("wait", f"#status[data-selection-version='{version}']")
+
+    def first(data):
+        link, = set(FIXTURE.LINK.findall(data))
+        browser("tab", "new", "--label", "first", link.decode())
+        wait_version(0)
+        before = trace()
+        browser("fill", "#filter", "South")
+        browser("wait", "--text", "1 of 3 rows")
+        wait_version(0)
+        assert trace() == before, "Typing changed Pi before confirming the filter"
+        browser("press", "Enter")
+        wait_version(1)
+        until(lambda: any(e["kind"] == "selection" for e in trace()), "first committed selection")
+        return "/ui-gen Show another public table\r"
+
+    def second(data):
+        links = list(dict.fromkeys(FIXTURE.LINK.findall(data)))
+        assert len(links) == 2
+        browser("tab", "new", "--label", "second", links[1].decode())
+        wait_version(0)
+        browser("tab", "new", "--label", "copy", links[0].decode())
+        wait_version(0)
+        browser("reload")
+        wait_version(0)
+        browser("tab", "first")
+        wait_version(1)
+        assert [e["label"] for e in trace() if e["kind"] == "selection"] == ["R1.1"]
+        return "fixture-draft\r"
+
+    def change_while_drafting(_data):
+        browser("tab", "second")
+        browser("fill", "#filter", "Lima")
+        browser("find", "role", "button", "click", "--name", "Apply filter", "--exact")
+        wait_version(1)
+        return ""
+
+    def draft_warning(data):
+        assert question.encode() in data
+        assert len([e for e in trace() if e["kind"] == "request"]) == 4
+        return "\r"
+
+    def pinned(_data):
+        browser("tab", "first")
+        browser("fill", "#filter", "North")
+        browser("press", "Enter")
+        wait_version(2)
+        until(lambda: len([e for e in trace() if e["kind"] == "selection"]) == 3, "new pinned selection")
+        return override + "\r"
+
+    def clear_filter(_data):
+        browser("tab", "first")
+        browser("find", "role", "button", "click", "--name", "Clear filter", "--exact")
+        wait_version(3)
+        return ""
+
+    steps = [
+        ("Open local result R1", first), ("Open local result R2", second), ("FIXTURE_DRAFT", change_while_drafting),
+        ("changed while drafting", draft_warning), ("Confirm the intended tab.", "\x15" + comparison + "\r"),
+        ("FIXTURE_READY_3", "How does this selection differ from the other group?\r"),
+        ("Which two result tabs should Pi compare?", "\x15/ui-target R1.1\r"),
+        ("Result target R1.1 (pinned)", pinned),
+        ("FIXTURE_READY_4", question + "\r"), ("FIXTURE_READY_5", clear_filter),
+        ("Result target R1.1 (pinned) · all rows", question + "\r"),
+        ("FIXTURE_READY_6", ordinary + "\r"), ("FIXTURE_READY_7", "/fixture-revoke\r"),
+        ("FIXTURE_REVOKED", question + "\r"), ("Choose an available result tab.", "\x15/fixture-exit\r"),
+    ]
+    with result_browser(root, env, executable, browser_tmp) as browser:
+        try:
+            FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show the public readings"],
+                             root, env, steps, 140, timeout=45)
+        except BaseException as error:
+            try:
+                (root / "snapshot.txt").write_text(browser("snapshot"))
+            except Exception as snapshot_error:
+                error.add_note(f"Snapshot failed: {snapshot_error}")
+            raise
+    FIXTURE.assert_followup_requests(root, [(comparison, [south, lima]), (override, [lima]), (question, [north]),
+        (question, [("R1.1", 3, [["North", "12"], ["South", "19"], ["West <img src=x>", "15"]])]), (ordinary, [])], initial_count=4)
+    assert [e["rows"] for e in trace() if e["kind"] == "selection"] == [[1], [1], [0], None]
+    print(f"result-followup: PASS ({root})", flush=True)
 
 
 def run(root, harness, standalone, pi, case, screenshots, executable, browser_tmp):
@@ -603,7 +704,7 @@ def main():
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
     cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect",
-             "result-actions", "result-question"]
+             "result-actions", "result-question", "result-followup"]
     parser.add_argument("--case", choices=cases, action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
@@ -634,6 +735,8 @@ def main():
                         run_result_actions(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     elif case == "result-question":
                         run_result_question(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case == "result-followup":
+                        run_result_followup(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     else:
                         run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable, browser_tmp)
 

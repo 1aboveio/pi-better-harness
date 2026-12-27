@@ -4,7 +4,9 @@ import { request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { WebSocket } from "ws";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { requestsResultPage } from "../src/command.ts";
+import { installResultFollowup } from "../src/result-followup.ts";
 import { installResultLinks } from "../src/result-link.ts";
 import type { ResultRequest } from "../src/result-action.ts";
 import { RESULT_TTL_MS, ResultServer, type ResultTarget } from "../src/result-server.ts";
@@ -298,6 +300,75 @@ test("one delivery checks one authority with 1 or 16 unrelated sessions", async 
     assert.deepEqual((await open(link)).table, JSON.parse(body));
     assert.deepEqual(counts, [1, 0], `${size} unrelated sessions`);
   }
+});
+
+test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", { timeout: 5000 }, async t => {
+  function session() {
+    const counts = { callbacks: 0, status: 0, draftReads: 0, authority: 0, historyScans: 0, tools: 0 };
+    const handlers = new Map<string, Function>();
+    const pi = {
+      on(name: string, handler: Function) { handlers.set(name, handler); },
+      registerCommand() {},
+      getAllTools() { counts.tools++; throw new Error("unexpected tool lookup"); },
+    };
+    const emit = (name: string, event = {}, context = ctx) => handlers.get(name)!(event, context);
+    const ctx = { mode: "tui", hasUI: true, isIdle: () => true,
+      ui: { setStatus() { counts.status++; }, getEditorText() { counts.draftReads++; return ""; } },
+      sessionManager: { getBranch() { counts.historyScans++; throw new Error("unexpected history scan"); } },
+    };
+    let allowed = true;
+    const followup = installResultFollowup(pi as unknown as ExtensionAPI, () => server);
+    const server = new ResultServer(undefined, {
+      onSelection(selection) { counts.callbacks++; followup.selected(selection); },
+      onDisconnect: followup.disconnected,
+      onTab(label, open) { if (!open) followup.disconnected(label); },
+    });
+    t.after(() => server.close());
+    emit("session_start");
+    return { counts, emit, server, allow: (value: boolean) => { allowed = value; }, available: () => { counts.authority++; return allowed; } };
+  }
+
+  const own = session();
+  const link = await publish(own.server, body, own.available);
+  const { instance } = await open(link);
+  const tab = connect(t, link, instance);
+  const [ready] = await tab.ready;
+  let target = JSON.parse(ready.toString()) as ResultTarget;
+  const others: ReturnType<typeof session>[] = [];
+  for (let size = 1; size <= 16; size++) {
+    const other = session();
+    const otherLink = await publish(other.server, body, other.available);
+    const { instance: otherInstance } = await open(otherLink);
+    await connect(t, otherLink, otherInstance).ready;
+    others.push(other);
+    if (size !== 1 && size !== 16) continue;
+    const before = { ...own.counts };
+    const unrelated = others.map(session => ({ ...session.counts }));
+    const changed = await tabRequest(link, instance, "POST", change(target, size === 1 ? [] : null));
+    assert.equal(changed.status, 200);
+    const stale = target;
+    target = JSON.parse(changed.body);
+    const increments = Object.fromEntries(Object.entries(own.counts).map(([key, value]) => [key, value - before[key as keyof typeof before]]));
+    assert.deepEqual(increments, { callbacks: 1, status: 1, draftReads: 1, authority: 2, historyScans: 0, tools: 0 });
+    assert.deepEqual(others.map(session => session.counts), unrelated);
+    t.diagnostic(`${size} unrelated sessions: ${JSON.stringify(increments)} in the owner, all increments zero elsewhere`);
+    assert.equal(await tabRequest(link, instance, "POST", change(stale, [0])).then(reply => reply.status), 409);
+    assert.equal(own.counts.callbacks, before.callbacks + 1);
+  }
+
+  const prompt = "What is in this selection?";
+  assert.equal(own.emit("input", { text: prompt, source: "interactive" }), undefined);
+  own.emit("before_agent_start", { prompt });
+  const messages = [{ role: "user", content: prompt, timestamp: 1 }];
+  const first = own.emit("context", { messages });
+  assert.match(first.messages[0].content[1].text, /"sample":\[\["North","12"\]\]/);
+  assert.equal((await tabRequest(link, instance, "POST", change(target, []))).status, 200);
+  assert.deepEqual(own.emit("context", { messages }), first, "a later commit replaced the submitted selection");
+  assert.equal(own.emit("context", { messages: [...messages, { ...messages[0], timestamp: 2 }] }), undefined);
+  own.allow(false);
+  assert.match(own.emit("context", { messages }).messages[0].content[1].text, /no longer available/);
+  assert.equal(own.server.targetForLabel(instance.label), undefined);
+  assert.equal(messages[0].content, prompt, "provider context mutated the saved user message");
 });
 
 test("tabs use distinct credentials, versions, and unicast events at 1 and 16 unrelated tabs", { timeout: 5000 }, async t => {

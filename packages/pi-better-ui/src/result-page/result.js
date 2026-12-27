@@ -4,6 +4,8 @@ const heading = document.querySelector("h1");
 const label = document.querySelector("#instance-label");
 const controls = document.querySelector("#controls");
 const filter = document.querySelector("#filter");
+const apply = document.querySelector("#apply");
+const clear = document.querySelector("#clear");
 const status = document.querySelector("#status");
 const results = document.querySelector("#results");
 const head = document.querySelector("thead");
@@ -27,6 +29,8 @@ function unavailable() {
   label.hidden = controls.hidden = results.hidden = true;
   label.textContent = filter.value = "";
   filter.oninput = null;
+  controls.onsubmit = null;
+  clear.onclick = null;
   delete status.dataset.selectionVersion;
   head.replaceChildren();
   body.replaceChildren();
@@ -42,6 +46,8 @@ function renderInteractive(jsx, table, available) {
   };
   filter.disabled = false;
   filter.oninput = () => { if (available()) render?.(); };
+  controls.onsubmit = event => event.preventDefault();
+  clear.onclick = () => { filter.value = ""; if (available()) render?.(); };
   interactiveStatus.hidden = false;
   showFallback();
   if (jsx.failure) {
@@ -174,6 +180,7 @@ async function openResult() {
   label.hidden = false;
   const render = jsx ? undefined : renderTable(table, actions);
 
+  let preview = null;
   async function send() {
     const epoch = connectionVersion;
     if (!epoch || sendingEpoch === epoch || queued === undefined || lifetime.signal.aborted) return;
@@ -188,6 +195,7 @@ async function openResult() {
         body: JSON.stringify({ viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion: epoch, rows }),
       });
       if (!current()) return;
+      if (response.status === 409) return;
       if (!response.ok) return unavailable();
       if (response.status !== 204) {
         const { selectionVersion } = await response.json();
@@ -206,8 +214,19 @@ async function openResult() {
 
   if (render) filter.oninput = () => {
     if (performance.now() >= deadline) return unavailable();
-    queued = render();
+    preview = render();
+  };
+  const commit = () => {
+    if (performance.now() >= deadline) return unavailable();
+    if (!connectionVersion) return;
+    queued = preview;
     void send();
+  };
+  controls.onsubmit = event => { event.preventDefault(); commit(); };
+  clear.onclick = () => {
+    filter.value = "";
+    preview = render();
+    commit();
   };
 
   let retries = 0;
@@ -227,10 +246,10 @@ async function openResult() {
         version = event.selectionVersion;
         retries = 0;
         if (render) {
-          filter.disabled = false;
+          filter.disabled = apply.disabled = clear.disabled = false;
           controls.hidden = false;
           actions.connected(event.question);
-          render();
+          preview = render();
           updateActions();
           void send();
         } else if (!interactiveStarted) {
@@ -245,14 +264,17 @@ async function openResult() {
       } else if (event.connectionVersion !== connectionVersion) return unavailable();
       else if (event.kind === "action") return actions.receive(event);
       else if (event.kind !== "selection") return unavailable();
+      else if (event.selectionVersion <= Number(status.dataset.selectionVersion)) return;
+      version = Math.max(version, event.selectionVersion);
       status.dataset.selectionVersion = String(event.selectionVersion);
     };
     ws.onclose = ({ code }) => {
       if (lifetime.signal.aborted || socket !== ws) return;
       clearTimeout(connectTimer);
       connectionVersion = 0;
+      queued = undefined;
       actions.disconnected();
-      if (render) filter.disabled = true;
+      if (render) filter.disabled = apply.disabled = clear.disabled = true;
       if (code === 4001 || retries === 3) return unavailable();
       retryTimer = setTimeout(connect, 200 * 2 ** retries++);
     };

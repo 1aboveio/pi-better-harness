@@ -87,6 +87,7 @@ type Options = {
   leaseMs?: number;
   actionTimeoutMs?: number;
   onTab?: (label: string, open: boolean) => void;
+  onDisconnect?: (label: string) => void;
   onSelection?: (selection: ResultSelection) => void;
   canExplain?: () => boolean;
   onExplain?: (request: ResultRequest) => boolean;
@@ -117,6 +118,7 @@ function rowsValid(rows: unknown, rowCount: number): rows is number[] | null {
 export class ResultServer {
   #publications = new Map<string, Publication>();
   #runtimeAssets = new Map<string, Promise<Buffer | undefined>>();
+  #labels = new Map<string, { resultId: string; instanceId: string }>();
   #listener?: Listener;
   #closed = false;
   #publishing = 0;
@@ -165,6 +167,38 @@ export class ResultServer {
     return this.#selection(resultId, instanceId, tab);
   }
 
+  targetForLabel(label: string): ResultSelection | undefined {
+    const identity = this.#labels.get(label);
+    if (!identity) return;
+    const { resultId, instanceId } = identity;
+    const result = this.#publications.get(resultId);
+    const tab = result?.tabs.get(instanceId);
+    if (!result || !tab || !this.#available(resultId, result) || result.tabs.get(instanceId) !== tab ||
+        tab.socket?.readyState !== WebSocket.OPEN) return;
+    return this.#selection(resultId, instanceId, tab);
+  }
+
+  publicSummary(target: ResultTarget) {
+    const selection = this.currentTarget(target);
+    if (!selection) return;
+    const { title, columns, rows } = this.#publications.get(target.resultId)!.table;
+    const positions = selection.rows;
+    const count = positions?.length ?? rows.length;
+    return {
+      tab: selection.label, title, selectedRows: count, totalRows: rows.length, columns,
+      sample: Array.from({ length: Math.min(3, count) }, (_, i) => rows[positions?.[i] ?? i].map(cell => cell.slice(0, 120))),
+    };
+  }
+
+  selectionAuthorized(target: ResultTarget): boolean {
+    const result = this.#publications.get(target.resultId);
+    const tab = result?.tabs.get(target.instanceId);
+    // A later selection cannot retarget a submitted question. Closing the tab or changing the
+    // connection, view or publication authority withdraws its captured context from later calls.
+    return !!result && !!tab && this.#available(target.resultId, result) && result.tabs.get(target.instanceId) === tab &&
+      tab.socket?.readyState === WebSocket.OPEN && tab.viewVersion === target.viewVersion && tab.connectionVersion === target.connectionVersion;
+  }
+
   revoke(resultId: string) {
     const result = this.#publications.get(resultId);
     if (!result) return;
@@ -194,6 +228,7 @@ export class ResultServer {
     const tab = result.tabs.get(instanceId);
     if (!tab) return;
     result.tabs.delete(instanceId);
+    this.#labels.delete(tab.label);
     --this.#tabCount;
     clearTimeout(tab.lease?.timer);
     const socket = tab.socket;
@@ -346,6 +381,7 @@ export class ResultServer {
       viewVersion: 1, selectionVersion: 0, connectionVersion: 0, rows: null, lastRequest: 0,
     };
     result.tabs.set(id, tab);
+    this.#labels.set(tab.label, { resultId, instanceId: id });
     ++this.#tabCount;
     this.#lease(result, id, tab);
     const instance = JSON.stringify({ ...this.#selection(resultId, id, tab).target, label: tab.label, token });
@@ -367,7 +403,10 @@ export class ResultServer {
       if (result.tabs.get(instanceId) !== tab || tab.socket !== socket) return;
       tab.socket = undefined;
       if (code === TAB_RELEASED) this.#release(result, instanceId);
-      else this.#lease(result, instanceId, tab);
+      else {
+        this.#lease(result, instanceId, tab);
+        try { this.options.onDisconnect?.(tab.label); } catch { /* A UI observer cannot interrupt lifecycle cleanup. */ }
+      }
     });
     const question = result.question;
     this.#send(tab, { kind: "ready", ...this.#selection(resultId, instanceId, tab).target,
