@@ -68,15 +68,28 @@ function fixture() {
 }
 
 test("actual slash alias preserves arguments and leaves Pi to expand the skill", () => {
-  let input!: (event: unknown) => unknown;
-  registerUiGen({ on: (_name: string, handler: typeof input) => { input = handler; } } as ExtensionAPI);
-  const invoke = (text: string, source = "interactive") => input({ text, source, images: [{ type: "image" }] });
+  const hooks = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  registerUiGen({ on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => hooks.set(name, handler) } as unknown as ExtensionAPI);
+  const ctx = { mode: "tui", hasUI: true, cwd: "/fixture", sessionManager: { getSessionId: () => "one" } };
+  const invoke = (text: string, source = "interactive", streamingBehavior?: string) => hooks.get("input")!({ text, source, streamingBehavior, images: [{ type: "image" }] }, ctx);
+  const start = (owner = ctx) => hooks.get("before_agent_start")!({ systemPrompt: "System" }, owner);
   assert.deepEqual(invoke("/ui-gen\t\"page query\""), { action: "transform", text: '/skill:ui-gen "page query"' });
+  assert.match((start() as { systemPrompt: string }).systemPrompt, /explicitly invoked the installed ui-gen skill/);
+  assert.equal(start(), undefined);
   assert.deepEqual(invoke("/ui-gen"), { action: "transform", text: "/skill:ui-gen" });
-  for (const text of ["/ui-gen-more", "/skill:ui-gen query", "Example:\n/ui-gen", '<skill name="ui-gen">foo</skill>']) {
+  assert.equal(invoke("/skill:ui-gen query"), undefined);
+  assert.match((start() as { systemPrompt: string }).systemPrompt, /explicitly invoked the installed ui-gen skill/);
+  for (const text of ["/ui-gen-more", "/skill:ui-gen-more", "Example:\n/ui-gen", '<skill name="ui-gen">foo</skill>']) {
     assert.equal(invoke(text), undefined);
+    assert.equal(start(), undefined);
   }
   assert.equal(invoke("/ui-gen", "extension"), undefined);
+  assert.equal(start(), undefined);
+  invoke("/ui-gen queued", "interactive", "steer");
+  assert.equal(start(), undefined);
+  invoke("/ui-gen query");
+  assert.equal(start({ ...ctx, cwd: "/foreign" }), undefined);
+  assert.equal(start(), undefined);
 });
 
 test("page admission requires the typed signal regardless of quoted or pasted user text", async () => {
