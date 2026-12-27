@@ -216,7 +216,7 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
     steps = [("Open local result R1", first), ("Open local result R2", second),
              ("Invalid fixture table answered.", failed), ("FIXTURE_SCOPED_REVOKED", revoked), ("FIXTURE_NEW_SESSION", new_session)]
     with result_browser(root, env, executable, browser_tmp) as browser:
-        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show the public readings"],
+        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "Please display these public readings in an interactive table."],
                                   root, env, steps, 140, timeout=60)
     assert len(set(FIXTURE.LINK.findall(output))) == 2, "Failed publication emitted a link"
     trace = FIXTURE.trace(root)

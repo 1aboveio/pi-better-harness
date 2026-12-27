@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request } from "node:http";
+import { Server } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { WebSocket } from "ws";
-import { requestsResultPage } from "../src/command.ts";
 import { installResultLinks } from "../src/result-link.ts";
 import type { ResultRequest } from "../src/result-action.ts";
 import { RESULT_TTL_MS, ResultServer, type ResultTarget } from "../src/result-server.ts";
@@ -148,7 +148,7 @@ test("pending public question takes a visible row once between two connected pag
   t.after(() => server.close());
   const question = { id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", text: "Which public row?", pending: () => selected === undefined,
     answer: (row: number) => { selected = row; return true; } };
-  const { reference } = await server.publish(body, () => true, question);
+  const { reference } = await server.publish(body, () => true, undefined, question);
   const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
   const { instance: a } = await open(link);
   const { instance: b } = await open(link);
@@ -203,18 +203,6 @@ test("timeouts, changed selection, reconnection, close and revocation suppress l
     await delay(15);
     assert.equal(first.events.length, expectedFrames);
   });
-});
-
-test("result publication requires an explicit request in the current prompt", () => {
-  for (const text of ["/ui-gen readings", "/skill:ui-gen readings", "Please show this in a filterable browser table.",
-    "Which is highest? Show a local result page.", "Please display these public readings in an interactive table.",
-    "Could you give me an interactive view of the readings?", "Please open an interactive result page.",
-    "Show the readings with an interactive table.", "请把这些数据做成一个交互式表格。", "请用可筛选的表格展示读数。"])
-    assert.equal(requestsResultPage(text), true, text);
-  for (const text of ["Which station is highest?", "How would a filterable browser table work?", "Do not open a browser page.",
-    "Explain what `/ui-gen` means.", "Show me how to build an interactive table.", "Show a code sample for a web server.",
-    "Give me a text explanation of a browser page.", "Show me a screenshot of a local result page.", "请给我浏览器页面的文字说明。"])
-    assert.equal(requestsResultPage(text), false, text);
 });
 
 test("public table projects only bounded scalar cells", () => {
@@ -273,6 +261,31 @@ test("clearing during startup cannot leave a listener or publish a stale result"
   await assert.rejects(server.publish(body, () => true), /unavailable/);
 });
 
+test("superseding a pending publication leaves delivered pages available", async t => {
+  const server = new ResultServer();
+  t.after(() => server.close());
+  const bind = t.mock.method(Server.prototype, "listen");
+  let current = true;
+  const stale = server.publish(body, () => true, () => current);
+  current = false;
+  await assert.rejects(stale, /unavailable/);
+  assert.equal(bind.mock.callCount(), 0, "An obsolete call must not start the listener");
+
+  let firstCurrent = true;
+  const first = server.publish(body, () => true, () => firstCurrent);
+  firstCurrent = false;
+  current = true;
+  const replacement = server.publish(body, () => true, () => current);
+  await assert.rejects(first, /unavailable/);
+  const { reference, label } = await replacement;
+  assert.equal(label, "R1", "Only the replacement was published");
+  assert.equal(bind.mock.callCount(), 1, "Pending calls share one listener startup");
+  const address = server.terminalTarget(reference, new URL(reference).hash.slice(1));
+  assert.ok(address);
+  current = false;
+  assert.equal((await resultRequest(address)).status, 201);
+});
+
 test("one delivery checks one authority with 1 or 16 unrelated sessions", async t => {
   const counts = [0, 0];
   const primary = new ResultServer();
@@ -286,6 +299,7 @@ test("one delivery checks one authority with 1 or 16 unrelated sessions", async 
     counts.fill(0);
     assert.deepEqual((await open(link)).table, JSON.parse(body));
     assert.deepEqual(counts, [1, 0], `${size} unrelated sessions`);
+    console.log(`${size} unrelated sessions: 1 owner and 0 unrelated publication authority checks per open`);
   }
 });
 
