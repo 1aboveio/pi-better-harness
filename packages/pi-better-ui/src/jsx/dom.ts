@@ -130,6 +130,7 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
         packet.capture = "begin";
       } else if (terminal) {
         release();
+        // The guest resolves a queued up after any earlier pointer-down commit.
         packet.capture = name === "pointerup" ? "end" : "cancel";
       }
       if (!enqueue(packet)) return;

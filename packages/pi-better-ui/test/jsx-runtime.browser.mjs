@@ -162,25 +162,47 @@ try {
   await native(115, 110);
   await text("graph", "Graph state", "true/false/idle/40,40/35,30,2");
 
-  step = "captured target or cancellation handler removed during the gesture";
+  step = "captured pointer release before and after the pointer-down render";
   const captureCase = await compile(`import {useState} from "react"; export default function A({data}) {
-    const [drag,set]=useState(false); const [cancels,cancelled]=useState(0);
-    return <section><svg width={100} height={80}>{(!drag || data) && <rect aria-label="Target" width={100} height={80}
-      onPointerDown={()=>set(true)} onPointerUp={()=>set(false)}
-      onPointerCancel={drag && data ? undefined : () => {set(false); cancelled(n => n+1);}}/>}</svg>
-      <output aria-label="Capture state">{(drag ? "dragging" : "idle") + "/" + cancels}</output></section>;
+    const [drag,set]=useState(false); const [cancels,cancelled]=useState(0); const [ends,ended]=useState(0);
+    return <section><svg width={100} height={80}>{(!drag || data !== "target") && <rect aria-label="Target" width={100} height={80}
+      onPointerDown={()=>set(true)} onPointerUp={drag && data === "up" ? undefined : () => {set(false); ended(n => n+1);}}
+      onPointerCancel={drag && data === "cancel" ? undefined : () => {set(false); cancelled(n => n+1);}}/>}</svg>
+      <output aria-label="Capture state">{(drag ? "dragging" : "idle") + "/" + cancels + "/" + ends}</output></section>;
   }`);
-  for (const [name, preserveNode] of [["capture-removed", false], ["cancel-unregistered", true]]) {
-    await mount(name, preserveNode, captureCase);
-    await state(name, "ready");
-    await page.locator(`#${name}`).getByLabel("Target").hover();
-    await page.mouse.down();
-    await text(name, "Capture state", "dragging/0");
-    assert.equal(await page.locator(`#${name} rect`).count(), Number(preserveNode));
-    await page.mouse.up();
-    await text(name, "Capture state", "idle/1");
-    await page.evaluate(id => { mounts[id].handle.dispose(); document.getElementById(id).remove(); }, name);
+  measurements.captures = [];
+  for (const timing of ["after", "before"]) {
+    for (const change of ["target", "cancel", "up", "none"]) {
+      const name = `capture-${timing}-${change}`;
+      await mount(name, change, captureCase);
+      await state(name, "ready");
+      const surface = page.locator(`#${name}`);
+      const summary = surface.getByLabel("Capture state");
+      await surface.getByLabel("Target").hover();
+      const heldBefore = await page.evaluate(() => workerAudit.held);
+      if (timing === "before") await page.evaluate(() => { window.holdTurn = true; });
+      await page.mouse.down();
+      if (timing === "before") {
+        assert.equal(await page.evaluate(() => workerAudit.held), heldBefore + 1);
+        assert.equal(await surface.locator("rect").count(), 1);
+        assert.equal(await summary.textContent(), "idle/0/0");
+        await page.mouse.up();
+        assert.equal(await page.evaluate(id => mounts[id].samples.length, name), 1);
+        await page.evaluate(() => { window.releaseTurn(); window.releaseTurn = null; });
+      } else {
+        await text(name, "Capture state", "dragging/0/0");
+        assert.equal(await surface.locator("rect").count(), change === "target" ? 0 : 1);
+        await page.mouse.up();
+      }
+      await page.waitForFunction(id => mounts[id].samples.length >= 3, name);
+      await state(name, "ready");
+      const observed = await summary.textContent();
+      const expected = change === "none" ? "idle/0/1" : "idle/1/0";
+      measurements.captures.push({ timing, change, expected, observed });
+      await page.evaluate(id => { mounts[id].handle.dispose(); document.getElementById(id).remove(); }, name);
+    }
   }
+  assert.deepEqual(measurements.captures.filter(({ expected, observed }) => expected !== observed), []);
 
   step = "a second pointer cancels the old gesture before beginning the new one";
   await mount("two-pointers", null, await compile(`import {useState} from "react"; export default function A() {
