@@ -56,6 +56,56 @@ def stop(proc):
             proc.wait(timeout=3)
 
 
+def run_result_page(root, standalone, pi, executable, entry, harness=None):
+    browser_env = None
+
+    def browser(*args):
+        result = subprocess.run(["agent-browser", "--config", str(root / "browser.json"), *args], cwd=root,
+                                env=browser_env, capture_output=True, text=True, timeout=20)
+        if result.returncode:
+            error = FIXTURE.LINK.sub(b"[local result link]", (result.stderr or result.stdout).encode()).decode()
+            raise AssertionError(f"Result browser {args[0]} failed: {error}")
+        return result.stdout.strip()
+
+    def check(root, env, link):
+        nonlocal browser_env
+        (root / "browser.json").write_text("{}")
+        browser_env = dict(env, AGENT_BROWSER_SOCKET_DIR="browser-socket",
+                           AGENT_BROWSER_EXECUTABLE_PATH=executable or os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH", ""))
+        requests_before = FIXTURE.trace(root)
+        browser("open", link)
+        browser("wait", "--text", "3 of 3 rows")
+        browser("set", "viewport", "390", "844")
+        assert browser("get", "text", "h1") == "Public readings"
+        assert browser("eval", "document.documentElement.scrollWidth === innerWidth") == "true"
+        assert browser("eval", "document.querySelector('tbody img') === null && document.querySelector('tbody').textContent.includes('<img src=x>')") == "true"
+        assert browser("eval", "getComputedStyle(document.documentElement).getPropertyValue('--header').trim().length > 0") == "true"
+        browser("fill", "#filter", "South")
+        browser("wait", "--text", "1 of 3 rows")
+        cells = json.loads(browser("eval", "Array.from(document.querySelectorAll('tbody tr:not([hidden]) td'), td => td.textContent)"))
+        assert cells == ["South", "19"], cells
+        browser("fill", "#filter", "unmatched")
+        browser("wait", "--text", "0 of 3 rows")
+        browser("fill", "#filter", "")
+        browser("wait", "--text", "3 of 3 rows")
+        resources = json.loads(browser("eval", "performance.getEntriesByType('resource').map(r => new URL(r.name).pathname)"))
+        assert sum(path.startswith("/result/") for path in resources) == 1, "Filtering fetched the result again"
+        assert FIXTURE.trace(root) == requests_before, "The browser caused extra Pi work"
+        browser("screenshot", str(root.parent / f"{root.name}.png"))
+
+    try:
+        FIXTURE.run_page(entry, root, standalone, pi, browser_check=check, harness=harness)
+    except BaseException as error:
+        if browser_env:
+            try:
+                browser("close")
+            except Exception as cleanup:
+                error.add_note(f"Browser cleanup failed: {cleanup}")
+        raise
+    else:
+        browser("close")
+
+
 def run(root, harness, standalone, pi, case, screenshots, executable):
     env, cmd = FIXTURE.prepare(root, standalone, pi, "reuse" if case == "lost" else case)
     refresh = root / "refresh"
@@ -290,7 +340,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--case", choices=["reuse", "issues", "lost", "oversized"], action="append")
+    cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page"]
+    parser.add_argument("--case", choices=cases, action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
     args.evidence.mkdir(parents=True, exist_ok=True)
@@ -301,8 +352,14 @@ def main():
         standalone = pack(STANDALONE, base / "standalone")
         (harness.parent / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
         assert (harness / "lib/session-chat.bundle.mjs").is_file()
-        for case in args.case or ["reuse", "issues", "lost", "oversized"]:
-            run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable)
+        for case in args.case or cases:
+            if case == "standalone-page":
+                for entry in ["page-slash", "page-skill", "page-natural"]:
+                    run_result_page(evidence / f"standalone-{entry}", standalone, args.pi, args.browser_executable, entry)
+            elif case == "harness-page":
+                run_result_page(evidence / case, standalone, args.pi, args.browser_executable, "page-natural", harness=harness)
+            else:
+                run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable)
 
 
 if __name__ == "__main__":

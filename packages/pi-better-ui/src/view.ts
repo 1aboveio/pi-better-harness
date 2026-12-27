@@ -12,16 +12,47 @@ const token = Type.String({ minLength: 1, maxLength: MAX_TOKEN });
 const key = Type.Union([token, Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER })]);
 export const bindSchema = Type.Object({ name: token }, strict);
 export const bindResultSchema = Type.Object({ ref: token }, strict);
+const publicCell = Type.Union([Type.String({ maxLength: MAX_CELL }), Type.Number(), Type.Boolean(), Type.Null()]);
 export const renderSchema = Type.Object({
-  ref: token,
+  ref: Type.Optional(token),
   title: token,
-  path: Type.Array(token, { maxItems: 16 }),
+  path: Type.Optional(Type.Array(token, { maxItems: 16 })),
   key: Type.Optional(token),
-  columns: Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 }),
+  columns: Type.Optional(Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 })),
   details: Type.Optional(Type.Array(token, { maxItems: 12 })),
   fields: Type.Optional(token),
   includeKeys: Type.Optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
+  publicTable: Type.Optional(Type.Object({
+    columns: Type.Array(token, { minItems: 1, maxItems: 12 }),
+    rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
+  }, { ...strict, description: "Optional browser page for public content only. Use with title and no other parameters. For native selection use ref, path and columns instead." })),
 }, strict);
+
+export type ResultTable = { title: string; columns: string[]; rows: string[][] };
+
+export function publicTable(input: unknown): string {
+  if (!record(input) || !properties(input, ["title", "publicTable"]) || !safeToken(input.title) ||
+      !record(input.publicTable) || !properties(input.publicTable, ["columns", "rows"])) {
+    throw new Error("Supply only a title and a public table.");
+  }
+  const { columns, rows } = input.publicTable;
+  if (!list(columns, 12, safeToken) || !columns.length || !Array.isArray(rows) || rows.length > MAX_ROWS) {
+    throw new Error("Use 1–12 column labels and at most 2,000 rows.");
+  }
+  const cells: string[][] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== columns.length) throw new Error("Each row must match the table columns.");
+    cells.push(row.map((value: unknown) => {
+      if (value === null) return "";
+      if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) return String(value);
+      if (typeof value === "string" && value.length <= MAX_CELL) return plain(value);
+      throw new Error("Use only short text, finite numbers, booleans or null in cells.");
+    }));
+  }
+  const body = JSON.stringify({ title: input.title, columns, rows: cells } satisfies ResultTable);
+  if (Buffer.byteLength(body) > 512 * 1024) throw new Error("The public table exceeds 512 KiB.");
+  return body;
+}
 
 export type RowKey = string | number;
 export type Row = { key?: RowKey; cells: string[]; details: string[]; fields: string[] };

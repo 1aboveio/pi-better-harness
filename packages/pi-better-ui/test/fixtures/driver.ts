@@ -1,11 +1,13 @@
 import { appendFileSync, readFileSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
+import { Server } from "node:net";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { PiUiHandle } from "../../src/interaction.ts";
 
 const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
+const resultPage = scenario?.startsWith("page-");
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -19,6 +21,23 @@ export default function (pi: ExtensionAPI) {
   let boundRef: string | undefined;
   let previousRef: string | undefined;
   let viewHandle: PiUiHandle | undefined;
+  if (resultPage) {
+    const listen = Server.prototype.listen;
+    Server.prototype.listen = function (...args: unknown[]) {
+      if ((args[0] as { host?: string })?.host === "127.0.0.1") log("listen");
+      return Reflect.apply(listen, this, args);
+    };
+    pi.registerCommand("fixture-revoke", {
+      description: "Revoke fixture browser results",
+      async handler(_args, ctx) {
+        pi.events.emit("pi-ui/1:invalidate", undefined);
+        ctx.ui.notify("FIXTURE_REVOKED", "info");
+      },
+    });
+    pi.on("agent_settled", (_event, ctx) => {
+      if (turns > 1 || ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
+    });
+  }
   pi.events.on("pi-ui/1:register", value => {
     const { handle } = value as { handle: PiUiHandle };
     if (viewHandle === handle) return;
@@ -102,9 +121,11 @@ export default function (pi: ExtensionAPI) {
         markerTemp: path ? readFileSync(path, "utf8").includes(marker) : false });
     }
     if (event.toolName === "ui_render" || event.toolName === "ui_capabilities") log("render", { id: event.toolCallId, text, draft: ctx.ui.getEditorText(), closed: !viewHandle?.current() });
+    if (scenario === "page-abort" && event.toolName === "ui_render") ctx.abort();
   });
   pi.on("agent_end", (event, ctx) => {
     log("turn", { number: ++turns, requests, draft: ctx.ui.getEditorText() });
+    if (resultPage) return;
     const last = event.messages.at(-1);
     if (scenario?.startsWith("live") && last?.role === "assistant" && last.stopReason === "error") {
       log("provider-error", { message: (last.errorMessage ?? "Unknown provider error").replaceAll(process.env.OPENAI_API_KEY ?? "<unset>", "[redacted]").slice(0, 250) });
@@ -146,7 +167,7 @@ export default function (pi: ExtensionAPI) {
       const skill = prompt?.match(/^<skill name="ui-gen" [^>]+>\n[\s\S]+?\n<\/skill>\n\n([\s\S]+)$/);
       log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
-        skill: !!skill, question: skill?.[1] });
+        skill: !!skill, question: skill?.[1], ...(resultPage ? { resultCredential: /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/.test(encoded) } : {}) });
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
       const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
       const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];
@@ -154,7 +175,12 @@ export default function (pi: ExtensionAPI) {
       const ref = (reopeningPrevious ? previousRef : currentRef ??
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
-      if (scenario === "capabilities" && requests === 1) {
+      if (resultPage) {
+        const rows = [["North", 12], ["South", 19], ["West <img src=x>", 15]];
+        content = requests === 1 ? [call("ui_render", { title: "Public readings", publicTable: {
+          columns: ["Station", "Count"], rows: scenario === "page-invalid" ? [[12]] : rows,
+        } })] : [{ type: "text", text: requests === 2 ? "South is highest with 19. North has 12 and West has 15." : "Next question answered." }];
+      } else if (scenario === "capabilities" && requests === 1) {
         content = [call("codemode", { code: 'return await describeNamespace("mcp__catalog")' })];
       } else if (requests === 2 && (scenario === "capabilities" || scenario?.startsWith("catalog-"))) {
         const block = results.at(-1)?.content.at(-1);
@@ -202,7 +228,7 @@ export default function (pi: ExtensionAPI) {
           stream.push({ type: `${kind}_start`, contentIndex, partial: message } as any);
           stream.push({ type: `${kind}_end`, contentIndex, partial: message, toolCall: block, content: (block as any).text } as any);
         }
-        message.stopReason = content[0].type === "toolCall" ? "toolUse" : "stop";
+        message.stopReason = content[0].type === "toolCall" ? "toolUse" : scenario === "page-fail" ? "length" : "stop";
         stream.push({ type: "done", reason: message.stopReason, message });
         stream.end();
       });

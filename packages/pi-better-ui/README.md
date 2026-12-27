@@ -1,10 +1,24 @@
 # pi-better-ui
 
-Browse the tools an MCP service advertises or compare rows from a permitted read in Pi. Confirm a tool or a row and optional fields, then continue typing in the original editor.
+Compare public results in a filterable local browser page, browse the tools an MCP service advertises, or choose rows and fields from a permitted read in Pi.
 
 ## Install and try it
 
 Use Pi 1.0.0 or later. Install the package with `pi install npm:pi-better-ui`. To try the current checkout, run `pi install /absolute/path/to/packages/pi-better-ui`.
+
+### Optional local result page
+
+Try this in interactive Pi with `/ui-gen`, `/skill:ui-gen`, or by entering the same explicit request without a slash command:
+
+```text
+Show these public sample readings in a filterable browser table: North 12, South 19, West 15. Which is highest?
+```
+
+Pi gives the complete text answer and then shows **Open local result**. Click the link in a terminal that supports OSC 8 hyperlinks. You can keep using the terminal with the page open or closed. Filtering uses the table already delivered to that page. The optional page needs only `ui_render` on your Pi tool allowlist and works in standalone Pi or alongside Harness, with no MCP configuration required. Ordinary questions use the usual text flow.
+
+The link is private to whoever has it on this machine. It expires 15 minutes after publication or when its Pi session is cleared. Pi delivers the link in the terminal UI outside conversation history and keeps the result in memory. The browser receives public values only. Use the native flow for MCP data and selections.
+
+### Native browsing and selection
 
 Keep the existing business package, skill and MCP configuration. Enable Pi's built-in MCP and Codemode extensions for that source. If you use an explicit tool allowlist, include `codemode`, `ui_capabilities`, `ui_bind`, `ui_render` and the exact permitted MCP tools.
 

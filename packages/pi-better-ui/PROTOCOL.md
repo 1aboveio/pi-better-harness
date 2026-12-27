@@ -1,6 +1,8 @@
 # pi-ui/1 in-process contract
 
-This interface connects the waiting native Pi tool to an optional presenter running in the **same Pi instance**. The presenter owns browser and terminal authentication, routing, compatible subscriptions and transport. The independent package has no browser transport.
+This interface connects the waiting native Pi tool to an optional presenter running in the **same Pi instance**. The presenter owns browser and terminal authentication, routing, compatible subscriptions and transport for this interface.
+
+The package's optional read-only result page uses a separate `ui_render` input with `title` and `publicTable`. It stages a bounded public table from an explicitly requested interactive turn and publishes after the final text answer. It does not use the waiting handle or expose bound MCP content. The loopback service checks a bearer header on each data request. Pi keeps the rendered notice credential-free and adds the link fragment credential only on the terminal write. The fixed assets accept no business operations. Session cleanup and `pi-ui/1:invalidate` revoke the published links. Each publication expires independently after 15 minutes.
 
 ## Discovery and teardown
 

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Pi result</title>
+  <link rel="stylesheet" href="/result.css">
+  <script src="/result.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Local Pi result</h1>
+    <div id="controls" hidden>
+      <label for="filter">Filter results</label>
+      <input id="filter" type="search" autocomplete="off" spellcheck="false">
+    </div>
+    <p id="status" role="status">Loading result…</p>
+    <div id="results" hidden role="region" aria-label="Results" tabindex="0">
+      <table><thead></thead><tbody></tbody></table>
+    </div>
+  </main>
+</body>
+</html>

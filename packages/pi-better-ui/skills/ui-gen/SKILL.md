@@ -1,11 +1,17 @@
 ---
 name: ui-gen
-description: Open a searchable Pi view for MCP discovery (what a service offers, 有哪些类型的数据), browsing or comparing results, and choosing a tool, row or fields for the next question. Use for /ui-gen.
+description: Open a searchable Pi view for MCP discovery (what a service offers, 有哪些类型的数据), choose a tool, row or fields for the next question, or offer an optional local result page for public data. Use for /ui-gen.
 ---
 
 # Browse MCP capabilities and results
 
-For `/ui-gen`, `/skill:ui-gen` or an explicit request for a view, open `ui_capabilities` or `ui_render` alone at the top level before finishing. A Markdown table does not open the view. If the service or request is ambiguous, clarify it first. Use the source's existing skill for definitions and access checks.
+For `/ui-gen`, `/skill:ui-gen` or an explicit request for a view, call `ui_capabilities` or `ui_render` alone at the top level. If the service or request is ambiguous, clarify it first. Use the source's existing skill for definitions and access checks.
+
+## Optional browser page
+
+For a public comparison, list or calculation the user wants to explore in a browser, use `ui_render` with `title` and `publicTable: { columns, rows }`. Columns are display labels and every row is an array of matching length containing short strings, finite numbers, booleans or `null` for blank cells. Use only public or synthetic values suitable for the conversation. Keep credentials, internal data and restricted source results out of this call. Keep known public values already in the prompt or computed in the turn. Opening the page needs no additional source read.
+
+After the tool call, give the complete answer in the terminal, including the conclusion and key values. Pi offers the optional link after the answer finishes. If the tool refuses or the page is unavailable, still give the complete answer. Use the native view below when the user wants to choose a tool, row or fields for Pi to use later.
 
 ## What does this service offer?
 

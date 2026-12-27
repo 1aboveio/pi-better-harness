@@ -16,13 +16,18 @@ import tarfile
 import tempfile
 import termios
 import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
+PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-revoke", "page-print"]
+LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
-         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied"]
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES]
 
 
 def invoke(command, root, env):
@@ -54,6 +59,8 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
             if steps and steps[0][0].encode() in data[start:]:
                 match, keys = steps.pop(0)
                 start = data.index(match.encode(), start) + len(match.encode())
+                if callable(keys):
+                    keys = keys(bytes(data))
                 if quiet_submit and match == "READY_1":
                     time.sleep(0.65)
                 if repress and match == "READY_1":
@@ -76,7 +83,7 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
         assert not steps and proc.returncode == 0, (steps[:1], proc.returncode)
         return bytes(data)
     finally:
-        (root / "terminal.ansi").write_bytes(data)
+        (root / "terminal.ansi").write_bytes(LINK.sub(b"[local result link]", data))
         os.close(fd)
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -93,6 +100,9 @@ def prepare(root, packaged, pi, case):
     (root / "trace.jsonl").touch()
     (agent / "settings.json").write_text(json.dumps({"defaultProjectTrust": "never", "quietStartup": True,
           "codemode": {"mode": "only"}, "cacheWarming": {"enabled": False}}))
+    if case.startswith("page-"):
+        invoke([pi, "install", str(packaged)], root, env)
+        return env, [pi, "--offline", "-nc", "-e", str(HERE / "fixtures/driver.ts"), "--tools", "ui_render"]
     (agent / "mcp.json").write_text(json.dumps({"mcpServers": {name: {"command": shutil.which("node"),
           "args": [str(HERE / "fixtures/source.mjs"), name], "env": {"UI_TEST_TRACE": env["UI_TEST_TRACE"], "UI_TEST_CASE": case.removeprefix("live-")},
           "exposure": "codemode"} for name in ["catalog", "issues"]}}))
@@ -106,7 +116,90 @@ def trace(root):
     return [json.loads(line) for line in (root / "trace.jsonl").read_text().splitlines()]
 
 
+def run_page(case, root, packaged, pi, browser_check=None, harness=None):
+    for asset in ["index.html", "result.js", "result.css"]:
+        assert (packaged / "src/result-page" / asset).is_file(), f"Missing packed asset {asset}"
+    env, base = prepare(root, packaged, pi, case)
+    if harness:
+        invoke([pi, "install", str(harness)], root, env)
+        env["PI_HARNESS_WEB_UI"] = "1"
+        base += ["-e", str(harness / "lib/prompt-tools.mjs")]
+    base += ["--model", "synthetic-ui/fixture"]
+    question = "Please show the public sample readings in a filterable browser table. Which is highest?"
+    prefix = {"page-skill": "/skill:ui-gen ", "page-natural": "", "page-ordinary": ""}.get(case, "/ui-gen ")
+    prompt = "Which sample reading is highest?" if case == "page-ordinary" else prefix + question
+    answer = b"South is highest with 19. North has 12 and West has 15."
+    successful = case in {"page-slash", "page-skill", "page-natural", "page-revoke"}
+    link = None
+    opener = build_opener(ProxyHandler({}))
+
+    def fetch(route, headers=None):
+        parts = urlsplit(link)
+        try:
+            with opener.open(Request(f"{parts.scheme}://{parts.netloc}{route}", headers=headers or {}), timeout=2) as response:
+                return response.status, response.read()
+        except HTTPError as error:
+            with error:
+                return error.code, error.read()
+
+    def open_link(data):
+        nonlocal link
+        match = LINK.search(data)
+        assert match and answer in data[:match.start()], "The complete text must precede the local link"
+        link = match.group().decode()
+        identifier, token = urlsplit(link).fragment.split(".")
+        route = f"/result/{identifier}"
+        assert fetch(route) == (404, b""), "The result requires a credential"
+        status, payload = fetch(route, {"Authorization": f"Bearer {token}"})
+        assert status == 200 and json.loads(payload)["rows"][1] == ["South", "19"], "Wrong result payload"
+        assert all(fetch(asset)[0] == 200 for asset in ["/", "/result.js", "/result.css"]), "Missing served assets"
+        if browser_check:
+            browser_check(root, env, link)
+        return "/fixture-revoke\r" if case == "page-revoke" else "Next terminal question\r"
+
+    def revoked(_data):
+        try:
+            fetch("/")
+        except URLError as error:
+            assert isinstance(error.reason, ConnectionRefusedError), "Revocation did not close the listener"
+        else:
+            raise AssertionError("Revoked result listener still accepts connections")
+        return "Next terminal question\r"
+
+    if case == "page-print":
+        output = invoke(base + ["-p", prompt], root, env)
+    else:
+        steps = [("Open local result", open_link)] if successful else []
+        if case == "page-revoke":
+            steps.append(("FIXTURE_REVOKED", revoked))
+        if case == "page-quiet":
+            env["PI_TUI_DEBUG_REDRAW"] = "1"
+        output = terminal(base + [prompt], root, env, steps, 140)
+    entries = trace(root)
+    by = lambda kind: [entry for entry in entries if entry["kind"] == kind]
+    assert len(by("listen")) == int(successful), "Unexpected number of result listeners"
+    assert len(by("request")) == (3 if successful else 1 if case == "page-abort" else 2), "Unexpected model requests"
+    assert not any(event["resultCredential"] for event in by("request")), "Model request contains a result credential"
+    assert not by("mcp") and not by("capture"), "The page performed a source read"
+    assert by("request")[0]["skill"] == bool(prefix), "Unexpected explicit entry"
+    session, = (root / "agent/sessions").rglob("*.jsonl")
+    assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
+    render, = by("render")
+    expected = {"page-ordinary": "explicit request", "page-invalid": "match the table columns", "page-print": "requires interactive"}
+    assert expected.get(case, "Public table prepared") in render["text"], "Unexpected tool result"
+    if successful:
+        assert b"Next question answered." in output, "Next terminal question did not finish"
+        revoked(output)
+    else:
+        assert not LINK.search(output), "A link was published for an unavailable result"
+        if case in {"page-ordinary", "page-invalid", "page-print"}:
+            assert answer in output, "The complete text answer was missing"
+    print(f"{case}: PASS ({root})", flush=True)
+
+
 def run(case, root, packaged, pi):
+    if case in PAGE_CASES:
+        return run_page(case, root, packaged, pi)
     label = case
     if case in ("reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress"):
         case = "reuse"
