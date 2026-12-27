@@ -1,10 +1,11 @@
 // Generated fixed launch domain from packages/pi-better-subagents/catalog-resolver.ts. Do not edit directly.
-import { DiagnosticCodes, hasBlockingDiagnostic, shortRoleName, USER_PROXY_ROLE_ID, } from "./catalog-schema.domain.mjs";
+import { DiagnosticCodes, hasBlockingDiagnostic, shortRoleName, SUGGESTION_REVIEWER_ROLE_ID, USER_PROXY_ROLE_ID, } from "./catalog-schema.domain.mjs";
 import { sessionPreferences } from "./agent-session-settings.domain.mjs";
 const CAPABILITIES = {
     grantedByCatalog: false,
     note: "Tool selection, extension loading, sandbox, workspace, and nested delegation stay on the existing spawn path. A role name or instruction does not grant or remove capabilities.",
 };
+const DECISION_ROLE_IDS = new Set([USER_PROXY_ROLE_ID, SUGGESTION_REVIEWER_ROLE_ID]);
 export function resolveSelection(snapshot, selector) {
     if (selector.agentId && selector.roleId) {
         const diagnostic = blockedDiagnostic(DiagnosticCodes.ambiguousSelector, `Choose either agent ${selector.agentId} or role ${selector.roleId} for one run, or split the work into two runs. No launch was selected.`);
@@ -124,7 +125,13 @@ function resolveRole(snapshot, roleId) {
     return resolveCached(snapshot, roleId, () => resolveRoleUncached(snapshot, roleId));
 }
 export function resolveUserProxyRole(snapshot) {
-    const result = resolveRoleUncached(snapshot, USER_PROXY_ROLE_ID, true);
+    return resolveDecisionRole(snapshot, USER_PROXY_ROLE_ID);
+}
+export function resolveSuggestionReviewerRole(snapshot) {
+    return resolveDecisionRole(snapshot, SUGGESTION_REVIEWER_ROLE_ID);
+}
+function resolveDecisionRole(snapshot, roleId) {
+    const result = resolveRoleUncached(snapshot, roleId, true);
     if (result.launchable)
         return result.effective;
 }
@@ -149,8 +156,8 @@ function resolveRoleUncached(snapshot, roleId, decisionCall = false) {
     if (!entry.schemaLaunchable) {
         diagnostics.push(blockedDiagnostic(DiagnosticCodes.notLaunchable, `Role ${roleId} is listed but not launchable. Resolve the diagnostics on ${entry.path} before launching it.`, roleId, entry.path, entry.scope));
     }
-    if (roleId === USER_PROXY_ROLE_ID && !decisionCall) {
-        diagnostics.push(userProxyLaunchDiagnostic(entry));
+    if (!decisionCall && DECISION_ROLE_IDS.has(roleId)) {
+        diagnostics.push(decisionRoleLaunchDiagnostic(entry, roleId));
     }
     const launchable = !hasBlockingDiagnostic(diagnostics);
     return {
@@ -207,8 +214,8 @@ function resolveAgentUncached(snapshot, agentId) {
         };
     }
     const role = roleEntry.definition;
-    if (role.id === USER_PROXY_ROLE_ID)
-        diagnostics.push(userProxyLaunchDiagnostic(entry));
+    if (DECISION_ROLE_IDS.has(role.id))
+        diagnostics.push(decisionRoleLaunchDiagnostic(entry, role.id));
     if (!roleEntry.schemaLaunchable) {
         diagnostics.push(...roleEntry.diagnostics.filter((item) => item.blocking).map((item) => ({ ...item, id: agentId })));
         diagnostics.push(blockedDiagnostic(DiagnosticCodes.unusableRole, `Role ${role.id} blocks launch (${roleEntry.path}). Agent ${agentId} inherits nothing into a launch until that role is launchable. Inspection still shows the role's current defaults.`, agentId, entry.path, entry.scope));
@@ -306,7 +313,7 @@ function absentField() {
     return { value: null, source: "absent", explicit: false };
 }
 function validRoleNames(snapshot) {
-    return [...snapshot.roles.keys()].filter(id => id !== USER_PROXY_ROLE_ID).map(shortRoleName).sort();
+    return [...snapshot.roles.keys()].filter(id => !DECISION_ROLE_IDS.has(id)).map(shortRoleName).sort();
 }
 function validRolesSentence(snapshot) {
     const names = validRoleNames(snapshot);
@@ -352,8 +359,8 @@ function blockedEntry(snapshot, entry, diagnostics) {
         } : undefined,
     };
 }
-function userProxyLaunchDiagnostic(entry) {
-    return blockedDiagnostic(DiagnosticCodes.notLaunchable, `${USER_PROXY_ROLE_ID} is reserved for Autopilot decisions and cannot be launched as a subagent.`, entry.id, entry.path, entry.scope);
+function decisionRoleLaunchDiagnostic(entry, roleId) {
+    return blockedDiagnostic(DiagnosticCodes.notLaunchable, `${roleId} is reserved for Autopilot decisions and cannot be launched as a subagent.`, entry.id, entry.path, entry.scope);
 }
 function blockedDiagnostic(code, message, id, path, scope) {
     return {

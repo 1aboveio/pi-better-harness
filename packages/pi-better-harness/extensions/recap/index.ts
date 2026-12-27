@@ -5,6 +5,7 @@ import { sessionIdleEvent, type SessionIdleInspection } from "pi-better-goal/src
 import { Text, visibleWidth } from "@earendil-works/pi-tui";
 import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.ts";
 import { previewSuggestion } from "./preview.ts";
+import { reviewSuggestion } from "./review.ts";
 import {
   DEFAULT_PROMPT,
   ENTRY,
@@ -15,14 +16,15 @@ import {
   parseSummary,
 } from "./summary.ts";
 
-type Preferences = { enabled?: boolean; prompt?: string };
+type Preferences = { enabled?: boolean; prompt?: string; reviewSuggestions?: boolean };
 const KEY = "sessionRecap";
 
 function preferences(value: unknown): Preferences {
   if (!value || typeof value !== "object") return {};
-  const { enabled, prompt } = value as Preferences;
+  const { enabled, prompt, reviewSuggestions } = value as Preferences;
   return {
     enabled: enabled === true,
+    reviewSuggestions: reviewSuggestions === true,
     prompt: typeof prompt === "string" && prompt.trim() && prompt.length <= 4096 ? prompt : undefined,
   };
 }
@@ -93,6 +95,19 @@ function recapExtension(pi: ExtensionAPI): void {
         ctx.ui.notify("Recap requires Pi transcript entry renderers and the configured model streaming API.", "warning");
     },
   };
+  const reviewToggle = {
+    id: "review-suggestions",
+    label: "Review suggestions",
+    values: ["Off", "On"],
+    description: "With Session recap, send recent conversation text and decision preferences to the Suggestion Reviewer for advice. Nothing is sent as your reply. Saved as a user default.",
+    get: () => (prefs.reviewSuggestions ? "On" : "Off"),
+    change(value: string, ctx: ExtensionCommandContext) {
+      if (value !== "On" && value !== "Off") throw new Error("Unknown suggestion review setting");
+      save({ reviewSuggestions: value === "On" });
+      if (value === "On" && !prefs.enabled) ctx.ui.notify("Enable Session recap in Prompts to see suggestions.", "info");
+      if (value === "Off") dismissPreview?.();
+    },
+  };
   const promptLink = {
     id: "recap-prompt",
     label: "Recap prompt",
@@ -102,6 +117,7 @@ function recapExtension(pi: ExtensionAPI): void {
   };
   const register = () => {
     pi.events.emit("harness-settings:register", toggle);
+    pi.events.emit("harness-settings:register", reviewToggle);
     pi.events.emit("harness-settings:register", promptLink);
   };
   let unsubscribe: (() => void) | undefined;
@@ -187,7 +203,11 @@ function recapExtension(pi: ExtensionAPI): void {
               const { suggestion, ...saved } = record;
               pi.appendEntry(ENTRY, saved);
               cancel();
-              if (suggestion && !interrupted) dismissPreview = previewSuggestion(ctx, suggestion);
+              if (suggestion && !interrupted) {
+                const review = prefs.reviewSuggestions && currentGoal?.status !== "paused"
+                  ? (signal: AbortSignal) => reviewSuggestion(ctx, answer, suggestion, signal) : undefined;
+                dismissPreview = previewSuggestion(ctx, suggestion, review);
+              }
               return;
             }
             cancel();

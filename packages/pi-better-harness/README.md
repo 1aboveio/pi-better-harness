@@ -609,7 +609,18 @@ When Autopilot is On, User Proxy answers ordinary implementation questions withi
 
 A choice on the Goal bar takes priority over the session, workspace and all-session defaults. If another session changes a shared default, the bar refreshes when work starts or a question is checked. If Harness first sees a new opt-in as a question opens, you answer that question. Turning off inherited Autopilot also stops an unsent answer.
 
-The session selection overrides **This workspace**, which overrides **All sessions** in the same Pi agent directory. Choose **Inherit** to clear a narrower override. Use **Decision preferences** to tell User Proxy how to weigh trade-offs. Edit `role.user-proxy` in the Agent Catalog for model, effort and instructions. This role cannot launch as a worker.
+The session selection overrides **This workspace**, which overrides **All sessions** in the same Pi agent directory. Choose **Inherit** to clear a narrower override. Use **Decision preferences** to describe how to weigh trade-offs.
+
+Autopilot uses two independently configurable roles. Neither can launch as a worker.
+
+| Role | Default | Open in the Agent Catalog |
+| --- | --- | --- |
+| User Proxy answers routine questions | `openai/gpt-6.3-astra@low` | `/harness-settings agents show role.user-proxy` |
+| Suggestion Reviewer evaluates a proposed follow-up | `openai/gpt-6-luna@low` | `/harness-settings agents show role.suggestion-reviewer` |
+
+In `/harness-settings` → **Autopilot**, open **User Proxy model** or **Suggestion Reviewer model**. Select **Model** and **Effort** to use an available alternative. Changes apply to the current session branch. Press **Ctrl+S** to save a default. Existing overrides take precedence over the bundled choices. An unavailable preference follows the [catalog fallback rules](../pi-better-subagents/docs/agent-model-resolution.md#precedence). If no model resolves, you can still answer questions and use the original preview manually.
+
+To see advice on a follow-up, enable **Prompts → Session recap** and **Autopilot → Review suggestions** in `/harness-settings`. Review is off by default and independent of automatic answers. The answering model still generates the suggestion. For an eligible preview, the reviewer receives the suggestion, bounded recent conversation text and decision preferences in a separate tool-free request. A wide enough editor shows **Recommended** or **Review first**. Tab inserts only the original suggestion. You choose whether to send it. Review never starts work or resumes a paused Goal.
 
 Install `@juicesharp/rpiv-ask-user-question@2.16.0` separately in your Pi user profile. Autopilot listens to the existing `ask_user_question` dialog in native Pi TUI sessions with Embedded, Managed or Direct work providers. It needs neither Goal nor Supervisor. RPC dialogs, missing provider provenance, a paused Goal, a changed branch or settings, an unavailable model and invalid or late answers leave the decision with you.
 

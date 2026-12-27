@@ -21,7 +21,8 @@ function acceptsTab(editor: CustomEditor, data: string): boolean {
     bindings.matches(data, action as Keybinding));
 }
 
-export function previewSuggestion(ctx: ExtensionContext, suggestion: string): (() => void) | undefined {
+export function previewSuggestion(ctx: ExtensionContext, suggestion: string,
+  review?: (signal: AbortSignal) => Promise<boolean | undefined>): (() => void) | undefined {
   const { ui } = ctx;
   if (ui.getEditorText?.() !== "") return;
   let active = true;
@@ -44,9 +45,18 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string): ((
     // The editor is empty at attachment. Avoid joining every draft line on each redraw.
     let empty = true;
     let visible = false;
+    let hint = "";
+    const request = review && new AbortController();
+    if (review && request) {
+      void review(request.signal).then(adopt => {
+        if (adopt === undefined || request.signal.aborted || !active) return;
+        hint = adopt ? "Recommended · " : "Review first · ";
+        tui.requestRender();
+      }).catch(() => { /* An unavailable reviewer leaves the original preview intact. */ });
+    }
     const change = (text: string) => {
       empty = text === "";
-      if (!empty) visible = false;
+      if (!empty) { visible = false; request?.abort(); }
       onChange?.call(editor, text);
     };
     const ready = () => active && tui.getFocusedComponent?.() === editor && !tui.hasOverlay() &&
@@ -63,7 +73,8 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string): ((
       const room = Math.min(width, line.length - prefix.length);
       if (room < 3) return lines;
       const result = lines.slice();
-      result[row] = prefix + ui.theme.fg("dim", truncateToWidth(suggestion, room, "…"));
+      const display = room >= 24 ? hint + suggestion : suggestion;
+      result[row] = prefix + ui.theme.fg("dim", truncateToWidth(display, room, "…"));
       visible = true;
       return result;
     };
@@ -79,6 +90,7 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string): ((
     editor.handleInput = input;
     editor.onChange = change;
     return () => {
+      request?.abort();
       active = false;
       if (editor.render === preview) editor.render = render;
       if (editor.handleInput === input) editor.handleInput = handleInput;

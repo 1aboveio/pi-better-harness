@@ -6,7 +6,7 @@ import test from "node:test";
 import { CONFIG_DIR_NAME, ModelRegistry, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createAgentSessionSettings } from "pi-better-subagents/agent-session-settings.ts";
-import { resolveProxy } from "../extensions/user-proxy/model.ts";
+import { resolveProxy, resolveSuggestionReviewer } from "../extensions/user-proxy/model.ts";
 
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 function role(instructions) {
@@ -23,7 +23,7 @@ ${instructions}
 `;
 }
 
-async function fixture(t, respond) {
+async function fixture(t, respond, bundled = false) {
   const root = mkdtempSync(join(tmpdir(), "user-proxy-model-"));
   const userRoot = join(root, "agent");
   const cwd = join(root, "workspace");
@@ -38,10 +38,12 @@ async function fixture(t, respond) {
   const projectRoles = join(cwd, CONFIG_DIR_NAME, "agents", "roles");
   mkdirSync(roles, { recursive: true });
   mkdirSync(projectRoles, { recursive: true });
-  writeFileSync(join(roles, "proxy.md"), role("Personal decision instructions."));
-  writeFileSync(join(userRoot, "agents", "settings.json"), JSON.stringify({ version: 1,
-    defaults: { "role.user-proxy": { model: "fixture/saved", effort: "low" } },
-  }));
+  if (!bundled) {
+    writeFileSync(join(roles, "proxy.md"), role("Personal decision instructions."));
+    writeFileSync(join(userRoot, "agents", "settings.json"), JSON.stringify({ version: 1,
+      defaults: { "role.user-proxy": { model: "fixture/saved", effort: "low" } },
+    }));
+  }
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
     modelsPath: join(userRoot, "models.json"), modelsStorePath: join(userRoot, "models-store.json") });
   const calls = [];
@@ -111,6 +113,27 @@ test("User Proxy uses the current Catalog and sends only the scoped prompt throu
     assert.ok(call.options.maxTokens > 0 && call.options.maxTokens <= 1200);
     assert.ok(call.options.timeoutMs > 0 && call.options.timeoutMs <= 25_000);
   }
+});
+
+test("Autopilot decision roles can use independent replacements without either built-in model", async t => {
+  const { ctx, calls } = await fixture(t, (stream, model) => finish(stream, model, [{ type: "text", text: '{}' }]), true);
+  const registry = ctx.modelRegistry;
+  const alternatives = registry.getAvailable().filter(m => m.provider === "fixture");
+  ctx.modelRegistry = { getAvailable: () => alternatives, streamSimple: registry.streamSimple.bind(registry) };
+  assert.throws(() => resolveSuggestionReviewer(ctx), /No model/);
+  assert.equal(calls.length, 0);
+  ctx.model = alternatives.find(m => m.id === "role");
+  assert.equal(resolveSuggestionReviewer(ctx).model, "fixture/role");
+  const edits = createAgentSessionSettings({ appendEntry: ctx.sessionManager.appendCustomEntry.bind(ctx.sessionManager) });
+  edits.change("role.user-proxy", "model", "fixture/saved");
+  edits.change("role.suggestion-reviewer", "model", "fixture/branch");
+  edits.change("role.suggestion-reviewer", "effort", "medium");
+  const signal = new AbortController().signal;
+  await resolveProxy(ctx).decide("Question", signal);
+  await resolveSuggestionReviewer(ctx).decide("Suggestion", signal);
+  assert.deepEqual(calls.map(c => [c.model.id, c.options.reasoning, c.options.toolChoice]),
+    [["saved", "low", "none"], ["branch", "medium", "none"]]);
+  assert.notDeepEqual(calls[0].context.messages[0], calls[1].context.messages[0]);
 });
 
 test("User Proxy never calls the provider for an oversized prompt or a cancelled request", async t => {

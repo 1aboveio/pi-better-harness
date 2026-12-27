@@ -155,14 +155,23 @@ agent list to change an existing choice.
 | `ux-designer` | `role.ux-designer` | UX Designer | `openai/gpt-6.3-astra` | high | frontier |
 | `supervisor` | `role.supervisor` | Supervisor | `openai/gpt-6.3-astra` | high | frontier |
 | `writer` | `role.writer` | Writer | `openai/gpt-6.1-terra` | medium | unset |
+| `user-proxy` | `role.user-proxy` | User Proxy | `openai/gpt-6.3-astra` | low | frontier |
+| `suggestion-reviewer` | `role.suggestion-reviewer` | Suggestion Reviewer | `openai/gpt-6-luna` | low | efficient |
 
-Bundled descriptions are routing boundaries for coordinator mode. Researcher owns
+User Proxy answers eligible pending questions within the user's delegated authority.
+Suggestion Reviewer judges whether an optional follow-up fits the user's explicit
+intent and preferences. Both roles are visible and editable in the Agent Catalog,
+with the usual precedence for definitions and model preferences. They are reserved
+for dedicated tool-free calls. Worker launches are blocked for these roles and for
+any named agent that uses one as its base role.
+
+Bundled worker descriptions are routing boundaries for coordinator mode. Researcher owns
 external and documentary evidence; Explorer maps repository code paths; Product
 Manager owns user-visible requirements. Architect owns technical boundaries.
 UX Designer designs or critiques how people navigate and complete tasks.
 Developer owns implementation and focused tests; Reviewer owns independent change
 review; Writer owns drafting, editing, and polishing written content. Writer has
-no configured fallback tier. Each role's instruction body names excluded work and the neighboring role
+no configured fallback tier. Each worker role's instruction body names excluded work and the neighboring role
 that owns it. Project and personal definitions may replace these bundled roles, so
 coordinators inspect the current effective descriptions rather than assuming this
 table is unchanged.
@@ -179,7 +188,7 @@ Other units import these modules directly. `index.ts` is not wired in this slice
 
 - `catalog-schema.ts` — `parseDefinition`, `serializeDefinition`, `setAgentOverride`, `removeAgentOverride`, `updateAgentOverrides`.
 - `catalog-store.ts` — `loadCatalog`, `refreshCatalog`, `createDefinition`, `saveDefinition`.
-- `catalog-resolver.ts` — `resolveSelection`, `listCatalog`, `inspectCatalog`.
+- `catalog-resolver.ts` — `resolveSelection`, `listCatalog`, `inspectCatalog`, `resolveUserProxyRole`, `resolveSuggestionReviewerRole`.
 
 `resolveSelection({ agentId, roleId })` rejects both selectors with `ambiguous-selector` and does not pick a winner. `inspectCatalog` reports identity, role, winning source, shadowed sources, inherited versus overridden fields, launchability, restrictions, and that the catalog grants no capabilities.
 

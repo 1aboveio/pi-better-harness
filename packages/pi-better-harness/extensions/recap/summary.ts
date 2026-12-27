@@ -68,7 +68,7 @@ export function restoredSummary(branch: Branch, sourceId: string): Summary | und
 }
 
 // Work backwards to give the last exchange first claim on the input budget.
-function excerpts(branch: Branch, answer: Answer) {
+export function excerpts(branch: Branch, answer: Answer) {
   const recent: Array<{ role: "user" | "assistant"; text: string }> = [];
   let remaining = 12_000;
   for (let i = branch.length - 1; i >= 0 && remaining > 0 && recent.length < 8; i--) {

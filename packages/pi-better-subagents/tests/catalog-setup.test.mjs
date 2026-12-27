@@ -7,7 +7,7 @@ import { executeAgentsCommand } from "../agent-commands.ts";
 import { suggestCatalogSetup } from "../catalog-setup.ts";
 import { loadCatalog } from "../catalog-store.ts";
 import { writeCatalogPreferences, initializeCatalogPreferences } from "../catalog-preferences.ts";
-import { resolveSelection, resolveUserProxyRole } from "../catalog-resolver.ts";
+import { resolveSelection, resolveSuggestionReviewerRole, resolveUserProxyRole } from "../catalog-resolver.ts";
 import { assessCatalog } from "../model-resolution.ts";
 
 function fixture(t) {
@@ -78,7 +78,7 @@ test("one non-blocking invitation per profile, never for headless or fully avail
     assert.equal(existsSync(path), false);
 });
 
-test("tier setup adjusts unsupported effort and configures worker and User Proxy models", async t => {
+test("tier setup adjusts unsupported effort and configures worker and decision models", async t => {
     const { host, path, location, picks, run } = fixture(t);
     picks.push("Frontier", "local/reason", "Balanced", "local/reason", "Efficient", "local/fast", "Writing", "local/fast", "Save");
     let preview;
@@ -94,10 +94,15 @@ test("tier setup adjusts unsupported effort and configures worker and User Proxy
     const catalog = loadCatalog(location);
     assert.equal(resolveSelection(catalog, { roleId: "role.supervisor" }).effective.model.value, "local/reason");
     const choices = assessCatalog(catalog, { registry: host.modelRegistry });
-    assert.ok(choices.filter(entry => entry.id !== "role.user-proxy").every(entry => entry.launchable && entry.availability === "preferred"));
+    const blocked = choices.filter(entry => !entry.launchable).map(entry => entry.id);
+    assert.deepEqual(blocked, ["role.suggestion-reviewer", "role.user-proxy"]);
+    assert.ok(choices.filter(entry => entry.launchable).every(entry => entry.availability === "preferred"));
     const proxy = resolveUserProxyRole(catalog);
-    assert.equal(proxy.model.value, "local/fast");
-    assert.equal(proxy.effort.value, "off");
+    assert.equal(proxy.model.value, "local/reason");
+    assert.equal(proxy.effort.value, "low");
+    const suggestions = resolveSuggestionReviewerRole(catalog);
+    assert.equal(suggestions.model.value, "local/fast");
+    assert.equal(suggestions.effort.value, "off");
     assert.equal((await run()).wrote, false);
 });
 
@@ -118,7 +123,7 @@ test("current model fills only unavailable bundled roles with no explicit prefer
     assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).defaults, {
         "role.developer": { model: "other/custom" }, "role.supervisor": { bundled: true },
         "role.reviewer": { model: "local/reason" }, "role.product-manager": { model: "local/reason" },
-        "role.ux-designer": { model: "local/reason" },
+        "role.ux-designer": { model: "local/reason" }, "role.user-proxy": { model: "local/reason" },
     });
     assert.equal(readFileSync(personal, "utf8"), text);
 });

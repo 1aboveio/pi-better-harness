@@ -75,6 +75,7 @@ export const PARSER_LIMITS = {
 } as const;
 
 export const USER_PROXY_ROLE_ID = "role.user-proxy";
+export const SUGGESTION_REVIEWER_ROLE_ID = "role.suggestion-reviewer";
 
 /** Bundled model setup defaults. Tiers are catalog policy, not benchmark rankings. */
 export const APPROVED_ROLE_DEFAULTS = [
@@ -86,7 +87,8 @@ export const APPROVED_ROLE_DEFAULTS = [
     { id: "role.architect", name: "Architect", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
     { id: "role.ux-designer", name: "UX Designer", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
     { id: "role.supervisor", name: "Supervisor", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
-    { id: USER_PROXY_ROLE_ID, name: "User Proxy", model: "openai/gpt-6-luna", effort: "low", tier: "efficient" },
+    { id: USER_PROXY_ROLE_ID, name: "User Proxy", model: "openai/gpt-6.3-astra", effort: "low", tier: "frontier" },
+    { id: SUGGESTION_REVIEWER_ROLE_ID, name: "Suggestion Reviewer", model: "openai/gpt-6-luna", effort: "low", tier: "efficient" },
     { id: "role.writer", name: "Writer", model: "openai/gpt-6.1-terra", effort: "medium", tier: undefined },
 ] as const;
 

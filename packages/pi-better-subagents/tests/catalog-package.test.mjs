@@ -35,6 +35,8 @@ describe("catalog package", () => {
             "roles/role.architect.md",
             "roles/role.ux-designer.md",
             "roles/role.supervisor.md",
+            "roles/role.user-proxy.md",
+            "roles/role.suggestion-reviewer.md",
             "roles/role.writer.md",
         ]) {
             assert.ok(packed.includes(role), `pack is missing ${role}`);

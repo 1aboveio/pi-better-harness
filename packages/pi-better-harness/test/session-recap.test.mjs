@@ -11,6 +11,7 @@ import { CURSOR_MARKER, getKeybindings, KeybindingsManager, setKeybindings, TUI_
 import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import recapExtension from "../extensions/recap/index.ts";
 import { previewSuggestion } from "../extensions/recap/preview.ts";
+import { resolveProxy } from "../extensions/user-proxy/model.ts";
 import { DEFAULT_PROMPT, ENTRY, latestAnswer, parseSummary, summarize } from "../extensions/recap/summary.ts";
 
 const reply = { recap: "PR merged. Local Pi still uses 0.51.3.", next: "Verify the staged install." };
@@ -190,8 +191,68 @@ function editorFixture() {
     setWidget(_key, factory) { widget?.dispose?.(); widget = factory?.(tui); },
   };
   const ctx = { ui, isIdle: () => true, hasPendingMessages: () => false };
-  return { editor, tui, offer: text => previewSuggestion(ctx, text) };
+  return { editor, tui, ui, offer: text => previewSuggestion(ctx, text) };
 }
+
+test("the answering model generates suggestions and the optional reviewer only annotates the preview", async t => {
+  const f = fixture(t);
+  const { editor, ui } = editorFixture();
+  Object.assign(f.ctx.ui, ui);
+  f.ctx.isProjectTrusted = () => false;
+  f.ctx.modelRegistry.getAvailable = () => ["gpt-6.3-astra", "gpt-6-luna"].map(id => ({ provider: "openai", id, reasoning: true }));
+  assert.equal(resolveProxy(f.ctx).model, "openai/gpt-6.3-astra");
+  assert.equal(resolveProxy(f.ctx).thinking, "low");
+  const suggestion = "Check deployment?";
+  f.switchTo("On");
+  const offer = async (adopt = true, question = "Verify deployment.") => {
+    f.answer(question);
+    f.respond(Promise.resolve(fauxAssistantMessage(JSON.stringify({ ...reply, suggestion }))));
+    f.fire("agent_settled");
+    f.respond(Promise.resolve(fauxAssistantMessage(JSON.stringify({ adopt, reason: "Review the scope." }))));
+    await tick();
+  };
+  await offer();
+  assert.equal(f.requests.length, 1);
+  assert.ok(editor.render(80).some(line => line.includes(suggestion)));
+  f.settings.get("review-suggestions").change("On", f.ctx);
+  await offer();
+  assert.deepEqual(f.requests.map(r => r.model.id), ["physical", "physical", "gpt-6-luna"]);
+  const review = f.requests.at(-1);
+  assert.equal(review.options.reasoning, "low");
+  assert.equal(review.options.toolChoice, "none");
+  assert.deepEqual(review.context.tools, []);
+  assert.ok(editor.render(80).some(line => line.includes(`Recommended · ${suggestion}`)));
+  assert.equal(editor.getText(), "");
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), suggestion);
+  assert.equal(f.updates.length, 2);
+  assert.equal(f.requests.length, 3);
+  editor.setText("");
+  await offer(false);
+  assert.ok(editor.render(80).some(line => line.includes(`Review first · ${suggestion}`)));
+  assert.equal(editor.getText(), "");
+  assert.equal(f.requests.length, 5);
+  await offer(false, "Verify deployment. API key: fixture-secret");
+  assert.equal(f.requests.length, 6, "credential text is not forwarded to a second model");
+  assert.ok(editor.render(80).some(line => line.includes(suggestion)));
+});
+
+test("a late review cannot replace a draft or alter the suggestion inserted by Tab", async () => {
+  const { editor, ui } = editorFixture();
+  const pending = Promise.withResolvers();
+  let signal;
+  const ctx = { ui, isIdle: () => true, hasPendingMessages: () => false };
+  previewSuggestion(ctx, "Check deployment?", s => { signal = s; return pending.promise; });
+  editor.setText("My draft");
+  assert.ok(signal.aborted);
+  pending.resolve(false);
+  await tick();
+  assert.equal(editor.getText(), "My draft");
+  editor.setText("");
+  assert.ok(!editor.render(80).some(line => line.includes("Review first")));
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), "Check deployment?");
+});
 
 test("a dim preview fits the empty editor and Tab inserts even the clipped part", () => {
   const { editor, offer } = editorFixture();
