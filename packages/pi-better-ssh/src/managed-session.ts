@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { isIPv6 } from "node:net";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { SshLoginTimeout, startManagedTerminal, type ManagedTerminal, type SshIdentity } from "./managed-terminal.js";
 import type { RunManagedCommand } from "./remote-bash.js";
-import type { CommandResult } from "./shared-ssh-core/index.js";
+import type { CommandResult, ResolvedSshIdentity } from "./shared-ssh-core/index.js";
 
 const PROVIDER_ID = "managed-ssh";
 const REGISTER_PROVIDER = "pi-better-background-tasks:register-session-provider";
@@ -11,7 +12,18 @@ const CHECK_PERMISSION = "pi-better-ssh:check-managed-terminal";
 const RESOLVE_BACKGROUND_CHANNEL = "pi-better-ssh:resolve-background-channel";
 const SANDBOX_POLICY = "pi-better-sandbox:policy";
 const REQUEST_SANDBOX_POLICY = "pi-better-sandbox:policy-request";
-const TARGET = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:\$?@[a-zA-Z0-9][a-zA-Z0-9_.:-]*)?$/;
+// Aliases are not DNS names. Keep terminal control and tmux format syntax
+// out of the label, while allowing literal aliases such as prod+blue.
+const TARGET_USER = /^(?!-)[\p{L}\p{N}\p{M}_.+=-]+\$?$/u;
+const TARGET_ALIAS = /^(?!-)[\p{L}\p{N}\p{M}_.+=,:-]+$/u;
+function validTarget(target: string) {
+  if (target.length > 253) return false;
+  const at = target.indexOf("@");
+  if (at !== -1 && !TARGET_USER.test(target.slice(0, at))) return false;
+  const host = target.slice(at + 1);
+  return TARGET_ALIAS.test(host) || isIPv6(host);
+}
+
 const MAX_CONNECTIONS = 16;
 const MAX_BACKGROUND_CHANNELS = 4;
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -25,6 +37,7 @@ const Parameters = Type.Object({
 
 type Connection = {
   id: string;
+  connectionKey: string;
   started: number;
   host: string;
   identity?: SshIdentity;
@@ -54,6 +67,8 @@ interface ResolveBackgroundChannelRequest {
 }
 
 const scopeKey = (cwd: string, sessionId: string) => JSON.stringify([cwd, sessionId]);
+const connectionKey = (host: string, ssh?: ResolvedSshIdentity) =>
+  JSON.stringify([host, ssh?.port, ssh?.identityFile, ssh?.jump]);
 
 function sameIdentity(a: SshIdentity, b: SshIdentity) {
   return a.hostname === b.hostname && a.account === b.account;
@@ -86,8 +101,11 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     try { return await action(); }
     finally { interacting = false; }
   }
+  function hasTerminal(ctx: ExtensionContext) {
+    return process.platform !== "win32" && ctx.mode === "tui" && ctx.hasUI && localTty();
+  }
   function requireTerminal(ctx: ExtensionContext, signal?: AbortSignal) {
-    if (process.platform === "win32" || ctx.mode !== "tui" || !ctx.hasUI || !localTty()) {
+    if (!hasTerminal(ctx)) {
       throw new Error("Managed SSH requires a local interactive Pi terminal with tmux on macOS or Linux.");
     }
     signal?.throwIfAborted();
@@ -411,8 +429,14 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           },
         });
       },
-      async open(context: ExtensionContext, host: string, signal?: AbortSignal) {
-        if (!TARGET.test(host) || host.length > 253) {
+      matchingId(ssh: ResolvedSshIdentity) {
+        const key = connectionKey(ssh.target, ssh);
+        const matches = [...connections.values()].filter(row => row.connectionKey === key && row.state !== "closed");
+        if (matches.length > 1) throw new Error("Multiple SSH connections match this target. Choose a session_id.");
+        return matches[0]?.id;
+      },
+      async open(context: ExtensionContext, host: string, signal?: AbortSignal, ssh?: ResolvedSshIdentity) {
+        if (!validTarget(host)) {
           throw new Error("Use an SSH Host alias or user@host for the target.");
         }
         if ([...connections.values()].filter(row => row.state !== "closed").length >= MAX_CONNECTIONS) throw new Error("Disconnect an SSH connection before opening another.");
@@ -420,7 +444,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         if (disposed) throw new Error("SSH login cancelled.");
         checkPermission();
         const connection: Connection = {
-          id: randomUUID(), started: Date.now(), host, state: "waiting for login", busy: true, handingOff: false,
+          id: randomUUID(), connectionKey: connectionKey(host, ssh), started: Date.now(), host, state: "waiting for login", busy: true, handingOff: false,
           backgroundChannels: 0, backgroundTasks: new Set(), backgroundLifetime: new AbortController(),
         };
         connections.set(connection.id, connection);
@@ -431,7 +455,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
               void disconnect(connection).catch(error => {
                 if (!disposed) context.ui.notify(error.message, "error");
               });
-            });
+            }, ssh);
             if (disposed || connection.state !== "waiting for login" || signal?.aborted) {
               await connection.terminal.close();
               throw new Error("SSH login cancelled.");
@@ -516,6 +540,17 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
   }
   listenForBackgroundChannels();
 
+  function ownerFor(ctx: ExtensionContext) {
+    const scope = scopeOf(ctx);
+    let owner = owners.get(scope);
+    if (!owner) {
+      owner = createOwner(ctx, scope);
+      owners.set(scope, owner);
+      listenForBackgroundChannels();
+    }
+    return owner;
+  }
+
   pi.on("session_shutdown", async (_event, ctx) => {
     const key = scopeOf(ctx);
     const owner = owners.get(key);
@@ -545,18 +580,13 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         const scope = scopeOf(ctx);
         if ("bastion" in params || "jump_host" in params) throw new Error(MENU_LIMIT);
         const reply = (text: string, session_id: string) => ({ content: [{ type: "text" as const, text }], details: { session_id } });
-        let owner = owners.get(scope);
         if (params.action === "open") {
           if (!params.host || params.session_id !== undefined) throw new Error("Opening SSH requires a host and no session ID.");
-          if (!owner) {
-            owner = createOwner(ctx, scope);
-            owners.set(scope, owner);
-            listenForBackgroundChannels();
-          }
-          const connection = await owner.open(ctx, params.host, signal);
-        const connected = `SSH connected to ${connection.host}. Session ID ${connection.id}.\nFor requested commands, use remote_bash with {"session_id":"${connection.id}","command":"..."}.`;
+          const connection = await ownerFor(ctx).open(ctx, params.host, signal);
+          const connected = `SSH connected to ${connection.host}. Session ID ${connection.id}.\nFor requested commands, use remote_bash with {"session_id":"${connection.id}","command":"..."}.`;
           return reply(connected, connection.id);
         }
+        const owner = owners.get(scope);
         const id = params.session_id;
         if (!id || params.host !== undefined) throw new Error("Use only the session ID to act on an existing SSH connection.");
         if (!(["identity", "disk", "terminal", "disconnect"] as const).includes(params.action)) throw new Error("Unsupported managed SSH action.");
@@ -566,7 +596,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     },
   });
 
-  return (ctx: ExtensionContext, signal: AbortSignal | undefined, ...args: Parameters<RunManagedCommand>) =>
+  const run = (ctx: ExtensionContext, signal: AbortSignal | undefined, ...args: Parameters<RunManagedCommand>) =>
     interact(async () => {
       requireTerminal(ctx, signal);
       checkPermission();
@@ -574,4 +604,21 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
       if (!owner) throw new Error("No managed SSH connection with that ID belongs to this Pi session.");
       return owner.runCommand(ctx, signal, ...args);
     });
+  function automaticLogin(ctx: ExtensionContext, signal: AbortSignal | undefined, ssh: ResolvedSshIdentity) {
+    // Arbitrary -o options can change the destination or run a local program.
+    // Never give those overrides an interactive terminal or drop them on reuse.
+    if (!hasTerminal(ctx) || !validTarget(ssh.target) || Object.keys(ssh.options ?? {}).length) return;
+    checkPermission();
+    const scope = scopeOf(ctx);
+    return {
+      existingId: owners.get(scope)?.matchingId(ssh),
+      open: () => interact(async () => {
+        requireTerminal(ctx, signal);
+        if (scope !== scopeOf(ctx)) throw new Error("SSH login cancelled.");
+        const owner = ownerFor(ctx);
+        return owner.matchingId(ssh) ?? (await owner.open(ctx, ssh.target, signal, ssh)).id;
+      }),
+    };
+  }
+  return { run, automaticLogin };
 }

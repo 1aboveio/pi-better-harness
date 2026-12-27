@@ -62,7 +62,8 @@ const SshProfileParams = Type.Object({
 });
 
 export interface RegisterRemoteBashDependencies {
-  runManaged?: ReturnType<typeof registerManagedSsh>;
+  runManaged?: ReturnType<typeof registerManagedSsh>["run"];
+  automaticLogin?: ReturnType<typeof registerManagedSsh>["automaticLogin"];
   runner: RemoteBashDependencies["runner"];
   controlPathRoot?: string;
   platform?: NodeJS.Platform;
@@ -84,9 +85,9 @@ export function registerRemoteBashTool(pi: ExtensionAPI, dependencies: RegisterR
     promptSnippet: "Run a short synchronous remote Bash command directly or on a managed SSH session",
     promptGuidelines: [
       "Use remote_bash for SSH commands instead of local bash. Prefer an existing managed session for the requested target. Pass session_id without host or connection options. Never silently switch connections.",
-      "Direct mode: use host or the active profile for a quick check, an isolated command, or independent checks across hosts.",
+      "Direct mode: use remote_bash with host or the active profile for a quick check or independent checks across hosts. In a local Pi terminal it reuses a matching session and opens private tmux for password or MFA when needed. Custom options stay non-interactive.",
       "Managed mode: for repeated work on one host, prefer ssh_session open followed by remote_bash with session_id, even with key-based login. Examples include troubleshooting, deployment and repeated verification across turns.",
-      "Each call starts a fresh Bash shell. Pass workdir and env explicitly when needed. Never put credentials in commands.",
+      "Each remote_bash call starts a fresh Bash shell. Keep using the host or profile to retain profile defaults. Never put credentials in commands or chat.",
       "Use bg_task_spawn with structured ssh for long-running or durable remote work instead of remote_bash.",
     ],
     parameters: RemoteBashParams,
@@ -94,8 +95,10 @@ export function registerRemoteBashTool(pi: ExtensionAPI, dependencies: RegisterR
       const sessionScope = ctx.sessionManager.getSessionId();
       const activeProfile = params.session_id === undefined ? dependencies.getActiveProfile?.() : undefined;
       const runManaged = dependencies.runManaged;
+      const automaticLogin = dependencies.automaticLogin;
       const result = await executeRemoteBash(params, {
         runManaged: runManaged && ((...args) => runManaged(ctx, signal, ...args)),
+        automaticLogin: automaticLogin && (ssh => automaticLogin(ctx, signal, ssh)),
         runner: dependencies.runner,
         sessionScope,
         ...(dependencies.platform !== undefined ? { platform: dependencies.platform } : {}),
@@ -125,7 +128,8 @@ export function registerSshExtension(pi: ExtensionAPI, dependencies: RegisterSsh
     ...dependencies,
     muxRegistry,
     getActiveProfile: () => activeProfile,
-    runManaged: (...args) => runManaged(...args),
+    runManaged: (...args) => managed.run(...args),
+    automaticLogin: (...args) => managed.automaticLogin(...args),
     onResult: () => {},
   });
 
@@ -251,7 +255,7 @@ export function registerSshExtension(pi: ExtensionAPI, dependencies: RegisterSsh
   };
   pi.on("session_start", async (_event, ctx) => restore(ctx));
   pi.on("session_tree", async (_event, ctx) => restore(ctx));
-  const runManaged = registerManagedSsh(pi);
+  const managed = registerManagedSsh(pi);
 }
 
 export default function sshExtension(pi: ExtensionAPI): void {
@@ -319,6 +323,7 @@ function formatMuxResults(results: Array<{ target: string; state: string; detail
 
 function formatToolResult(result: RemoteBashResult, timeoutSeconds?: number): string {
   let text = result.output || "(no output)";
+  if (result.session_id && !result.mux.reused) text += `\n\nSSH session opened for ${result.target}. Session ID ${result.session_id}.`;
   if (result.truncated && result.truncation && result.fullOutputPath) {
     const startLine = result.truncation.totalLines - result.truncation.outputLines + 1;
     const endLine = result.truncation.totalLines;

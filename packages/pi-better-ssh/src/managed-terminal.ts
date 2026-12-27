@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { createProcessRemoteRunner } from "./process-runner.js";
-import type { CommandResult, CommandSpec } from "./shared-ssh-core/index.js";
+import type { CommandResult, CommandSpec, ResolvedSshIdentity } from "./shared-ssh-core/index.js";
 
 const exec = promisify(execFile);
 const backgroundRunner = createProcessRemoteRunner({ retainFullOutput: false });
@@ -19,17 +19,23 @@ export class SshLoginTimeout extends Error {
 // Only an empty marker reaches Pi. The private pane supplies the answer
 // directly to OpenSSH via its askpass pipe, including for ProxyJump.
 const askpass = `#!/bin/bash -p
-exec 3<>/dev/tty || exit 1
-printf '%s' "$1" >&3 || exit 1
+# An interrupted read otherwise looks like an empty answer to OpenSSH.
+cancel() {
+  [ "$PPID" -gt 1 ] && kill -TERM "$PPID" 2>/dev/null
+  exit 1
+}
+trap cancel HUP INT TERM
+exec 3<>/dev/tty || cancel
+printf '%s' "$1" >&3 || cancel
 if [ "$SSH_ASKPASS_PROMPT" = none ]; then
   printf '\\n' >&3
   : > "$0.notice" || exit 1
   exit 0
 fi
 trap '/bin/rm -f "$0.request"' EXIT
-: > "$0.request" || exit 1
+: > "$0.request" || cancel
 unset answer
-IFS= read -rs answer <&3 || exit 1
+IFS= read -rs answer <&3 || cancel
 printf '\\n' >&3
 printf '%s\\n' "$answer"
 `;
@@ -92,7 +98,7 @@ function verifyTarget(identity: SshIdentity) {
   return `test "$(hostname)" = ${shellQuote(identity.hostname)} && test "$(id -un)" = ${shellQuote(identity.account)}`;
 }
 
-export async function startManagedTerminal(host: string, cwd: string, lost: () => void): Promise<ManagedTerminal> {
+export async function startManagedTerminal(host: string, cwd: string, lost: () => void, overrides?: ResolvedSshIdentity): Promise<ManagedTerminal> {
   const directory = await mkdtemp(join(process.env.TMUX_TMPDIR || "/tmp", "pi-ssh-"));
   const configPath = join(directory, "tmux.conf");
   const base = ["-S", join(directory, "socket"), "-f", configPath];
@@ -109,7 +115,11 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
   };
   const ssh = ["ssh", "-tt", "-M", "-S", control, "-o", "ControlPersist=no", "-o", "ClearAllForwardings=yes",
     "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no",
-    "-o", "EscapeChar=none", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "--", host];
+    "-o", "EscapeChar=none", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
+    ...(overrides?.port ? ["-p", String(overrides.port)] : []),
+    ...(overrides?.identityFile ? ["-i", overrides.identityFile] : []),
+    ...(overrides?.jump ? ["-J", overrides.jump] : []),
+    "--", host];
   try {
     await writeFile(configPath, config, { mode: 0o600 });
     await writeFile(askpassPath, askpass, { mode: 0o700 });
@@ -136,6 +146,8 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     closing = true;
     closed.abort();
     closure = (async () => {
+      // The master can survive its tmux pane. Stop it before removing the socket.
+      if (existsSync(control)) await controlCommand("exit").catch(() => undefined);
       try { await tmux("kill-server"); }
       catch {
         // The last pane can exit before kill-server runs. Its observer may
@@ -186,8 +198,8 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     }
   }
 
-  async function checkMaster(signal?: AbortSignal) {
-    await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", "check", "--", host],
+  async function controlCommand(action: "check" | "exit", signal?: AbortSignal) {
+    await exec("ssh", ["-F", "/dev/null", "-S", control, "-O", action, "--", host],
       { cwd, env, signal, timeout: 1000, maxBuffer: 4096 });
   }
 
@@ -246,7 +258,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     for (let remaining = 5; remaining > 0; remaining--) {
       signal.throwIfAborted();
       try {
-        await checkMaster(signal);
+        await controlCommand("check", signal);
         return "ready";
       } catch {
         if (remaining === 1) break;
@@ -317,7 +329,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
     }
     // Manual detach can precede authentication. Verify the local socket
     // before reporting a connection, without opening a remote command channel.
-    if (mode === "login" && !authenticated) await checkMaster(signal);
+    if (mode === "login" && !authenticated) await controlCommand("check", signal);
   }
 
   return {
