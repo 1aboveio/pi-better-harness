@@ -15,9 +15,12 @@ const jsxPage = scenario?.startsWith("page-jsx");
 const overlap = process.env.UI_TEST_ACTION_OVERLAP === "1";
 const staleLabel = scenario === "page-stale-label";
 const followup = scenario === "page-followup" || staleLabel;
-const generated = scenario === "page-generated" || scenario === "page-generated-question";
+const capacity = scenario === "page-capacity";
+const generated = scenario === "page-generated" || scenario === "page-generated-question" || capacity;
 const questionPage = scenario === "page-question" || scenario === "page-generated-question";
 const generatedRows = { columns: ["Year", "Count"], rows: [[2024, 12], [2025, 19]] };
+const capacityTable = () => ({ columns: Array.from({ length: 12 }, (_, i) => `Field ${i + 1}`),
+  rows: Array.from({ length: 1800 }, (_, row) => Array.from({ length: 12 }, (_, col) => `Reading ${row}-${col}`)) });
 const generatedActions = ["select", "answer", "explain", "update"];
 const generatedView = (title: string) => `import { useState } from 'react';
 export default function View({ data }) {
@@ -305,6 +308,9 @@ export default function (pi: ExtensionAPI) {
               jsx: oversized ? generatedView(title).padEnd(limits.sourceBytes + 1) :
                 instruction.includes("startup") ? "export default function Broken() { throw new Error('fixture startup'); }" :
                 instruction.includes("compile") ? 'import x from "other"; export default () => <p>{x}</p>;' : generatedView(title) })];
+        } else if (capacity && turns === 1) {
+          content = precedingTool ? [{ type: "text", text: "The public station table has 1,800 readings." }] :
+            [call("ui_render", { intent: "result-page", title: "Public station table", publicTable: capacityTable() })];
         } else if (text.startsWith("What do the visible rows show?\n")) {
           const { rows } = JSON.parse(text.split("\n").at(-1)!);
           content = [{ type: "text", text: `Selected year is ${rows[0][0]}.` }];

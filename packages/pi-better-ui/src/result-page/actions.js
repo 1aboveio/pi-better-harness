@@ -86,6 +86,7 @@ export function resultActions(path, headers, signal, label, table, currentTarget
 
   signal.addEventListener("abort", () => {
     actions.hidden = question.hidden = true;
+    explain.onclick = cancel.onclick = clearSelection.onclick = question.onsubmit = update.onsubmit = null;
     questionText.textContent = scope.textContent = "";
     answerRow.replaceChildren();
     clear();
@@ -135,6 +136,7 @@ export function resultActions(path, headers, signal, label, table, currentTarget
       if (!pending || event.component !== pending.component || event.requestId !== pending.requestId ||
           event.connectionVersion !== pending.connectionVersion || event.selectionVersion !== pending.selectionVersion) return;
       if (event.status === "capacity") return clear("The interactive result limit has been reached. Close an interactive result tab and try again.");
+      if (event.status === "memory") return clear("The local result session memory budget has been reached. Close a result tab and try again.");
       clear(event.status === "timeout" ? "Pi did not reply in time." : event.status === "text" ? "" : pending.action === "update"
         ? "The result view could not be updated." : "Pi could not return an explanation.");
       if (event.status === "text" && typeof event.text === "string") {

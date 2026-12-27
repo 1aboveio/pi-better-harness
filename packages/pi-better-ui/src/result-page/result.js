@@ -21,6 +21,7 @@ let closed = false;
 function unavailable(message = "This link is missing, expired, or no longer available.") {
   closed = true;
   release();
+  release = () => {};
   mount?.dispose();
   mount = undefined;
   reset.onclick = null;
@@ -101,6 +102,7 @@ async function openResult() {
     const { limit } = await response.json();
     if (limit === "tabs") return unavailable("The local result tab limit has been reached. Close a result tab and reload this page.");
     if (limit === "workers") return unavailable("The local interactive result tab limit has been reached. Close an interactive result tab and reload this page.");
+    if (limit === "memory") return unavailable("The local result session memory budget has been reached. Close a result tab and reload this page.");
   }
   if (!response.ok) return unavailable();
   const { instance, expiresIn, controlled, binding, jsx, table: { title, columns, rows } } = await response.json();
@@ -249,7 +251,11 @@ async function openResult() {
     clearTimeout(deadlineTimer);
     clearTimeout(retryTimer);
     clearTimeout(connectTimer);
-    socket?.close(4000);
+    if (socket) {
+      socket.onmessage = socket.onclose = null;
+      socket.close(4000);
+      socket = undefined;
+    }
     void fetch(path, { method: "DELETE", headers, credentials: "omit", keepalive: true }).catch(() => {});
   };
   if (closed || !Number.isFinite(expiresIn) || performance.now() >= deadline) return unavailable();

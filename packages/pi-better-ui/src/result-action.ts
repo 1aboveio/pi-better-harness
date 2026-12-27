@@ -14,7 +14,7 @@ export type ResultAction = RequestAddress & (
 
 export type ResultReturn = { kind: "text"; text: string } | { kind: "ui"; replacement: Replacement } | { kind: "failed" | "timeout" };
 export type ResultActionFrame = RequestAddress & { kind: "action" } & (
-  { status: "text"; text: string } | { status: "failed" | "timeout" | "capacity" }
+  { status: "text"; text: string } | { status: "failed" | "timeout" | "capacity" | "memory" }
 );
 export type ResultRequest = Readonly<{
   address: Readonly<RequestAddress>;

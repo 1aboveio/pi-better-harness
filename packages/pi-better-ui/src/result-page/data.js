@@ -142,6 +142,7 @@ export function resultData(path, headers, signal, binding, currentTarget) {
   };
   signal.addEventListener("abort", () => {
     section.hidden = true;
+    filter.oninput = read.onclick = null;
     scope.textContent = filter.value = "";
     ready = false;
     clear();

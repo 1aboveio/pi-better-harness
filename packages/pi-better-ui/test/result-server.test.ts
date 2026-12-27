@@ -773,6 +773,65 @@ test("capacity reserves generated tab and replacement Workers without evicting o
   assert.ok(server.targetForLabel(fixedTab.instance.label));
 });
 
+test("the shared memory budget refuses mixed allocations before the count ceilings and recovers", { timeout: 5000 }, async t => {
+  let clock = 0;
+  const server = new ResultServer(() => clock);
+  t.after(() => server.close());
+  const table = { columns: Array.from({ length: 12 }, (_, i) => `Field ${i + 1}`),
+    rows: Array.from({ length: 1800 }, (_, row) => Array.from({ length: 12 }, (_, col) => `Reading ${row}-${col}`)) };
+  const denseBody = publicTable({ title: "Dense", publicTable: table });
+  const dense = await publish(server, denseBody, () => true);
+  clock++;
+  const jsx = { code: "fixture", reset: false, actions: ["select"] as const };
+  const compiled = { ...jsx, actions: [...jsx.actions] };
+  const { reference } = await server.publish(body, () => true, undefined, undefined, undefined, compiled);
+  const generated = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  const active = await open(generated);
+  const socket = connect(t, generated, active.instance);
+  await socket.ready;
+  await Promise.all(Array.from({ length: 16 }, () => open(generated)));
+  const fixed = await Promise.all(Array.from({ length: 4 }, () => open(dense)));
+  assert.deepEqual(await resultRequest(dense), { status: 429, body: '{"limit":"memory"}' });
+  const replacement = { title: "New view", jsx: compiled };
+  assert.equal(await server.prepareReplacement(socket.events[0], replacement), "memory");
+  assert.equal((await tabRequest(generated, active.instance, "POST", change(socket.events[0], [0]))).status, 200);
+
+  const target = server.targetForLabel(active.instance.label)!.target;
+  const largePayload = publicTable({ title: "Larger payload", publicTable: { columns: ["Reading"],
+    rows: Array.from({ length: 1000 }, () => ["x".repeat(500)]) } });
+  let published = 2;
+  await assert.rejects(async () => {
+    for (; published < 12; published++) await publish(server, largePayload, () => true);
+  }, /session memory budget/);
+  assert.ok(published > 2 && published < 12);
+  assert.equal((await tabRequest(dense, fixed[0].instance, "DELETE")).status, 204);
+
+  const stage = async (ready: boolean) => {
+    const frame = once(socket.socket, "message");
+    const outcome = server.prepareReplacement(target, replacement);
+    const [message] = await frame;
+    const { kind, updateId } = JSON.parse(message.toString());
+    assert.equal(kind, "prepare-ui");
+    assert.deepEqual(await resultRequest(dense), { status: 429, body: '{"limit":"memory"}' });
+    assert.equal((await resultRequest(generated, {
+      route: `/result/${target.resultId}/instances/${target.instanceId}/replacement`,
+      headers: { Authorization: `Bearer ${active.instance.token}` }, body: JSON.stringify({ updateId, ready }),
+    })).status, 204);
+    assert.equal(await outcome, ready);
+  };
+  await stage(false);
+  assert.ok(server.currentTarget(target));
+  const reopened = await open(dense);
+  assert.equal((await tabRequest(dense, reopened.instance, "DELETE")).status, 204);
+  await stage(true);
+  const current = server.targetForLabel(active.instance.label)!.target;
+  assert.equal(server.publicSummary(current)?.title, "New view");
+  clock = RESULT_TTL_MS;
+  assert.equal((await resultRequest(dense)).status, 404);
+  await publish(server, largePayload, () => true);
+  assert.ok(server.currentTarget(current));
+});
+
 test("the renderer and its diagnostics see a reference while the terminal writer receives a clickable credential", async t => {
   const server = new ResultServer();
   t.after(() => server.close());

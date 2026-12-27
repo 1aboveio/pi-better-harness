@@ -30,9 +30,22 @@ These are per-instance enforcement values. QuickJS heap telemetry excludes Worke
 
 ### Session resource budget
 
-The result service admits up to 17 generated tabs plus one staged replacement, for an aggregate reservation of up to 288 MiB of QuickJS heap per session. The 16 publication and 32 tab ceilings also bound retained public payloads and fixed-table rendering. A Worker that stops or is reset releases the engine and mounted projection. Its tab retains the right to restart. See the [result service contract](PROTOCOL.md#fixed-result-page) for the admission and recovery behavior.
+`ResultServer` enforces a 6,144 MiB session reservation budget alongside the 16-publication, 32-tab, and 17-generated-tab limits. A single generated replacement can stage in addition to those tabs, so the independent QuickJS heap reservation remains at most 288 MiB. The session budget also covers fixed views and the additional browser and Pi work involved in using generated views.
 
-Chrome manages renderer processes, the WebAssembly backing store, DOM and shared memory separately. The service controls their inputs and concurrency through the runtime and admission limits. Browser RSS depends on renderer process placement, the public payload, and browser and OS behavior. In the #1383 packed Pi 1.10.0 and Chrome 158 macOS probe, 17 open generated tabs showed about 3.6 GiB sampled Chrome process-tree RSS sum, with about 0.86 MiB in each guest for the small public fixture. The 32-tab fixed-table run showed about 4.1 GiB sampled Chrome RSS sum. Process RSS sums can count shared pages more than once. The measurements support the tested concurrency bounds and describe those workloads only.
+| Allocation | Reservation |
+| --- | --- |
+| Session | 768 MiB for the Pi and browser baseline, compiler and shared service work |
+| Publication | 64 KiB plus 32 times the byte size of the table, compiled code, binding descriptor and question text, for the wire representation and parsed data |
+| Tab | 112 MiB, 3 KiB per fixed-table row, 15 KiB per cell and eight times the publication payload bytes. Generated tabs also construct the public fallback table. |
+| Controlled binding | An additional 256 MiB per bound tab for refresh, including the currently shown snapshot, incoming data and overlapping DOM. Delivery has a 512 KiB frame bound and at most 800 entries per linked-data collection or three sample rows. |
+| Generated Worker | 80 MiB for the Worker and host overhead plus its 16 MiB QuickJS heap allowance |
+| Replacement | A second Worker allowance, parsed replacement payload allowance and 16 MiB of staging overhead while the existing view stays reserved |
+
+Publication admission checks before decoding the retained table. Tab admission uses the precomputed charge before issuing an instance. Replacement checks before building and sending the candidate frame. Commit replaces the active view charge and releases staging overhead. Rollback releases the candidate charge. A failed Worker releases its engine and projection, and the tab retains its restart allowance. Close or expiry releases the owning tab and publication reservations. Selection uses the existing indexed path and does not visit the budget ledger. See the [result service contract](PROTOCOL.md#fixed-result-page).
+
+The #1383 macOS probes used packaged pi-better-ui, Pi 1.10.0 and Chrome 158. After the first tab, the small generated views added about 172 MiB each in sampled Chrome process-tree RSS. The earlier 32-small-fixed-tab run averaged about 104 MiB per additional table. The mixed run used the same generated view and fixed tables with 1,800 rows and 12 cells per row. Dense tabs added about 295–400 MiB in the baseline mixed run. The dense charge is about 437 MiB for that payload. Holding a replacement acknowledgement gave a two-Worker window at 17 generated and four fixed tabs, with sampled increments of 30 MiB in Chrome and 15 MiB in Pi. The budget leaves headroom over these increments for the browser and Worker overhead, public-data copies, and size-bounded view work. On the candidate, the fifth dense tab and a replacement at four dense tabs were refused. Closing a dense tab made each operation available again.
+
+The enforced number is the sum of application reservations for admitted objects. Per-session RSS samples sum the sampled Pi and Chrome process trees and can count shared pages more than once. Renderer placement, shared pages, garbage collection, browser processes and OS memory use vary. A disposed page may still have a Chrome renderer, and its RSS can stay resident. Chrome-native RSS has no quota imposed by this service.
 
 ### Standalone runtime regression
 
