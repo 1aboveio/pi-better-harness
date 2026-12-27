@@ -9,6 +9,7 @@ import { requestsResultPage } from "../src/command.ts";
 import { installResultFollowup } from "../src/result-followup.ts";
 import { installResultLinks } from "../src/result-link.ts";
 import type { ResultRequest } from "../src/result-action.ts";
+import type { DataRequest, ResultData } from "../src/result-data.ts";
 import { RESULT_TTL_MS, ResultServer, type ResultTarget } from "../src/result-server.ts";
 import { publicTable } from "../src/view.ts";
 
@@ -74,6 +75,118 @@ function actionRequest(link: string, tab: Instance, target: ResultTarget, reques
   return resultRequest(link, { route: `/result/${tab.resultId}/instances/${tab.instanceId}/action`, headers: { Authorization: `Bearer ${token}` },
     body: JSON.stringify({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion, component: "table", requestId, action: "explain", ...extra }) });
 }
+
+const snapshot = { type: "linked-issues", source: "issues", version: "v1", readAt: "2026-01-01T00:00:00Z", completeness: "complete",
+  units: { estimateHours: "h" }, issues: [], statuses: [], blocks: [] } satisfies ResultData;
+
+test("approved Data reads unicast once with 1 or 16 unrelated tabs and sessions", async t => {
+  for (const count of [1, 16]) await t.test(String(count), async t => {
+    let checks = 0;
+    let unrelatedChecks = 0;
+    let reads = 0;
+    let approvals = 0;
+    const server = new ResultServer(undefined, { approveData: async () => { approvals++; return true; } });
+    t.after(() => server.close());
+    const { reference } = await server.publish(body, () => { checks++; return true; }, undefined, { binding: {
+      descriptor: { action: "refresh", scope: "issues" },
+      async read(work) {
+        if (!await work.approve()) return;
+        reads++;
+        work.finish({ data: snapshot });
+      },
+    } });
+    const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+    const otherLink = await publish(server, body, () => { unrelatedChecks++; return true; });
+    const { instance: tab } = await open(link);
+    const active = connect(t, link, tab);
+    await active.ready;
+    const tabs = await Promise.all(Array.from({ length: count }, async () => {
+      const { instance } = await open(otherLink);
+      const connected = connect(t, otherLink, instance);
+      await connected.ready;
+      return connected;
+    }));
+    const sessions = await Promise.all(Array.from({ length: count }, async () => {
+      const separate = new ResultServer();
+      t.after(() => separate.close());
+      const separateLink = await publish(separate, body, () => { unrelatedChecks++; return true; });
+      const { instance: unrelated } = await open(separateLink);
+      const separateTab = connect(t, separateLink, unrelated);
+      await separateTab.ready;
+      return separateTab;
+    }));
+    checks = unrelatedChecks = 0;
+    assert.equal(reads, 0);
+    const target = active.events[0];
+    const data = once(active.socket, "message");
+    const start = performance.now();
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "refresh" })).status, 202);
+    const [frame] = await data;
+    t.diagnostic(`Data at ${count} unrelated tabs and sessions: ${(performance.now() - start).toFixed(2)} ms, ${checks} target checks`);
+    assert.deepEqual(JSON.parse(frame.toString()).data, snapshot);
+    assert.equal(checks, 5);
+    assert.equal(unrelatedChecks, 0);
+    assert.equal(reads, 1);
+    assert.equal(approvals, 1);
+    assert.ok([...tabs, ...sessions].every(other => other.events.length === 1));
+  });
+});
+
+test("Data rejects a page credential, scope overrides, duplicates and late returns", async t => {
+  for (const cause of ["revocation", "selection", "disconnect", "denial"]) await t.test(cause, async t => {
+    let grant = true;
+    let reads = 0;
+    let work!: DataRequest;
+    let release!: () => void;
+    let markStaged!: () => void;
+    const staged = new Promise<void>(resolve => { markStaged = resolve; });
+    const server = new ResultServer(undefined, { approveData: async () => cause !== "denial" });
+    t.after(() => server.close());
+    const { reference } = await server.publish(body, () => grant, undefined, { binding: {
+      descriptor: { action: "refresh", scope: "issues" }, async read(request) {
+        work = request;
+        if (!await request.approve()) {
+          request.finish({ failure: "declined" });
+          return;
+        }
+        reads++;
+        await new Promise<void>(resolve => { release = resolve; markStaged(); });
+        request.finish({ data: snapshot });
+      },
+    } });
+    const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+    const token = new URL(link).hash.split(".")[1];
+    const { instance: tab } = await open(link);
+    const active = connect(t, link, tab);
+    await active.ready;
+    const target = active.events[0];
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "refresh" }, token)).status, 404);
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "refresh", workspace: "other", limit: 4 })).status, 400);
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "sample" })).status, 403);
+    assert.equal(reads, 0);
+    const frame = cause === "denial" ? once(active.socket, "message") : undefined;
+    assert.equal((await actionRequest(link, tab, target, 2, { action: "refresh" })).status, 202);
+    if (frame) {
+      assert.equal(JSON.parse((await frame)[0].toString()).failure, "declined");
+      assert.equal(reads, 0);
+      return;
+    }
+    await staged;
+    assert.equal((await actionRequest(link, tab, target, 2, { action: "refresh" })).status, 409);
+    if (cause === "revocation") grant = false;
+    if (cause === "selection") assert.equal((await tabRequest(link, tab, "POST", change(target, []))).status, 200);
+    if (cause === "disconnect") {
+      const closed = once(active.socket, "close");
+      active.socket.close();
+      await closed;
+    }
+    release();
+    await delay(10);
+    assert.ok(work.signal.aborted);
+    assert.equal(reads, 1);
+    assert.ok(active.events.every(event => event.kind !== "data"));
+  });
+});
 
 test("result actions validate the exact address, reserve one run, and unicast with 1 or 16 other tabs and sessions", async t => {
   for (const tabs of [1, 16]) await t.test(String(tabs), async t => {

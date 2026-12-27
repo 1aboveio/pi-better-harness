@@ -602,6 +602,199 @@ def run_result_followup(root, standalone, pi, executable, browser_tmp):
     print(f"result-followup: PASS ({root})", flush=True)
 
 
+def run_result_data(root, standalone, pi, executable, browser_tmp, case):
+    env, command = FIXTURE.prepare_data(root, standalone, pi, case)
+    reconnect_fixture = HARNESS / "test/fixtures/result-reconnect.js" if case == "iris" else None
+    source = root / "source.json"
+    first = {"id": "I1", "title": "Plan", "statusId": "open", "estimateHours": "1.2500000000000001"}
+    second = {"id": "I2", "title": "Ship", "statusId": "open", "estimateHours": None}
+    third = {"id": "I3", "title": "Verify", "statusId": "done", "estimateHours": "2.00"}
+
+    def seed(version, issues, edges, fail=None):
+        pages = lambda *values: [{"rows": rows, "next": str(i + 1) if i + 1 < len(values) else None}
+                                  for i, rows in enumerate(values)]
+        source.write_text(json.dumps({"version": version, "fail": fail, "issues": pages(*issues),
+                                      "statuses": pages([{"id": "open", "label": "Open"}, {"id": "done", "label": "Done"}]),
+                                      "blocks": pages(*edges)}))
+
+    edge = {"blocker": "I1", "blocked": "I2"}
+    if case == "graph":
+        seed("v1", ([first], [first, second]), ([edge], [edge]))
+
+    def entries(kind):
+        return [event for event in FIXTURE.trace(root) if event["kind"] == kind]
+
+    def click(name):
+        browser("find", "role", "button", "click", "--name", name)
+
+    def assert_js(expression):
+        assert browser("eval", expression) == "true", expression
+
+    def wait_ready():
+        try:
+            browser("wait", "--fn", "document.querySelector('#read-data').disabled === false")
+        except AssertionError as error:
+            error.add_note(browser("eval", "[document.querySelector('#status')?.textContent, "
+                                   "document.querySelector('#bound-data')?.hidden, "
+                                   "performance.getEntriesByType('resource').map(r => [new URL(r.name).pathname, r.responseStatus]) ]"))
+            error.add_note(FIXTURE.LINK.sub(b"[local result link]", browser("errors").encode()).decode())
+            raise
+
+    action = "View sample" if case == "iris" else "Refresh data"
+
+    def open_first(data):
+        match = FIXTURE.LINK.search(data)
+        assert match, "Missing controlled result link"
+        link = match.group().decode()
+        browser("tab", "new", "--label", "original", link)
+        wait_ready()
+        browser("tab", "new", "--label", "copy", link)
+        wait_ready()
+        assert_js("document.querySelector('#data-content').hidden")
+        browser("tab", "original")
+        if case == "iris":
+            assert "virginica · up to 3 rows" in browser("get", "text", "#data-scope")
+            browser("fill", "#filter", "virginica")
+            browser("wait", "--text", "1 of 3 rows")
+            assert_js("document.querySelector('#read-data').disabled")
+            browser("press", "Enter")
+            browser("wait", "#status[data-selection-version='1']")
+            wait_ready()
+        assert not entries("read") and not entries("sample-read") and len(entries("summary-read")) == int(case == "iris")
+        click(action)
+        return ""
+
+    def sample_delivered(_data):
+        browser("wait", "--text", "Sample only")
+        assert_js("document.querySelector('#filter').value === 'virginica'")
+        assert_js("[...document.querySelectorAll('#bound-data tbody tr')].length === 3")
+        assert_js("[...document.querySelectorAll('#bound-data tbody tr')].every(row => "
+                  "row.cells.length === 3 && row.cells[0].textContent === 'virginica' && /^iris-sample-/.test(row.cells[2].textContent))")
+        expected = ["6", "5", "6"]
+        assert json.loads(browser("eval", "[...document.querySelectorAll('#bound-data tbody tr')].map(row => row.cells[1].textContent)")) == expected
+        browser("tab", "copy")
+        assert_js("document.querySelector('#bound-data tbody').rows.length === 0")
+        browser("tab", "original")
+        assert len(entries("sample-read")) == 1, "Reading the copied tab caused a detail read"
+        before = FIXTURE.trace(root)
+        browser("eval", "resultReconnect.hold('response')")
+        browser("fill", "#filter", "versicolor")
+        click("Apply filter")
+        browser("wait", "#status[data-selection-version='2']")
+        browser("wait", "--fn", "resultReconnect.heldEpoch === 1")
+        browser("eval", "resultReconnect.disconnect()")
+        browser("wait", "--fn", "resultReconnect.epoch === 2 && !document.querySelector('#read-data').disabled")
+        browser("eval", "resultReconnect.release(200)")
+        browser("wait", "--fn", "resultReconnect.settled === 200")
+        assert_js("document.querySelector('#filter').value === 'versicolor' && "
+                  "document.querySelector('#instance-label').textContent === 'R1.1' && "
+                  "document.querySelector('#bound-data tbody').rows.length === 0")
+        assert json.loads(browser("eval", "({posts: resultReconnect.posts, selections: resultReconnect.selections, "
+                                  "version: resultReconnect.readyVersion, deletes: resultReconnect.deletes})")) == {
+            "posts": [[1, [2]], [1, [1]]], "selections": [[1, 1], [1, 2]], "version": 2, "deletes": 0,
+        }
+        assert FIXTURE.trace(root) == before, "Selection or reconnect caused model or source work"
+        return "/ui-ask current Summarize my Iris selection.\r"
+
+    def scoped_summary_received(_data):
+        assert len(entries("model")) == 2 and entries("model")[-1]["irisSelection"]
+        assert len(entries("sample-read")) == 1, "The terminal question caused a detail read"
+        source.touch()
+        click(action)
+        return ""
+
+    def sample_revoked_after_read(_data):
+        browser("wait", "--text", "no longer available")
+        assert_js("document.querySelector('#bound-data tbody').rows.length === 0")
+        assert len(entries("sample-read")) == len(entries("sample-staged")) == 2
+        return "/fixture-data-revoke\r"
+
+    def revoke_seen(_data):
+        browser("wait", "--text", "no longer available")
+        assert_js("document.querySelector('#bound-data tbody').rows.length === 0")
+        return "/fixture-data\r" if case == "iris" else "/fixture-data-exit\r"
+
+    def summary_only(data):
+        matches = FIXTURE.LINK.findall(data)
+        assert len(set(matches)) == 2
+        browser("open", matches[-1].decode())
+        browser("wait", "--text", "3 of 3 rows")
+        assert_js("document.querySelector('#bound-data').hidden && document.querySelector('#actions').hidden")
+        return "Verify the model has no source details.\r"
+
+    def linked_delivered(_data):
+        browser("wait", "--text", "Complete snapshot: v1")
+        assert len(entries("read")) == 5
+        browser("set", "viewport", "390", "844")
+        assert_js("document.documentElement.scrollWidth === innerWidth")
+        browser("set", "viewport", "1100", "850")
+        assert_js("document.querySelector('#bound-data tbody').rows.length === 2")
+        assert_js("document.querySelector('#bound-data tbody').rows[0].cells[2].textContent === '1.2500000000000001'")
+        assert_js("document.querySelector('#bound-data tbody').rows[1].cells[2].textContent === '—'")
+        browser("click", "#bound-data tbody tr:first-child summary")
+        browser("wait", "--text", "Blocks I2")
+        assert_js("document.querySelector('#bound-data tbody tr:last-child li').textContent === 'Blocked by I1'")
+        browser("find", "role", "radio", "click", "--name", "Select I1")
+        browser("fill", "#data-filter", "I1 Plan")
+        browser("tab", "copy")
+        assert_js("document.querySelector('#bound-data tbody').rows.length === 0")
+        browser("tab", "original")
+        assert len(entries("read")) == 5, "Filtering or expanding caused a read"
+        seed("v2", ([first, third],), ([{"blocker": "I1", "blocked": "I3"}],))
+        click(action)
+        return ""
+
+    def refreshed(_data):
+        browser("wait", "--text", "Complete snapshot: v2")
+        assert_js("document.querySelector('#data-filter').value === 'I1 Plan' && "
+                  "document.querySelector('#bound-data input[type=radio]').checked && document.querySelector('#bound-data details').open")
+        browser("wait", "--text", "Blocks I3")
+        seed("v3", ([third],), ([],))
+        click(action)
+        return ""
+
+    def removed(_data):
+        browser("wait", "--text", "Complete snapshot: v3")
+        assert_js("document.querySelector('#data-filter').value === 'I1 Plan' && !document.querySelector('#bound-data input:checked')")
+        browser("fill", "#data-filter", "")
+        seed("v4", ([third],), ([],), "blocks")
+        click(action)
+        return ""
+
+    def failure(_data):
+        browser("wait", "--text", "The source did not return data.")
+        browser("wait", "--text", "Previous snapshot: v3")
+        assert_js("document.querySelector('#bound-data tbody').rows.length === 1")
+        browser("screenshot", str(root.parent / "result-data-graph.png"))
+        return "/fixture-data-revoke\r"
+
+    def approve_first(_data):
+        assert not entries("read") and not entries("sample-read"), "The source was read before confirmation"
+        return "\r"
+
+    steps = [("DATA_FIXTURE_READY", "/fixture-data\r"), ("Open local result", open_first), ("Authorize read for R1.1?", approve_first)]
+    if case == "iris":
+        steps += [("3 sample rows delivered.", sample_delivered), ("DATA_FIXTURE_READY", scoped_summary_received),
+                   ("Authorize read for R1.1?", "\r"),
+                  ("DATA_APPROVAL_ENDED_2", sample_revoked_after_read), ("DATA_REVOKED", revoke_seen),
+                  ("Open local result", summary_only), ("DATA_FIXTURE_READY", "/fixture-data-exit\r")]
+    else:
+        steps += [("DATA_APPROVAL_ENDED_1", linked_delivered), ("Authorize read for R1.1?", "\r"),
+                  ("DATA_APPROVAL_ENDED_2", refreshed), ("Authorize read for R1.1?", "\r"),
+                  ("DATA_APPROVAL_ENDED_3", removed), ("Authorize read for R1.1?", "\r"),
+                  ("DATA_APPROVAL_ENDED_4", failure), ("DATA_REVOKED", revoke_seen)]
+    with result_browser(root, env, executable, browser_tmp, init_script=reconnect_fixture) as browser:
+        output = FIXTURE.terminal(command, root, env, steps, 140, timeout=50)
+    assert len(entries("model")) == (3 if case == "iris" else 1)
+    assert not any(event["restricted"] for event in entries("model"))
+    if case == "iris":
+        assert b"150 Iris records. Setosa 50, versicolor 50, virginica 50." in output
+    forbidden = re.compile(rb"iris-(sample|test-credential)-[a-f0-9-]{36}")
+    persisted = [*Path(env["PI_CODING_AGENT_DIR"]).rglob("*.jsonl"), root / "trace.jsonl"]
+    assert not forbidden.search(output) and all(not forbidden.search(path.read_bytes()) for path in persisted)
+    print(f"result-data-{case}: PASS ({root})", flush=True)
+
+
 def run(root, harness, standalone, pi, case, screenshots, executable, browser_tmp):
     env, cmd = FIXTURE.prepare(root, standalone, pi, "reuse" if case == "lost" else case)
     refresh = root / "refresh"
@@ -835,8 +1028,8 @@ def main():
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
     cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect",
-             "result-actions", "result-question", "result-overlap", "result-followup"]
-    parser.add_argument("--case", choices=cases, action="append")
+             "result-actions", "result-question", "result-overlap", "result-followup", "result-data-graph"]
+    parser.add_argument("--case", choices=[*cases, "result-data-iris"], action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
     args.evidence.mkdir(parents=True, exist_ok=True)
@@ -870,6 +1063,8 @@ def main():
                         run_result_overlap(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     elif case == "result-followup":
                         run_result_followup(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case in {"result-data-graph", "result-data-iris"}:
+                        run_result_data(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp, case.removeprefix("result-data-"))
                     else:
                         run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable, browser_tmp)
 

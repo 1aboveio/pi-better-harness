@@ -29,7 +29,8 @@ PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
-         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES, "page-question", "page-followup"]
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES,
+         "page-question", "page-followup", "data-graph"]
 
 
 def invoke(command, root, env):
@@ -294,6 +295,8 @@ def run(case, root, packaged, pi):
         return run_page(case, root, packaged, pi)
     if case == "page-question":
         return run_public_question(root, packaged, pi)
+    if case == "data-graph":
+        return run_controlled_registration(root, packaged, pi)
     label = case
     if case in ("reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress"):
         case = "reuse"
@@ -494,6 +497,45 @@ def run_public_question(root, packaged, pi, browser_check=None):
         assert len(requests) == 1 and not resumed
     assert len(turns) == 1 and turns[0]["requests"] == len(requests)
     print(f"page-question: PASS ({root})", flush=True)
+
+
+def prepare_data(root, packaged, pi, case):
+    env, _ = prepare(root, packaged, pi, f"page-data-{case}")
+    env.update(UI_DATA_PACKAGE=str(packaged), UI_DATA_CASE_FILE=str(root / "source.json"))
+    if case == "iris":
+        env["UI_IRIS_CSV"] = str(Path(os.environ["UI_IRIS_CSV"]).resolve(strict=True))
+    command = [pi, "--offline", "-nc", "-e", str(HERE / "fixtures/data-driver.ts"),
+               "--tools", "ui_render", "--model", "data-proof/proof", "Start the data fixture."]
+    return env, command
+
+
+def run_controlled_registration(root, packaged, pi):
+    env, command = prepare_data(root, packaged, pi, "graph")
+    opener = build_opener(ProxyHandler({}))
+
+    def open_link(data):
+        link = LINK.search(data)
+        assert link, "Missing local result link"
+        parts = urlsplit(link.group().decode())
+        result_id, credential = parts.fragment.split(".")
+        base = f"{parts.scheme}://{parts.netloc}/result/{result_id}/instances"
+        with opener.open(Request(base, headers={"Authorization": f"Bearer {credential}"}, method="POST"), timeout=2) as response:
+            payload = json.load(response)
+        assert payload["binding"] == {"action": "refresh", "scope": "local-issues · release-test · issues, statuses and blocking links"}
+        assert payload["controlled"] is True and payload["table"]["rows"] == []
+        endpoint = f"{base}/{payload['instance']['instanceId']}/action"
+        try:
+            opener.open(Request(endpoint, headers={"Authorization": f"Bearer {credential}"}, method="POST"), timeout=2)
+        except HTTPError as error:
+            with error:
+                assert error.code == 404 and error.read() == b""
+        else:
+            raise AssertionError("Publication credential admitted a Data action")
+        return "/fixture-data-exit\r"
+
+    terminal(command, root, env, [("DATA_FIXTURE_READY", "/fixture-data\r"), ("Open local result", open_link)], 140)
+    assert trace(root) == [{"kind": "model", "restricted": False}], "Registration or opening triggered additional work"
+    print(f"data-graph: PASS ({root})", flush=True)
 
 
 def live(root, env, base):

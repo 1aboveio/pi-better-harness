@@ -17,7 +17,8 @@ export function resultTurns(pi: ExtensionAPI) {
   let blockedByPrompt = false;
   let active: Explanation | undefined;
 
-  const canStart = (ctx: ExtensionContext) => !active && !blockedByPrompt && ctx.isIdle() && !ctx.hasPendingMessages() && !!ctx.model;
+  const idle = (ctx: ExtensionContext) => !active && !blockedByPrompt && ctx.isIdle() && !ctx.hasPendingMessages();
+  const canStart = (ctx: ExtensionContext) => idle(ctx) && !!ctx.model;
   const owns = (message: { role: string }, id: string) => message.role === "custom" &&
     "customType" in message && message.customType === MESSAGE_TYPE && "details" in message && message.details === id;
 
@@ -80,6 +81,7 @@ export function resultTurns(pi: ExtensionAPI) {
   });
 
   return {
+    idle,
     canStart,
     start(ctx: ExtensionContext, request: ResultRequest) {
       if (!canStart(ctx) || !request.current()) return false;

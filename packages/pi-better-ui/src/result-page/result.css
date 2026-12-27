@@ -10,10 +10,13 @@ body { margin: 0; }
 main { max-width: 68rem; margin: 0 auto; padding: 2rem 1rem; }
 h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1.25rem; overflow-wrap: anywhere; }
 label { display: block; font-weight: 600; margin-bottom: .25rem; }
-input { box-sizing: border-box; width: min(100%, 26rem); min-height: 2.5rem; font: inherit; padding: .375rem .625rem; border: 1px solid var(--line); border-radius: .25rem; }
-button { min-height: 2.5rem; margin-top: .25rem; font: inherit; }
+input[type="search"] { box-sizing: border-box; width: min(100%, 26rem); min-height: 2.5rem; font: inherit; padding: .375rem .625rem; border: 1px solid var(--line); border-radius: .25rem; }
+#controls button { min-height: 2.5rem; margin-top: .25rem; font: inherit; }
 #status { color: var(--muted); margin: .75rem 0; }
-#results { overflow-x: auto; border: 1px solid var(--line); border-radius: .25rem; }
+#results, #data-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: .25rem; }
+#bound-data { margin-top: 1.25rem; overflow-wrap: anywhere; }
+#bound-data h2 { font-size: 1.125rem; }
+#data-version, #data-status { color: var(--muted); }
 table { border-collapse: collapse; width: 100%; }
 th, td { padding: .5rem .75rem; text-align: start; vertical-align: top; min-width: 5rem; max-width: 26rem; overflow-wrap: anywhere; }
 th { background: var(--header); }

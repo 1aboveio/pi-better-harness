@@ -6,9 +6,9 @@ export const RESULT_COMPONENT = "table";
 export const ACTION_TIMEOUT_MS = 45_000;
 const MAX_EXPLANATION_BYTES = 16 * 1024;
 
-type RequestAddress = ResultTarget & { component: typeof RESULT_COMPONENT; requestId: number };
+export type RequestAddress = ResultTarget & { component: typeof RESULT_COMPONENT; requestId: number };
 export type ResultAction = RequestAddress & (
-  { action: "explain" | "cancel" } | { action: "answer"; questionId: string; row: number }
+  { action: "explain" | "cancel" | "sample" | "refresh" } | { action: "answer"; questionId: string; row: number }
 );
 
 export type ResultReturn = { kind: "text"; text: string } | { kind: "failed" | "timeout" };
@@ -40,7 +40,7 @@ export function parseResultAction(value: unknown): ResultAction | undefined {
   if (value.action === "answer") {
     if (Object.keys(value).length !== 10 || typeof value.questionId !== "string" || !uuid.test(value.questionId) ||
         !Number.isSafeInteger(value.row) || Number(value.row) < 0) return;
-  } else if ((value.action !== "explain" && value.action !== "cancel") || Object.keys(value).length !== 8) return;
+  } else if (!["explain", "cancel", "sample", "refresh"].some(action => action === value.action) || Object.keys(value).length !== 8) return;
   return value as ResultAction;
 }
 

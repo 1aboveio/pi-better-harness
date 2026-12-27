@@ -74,6 +74,12 @@ UI_IRIS_CSV=/absolute/path/to/iris.csv python3 packages/pi-better-ui/test/instal
 
 The default installed suite runs `iris-admission` and `iris-denied` without a CSV. The opt-in `iris` case uses the pinned file and observes Pi's serialized model requests on a loopback test endpoint.
 
+For a fixed browser table, use `irisResult(source, ctx.cwd, sessionId, currentCredential)` from `src/iris-result.ts` in an explicit trusted Pi command. Display the returned summary in Pi and publish the prepared result with `publishControlledResult`. A summary-only account gets the totals. A sample-authorized account can request the displayed virginica scope of three rows and three fields. The request requires confirmation in Pi and goes back to the initiating tab. Live grants and checkout-scoped credentials stay in the source adapter.
+
+`linkedResult(source, sessionId)` from `src/linked-result.ts` prepares a fixed page for a trusted read-only issue adapter. The adapter supplies the registered authority, a live grant with its revision, and bounded paginated queries for issues, statuses, and blocking links. The page reads only after **Refresh data** and confirmation in Pi. Review the frame shape and revocation requirements before connecting another consumer. [Controlled Data binding](PROTOCOL.md#controlled-data-binding)
+
+For the real CSV browser journey, set `UI_IRIS_CSV` to the pinned file and run `packages/pi-better-harness/test/interactive-selection.browser.py` with `--case result-data-iris`, a fresh `--evidence` directory and the local Chromium executable. The default browser suite exercises `result-data-graph` using a scoped local issue fixture.
+
 ## Reproduce with synthetic sources
 
 From the repository root after `npm ci`, run the focused tests and the installed acceptance test on macOS or Linux. Use Python 3.12 or later and set `--pi` to the desired Pi CLI.
