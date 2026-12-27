@@ -24,6 +24,7 @@ type Ticket = {
 const missing = "No current snapshot. Ask the user before reading again.";
 const updateFailure = "The result view could not be updated. The terminal answer remains available.";
 const updateCapacity = "The interactive result limit has been reached. Close an interactive result tab and try again.";
+const updateMemory = "The local result session memory budget has been reached. Close a result tab and try again.";
 const solo = (name: string) => `Call ${name} alone as a top-level tool.`;
 const output = (text: string, terminate = false) => ({ content: [{ type: "text" as const, text }], details: {}, ...(terminate ? { terminate } : {}) });
 const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
@@ -202,7 +203,7 @@ export default function (pi: ExtensionAPI) {
       const ok = update && update.admission.turn === pageTurn && pageTurn.latest === update.admission &&
         finalText && !("aborted" in event && event.aborted) && !update.signal?.aborted &&
         browser === update.target.server && await update.target.server.prepareReplacement(update.target.target, update.replacement);
-      if (ok !== true) ctx.ui.notify(ok === "capacity" ? updateCapacity : updateFailure, "warning");
+      if (ok !== true) ctx.ui.notify(ok === "memory" ? updateMemory : ok === "capacity" ? updateCapacity : updateFailure, "warning");
     }
     const page = pendingPage;
     pendingPage = undefined;
@@ -243,7 +244,7 @@ export default function (pi: ExtensionAPI) {
       onReconnect: followup.reconnected,
       onReplace: followup.replaced,
       onUpdateFailure: capacity => {
-        if (scope === scopeOf(ctx)) ctx.ui.notify(capacity ? updateCapacity : updateFailure, "warning");
+        if (scope === scopeOf(ctx)) ctx.ui.notify(capacity === "memory" ? updateMemory : capacity ? updateCapacity : updateFailure, "warning");
       },
       onSelection(selection) {
         try { followup.selected(selection); }
