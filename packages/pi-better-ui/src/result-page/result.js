@@ -6,8 +6,8 @@ const controls = document.querySelector("#controls");
 const filter = document.querySelector("#filter");
 const status = document.querySelector("#status");
 const results = document.querySelector("#results");
-const head = document.querySelector("thead");
-const body = document.querySelector("tbody");
+const head = results.querySelector("thead");
+const body = results.querySelector("tbody");
 
 let release = () => {};
 
@@ -33,7 +33,7 @@ async function openResult() {
     method: "POST", headers: { Authorization: `Bearer ${token}` }, credentials: "omit", cache: "no-store",
   });
   if (!response.ok) return unavailable();
-  const { instance, expiresIn, table: { title, columns, rows } } = await response.json();
+  const { instance, expiresIn, controlled, binding, table: { title, columns, rows } } = await response.json();
   const deadline = requestStarted + expiresIn;
   const path = `${route}/${instance.instanceId}`;
   const headers = { Authorization: `Bearer ${instance.token}` };
@@ -44,10 +44,16 @@ async function openResult() {
   let committedFilter = "";
   let submitted;
   let queued;
-  const actions = resultActions(path, headers, lifetime.signal, instance.label, rows, () => ({
+  const currentTarget = () => ({
     resultId, instanceId: instance.instanceId, viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion,
-  }));
-  const updateActions = () => actions.available(!!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined);
+  });
+  const actions = controlled ? undefined : resultActions(path, headers, lifetime.signal, instance.label, rows, currentTarget);
+  let data;
+  const updateActions = () => {
+    const ready = !!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined;
+    actions?.available(ready);
+    data?.available(ready);
+  };
   const deadlineTimer = setTimeout(unavailable, Math.max(0, deadline - performance.now()));
   let socket, retryTimer, connectTimer;
   release = () => {
@@ -60,6 +66,11 @@ async function openResult() {
     void fetch(path, { method: "DELETE", headers, credentials: "omit", keepalive: true }).catch(() => {});
   };
   if (!Number.isFinite(expiresIn) || performance.now() >= deadline) return unavailable();
+  if (binding) {
+    const { resultData } = await import("/data.js");
+    if (lifetime.signal.aborted) return;
+    data = resultData(path, headers, lifetime.signal, binding, currentTarget);
+  }
 
   heading.textContent = document.title = title;
   label.textContent = instance.label;
@@ -102,10 +113,11 @@ async function openResult() {
       if (!row.hidden) visible.push(index);
     });
     results.hidden = visible.length === 0;
-    status.textContent = `${visible.length} of ${indexed.length} rows`;
+    status.textContent = controlled && !rows.length ? "" : `${visible.length} of ${indexed.length} rows`;
     const changed = !lastVisible || lastVisible.length !== visible.length || visible.some((row, i) => row !== lastVisible[i]);
     lastVisible = visible;
-    actions.selection(visible, changed);
+    actions?.selection(visible, changed);
+    if (changed) data?.selectionChanged();
     return visible.length === indexed.length ? null : visible;
   };
 
@@ -154,10 +166,10 @@ async function openResult() {
     if (lifetime.signal.aborted || performance.now() >= deadline) return unavailable();
     const ws = socket = new WebSocket(`ws://${location.host}${path}/events`, ["pi-result-v1", `tab.${instance.token}`]);
     connectTimer = setTimeout(() => ws.close(), 2000);
-    ws.onmessage = ({ data }) => {
+    ws.onmessage = ({ data: payload }) => {
       if (lifetime.signal.aborted || socket !== ws) return;
       if (performance.now() >= deadline) return unavailable();
-      const event = JSON.parse(data);
+      const event = JSON.parse(payload);
       if (event.resultId !== resultId || event.instanceId !== instance.instanceId || event.viewVersion !== instance.viewVersion) return unavailable();
       if (event.kind === "ready") {
         clearTimeout(connectTimer);
@@ -169,12 +181,14 @@ async function openResult() {
         filter.value = committedFilter;
         retries = 0;
         filter.disabled = false;
-        controls.hidden = false;
-        actions.connected(event.question);
+        controls.hidden = controlled && !rows.length;
+        actions?.connected(event.question);
+        data?.connected();
         render();
         updateActions();
       } else if (event.connectionVersion !== connectionVersion) return unavailable();
-      else if (event.kind === "action") return actions.receive(event);
+      else if (event.kind === "action") return actions?.receive(event);
+      else if (event.kind === "data") return data?.receive(event);
       else if (event.kind !== "selection") return unavailable();
       status.dataset.selectionVersion = String(event.selectionVersion);
     };
@@ -182,7 +196,8 @@ async function openResult() {
       if (lifetime.signal.aborted || socket !== ws) return;
       clearTimeout(connectTimer);
       connectionVersion = 0;
-      actions.disconnected();
+      actions?.disconnected();
+      data?.disconnected();
       filter.disabled = true;
       if (code === 4001 || retries === 3) return unavailable();
       retryTimer = setTimeout(connect, 200 * 2 ** retries++);

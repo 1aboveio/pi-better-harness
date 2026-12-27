@@ -32,6 +32,20 @@
       <p id="action-status" role="status"></p>
       <p id="explanation" aria-live="polite" hidden></p>
     </section>
+    <section id="bound-data" aria-labelledby="data-title" hidden>
+      <h2 id="data-title"></h2>
+      <p id="data-scope"></p>
+      <button id="read-data" type="button" aria-describedby="data-scope" disabled></button>
+      <p id="data-status" role="status"></p>
+      <div id="data-content" hidden>
+        <label for="data-filter">Filter data</label>
+        <input id="data-filter" type="search" autocomplete="off" spellcheck="false">
+        <p id="data-version"></p>
+        <div id="data-scroll" role="region" aria-label="Bound data" tabindex="0">
+          <table><thead></thead><tbody></tbody></table>
+        </div>
+      </div>
+    </section>
   </main>
 </body>
 </html>

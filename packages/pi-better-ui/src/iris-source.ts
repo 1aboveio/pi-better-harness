@@ -194,5 +194,5 @@ export function createIrisSource({ path, authenticate, now = () => performance.n
     });
   }
 
-  return Object.freeze({ summarize, bindTarget });
+  return Object.freeze({ summarize, bindTarget, grant: (workspace: string, access: Access | undefined) => identity(workspace, access, false) });
 }

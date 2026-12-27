@@ -5,6 +5,7 @@ import { capabilities, capabilitiesSchema } from "./capabilities.ts";
 import { Interaction, VERSION, type Availability, type PiUiHandle } from "./interaction.ts";
 import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
 import { resultTurns } from "./result-turn.ts";
+import { CONTROLLED_RESULT, type ControlledPublication, type ControlledResult } from "./result-data.ts";
 import type { ResultServer } from "./result-server.ts";
 import { bindResultSchema, bindSchema, copyResult, project, publicQuestion, publicTable, record, renderSchema, summary, type Completion, type Projection } from "./view.ts";
 
@@ -120,6 +121,14 @@ export default function (pi: ExtensionAPI) {
       clearBrowser();
     }
   });
+  pi.events.on(CONTROLLED_RESULT, (value: unknown) => {
+    if (!record(value) || typeof value.accept !== "function" || !record(value.ctx) || !record(value.result)) return;
+    const { ctx, result, accept } = value as ControlledPublication;
+    if (!registered || ctx.mode !== "tui" || !ctx.hasUI || scope !== scopeOf(ctx) ||
+        result.workspace !== ctx.cwd || result.session !== ctx.sessionManager.getSessionId()) return;
+    const epoch = browserEpoch;
+    accept(publishResult(ctx, result.body, () => epoch === browserEpoch && scope === scopeOf(ctx) && result.available(), undefined, result));
+  });
   pi.on("mcp_servers_change", invalidate);
   pi.on("session_start", (_event, ctx) => {
     clear();
@@ -170,7 +179,8 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  async function publishResult(ctx: ExtensionContext, body: string, available: () => boolean, question?: Parameters<ResultServer["publish"]>[2]) {
+  async function publishResult(ctx: ExtensionContext, body: string, available: () => boolean,
+      question?: Parameters<ResultServer["publish"]>[2], controlled?: ControlledResult) {
     // Pi can explicitly capture raw terminal render output for debugging.
     if (process.env.PI_TUI_WRITE_LOG || process.env.PI_TUI_DEBUG === "1" || process.env.PI_TUI_DEBUG_REDRAW === "1") {
       throw new Error("Terminal render logging is enabled.");
@@ -187,8 +197,11 @@ export default function (pi: ExtensionAPI) {
       onSelection: selection => pi.events.emit("pi-ui/result:selection", selection),
       canExplain: () => scope === scopeOf(ctx) && turns.canStart(ctx),
       onExplain: request => scope === scopeOf(ctx) && turns.start(ctx, request),
+      canReadData: () => scope === scopeOf(ctx) && turns.idle(ctx),
+      approveData: (label, range, signal) => ctx.ui.confirm(`Authorize read for ${label}?`, range, { signal }),
+      onData: (label, kind, count) => ctx.ui.notify(`${label}: ${count} ${kind === "iris-sample" ? "sample rows" : "linked issues"} delivered.`, "info"),
     });
-    const { reference, label } = await browser.publish(body, available, question);
+    const { reference, label } = await browser.publish(body, available, question, controlled);
     if (available()) ctx.ui.notify(`\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
   }
 
