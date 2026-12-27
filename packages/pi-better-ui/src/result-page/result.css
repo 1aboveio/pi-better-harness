@@ -15,6 +15,7 @@ input[type="search"] { box-sizing: border-box; width: min(100%, 26rem); min-heig
 #results, #data-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: .25rem; }
 #bound-data { margin-top: 1.25rem; overflow-wrap: anywhere; }
 #bound-data h2 { font-size: 1.125rem; }
+#data-scope { white-space: pre-line; }
 #data-version, #data-status { color: var(--muted); }
 table { border-collapse: collapse; width: 100%; }
 th, td { padding: .5rem .75rem; text-align: start; vertical-align: top; min-width: 5rem; max-width: 26rem; overflow-wrap: anywhere; }

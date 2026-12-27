@@ -542,6 +542,10 @@ def run_result_data(root, standalone, pi, executable, browser_tmp, case):
             assert "virginica · up to 3 rows" in browser("get", "text", "#data-scope")
             browser("fill", "#filter", "virginica")
             browser("wait", "--text", "1 of 3 rows")
+        else:
+            visible_scope = browser("get", "text", "#data-scope")
+            assert visible_scope.splitlines() == list(FIXTURE.LINKED_SCOPE_LINES), f"Linked pre-click disclosure: {visible_scope!r}"
+            assert_js("document.querySelector('#data-content').hidden && document.querySelector('#bound-data tbody').rows.length === 0")
         assert not entries("read") and not entries("sample-read") and len(entries("summary-read")) == int(case == "iris")
         click(action)
         return ""
@@ -627,11 +631,21 @@ def run_result_data(root, standalone, pi, executable, browser_tmp, case):
         browser("screenshot", str(root.parent / "result-data-graph.png"))
         return "/fixture-data-revoke\r"
 
-    def approve_first(_data):
+    def approve_first(data):
         assert not entries("read") and not entries("sample-read"), "The source was read before confirmation"
+        if case == "graph":
+            title = b"Authorize read for R1.1?"
+            assert title in data, "Missing Pi confirmation title"
+            confirmation = data[data.rindex(title):]
+            offset = 0
+            for line in FIXTURE.LINKED_SCOPE_LINES:
+                match = confirmation.find(line.encode(), offset)
+                assert match >= 0, f"Missing linked disclosure in Pi confirmation: {line}"
+                offset = match + len(line.encode())
         return "\r"
 
-    steps = [("DATA_FIXTURE_READY", "/fixture-data\r"), ("Open local result", open_first), ("Authorize read for R1.1?", approve_first)]
+    first_confirmation = "Authorize read for R1.1?" if case == "iris" else FIXTURE.LINKED_SCOPE_LINES[-1]
+    steps = [("DATA_FIXTURE_READY", "/fixture-data\r"), ("Open local result", open_first), (first_confirmation, approve_first)]
     if case == "iris":
         steps += [("3 sample rows delivered.", sample_delivered), ("Authorize read for R1.1?", "\r"),
                   ("DATA_APPROVAL_ENDED_2", sample_revoked_after_read), ("DATA_REVOKED", revoke_seen),
