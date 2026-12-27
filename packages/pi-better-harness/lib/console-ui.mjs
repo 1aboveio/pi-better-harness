@@ -1,4 +1,4 @@
-import { agentDirectory, icon, mountShell, observeSupervisorPending } from "/console-shell.mjs";
+import { agentDirectory, icon, liveSupervisor, mountShell, observeSupervisorPending } from "/console-shell.mjs";
 import { localInventorySessionId, mountHistoricalConversation, sessionDetail } from "/local-session-ui.mjs";
 import { historyHref, mountSupervisor, mountSupervisorEvents, observeSupervisorSession, reviewHref } from "/supervisor-ui.mjs";
 import { themePreference } from "/session-theme.mjs";
@@ -147,7 +147,7 @@ function sessions() {
       const cell = tr.insertCell();
       cell.append(a);
       let reviewLink;
-      if (page === "sessions") {
+      if (liveSupervisor && page === "sessions") {
         reviewLink = box("a", "session-review-link", "Supervisor review");
         showReview(id, reviewLink);
         cell.append(reviewLink);
@@ -219,8 +219,8 @@ function sessions() {
   };
 }
 function detail() {
-  const {screen,meta,status,describe,observe} = sessionDetail(false, observeSession);
-  observe(sessionId);
+  const {screen,meta,status,describe,observe} = sessionDetail(false, liveSupervisor ? observeSession : undefined);
+  observe?.(sessionId);
   let generation = 0, timer, previous;
   const read = async () => {
     const request = generation;
@@ -242,7 +242,7 @@ function detail() {
     } catch (error) {
       if (request !== generation) return;
       previous = undefined; screen.textContent = ""; meta.textContent = ""; report(error);
-      observe(sessionId);
+      observe?.(sessionId);
     }
     timer = setTimeout(read,750);
   };
@@ -741,8 +741,8 @@ function observeSession(info) {
     observe(id, lastEvent);
   };
 }
-const {setSupervisorPending} = mountShell(sessionList ?? supervisorLocalSessions, observeSession);
-if (token) observeSupervisorPending(() => {
+const {setSupervisorPending} = mountShell(sessionList ?? supervisorLocalSessions, liveSupervisor ? observeSession : undefined);
+if (liveSupervisor && token) observeSupervisorPending(() => {
   void refreshSupervisorEvent?.();
   return requestReview("pending");
 }, setSupervisorPending);
@@ -772,7 +772,7 @@ async function overview(action = "console_status") {
   controls.replaceChildren(); if (!sessionList) content.replaceChildren(); el("notice").textContent = "";
   el("connection").replaceChildren();
   if (sessionId) return detail();
-  const refresh = button("Refresh",()=>{ if (token) loadReviews().catch(() => {}); return overview(); }); refresh.prepend(icon("refresh-cw"));
+  const refresh = button("Refresh",()=>{ if (liveSupervisor && token) loadReviews().catch(() => {}); return overview(); }); refresh.prepend(icon("refresh-cw"));
   el("actions").replaceChildren(refresh);
   if (inspect) return inventory();
   if (page === "supervisor-settings") return supervisorSettings();
@@ -786,7 +786,7 @@ async function overview(action = "console_status") {
 if (archivedSession) {
   mountHistoricalConversation({content, api, sessionId, title:el("title"), subtitle:el("subtitle")}).catch(report);
 } else if (page === "experiments" || page === "supervisor-profiles") {
-  if (token) loadReviews().catch(() => {});
+  if (liveSupervisor && token) loadReviews().catch(() => {});
   import("/experiments-ui.mjs").then(({mountExperiments, mountProfiles}) =>
     (page === "experiments" ? mountExperiments : mountProfiles)({content, controls, api, status:el("notice")})).catch(report);
 } else if (page === "settings") {
@@ -805,7 +805,7 @@ if (archivedSession) {
 } else if (page === "supervisor" || page === "supervisor-pending") {
   mountSupervisor({request:requestReview,loadList:loadReviews,content,actions:el("actions"),status:el("notice")});
 } else {
-  if (token && page !== "supervisor-settings") {
+  if (liveSupervisor && token && page !== "supervisor-settings") {
     loadReviews().catch(() => {});
     addEventListener("pageshow", event => { if (event.persisted) loadReviews().catch(() => {}); });
   }

@@ -18,8 +18,15 @@ import { foregroundProfile } from "../packages/harness-settings/runtime-profile.
 import { verifyManagedFallbackState } from "../packages/harness-settings/runtime-fallback-state.ts";
 import { openStore } from "../packages/operation-coordinator/index.ts";
 
-for (const resumed of [false, true]) {
-  test(`ordinary Pi input with a stalled runtime handshake in a ${resumed ? "restored" : "fresh"} session`, { timeout: 15000 }, async t => {
+for (const [resumed, supervisorFlag] of [[false, undefined], [false, "1"], [true, "1"]]) {
+  test(`ordinary Pi input with a stalled runtime handshake in a ${resumed ? "restored" : "fresh"} session (Supervisor ${supervisorFlag ?? "unset"})`, { timeout: 15000 }, async t => {
+    const previousFlag = process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+    if (supervisorFlag) process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = supervisorFlag;
+    else delete process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+    t.after(() => {
+      if (previousFlag === undefined) delete process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+      else process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = previousFlag;
+    });
     const root = realpathSync(mkdtempSync("/tmp/pi-startup-"));
     const previous = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = root;
@@ -111,7 +118,13 @@ for (const resumed of [false, true]) {
     assert.ok(!session.getActiveToolNames().includes("supervisor_followup"));
     handshake.resolve();
     await t.waitFor(() => assert.ok(session.getActiveToolNames().includes("wait_for_operations")));
-    await t.waitFor(() => assert.ok(session.getActiveToolNames().includes("supervisor_followup")));
+    if (supervisorFlag) {
+      await t.waitFor(() => assert.ok(session.getActiveToolNames().includes("supervisor_followup")));
+      assert.ok(session.getActiveToolNames().includes("supervisor_consult"));
+    } else {
+      assert.deepEqual(session.getActiveToolNames().filter(name => name.startsWith("supervisor_")), []);
+      assert.ok(!foregroundProfile(root).capabilityStatus().enabled.some(name => name.startsWith("Supervisor")));
+    }
     assert.equal(requests.filter(type => type === "runtime_get_status").length, 1);
     if (resumed) {
       await t.waitFor(() => assert.ok(subscriptions.some(scope => scope.background) && subscriptions.some(scope => !scope.background)));

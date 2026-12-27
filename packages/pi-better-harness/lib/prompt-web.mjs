@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { supervisorFeatureEnabled } from "pi-better-server/src/runtime/supervisor-feature.mjs";
 import { hostInventories, mcpAuthenticator } from "./console-inventory.mjs";
 import { currentInstructions, manageInstructions, validateInstructionsPrompt } from "./instructions.mjs";
 import { readHarnessDefaults, updateHarnessDefault } from "./install-settings.mjs";
@@ -10,6 +11,10 @@ import { managerAction } from "./prompt-manager.mjs";
 import { codexTemplateCatalog, readCodexTemplate } from "./codex-model-prompt.mjs";
 import { evaluateSessions, sessionSelection } from "./prompt-sessions.mjs";
 import { webUiDisabledMessage, webUiEnabled } from "./web-ui-flag.mjs";
+
+const liveSupervisorPage = /^\/supervisor(?:\/(?:events|pending|settings))?$/;
+const liveSupervisorActions = new Set(["supervisor_settings", "supervisor_catalog", "supervisor_reviews", "supervisor_runtime_status"]);
+const liveSupervisorDisabled = "Live Supervisor is disabled.";
 
 async function readJson(req) {
   const chunks = [];
@@ -22,7 +27,7 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks));
 }
 
-async function listen(dispatch, ui = false, agentDir, standaloneCatalog = false) {
+async function listen(dispatch, { ui = false, agentDir, standaloneCatalog = false, liveSupervisor = false } = {}) {
   if (!webUiEnabled()) throw Error(webUiDisabledMessage);
   const token = randomBytes(32).toString("hex");
   let origin;
@@ -34,6 +39,10 @@ async function listen(dispatch, ui = false, agentDir, standaloneCatalog = false)
     const terminalStyles = /^\/sessions\/[\w-]+(?:\?|$)/.test(req.url) ? " 'unsafe-inline'" : "";
     res.setHeader("content-security-policy", `default-src 'none'; script-src 'self'; style-src 'self'${terminalStyles}; img-src 'self'; connect-src 'self' ws://127.0.0.1:${server.address().port}; frame-ancestors 'none'; base-uri 'none'`);
     if ("http://" + req.headers.host !== origin) { res.writeHead(403).end(); return; }
+    const pathname = req.url.split("?")[0];
+    if (ui && req.method === "GET" && !liveSupervisor && liveSupervisorPage.test(pathname)) {
+      res.writeHead(404).end(); return;
+    }
     const assets = { "/": ["prompt.html", "text/html"], "/manager.js": ["prompt-ui.mjs", "text/javascript"],
       "/xterm.mjs":[new URL("xterm.mjs",import.meta.resolve("@xterm/xterm")).href,"text/javascript"],
       "/xterm.css":[new URL("../css/xterm.css",import.meta.resolve("@xterm/xterm")).href,"text/css"],
@@ -56,7 +65,6 @@ async function listen(dispatch, ui = false, agentDir, standaloneCatalog = false)
       "/prompt-layout.mjs":["prompt-layout.mjs","text/javascript"],
       "/markdown.mjs":[import.meta.resolve("marked"),"text/javascript"],
       "/prompt-report.mjs": ["prompt-report.mjs", "text/javascript"], "/manager.css": ["prompt.css", "text/css"] };
-    const pathname = req.url.split("?")[0];
     const page = /^\/(?:server|sessions(?:\/[\w-]+)?|supervisor(?:\/(?:settings|events|pending|profiles))?|experiments(?:\/(?:replay|datasets|results|history))?|catalog|skills|tools|mcp|settings)$/.test(pathname) ? ["console.html","text/html"] : assets[pathname];
     if (ui && req.method === "GET" && page && Array.isArray(page)) {
       const [file, type] = page;
@@ -70,6 +78,9 @@ async function listen(dispatch, ui = false, agentDir, standaloneCatalog = false)
           sourceChatBundle ??= import("./build-session-chat.mjs").then(async ({ buildSessionChat }) =>
             (await buildSessionChat()).outputFiles[0].contents);
           body = await sourceChatBundle;
+        }
+        if (liveSupervisor && type === "text/html") {
+          body = body.toString().replace("<head>", '<head><meta name="live-supervisor" content="1">');
         }
         res.writeHead(200, { "content-type": type.startsWith("text/") ? type + "; charset=utf-8" : type }).end(body);
       } catch (error) {
@@ -89,6 +100,10 @@ async function listen(dispatch, ui = false, agentDir, standaloneCatalog = false)
     }
     try {
       const args = readDefaults ? undefined : await readJson(req);
+      if (!roleDefaults && ui && !liveSupervisor && liveSupervisorActions.has(args?.action)) {
+        res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: liveSupervisorDisabled }));
+        return;
+      }
       let result;
       if (roleDefaults) {
         const catalog = await import("./console-catalog.mjs");
@@ -129,12 +144,17 @@ function connections(dir, id) {
   });
 }
 export async function startPromptWeb(dir, catalogContext, promptConnection, experimentPorts) {
+  const liveSupervisor = supervisorFeatureEnabled();
   const inventory = hostInventories(dir);
   const authenticate = mcpAuthenticator(dir);
   let experiments;
   const web = await listen(async args => {
     if (args.action === "experiments") {
       const eventRequest = async (op, fields) => {
+        if (!liveSupervisor) {
+          if (op === "event-history") return { events: [] };
+          throw Error(liveSupervisorDisabled);
+        }
         const { consoleDaemon } = await import("./console-daemon.mjs");
         return consoleDaemon(dir, {action:"supervisor_reviews", op, ...fields});
       };
@@ -232,7 +252,7 @@ export async function startPromptWeb(dir, catalogContext, promptConnection, expe
       catch (e) { problem = e.message; session = null; }
     }
     return { ...await managerAction(dir, args, session), agentDir: dir, problem, connections: list.map(({ id, name }) => ({ id, name })) };
-  }, true, dir, !catalogContext);
+  }, { ui:true, agentDir:dir, standaloneCatalog:!catalogContext, liveSupervisor });
   return { ...web, close() { experiments?.then(service => service.close(), () => {}); web.close(); } };
 }
 

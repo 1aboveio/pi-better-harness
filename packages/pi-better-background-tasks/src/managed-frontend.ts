@@ -14,7 +14,7 @@ import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, su
 import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure, type DirectBackgroundFrontend } from './direct-frontend.js';
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST, type RuntimeAvailability,
     type RuntimeFailure, type RuntimeModeStatusRequest } from './shared-runtime-mode.ts';
-import { waitForProfile, type foregroundProfile } from './shared-runtime-profile.ts';
+import { supervisorFeatureEnabled, waitForProfile, type foregroundProfile } from './shared-runtime-profile.ts';
 import { isDirectTaskId } from './registry.js';
 import { backgroundWireSchema, mixedBackgroundList } from './tools.js';
 
@@ -119,6 +119,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
     const definitions = new Map<string, any>();
     const managedOnly = new Set(['wait_for_operations', 'acknowledge_operation_result', 'bg_task_wait_cancel', 'bg_task_wait_list', 'watch_delivery']);
     const managedRegistrations: Array<() => void> = [];
+    const supervisorEnabled = supervisorFeatureEnabled();
     let ctx: ExtensionContext | undefined, generation = 0, refresh: Promise<void> | undefined, dirty=false;
     const confirmations = completionReceipts(pi, () => ctx);
     type DetailVersion = { revision: string | undefined; generation: number };
@@ -294,6 +295,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                 const n = item.notification;
                 const type = n.event?.customType;
                 const recovery = type === supervisorRecoveryType;
+                if (recovery && !supervisorEnabled) continue;
                 const recoveryProof = () => captured.sessionManager.getBranch().some((entry: any) => {
                     const message = entry.type === 'custom_message' ? entry : entry.message;
                     return message?.customType === type && message.details?.urgentEventId === item.receiptId;
@@ -460,8 +462,10 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
             return result;
         },
     });
-    if (profile) managedRegistrations.push(registerConsult);
-    else registerConsult();
+    if (supervisorEnabled) {
+        if (profile) managedRegistrations.push(registerConsult);
+        else registerConsult();
+    }
     pi.events?.on?.('pi-better-background-tasks:managed-capability',(request:any)=>{if(ctx&&managedSelected()&&!embeddedSelected()&&typeof request?.accept==='function')request.accept({version:1,assignmentContinuation:1});});
     onBackgroundObservation(pi, () => { void reconcile().catch(() => undefined); });
     const proxy = new Proxy(pi, { get(target, key) {

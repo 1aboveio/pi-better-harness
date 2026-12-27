@@ -44,6 +44,7 @@ import { supervisorEventRuntime } from "./runtime/supervisor-events.ts";
 import { isEventScenario } from "./runtime/supervisor-scenarios.ts";
 import { answerSupervisorDecision, pendingSupervisorDecisions } from "./runtime/supervisor-decisions.ts";
 import { createSupervisorRecovery } from "./runtime/supervisor-recovery.ts";
+import { supervisorFeatureEnabled } from "./runtime/supervisor-feature.mjs";
 
 export interface DaemonOptions extends Partial<LifecycleConfig> {
   /** Defaults to `~/.pi/agent/server` (or `$PI_SERVER_DIR`). */
@@ -230,40 +231,43 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     const legacyControllerAttached = (live: HostedSession[]) => live.some(hosted => hosted.controllerIs(controller =>
       !(controller instanceof ConnectionControl) || reconnectControllers.get(controller) !== true));
     let upgradeFenced = false;
-    const deliveryReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
-      sessionFile: review => deliveryDriftSessionFile(resultRoot, review),
-      liveSession: review => registry.get(review.owner.sessionId)?.session.sessionManager,
-      allowed: review => !upgradeFenced && !registry.ownership.blockedReason(review.owner.sessionId),
-    });
-    const currentReview: CurrentSupervisorReview = review =>
-      isEventScenario(review.scenario) ? events.current(review) : deliveryReview(review);
-    const reviews = controlStore.store.supervisorReviews();
-    const allowed = (id: string) => !upgradeFenced && !registry.ownership.blockedReason(id);
-    const readSupervisorBranch = async (owner: { workspace: string; sessionId: string }, path: string) => {
-      const live = registry.get(owner.sessionId)?.session.sessionManager;
-      if (live) {
-        if (live.getSessionId() === owner.sessionId && realpathSync(live.getCwd()) === owner.workspace) return live.getBranch();
-        return;
-      }
-      return readOwnerBranch(path, owner);
-    };
-    const currentScope = (owner: { workspace: string; sessionId: string }, branch: string, outcome: string) => recipients.verifyScope(owner, branch, outcome);
-    const recovery = createSupervisorRecovery(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
-    const eventJournal = controlStore.store.supervisorEvents();
-    const recipients: SupervisorRecipientRuntime = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => reviews, currentReview, recovery.attach,
-      resultRoot, review => eventJournal.get(review.owner, review.subject)?.trigger === "follow-up");
-    const progress = createDeliveryProgressControl(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
-    const events = supervisorEventRuntime(resultRoot, eventJournal, recipients,
-      id => reviews.getById(id), allowed, row => recovery.list(row, row));
-    const investigationSources = { launch: initializeLaunch, branch: readSupervisorBranch, allowed, log };
-    const supervisorWork = supervisorWorkRuntime(resultRoot, controlStore.store.supervisorWork(), eventJournal, recipients, catalog.supervisor,
-      { ...investigationSources, available: () => !upgradeFenced && !draining });
-    const investigations = supervisorInvestigationRuntime(resultRoot, eventJournal, recipients, catalog.supervisor,
-      investigationSources, supervisorWork);
-    const reviewControl = supervisorReviewControl(reviews, {
-      current: currentReview, event: options.supervisorReviewSources?.event ?? (sessionId => deliveryDriftEvent(resultRoot, sessionId)),
-      queueObserved: (owner, deliveryId) => recipients.queueObserved(owner, deliveryId),
-    }, record => recipients.notify(record));
+    const supervisor = supervisorFeatureEnabled() ? (() => {
+      const deliveryReview = options.supervisorReviewSources?.current ?? createDeliveryReviewVerifier(resultRoot, {
+        sessionFile: review => deliveryDriftSessionFile(resultRoot, review),
+        liveSession: review => registry.get(review.owner.sessionId)?.session.sessionManager,
+        allowed: review => !upgradeFenced && !registry.ownership.blockedReason(review.owner.sessionId),
+      });
+      const currentReview: CurrentSupervisorReview = review =>
+        isEventScenario(review.scenario) ? events.current(review) : deliveryReview(review);
+      const reviews = controlStore.store.supervisorReviews();
+      const allowed = (id: string) => !upgradeFenced && !registry.ownership.blockedReason(id);
+      const readSupervisorBranch = async (owner: { workspace: string; sessionId: string }, path: string) => {
+        const live = registry.get(owner.sessionId)?.session.sessionManager;
+        if (live) {
+          if (live.getSessionId() === owner.sessionId && realpathSync(live.getCwd()) === owner.workspace) return live.getBranch();
+          return;
+        }
+        return readOwnerBranch(path, owner);
+      };
+      const currentScope = (owner: { workspace: string; sessionId: string }, branch: string, outcome: string) => recipients.verifyScope(owner, branch, outcome);
+      const recovery = createSupervisorRecovery(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
+      const eventJournal = controlStore.store.supervisorEvents();
+      const recipients: SupervisorRecipientRuntime = new SupervisorRecipientRuntime(resultRoot, catalog.admission, () => reviews, currentReview, recovery.attach,
+        resultRoot, review => eventJournal.get(review.owner, review.subject)?.trigger === "follow-up");
+      const progress = createDeliveryProgressControl(resultRoot, { allowed, branch: readSupervisorBranch, current: currentScope });
+      const events = supervisorEventRuntime(resultRoot, eventJournal, recipients,
+        id => reviews.getById(id), allowed, row => recovery.list(row, row));
+      const investigationSources = { launch: initializeLaunch, branch: readSupervisorBranch, allowed, log };
+      const work = supervisorWorkRuntime(resultRoot, controlStore.store.supervisorWork(), eventJournal, recipients, catalog.supervisor,
+        { ...investigationSources, available: () => !upgradeFenced && !draining });
+      const investigations = supervisorInvestigationRuntime(resultRoot, eventJournal, recipients, catalog.supervisor,
+        investigationSources, work);
+      const reviewControl = supervisorReviewControl(reviews, {
+        current: currentReview, event: options.supervisorReviewSources?.event ?? (sessionId => deliveryDriftEvent(resultRoot, sessionId)),
+        queueObserved: (owner, deliveryId) => recipients.queueObserved(owner, deliveryId),
+      }, record => recipients.notify(record));
+      return { eventJournal, events, recovery, progress, reviewControl, recipients, work, investigations };
+    })() : undefined;
     const setUpgradeFence = (epoch: string | null) => {
       const lease = acquireMutationStore(realpathSync(getAgentDir()));
       try { lease.store.setUpgradeFence(epoch); } finally { lease.release(); }
@@ -273,7 +277,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     setUpgradeFence(null);
     // A crash can land between accepting the decision and publishing its review.
     // Only the persisted intent can publish. Approval still requires live scope validation.
-    await eventJournal.recoverInvestigationReviews((id: string, error: unknown) => log(`Supervisor review recovery failed for ${id}: ${String(error)}`));
+    await supervisor?.eventJournal.recoverInvestigationReviews((id: string, error: unknown) => log(`Supervisor review recovery failed for ${id}: ${String(error)}`));
     let upgradeCommitted = false;
     let restartOperationId: string | undefined;
     let upgradeBlockers: unknown[] = [];
@@ -429,6 +433,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return;
           }
           if (type === "console_supervisor_reviews") {
+            if (!supervisor) throw new Error("Supervisor is disabled.");
+            const { events, recovery, progress, reviewControl } = supervisor;
             if (!greetedForAgentDirectory || !instanceId) throw new Error("Supervisor review requires the current agent directory.");
             if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
             const releaseControl = controlStore.budget.enter("control");
@@ -559,6 +565,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return reply({ data: subscription.snapshot });
           }
           if (type === SUPERVISOR_RECIPIENT_COMMAND) {
+            if (!supervisor) throw new Error("Supervisor is disabled.");
+            const { events, recipients, investigations } = supervisor;
             if (!greeted) throw new Error("Supervisor recipient requires hello.");
             if (runtimeInFlight >= 32 || socket.writableLength > 4 * 1024 * 1024) throw new Error("runtime-overloaded");
             if (command.action === "event-investigate" || command.action === "event-cancel-investigation") {
@@ -579,6 +587,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           }
           if (["runtime_register_catalog", "runtime_get_catalog", "runtime_get_catalog_scope", "runtime_edit_catalog", "runtime_supervisor_review"].includes(type)) {
             if (!greeted) throw new Error(`${type} requires hello`);
+            if (type === "runtime_supervisor_review" && !supervisor) return reply({ data: { status: "disabled" } });
             return reply({ data: catalogCommand(command) });
           }
           if (type === "runtime_register_client") {
@@ -838,8 +847,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       socket.on("error", () => undefined);
       socket.on("close", () => {
         catalogSubscription?.close();
-        investigations.close(socket);
-        recipients.close(socket);
+        supervisor?.investigations.close(socket);
+        supervisor?.recipients.close(socket);
         catalog.admission.close(socket);
         workQueries?.close();
         sockets.delete(socket);
@@ -853,7 +862,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
 
     let closePipe: (() => Promise<void>) | undefined;
     cleanupStartup = async () => {
-      await supervisorWork.stop();
+      await supervisor?.work.stop();
       await cancellations?.close();
       await (await launchInitialization?.catch(() => undefined))?.close();
           await (await backgroundInitialization?.catch(() => undefined))?.close();
@@ -876,7 +885,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     });
     if (process.platform !== "win32") chmodSync(socketPath, 0o600);
     log(`listening on ${socketPath}`);
-    supervisorWork.start();
+    supervisor?.work.start();
 
     let stopped: Promise<void> | undefined;
     let maintenance: Promise<void> | undefined;
@@ -989,7 +998,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             log(`runtime observation unavailable at idle shutdown: ${String(error)}`);
           }
           // No create/open can slip between this check and the synchronous admission fence.
-          if (runtimeClients.size > 0 || registry.activeCount > 0 || inFlight > 0 || launches?.busy || backgroundTools?.busy || resultSupervision?.busy || cancellations?.busy || sessionMaintenance?.busy || nativeHost.busy || supervisorWork.busy || registry.hasPendingOperations) return;
+          if (runtimeClients.size > 0 || registry.activeCount > 0 || inFlight > 0 || launches?.busy || backgroundTools?.busy || resultSupervision?.busy || cancellations?.busy || sessionMaintenance?.busy || nativeHost.busy || supervisor?.work.busy || registry.hasPendingOperations) return;
           // An assignment can end after startup or between two asynchronous stops.
           if (cleanupBlocksShutdown() || resultSupervision?.livenessReasons().length) return;
           draining = true;
@@ -1012,7 +1021,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           }
           stopTaskExpiry();
           if (timer) clearInterval(timer);
-          await supervisorWork.stop();
+          await supervisor?.work.stop();
           await pendingMaintenance?.catch(error => log(`maintenance interrupted during shutdown: ${String(error)}`));
           if (upgradeCommitted || restartOperationId) {
             // Let queued restarting events reach both attached views before closing their transports.

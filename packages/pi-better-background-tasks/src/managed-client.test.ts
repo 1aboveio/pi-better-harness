@@ -10,7 +10,8 @@ const mocks = vi.hoisted(() => ({
     root: '', verifyOwner: vi.fn(), connect: vi.fn(), request: vi.fn(), publishGrant: vi.fn(),
 }));
 vi.mock('@earendil-works/pi-coding-agent', () => ({ getAgentDir: () => mocks.root }));
-vi.mock('./shared-runtime-profile.ts', () => ({
+vi.mock('./shared-runtime-profile.ts', async importOriginal => ({
+    ...await importOriginal<typeof import('./shared-runtime-profile.ts')>(),
     isHostedRuntime: () => false,
     observedProfile: () => ({ restartRequired: () => false, embedded: () => ({ hasBackgroundTask: () => false }) }),
     waitForProfile: async () => ({ managed: { status: 'not-requested' }, backends: { backgroundTasks: 'embedded' } }),

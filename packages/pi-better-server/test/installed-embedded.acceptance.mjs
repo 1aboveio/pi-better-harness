@@ -2199,7 +2199,7 @@ async function runAcceptance() {
       const review = reviews.getById(draft.reviewId);
       const confirmed = reviews.decide({ id: review.id, owner: review.owner }, { action: "confirm", expectedReviewRevision: review.revision,
         expectedEvidenceRevision: review.evidenceRevision, current: { outcomeRevision: outcome, evidenceRevision: observation.evidenceRevision } });
-      const recipient = foreground("embedded-recipient", manager.getSessionFile());
+      const recipient = foreground("embedded-recipient", manager.getSessionFile(), { PI_BETTER_HARNESS_ENABLE_SUPERVISOR: "1" });
       await recipient.rpc("get_state");
       const deliveries = () => entries(manager.getSessionFile()).filter(entry => entry.customType === "pi-better-harness:supervisor-delivery" &&
         entry.details?.deliveryId === confirmed.delivery.deliveryId);

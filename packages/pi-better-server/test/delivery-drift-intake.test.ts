@@ -68,6 +68,7 @@ test("only a complete current provider exit for the initial exact head qualifies
 test("authenticated watch_delivery results survive restart, coalesce replays and revalidate the exact owner and candidate", { timeout: 30_000 }, async () => {
   const root = realpathSync(mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "delivery-drift-intake-")));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousFlag = process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
   process.env.PI_CODING_AGENT_DIR = root;
   const toolDir = join(root, "skills", "mergify", "scripts");
   const admissionDir = join(root, "background-tool-admission");
@@ -250,13 +251,21 @@ Use the configured Supervisor instructions to select a targeted check.
         data: { version: 1, id: "role.supervisor", key: "model", value: "test/escalated" } },
     ].map(entry => JSON.stringify(entry)).join("\n") + "\n";
     writeFileSync(sessionFile, transcript);
-    host = await createBackgroundTools(root, "delivery-intake");
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(socketPathFor(root), resolve);
     });
     const first = verdict(1, began + 1, 0, "build");
     const second = verdict(2, began + 2, 0, "smoke");
+    delete process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+    host = await createBackgroundTools(root, "delivery-intake");
+    await watch(first);
+    assert.equal(deliveryDriftEvent(root, owner.sessionId), undefined, "a terminal verdict cannot trigger live intake by default");
+    assert.equal(modelRequests.length, 0);
+    await host.close();
+    host = undefined;
+    process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = "1";
+    host = await createBackgroundTools(root, "delivery-intake");
     await watch(first, { supervisorOutcome: undefined });
     // Ignoring a legacy verdict leaves the usual terminal wait intact.
     const legacy = { ...first };
@@ -418,6 +427,8 @@ Use the configured Supervisor instructions to select a targeted check.
     lease.release();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousFlag === undefined) delete process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR;
+    else process.env.PI_BETTER_HARNESS_ENABLE_SUPERVISOR = previousFlag;
     rmSync(root, { recursive: true, force: true });
   }
 });

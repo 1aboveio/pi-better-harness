@@ -15,7 +15,7 @@ import { registerDecisionTool } from "./decisions.ts";
 import { registerSharedFault } from "./shared-fault.ts";
 import { registerSupervisorRecipient } from "./recipient.ts";
 import { digest, ENTRY, matchesEvidenceScope, observeSupervisorSubject, readFingerprint, RepeatedRead, scopeEvidence, type Scenario } from "./evidence.ts";
-import { foregroundProfile, isHostedRuntime, type RuntimeOwner } from "../shared-runtime-profile.ts";
+import { foregroundProfile, isHostedRuntime, supervisorFeatureEnabled, type RuntimeOwner } from "../shared-runtime-profile.ts";
 import type { SupervisorEvent, SupervisorInvestigation, SupervisorObservation } from "../../../operation-coordinator/src/supervisor-events.ts";
 import { SupervisorClassifier } from "./classifier.ts";
 import { canClassifyObservation, observationGate, observationRule } from "./gate.ts";
@@ -36,6 +36,7 @@ const stall = "stall-diagnosis";
 type Receipt = { commitment?: string; scopeTargets?: string; subjectId?: string; outcome?: string; plan?: string; evidence: string[]; expected: string; steps: string[]; key: string; scenario: Scenario; advice: string | null; revision: string; catalogRevision: string; role: { instructions: string; model: string; effort?: string | null };
   review?: { observation: SupervisorObservation; planRevision?: string; failedEvidence?: string; diagnosis: string; actionable: boolean; repeated: boolean } };
 function supervisor(pi: ExtensionAPI) {
+  if (!supervisorFeatureEnabled()) return;
   if (isHostedRuntime(pi.events)) { installSupervisor(pi, openSupervisorClient); return; }
   const profile = foregroundProfile(getAgentDir());
   let active: ExtensionContext | undefined;
@@ -67,6 +68,7 @@ function supervisor(pi: ExtensionAPI) {
 }
 export function installSupervisor(pi: ExtensionAPI, connect: typeof openSupervisorClient, initialContext?: ExtensionContext, owner?: RuntimeOwner,
   embedded?: import("../shared-runtime-profile.ts").EmbeddedHost) {
+  if (!supervisorFeatureEnabled()) return;
   const attachRecipient = registerSupervisorRecipient(pi, owner, {
     verify(ctx, id, branch, trigger) {
       if (trigger === outcomeRecoveryScenario) return recoveryFresh(ctx, id, branch);

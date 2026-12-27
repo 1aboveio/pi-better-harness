@@ -11,7 +11,7 @@ import { observeNavigatorLaunch } from "./shared-navigator.domain.mjs";
 import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, supervisorOutcome, supervisorRecoveryType } from "./ci-observation.domain.mjs";
 import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure } from "./direct-frontend.domain.mjs";
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST } from "./shared-runtime-mode.domain.mjs";
-import { waitForProfile } from "./shared-runtime-profile.domain.mjs";
+import { supervisorFeatureEnabled, waitForProfile } from "./shared-runtime-profile.domain.mjs";
 import { isDirectTaskId } from "./registry.domain.mjs";
 import { backgroundWireSchema, mixedBackgroundList } from "./tools.domain.mjs";
 function completionIds(entry) {
@@ -140,6 +140,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
     const definitions = new Map();
     const managedOnly = new Set(['wait_for_operations', 'acknowledge_operation_result', 'bg_task_wait_cancel', 'bg_task_wait_list', 'watch_delivery']);
     const managedRegistrations = [];
+    const supervisorEnabled = supervisorFeatureEnabled();
     let ctx, generation = 0, refresh, dirty = false;
     const confirmations = completionReceipts(pi, () => ctx);
     let rows = [], legacyRows = [];
@@ -350,6 +351,8 @@ export function createManagedBackgroundFrontend(pi, routing) {
                 const n = item.notification;
                 const type = n.event?.customType;
                 const recovery = type === supervisorRecoveryType;
+                if (recovery && !supervisorEnabled)
+                    continue;
                 const recoveryProof = () => captured.sessionManager.getBranch().some((entry) => {
                     const message = entry.type === 'custom_message' ? entry : entry.message;
                     return message?.customType === type && message.details?.urgentEventId === item.receiptId;
@@ -557,10 +560,12 @@ export function createManagedBackgroundFrontend(pi, routing) {
             return result;
         },
     });
-    if (profile)
-        managedRegistrations.push(registerConsult);
-    else
-        registerConsult();
+    if (supervisorEnabled) {
+        if (profile)
+            managedRegistrations.push(registerConsult);
+        else
+            registerConsult();
+    }
     pi.events?.on?.('pi-better-background-tasks:managed-capability', (request) => { if (ctx && managedSelected() && !embeddedSelected() && typeof request?.accept === 'function')
         request.accept({ version: 1, assignmentContinuation: 1 }); });
     onBackgroundObservation(pi, () => { void reconcile().catch(() => undefined); });

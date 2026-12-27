@@ -105,12 +105,15 @@ for (const target of harnessSettingsTargets) {
   writeFileAtomically(resolve(root, target), `// Generated from packages/harness-settings/index.ts. Do not edit directly.\n${readFileSync(harnessSettingsSource, "utf8")}`);
 }
 
+// The foreground profile also runs when the Server package is unavailable.
+const supervisorFeature = readFileSync(resolve(root, "packages/pi-better-server/src/runtime/supervisor-feature.mjs"), "utf8");
 for (const directory of ["pi-better-subagents", "pi-better-background-tasks/src", "pi-better-harness/extensions"]) {
   const names = ["runtime-mode", "runtime-mode-settings", "runtime-profile"];
   if (directory !== "pi-better-harness/extensions") names.push("runtime-fallback-state");
   for (const name of names) {
     const source = `packages/harness-settings/${name}.ts`;
     const code = readFileSync(resolve(root, source), "utf8")
+      .replace('import { supervisorFeatureEnabled } from "../pi-better-server/src/runtime/supervisor-feature.mjs";', supervisorFeature)
       .replace('"./index.ts"', '"./shared-harness-settings.ts"')
       .replace('"./runtime-mode.ts"', '"./shared-runtime-mode.ts"')
       .replace('"../pi-better-server/src/runtime/windows-native.ts"', '"./shared-windows-native.mjs"');

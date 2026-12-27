@@ -9,6 +9,10 @@ import { loadCatalog } from "../../pi-better-subagents/catalog-store.ts";
 import { startPromptWeb } from "../lib/prompt-web.mjs";
 
 test("standalone role defaults share user catalog preferences with Pi and Supervisor Settings", {timeout: 45_000}, async t => {
+  const flag = "PI_BETTER_HARNESS_ENABLE_SUPERVISOR";
+  const previous = process.env[flag];
+  process.env[flag] = "1";
+  t.after(() => { if (previous === undefined) delete process.env[flag]; else process.env[flag] = previous; });
   process.env.PI_HARNESS_WEB_UI = "1";
   const { agentDir, cwd, ...env } = makeEnv();
   const model = "fixture-role/choice";

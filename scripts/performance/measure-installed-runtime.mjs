@@ -94,6 +94,7 @@ const report = { mode, count, scenario, windowMs, shutdownBatch, source: artifac
 const env = { PATH: `${join(prepared, "pi", "node_modules", ".bin")}${delimiter}${process.env.PATH}`, HOME: home, LC_ALL: "C",
   TMPDIR: temp, TMP: temp, TEMP: temp, NODE_OPTIONS: `--import=${probe}`, PI_BASELINE_SAMPLES: samples, PI_CODING_AGENT_DIR: agent,
   PI_SERVER_DIR: transport, PI_SERVER_AGENT: "pi", PI_FAKE_BACKGROUND_TOOLS: "1", PI_FAKE_GATE_DIR: root, PI_SANDBOX_RECOVERY_SNAPSHOT: "off",
+  ...((investigation || scenario === "supervisor") && { PI_BETTER_HARNESS_ENABLE_SUPERVISOR: "1" }),
   ...(investigation && { PI_OFFLINE: "1", PI_HARNESS_WEB_UI: "1", PI_BASELINE_INVESTIGATION: "1", PI_BETTER_STALL_MS: "1" }),
   ...(investigationMatrix && { PI_BASELINE_INVESTIGATION_MATRIX: "1" }),
   ...(["supervisor", "lifecycle", "owner-observation"].includes(scenario) && { PI_BASELINE_DETAIL: "1" }),

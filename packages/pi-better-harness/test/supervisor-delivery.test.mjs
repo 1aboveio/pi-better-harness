@@ -261,12 +261,12 @@ test("the real daemon queues Console confirmations and delivers after restart to
   const root = realpathSync(mkdtempSync(join(process.platform === "win32" ? tmpdir() : "/tmp", "pbh-review-")));
   const serverDir = join(root, "server");
   const startupIntent = ["PI_SERVER_ACTIVATION_ID", "PI_SERVER_ROLLBACK_OPERATION_ID", "PI_SERVER_ROLLBACK_PERMIT"];
-  const previous = new Map(["PI_CODING_AGENT_DIR", "PI_SERVER_DIR", "PI_HARNESS_WEB_UI", ...startupIntent]
+  const previous = new Map(["PI_CODING_AGENT_DIR", "PI_SERVER_DIR", "PI_HARNESS_WEB_UI", "PI_BETTER_HARNESS_ENABLE_SUPERVISOR", ...startupIntent]
     .map(name => [name, process.env[name]]));
   // This private fixture starts an ordinary daemon. An enclosing daemon's
   // activation or rollback intent belongs to its own journal.
   for (const name of startupIntent) delete process.env[name];
-  Object.assign(process.env, { PI_CODING_AGENT_DIR: root, PI_SERVER_DIR: serverDir, PI_HARNESS_WEB_UI: "1" });
+  Object.assign(process.env, { PI_CODING_AGENT_DIR: root, PI_SERVER_DIR: serverDir, PI_HARNESS_WEB_UI: "1", PI_BETTER_HARNESS_ENABLE_SUPERVISOR: "1" });
   let daemon, web, db;
   t.after(async () => {
     try {

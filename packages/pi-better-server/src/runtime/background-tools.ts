@@ -10,6 +10,7 @@ import { acquireMutationStore } from './mutation-store.ts';
 import { CatalogSources } from './catalog-sources.ts';
 import { CiRecovery, diagnoseCiRecovery, readCiStage, recoveryFreshMs, runViewArgs, type RecoveryDependencies } from './ci-recovery.ts';
 import { captureDeliveryWatch } from './delivery-drift-intake.ts';
+import { supervisorFeatureEnabled } from './supervisor-feature.mjs';
 import type { WorkClient } from './work-client.mjs';
 import type { WorkSnapshot } from './read-model.ts';
 import { executionOwnerAbsent, missingBackgroundReceipt, recoverSharedBackgroundReservations, type SharedBackground } from './shared-background.ts';
@@ -51,7 +52,8 @@ export async function createBackgroundTools(root: string, instance: string, drai
     const recoveryHistory = new Map<string, number>();
     const recoveryWindowMs = 10 * 60_000;
     const interruptedStatuses = ['failed', 'timed_out', 'lost'];
-    const settingRevision = (sessionId: string) => draining() ? undefined : ci.ciObservationRevision(sessionId, { agentDir: () => root });
+    const supervisorEnabled = supervisorFeatureEnabled();
+    const settingRevision = (sessionId: string) => !supervisorEnabled || draining() ? undefined : ci.ciObservationRevision(sessionId, { agentDir: () => root });
     const recovery = new CiRecovery(settingRevision, {
         async read(run, signal, evidence, policy) {
             if (!evidence.policy) return;
@@ -189,7 +191,7 @@ export async function createBackgroundTools(root: string, instance: string, drai
                         currentOutcomeId: () => current && currentOutcome(current.record)?.id,
                         captureDeliveryWatch: (operationId: string, owner: Parameters<typeof captureDeliveryWatch>[1]['owner']) => {
                             const record = current?.record;
-                            if (draining() || record?.tool !== 'watch_delivery' || record.projectTrusted !== true
+                            if (!supervisorEnabled || draining() || record?.tool !== 'watch_delivery' || record.projectTrusted !== true
                                 || owner.kind !== record.owner.kind || owner.workspace !== record.owner.workspace
                                 || owner.sessionId !== record.owner.sessionId) return;
                             const outcome = currentOutcome(record);
@@ -327,12 +329,13 @@ export async function createBackgroundTools(root: string, instance: string, drai
                         deliveries.delete(token);
                     }
                 const origin = { cwd: record.owner.workspace, sessionId: record.owner.sessionId };
-                const outcome = currentOutcome(record);
+                const outcome = supervisorEnabled ? currentOutcome(record) : undefined;
                 const ciEvidence = (id: string) => outcome && service.ciObservation(origin, id, outcome.id, record.branchIds);
                 const recoveryInput = outcome && { outcome, policy, projectTrusted: record.projectTrusted === true,
                     authorization: authority.backgroundDigest([policy ?? null, record.projectTrusted === true, outcome]) };
                 if (record.tool === ci.supervisorConsultTool) {
                     const reply = (status: string, text: string) => ({ content: [{ type: 'text', text }], details: { status } });
+                    if (!supervisorEnabled) return reply('disabled', 'CI observation recovery requires PI_BETTER_HARNESS_ENABLE_SUPERVISOR=1 in the runtime host.');
                     if (!settingRevision(record.owner.sessionId))
                         return reply('disabled', 'CI observation recovery is disabled for this session or the daemon is draining. In the Web Console sidebar, open Supervisor Settings and check Supervisor mode and CI observation recovery.');
                     const evidence = typeof record.params?.id === 'string' && ciEvidence(record.params.id);
