@@ -64,7 +64,8 @@ self.onmessage = async ({ data }) => {
       if (!fits(data.code, limits.codeBytes) || !fits(data.data, limits.dataBytes)) return fail(seq, "invalid-message");
       try { await boot(data.code); }
       catch { return fail(seq, "unavailable"); }
-    } else if (!fits(data.event, limits.eventBytes)) return fail(seq, "invalid-message");
+    } else if (Object.hasOwn(data, "data") ? !fits(data.data, limits.dataBytes) || Object.hasOwn(data, "event") :
+      !fits(data.event, limits.eventBytes)) return fail(seq, "invalid-message");
 
     const engine = vm!;
     deadline = performance.now() + (seq === 0 ? limits.bootMs : limits.executionMs);
@@ -72,7 +73,7 @@ self.onmessage = async ({ data }) => {
       const module = engine.evalCode(`
         import Component from "guest";
         import { mount, dispatch, flush, capture } from "runtime";
-        export const begin = data => mount(Component, data);
+        export const render = data => mount(Component, data);
         export { dispatch, flush, capture };
       `, "bootstrap", EvalFlags.TYPE_MODULE);
       try {
@@ -86,10 +87,9 @@ self.onmessage = async ({ data }) => {
         }
         api = result.value;
       } finally { module.dispose(); }
-      api.getProp("begin").consume(handle => call(handle, data.data).dispose());
-    } else {
-      api!.getProp("dispatch").consume(handle => call(handle, data.event).dispose());
     }
+    if (Object.hasOwn(data, "data")) api!.getProp("render").consume(handle => call(handle, data.data).dispose());
+    else api!.getProp("dispatch").consume(handle => call(handle, data.event).dispose());
     // Drain VM microtasks and React commits before collecting the patch for this turn.
     let stable = false;
     for (let i = 0; i < limits.queue; i++) {

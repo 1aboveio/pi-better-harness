@@ -14,10 +14,9 @@ const update = document.querySelector("#update-view");
 const instruction = document.querySelector("#update-instruction");
 const updateButton = update.querySelector("button");
 
-export function resultActions(path, headers, signal, label, table, currentTarget) {
+export function resultActions(path, headers, signal, label, table, address) {
   let pending, questionId;
   let accepted = false;
-  let nextRequest = 0;
   let ready = false;
   let visibleCount = 0;
   let registered;
@@ -45,7 +44,7 @@ export function resultActions(path, headers, signal, label, table, currentTarget
 
   async function start(action, args) {
     if (!ready || pending || (action !== "update" && !visibleCount) || signal.aborted) return;
-    const request = { ...currentTarget(), component: "table", requestId: ++nextRequest, action, ...args };
+    const request = { ...address(), action, ...args };
     clear("Waiting for Pi…");
     pending = request;
     controls();
@@ -92,8 +91,7 @@ export function resultActions(path, headers, signal, label, table, currentTarget
   }, { once: true });
 
   return {
-    connected(detail, reconnect = true) {
-      if (reconnect) nextRequest = 0;
+    connected(detail) {
       questionId = detail?.id;
       questionText.textContent = detail?.text ?? "";
       question.hidden = !questionId || !!registered && !registered.includes("answer");

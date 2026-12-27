@@ -15,6 +15,7 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
   let worker: Worker | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let flight: { seq: number; sent: number; event?: ViewEvent } | undefined;
+  let nextData: string | undefined;
   let seq = 0;
   let reset = false;
   let state: RuntimeStatus["state"] = "starting";
@@ -30,6 +31,7 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
     worker = undefined;
     if (active) active.terminate();
     flight = undefined;
+    nextData = undefined;
     queue.length = 0;
     surface.clear();
   }
@@ -41,7 +43,7 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
     status({ state: "failed", reason, reset: true });
   }
 
-  function send(body: { code: string; data: string } | { event: string }, event?: ViewEvent) {
+  function send(body: { code: string; data: string } | { event: string } | { data: string }, event?: ViewEvent) {
     const active = worker;
     if (!active) return;
     const sequence = seq++;
@@ -54,6 +56,12 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
 
   function drain() {
     if (flight || state !== "ready") return;
+    if (nextData !== undefined) {
+      const raw = nextData;
+      nextData = undefined;
+      send({ data: raw });
+      return;
+    }
     while (queue.length) {
       const event = queue.shift()!;
       if (!surface.accepts(event)) continue;
@@ -114,6 +122,12 @@ export function mountJsx(container: HTMLElement, options: RuntimeOptions): Runti
 
   start();
   return {
+    setData(raw) {
+      if (state !== "ready" || !fits(raw, limits.dataBytes)) return false;
+      data = nextData = raw;
+      drain();
+      return true;
+    },
     restart() { if (state === "failed") start(); },
     dispose() {
       if (state === "disposed") return;

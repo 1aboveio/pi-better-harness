@@ -38,7 +38,7 @@ function unavailable(message = "This link is missing, expired, or no longer avai
   status.textContent = message;
 }
 
-function renderInteractive(jsx, columns, rows, render, available, onReady) {
+function renderInteractive(jsx, columns, render, available, onReady, props) {
   const showFallback = () => {
     controls.hidden = status.hidden = !columns.length;
     if (columns.length) render();
@@ -54,7 +54,6 @@ function renderInteractive(jsx, columns, rows, render, available, onReady) {
 
   interactiveStatus.textContent = "Starting interactive view…";
   const runtime = import("/runtime/host.js");
-  const data = columns.length ? JSON.stringify({ columns, rows }) : undefined;
   async function start() {
     reset.hidden = true;
     try {
@@ -62,7 +61,7 @@ function renderInteractive(jsx, columns, rows, render, available, onReady) {
       if (!available()) return;
       mount?.dispose();
       mount = mountJsx(interactive, {
-        code: jsx.code, data,
+        code: jsx.code, data: props(),
         onStatus(result) {
           if (result.state === "disposed") return;
           const ready = result.state === "ready";
@@ -124,17 +123,23 @@ async function openResult() {
   let registered = jsx?.actions ?? [];
   let generated = false;
   let question;
-  const currentTarget = () => ({
+  let publicSnapshot;
+  const props = (table, selection, includeSelection = true, snapshot = publicSnapshot) =>
+    table.columns.length || includeSelection || snapshot ? JSON.stringify({ columns: table.columns, rows: table.rows,
+      ...(includeSelection ? { selectedRows: selection } : {}), ...(snapshot ? { snapshot } : {}) }) : undefined;
+  let nextRequest = 0;
+  const address = () => ({
     resultId, instanceId: instance.instanceId, viewVersion, selectionVersion: version, connectionVersion,
+    component: "table", requestId: ++nextRequest,
   });
-  const actions = controlled ? undefined : resultActions(path, headers, lifetime.signal, instance.label, rows, currentTarget);
+  const actions = controlled ? undefined : resultActions(path, headers, lifetime.signal, instance.label, rows, address);
   const updateActions = () => {
     const matches = preview === committed || (preview !== null && committed !== null &&
       preview.length === committed.length && preview.every((row, i) => row === committed[i]));
     const ready = !!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined && matches;
     reset.disabled = !!candidate?.acknowledging;
     actions?.available((generated ? !!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined : ready && !jsx) && !candidate?.acknowledging);
-    data?.available(ready);
+    data?.available(ready && (!jsx || generated) && !candidate?.acknowledging);
   };
   const showSelection = changed => actions.selection(selected ?? presented.rows.map((_, i) => i), changed);
   function select(rows) {
@@ -185,8 +190,9 @@ async function openResult() {
       mount = staged.start(selected);
     };
     actions.view(presented.rows, registered, () => select(null));
-    actions.connected(undefined, false);
+    actions.connected();
     showSelection(false);
+    data?.selectionChanged();
     interactiveStatus.hidden = false;
     interactiveStatus.textContent = staged.frame.cleared ? "The new view cleared an incompatible selection." : "View updated.";
     updateActions();
@@ -216,9 +222,8 @@ async function openResult() {
     try {
       const { mountJsx } = await import("/runtime/host.js");
       if (!current()) return;
-      const { columns, rows } = frame.table;
       const start = (selection, onStatus) => mountJsx(surface, {
-        code: frame.jsx.code, data: JSON.stringify({ columns, rows, selectedRows: selection }), onStatus,
+        code: frame.jsx.code, data: props(frame.table, selection), onStatus,
       });
       const installed = result => {
         if (result.state === "disposed") return;
@@ -228,7 +233,7 @@ async function openResult() {
         const failed = result.state === "failed";
         interactiveStatus.textContent = failed ? "The updated view stopped and its state was reset. Try again or use the terminal answer." : "Starting interactive view…";
         reset.hidden = !failed && !(generated && frame.jsx.reset);
-        if (generated) actions.connected(undefined, false);
+        if (generated) actions.connected();
         else actions.hidden();
         updateActions();
       };
@@ -256,7 +261,12 @@ async function openResult() {
   if (binding) {
     const { resultData } = await import("/data.js");
     if (lifetime.signal.aborted) return;
-    data = resultData(path, headers, lifetime.signal, binding, currentTarget);
+    data = resultData(path, headers, lifetime.signal, binding, address, snapshot => {
+      if (binding.publicView !== "linked-issues" || (snapshot && snapshot.type !== "linked-issues")) return;
+      if (!snapshot) publicSnapshot = undefined;
+      if (!mount?.setData(props(presented, selected, true, snapshot ?? null) ?? "null")) return false;
+      publicSnapshot = snapshot;
+    });
   }
 
   heading.textContent = document.title = title;
@@ -336,6 +346,7 @@ async function openResult() {
       if (current() && generated) {
         selected = rows;
         showSelection(response.status !== 204);
+        if (response.status !== 204) data?.selectionChanged();
       }
     } catch {
       if (current()) unavailable();
@@ -379,6 +390,7 @@ async function openResult() {
       if (event.resultId !== resultId || event.instanceId !== instance.instanceId) return unavailable();
       if (event.kind === "ready") {
         clearTimeout(connectTimer);
+        nextRequest = 0;
         connectionVersion = event.connectionVersion;
         if (event.viewVersion !== viewVersion && !commitCandidate(event)) return unavailable();
         if (candidate) discardCandidate();
@@ -386,6 +398,7 @@ async function openResult() {
         if (Object.hasOwn(event, "rows")) selected = event.rows;
         retries = 0;
         question = event.question;
+        data?.connected();
         if (generated) {
           actions.connected(question);
           showSelection(false);
@@ -397,19 +410,23 @@ async function openResult() {
           filter.disabled = false;
           if (!interactiveStarted) {
             interactiveStarted = true;
-            renderInteractive(jsx, columns, rows, render, () => {
+            renderInteractive(jsx, columns, render, () => {
               if (lifetime.signal.aborted) return false;
               if (performance.now() < deadline) return true;
               unavailable();
               return false;
             }, ready => {
               generated = ready;
-              if (!ready) return actions?.hidden();
+              if (!ready) {
+                actions?.hidden();
+                updateActions();
+                return;
+              }
               actions.view(presented.rows, registered, () => select(null));
-              actions.connected(question, false);
+              actions.connected(question);
               showSelection(false);
               updateActions();
-            });
+            }, () => props(presented, selected, publicSnapshot !== undefined));
           }
           status.dataset.selectionVersion = String(version);
           return;
@@ -422,7 +439,6 @@ async function openResult() {
         controls.hidden = controlled && !rows.length;
         committed = event.rows;
         actions?.connected(event.question);
-        data?.connected();
         preview = render();
         updateActions();
       } else if (event.connectionVersion !== connectionVersion) return unavailable();
@@ -441,6 +457,7 @@ async function openResult() {
       else if (event.selectionVersion <= Number(status.dataset.selectionVersion)) return;
       version = Math.max(version, event.selectionVersion);
       status.dataset.selectionVersion = String(event.selectionVersion);
+      data?.selectionChanged();
     };
     ws.onclose = ({ code }) => {
       if (lifetime.signal.aborted || socket !== ws) return;

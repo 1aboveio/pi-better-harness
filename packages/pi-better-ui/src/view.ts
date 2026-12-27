@@ -37,13 +37,14 @@ export const renderSchema = Type.Object({
   }, { ...strict, description: "Public table, or the optional static fallback and public data for JSX. Use with title and intent." })),
   // The compiler checks the byte limit before starting a worker so a valid table can still reach the fallback.
   jsx: optional(Type.String({ description: "One JSX module of at most 64 KiB with a default React component for a local interactive result. Use with title and intent. Omit for native selection or a fixed page." })),
+  dataRef: optional(Type.String({ minLength: 1, maxLength: MAX_TOKEN, description: "Only for a new JSX page: an opaque result-data reference returned by a trusted read tool on this turn. Pi supplies its separate approved data control." })),
   actions: optional(Type.Array(Type.Union([Type.Literal("reset"), Type.Literal("select"), Type.Literal("explain"), Type.Literal("answer"), Type.Literal("update")]), {
     maxItems: 5, uniqueItems: true, description: "Registered JSX actions. Use select with numeric data-pi-row buttons and a public table. Pi actions require an explicit gesture on host controls.",
   })),
 }, strict);
 
 export function usesResultPage(input: Record<string, unknown>): boolean {
-  return input.publicTable != null || input.intent != null || input.jsx != null || input.actions != null;
+  return input.publicTable != null || input.intent != null || input.jsx != null || input.actions != null || input.dataRef != null;
 }
 
 export function omitNullRenderOptions(input: Record<string, unknown>): Record<string, unknown> {

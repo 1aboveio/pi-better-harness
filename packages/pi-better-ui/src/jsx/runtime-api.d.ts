@@ -14,6 +14,8 @@ export interface RuntimeOptions {
     guestInspected: number; hostInspected: number }): void;
 }
 export interface RuntimeHandle {
+  /** Replace already-authorized JSON props without restarting the VM or resetting React state. */
+  setData(data: string): boolean;
   /** Start a fresh VM after a failure. All component state is reset. */
   restart(): void;
   /** Permanently revoke this mount and discard its data, events and DOM. */

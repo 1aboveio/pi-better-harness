@@ -154,7 +154,7 @@ export class ResultServer {
   constructor(private readonly now = () => performance.now(), private readonly options: Options = {}) {}
 
   async publish(body: string, available: () => boolean, current = available, question?: ResultQuestion,
-      controlled?: { binding?: DataBinding }, jsx?: ResultJsx): Promise<{ reference: string; label: string }> {
+      controlled?: { binding?: DataBinding }, jsx?: ResultJsx, binding = controlled?.binding): Promise<{ reference: string; label: string }> {
     const canPublish = () => !this.#closed && current();
     if (!canPublish()) throw new Error("Result is unavailable.");
     const table = JSON.parse(body) as ResultTable;
@@ -171,7 +171,7 @@ export class ResultServer {
       const expires = this.now() + RESULT_TTL_MS;
       const timer = setTimeout(() => this.revoke(id), RESULT_TTL_MS).unref();
       const credential = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
-      this.#publications.set(id, { reference, label, body, jsx, table, question, binding: controlled?.binding, controlled: !!controlled,
+      this.#publications.set(id, { reference, label, body, jsx, table, question, binding, controlled: !!controlled,
         credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
       return { reference, label };
     } finally {
@@ -223,7 +223,7 @@ export class ResultServer {
       if (this.#candidate || !this.currentTarget(target)) return resolve(false);
       const result = this.#publications.get(target.resultId)!;
       const tab = result.tabs.get(target.instanceId)!;
-      if (result.controlled || result.question?.pending()) return resolve(false);
+      if (result.controlled || result.question?.pending() || this.#data?.target.instanceId === target.instanceId) return resolve(false);
       const addsWorker = !this.#usesWorker(result, tab);
       if (addsWorker && this.#workerTabs >= MAX_WORKER_TABS) return resolve("capacity");
       const previous = tab.revision?.table ?? result.table;
@@ -441,7 +441,8 @@ export class ResultServer {
     const registered = jsx && "code" in jsx ? jsx.actions : undefined;
     if (action === "selection") return jsx === undefined || registered?.includes("select")
       ? this.#select(request, response, resultId, instanceId, result, tab) : reply(response, 404);
-    if (action === "action") return jsx === undefined || registered?.some(name => name === "answer" || name === "explain" || name === "update")
+    if (action === "action") return jsx === undefined || (jsx && "code" in jsx && !!result.binding) ||
+        registered?.some(name => name === "answer" || name === "explain" || name === "update")
       ? this.#action(request, response, resultId, instanceId, result, tab) : reply(response, 404);
     if (action === "replacement") return this.#ackReplacement(request, response, resultId, instanceId, tab);
     this.#release(result, instanceId);
@@ -462,7 +463,9 @@ export class ResultServer {
     this.#lease(result, id, tab);
     const instance = JSON.stringify({ ...this.#selection(resultId, id, tab).target, label: tab.label, token });
     const expiresIn = Math.max(0, Math.floor(result.expires - this.now()));
-    const binding = result.binding ? `,"binding":${JSON.stringify(result.binding.descriptor)}` : "";
+    const binding = result.binding ? `,"binding":${JSON.stringify({ action: result.binding.descriptor.action,
+      scope: result.binding.descriptor.scope, ...(!result.controlled && result.binding.descriptor.action === "refresh" &&
+        result.binding.descriptor.publicView === "linked-issues" ? { publicView: "linked-issues" } : {}) })}` : "";
     const controlled = result.controlled ? ',"controlled":true' : "";
     const jsx = result.jsx === undefined ? "" : `,"jsx":${JSON.stringify(result.jsx)}`;
     reply(response, 201, `{"instance":${instance},"expiresIn":${expiresIn},"table":${result.body}${controlled}${binding}${jsx}}`, "application/json; charset=utf-8");
@@ -565,8 +568,9 @@ export class ResultServer {
 
     const jsx = this.#jsx(result, tab);
     if (action.action === "sample" || action.action === "refresh") {
-      if (jsx !== undefined) return reply(response, 404);
-    } else if (action.action !== "cancel" && jsx !== undefined && (!("code" in jsx) || !jsx.actions?.includes(action.action))) {
+      if (jsx && (!("code" in jsx) || !result.binding)) return reply(response, 404);
+    } else if (action.action !== "cancel" && jsx !== undefined &&
+        (!("code" in jsx) || !jsx.actions?.some(name => name === action.action))) {
       return reply(response, 404);
     }
     if (action.action === "update" && jsx === undefined) return reply(response, 404);

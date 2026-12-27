@@ -134,6 +134,25 @@ try {
   await text("hooks", "Summary", "50%");
   await text("hooks", "Audit", `${memos}/${memos - 1}/1/1/true/true:2`);
 
+  step = "authorized props refresh preserves local state and only updates the target worker";
+  const refreshCase = await compile(`import {useState} from "react"; export default function A({data}) {
+    const [filter,setFilter] = useState("");
+    return <section><input aria-label="Refresh filter" value={filter} onInput={setFilter}/>
+      <output aria-label="Snapshot">{data.version + ':' + filter}</output></section>;
+  }`);
+  await mount("refresh", { version: "v1" }, refreshCase);
+  await text("refresh", "Snapshot", "v1:");
+  const refreshFilter = page.getByRole("textbox", { name: "Refresh filter" });
+  await refreshFilter.fill("selection");
+  await text("refresh", "Snapshot", "v1:selection");
+  const baseline = await page.evaluate(() => [workerAudit.launches, mounts.hooks.samples.length, mounts.refresh.samples.length]);
+  assert.equal(await page.evaluate(() => mounts.refresh.handle.setData(JSON.stringify({ version: "v2" }))), true);
+  await text("refresh", "Snapshot", "v2:selection");
+  assert.deepEqual(await page.evaluate(() => [workerAudit.launches, mounts.hooks.samples.length, mounts.refresh.samples.length]),
+    [baseline[0], baseline[1], baseline[2] + 1]);
+  assert.equal(await refreshFilter.evaluate(field => field === document.activeElement), true);
+  await page.evaluate(() => { mounts.refresh.handle.dispose(); document.querySelector("#refresh").remove(); });
+
   step = "controlled select follows option value, fallback text and child edits";
   const selectCase = await compile(`import {useCallback,useState} from "react"; export default function A({data}) {
     const [swap,set]=useState(false); const change=useCallback(()=>set(previous=>!previous),[]);

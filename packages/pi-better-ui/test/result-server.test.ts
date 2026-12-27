@@ -80,7 +80,7 @@ function actionRequest(link: string, tab: Instance, target: ResultTarget, reques
 const snapshot = { type: "linked-issues", source: "issues", version: "v1", readAt: "2026-01-01T00:00:00Z", completeness: "complete",
   units: { estimateHours: "h" }, issues: [], statuses: [], blocks: [] } satisfies ResultData;
 
-test("approved Data reads unicast once with 1 or 16 unrelated tabs and sessions", async t => {
+test("approved generated Data reads unicast once with 1 or 16 unrelated tabs and sessions", async t => {
   for (const count of [1, 16]) await t.test(String(count), async t => {
     let checks = 0;
     let unrelatedChecks = 0;
@@ -88,14 +88,15 @@ test("approved Data reads unicast once with 1 or 16 unrelated tabs and sessions"
     let approvals = 0;
     const server = new ResultServer(undefined, { approveData: async () => { approvals++; return true; } });
     t.after(() => server.close());
-    const { reference } = await server.publish(body, () => { checks++; return true; }, undefined, undefined, { binding: {
-      descriptor: { action: "refresh", scope: "issues" },
+    const { reference } = await server.publish(body, () => { checks++; return true; }, undefined, undefined, undefined,
+      { code: "fixture", reset: false, actions: ["select"] }, {
+      descriptor: { action: "refresh", scope: "issues", publicView: "linked-issues" },
       async read(work) {
         if (!await work.approve()) return;
         reads++;
         work.finish({ data: snapshot });
       },
-    } });
+    });
     const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
     const otherLink = await publish(server, body, () => { unrelatedChecks++; return true; });
     const { instance: tab } = await open(link);
@@ -131,6 +132,55 @@ test("approved Data reads unicast once with 1 or 16 unrelated tabs and sessions"
     assert.equal(approvals, 1);
     assert.ok([...tabs, ...sessions].every(other => other.events.length === 1));
   });
+});
+
+test("a generated tab interleaves directed Text, Data and UI without retargeting its copy", async t => {
+  let selected: string | undefined;
+  let text!: ResultRequest;
+  let releaseRead!: () => void;
+  const gate = new Promise<void>(resolve => { releaseRead = resolve; });
+  const server = new ResultServer(undefined, {
+    approveData: async () => true, onExplain(request) { text = request; return true; },
+    onSelection(selection) { selected = selection.label; },
+  });
+  t.after(() => server.close());
+  const jsx = { code: "fixture", reset: false, actions: ["select", "explain", "update"] } as const;
+  const { reference } = await server.publish(body, () => true, undefined, undefined, undefined, { ...jsx, actions: [...jsx.actions] }, {
+    descriptor: { action: "refresh", scope: "issues" },
+    async read(request) {
+      if (!await request.approve()) return;
+      await gate;
+      request.finish({ data: snapshot });
+    },
+  });
+  const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  const { instance: a } = await open(link);
+  const { instance: b } = await open(link);
+  const first = connect(t, link, a);
+  const copy = connect(t, link, b);
+  await Promise.all([first.ready, copy.ready]);
+  const target = first.events[0];
+  assert.equal((await actionRequest(link, a, target, 1)).status, 202);
+  assert.equal((await tabRequest(link, b, "POST", change(copy.events[0], [0]))).status, 200);
+  const answer = once(first.socket, "message");
+  text.finish({ kind: "text", text: "North has 12." });
+  assert.equal(JSON.parse(String((await answer)[0])).text, "North has 12.");
+  assert.equal((await actionRequest(link, a, target, 1, { action: "refresh" })).status, 409);
+  assert.equal((await actionRequest(link, a, target, 2, { action: "refresh" })).status, 202);
+  assert.equal((await tabRequest(link, b, "POST", change(copy.events[1], null))).status, 200);
+  const data = once(first.socket, "message");
+  releaseRead();
+  assert.deepEqual(JSON.parse(String((await data)[0])).data, snapshot);
+  assert.equal((await actionRequest(link, a, target, 3, { action: "update", instruction: "Change the layout" })).status, 202);
+  const prepare = once(first.socket, "message");
+  text.finish({ kind: "ui", replacement: { title: "New layout", jsx: { ...jsx, actions: [...jsx.actions] } } });
+  const { updateId } = JSON.parse(String((await prepare)[0]));
+  const commit = once(first.socket, "message");
+  assert.equal((await resultRequest(link, { route: `/result/${a.resultId}/instances/${a.instanceId}/replacement`,
+    headers: { Authorization: `Bearer ${a.token}` }, body: JSON.stringify({ updateId, ready: true }) })).status, 204);
+  assert.equal(JSON.parse(String((await commit)[0])).kind, "commit-ui");
+  assert.equal(selected, b.label);
+  assert.ok(copy.events.every(frame => frame.kind === "ready" || frame.kind === "selection"));
 });
 
 test("Data rejects a page credential, scope overrides, duplicates and late returns", async t => {

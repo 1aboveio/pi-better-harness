@@ -5,7 +5,7 @@ import { capabilities, capabilitiesSchema } from "./capabilities.ts";
 import { Interaction, VERSION, type Availability, type PiUiHandle } from "./interaction.ts";
 import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
 import { resultTurns } from "./result-turn.ts";
-import { CONTROLLED_RESULT, type ControlledPublication, type ControlledResult } from "./result-data.ts";
+import { BIND_RESULT_DATA, CONTROLLED_RESULT, type ControlledPublication, type ControlledResult, type DataRegistration } from "./result-data.ts";
 import type { ResultJsx, ResultServer } from "./result-server.ts";
 import { installResultFollowup } from "./result-followup.ts";
 import { RESULT_PAGE_INTENT, bindResultSchema, bindSchema, copyResult, jsxPage, omitNullRenderOptions, project, publicQuestion, publicTable, record, renderSchema, summary, usesResultPage, type Completion, type Projection } from "./view.ts";
@@ -27,7 +27,7 @@ const updateCapacity = "The interactive result limit has been reached. Close an 
 const solo = (name: string) => `Call ${name} alone as a top-level tool.`;
 const output = (text: string, terminate = false) => ({ content: [{ type: "text" as const, text }], details: {}, ...(terminate ? { terminate } : {}) });
 const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
-type PageTurn = { settling: boolean; latest?: PageAdmission };
+type PageTurn = { settling: boolean; latest?: PageAdmission; data?: { ref: string; result: ControlledResult } };
 type PageAdmission = { turn: PageTurn; epoch: number };
 
 export default function (pi: ExtensionAPI) {
@@ -51,7 +51,7 @@ export default function (pi: ExtensionAPI) {
   let nextResultNumber = 0;
   let pageTurn: PageTurn | undefined;
   let finalText = false;
-  let pendingPage: { id: string; admission: PageAdmission; body: string; jsx?: ResultJsx; signal?: AbortSignal } | undefined;
+  let pendingPage: { id: string; admission: PageAdmission; body: string; jsx?: ResultJsx; data?: ControlledResult; signal?: AbortSignal } | undefined;
   let pendingUpdate: { replacement: Replacement; target: NonNullable<ReturnType<typeof followup.replacement>>; admission: PageAdmission; signal?: AbortSignal } | undefined;
   let updating = false;
   let attemptedUpdate = false;
@@ -146,6 +146,15 @@ export default function (pi: ExtensionAPI) {
     const available = () => epoch === browserEpoch && scope === scopeOf(ctx) && result.available();
     accept(publishResult(ctx, result.body, available, available, undefined, result));
   });
+  pi.events.on(BIND_RESULT_DATA, (value: unknown) => {
+    if (!record(value) || !record(value.ctx) || !record(value.result) || typeof value.accept !== "function") return;
+    const { ctx, result, accept } = value as DataRegistration;
+    if (!registered || !pageTurn || pageTurn.settling || ctx.mode !== "tui" || !ctx.hasUI || scope !== scopeOf(ctx) ||
+        result.workspace !== ctx.cwd || result.session !== ctx.sessionManager.getSessionId() || !result.binding || !result.available()) return;
+    const ref = randomUUID();
+    pageTurn.data = { ref, result };
+    accept(ref);
+  });
   pi.on("mcp_servers_change", invalidate);
   pi.on("session_start", (_event, ctx) => {
     clear();
@@ -200,17 +209,19 @@ export default function (pi: ExtensionAPI) {
     if (pageTurn) pageTurn.settling = true;
     if (!page || page.admission.turn !== pageTurn || !finalText || ("aborted" in event && event.aborted)) return;
     const epoch = browserEpoch;
-    const available = () => epoch === browserEpoch && scope === scopeOf(ctx) && !page.signal?.aborted;
+    const available = () => epoch === browserEpoch && scope === scopeOf(ctx) && !page.signal?.aborted && (page.data?.available() ?? true);
     const current = () => available() && page.admission.turn === pageTurn && pageTurn.latest === page.admission;
     try {
-      await publishResult(ctx, page.body, available, current, undefined, undefined, page.jsx);
+      await publishResult(ctx, page.body, available, current, undefined, undefined, page.jsx,
+        page.jsx && "code" in page.jsx ? page.data?.binding : undefined);
     } catch {
       if (current()) ctx.ui.notify("The local result page is unavailable. The text answer is above.", "warning");
     }
   });
 
   async function publishResult(ctx: ExtensionContext, body: string, available: () => boolean, current: () => boolean,
-      question?: Parameters<ResultServer["publish"]>[3], controlled?: ControlledResult, jsx?: ResultJsx) {
+      question?: Parameters<ResultServer["publish"]>[3], controlled?: ControlledResult, jsx?: ResultJsx,
+      binding?: ControlledResult["binding"]) {
     // Pi can explicitly capture raw terminal render output for debugging.
     if (process.env.PI_TUI_WRITE_LOG || process.env.PI_TUI_DEBUG === "1" || process.env.PI_TUI_DEBUG_REDRAW === "1") {
       throw new Error("Terminal render logging is enabled.");
@@ -244,7 +255,7 @@ export default function (pi: ExtensionAPI) {
       approveData: (label, range, signal) => ctx.ui.confirm(`Authorize read for ${label}?`, range, { signal }),
       onData: (label, kind, count) => ctx.ui.notify(`${label}: ${count} ${kind === "iris-sample" ? "sample rows" : "linked issues"} delivered.`, "info"),
     });
-    const publication = await browser.publish(body, available, current, question, controlled, jsx).catch(error => {
+    const publication = await browser.publish(body, available, current, question, controlled, jsx, binding).catch(error => {
       if (!(error instanceof ResultCapacityError)) throw error;
       if (current()) ctx.ui.notify(question ? `${error.message} Choose in Pi.` : error.message, "warning");
     });
@@ -378,7 +389,13 @@ export default function (pi: ExtensionAPI) {
           (!target || browser === target.server && !!target.server.currentTarget(target.target));
         if (!admitted()) return output(stale);
         try {
-          const { publicQuestion: text, ...normalized } = omitNullRenderOptions(params);
+          const { publicQuestion: text, dataRef, ...normalized } = omitNullRenderOptions(params);
+          const data = admission.turn.data;
+          if (dataRef !== undefined && (typeof dataRef !== "string" || data?.ref !== dataRef || !data.result.available() ||
+              typeof normalized.jsx !== "string" || text !== undefined || target || browserUpdate)) {
+            return output("That data reference cannot be used. Use the current turn's authorized reference on a new JSX page.");
+          }
+          const bound = dataRef === undefined ? undefined : data?.result;
           let jsx: ResultJsx | undefined;
           let body: string;
           if (normalized.jsx !== undefined || target || browserUpdate) {
@@ -390,6 +407,7 @@ export default function (pi: ExtensionAPI) {
             if (!admitted()) return output(stale);
             const compiled = await compileJsx(source, signal);
             if (!admitted()) return output(stale);
+            if (bound && (!bound.available() || admission.turn.data !== data)) return output(stale);
             if (target || browserUpdate) {
               if (!compiled.ok) return output("The update could not be prepared. Give the terminal answer.");
               const replacement = { title, table, jsx: { code: compiled.code, reset: actions.includes("reset"), actions } };
@@ -414,7 +432,7 @@ export default function (pi: ExtensionAPI) {
               });
             });
           }
-          pendingPage = { id, admission, body, jsx, signal };
+          pendingPage = { id, admission, body, jsx, data: bound, signal };
           if (jsx) return output("code" in jsx
             ? "Interactive page prepared. Give the complete standalone text answer now. Pi displays the optional link after a successful answer."
             : `Interactive JSX could not be prepared (${jsx.failure}). The optional page will show the fallback. Give the complete standalone text answer now.`);
