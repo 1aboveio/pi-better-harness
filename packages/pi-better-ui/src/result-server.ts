@@ -135,7 +135,7 @@ export class ResultServer {
 
   terminalTarget(url: string, id: string): string | undefined {
     const result = this.#publications.get(id);
-    if (result?.reference === url && this.#available(id, result)) return `${url}.${result.credential.toString("ascii", 7)}`;
+    if (result?.reference === url && this.#available(id, result)) return `${result.reference}.${result.credential.toString("ascii", 7)}`;
   }
 
   currentTarget(target: ResultTarget): ResultSelection | undefined {

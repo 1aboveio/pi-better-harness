@@ -68,10 +68,13 @@ function change(target: ResultTarget, rows: number[] | null) {
 
 test("result publication requires an explicit request in the current prompt", () => {
   for (const text of ["/ui-gen readings", "/skill:ui-gen readings", "Please show this in a filterable browser table.",
-    "Which is highest? Show a local result page.", "请把这些数据做成交互式表格。"])
+    "Which is highest? Show a local result page.", "Please display these public readings in an interactive table.",
+    "Could you give me an interactive view of the readings?", "Please open an interactive result page.",
+    "Show the readings with an interactive table.", "请把这些数据做成一个交互式表格。", "请用可筛选的表格展示读数。"])
     assert.equal(requestsResultPage(text), true, text);
   for (const text of ["Which station is highest?", "How would a filterable browser table work?", "Do not open a browser page.",
-    "Explain what `/ui-gen` means.", "Show me how to build an interactive table.", "Show a code sample for a web server."])
+    "Explain what `/ui-gen` means.", "Show me how to build an interactive table.", "Show a code sample for a web server.",
+    "Give me a text explanation of a browser page.", "Show me a screenshot of a local result page.", "请给我浏览器页面的文字说明。"])
     assert.equal(requestsResultPage(text), false, text);
 });
 
@@ -258,6 +261,11 @@ test("the renderer and its diagnostics see a reference while the terminal writer
   t.after(() => server.close());
   const { reference } = await server.publish(body, () => true);
   assert.match(reference, /#[a-f0-9-]{36}$/);
+  const differentOrigin = new URL(reference);
+  differentOrigin.port = differentOrigin.port === "8000" ? "8001" : "8000";
+  const id = differentOrigin.hash.slice(1);
+  assert.equal(server.terminalTarget(differentOrigin.href, id), undefined);
+  assert.equal(server.terminalTarget(reference.replace("/#", "/result#"), id), undefined);
   const writes: string[] = [];
   const terminal = { write(data: string) { writes.push(data); } };
   type UI = Parameters<typeof installResultLinks>[0];
@@ -273,6 +281,9 @@ test("the renderer and its diagnostics see a reference while the terminal writer
   terminal.write(rendered);
   assert.match(writes[0], /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/);
   assert.doesNotMatch(rendered, /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/);
+  const unissued = rendered.replace(reference, differentOrigin.href);
+  terminal.write(unissued);
+  assert.equal(writes[1] === unissued, true, "The terminal writer must pass an unissued destination through unchanged");
   stop();
   assert.equal(terminal.write, original);
 });
