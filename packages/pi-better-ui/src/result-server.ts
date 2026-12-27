@@ -24,6 +24,7 @@ const assetFiles = {
 
 type Publication = {
   body: string;
+  reference: string;
   token: Buffer;
   available: () => boolean;
   expires: number;
@@ -50,17 +51,18 @@ export class ResultServer {
     if (this.#publications.size >= MAX_RESULTS) throw new Error("The local results limit has been reached.");
 
     const id = randomUUID();
+    const reference = `http://${host}/#${id}`;
     const token = randomBytes(32).toString("base64url");
     const expires = this.now() + RESULT_TTL_MS;
     const timer = setTimeout(() => this.#publications.delete(id), RESULT_TTL_MS).unref();
-    this.#publications.set(id, { body, token: Buffer.from(`Bearer ${token}`), available, expires, timer });
-    return `http://${host}/#${id}`;
+    this.#publications.set(id, { body, reference, token: Buffer.from(`Bearer ${token}`), available, expires, timer });
+    return reference;
   }
 
   terminalTarget(url: string, id: string): string | undefined {
     const result = this.#publications.get(id);
-    if (!result || this.now() >= result.expires) return;
-    return `${url}.${result.token.toString("ascii", 7)}`;
+    if (!result || url !== result.reference || this.now() >= result.expires) return;
+    return `${result.reference}.${result.token.toString("ascii", 7)}`;
   }
 
   close() {
