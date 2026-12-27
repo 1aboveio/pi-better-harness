@@ -104,7 +104,7 @@ const fiber = renderer.createContainer(root, ConcurrentRoot, null, false, null, 
 const published = new Map<number, { node: GuestNode; children: number[]; serialized: string }>();
 const handlers = new Map<number, Map<EventName, Handler>>();
 let roots: number[] | undefined;
-let captureRoute: { id: number; pointerId: number; cancel: Handler } | undefined;
+let captureRoute: { id: number; start: Pointer; cancel: Handler; retired: boolean } | undefined;
 
 export function flush() {
   for (let i = 0; i < limits.queue; i++) {
@@ -191,6 +191,7 @@ export function capture() {
     frame.removed.push(id);
     for (const child of entry.children) possiblyRemoved.add(child);
   }
+  if (captureRoute && !handlers.get(captureRoute.id)?.has("pointercancel")) captureRoute.retired = true;
   if (published.size > limits.nodes) throw Error("BETTER_UI_LIMIT");
   const raw = stringify(frame);
   // The Worker enforces the UTF-8 budget before postMessage.
@@ -208,19 +209,24 @@ export function dispatch(raw: string) {
   if (raw.length > limits.eventBytes) throw Error("BETTER_UI_LIMIT");
   const event: ViewEvent = parse(raw);
   if (!validEvent(event)) throw Error("BETTER_UI_RENDER");
+  let { value } = event;
   const routes = handlers.get(event.id);
   let handler = routes?.get(event.name);
   if (event.capture) {
-    const { pointerId } = event.value as Pointer;
+    const pointer = value as Pointer;
     if (event.capture === "begin") {
       const cancel = routes?.get("pointercancel");
-      if (cancel) captureRoute = { id: event.id, pointerId, cancel };
+      if (cancel) captureRoute = { id: event.id, start: pointer, cancel, retired: false };
     } else {
       const active = captureRoute;
-      if (!active || active.id !== event.id || active.pointerId !== pointerId) return;
+      if (!active || active.id !== event.id || active.start.pointerId !== pointer.pointerId) return;
       captureRoute = undefined;
-      if (event.capture === "cancel") handler ??= active.cancel;
+      // The host can queue an up before the down commit changes the route.
+      if (event.capture === "end" && (active.retired || !handler)) {
+        handler = routes?.get("pointercancel") ?? active.cancel;
+        value = { ...active.start, button: -1, buttons: 0 };
+      } else if (event.capture === "cancel") handler ??= active.cancel;
     }
   }
-  if (handler) renderer.flushSyncFromReconciler(() => handler(event.value));
+  if (handler) renderer.flushSyncFromReconciler(() => handler(value));
 }
