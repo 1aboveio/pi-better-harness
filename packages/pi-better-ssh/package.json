@@ -38,6 +38,7 @@
   "files": [
     "dist/extensions",
     "src/**/*.ts",
+    "src/master-guard.mjs",
     "!src/**/*.test.ts",
     "!src/shared-ssh-core/test-support/**",
     "README.md",

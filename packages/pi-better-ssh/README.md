@@ -70,6 +70,8 @@ The agent can close a silent login it opened for a task once all related work fi
 
 The `disconnect` action keeps the login open while a background job or watch uses it, even between checks. The 24-hour limit still applies. You can also disconnect manually in Work Navigator. A running remote tmux job continues, but Pi needs a new login to resume monitoring it.
 
+When a managed connection closes, Pi first asks its private OpenSSH master to exit. If that request fails or takes longer than one second, the independent guard sends `SIGKILL` only if the PID, process start time, user, SSH executable, target and private control socket still match the login. If the guard cannot establish ownership, it skips the signal. Closing the private terminal alone may then leave a detached master running.
+
 For interactive input, explicitly request the `terminal` action with the session ID and confirm. Return with **F12** or **Ctrl+B**, then **D**.
 
 Pi asks before each explicit `identity` or `disk` diagnostic. The first diagnostic also asks you to confirm the reported hostname and login account, even if `remote_bash` already recorded them. Declining leaves the connection open. Diagnostics use a separate channel on the same connection, so their output appears in Pi. The disk check verifies the recorded host and account before running `df -Pk /`.

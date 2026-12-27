@@ -60,7 +60,7 @@ it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any 
     writeFileSync(join(root, "ssh"), "#!/bin/sh\nexec tmux wait-for pending-login\n", { mode: 0o700 });
     const terminal = await startManagedTerminal("pending.invalid", root, () => {});
     try {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
       const controller = new AbortController();
       const pending = terminal.needsLoginInput(controller.signal);
       if (reason === "cancel") {
