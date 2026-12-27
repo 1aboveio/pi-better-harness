@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { ASK_TOOL, AUTOPILOT_LABEL, readAutopilotReceipt, receiptSummary } from "../user-proxy/renderer.ts";
 import { supportsToolShimmer, toolIdentity } from "./tool-identity.ts";
 import { toolVisibility, type ViewportUI } from "./tool-visibility.ts";
 
@@ -21,7 +22,7 @@ interface ToolComponent {
   getCallRenderer?(): unknown;
   expanded: boolean;
   isPartial?: boolean;
-  result?: { isError?: boolean };
+  result?: { isError?: boolean; details?: unknown };
   showImages: boolean;
   resultRendererComponent?: unknown;
   ui: ToolUI;
@@ -91,6 +92,10 @@ export interface MinimalOutputHook {
 
 const HOOK = Symbol.for("pi-better-harness.minimal-output-hook");
 const emptyResult = () => ({ render: () => [] as string[], invalidate() {} });
+function autopilotReceipt(component: ToolComponent) {
+  return component.toolName === ASK_TOOL && !component.isPartial && !component.result?.isError
+    ? readAutopilotReceipt(component.result?.details) : undefined;
+}
 interface CompactCallSnapshot {
   version: number;
   argsKey: string;
@@ -229,7 +234,6 @@ function compactCall(component: ToolComponent, width: number, theme?: Theme, ind
   const snapshot = compactCallSnapshot(component, width);
   const failed = snapshot.failed;
   const running = !snapshot.hasResult || snapshot.isPartial;
-  const detail = snapshot.detail;
   // Pi's theme proxy keeps its identity when the underlying theme changes.
   const colors = animationTime === undefined ? theme?.colors : undefined;
   const cachedLine = compactCallLines.get(component);
@@ -237,7 +241,9 @@ function compactCall(component: ToolComponent, width: number, theme?: Theme, ind
     && cachedLine.theme === theme && cachedLine.colors === colors && cachedLine.width === width && cachedLine.indent === indent) {
     return [cachedLine.line];
   }
-  const label = component.toolName === "bash" ? "Shell"
+  const autopilot = autopilotReceipt(component);
+  const detail = autopilot ? receiptSummary(autopilot) : snapshot.detail;
+  const label = autopilot ? `Ask · ${AUTOPILOT_LABEL}` : component.toolName === "bash" ? "Shell"
     : component.toolName.replace(/_/g, " ").replace(/^./, letter => letter.toUpperCase());
   const suffix = failed ? " (failed)" : running ? " (running)" : "";
   const icon = TOOL_ICONS[component.toolName] ?? "\u25c7";
@@ -245,7 +251,7 @@ function compactCall(component: ToolComponent, width: number, theme?: Theme, ind
   const visibleDetail = animationTime === undefined ? detail : truncateToWidth(detail,
     Math.max(0, width - Math.min(indent, Math.max(0, width - 1)) - visibleWidth(title) - 2));
   const styled = theme
-    ? ` ${toolIdentity(icon, label, failed ? "error" : running ? "accent" : "muted", theme, animationTime, visibleDetail)}${theme.fg(failed ? "error" : "dim", suffix)}`
+    ? ` ${toolIdentity(icon, label, failed ? "error" : running || autopilot ? "accent" : "muted", theme, animationTime, visibleDetail)}${theme.fg(failed ? "error" : "dim", suffix)}`
     : `${title}${detail ? `  ${detail}` : ""}${suffix}`;
   const line = truncateToWidth(`${" ".repeat(Math.min(indent, Math.max(0, width - 1)))}${styled}`, width);
   if (animationTime === undefined) compactCallLines.set(component, { snapshot, theme, colors, width, indent, line });
@@ -487,7 +493,7 @@ export function installMinimalOutputHook(prototype: ToolPrototype, getTheme?: ()
     const groupFor = (component: ToolComponent, parent?: TranscriptComponent): ToolGroup | undefined => {
       const cached = groups.get(component);
       if (cached) return cached;
-      if (!completed.has(component.toolCallId) || component.isPartial || !parent?.children) return undefined;
+      if (!completed.has(component.toolCallId) || component.isPartial || !parent?.children || autopilotReceipt(component)) return undefined;
       let members: ToolComponent[] = [];
       const save = () => {
         if (!members.length) return;
@@ -497,7 +503,7 @@ export function installMinimalOutputHook(prototype: ToolPrototype, getTheme?: ()
       };
       for (const child of parent.children) {
         const tool = child as ToolComponent;
-        if (seen.has(tool) && completed.has(tool.toolCallId) && !tool.isPartial && !groups.has(tool)) {
+        if (seen.has(tool) && completed.has(tool.toolCallId) && !tool.isPartial && !groups.has(tool) && !autopilotReceipt(tool)) {
           if (members.length && completed.get(members[0].toolCallId) !== completed.get(tool.toolCallId)) save();
           members.push(tool);
         } else if (typeof child.outputPad === "number" && child.lastMessage

@@ -2,10 +2,12 @@ import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { MessageScroller as Scroller } from "@shadcn/react/message-scroller";
 import { Collapsible } from "@base-ui/react/collapsible";
-import { ArrowDown, ChevronRight, FilePenLine, FileText, GitBranch, Globe, Network, Search, SquareTerminal, UserRound, Wrench } from "lucide-react";
+import { ArrowDown, ChevronRight, FilePenLine, FileText, GitBranch, Globe, Network, Search, SquareTerminal, Wrench } from "lucide-react";
 import { InteractiveSelection } from "./interactive-selection.jsx";
 
 export { mountThemeMenu } from "./theme-menu.jsx";
+
+const reviewLabels = { shadow: "Historical Shadow proposal", manual: "Manual review", uncertain: "Receipt uncertain" };
 
 function toolIcon(name) {
   if (/^(bash|shell|run_application|remote_bash|exec)(_|$)/.test(name)) return SquareTerminal;
@@ -21,46 +23,37 @@ function toolIcon(name) {
 // shadcn AI Elements Chat and Tool composition, adapted to the console's CSS and session protocol.
 function Tool({ entry }) {
   const Icon = toolIcon(entry.name);
+  const receipt = entry.review?.receipt;
+  const reviewLabel = entry.source === "User Proxy" ? "Autopilot" : reviewLabels[receipt];
   return <Collapsible.Root data-slot="trace" className="chat-tool">
     <Collapsible.Trigger data-slot="trace-collapsible-trigger" className="chat-tool-trigger">
-      <span data-slot="trace-line" className="chat-tool-line">
+      <span data-slot="trace-line" className="chat-tool-line" data-review={receipt}>
         <Icon data-slot="trace-icon" aria-hidden="true" />
         <code data-slot="trace-title">{entry.name}</code>
         <span className="chat-tool-status" data-status={entry.status}>{entry.status}</span>
-        {entry.source && <span className="chat-tool-status">{entry.source}</span>}
+        {reviewLabel && <span className="chat-tool-status" data-source={entry.source}>{reviewLabel}</span>}
         <ChevronRight className="chat-tool-chevron" aria-hidden="true" />
       </span>
     </Collapsible.Trigger>
     <Collapsible.Panel data-slot="trace-collapsible-content" className="chat-tool-panel">
       {(entry.input || entry.inputClipped) && <><h3>{entry.inputClipped ? "Input preview" : "Input"}</h3><pre>{entry.input}</pre></>}
       {(entry.output || entry.outputClipped) && <><h3>{entry.outputClipped ? "Output preview" : "Output"}</h3><pre>{entry.output}</pre></>}
-      {!entry.input && !entry.output && !entry.inputClipped && !entry.outputClipped && <p>No details recorded.</p>}
+      {entry.review && <ReviewDetails review={entry.review} source={entry.source} label={reviewLabel} />}
+      {!entry.review && !entry.input && !entry.output && !entry.inputClipped && !entry.outputClipped && <p>No details recorded.</p>}
     </Collapsible.Panel>
   </Collapsible.Root>;
 }
 
-const proxyReceipts = new Map([
-  ["shadow", "Proposal only"], ["delivered", "Delivered"], ["manual", "Manual"], ["uncertain", "Receipt uncertain"],
-]);
-
-function UserProxyReview({ entry }) {
-  return <Collapsible.Root className="chat-tool chat-proxy">
-    <Collapsible.Trigger className="chat-tool-trigger">
-      <span className="chat-tool-line">
-        <UserRound aria-hidden="true" />
-        <strong>User Proxy</strong>
-        <span>{entry.mode === "shadow" ? "Shadow" : "Auto"}</span>
-        <span className="chat-proxy-receipt">{proxyReceipts.get(entry.receipt) ?? entry.receipt}</span>
-        <ChevronRight className="chat-tool-chevron" aria-hidden="true" />
-      </span>
-    </Collapsible.Trigger>
-    <Collapsible.Panel className="chat-tool-panel">
-      <dl>{entry.fields.map(([label, text], index) => <div key={index}>
-        <dt>{label}</dt><dd>{text}</dd>
-      </div>)}</dl>
-      {entry.clipped && <p>Some review details are clipped.</p>}
-    </Collapsible.Panel>
-  </Collapsible.Root>;
+function ReviewDetails({ review, source, label }) {
+  return <>
+    <h3>{source ? "Autopilot receipt" : label}</h3>
+    <dl className="chat-tool-review">
+      {source && <><div><dt>Source</dt><dd>{source}</dd></div>
+        <div><dt>Receipt</dt><dd>{review.receipt === "uncertain" ? "Uncertain" : "Delivered"}</dd></div></>}
+      {review.fields.map(([name, text], index) => <div key={index}><dt>{name}</dt><dd>{text}</dd></div>)}
+    </dl>
+    {review.clipped && <p>Some review details are clipped.</p>}
+  </>;
 }
 
 function Message({ entry }) {
@@ -82,8 +75,7 @@ function Chat({ entries, limited, selectedEntry }) {
             (limited || !entries.length) && <p className="chat-empty">{limited ? (entries.length ? "Showing a limited preview of recent history." : "No messages in recent history.") : "No messages yet."}</p>}
           {entries?.map(entry => <Scroller.Item key={entry.id} messageId={entry.id} scrollAnchor={entry.role === "user"}>
             {entry.id === selectedEntry && <p className="archived-entry" tabIndex={-1} ref={node => node?.focus()}>Selected entry {entry.id}</p>}
-            {entry.role === "user-proxy" ? <UserProxyReview entry={entry} /> :
-              entry.role === "tool" ? <Tool entry={entry} /> : <Message entry={entry} />}
+            {entry.role === "tool" ? <Tool entry={entry} /> : <Message entry={entry} />}
           </Scroller.Item>)}
         </Scroller.Content>
       </Scroller.Viewport>

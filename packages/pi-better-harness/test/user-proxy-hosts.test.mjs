@@ -109,21 +109,17 @@ for (const backend of ["embedded", "managed", "direct"]) {
         await owner.pending();
         if (scenario === "reservation" || scenario === "credential") {
           const audit = await owner.waitForAudit();
-          const notice = owner.notifications.find(message => message.includes("User Proxy (auto, session)"));
           const reason = scenario === "reservation" ? "Decision requires the user" : "Sensitive question";
           assert.equal(audit.receipt, "manual");
           assert.equal(audit.reason, reason);
           assert.equal(audit.source, "User Proxy");
           assert.equal(audit.decision, undefined);
-          assert.ok(notice?.includes(reason));
+          assert.deepEqual(owner.notifications, []);
           if (scenario === "reservation") {
             assert.deepEqual(audit.questions, [{ ...reservedQuestion, multiSelect: false, recommendedIndex: 0 }]);
-            assert.ok(notice.includes(reservedQuestion.question));
-            assert.ok(notice.includes("Recommended: Keyset (Recommended)"));
           } else {
             assert.equal(audit.questions, undefined);
             assert.ok(!JSON.stringify(audit).includes(pinValue));
-            assert.ok(!notice.includes(pinValue) && !notice.includes(reservedQuestion.question) && !notice.includes("Keyset"));
           }
           owner.assertPending();
           await owner.manualAnswer();

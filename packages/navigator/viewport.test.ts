@@ -66,7 +66,8 @@ for (const providerId of ["subagents", "background-tasks"]) {
       editorHeight = 2;
       const clipped = host.render(100);
       assert.ok(clipped.length <= 21);
-      assert.equal(clipped.filter((line: string) => line.endsWith("[Flat] / Tree")).length, 1);
+      assert.equal(clipped.filter((line: string) => /\+\d+ tasks/.test(line)).length, 1);
+      assert.doesNotMatch(clipped.join("\n"), /View Flat/, "controls do not consume task rows");
       editorHeight = 24;
       assert.deepEqual(host.render(100), [], "no available rows must not push live content into scrollback");
     } finally {

@@ -1,5 +1,6 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/shared-navigator.ts. Do not edit directly.
-import { truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
+import { stripVTControlCharacters } from "node:util";
+import { sliceByColumn, truncateToWidth as piTruncateToWidth, visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
 import { readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
 import { createRenderScheduler } from "./shared-render-scheduler.domain.mjs";
 import { createNavigatorPointer, setNavigatorPanel } from "./shared-navigator-panels.domain.mjs";
@@ -579,27 +580,31 @@ export function applyNavigatorFooter(ui, count) {
 export function applyCloseConfirmFooter(ui, hint) {
     return hint ?? null;
 }
-export function registerNavigatorToolStyle(ctx, style) {
+function registerEditorToggle(ctx, key, toggle) {
     const s = state();
-    const control = { ...style, ui: ctx.ui };
-    s.toolStyle = control;
-    if (s.uiCtx?.ui === ctx.ui)
-        refreshMainListWidget();
+    const control = { ...toggle, ui: ctx.ui };
+    const refresh = () => {
+        if (s.uiCtx?.ui === ctx.ui)
+            s.editorRequestRender?.();
+    };
+    s[key] = control;
+    refresh();
     return {
-        refresh() { if (activeToolStyle() === control)
-            s.mainListRequestRender?.(); },
+        refresh() { if (s[key] === control)
+            refresh(); },
         dispose() {
-            if (s.toolStyle !== control)
+            if (s[key] !== control)
                 return;
-            s.toolStyle = undefined;
-            if (s.uiCtx?.ui === ctx.ui)
-                refreshMainListWidget();
+            s[key] = undefined;
+            refresh();
         },
     };
 }
-function activeToolStyle() {
-    const { toolStyle, uiCtx } = state();
-    return toolStyle && toolStyle.ui === uiCtx?.ui ? toolStyle : undefined;
+export function registerNavigatorToolStyle(ctx, style) {
+    return registerEditorToggle(ctx, "toolStyle", style);
+}
+export function registerNavigatorAutopilot(ctx, toggle) {
+    return registerEditorToggle(ctx, "autopilot", toggle);
 }
 export function ensureBackgroundWorkNavigator(ctx, deps, owner) {
     if (!isNavigatorUiAvailable(ctx))
@@ -681,6 +686,9 @@ export function disposeBackgroundWorkNavigator(ctx, owner) {
     s.mainListDeadlineScheduler = undefined;
     s.mainListWidgetInstalled = false;
     s.mainListRequestRender = undefined;
+    s.resetEditorPointer?.();
+    s.resetEditorPointer = undefined;
+    s.editorRequestRender = undefined;
     s.editorComponent = undefined;
     s.detailOverlayRows = undefined;
     s.mainListSelectedId = undefined;
@@ -745,7 +753,7 @@ function refreshMainListWidget(invalidated, request = true) {
     syncMainListSelection(rows);
     refreshBackgroundCloseHint(s.mainListCloseArm, rows);
     s.overlay?.refreshCloseHint?.(rows);
-    const showList = rows.length > 0 || activeToolStyle() !== undefined;
+    const showList = rows.length > 0;
     const nextSignature = showList ? mainListSignature(rows, {
         selectedId: s.mainListFocused ? s.mainListSelectedId : undefined,
         focused: s.mainListFocused === true,
@@ -806,6 +814,7 @@ function highlightPointerTarget(theme, line, width) {
 }
 const VIEW_TARGET = "navigator-layout";
 const STYLE_TARGET = "navigator-tool-style";
+const AUTOPILOT_TARGET = "navigator-autopilot";
 function switchNavigatorView() {
     try {
         setNavigatorView(getNavigatorView() === "tree" ? "flatten" : "tree");
@@ -818,9 +827,7 @@ function switchNavigatorView() {
 function viewSwitch(width, theme, hovered = false) {
     const tree = getNavigatorView() === "tree";
     const fg = themeFgFromTheme(theme);
-    const label = width >= 18
-        ? fg("dim", "≡ ") + fg(tree ? "dim" : "accent", tree ? "Flat" : "[Flat]") + fg("dim", " / ") + fg(tree ? "accent" : "dim", tree ? "[Tree]" : "Tree")
-        : fg("accent", tree ? "Tree" : "Flat");
+    const label = (width >= 9 ? fg("dim", "View ") : "") + fg("accent", tree ? "Tree" : "Flat");
     const size = piVisibleWidth(label);
     const text = hovered ? highlightPointerTarget(theme, label, size) : label;
     return { start: width - size, text };
@@ -831,13 +838,6 @@ function renderViewSwitch(line, width, theme, hovered) {
         return line;
     const left = control.start > 1 ? piTruncateToWidth(line, control.start - 1) : "";
     return left + " ".repeat(Math.max(0, control.start - piVisibleWidth(left))) + control.text;
-}
-function toolStyleSwitch(width, compact, theme, hovered) {
-    const fg = themeFgFromTheme(theme);
-    const label = fg("dim", "⚒ ") + fg(compact ? "accent" : "dim", compact ? "[Compact]" : "Compact")
-        + fg("dim", " / ") + fg(compact ? "dim" : "accent", compact ? "Full" : "[Full]");
-    const size = piVisibleWidth(label);
-    return { start: width - size, text: hovered ? highlightPointerTarget(theme, label, size) : label };
 }
 function createPointerNavigation(host, targetAt, activate) {
     let hovered;
@@ -883,8 +883,6 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
     state().mainListRequestRender = requestRender;
     let lineOwners = [];
     let lineWidth = MAIN_LIST_FALLBACK_WIDTH;
-    let layoutWidth = lineWidth;
-    let styleStart;
     const rowAt = (event) => {
         const width = Number.isFinite(event.width) && event.width > 0 ? Math.floor(event.width) : lineWidth;
         if (!Number.isFinite(event.x) || event.x < 0 || event.x >= width)
@@ -892,44 +890,24 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
         if (!Number.isInteger(event.y) || event.y < 0 || event.y >= lineOwners.length)
             return undefined;
         const id = lineOwners[event.y];
-        if (id === STYLE_TARGET || id === VIEW_TARGET && layoutWidth < lineWidth) {
-            if (styleStart !== undefined && event.x >= styleStart)
-                return STYLE_TARGET;
-        }
-        if (id === VIEW_TARGET) {
-            const start = viewSwitch(layoutWidth).start;
-            return start >= 0 && event.x >= start && event.x < layoutWidth ? id : undefined;
-        }
         return id && state().mainListRows?.some((row) => row.navigatorId === id) ? id : undefined;
     };
-    const pointer = createPointerNavigation(tui, rowAt, target => {
-        if (target === VIEW_TARGET)
-            return switchNavigatorView();
-        if (target !== STYLE_TARGET)
-            return openNavigatorRow(target);
-        const control = activeToolStyle();
-        if (!control)
-            return false;
-        control.select(!control.enabled());
-        return true;
-    });
+    const pointer = createPointerNavigation(tui, rowAt, openNavigatorRow);
     return {
         render(width) {
             state().scopedRenderPending = false;
             const rows = state().mainListRows ?? [];
-            const control = activeToolStyle();
-            styleStart = undefined;
             syncMainListSelection(rows);
-            if (!rows.length && !control) {
+            if (!rows.length) {
                 state().lastMainListLines = undefined;
                 lineOwners = [];
                 pointer.reset();
                 return [];
             }
-            const layout = rows.length ? buildMainListLayout(rows, renderWidth(width), deps.truncate, themeFgFromTheme(theme), {
+            const layout = buildMainListLayout(rows, renderWidth(width), deps.truncate, themeFgFromTheme(theme), {
                 selectedId: state().mainListFocused ? state().mainListSelectedId : undefined,
                 focused: state().mainListFocused === true,
-            }) : { lines: [""], owners: [VIEW_TARGET] };
+            });
             const armedRow = rows.find((row) => row.navigatorId === state().mainListCloseArm?.id);
             const hint = armedRow && state().mainListCloseArm?.hint;
             if (hint) {
@@ -937,45 +915,24 @@ function createMainListWidget(tui, theme, deps, panelLayout = { availableRows: (
                 layout.owners.push(undefined);
             }
             lineWidth = renderWidth(width);
-            layoutWidth = lineWidth;
-            let rawLines = rows.length ? ["", ...layout.lines] : layout.lines;
-            lineOwners = rows.length ? [undefined, ...layout.owners] : layout.owners;
+            let rawLines = ["", ...layout.lines];
+            lineOwners = [undefined, ...layout.owners];
             const budget = Math.max(0, Math.floor(panelLayout.availableRows()));
             if (rawLines.length > budget) {
                 const selected = state().mainListFocused ? lineOwners.indexOf(state().mainListSelectedId) : -1;
                 const count = Math.max(0, budget - 1);
                 const start = selected >= 0 ? Math.max(0, Math.min(selected - Math.floor(count / 2), rawLines.length - count)) : 2;
                 rawLines = rawLines.slice(start, start + count);
-                lineOwners = lineOwners.slice(start, start + count).map(id => id === VIEW_TARGET ? undefined : id);
+                lineOwners = lineOwners.slice(start, start + count);
                 const visible = new Set(lineOwners.filter(Boolean));
                 if (budget > 0) {
                     const hidden = rows.length - visible.size;
                     rawLines.push(deps.truncate(hidden ? `   +${hidden} tasks` : `   ${rows.length} tasks`, renderWidth(width)));
-                    lineOwners.push(VIEW_TARGET);
-                }
-            }
-            const style = control && toolStyleSwitch(lineWidth, control.enabled(), theme, pointer.hovered === STYLE_TARGET);
-            const footer = lineOwners.indexOf(VIEW_TARGET);
-            if (style && style.start >= 0 && footer >= 0) {
-                if (style.start >= 21) {
-                    styleStart = style.start;
-                    layoutWidth = styleStart - 3;
-                }
-                else if (rawLines.length < budget) {
-                    rawLines.splice(footer + 1, 0, "");
-                    lineOwners.splice(footer + 1, 0, STYLE_TARGET);
+                    lineOwners.push(undefined);
                 }
             }
             const lines = rawLines.map((line, index) => {
                 const id = lineOwners[index];
-                if (id === VIEW_TARGET) {
-                    const layout = renderViewSwitch(line, layoutWidth, theme, pointer.hovered === VIEW_TARGET);
-                    return style && layoutWidth < lineWidth ? `${layout}   ${style.text}` : layout;
-                }
-                if (id === STYLE_TARGET && style) {
-                    styleStart = style.start;
-                    return " ".repeat(style.start) + style.text;
-                }
                 return pointer.hovered && id === pointer.hovered ? highlightPointerTarget(theme, line, lineWidth) : line;
             });
             state().lastMainListLines = lines;
@@ -1453,18 +1410,116 @@ function installNavigatorEditor(ui, deps) {
     const base = prev;
     const factory = ((tui, theme, keybindings) => {
         const inner = base ? base(tui, theme, keybindings) : currentDeps.createDefaultEditor(tui, theme, keybindings);
-        return wrapEditor(inner, currentDeps);
+        return wrapEditor(inner, currentDeps, tui);
     });
     factory[FACTORY_MARK] = true;
     factory[FACTORY_REFRESH] = (next) => { currentDeps = next; };
     ui.setEditorComponent(factory);
     return factory;
 }
-function wrapEditor(inner, deps) {
+function editorSwitches(tui = {}) {
+    const s = state();
+    const targets = new Map();
+    let paintedWidth = 0;
+    let last;
+    const pointer = createPointerNavigation(tui, event => {
+        if (event.y !== 0 || event.width !== paintedWidth)
+            return;
+        for (const [id, range] of targets)
+            if (event.x >= range.start && event.x < range.end)
+                return id;
+    }, id => {
+        if (id === VIEW_TARGET)
+            return switchNavigatorView();
+        const control = id === STYLE_TARGET ? last?.style : last?.pilot;
+        const current = id === STYLE_TARGET ? s.toolStyle : s.autopilot;
+        if (!control || control !== current || control.ui !== s.uiCtx?.ui)
+            return false;
+        const before = id === STYLE_TARGET ? last?.compact : last?.on;
+        if (before !== control.enabled())
+            return false;
+        control.select(!before);
+        return true;
+    });
+    function reset() {
+        pointer.reset();
+        targets.clear();
+        last = undefined;
+    }
+    s.resetEditorPointer?.();
+    s.resetEditorPointer = reset;
+    s.editorRequestRender = () => tui.requestRender?.();
+    function border(top, width, ui) {
+        const style = s.toolStyle?.ui === ui ? s.toolStyle : undefined;
+        const pilot = s.autopilot?.ui === ui ? s.autopilot : undefined;
+        const compact = style?.enabled();
+        const on = pilot?.enabled();
+        const tree = getNavigatorView() === "tree";
+        const theme = ui.theme;
+        const colors = theme?.colors;
+        if (last && paintedWidth === width && last.top === top && last.theme === theme && last.colors === colors &&
+            last.style === style && last.pilot === pilot && last.compact === compact && last.on === on &&
+            last.tree === tree && last.hover === pointer.hovered)
+            return last.line;
+        if (paintedWidth !== width || last?.pilot !== pilot || last?.style !== style)
+            reset();
+        paintedWidth = width;
+        targets.clear();
+        const strokes = /─+$/u.exec(stripVTControlCharacters(top))?.[0].length ?? 0;
+        const room = strokes - 5;
+        const fg = themeFgFromTheme(theme);
+        const items = [{ id: VIEW_TARGET, name: "View ", value: tree ? "Tree" : "Flat" }];
+        if (style)
+            items.push({ id: STYLE_TARGET, name: "Tools ", value: (compact ? "Compact" : "Full").padEnd(7) });
+        if (pilot)
+            items.push({ id: AUTOPILOT_TARGET, name: "Autopilot ", value: (on ? "● On" : "○ Off").padEnd(5) });
+        const size = () => items.reduce((n, item) => n + item.name.length + piVisibleWidth(item.value) + 3, -3);
+        if (size() > room)
+            for (const item of items)
+                if (item.id !== AUTOPILOT_TARGET)
+                    item.name = "";
+        while (items.length && size() > room)
+            items.shift();
+        if (!items.length) {
+            reset();
+            return top;
+        }
+        const start = width - size() - 2;
+        let x = start;
+        const labels = items.map(({ id, name, value }) => {
+            const text = (name && fg("dim", name)) + fg(id === AUTOPILOT_TARGET && !on ? "dim" : "accent", value);
+            const length = piVisibleWidth(text);
+            targets.set(id, { start: x, end: x + length });
+            x += length + 3;
+            return pointer.hovered === id ? highlightPointerTarget(theme, text, length) : text;
+        });
+        const line = piTruncateToWidth(top, start - 1, "") + " " + labels.join(fg("dim", " · ")) + " " + sliceByColumn(top, width - 1, 1);
+        last = { top, line, theme, colors, hover: pointer.hovered, style, pilot, tree, compact, on };
+        return line;
+    }
+    return {
+        handleMouse: pointer.handleMouse,
+        render(lines, width) {
+            if (!lines?.[0] || !s.uiCtx || (!s.toolStyle && !s.autopilot && !s.mainListRows?.length)) {
+                if (last)
+                    reset();
+                return lines;
+            }
+            const line = border(lines[0], width, s.uiCtx.ui);
+            if (line === lines[0])
+                return lines;
+            const result = lines.slice();
+            result[0] = line;
+            return result;
+        },
+    };
+}
+function wrapEditor(inner, deps, tui) {
     if (inner && typeof inner.render === "function")
         state().editorComponent = inner;
     const methods = new Map();
     const replacements = new Map();
+    const switches = editorSwitches(tui);
     const proxy = new Proxy(inner, {
         get(target, prop) {
             const value = Reflect.get(target, prop);
@@ -1474,6 +1529,16 @@ function wrapEditor(inner, deps) {
             if (cached && cached.original === value)
                 return cached.exposed;
             let exposed = value.bind(target);
+            if (prop === "handleMouse") {
+                exposed = (event) => {
+                    if (state().editorFocusTarget === proxy && state().uiCtx) {
+                        const result = switches.handleMouse(event);
+                        if (result)
+                            return result;
+                    }
+                    return value.call(target, event);
+                };
+            }
             if (prop === "handleInput") {
                 exposed = (data) => {
                     if (target.getText?.() === "" && handleMainListInput(data, deps)) {
@@ -1485,9 +1550,11 @@ function wrapEditor(inner, deps) {
             if (prop === "render") {
                 exposed = (...args) => {
                     const s = state();
-                    if (s.editorFocusTarget === proxy)
-                        s.editorRenders = (s.editorRenders ?? 0) + 1;
-                    return value.apply(target, args);
+                    const lines = value.apply(target, args);
+                    if (s.editorFocusTarget !== proxy)
+                        return lines;
+                    s.editorRenders = (s.editorRenders ?? 0) + 1;
+                    return switches.render(lines, args[0]);
                 };
             }
             methods.set(prop, { original: value, exposed });

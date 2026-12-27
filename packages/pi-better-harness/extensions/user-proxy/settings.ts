@@ -3,7 +3,7 @@ import { mkdirSync, realpathSync, statSync } from "node:fs";
 import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { harnessSettingsPath, readHarnessSettings, updateHarnessSetting } from "../shared-harness-settings.ts";
 
-export const autoModeValues = ["off", "shadow", "auto"] as const;
+export const autoModeValues = ["off", "auto"] as const;
 export type AutoMode = typeof autoModeValues[number];
 export type AutoModeScope = "session" | "workspace" | "all";
 type Selection = AutoMode | "inherit";
@@ -29,7 +29,9 @@ function record(raw: unknown): SettingsRecord {
 function selection(raw: unknown): { mode: Selection; revision: string } {
   if (raw === undefined) return { mode: "inherit", revision: "" };
   const { mode, revision } = record(raw);
-  if ((mode === "inherit" || mode === "off" || mode === "shadow" || mode === "auto") &&
+  // A retired proposal-only selection must never inherit a broader opt-in.
+  if (mode === "shadow") return { mode: "off", revision: "" };
+  if ((mode === "inherit" || mode === "off" || mode === "auto") &&
       typeof revision === "string" && revision) return { mode, revision };
   throw new Error("Invalid Autopilot selection.");
 }

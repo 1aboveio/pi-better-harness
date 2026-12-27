@@ -203,7 +203,7 @@ need interactive confirmation. Full policy: [pi-better-sandbox](https://github.c
 ## Minimal Tool Output
 
 In the interactive TUI, **Tool output** defaults to **Compact**. In fullscreen Pi,
-click **Compact / Full** beside **Flat / Tree** on the right of the Navigator.
+click **Tools Compact** or **Tools Full** on the top edge of the input box to switch styles.
 Use **Tool output** in `/harness-settings` to switch from the keyboard.
 
 Minimal mode folds each tool call into a single-line header, including running
@@ -306,7 +306,7 @@ stops when its owning foreground exits. An admitted Background runner can
 finish under its own supervisor, and a later foreground can recover its result.
 Use the Managed execution mode for an unattended Daemon.
 
-Click **Flat / Tree** at the right of the Navigator or press **v** while it has focus to switch layouts.
+Click **View Flat** or **View Tree** on the top edge of the input box, or press **v** while the Navigator has focus.
 **Flat** (the default) keeps the Subagents
 and Background Tasks groups and includes tasks launched by subagents. Tree puts
 Main and subagents at the same level, with each agent's background tasks indented
@@ -595,7 +595,9 @@ pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 
 ### Autopilot
 
-Autopilot starts **Off**. In `/harness-settings` choose **Autopilot → Current session**. **Shadow** records a proposal while you answer normally. **Auto** lets User Proxy answer ordinary implementation questions within your existing instructions. Your own answer wins until the questionnaire accepts a response. Press Ctrl+Alt+U during inference to turn delegation off for this session. You can always use the original dialog.
+Autopilot starts **Off**. In fullscreen Pi, click **Autopilot ○ Off** on the input border to turn it **On** for the current session. Click **Autopilot ● On** to turn it off. The switch leaves your draft and other sessions alone. From the keyboard, open `/harness-settings` and choose **Autopilot → Current session**. Older Shadow settings count as Off, even if a wider scope is On.
+
+When Autopilot is On, User Proxy answers ordinary implementation questions within your existing instructions. It cannot grant permission. You can answer in the original dialog until it accepts a response. The question tool shows **Autopilot** when it answered for you. Expand the tool to see the question, recommendation, choice and reason.
 
 The session selection overrides **This workspace**, which overrides **All sessions** in the same Pi agent directory. Choose **Inherit** to clear a narrower override. Use **Decision preferences** to tell User Proxy how to weigh trade-offs. Edit `role.user-proxy` in the Agent Catalog for model, effort and instructions. This role cannot launch as a worker.
 

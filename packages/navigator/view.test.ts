@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { getNavigatorView, setNavigatorView, loadNavigatorView, treeRows, mergeAgentAttempts, ensureBackgroundWorkNavigator,
-  disposeBackgroundWorkNavigator, registerBackgroundWorkProvider, registerNavigatorToolStyle, type BackgroundWorkRow } from './index.ts';
+  disposeBackgroundWorkNavigator, registerBackgroundWorkProvider, registerNavigatorToolStyle, registerNavigatorAutopilot, type BackgroundWorkRow } from './index.ts';
 const row = (providerId: string, id: string, extra: Partial<BackgroundWorkRow> = {}): BackgroundWorkRow => ({providerId,id,name:id,status:'running',statusTone:'running',kind:'task',elapsed:'2m',primary:'running',sortStartedAt:1,...extra});
 
 test('tree keeps agents as peers, attaches tasks once and retains children with absent agents', () => {
@@ -38,7 +38,12 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     listRows:()=>{ providerReads++; return [row('background-tasks','download',{parentAgentId:'worker'}),row('background-tasks','watch-pr')]; }});
   try {
     loadNavigatorView(); assert.equal(getNavigatorView(),'flatten');
-    ensureBackgroundWorkNavigator(ctx,{createDefaultEditor:()=>({getText:()=>'',handleInput(){}}),isOpenTrigger:data=>data==='left',matchKey:(data,key)=>data===key,truncate:truncateToWidth});
+    let editorClicks = 0;
+    let heading = "";
+    ensureBackgroundWorkNavigator(ctx,{createDefaultEditor:()=>({
+      getText:()=>'', handleInput(){}, handleMouse(){ editorClicks++; },
+      render(width: number) { return [heading + '─'.repeat(width - visibleWidth(heading)), "draft", '─'.repeat(width)]; },
+    }),isOpenTrigger:data=>data==='left',matchKey:(data,key)=>data===key,truncate:truncateToWidth});
     const writes: string[] = [];
     const pointer = '\x1b]22;pointer\x1b\\';
     const reset = '\x1b]22;\x1b\\';
@@ -46,25 +51,28 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     const render = (width:number) => mounted.render(width) as string[];
     assert.match(render(100).join('\n'),/subagents/);
     assert.equal((render(100).join('\n').match(/developer/g) ?? []).length,1,'flatten merges attempts of one conversation');
-    const y = render(100).findIndex(line => line.endsWith('[Flat] / Tree'));
-    assert.ok(y >= 0);
-    const move = {type:'move', button:'none', x:99, y, width:100};
+    const input = editor({requestRender(){},terminal:{write:(data:string)=>writes.push(data)}},theme,{});
+    const border = (width=100): string => input.render(width)[0];
+    assert.doesNotMatch(render(100).join('\n'), /View Flat/, "layout control does not take a task row");
+    const move = {type:'move', button:'none', x:border().indexOf("View Flat"), y:0, width:100};
+    assert.ok(move.x > 0);
     const reads = providerReads;
-    assert.deepEqual(mounted.handleMouse(move), {handled:true, render:true});
-    assert.match(render(100)[y]!, /\x1b\[7m≡ \[Flat\] \/ Tree\x1b\[27m$/);
-    assert.deepEqual(mounted.handleMouse(move), {handled:true, render:false});
+    assert.deepEqual(input.handleMouse(move), {handled:true, render:true});
+    assert.match(border(), /\x1b\[7mView Flat\x1b\[27m/);
+    assert.deepEqual(input.handleMouse(move), {handled:true, render:false});
     assert.deepEqual(writes, [pointer]);
-    assert.deepEqual(mounted.handleMouse({...move, type:'leave', y:-1}), {handled:true, render:true});
+    assert.deepEqual(input.handleMouse({...move, type:'leave', y:-1}), {handled:true, render:true});
     assert.deepEqual(writes, [pointer, reset]);
-    assert.doesNotMatch(render(100)[y]!, /\x1b\[7m/);
+    assert.doesNotMatch(border(), /\x1b\[7m/);
     assert.equal(providerReads, reads, 'hover and paint reuse the visible rows');
-    mounted.handleMouse({...move, type:'press', button:'left'});
-    mounted.handleMouse({...move, type:'click', button:'left', x:0});
+    input.handleMouse({...move, type:'press', button:'left'});
+    input.handleMouse({...move, type:'click', button:'left', x:0});
     assert.equal(getNavigatorView(),'flatten', 'releasing outside the switch cancels the click');
-    mounted.handleMouse({...move, type:'press', button:'left'});
-    mounted.handleMouse({...move, type:'click', button:'left'});
+    assert.equal(editorClicks, 1);
+    input.handleMouse({...move, type:'press', button:'left'});
+    input.handleMouse({...move, type:'click', button:'left'});
     assert.equal(getNavigatorView(),'tree');
-    assert.match(render(100).join('\n'), /Flat \/ \[Tree\]/);
+    assert.match(border(), /View Tree/);
     const previews=[];
     for(const width of [40,80,120]) {
       const lines=render(width); assert.ok(lines.every(line=>visibleWidth(line)<=width));
@@ -74,7 +82,6 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     writeFileSync('/tmp/pi-navigator-view-preview.txt',previews.join('\n\n'));
     assert.equal(JSON.parse(readFileSync(join(root,'settings.json'),'utf8')).piBetterHarness.navigatorView,'tree');
     loadNavigatorView();assert.equal(getNavigatorView(),'tree');
-    const input = editor({},theme,{});
     input.handleInput('left');
     input.handleInput('v');
     assert.equal(getNavigatorView(),'flatten');
@@ -84,24 +91,44 @@ test('view persists, switches mounted TUI immediately and renders at narrow and 
     let compact = true;
     const style = registerNavigatorToolStyle(ctx, { enabled: () => compact, select: value => { compact = value; } });
     try {
-      const clickSwitch = (label: string) => {
-        const lines = render(100);
-        const y = lines.findIndex(line => line.includes('⚒'));
-        assert.ok(y >= 0);
-        const x = lines[y]!.indexOf(label);
-        assert.ok(x >= 0);
-        const event = { button: 'left', x, y, width: 100 };
+      let on = false;
+      const pilot = registerNavigatorAutopilot(ctx, { enabled: () => on, select: value => { on = value; } });
+      t.after(() => pilot.dispose());
+      const clickSwitch = (label: string, width = 100) => {
+        const x = border(width).indexOf(label);
+        assert.ok(x >= 0, label);
+        const event = { button: 'left', x, y: 0, width };
         writes.length = 0;
-        mounted.handleMouse({ ...event, type: 'move', button: 'none' });
-        mounted.handleMouse({ ...event, type: 'move', button: 'none', x: 0 });
+        input.handleMouse({ ...event, type: 'move', button: 'none' });
+        input.handleMouse({ ...event, type: 'move', button: 'none', x: 0 });
         assert.deepEqual(writes, [pointer, reset], label);
-        assert.deepEqual(mounted.handleMouse({ ...event, type: 'press' }), { handled: true, render: false });
-        assert.deepEqual(mounted.handleMouse({ ...event, type: 'click' }), { handled: true, render: true });
+        assert.deepEqual(input.handleMouse({ ...event, type: 'press' }), { handled: true, render: false });
+        assert.deepEqual(input.handleMouse({ ...event, type: 'click' }), { handled: true, render: true });
       };
-      clickSwitch('Tree');
-      assert.match(render(100).join('\n'), /≡ Flat \/ \[Tree\] {3}⚒ \[Compact\] \/ Full/);
-      clickSwitch('Full');
-      assert.match(render(100).join('\n'), /≡ Flat \/ \[Tree\] {3}⚒ Compact \/ \[Full\]/);
+      clickSwitch('View Flat');
+      assert.match(border(), /View Tree · Tools Compact · Autopilot ○ Off/);
+      clickSwitch('Compact');
+      assert.match(border(), /View Tree · Tools Full +· Autopilot ○ Off/);
+      clickSwitch('Autopilot', 40);
+      assert.equal(on, true);
+      assert.match(border(40), /Tree · Full +· Autopilot ● On/);
+      assert.equal(compact, false);
+      assert.equal(getNavigatorView(), "tree");
+      for (const width of [1, 8, 16, 24, 32, 40, 48, 80, 120]) {
+        const lines = input.render(width);
+        assert.equal(visibleWidth(lines[0]), width);
+        assert.deepEqual(lines.slice(1), ["draft", '─'.repeat(width)]);
+      }
+      assert.match(border(24), /Autopilot ● On/);
+      heading = '── ↑ 4 more ';
+      assert.ok(border(48).startsWith(heading), 'never overwrite the scroll indicator');
+      const event = { button: "left", x: border(80).indexOf("Autopilot"), y: 0, width: 80 };
+      input.handleMouse({ ...event, type: "press" });
+      border(32);
+      input.handleMouse({ ...event, type: "click" });
+      assert.equal(on, true, 'a resize invalidates the previous hit map');
+      pilot.dispose();
+      assert.doesNotMatch(border(), /Autopilot/);
     } finally { style.dispose(); }
   } finally {disposeBackgroundWorkNavigator(ctx);offA();offB();process.env.PI_CODING_AGENT_DIR=prior; if(prior===undefined) delete process.env.PI_CODING_AGENT_DIR;rmSync(root,{recursive:true,force:true});}
 });

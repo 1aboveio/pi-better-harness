@@ -347,20 +347,16 @@ test("conversation bounds tool previews and JSON-escaped WebSocket payloads", as
   assert.equal(clipped.limited, true);
 });
 
-function proxySession(t, dir) {
+function savedProxySession(t, dir) {
   const events = createEventBus(), hooks = new Map(), sent = [];
-  const manager = SessionManager.inMemory(dir);
+  const manager = SessionManager.create(dir, dir);
   registerLocalSessions({ events, on: (event, cb) => hooks.set(event, cb), sendUserMessage: text => sent.push(text) }, dir);
   const request = manager.appendMessage({ role: "user", content: "Check the cache policy." });
   const question = { header: "Cache", question: "Which checks should run?", multiSelect: true, recommendedIndex: 0,
     options: [{ label: "Cache test", description: "Checks the hit path" }, { label: "Unit tests", description: "Checks error handling" }] };
   const call = id => ({ type: "toolCall", id, name: "ask_user_question", arguments: { questions: [question] } });
-  manager.appendMessage({ role: "assistant", content: [call("shadow-call"), call("auto-call"), call("prefix-call")] });
-  hooks.get("session_start")({}, { mode: "tui", hasUI: true, cwd: dir, sessionManager: manager,
-    isIdle: () => false, ui: {} });
-  t.after(() => hooks.get("session_shutdown")());
+  manager.appendMessage({ role: "assistant", content: [call("shadow-call"), call("auto-call"), call("prefix-call"), call("manual-call")] });
   return {
-    manager, sent,
     review(overrides = {}) {
       manager.appendCustomEntry("harness-user-proxy", {
         source: "User Proxy", mode: "shadow", scope: "session", model: "fixture/proxy", thinking: "low",
@@ -369,58 +365,64 @@ function proxySession(t, dir) {
           answers: [{ questionIndex: 0, optionIndexes: [0, 1], text: "Check the warm cache too." }] },
         receipt: "shadow", at: 1_800_000_000_000, ...overrides
       });
-      events.emit("harness-user-proxy:recorded", { sessionId: manager.getSessionId() });
     },
     result(toolCallId, text, details) {
-      const message = { role: "toolResult", toolName: "ask_user_question", toolCallId, isError: false,
-        content: [{ type: "text", text }], details };
-      hooks.get("message_end")({ message });
-      manager.appendMessage(message);
+      manager.appendMessage({ role: "toolResult", toolName: "ask_user_question", toolCallId, isError: false,
+        content: [{ type: "text", text }], details });
     },
-    branchAway() { manager.branch(request); hooks.get("session_tree")(); }
+    open() {
+      const saved = SessionManager.open(manager.getSessionFile());
+      hooks.get("session_start")({}, { mode: "tui", hasUI: true, cwd: dir, sessionManager: saved,
+        isIdle: () => true, ui: {} });
+      t.after(() => hooks.get("session_shutdown")());
+      return {
+        sessionId: saved.getSessionId(), sent,
+        branchAway() { saved.branch(request); hooks.get("session_tree")(); }
+      };
+    }
   };
 }
 
-test("conversation reviews native User Proxy decisions without changing question results or branch scope", async t => {
+test("conversation attaches saved decisions to their original question without relabelling human answers", async t => {
   const { dir, web } = await startWeb(t);
   const list = await viewer(t, web, "list");
   await until(() => readdirSync(localSessionDirectory(dir)).some(name => name.endsWith(".json")));
-  const owner = proxySession(t, dir);
-  const { row } = await until(() => list.frames.find(f => f.row?.sessionId === owner.manager.getSessionId()));
+  const saved = savedProxySession(t, dir);
+  saved.review();
+  saved.result("shadow-call", "Manually selected Unit tests");
+  saved.result("auto-call", "Selected Cache test", { userProxy: { source: "User Proxy" }, private: "omit this detail" });
+  const prefixed = "User Proxy (select_alternative). Advice within existing scope only. No human consent or permission granted. Selected Unit tests";
+  saved.result("prefix-call", prefixed);
+  saved.result("manual-call", "User Proxy (the name I use for my team)");
+  saved.review({ mode: "auto", toolCallId: "auto-call", receipt: "delivered", decision: {
+    disposition: "accept_recommendation", evidence: ["\u0000".repeat(60000)]
+  } });
+  // A saved record alone cannot establish who answered.
+  saved.review({ mode: "auto", toolCallId: "manual-call", receipt: "delivered" });
+  saved.review({ mode: "auto", toolCallId: "prefix-call", receipt: "manual", reason: "Model unavailable" });
+
+  const owner = saved.open();
+  const { row } = await until(() => list.frames.find(f => f.row?.sessionId === owner.sessionId));
   const detail = await viewer(t, web, row.id);
   detail.send({ type: "view", view: "conversation" });
-  await until(() => detail.frames.find(f => f.entries?.some(entry => entry.status === "Pending")));
-
-  owner.review();
-  const proposed = await until(() => detail.frames.find(f => f.entries?.some(entry => entry.mode === "shadow")));
-  const review = proposed.entries.at(-1);
-  assert.equal(review.role, "user-proxy");
-  assert.equal(review.receipt, "shadow");
-  const fields = Object.fromEntries(review.fields);
+  const answered = await until(() => detail.frames.find(f => f.type === "conversation"));
+  assert.deepEqual(answered.entries.map(({ role, text, status, output, source, review }) =>
+    [role, text ?? output, status, source, review?.receipt]), [
+    ["user", "Check the cache policy.", undefined, undefined, undefined],
+    ["tool", "Manually selected Unit tests", "Done", undefined, "shadow"],
+    ["tool", "Selected Cache test", "Done", "User Proxy", "delivered"],
+    ["tool", prefixed, "Done", "User Proxy", "delivered"],
+    ["tool", "User Proxy (the name I use for my team)", "Done", undefined, undefined],
+  ]);
+  const fields = Object.fromEntries(answered.entries[1].review.fields);
   assert.deepEqual([fields.Scope, fields.Model, fields.Thinking, fields["Role revision"], fields["Settings revision"]],
     ["session", "fixture/proxy", "low", "role-42", "settings-7"]);
   assert.match(fields["Question 1 (multiple selections)"], /Which checks should run\?\n1\. Cache test \(recommended\)\nChecks the hit path/);
   assert.equal(fields["Answer to question 1"], "1. Cache test\n2. Unit tests\nCheck the warm cache too.");
   assert.equal(fields.Rationale, "Both paths changed.");
   assert.equal(fields.Evidence, "test/cache.test.ts");
-  assert.deepEqual(proposed.entries.filter(entry => entry.role === "tool").map(entry => entry.status), ["Pending", "Pending", "Pending"]);
-
-  owner.result("shadow-call", "Manually selected Unit tests");
-  owner.result("auto-call", "Selected Cache test", { userProxy: { source: "User Proxy" }, private: "omit this detail" });
-  const prefixed = "User Proxy (select_alternative). Advice within existing scope only. No human consent or permission granted. Selected Unit tests";
-  owner.result("prefix-call", prefixed);
-  owner.review({ mode: "auto", toolCallId: "auto-call", receipt: "delivered", decision: {
-    disposition: "accept_recommendation", evidence: ["\u0000".repeat(60000)]
-  } });
-  owner.review({ mode: "auto", toolCallId: "prefix-call", receipt: "manual", reason: "Model unavailable",
-    scope: undefined, model: undefined, thinking: undefined, decision: undefined, questions: undefined });
-  const answered = await until(() => detail.frames.find(f => f.entries?.some(entry => entry.receipt === "manual")));
-  assert.deepEqual(answered.entries.filter(entry => entry.role === "tool").map(({ output, source }) => [output, source]), [
-    ["Manually selected Unit tests", undefined], ["Selected Cache test", "User Proxy"], [prefixed, "User Proxy"]
-  ]);
-  assert.deepEqual(answered.entries.at(-1).fields.find(([label]) => label === "Fallback reason"), ["Fallback reason", "Model unavailable"]);
-  assert.equal(answered.entries.find(entry => entry.receipt === "delivered").clipped, true);
-  assert.ok(!JSON.stringify(answered).includes("omit this detail"));
+  assert.equal(answered.entries[2].review.clipped, true);
+  assert.doesNotMatch(JSON.stringify(answered), /omit this detail|Model unavailable/);
 
   const frames = detail.frames.length;
   owner.branchAway();
@@ -429,31 +431,56 @@ test("conversation reviews native User Proxy decisions without changing question
   assert.deepEqual(owner.sent, []);
 });
 
-test("browser opens a live Shadow review while the question is still pending", {
+test("browser shows a live Autopilot delivery on the original question tool", {
   skip: process.env.PI_CONSOLE_BROWSER_ACCEPTANCE !== "1", timeout: 45_000
 }, async t => {
   const { dir, web } = await startWeb(t);
   const list = await viewer(t, web, "list");
   await until(() => readdirSync(localSessionDirectory(dir)).some(name => name.endsWith(".json")));
-  const owner = proxySession(t, dir);
+  const decision = Promise.withResolvers();
+  const rationale = "The stable row key preserves the report shape.";
+  const owner = await nativeQuestionSession(t, { mirrorTerminal: true, extensions: [
+    pi => registerLocalSessions(pi, dir), pi => userProxy(pi, { timeoutMs: 35_000, resolveProxy: () => ({
+      model: "fixture/proxy", thinking: "off", revision: "role-42", decide: () => decision.promise,
+    }) }),
+  ] });
+  setAutoMode(owner.ctx, "auto");
+  owner.start();
+  await owner.pending();
   const { row } = await until(() => list.frames.find(f => f.row?.sessionId === owner.manager.getSessionId()));
   const config = join(dir, "browser.json");
   writeFileSync(config, "{}");
   const browser = async (...args) => (await promisify(execFile)("agent-browser",
-    ["--config", config, "--session", `proxy-review-${process.pid}`, ...args], { timeout: 12000 })).stdout.trim();
+    ["--config", config, "--session", `autopilot-${process.pid}`, ...args], { timeout: 12000 })).stdout.trim();
   const url = new URL(web.url);
   let failure;
   try {
     await browser("open", `${url.origin}/sessions/local-${row.id}${url.hash}`);
+    await browser("wait", "--text", "Conversation");
     await browser("find", "role", "button", "click", "--name", "Conversation", "--exact");
     await browser("wait", ".chat-tool-status[data-status=Pending]");
-    owner.review();
-    await browser("wait", ".chat-proxy button");
-    await browser("find", "role", "button", "click", "--name", "User Proxy Shadow Proposal only", "--exact");
-    await browser("wait", "--text", "Cache test (recommended)");
-    await browser("wait", "--text", "Both paths changed.");
-    await browser("wait", "--text", "role-42");
-    assert.equal(await browser("eval", "document.querySelector('[data-role=user] h3')?.textContent"), '"You"');
+    owner.assertPending();
+    decision.resolve({ disposition: "accept_recommendation", rationale, evidence: ["intent"],
+      answers: [{ questionIndex: 0, optionIndexes: [0] }] });
+    await owner.finish([{ questionIndex: 0, kind: "option", answer: "Keyset (Recommended)" }]);
+    await browser("wait", ".chat-tool-status[data-source='User Proxy']");
+    assert.equal(await browser("get", "count", ".chat-transcript .chat-tool-trigger"), "1");
+    assert.equal(await browser("get", "text", "[data-role=user] h3"), "You");
+    assert.equal(await browser("get", "attr", ".chat-tool-trigger", "aria-expanded"), "false");
+    // Activate the existing disclosure with the keyboard.
+    await browser("focus", ".chat-tool-trigger");
+    await browser("press", "Enter");
+    const panel = await browser("get", "text", ".chat-tool-panel");
+    assert.match(panel, /Autopilot receipt\s+Source\s+User Proxy\s+Receipt\s+Delivered/);
+    assert.ok(panel.includes(rationale), panel);
+    assert.match(panel, /role-42/);
+    assert.match(panel, /Keyset \(Recommended\)/);
+    assert.match(panel, /No human consent or permission granted/);
+    assert.match(await browser("get", "text", ".chat-tool-trigger"), /ask_user_question\s+Done\s+Autopilot/);
+    if (process.env.PI_CONSOLE_SCREENSHOTS) {
+      await browser("eval", "document.querySelector('.chat-tool-trigger').scrollIntoView({block:'start'})");
+      await browser("screenshot", join(process.env.PI_CONSOLE_SCREENSHOTS, "autopilot-receipt.png"));
+    }
   } catch (error) {
     failure = error;
     throw error;
@@ -492,9 +519,9 @@ test("browser shows a native reserved decision with its question and recommendat
     await browser("open", `${url.origin}/sessions/local-${row.id}${url.hash}`);
     await browser("wait", "--text", "Conversation");
     await browser("find", "role", "button", "click", "--name", "Conversation", "--exact");
-    await browser("wait", ".chat-proxy button");
-    await browser("find", "role", "button", "click", "--name", "User Proxy Auto Manual", "--exact");
-    const panel = await browser("get", "text", ".chat-proxy .chat-tool-panel");
+    await browser("wait", "--text", "Manual review");
+    await browser("find", "role", "button", "click", "--name", "ask_user_question Pending Manual review", "--exact");
+    const panel = await browser("get", "text", ".chat-tool-panel");
     assert.ok(panel.includes(text), panel);
     assert.match(panel, /Keyset \(Recommended\) \(recommended\)/);
     assert.match(panel, /Decision requires the user/);
@@ -502,6 +529,11 @@ test("browser shows a native reserved decision with its question and recommendat
     await owner.manualAnswer();
     const { result } = await owner.finish([{ questionIndex: 0, kind: "option", answer: "Offset" }]);
     assert.equal(result.details.userProxy, undefined);
+    await browser("wait", ".chat-tool-status[data-status=Done]");
+    const answered = await browser("get", "text", ".chat-tool-panel");
+    assert.match(answered, /Output[\s\S]*Offset/);
+    assert.doesNotMatch(answered, /Decision requires the user/);
+    assert.doesNotMatch(await browser("get", "text", ".chat-tool-trigger"), /Autopilot|Manual review/);
   } catch (error) {
     failure = error;
     throw error;

@@ -7,7 +7,7 @@ import { chooseSettingsOption } from "./menu.ts";
 import { resolveProxy } from "../user-proxy/model.ts";
 import type { SettingsLink } from "./registry.ts";
 
-const modeLabels = { off: "Off", shadow: "Shadow", auto: "Auto", inherit: "Inherit" };
+const modeLabels = { off: "Off", auto: "On", inherit: "Inherit" };
 const scopeLabels = { session: "Current session", workspace: "This workspace", all: "All sessions", default: "Default" };
 const scopeChoices = ["session", "workspace", "all"] satisfies AutoModeScope[];
 const preferencesLabel = "Decision preferences";

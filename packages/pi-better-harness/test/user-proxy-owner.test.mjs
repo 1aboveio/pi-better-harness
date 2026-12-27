@@ -34,6 +34,7 @@ function setup(t) {
       getSystemPrompt: () => "", sessionManager: { getSessionId: () => id, getSessionFile: () => undefined,
         getLeafId: () => branch.at(-1).id, getBranch: () => { counts.reads++; return branch; } } };
     const pi = { on: (name, fn) => { handlers[name] = fn; }, events, appendEntry: (_, row) => records.push(row),
+      registerToolRenderer() {},
       getAllTools: () => [{ name: toolName, sourceInfo: { path, scope: "user" } }] };
     events.on("rpiv:ask-user:answer", data => answers.push(data));
     userProxy(pi, { resolveProxy: () => ({ revision: "v1", model: "fixture/model", thinking: "off",

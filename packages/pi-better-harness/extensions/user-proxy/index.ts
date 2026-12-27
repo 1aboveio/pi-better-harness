@@ -3,18 +3,16 @@ import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
-import { matchesKey, Text } from "@earendil-works/pi-tui";
 import { check, decisionPrompt, Manual, normalizeQuestions, questionText, respectReservation, sensitiveText, validateDecision, type Decision, type Question } from "./decision.ts";
 import { capture, ENTRY } from "./evidence.ts";
 import { resolveProxy, type ResolvedProxy } from "./model.ts";
-import { readAutoMode, setAutoMode, type EffectiveAutoMode } from "./settings.ts";
+import { ASK_TOOL, installLegacyReceiptRenderer, registerReceiptRenderer, USER_PROXY_SOURCE } from "./renderer.ts";
+import { readAutoMode, type EffectiveAutoMode } from "./settings.ts";
 
-const TOOL = "ask_user_question";
 const CHANNEL = "rpiv:ask-user:";
-const SOURCE = "User Proxy";
 
 function provider(pi: ExtensionAPI) {
-  const info = pi.getAllTools().find(t => t.name === TOOL)?.sourceInfo;
+  const info = pi.getAllTools().find(t => t.name === ASK_TOOL)?.sourceInfo;
   try {
     if (!info || info.scope === "project") return;
     const path = realpathSync(info.path);
@@ -31,19 +29,6 @@ interface Review {
   questions?: Question[]; decision?: Decision; roleRevision?: string; model?: string; thinking?: string;
 }
 
-function describe(row: Review) {
-  const decision = row.decision;
-  const lines = [`User Proxy (${row.mode}, ${row.scope}) ${row.model ?? ""} ${row.thinking ?? ""} · ${row.receipt}`];
-  row.questions?.forEach((q, i) => {
-    const answer = decision?.answers?.[i];
-    const value = answer?.text ?? answer?.optionIndexes?.map(n => q.options[n].label).join(", ");
-    lines.push(q.question, `Recommended: ${q.recommendedIndex === undefined ? "none" : q.options[q.recommendedIndex].label}${value ? ` · Choice: ${value}` : ""}`);
-  });
-  if (decision) lines.push(`${decision.disposition}: ${decision.rationale} (${decision.evidence.join(", ")})`);
-  if (row.reason) lines.push(row.reason);
-  return lines.join("\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
-}
-
 interface Pending {
   ctx: ExtensionContext; event: ToolCallEvent; settings: EffectiveAutoMode; review: Review;
   writer: ExtensionContext["sessionManager"]; signal?: AbortSignal; provider?: string;
@@ -52,10 +37,10 @@ interface Pending {
   accepted?: boolean; finish?: () => void;
 }
 
-export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (ctx: ExtensionContext) => ResolvedProxy; timeoutMs?: number } = {}) {
+export default async function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (ctx: ExtensionContext) => ResolvedProxy; timeoutMs?: number } = {}) {
   const pending = new Map<string, Pending>();
   const resolve = options.resolveProxy ?? resolveProxy;
-  pi.registerEntryRenderer?.<Review>(ENTRY, entry => entry.data && new Text(describe(entry.data), 1, 0));
+  let disposeRenderer: (() => void) | undefined;
 
   function record(p: Pending, receipt: string, reason?: string) {
     if (p.review.receipt) return;
@@ -65,7 +50,6 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
         (p.anchor && !p.writer.getBranch().some(entry => entry.id === p.anchor))) return;
       pi.appendEntry(ENTRY, row);
       pi.events.emit("harness-user-proxy:recorded", { sessionId: row.sessionId });
-      p.ctx.ui.notify(describe(row), "info");
     } catch { /* Session disposal must not interrupt the provider's normal result. */ }
   }
 
@@ -79,15 +63,15 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
   pi.on("agent_end", reset);
 
   pi.on("tool_call", (event, ctx) => {
-    if (event.toolName !== TOOL) return;
+    if (event.toolName !== ASK_TOOL) return;
     const settings = readAutoMode(ctx);
-    if (settings.mode === "off") return;
+    if (settings.mode !== "auto") return;
     const { toolCallId } = event;
     const previous = pending.get(toolCallId);
     if (previous) { stop(previous); return; }
     const now = Date.now();
     const p: Pending = { ctx, event, settings, writer: ctx.sessionManager, anchor: ctx.sessionManager.getLeafId(), signal: ctx.signal, controller: new AbortController(),
-      review: { source: SOURCE, mode: settings.mode, scope: settings.scope, settingsRevision: settings.revision, toolCallId,
+      review: { source: USER_PROXY_SOURCE, mode: settings.mode, scope: settings.scope, settingsRevision: settings.revision, toolCallId,
         sessionId: ctx.sessionManager.getSessionId(), at: now, startedAt: now, receipt: "" } };
     pending.set(toolCallId, p);
     try {
@@ -109,7 +93,7 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
     check(p.blocked && pending.get(event.toolCallId) === p && !p.controller.signal.aborted && !p.signal?.aborted &&
       ctx.sessionManager === p.writer && p.writer.getSessionId() === p.review.sessionId && ctx.signal === p.signal &&
       ctx.mode === "tui" && !ctx.isIdle() && provider(pi) === p.provider &&
-      isDeepStrictEqual(p.settings, settings) && event.toolName === TOOL && isDeepStrictEqual(Object.keys(event.input), ["questions"]) &&
+      isDeepStrictEqual(p.settings, settings) && event.toolName === ASK_TOOL && isDeepStrictEqual(Object.keys(event.input), ["questions"]) &&
       isDeepStrictEqual(normalizeQuestions(event.input.questions), p.questions),
     "Question, owner or settings changed");
     check(!sensitiveText([settings.preferences]), "Sensitive preferences");
@@ -123,27 +107,18 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
     const cancel = () => { controller.abort(); p.finish?.(); record(p, "manual", "Decision cancelled"); };
     const timer = setTimeout(() => { controller.abort(); p.finish?.(); record(p, "manual", "Decision timed out"); }, options.timeoutMs ?? 25000);
     p.signal?.addEventListener("abort", cancel, { once: true });
-    let removeKey: (() => void) | undefined;
-    p.finish = () => { clearTimeout(timer); removeKey?.(); p.signal?.removeEventListener("abort", cancel); p.finish = undefined; };
+    p.finish = () => { clearTimeout(timer); p.signal?.removeEventListener("abort", cancel); p.finish = undefined; };
     try {
       const snapshot = current(p);
       Object.assign(review, snapshot.identity, { authority: "Existing task scope only", evidenceRevision: snapshot.revision });
       const role = resolve(ctx);
       Object.assign(review, { model: role.model, thinking: role.thinking, roleRevision: role.revision });
-      removeKey = ctx.ui.onTerminalInput?.(key => {
-        if (matchesKey(key, "ctrl+alt+u")) {
-          cancel();
-          setAutoMode(ctx, "off");
-          return { consume: true };
-        }
-      });
       const raw = await role.decide(decisionPrompt(p.questions!, snapshot.evidence, settings.preferences), controller.signal);
       if (controller.signal.aborted) return;
       const decision = validateDecision(raw, p.questions!, Object.keys(snapshot.evidence));
       check(!sensitiveText([decision.rationale, ...(decision.answers?.flatMap(answer => answer.text === undefined ? [] : [answer.text]) ?? [])]), "Sensitive decision");
       check(snapshot.revision === current(p).revision && resolve(ctx).revision === role.revision, "Task or role changed");
       review.decision = decision;
-      if (settings.mode === "shadow") return record(p, "shadow");
       if (decision.disposition === "escalate") return record(p, "manual", "User decision required");
       // No await between revalidation and the provider's synchronous first-wins settlement.
       const requestId = review.requestId = randomUUID();
@@ -180,7 +155,7 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
     } else if (p.sent && p.review.requestId === data.requestId && typeof data.ok === "boolean") p.accepted = data.ok;
   }));
   pi.on("tool_result", event => {
-    const p = event.toolName === TOOL && pending.get(event.toolCallId);
+    const p = event.toolName === ASK_TOOL && pending.get(event.toolCallId);
     if (!p) return;
     const details = event.details as { globalNote?: string } | undefined;
     if (!p.sent || details?.globalNote !== p.sent) {
@@ -195,8 +170,21 @@ export default function userProxy(pi: ExtensionAPI, options: { resolveProxy?: (c
     return { content, details: { ...details, globalNote: undefined, userProxy: p.review } };
   });
   pi.on("tool_execution_end", event => {
-    const p = event.toolName === TOOL && pending.get(event.toolCallId);
+    const p = event.toolName === ASK_TOOL && pending.get(event.toolCallId);
     if (p) stop(p);
   });
-  pi.on("session_shutdown", () => { reset(); off.forEach(unsubscribe => unsubscribe()); });
+  pi.on("session_shutdown", () => {
+    reset();
+    off.forEach(unsubscribe => unsubscribe());
+    disposeRenderer?.();
+    disposeRenderer = undefined;
+  });
+
+  if (!registerReceiptRenderer(pi)) {
+    // Pi 1.0 can render a switched session before emitting session_start.
+    try {
+      const { loadToolPrototype } = await import("../minimal-output/hook.ts");
+      disposeRenderer = installLegacyReceiptRenderer(await loadToolPrototype());
+    } catch { /* Keep native tool output if the host does not expose its TUI component. */ }
+  }
 }
