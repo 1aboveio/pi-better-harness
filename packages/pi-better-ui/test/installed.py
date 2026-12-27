@@ -30,7 +30,7 @@ JSX_CASES = ["page-jsx", "page-jsx-ordinary", "page-jsx-unbound", "page-jsx-inva
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
-         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES, *JSX_CASES, "page-question", "page-followup"]
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES, *JSX_CASES, "page-question", "page-generated-question", "page-followup"]
 
 
 def invoke(command, root, env):
@@ -277,14 +277,17 @@ def run_followup(root, packaged, pi):
     env, base = prepare(root, packaged, pi, "page-followup")
     base += ["--model", "synthetic-ui/fixture"]
     probe = HERE / "fixtures/result-tab.mjs"
-    ws = packaged / "node_modules/ws/wrapper.mjs"
-    with subprocess.Popen(["node", str(probe), str(ws)], cwd=root, env=env, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+    tab_log = root / "tab.log"
+    with tab_log.open("w") as stderr, subprocess.Popen(["node", str(probe), str(packaged / "package.json")], cwd=root, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True) as child:
         def select_tab(data):
             links = list(dict.fromkeys(LINK.findall(data)))
             assert len(links) == 2
-            child.stdin.write(links[0].decode() + "\n")
-            child.stdin.flush()
+            try:
+                child.stdin.write(links[0].decode() + "\n")
+                child.stdin.flush()
+            except BrokenPipeError as error:
+                raise AssertionError(f"Fixture tab exited before selection. See {tab_log}") from error
             assert select.select([child.stdout], [], [], 5)[0], "Timed out waiting for fixture selection"
             assert child.stdout.readline().strip() == "COMMITTED", "Fixture selection failed"
             return ""
@@ -296,11 +299,16 @@ def run_followup(root, packaged, pi):
                  ("Choose an available result tab.", "\x15/fixture-exit\r")]
         try:
             terminal(base + ["/ui-gen Show the public readings"], root, env, steps, 140)
-        finally:
-            child.stdin.close()
-            child.wait(timeout=8)
-            (root / "tab.log").write_text(child.stderr.read())
-        assert child.returncode == 0, f"Fixture tab failed: {root / 'tab.log'}"
+        except BaseException as error:
+            try:
+                child.stdin.close()
+            except BrokenPipeError as cleanup:
+                error.add_note(f"Fixture tab close also failed: {cleanup}")
+            child.terminate()
+            raise
+        child.stdin.close()
+        child.wait(timeout=8)
+        assert child.returncode == 0, f"Fixture tab failed: {tab_log}"
     assert_followup_requests(root, [(question, [("R1.1", 1, [["South", "19"]])]), ("What is 2 + 2?", [])], initial_count=4)
     print(f"page-followup: PASS ({root})", flush=True)
 
@@ -310,8 +318,8 @@ def run(case, root, packaged, pi):
         return run_followup(root, packaged, pi)
     if case in PAGE_CASES or case in JSX_CASES:
         return run_page(case, root, packaged, pi)
-    if case == "page-question":
-        return run_public_question(root, packaged, pi)
+    if case in ("page-question", "page-generated-question"):
+        return run_public_question(root, packaged, pi, case=case)
     label = case
     if case in ("reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress"):
         case = "reuse"
@@ -479,8 +487,8 @@ def run(case, root, packaged, pi):
     print(f"{label}: PASS ({root})", flush=True)
 
 
-def run_public_question(root, packaged, pi, browser_check=None):
-    env, command = prepare(root, packaged, pi, "page-question")
+def run_public_question(root, packaged, pi, browser_check=None, *, case="page-question"):
+    env, command = prepare(root, packaged, pi, case)
     prompt = "/ui-gen Ask me which public station to use in a local result page."
 
     def open_link(data):
@@ -501,7 +509,7 @@ def run_public_question(root, packaged, pi, browser_check=None):
     assert all(result.get(key) == value for key, value in wanted.items()), result
     assert len([entry for entry in entries if entry["kind"] == "request"]) == 1
     assert len([entry for entry in entries if entry["kind"] == "turn"]) == 1
-    print(f"page-question: PASS ({root})", flush=True)
+    print(f"{case}: PASS ({root})", flush=True)
 
 
 def live(root, env, base):

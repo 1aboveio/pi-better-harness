@@ -9,6 +9,7 @@ import { requestsResultPage } from "../src/command.ts";
 import { installResultFollowup } from "../src/result-followup.ts";
 import { installResultLinks } from "../src/result-link.ts";
 import type { ResultRequest } from "../src/result-action.ts";
+import type { ReplacementFrame } from "../src/result-replacement.ts";
 import { RESULT_TTL_MS, ResultServer, type ResultTarget } from "../src/result-server.ts";
 import { jsxPage, publicTable, renderArguments } from "../src/view.ts";
 
@@ -74,6 +75,89 @@ function actionRequest(link: string, tab: Instance, target: ResultTarget, reques
   return resultRequest(link, { route: `/result/${tab.resultId}/instances/${tab.instanceId}/action`, headers: { Authorization: `Bearer ${token}` },
     body: JSON.stringify({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion, component: "table", requestId, action: "explain", ...extra }) });
 }
+
+test("a generated replacement advances only its ready target and rejects old, foreign and withdrawn acknowledgments", async t => {
+  for (const count of [1, 16]) await t.test(`${count} unrelated tabs and sessions`, async t => {
+    let ownChecks = 0;
+    let unrelatedChecks = 0;
+    const server = new ResultServer();
+    t.after(() => server.close());
+    const jsx = { code: "fixture", reset: false, actions: ["select", "update"] as const };
+    const compiled = { ...jsx, actions: [...jsx.actions] };
+    const { reference } = await server.publish(body, () => { ownChecks++; return true; }, undefined, compiled);
+    const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+    const { instance: tab } = await open(link);
+    const owner = connect(t, link, tab);
+    await owner.ready;
+    const siblingLink = await publish(server, body, () => { unrelatedChecks++; return true; });
+    const others = await Promise.all(Array.from({ length: count }, async () => {
+      const session = new ResultServer();
+      t.after(() => session.close());
+      const foreignLink = await publish(session, body, () => { unrelatedChecks++; return true; });
+      const { instance: sibling } = await open(siblingLink);
+      const { instance: foreign } = await open(foreignLink);
+      const pair = [connect(t, siblingLink, sibling), connect(t, foreignLink, foreign)];
+      await Promise.all(pair.map(connection => connection.ready));
+      return pair;
+    }));
+    const ack = (updateId: string, ready: boolean, token = tab.token) => resultRequest(link, {
+      route: `/result/${tab.resultId}/instances/${tab.instanceId}/replacement`, headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ updateId, ready }),
+    });
+    const stage = async (target: ResultTarget) => {
+      const frame = once(owner.socket, "message");
+      const result = server.prepareReplacement(target, { title: "Next", jsx: compiled });
+      const [message] = await frame;
+      const prepared = JSON.parse(message.toString()) as Extract<ReplacementFrame, { kind: "prepare-ui" }>;
+      assert.equal(prepared.kind, "prepare-ui");
+      return { result, prepared };
+    };
+    await tabRequest(link, tab, "POST", change(owner.events[0], [0]));
+    const target = server.targetForLabel(tab.label)!.target;
+    const start = performance.now();
+    ownChecks = unrelatedChecks = 0;
+    const { result, prepared } = await stage(target);
+    assert.deepEqual(prepared.rows, [0]);
+    assert.equal(prepared.cleared, false);
+    assert.equal((await ack(prepared.updateId, true, "invalid")).status, 404);
+    assert.equal(server.publicSummary(target)?.title, "Readings");
+    assert.equal((await ack(prepared.updateId, true)).status, 204);
+    assert.equal(await result, true);
+    assert.equal(ownChecks, 4);
+    assert.equal(unrelatedChecks, 0);
+    assert.deepEqual(owner.events.map(frame => frame.kind), ["ready", "selection", "prepare-ui", "commit-ui"]);
+    assert.ok(others.flat().every(connection => connection.events.length === 1));
+    t.diagnostic(`one prepare and one commit, 4 owner authority checks, zero unrelated work, ${(performance.now() - start).toFixed(2)} ms loopback`);
+    assert.equal((await ack(prepared.updateId, true)).status, 409);
+    assert.equal((await tabRequest(link, tab, "POST", change(target, null))).status, 409);
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "update", instruction: "Change chart" })).status, 409);
+    const current = server.targetForLabel(tab.label)!.target;
+    const failed = await stage(current);
+    assert.equal((await ack(failed.prepared.updateId, false)).status, 204);
+    assert.equal(await failed.result, false);
+    assert.deepEqual(server.targetForLabel(tab.label)?.target, current);
+    const changed = await stage(current);
+    assert.equal((await tabRequest(link, tab, "POST", change(current, null))).status, 200);
+    assert.equal(await changed.result, false);
+    assert.equal((await ack(changed.prepared.updateId, true)).status, 409);
+    const disconnected = await stage(server.targetForLabel(tab.label)!.target);
+    const closed = once(owner.socket, "close");
+    owner.socket.close();
+    await closed;
+    assert.equal(await disconnected.result, false);
+    const reconnect = connect(t, link, tab);
+    await reconnect.ready;
+    assert.equal((await ack(disconnected.prepared.updateId, true)).status, 409);
+    assert.equal(reconnect.events[0].viewVersion, current.viewVersion);
+    assert.equal(reconnect.events[0].connectionVersion, current.connectionVersion + 1);
+    const revoked = server.prepareReplacement(reconnect.events[0], { title: "Denied", jsx: compiled });
+    server.revoke(tab.resultId);
+    assert.equal(await revoked, false);
+    assert.equal((await ack(disconnected.prepared.updateId, true)).status, 404);
+    const copy = await resultRequest(siblingLink);
+    assert.equal(JSON.parse(copy.body).table.title, "Readings");
+  });
+});
 
 test("result actions validate the exact address, reserve one run, and unicast with 1 or 16 other tabs and sessions", async t => {
   for (const tabs of [1, 16]) await t.test(String(tabs), async t => {
@@ -235,9 +319,9 @@ test("public table projects only bounded scalar cells", () => {
 test("local JSX accepts null omissions and the registered reset action", () => {
   const params = { title: "Total", jsx: "export default () => <p>Total</p>", actions: ["reset"] };
   const omitted = renderArguments({ ...params, ref: null, columns: null, publicTable: null });
-  assert.deepEqual(jsxPage(omitted), { title: "Total", source: params.jsx, table: undefined, reset: true });
+  assert.deepEqual(jsxPage(omitted), { title: "Total", source: params.jsx, table: undefined, actions: ["reset"] });
   assert.throws(() => jsxPage(renderArguments({ ...params, ref: "current" })), /Supply only title/);
-  assert.throws(() => jsxPage(renderArguments({ ...params, actions: ["read"] })), /registered local reset/);
+  assert.throws(() => jsxPage(renderArguments({ ...params, actions: ["read"] })), /registered JSX actions/);
 });
 
 test("loopback requires the exact Host, allowed origin, and publication credential before delivering", async t => {

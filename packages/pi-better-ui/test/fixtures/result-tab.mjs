@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
 
-const { WebSocket } = await import(pathToFileURL(process.argv[2]));
+const { WebSocket } = createRequire(process.argv[2])("ws");
 const input = createInterface({ input: process.stdin });
 let socket;
 try {

@@ -8,6 +8,7 @@ import { resultTurns } from "./result-turn.ts";
 import type { ResultJsx, ResultServer } from "./result-server.ts";
 import { bindResultSchema, bindSchema, copyResult, jsxPage, project, publicQuestion, publicTable, record, renderArguments, renderSchema, summary, type Completion, type Projection } from "./view.ts";
 import { installResultFollowup } from "./result-followup.ts";
+import type { Replacement } from "./result-replacement.ts";
 
 type Source = { name: string; path: string; parameters: unknown };
 type Ticket = {
@@ -45,6 +46,9 @@ export default function (pi: ExtensionAPI) {
   let optedIn = false;
   let finalText = false;
   let pendingPage: { id: string; body: string; jsx?: ResultJsx; signal?: AbortSignal } | undefined;
+  let pendingUpdate: { replacement: Replacement; target: NonNullable<ReturnType<typeof followup.replacement>>; signal?: AbortSignal } | undefined;
+  let updating = false;
+  let attemptedUpdate = false;
   const parents = new Map<string, { children: Set<string>; bound: boolean }>();
   const binds = new Map<string, string>();
   const renders = new Set<string>();
@@ -91,6 +95,8 @@ export default function (pi: ExtensionAPI) {
   function clearBrowser() {
     ++browserEpoch;
     pendingPage = undefined;
+    pendingUpdate = undefined;
+    updating = false;
     browser?.close();
     browser = undefined;
     followup.clear();
@@ -155,13 +161,25 @@ export default function (pi: ExtensionAPI) {
     parents.clear();
     binds.clear();
     renders.clear();
-    if (!pendingPage) return;
+    if (!pendingPage && !updating) return;
     const last = messages.at(-1);
     finalText = last?.role === "assistant" && last.stopReason === "stop" &&
       last.content.some(part => part.type === "text" && part.text.trim() !== "");
     if (!finalText) pendingPage = undefined;
   });
+  pi.on("before_agent_start", () => {
+    updating = !!followup.replacement();
+    attemptedUpdate = false;
+  });
   pi.on("agent_settled", async (event, ctx) => {
+    if (updating) {
+      const update = pendingUpdate;
+      updating = false;
+      pendingUpdate = undefined;
+      const ok = update && finalText && !("aborted" in event && event.aborted) && !update.signal?.aborted &&
+        browser === update.target.server && await update.target.server.prepareReplacement(update.target.target, update.replacement);
+      if (!ok) ctx.ui.notify("The result view could not be updated. The terminal answer remains available.", "warning");
+    }
     const page = pendingPage;
     pendingPage = undefined;
     optedIn = false;
@@ -193,6 +211,10 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.setStatus("pi-better-ui:result-tabs", openTabLabels.size ? `Result tabs: ${[...openTabLabels].join(" ")}` : undefined);
       },
       onDisconnect: followup.disconnected,
+      onReplace: followup.replaced,
+      onUpdateFailure: () => {
+        if (scope === scopeOf(ctx)) ctx.ui.notify("The result view could not be updated. The terminal answer remains available.", "warning");
+      },
       onSelection(selection) {
         try { followup.selected(selection); }
         finally { pi.events.emit("pi-ui/result:selection", selection); }
@@ -201,11 +223,15 @@ export default function (pi: ExtensionAPI) {
       onExplain: request => scope === scopeOf(ctx) && turns.start(ctx, request),
     });
     const { reference, label } = await browser.publish(body, available, question, jsx);
-    if (available()) ctx.ui.notify(`\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
+    if (available()) ctx.ui.notify(`${question ? `${question.text} ` : ""}\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
   }
 
   pi.on("tool_call", (event, ctx) => {
     const { toolName, toolCallId, parentToolCallId } = event;
+    if (followup.replacement()) {
+      if (toolName !== "ui_render" || attemptedUpdate) return { block: true, reason: "Only one ui_render is available for a result view update." };
+      attemptedUpdate = true;
+    }
     if (toolName === "codemode" && !parentToolCallId && scope === scopeOf(ctx)) {
       parents.set(toolCallId, { children: new Set(), bound: false });
     }
@@ -304,39 +330,60 @@ export default function (pi: ExtensionAPI) {
     async execute(id, params, signal, _update, ctx) {
       if (!renders.delete(id)) return output(solo("ui_render"));
       if (scope !== scopeOf(ctx) || signal?.aborted) return output(missing);
+      const target = followup.replacement();
+      const browserUpdate = turns.update();
+      if (target || browserUpdate) {
+        try {
+          const current = () => !signal?.aborted && (target ? browser === target.server && !!target.server.currentTarget(target.target) : browserUpdate!.current());
+          if (!current()) return output("The original result is unavailable. Give the terminal answer.");
+          const { title, source, actions, table } = jsxPage(params);
+          const { compileJsx } = await import("./jsx/compiler.ts");
+          const compiled = await compileJsx(source, signal);
+          if (!compiled.ok || !current()) return output("The update could not be prepared. Give the terminal answer.");
+          const replacement = { title, table, jsx: { code: compiled.code, reset: actions.includes("reset"), actions } };
+          if (target) pendingUpdate = { target, replacement, signal };
+          else turns.prepared(replacement);
+          return output("Candidate compiled. Give the complete terminal answer. The target view updates only after it starts successfully.");
+        } catch {
+          return output("The update requires valid public JSX. Give the terminal answer.");
+        }
+      }
       if (browserInput(params)) {
         if (ctx.mode !== "tui" || !ctx.hasUI) return output("A local result page requires interactive Pi. Give the complete text answer.");
         if (!optedIn) return output("A local result page requires an explicit request in this turn. Give the complete text answer.");
         try {
-          if (Object.hasOwn(params, "publicQuestion")) {
-            const { publicQuestion: text, ...tableParams } = params;
-            const body = publicTable(tableParams);
+          const { publicQuestion: text, ...pageParams } = params;
+          let jsx: ResultJsx | undefined;
+          let body: string;
+          if (Object.hasOwn(params, "jsx")) {
+            const { title, source, table, actions } = jsxPage(pageParams);
+            if (text !== undefined && (!table || !actions.includes("answer"))) return output("A public JSX question needs a public table and the answer action.");
+            const epoch = browserEpoch;
+            const { compileJsx } = await import("./jsx/compiler.ts");
+            const compiled = await compileJsx(source, signal);
+            if (epoch !== browserEpoch || scope !== scopeOf(ctx) || signal?.aborted || (!compiled.ok && compiled.reason === "cancelled")) return output(missing);
+            if (compiled.ok) jsx = { code: compiled.code, reset: actions.includes("reset"), actions };
+            else if (text === undefined) jsx = { failure: compiled.reason as "invalid" | "limit" | "unavailable" };
+            body = JSON.stringify(table ?? { title, columns: [], rows: [] });
+          } else body = publicTable(pageParams);
+          if (text !== undefined) {
             const view = publicQuestion(text, JSON.parse(body), randomUUID());
             const epoch = browserEpoch;
             const current = () => interaction?.view === view && interaction.live() && !interaction.claimed ? interaction : undefined;
             const available = () => epoch === browserEpoch && scope === scopeOf(ctx);
             const question = { id: view.view, text: view.title, pending: () => !!current(), answer: (row: number) => current()?.submit(row, []).ok ?? false };
             return present(ctx, signal, view, available, () => {
-              void publishResult(ctx, body, () => available() && !signal?.aborted, question).catch(() => {
+              void publishResult(ctx, body, () => available() && !signal?.aborted, question, jsx).catch(() => {
                 if (current()) ctx.ui.notify("The local result page is unavailable. Choose in Pi.", "warning");
               });
             });
           }
-          if (Object.hasOwn(params, "jsx")) {
-            const { title, source, table, reset } = jsxPage(params);
-            const epoch = browserEpoch;
-            const { compileJsx } = await import("./jsx/compiler.ts");
-            const compiled = await compileJsx(source, signal);
-            if (epoch !== browserEpoch || scope !== scopeOf(ctx) || signal?.aborted) return output(missing);
-            const jsx = compiled.ok ? { code: compiled.code, reset } : compiled.reason === "cancelled" ? undefined : { failure: compiled.reason };
-            if (!jsx) return output(missing);
-            const body = JSON.stringify(table ?? { title, columns: [], rows: [] });
-            pendingPage = { id, body, jsx, signal };
-            return output(compiled.ok
+          pendingPage = { id, body, jsx, signal };
+          if (jsx) {
+            return output("code" in jsx
               ? "Interactive page prepared. Give the complete standalone text answer now. Pi displays the optional link after a successful answer."
-              : `Interactive JSX could not be prepared (${compiled.reason}). The optional page will show the fallback. Give the complete standalone text answer now.`);
+              : `Interactive JSX could not be prepared (${jsx.failure}). The optional page will show the fallback. Give the complete standalone text answer now.`);
           }
-          pendingPage = { id, body: publicTable(params), signal };
         } catch (error) { return output(error instanceof Error ? error.message : "Invalid local result."); }
         return output("Public table prepared. Give the complete standalone text answer now. Pi displays the optional link after a successful answer.");
       }

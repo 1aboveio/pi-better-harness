@@ -34,6 +34,12 @@
       <p id="action-scope"></p>
       <button id="explain" type="button" aria-describedby="explain-question action-scope">Explain visible rows</button>
       <button id="cancel-reply" type="button" hidden>Cancel page reply</button>
+      <button id="clear-selection" type="button" hidden>Clear selection</button>
+      <form id="update-view" hidden>
+        <label for="update-instruction">Change this view</label>
+        <input id="update-instruction" type="text" maxlength="512" required>
+        <button type="submit" disabled>Update view</button>
+      </form>
       <p id="action-status" role="status"></p>
       <p id="explanation" aria-live="polite" hidden></p>
     </section>

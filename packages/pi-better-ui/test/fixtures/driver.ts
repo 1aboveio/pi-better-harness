@@ -11,6 +11,16 @@ const web = process.env.UI_WEB_TEST === "1";
 const resultPage = scenario?.startsWith("page-");
 const jsxPage = scenario?.startsWith("page-jsx");
 const followup = scenario === "page-followup";
+const generated = scenario === "page-generated" || scenario === "page-generated-question";
+const generatedRows = { columns: ["Year", "Count"], rows: [[2024, 12], [2025, 19]] };
+const generatedActions = ["select", "answer", "explain", "update"];
+const generatedView = (title: string) => `import { useState } from 'react';
+export default function View({ data }) {
+  const [clicks, count] = useState(0);
+  return <section><h2>${title}</h2><p>{data.selectedRows ? 'Carried selection: ' + data.selectedRows.join(',') : 'Public readings'}</p>
+    {data.rows.map(([year, value], row) => <button key={year} data-pi-row={row} onClick={() => count(clicks + 1)}>Select {year} ({value})</button>)}
+    <output>Local clicks: {clicks}</output></section>;
+}`;
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -45,15 +55,15 @@ export default function (pi: ExtensionAPI) {
       },
     });
     pi.on("agent_settled", (_event, ctx) => {
-      if (scenario === "page-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
-      if (["page-tabs", "page-actions", "page-question"].includes(scenario!) || followup) return;
+      if (scenario === "page-question" || scenario === "page-generated-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
+      if (generated || ["page-tabs", "page-actions", "page-question"].includes(scenario!) || followup) return;
       if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet",
         "page-jsx-ordinary", "page-jsx-unbound"].includes(scenario!)) ctx.shutdown();
     });
-    if (["page-tabs", "page-actions", "page-question"].includes(scenario!) || followup) {
+    if (generated || ["page-tabs", "page-actions", "page-question"].includes(scenario!) || followup) {
       pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
     }
-    if (scenario === "page-tabs" || followup) {
+    if (generated || scenario === "page-tabs" || followup) {
       pi.registerCommand("fixture-revoke-result", {
         description: "Revoke one fixture result",
         async handler(args, ctx) {
@@ -229,7 +239,34 @@ export default function (pi: ExtensionAPI) {
       const ref = (reopeningPrevious ? previousRef : currentRef ??
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
-      if (jsxPage) {
+      let updateGate = false;
+      if (generated) {
+        const text = latestText.join("\n");
+        const update = latestText.find(part => part.startsWith("The user explicitly requests an in-place update"));
+        const precedingTool = context.messages.at(-1)?.role === "toolResult";
+        if (scenario === "page-generated-question") {
+          content = [call("ui_render", { title: "Generated question", jsx: generatedView("Year selection"), actions: generatedActions,
+            publicTable: generatedRows, publicQuestion: "Which station should Pi use?" })];
+        } else if (update) {
+          const { instruction, summary } = JSON.parse(update.split("\n").at(-1)!);
+          const title = instruction.includes("year") ? "By year" : "Revised readings";
+          log("generated-update", { instruction, summary, precedingTool });
+          updateGate = !precedingTool && instruction === "Compare by year";
+          content = precedingTool ? [{ type: "text", text: "The public readings remain 12 and 19." }] :
+            [call("ui_render", { title, actions: instruction.includes("clear") ? ["update"] : generatedActions,
+              jsx: instruction.includes("startup") ? "export default function Broken() { throw new Error('fixture startup'); }" :
+                instruction.includes("compile") ? 'import x from "other"; export default () => <p>{x}</p>;' : generatedView(title) })];
+        } else if (text.startsWith("What do the visible rows show?\n")) {
+          const { rows } = JSON.parse(text.split("\n").at(-1)!);
+          content = [{ type: "text", text: `Selected year is ${rows[0][0]}.` }];
+        } else if (latestText[0]?.startsWith("What stands out")) {
+          const [summary] = JSON.parse(latestText[1].split("\n").at(-1)!);
+          content = [{ type: "text", text: `Pi sees ${summary.tab}: ${summary.sample[0][0]}.` }];
+        } else {
+          content = precedingTool ? [{ type: "text", text: "Public fixture: 2024 has 12 and 2025 has 19." }] :
+            [call("ui_render", { title: "Generated readings", jsx: generatedView("Initial readings"), publicTable: generatedRows, actions: generatedActions })];
+        }
+      } else if (jsxPage) {
         const jsx = scenario === "page-jsx-invalid" ? 'import thing from "other"; export default () => <p>{thing}</p>;' :
           scenario === "page-jsx-limit" ? "/* " + "点".repeat(25_000) + " */ export default () => <p>Hello</p>;" :
           scenario === "page-jsx-dynamic" ? 'export default () => <button onClick={() => import("react")}>Load</button>;' :
@@ -316,7 +353,7 @@ export default function (pi: ExtensionAPI) {
         stream.push({ type: "done", reason: message.stopReason, message });
         stream.end();
       };
-      if (scenario === "page-actions" && frozen && process.env.UI_TEST_ACTION_GATE === "1") {
+      if (updateGate || scenario === "page-actions" && frozen && process.env.UI_TEST_ACTION_GATE === "1") {
         const directory = dirname(trace);
         const name = `release-${requests}`;
         const watcher = watch(directory, (_kind, file) => {

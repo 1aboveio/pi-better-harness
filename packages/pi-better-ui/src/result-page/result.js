@@ -38,7 +38,7 @@ function unavailable() {
   status.textContent = "This link is missing, expired, or no longer available.";
 }
 
-function renderInteractive(jsx, table, available) {
+function renderInteractive(jsx, table, available, onReady) {
   const render = table.columns.length ? renderTable(table) : undefined;
   const showFallback = () => {
     controls.hidden = status.hidden = !render;
@@ -78,6 +78,7 @@ function renderInteractive(jsx, table, available) {
           if (ready) controls.hidden = results.hidden = status.hidden = true;
           else showFallback();
           reset.hidden = !failed && !(ready && jsx.reset);
+          onReady(ready);
         },
       });
     } catch {
@@ -155,18 +156,133 @@ async function openResult() {
   const headers = { Authorization: `Bearer ${instance.token}` };
   const lifetime = new AbortController();
   let version = instance.selectionVersion;
+  let viewVersion = instance.viewVersion;
   let connectionVersion = 0;
   let sendingEpoch = 0;
   let queued;
+  let candidate;
+  let selected = null;
+  let presented = table;
+  let registered = jsx?.actions ?? [];
+  let generated = false;
+  let question;
+  let draftFilter = false;
   const actions = resultActions(path, headers, lifetime.signal, instance.label, table.rows, () => ({
-    resultId, instanceId: instance.instanceId, viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion,
+    resultId, instanceId: instance.instanceId, viewVersion, selectionVersion: version, connectionVersion,
   }));
-  const updateActions = () => actions.available(!!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined);
+  const updateActions = () => {
+    reset.disabled = !!candidate?.acknowledging;
+    actions.available(!!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined &&
+      !draftFilter && !candidate?.acknowledging && (!jsx || generated));
+  };
+  const showSelection = changed => actions.selection(selected ?? presented.rows.map((_, i) => i), changed);
+  function select(rows) {
+    if (!actions.canSelect()) return;
+    queued = rows;
+    void send();
+  }
+  interactive.addEventListener("click", event => {
+    if (!event.isTrusted || !generated) return;
+    const button = event.target.closest("button[data-pi-row]");
+    if (!button || button.disabled) return;
+    const row = Number(button.dataset.piRow);
+    if (Number.isSafeInteger(row) && row >= 0 && row < presented.rows.length) select([row]);
+  }, { capture: true, signal: lifetime.signal });
+  function discardCandidate() {
+    const staged = candidate;
+    candidate = undefined;
+    staged?.mount?.dispose();
+    interactive.inert = false;
+    updateActions();
+  }
+  function commitCandidate(frame) {
+    const staged = candidate;
+    if (!staged?.acknowledging || staged.frame.updateId !== frame.updateId || frame.viewVersion !== viewVersion + 1) return false;
+    candidate = undefined;
+    mount?.dispose();
+    controls.hidden = results.hidden = status.hidden = true;
+    filter.oninput = controls.onsubmit = clear.onclick = null;
+    head.replaceChildren();
+    body.replaceChildren();
+    draftFilter = false;
+    interactive.replaceChildren(staged.surface);
+    mount = staged.mount;
+    interactive.hidden = interactive.inert = false;
+    viewVersion = frame.viewVersion;
+    version = frame.selectionVersion;
+    queued = undefined;
+    sendingEpoch = 0;
+    presented = staged.frame.table;
+    registered = staged.frame.jsx.actions ?? [];
+    selected = staged.frame.rows;
+    question = undefined;
+    heading.textContent = document.title = presented.title;
+    generated = true;
+    reset.hidden = !staged.frame.jsx.reset;
+    reset.onclick = reset.hidden ? null : () => {
+      mount?.dispose();
+      mount = staged.start(selected);
+    };
+    actions.view(presented.rows, registered, () => select(null));
+    actions.connected(undefined, false);
+    showSelection(false);
+    interactiveStatus.hidden = false;
+    interactiveStatus.textContent = staged.frame.cleared ? "The new view cleared an incompatible selection." : "View updated.";
+    updateActions();
+    return true;
+  }
+  async function prepareCandidate(frame) {
+    if (candidate || frame.selectionVersion !== version || frame.connectionVersion !== connectionVersion) return;
+    const surface = document.createElement("div");
+    const staged = candidate = { frame, surface, mount: undefined, acknowledging: false };
+    const current = () => candidate === staged && !lifetime.signal.aborted && frame.connectionVersion === connectionVersion;
+    const acknowledge = async ready => {
+      if (!current()) return;
+      staged.acknowledging = ready;
+      interactive.inert = ready;
+      updateActions();
+      try {
+        const receipt = await fetch(`${path}/replacement`, { method: "POST", credentials: "omit", signal: lifetime.signal,
+          headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ updateId: frame.updateId, ready }) });
+        if (!receipt.ok && current()) {
+          discardCandidate();
+          actions.message("The result view could not be updated.");
+        }
+      } catch {
+        // A lost receipt can follow a commit. Ready/abort frames reconcile the same candidate.
+      }
+    };
+    try {
+      const { mountJsx } = await import("/runtime/host.js");
+      if (!current()) return;
+      const { columns, rows } = frame.table;
+      const start = (selection, onStatus) => mountJsx(surface, {
+        code: frame.jsx.code, data: JSON.stringify({ columns, rows, selectedRows: selection }), onStatus,
+      });
+      const installed = result => {
+        if (result.state === "disposed") return;
+        generated = result.state === "ready";
+        interactive.inert = !generated;
+        interactiveStatus.hidden = generated;
+        interactiveStatus.textContent = result.state === "failed" ? "The updated view stopped. Use the terminal answer." : "Starting interactive view…";
+        if (generated) actions.connected(undefined, false);
+        else actions.hidden();
+        updateActions();
+      };
+      staged.start = selection => start(selection, installed);
+      staged.mount = start(frame.rows, result => {
+        if (mount === staged.mount) return installed(result);
+        if (result.state === "ready") void acknowledge(true);
+        if (result.state === "failed") void acknowledge(false);
+      });
+    } catch { void acknowledge(false); }
+  }
   const deadlineTimer = setTimeout(unavailable, Math.max(0, deadline - performance.now()));
   let socket, retryTimer, connectTimer;
   release = () => {
     if (lifetime.signal.aborted) return;
     lifetime.abort();
+    discardCandidate();
     clearTimeout(deadlineTimer);
     clearTimeout(retryTimer);
     clearTimeout(connectTimer);
@@ -184,7 +300,8 @@ async function openResult() {
   async function send() {
     const epoch = connectionVersion;
     if (!epoch || sendingEpoch === epoch || queued === undefined || lifetime.signal.aborted) return;
-    const current = () => connectionVersion === epoch && !lifetime.signal.aborted;
+    const sendingView = viewVersion;
+    const current = () => connectionVersion === epoch && viewVersion === sendingView && !lifetime.signal.aborted;
     const rows = queued;
     queued = undefined;
     sendingEpoch = epoch;
@@ -192,7 +309,7 @@ async function openResult() {
     try {
       const response = await fetch(`${path}/selection`, {
         method: "POST", headers: { ...headers, "Content-Type": "application/json" }, credentials: "omit", signal: lifetime.signal,
-        body: JSON.stringify({ viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion: epoch, rows }),
+        body: JSON.stringify({ viewVersion: sendingView, selectionVersion: version, connectionVersion: epoch, rows }),
       });
       if (!current()) return;
       if (response.status === 409) return;
@@ -200,6 +317,10 @@ async function openResult() {
       if (response.status !== 204) {
         const { selectionVersion } = await response.json();
         if (current()) version = Math.max(version, selectionVersion);
+      }
+      if (current() && generated) {
+        selected = rows;
+        showSelection(response.status !== 204);
       }
     } catch {
       if (current()) unavailable();
@@ -215,10 +336,13 @@ async function openResult() {
   if (render) filter.oninput = () => {
     if (performance.now() >= deadline) return unavailable();
     preview = render();
+    draftFilter = true;
+    updateActions();
   };
   const commit = () => {
     if (performance.now() >= deadline) return unavailable();
     if (!connectionVersion) return;
+    draftFilter = false;
     queued = preview;
     void send();
   };
@@ -239,16 +363,24 @@ async function openResult() {
       if (lifetime.signal.aborted || socket !== ws) return;
       if (performance.now() >= deadline) return unavailable();
       const event = JSON.parse(data);
-      if (event.resultId !== resultId || event.instanceId !== instance.instanceId || event.viewVersion !== instance.viewVersion) return unavailable();
+      if (event.resultId !== resultId || event.instanceId !== instance.instanceId) return unavailable();
       if (event.kind === "ready") {
         clearTimeout(connectTimer);
         connectionVersion = event.connectionVersion;
+        if (event.viewVersion !== viewVersion && !commitCandidate(event)) return unavailable();
+        if (candidate) discardCandidate();
         version = event.selectionVersion;
+        if (Object.hasOwn(event, "rows")) selected = event.rows;
         retries = 0;
-        if (render) {
+        question = event.question;
+        if (generated) {
+          actions.connected(question);
+          showSelection(false);
+          updateActions();
+        } else if (render && viewVersion === 1) {
           filter.disabled = apply.disabled = clear.disabled = false;
           controls.hidden = false;
-          actions.connected(event.question);
+          actions.connected(question);
           preview = render();
           updateActions();
           void send();
@@ -259,9 +391,25 @@ async function openResult() {
             if (performance.now() < deadline) return true;
             unavailable();
             return false;
+          }, ready => {
+            generated = ready;
+            if (!ready) return actions.hidden();
+            actions.view(presented.rows, registered, () => select(null));
+            actions.connected(question, false);
+            showSelection(false);
+            updateActions();
           });
         }
       } else if (event.connectionVersion !== connectionVersion) return unavailable();
+      else if (event.kind === "commit-ui") {
+        if (!commitCandidate(event)) return unavailable();
+      } else if (event.viewVersion !== viewVersion) return unavailable();
+      else if (event.kind === "prepare-ui") return void prepareCandidate(event);
+      else if (event.kind === "abort-ui") {
+        if (candidate?.frame.updateId !== event.updateId) return;
+        discardCandidate();
+        return actions.message("The result view could not be updated.");
+      }
       else if (event.kind === "action") return actions.receive(event);
       else if (event.kind !== "selection") return unavailable();
       else if (event.selectionVersion <= Number(status.dataset.selectionVersion)) return;
@@ -273,6 +421,7 @@ async function openResult() {
       clearTimeout(connectTimer);
       connectionVersion = 0;
       queued = undefined;
+      if (!candidate?.acknowledging) discardCandidate();
       actions.disconnected();
       if (render) filter.disabled = apply.disabled = clear.disabled = true;
       if (code === 4001 || retries === 3) return unavailable();

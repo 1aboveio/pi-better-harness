@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
-import { ACTION_TIMEOUT_MS, explanation, parseResultAction, returnText, type ResultActionFrame, type ResultQuestion, type ResultRequest } from "./result-action.ts";
+import { ACTION_TIMEOUT_MS, explanation, parseResultAction, returnText, updatePrompt, type ResultActionFrame, type ResultQuestion, type ResultRequest } from "./result-action.ts";
+import { retainRows, type CompiledResult, type Replacement, type ReplacementFrame } from "./result-replacement.ts";
 import type { ResultTable } from "./view.ts";
 
 const LOOPBACK = "127.0.0.1";
@@ -33,7 +34,7 @@ const assetFiles = {
   "/actions.js": ["actions.js", "text/javascript; charset=utf-8"],
   "/result.css": ["result.css", "text/css; charset=utf-8"],
 } as const;
-const RESULT_ROUTE = /^\/result\/([a-f0-9-]{36})\/instances(?:\/([a-f0-9-]{36})(?:\/(events|selection|action))?)?$/;
+const RESULT_ROUTE = /^\/result\/([a-f0-9-]{36})\/instances(?:\/([a-f0-9-]{36})(?:\/(events|selection|action|replacement))?)?$/;
 
 export type ResultTarget = Readonly<{
   resultId: string;
@@ -49,7 +50,7 @@ export type ResultSelection = Readonly<{
   rows: readonly number[] | null;
 }>;
 
-export type ResultJsx = { code: string; reset: boolean } | { failure: "invalid" | "limit" | "unavailable" };
+export type ResultJsx = CompiledResult | { failure: "invalid" | "limit" | "unavailable" };
 
 type Tab = {
   credential: Buffer;
@@ -59,6 +60,7 @@ type Tab = {
   connectionVersion: number;
   rows: readonly number[] | null;
   lastRequest: number;
+  revision?: { table: ResultTable; jsx: CompiledResult; id: string };
   socket?: WebSocket;
   lease?: { expires: number; timer: NodeJS.Timeout };
 };
@@ -69,7 +71,7 @@ type Publication = {
   body: string;
   table: ResultTable;
   question?: ResultQuestion;
-  jsx?: string;
+  jsx?: ResultJsx;
   credential: Buffer;
   available: () => boolean;
   expires: number;
@@ -80,8 +82,10 @@ type Publication = {
 
 type Listener = { stop: AbortController; ready: Promise<string>; server?: ReturnType<typeof createServer> };
 type ActiveRequest = { request: ResultRequest; timer: NodeJS.Timeout; deadline: number; suppressed: boolean };
-type ResultFrame = ResultActionFrame | (ResultTarget & (
-  { kind: "ready"; question?: { id: string; text: string } } | { kind: "selection" }
+type Candidate = { target: ResultTarget; tab: Tab; id: string; table: ResultTable; jsx: CompiledResult;
+  rows: readonly number[] | null; timer: NodeJS.Timeout; finish: (success: boolean) => void };
+type ResultFrame = ResultActionFrame | ReplacementFrame | (ResultTarget & (
+  { kind: "ready"; updateId?: string; rows?: readonly number[] | null; question?: { id: string; text: string } } | { kind: "selection" }
 ));
 type Options = {
   leaseMs?: number;
@@ -89,6 +93,8 @@ type Options = {
   onTab?: (label: string, open: boolean) => void;
   onDisconnect?: (label: string) => void;
   onSelection?: (selection: ResultSelection) => void;
+  onReplace?: (selection: ResultSelection) => void;
+  onUpdateFailure?: () => void;
   canExplain?: () => boolean;
   onExplain?: (request: ResultRequest) => boolean;
 };
@@ -125,6 +131,7 @@ export class ResultServer {
   #tabCount = 0;
   #nextResult = 0;
   #active?: ActiveRequest;
+  #candidate?: Candidate;
   #events = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: 1024, perMessageDeflate: false,
     handleProtocols: () => EVENT_PROTOCOL });
 
@@ -145,7 +152,7 @@ export class ResultServer {
       const expires = this.now() + RESULT_TTL_MS;
       const timer = setTimeout(() => this.revoke(id), RESULT_TTL_MS).unref();
       const credential = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
-      this.#publications.set(id, { reference, label, body, table, question, jsx: jsx && JSON.stringify(jsx), credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
+      this.#publications.set(id, { reference, label, body, table, question, jsx, credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
       return { reference, label };
     } finally {
       --this.#publishing;
@@ -181,7 +188,8 @@ export class ResultServer {
   publicSummary(target: ResultTarget) {
     const selection = this.currentTarget(target);
     if (!selection) return;
-    const { title, columns, rows } = this.#publications.get(target.resultId)!.table;
+    const result = this.#publications.get(target.resultId)!;
+    const { title, columns, rows } = result.tabs.get(target.instanceId)!.revision?.table ?? result.table;
     const positions = selection.rows;
     const count = positions?.length ?? rows.length;
     return {
@@ -189,6 +197,34 @@ export class ResultServer {
       sample: Array.from({ length: Math.min(3, count) }, (_, i) => rows[positions?.[i] ?? i].map(cell => cell.slice(0, 120))),
     };
   }
+
+  prepareReplacement(target: ResultTarget, replacement: Replacement): Promise<boolean> {
+    return new Promise(resolve => {
+      if (this.#candidate || !this.currentTarget(target)) return resolve(false);
+      const result = this.#publications.get(target.resultId)!;
+      const tab = result.tabs.get(target.instanceId)!;
+      if (result.question?.pending()) return resolve(false);
+      const previous = tab.revision?.table ?? result.table;
+      const table = replacement.table ?? { ...previous, title: replacement.title };
+      const { jsx } = replacement;
+      const { rows, cleared } = retainRows(previous, table, tab.rows, !!jsx.actions?.includes("select"));
+      const id = randomUUID();
+      const timer = setTimeout(() => this.#abortCandidate(tab), 10_000).unref();
+      this.#candidate = { target, tab, id, table, jsx, rows, timer, finish: resolve };
+      this.#send(tab, { kind: "prepare-ui", ...target, updateId: id, table, jsx, rows, cleared });
+    });
+  }
+
+  #abortCandidate(tab: Tab) {
+    const candidate = this.#candidate;
+    if (!candidate || candidate.tab !== tab) return;
+    this.#candidate = undefined;
+    clearTimeout(candidate.timer);
+    candidate.finish(false);
+    this.#send(tab, { kind: "abort-ui", ...candidate.target, updateId: candidate.id });
+  }
+
+  #jsx(result: Publication, tab: Tab) { return tab.revision?.jsx ?? result.jsx; }
 
   selectionAuthorized(target: ResultTarget): boolean {
     const result = this.#publications.get(target.resultId);
@@ -229,6 +265,7 @@ export class ResultServer {
     if (!tab) return;
     result.tabs.delete(instanceId);
     this.#labels.delete(tab.label);
+    this.#abortCandidate(tab);
     --this.#tabCount;
     clearTimeout(tab.lease?.timer);
     const socket = tab.socket;
@@ -365,10 +402,12 @@ export class ResultServer {
       return this.#open(response, resultId, result);
     }
     if (!tab || !this.#tabAvailable(result, instanceId, tab)) return reply(response, 404);
-    if (action === "selection") return result.jsx === undefined
+    const jsx = this.#jsx(result, tab);
+    const registered = jsx && "code" in jsx ? jsx.actions : undefined;
+    if (action === "selection") return jsx === undefined || registered?.includes("select")
       ? this.#select(request, response, resultId, instanceId, result, tab) : reply(response, 404);
-    if (action === "action") return result.jsx === undefined
-      ? this.#action(request, response, resultId, instanceId, result, tab) : reply(response, 404);
+    if (action === "action") return this.#action(request, response, resultId, instanceId, result, tab);
+    if (action === "replacement") return this.#ackReplacement(request, response, resultId, instanceId, tab);
     this.#release(result, instanceId);
     reply(response, 204);
   }
@@ -386,7 +425,7 @@ export class ResultServer {
     this.#lease(result, id, tab);
     const instance = JSON.stringify({ ...this.#selection(resultId, id, tab).target, label: tab.label, token });
     const expiresIn = Math.max(0, Math.floor(result.expires - this.now()));
-    const jsx = result.jsx === undefined ? "" : `,"jsx":${result.jsx}`;
+    const jsx = result.jsx === undefined ? "" : `,"jsx":${JSON.stringify(result.jsx)}`;
     reply(response, 201, `{"instance":${instance},"expiresIn":${expiresIn},"table":${result.body}${jsx}}`, "application/json; charset=utf-8");
     this.#tabChanged(tab.label, true);
   }
@@ -402,14 +441,18 @@ export class ResultServer {
     socket.once("close", code => {
       if (result.tabs.get(instanceId) !== tab || tab.socket !== socket) return;
       tab.socket = undefined;
+      this.#abortCandidate(tab);
       if (code === TAB_RELEASED) this.#release(result, instanceId);
       else {
         this.#lease(result, instanceId, tab);
         try { this.options.onDisconnect?.(tab.label); } catch { /* A UI observer cannot interrupt lifecycle cleanup. */ }
       }
     });
-    const question = result.question;
+    const question = tab.revision ? undefined : result.question;
+    const jsx = this.#jsx(result, tab);
     this.#send(tab, { kind: "ready", ...this.#selection(resultId, instanceId, tab).target,
+      ...(tab.revision ? { updateId: tab.revision.id } : {}),
+      ...(jsx && "code" in jsx && jsx.actions?.includes("select") ? { rows: tab.rows } : {}),
       ...(question?.pending() ? { question: { id: question.id, text: question.text } } : {}) });
   }
 
@@ -421,9 +464,10 @@ export class ResultServer {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
     const change = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (!change || Object.keys(change).length !== 4 || !rowsValid(change.rows, result.table.rows.length)) return reply(response, 400);
+    if (!change || Object.keys(change).length !== 4) return reply(response, 400);
     if (response.destroyed || !this.#available(resultId, result) || result.tabs.get(instanceId) !== tab) return reply(response, 404);
     if (tab.socket?.readyState !== WebSocket.OPEN || !this.#versionsMatch(tab, change)) return reply(response, 409);
+    if (!rowsValid(change.rows, (tab.revision?.table ?? result.table).rows.length)) return reply(response, 400);
     const { rows } = change;
     const same = rows === null ? tab.rows === null : tab.rows !== null && tab.rows.length === rows.length && tab.rows.every((row, i) => row === rows[i]);
     if (same) return reply(response, 204);
@@ -432,7 +476,37 @@ export class ResultServer {
     const selection = this.#selection(resultId, instanceId, tab);
     this.#send(tab, { kind: "selection", ...selection.target });
     try { this.options.onSelection?.(selection); } catch { /* A trusted observer cannot interrupt delivery. */ }
+    this.#abortCandidate(tab);
     reply(response, 200, JSON.stringify(selection.target), "application/json; charset=utf-8");
+  }
+
+  async #ackReplacement(input: IncomingMessage, response: ServerResponse, resultId: string, instanceId: string, tab: Tab) {
+    const length = Number(input.headers["content-length"]);
+    if (input.headers["content-type"] !== "application/json" || !(length > 0 && length <= 256)) return reply(response, 400);
+    const chunks: Buffer[] = [];
+    for await (const chunk of input) chunks.push(chunk);
+    const ack = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!ack || typeof ack.ready !== "boolean" || Object.keys(ack).length !== 2) return reply(response, 400);
+    const candidate = this.#candidate;
+    if (response.destroyed || !candidate || candidate.tab !== tab || candidate.id !== ack.updateId ||
+        candidate.target.resultId !== resultId || candidate.target.instanceId !== instanceId || !this.currentTarget(candidate.target)) {
+      return reply(response, 409);
+    }
+    if (!ack.ready) {
+      this.#abortCandidate(tab);
+      return reply(response, 204);
+    }
+    this.#candidate = undefined;
+    clearTimeout(candidate.timer);
+    tab.revision = { id: candidate.id, jsx: candidate.jsx, table: candidate.table };
+    tab.rows = candidate.rows;
+    ++tab.viewVersion;
+    ++tab.selectionVersion;
+    const selection = this.#selection(resultId, instanceId, tab);
+    this.#send(tab, { kind: "commit-ui", ...selection.target, updateId: candidate.id });
+    try { this.options.onReplace?.(selection); } catch { /* A trusted observer cannot interrupt delivery. */ }
+    candidate.finish(true);
+    reply(response, 204);
   }
 
   async #action(input: IncomingMessage, response: ServerResponse, resultId: string, instanceId: string, result: Publication, tab: Tab) {
@@ -445,6 +519,9 @@ export class ResultServer {
     if (response.destroyed || !this.#available(resultId, result) || result.tabs.get(instanceId) !== tab) return reply(response, 404);
     if (tab.socket?.readyState !== WebSocket.OPEN || !this.#versionsMatch(tab, action)) return reply(response, 409);
 
+    const jsx = this.#jsx(result, tab);
+    if (action.action !== "cancel" && jsx !== undefined && (!("code" in jsx) || !jsx.actions?.includes(action.action))) return reply(response, 404);
+    if (action.action === "update" && jsx === undefined) return reply(response, 404);
     const active = this.#active;
     if (action.action === "cancel") {
       const address = active?.request.address;
@@ -456,28 +533,34 @@ export class ResultServer {
     }
     if (action.requestId <= tab.lastRequest) return reply(response, 409);
     tab.lastRequest = action.requestId;
-    if (active) return reply(response, 423);
+    if (active || this.#candidate?.tab === tab) return reply(response, 423);
     if (action.action === "answer") {
-      const question = result.question;
+      const question = tab.revision ? undefined : result.question;
       if (!question || question.id !== action.questionId || !question.pending()) return reply(response, 410);
       if (action.row >= result.table.rows.length || (tab.rows !== null && !tab.rows.includes(action.row))) return reply(response, 400);
       return reply(response, question.answer(action.row) ? 204 : 410);
     }
 
     if (!this.options.onExplain || this.options.canExplain?.() === false) return reply(response, 423);
-    const prompt = explanation(result.table, tab.rows);
-    if (!prompt) return reply(response, 422);
     const { target } = this.#selection(resultId, instanceId, tab);
+    const updating = action.action === "update";
+    const prompt = updating ? updatePrompt(action.instruction, this.publicSummary(target)) : explanation(tab.revision?.table ?? result.table, tab.rows);
+    if (!prompt) return reply(response, 422);
     const address = Object.freeze({ ...target, component: action.component, requestId: action.requestId });
     const current = () => this.#active === work && !work.suppressed && !!this.currentTarget(target);
     const deliver = (result: Parameters<ResultRequest["finish"]>[0]) => {
       if (!current()) return;
+      if (updating && result.kind === "ui") {
+        void this.prepareReplacement(target, result.replacement).then(ok => { if (!ok) this.options.onUpdateFailure?.(); });
+        return;
+      }
       const text = result.kind === "text" ? returnText(result.text) : undefined;
       this.#send(tab, text ? { kind: "action", ...address, status: "text", text } :
         { kind: "action", ...address, status: result.kind === "timeout" ? "timeout" : "failed" });
     };
-    const request: ResultRequest = Object.freeze({ address, prompt, current, finish: value => {
+    const request: ResultRequest = Object.freeze({ address, prompt, ...(updating ? { mode: "update" as const } : {}), current, finish: value => {
       if (this.#active !== work) return;
+      if (updating && (value.kind !== "ui" || !current())) this.options.onUpdateFailure?.();
       deliver(this.now() >= work.deadline ? { kind: "timeout" } : value);
       clearTimeout(work.timer);
       this.#active = undefined;

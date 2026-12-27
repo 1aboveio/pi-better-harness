@@ -34,7 +34,9 @@ export const renderSchema = Type.Object({
     rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
   }, { ...strict, description: "Public table, or optional static fallback and public data for JSX. Use with title. Never include restricted data." })),
   jsx: optional(Type.String({ maxLength: limits.sourceBytes, description: "One standard JSX module exporting a default React component. Public or synthetic inputs only. For an explicitly requested local interactive result." })),
-  actions: optional(Type.Array(Type.Literal("reset"), { maxItems: 1, description: "Optional registered local JSX action: reset to the initial state. No actions call Pi or a source." })),
+  actions: optional(Type.Array(Type.Union([Type.Literal("reset"), Type.Literal("select"), Type.Literal("explain"), Type.Literal("answer"), Type.Literal("update")]), {
+    maxItems: 5, uniqueItems: true, description: "Registered JSX actions. Use select with numeric data-pi-row buttons and a public table. Pi actions require an explicit gesture on host controls.",
+  })),
 }, strict);
 
 export function renderArguments(input: unknown): Static<typeof renderSchema> {
@@ -44,6 +46,7 @@ export function renderArguments(input: unknown): Static<typeof renderSchema> {
 }
 
 export type ResultTable = { title: string; columns: string[]; rows: string[][] };
+export type JsxAction = NonNullable<Static<typeof renderSchema>["actions"]>[number];
 
 export function publicQuestion(value: unknown, table: ResultTable, view: string): Projection {
   if (typeof value !== "string" || !value.trim() || value.length > 512 || plain(value) !== value || !table.rows.length) {
@@ -57,10 +60,13 @@ export function publicQuestion(value: unknown, table: ResultTable, view: string)
 export function jsxPage(input: unknown) {
   if (!record(input) || !properties(input, ["title", "jsx", "publicTable", "actions"]) ||
       !safeToken(input.title) || typeof input.jsx !== "string") throw new Error("Supply only title, JSX, optional public table and registered local actions.");
-  if (input.actions !== undefined && (!Array.isArray(input.actions) || input.actions.length > 1 ||
-      input.actions.some(action => action !== "reset"))) throw new Error("This result only supports the registered local reset action.");
+  const actions = (input.actions ?? []) as JsxAction[];
+  if (!Array.isArray(actions) || actions.length > 5 || new Set(actions).size !== actions.length ||
+      actions.some(action => !["reset", "select", "explain", "answer", "update"].includes(action))) {
+    throw new Error("Use only registered JSX actions.");
+  }
   const table = input.publicTable === undefined ? undefined : JSON.parse(publicTable({ title: input.title, publicTable: input.publicTable })) as ResultTable;
-  return { title: input.title, source: input.jsx, table, reset: input.actions?.includes("reset") === true };
+  return { title: input.title, source: input.jsx, table, actions };
 }
 
 export function publicTable(input: unknown): string {

@@ -359,12 +359,14 @@ def run_result_actions(root, standalone, pi, executable, browser_tmp):
     print(f"result-actions: PASS ({root})", flush=True)
 
 
-def run_result_question(root, standalone, pi, executable, browser_tmp):
+def run_result_question(root, standalone, pi, executable, browser_tmp, *, generated=False):
     def check(root, env, link):
         browser = stack.enter_context(result_browser(root, env, executable, browser_tmp))
         for tab in ("first", "second"):
             browser("tab", "new", "--label", tab, link)
             browser("wait", "--text", "Which station should Pi use?")
+            if generated:
+                browser("find", "role", "button", "click", "--name", "Select 2025 (19)" if tab == "first" else "Select 2024 (12)", "--exact")
             browser("select", "#answer-row", "1" if tab == "first" else "0")
         browser("tab", "first")
         browser("find", "role", "button", "click", "--name", "Submit answer", "--exact")
@@ -374,7 +376,87 @@ def run_result_question(root, standalone, pi, executable, browser_tmp):
         browser("wait", "--text", "The question is no longer available.")
 
     with ExitStack() as stack:
-        FIXTURE.run_public_question(root, standalone, pi, browser_check=check)
+        FIXTURE.run_public_question(root, standalone, pi, browser_check=check,
+                                    case="page-generated-question" if generated else "page-question")
+
+
+def run_generated_update(root, standalone, pi, executable, browser_tmp):
+    env, command = FIXTURE.prepare(root, standalone, pi, "page-generated")
+    link = None
+
+    def button(name):
+        browser("find", "role", "button", "click", "--name", name, "--exact")
+
+    def select_year(year, version):
+        button("Select 2024 (12)" if year == 2024 else "Select 2025 (19)")
+        browser("wait", "--fn", f"document.querySelector('#status').dataset.selectionVersion === '{version}'")
+
+    def start(data):
+        nonlocal link
+        link = FIXTURE.LINK.search(data).group().decode()
+        for tab in ("first", "second"):
+            browser("tab", "new", "--label", tab, link)
+            browser("wait", "--text", "Initial readings")
+        browser("tab", "first")
+        browser("eval", "document.querySelector('button[data-pi-row]').click()")
+        assert browser("get", "text", "#action-scope") == "R1.1 · 2 visible rows"
+        select_year(2024, 1)
+        select_year(2025, 2)
+        button("Clear selection")
+        browser("wait", "--fn", "document.querySelector('#status').dataset.selectionVersion === '3'")
+        assert len([entry for entry in FIXTURE.trace(root) if entry["kind"] == "request"]) == 2
+        select_year(2025, 4)
+        return "What stands out in this selection?\r"
+
+    def from_browser(_data):
+        button("Explain visible rows")
+        browser("wait", "--text", "Selected year is 2025.")
+        browser("fill", "#update-instruction", "Compare by year")
+        button("Update view")
+        admitted = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "generated-update"), None), "browser update admission")
+        assert admitted["summary"]["sample"] == [["2025", "19"]], admitted
+        number = len([e for e in FIXTURE.trace(root) if e["kind"] == "request"])
+        browser("tab", "second")
+        select_year(2024, 1)
+        (root / f"release-{number}").touch()
+        browser("tab", "first")
+        browser("wait", "--text", "Carried selection: 1")
+        assert browser("get", "text", "h1") == "By year"
+        browser("tab", "second")
+        assert browser("get", "text", "h1") == "Generated readings"
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+        browser("tab", "new", "--label", "copy", link)
+        browser("wait", "--text", "Initial readings")
+        assert browser("get", "text", "#action-scope") == "R1.3 · 2 visible rows"
+        return "/ui-update R1.1 Change startup\r"
+
+    def startup_failed(data):
+        assert b"Result target R1.2" in data and b"The public readings remain 12 and 19." in data
+        browser("tab", "first")
+        browser("wait", "--text", "The result view could not be updated.")
+        assert browser("get", "text", "h1") == "By year"
+        assert browser("get", "text", "#action-scope") == "R1.1 · 1 visible row"
+        return "/ui-update R1.1 Change compile\r"
+
+    def compile_failed(_data):
+        assert browser("get", "text", "h1") == "By year"
+        return "/ui-update R1.1 Change and clear\r"
+
+    def finish(_data):
+        browser("wait", "--text", "The new view cleared an incompatible selection.")
+        assert browser("get", "text", "h1") == "Revised readings"
+        return "What stands out in this selection?\r"
+
+    with result_browser(root, env, executable, browser_tmp) as browser:
+        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show an interactive chart of public years"],
+                                  root, env, [("Open local result R1", start), ("Pi sees R1.1: 2025.", from_browser),
+                                  ("The result view could not be updated.", startup_failed),
+                                  ("The result view could not be updated.", compile_failed),
+                                  ("The public readings remain 12 and 19.", finish), ("Pi sees R1.2: 2024.", "/fixture-exit\r")],
+                                  140, timeout=55)
+    assert len(set(FIXTURE.LINK.findall(output))) == 1
+    assert not any(e["kind"] in {"mcp", "capture"} or e.get("resultCredential") for e in FIXTURE.trace(root))
+    print(f"result-generated: PASS ({root})", flush=True)
 
 def run_result_followup(root, standalone, pi, executable, browser_tmp):
     env, command = FIXTURE.prepare(root, standalone, pi, "page-followup")
@@ -704,7 +786,7 @@ def main():
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
     cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect",
-             "result-actions", "result-question", "result-followup"]
+             "result-actions", "result-question", "result-followup", "result-generated", "result-generated-question"]
     parser.add_argument("--case", choices=cases, action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
@@ -737,6 +819,10 @@ def main():
                         run_result_question(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     elif case == "result-followup":
                         run_result_followup(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case == "result-generated":
+                        run_generated_update(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case == "result-generated-question":
+                        run_result_question(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp, generated=True)
                     else:
                         run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable, browser_tmp)
 

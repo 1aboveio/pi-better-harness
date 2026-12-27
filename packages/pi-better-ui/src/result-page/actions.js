@@ -8,6 +8,11 @@ const submit = question.querySelector("button");
 const scope = document.querySelector("#action-scope");
 const status = document.querySelector("#action-status");
 const explanation = document.querySelector("#explanation");
+const explainQuestion = document.querySelector("#explain-question");
+const clearSelection = document.querySelector("#clear-selection");
+const update = document.querySelector("#update-view");
+const instruction = document.querySelector("#update-instruction");
+const updateButton = update.querySelector("button");
 
 export function resultActions(path, headers, signal, label, table, currentTarget) {
   let pending, questionId;
@@ -15,9 +20,12 @@ export function resultActions(path, headers, signal, label, table, currentTarget
   let nextRequest = 0;
   let ready = false;
   let visibleCount = 0;
+  let registered;
 
   function controls() {
     explain.disabled = submit.disabled = !ready || !!pending || visibleCount === 0;
+    updateButton.disabled = !ready || !!pending;
+    clearSelection.disabled = !ready;
     cancel.hidden = pending?.action !== "explain" || !accepted;
   }
 
@@ -36,7 +44,7 @@ export function resultActions(path, headers, signal, label, table, currentTarget
   });
 
   async function start(action, args) {
-    if (!ready || pending || !visibleCount || signal.aborted) return;
+    if (!ready || pending || (action !== "update" && !visibleCount) || signal.aborted) return;
     const request = { ...currentTarget(), component: "table", requestId: ++nextRequest, action, ...args };
     clear("Waiting for Pi…");
     pending = request;
@@ -58,12 +66,16 @@ export function resultActions(path, headers, signal, label, table, currentTarget
     }
   }
 
-  explain.onclick = () => { void start("explain"); };
+  explain.onclick = event => { if (event.isTrusted) void start("explain"); };
   question.onsubmit = event => {
     event.preventDefault();
-    if (questionId && !question.hidden && answerRow.value !== "") {
+    if (event.isTrusted && questionId && !question.hidden && answerRow.value !== "") {
       void start("answer", { questionId, row: Number(answerRow.value) });
     }
+  };
+  update.onsubmit = event => {
+    event.preventDefault();
+    if (event.isTrusted && instruction.value.trim()) void start("update", { instruction: instruction.value.trim() });
   };
   cancel.onclick = () => {
     if (pending?.action !== "explain" || !accepted) return;
@@ -80,12 +92,27 @@ export function resultActions(path, headers, signal, label, table, currentTarget
   }, { once: true });
 
   return {
-    connected(detail) {
-      nextRequest = 0;
+    connected(detail, reconnect = true) {
+      if (reconnect) nextRequest = 0;
       questionId = detail?.id;
       questionText.textContent = detail?.text ?? "";
-      question.hidden = !questionId;
-      actions.hidden = false;
+      question.hidden = !questionId || !!registered && !registered.includes("answer");
+      actions.hidden = !!registered && !registered.some(action => ["select", "explain", "answer", "update"].includes(action));
+    },
+    view(rows, allowed, onClear) {
+      table = rows;
+      registered = allowed;
+      clear();
+      explain.hidden = explainQuestion.hidden = !allowed.includes("explain");
+      clearSelection.hidden = !allowed.includes("select");
+      clearSelection.onclick = event => { if (event.isTrusted) onClear(); };
+      update.hidden = !allowed.includes("update");
+      instruction.value = "";
+    },
+    message(text) { clear(text); },
+    hidden() { actions.hidden = true; },
+    canSelect() {
+      return ready && registered?.includes("select");
     },
     disconnected() {
       ready = false;
@@ -107,7 +134,8 @@ export function resultActions(path, headers, signal, label, table, currentTarget
     receive(event) {
       if (!pending || event.component !== pending.component || event.requestId !== pending.requestId ||
           event.connectionVersion !== pending.connectionVersion || event.selectionVersion !== pending.selectionVersion) return;
-      clear(event.status === "timeout" ? "Pi did not reply in time." : event.status === "text" ? "" : "Pi could not return an explanation.");
+      clear(event.status === "timeout" ? "Pi did not reply in time." : event.status === "text" ? "" : pending.action === "update"
+        ? "The result view could not be updated." : "Pi could not return an explanation.");
       if (event.status === "text" && typeof event.text === "string") {
         explanation.textContent = event.text;
         explanation.hidden = false;
