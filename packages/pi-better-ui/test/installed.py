@@ -17,8 +17,6 @@ import tempfile
 import termios
 import time
 
-from iris_installed import run_iris
-
 HERE = Path(__file__).resolve().parent
 MARKER = "中段_81X"
 REDRAW_PAIRS = 30
@@ -341,6 +339,8 @@ def main():
         for case in args.cases:
             try:
                 if case in ("iris", "iris-admission", "iris-denied"):
+                    from iris_installed import run_iris
+
                     run_iris(case, root / case, root / "package", args.pi, invoke)
                 else:
                     run(case, root / case, root / "package", args.pi)
