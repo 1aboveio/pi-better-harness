@@ -58,13 +58,19 @@ Use a local Pi terminal on macOS or Linux with OpenSSH, tmux 3.2 or later, and a
 2. Pi stays on screen when your SSH key works without input. If OpenSSH asks you to verify a host key, enter a passphrase, password or MFA code, or touch a security key, Pi opens the private tmux terminal. Pi returns automatically when the authenticated OpenSSH master is ready. If needed after login, press **F12** (**Fn-F12** on some Macs) or **Ctrl+B**, release both keys, then press **D**. Connecting runs no remote diagnostics.
 3. Once Pi is idle, press **Left** in an empty editor, select the SSH row and press **Enter**. The live terminal opens read-only. Keystrokes never reach the remote shell in this view. Press **Esc** to return to Pi and keep the connection open. Press **x** twice on the navigator row to disconnect.
 
-Pi allows 30 seconds for login, including silent SSH key authentication. When OpenSSH prompts you to type a password, passphrase, verification code or host key confirmation, Pi waits for your input without a time limit. After you answer, Pi allows another 30 seconds for login. A security key notice alone does not pause the timer. The login timeout ends once you connect. OpenSSH and the server can still enforce their own limits.
+Pi allows 30 seconds for login, including silent SSH key authentication. When OpenSSH prompts you to type a password, passphrase, verification code or host key confirmation, Pi pauses the login timer. After you answer, Pi allows another 30 seconds for login. A security key notice alone does not pause the timer. The login timeout ends once you connect. OpenSSH and the server can still enforce their own limits.
 
 If a `ProxyCommand` reads directly from the terminal, Pi can detect the read but cannot tell when you finish typing. In that case the timer can stay paused until login completes or you cancel.
 
-The agent reuses the connection across turns while it waits for background jobs, monitors progress and verifies results. Once all related work is complete, it can disconnect a login it opened for the task without asking. If you only asked to connect, requested that the connection stay open or already had it open, the agent leaves it open until you ask to disconnect.
+If login opened the private terminal for a password, passphrase, MFA or another prompt, the agent keeps the connection open across tasks until you ask to disconnect. This also applies to interactive logins started by `remote_bash` and to `ssh_menu_session` bastion logins. When you explicitly request a disconnect, the agent passes `user_requested: true` to `ssh_session` with `disconnect` or to `ssh_menu_session` with `close`.
 
-The `disconnect` action keeps the login open while a background job or watch uses it, even between checks. You can still disconnect manually in Work Navigator. A running remote tmux job continues, but Pi needs a new login to resume monitoring it.
+The agent can close a silent login it opened for a task once all related work finishes, including background jobs, watches and verification. If you only asked to connect, requested that the connection stay open or already had it open, the agent leaves it open until you ask to disconnect.
+
+**Session lifetime.** Each `ssh_session` and `ssh_menu_session` login has a 24-hour limit from the moment its local tmux server starts. The limit includes time spent signing in and also applies to managed logins opened by `remote_bash`. Commands, background work and terminal views do not reset the timer. An independent local process closes the login and its private tmux server when Pi dies or the limit expires, even if Pi is unresponsive. Direct SSH multiplexing and `/ssh-login` use their own lifetimes.
+
+The `disconnect` action keeps the login open while a background job or watch uses it, even between checks. The 24-hour limit still applies. You can also disconnect manually in Work Navigator. A running remote tmux job continues, but Pi needs a new login to resume monitoring it.
+
+When a managed connection closes, Pi first asks its private OpenSSH master to exit. If that request fails or takes longer than one second, the independent guard sends `SIGKILL` only if the PID, process start time, user, SSH executable, target and private control socket still match the login. If the guard cannot establish ownership, it skips the signal. Closing the private terminal alone may then leave a detached master running.
 
 For interactive input, explicitly request the `terminal` action with the session ID and confirm. Return with **F12** or **Ctrl+B**, then **D**.
 
@@ -95,6 +101,14 @@ Managed SSH follows the Main sandbox admission rules for SSH. With Main confinem
 With `pi-better-background-tasks`, pass `{"ssh":{"session_id":"<connection-id>"},"command":"pwd"}` to `bg_task_spawn`. The remote job runs in its own tmux session. `bg_task_watch` uses the same selector for short checks. Both start in a fresh channel's default directory unless you supply `remote.workdir`. Leave out all other SSH connection fields.
 
 Closing the login leaves a started job on the remote host. To resume observation after a disconnect or Pi reload, open the same target and [rebind the original task](../pi-better-background-tasks/README.md#run-work-over-an-existing-login) using the new connection ID.
+
+## Test SSH login cleanup
+
+Run `npm run test:ssh-master` from the repository root after `npm ci`. Use a regular macOS or Linux account with OpenSSH (`ssh`, `ssh-keygen` and `/usr/sbin/sshd`), tmux, `ps` and `lsof`. The suite starts its own SSH server on `127.0.0.1` with temporary keys. It needs no remote account, secrets or `PI_LIVE_SSH_HOST`.
+
+The tests verify graceful shutdown on a responsive master, then suspend a detached master to check cleanup on owner death and an accelerated deadline. They check the original TCP connection, master process, control socket and private tmux session before fixture cleanup. A changed process start time or a replacement control socket must leave the original connection intact.
+
+For pull requests that change SSH, its shared test fixtures or CI inputs, the required `ci` check includes this suite on Ubuntu and macOS. Missing tools fail the check. You can also run the CI workflow manually.
 
 ## SSH Hosts
 

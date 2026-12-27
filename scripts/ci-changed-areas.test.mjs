@@ -27,6 +27,20 @@ test("an ordinary package edit selects only the workspace lane", () => {
   assert.deepEqual(selected(["packages/pi-better-read-aloud/src/index.ts"]), ["workspace"]);
 });
 
+test("real OpenSSH checks follow the login implementation, test and loopback fixtures", () => {
+  for (const path of [
+    "packages/pi-better-ssh/src/login-server.ts",
+    "packages/pi-better-ssh/src/master-guard.mjs",
+    "packages/pi-better-ssh/test/real-master.mjs",
+    "packages/pi-better-harness/extensions/ssh/index.ts",
+    "packages/ssh-core/index.ts",
+    "scripts/sync-shared-ssh-core.mjs",
+    "packages/pi-better-server/test/support/installed-embedded-ssh.mjs",
+    "packages/pi-better-server/test/support/installed-embedded-tui.mjs",
+  ]) assert.equal(selectAreas([path]).ssh, true, path);
+  assert.equal(selectAreas(["packages/pi-better-ssh/README.md", "packages/pi-better-server/src/cli.ts"]).ssh, false);
+});
+
 test("the standalone UI runtime, skill and packaged fixture select Pi compatibility", () => {
   for (const path of ["src/index.ts", "src/interaction.ts", "skills/ui-gen/SKILL.md", "prompts/ui-gen.md",
     "test/fixtures/domain/SKILL.md", "test/installed.py"]) {

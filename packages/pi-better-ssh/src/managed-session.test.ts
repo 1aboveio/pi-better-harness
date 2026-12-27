@@ -1,4 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer, type Socket } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
@@ -6,12 +8,49 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { expect, it, vi } from "vitest";
 import { startManagedTerminal } from "./managed-terminal.js";
+import { startLoginServer } from "./login-server.js";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const hasTmux = process.platform !== "win32" && spawnSync("tmux", ["-V"]).status === 0;
 const systemTmux = hasTmux ? execFileSync("which", ["tmux"], { encoding: "utf8" }).trim() : "";
 const fixtureKey = "synthetic-menu-password";
 const fixtureMfa = "synthetic-menu-mfa";
+
+function isRunning(pid: number) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+it.skipIf(!hasTmux)("expires even when the master accepts the exit request but never replies", async () => {
+  const root = mkdtempSync("/tmp/pi-ssh-stall-");
+  const control = join(root, "control");
+  const base = ["-S", join(root, "socket"), "-f", "/dev/null"];
+  let client: Socket | undefined;
+  const server = createServer(socket => {
+    client = socket;
+    socket.on("error", () => {});
+    socket.resume();
+  });
+  try {
+    server.listen(control);
+    await once(server, "listening");
+    const guard = await startLoginServer(base, ["-s", "login", "/bin/sh"], root, () => {},
+      { control, host: "fixture.invalid" }, 1);
+    expect(spawnSync("tmux", [...base, "has-session"]).status).toBe(0);
+    await guard.exited;
+    expect(client).toBeDefined();
+    await expect.poll(() => client?.destroyed).toBe(true);
+    expect(spawnSync("tmux", [...base, "has-session"]).status).toBe(1);
+  } finally {
+    client?.destroy();
+    server.close();
+    spawnSync("tmux", [...base, "kill-server"], { stdio: "ignore" });
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 8000);
 
 it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any prompt or control socket (%s)", async reason => {
   const root = mkdtempSync("/tmp/pi-ssh-cancel-");
@@ -21,7 +60,7 @@ it.skipIf(!hasTmux).each(["cancel", "timeout"])("ends a silent login before any 
     writeFileSync(join(root, "ssh"), "#!/bin/sh\nexec tmux wait-for pending-login\n", { mode: 0o700 });
     const terminal = await startManagedTerminal("pending.invalid", root, () => {});
     try {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
       const controller = new AbortController();
       const pending = terminal.needsLoginInput(controller.signal);
       if (reason === "cancel") {
@@ -245,6 +284,7 @@ exec "${systemTmux}" "$@"
 if [ "$1" = -F ]; then
   if [ "$5" = -O ] && [ "$6" = exit ]; then
     [ -f "$4" ] || exit 1
+    rm "$4" || exit 1
     echo "$8" >> "$PI_FIXTURE_ROOT/closed-masters"
     exit 0
   fi
@@ -279,6 +319,10 @@ case " $* " in
 esac
 if [ "$target" = gateway.example ]; then
   exec "${realSsh}" -F /dev/null -o ProxyCommand=gateway "$@"
+fi
+if [ "$target" = menu.example ]; then
+  export FIXTURE_ACCOUNT='menu-user'
+  exec /bin/bash --noprofile --rcfile "$PI_FIXTURE_ROOT/bashrc" -i
 fi
 if [ "$target" = '${mfaHost}' ] || [ "$target" = prod+blue ]; then
   case " $* " in
@@ -344,8 +388,10 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 100 2
     const fixtureExtension = join(root, "fixture.ts");
     writeFileSync(fixtureExtension, `import { readFileSync, writeFileSync } from 'node:fs';
 import sshExtension from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/index.ts"))};
+import { startManagedTerminal } from ${JSON.stringify(join(repo, "packages/pi-better-ssh/src/managed-terminal.ts"))};
 import { createDirectBackgroundFrontend } from ${JSON.stringify(join(repo, "packages/pi-better-background-tasks/src/direct-frontend.ts"))};
 export default function(pi) {
+  writeFileSync(${JSON.stringify(join(root, "pi-pid"))}, String(process.pid));
   const tools = {};
   let policy;
   let savedChannel;
@@ -364,6 +410,12 @@ export default function(pi) {
   pi.registerCommand('fixture-ssh', { description: 'Run a managed SSH fixture', handler: async (args, ctx) => {
     try {
       const params = JSON.parse(args);
+      if (params.action === 'short-login') {
+        const terminal = await startManagedTerminal('ops@prod:blue', ctx.cwd, () => {}, undefined, 3);
+        if (await terminal.needsLoginInput()) throw new Error('Expected silent login');
+        writeFileSync(${JSON.stringify(resultPath)}, 'short login ready');
+        return;
+      }
       const rows = () => globalThis[Symbol.for('pi-better-harness.navigator.state')].mainListRows;
       if (params.action === 'show-main') {
         pi.events.emit("pi-better-background-tasks:register-session-provider", { ctx, provider: {
@@ -626,6 +678,8 @@ export default function(pi) {
     rmSync(manual);
     await start("buildbot$@jump-target.example");
     const jumpId = JSON.parse(await expectResult(/SSH connected to buildbot/)).details.session_id;
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: jumpId })}`);
+    await expectResult(/connection remains open/);
     const [socket] = sshSockets();
     expect(execFileSync(systemTmux, ["-S", socket!, "show-options", "-gv", "status-interval"],
       { env, encoding: "utf8" }).trim()).toBe("0");
@@ -754,6 +808,8 @@ export default function(pi) {
     } });
     expect(readFileSync(mfaCommands, "utf8")).toBe("first\n");
 
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id, user_requested: false })}`);
+    await expectResult(/connection remains open/);
     runByHost("second");
     const second = JSON.parse(await expectResult(/"exitCode":0|"error":/));
     expect(second).toMatchObject({ details: {
@@ -763,10 +819,85 @@ export default function(pi) {
     expect(readFileSync(mfaLogins, "utf8")).toBe("login\nlogin\n");
     expect(existsSync(join(root, "empty-answer"))).toBe(false);
 
-    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id })}`);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id, user_requested: true })}`);
     await expectResult(/SSH connection closed/);
     expect(readFileSync(join(root, "closed-masters"), "utf8").split("\n").filter(host => host === mfaHost)).toHaveLength(1);
     await expect.poll(() => sshSockets().length).toBe(0);
+
+    line('/fixture-ssh {"toolName":"ssh_menu_session","action":"open","host":"menu.example"}');
+    await see(/Open SSH login/);
+    key("Enter");
+    await see(/Pi SSH .*F12/);
+    await see(/target-fixture>/);
+    detach("F12");
+    await see(/Verify selected server/);
+    key("Enter");
+    await see(/Confirm diagnostic target/);
+    key("Enter");
+    const menu = JSON.parse(await expectResult(/menu-user/));
+    const menuId = menu.content[0].text.match(/Session (\S+)/)[1];
+    const menuAction = (action: string, extra = {}) => line(`/fixture-ssh ${JSON.stringify({
+      toolName: "ssh_menu_session", action, session_id: menuId, ...extra,
+    })}`);
+    menuAction("close");
+    await expectResult(/connection remains open/);
+    for (const action of ["disk", "identity"]) {
+      menuAction(action);
+      await see(/Run diagnostic/);
+      key("Escape");
+      await expectResult(/Diagnostic cancelled/);
+    }
+    menuAction("disk");
+    await see(/Run diagnostic/);
+    key("Enter");
+    await expectResult(/fixture 100 20 80/);
+    menuAction("close", { user_requested: true });
+    await expectResult(/Connection closed/);
+    menuAction("identity");
+    await expectResult(/Session missing/);
+
+    // Accelerate only the login deadline. Pi cannot run timers or
+    // process a disconnect while stopped. The private server must end SSH itself.
+    const piPid = Number(readFileSync(join(root, "pi-pid"), "utf8"));
+    expect(piPid).toBeGreaterThan(1);
+    expect(piPid).toBe(Number(terminal("display-message", "-p", "-t", "pi", "#{pane_pid}")));
+    const openKeyLogin = async (short = false) => {
+      rmSync(serial, { force: true });
+      line(short ? '/fixture-ssh {"action":"short-login"}' : '/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
+      await expectResult(short ? /short login ready/ : /SSH connected to ops@prod:blue/);
+      await expect.poll(() => existsSync(serial) && Number(readFileSync(serial, "utf8")) > 1).toBe(true);
+      const pid = Number(readFileSync(serial, "utf8"));
+      expect(isRunning(pid)).toBe(true);
+      // The fixture master stays available after its terminal exits until
+      // ssh -O exit targets that login's control path.
+      const control = join(sshSockets()[0]!, "..", "control");
+      expect(existsSync(control)).toBe(true);
+      return { pid, control };
+    };
+    const expiring = await openKeyLogin(true);
+    process.kill(piPid, "SIGSTOP");
+    try {
+      await expect.poll(() => isRunning(expiring.pid) || existsSync(expiring.control), { timeout: 6000 }).toBe(false);
+      expect(isRunning(piPid)).toBe(true);
+    } finally { process.kill(piPid, "SIGCONT"); }
+    await expect.poll(() => sshSockets().length).toBe(0);
+
+
+    // Kill the actual fixture Pi with a managed login and a bastion terminal
+    // still attached. No session_shutdown handler can run.
+    const managed = await openKeyLogin();
+    rmSync(serial);
+    line('/fixture-ssh {"toolName":"ssh_menu_session","action":"open","host":"menu.example"}');
+    await see(/Open SSH login/);
+    key("Enter");
+    await see(/Pi SSH .*F12/);
+    await see(/target-fixture>/);
+    const menuPid = Number(readFileSync(serial, "utf8"));
+    expect(isRunning(menuPid)).toBe(true);
+    expect(isRunning(managed.pid)).toBe(true);
+    process.kill(piPid, "SIGKILL");
+    await expect.poll(() => [managed.pid, menuPid].filter(isRunning), { timeout: 5000 }).toEqual([]);
+    await expect.poll(() => existsSync(managed.control)).toBe(false);
   } finally {
     for (const socket of sshSockets()) spawnSync("tmux", ["-S", socket, "kill-server"], { env, stdio: "ignore", timeout: 3000 });
     spawnSync("tmux", ["-L", "fixture", "kill-server"], { env, stdio: "ignore", timeout: 3000 });

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isIPv6 } from "node:net";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { keepInteractiveLogin, requireUserRequestedClose, userRequestedClose } from "./login-policy.js";
 import { SshLoginTimeout, startManagedTerminal, type ManagedTerminal, type SshIdentity } from "./managed-terminal.js";
 import type { RunManagedCommand } from "./remote-bash.js";
 import type { CommandResult, ResolvedSshIdentity } from "./shared-ssh-core/index.js";
@@ -31,7 +32,7 @@ const MENU_LIMIT = "Shared menus are unsupported. Use a target SSH alias with Pr
 const Parameters = Type.Object({
   action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("terminal"), Type.Literal("disconnect")]),
   host: Type.Optional(Type.String({ description: "Requested target alias or user@host. Required for open only." })),
-
+  user_requested: userRequestedClose,
   session_id: Type.Optional(Type.String({ description: "ID returned by ssh_session open. Required for actions on an existing connection." })),
 }, { additionalProperties: false });
 
@@ -40,6 +41,7 @@ type Connection = {
   connectionKey: string;
   started: number;
   host: string;
+  interactiveLogin: boolean;
   identity?: SshIdentity;
   diagnosticTargetConfirmed?: boolean;
   state: "waiting for login" | "connected" | "disconnecting" | "closed";
@@ -435,7 +437,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         if (matches.length > 1) throw new Error("Multiple SSH connections match this target. Choose a session_id.");
         return matches[0]?.id;
       },
-      async open(context: ExtensionContext, host: string, signal?: AbortSignal, ssh?: ResolvedSshIdentity) {
+      async open(context: ExtensionContext, host: string, signal?: AbortSignal, promptedSsh?: ResolvedSshIdentity) {
         if (!validTarget(host)) {
           throw new Error("Use an SSH Host alias or user@host for the target.");
         }
@@ -444,7 +446,9 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         if (disposed) throw new Error("SSH login cancelled.");
         checkPermission();
         const connection: Connection = {
-          id: randomUUID(), connectionKey: connectionKey(host, ssh), started: Date.now(), host, state: "waiting for login", busy: true, handingOff: false,
+          id: randomUUID(), connectionKey: connectionKey(host, promptedSsh), started: Date.now(), host, state: "waiting for login", busy: true, handingOff: false,
+          // remote_bash only opens a managed login after detecting an input prompt.
+          interactiveLogin: promptedSsh !== undefined,
           backgroundChannels: 0, backgroundTasks: new Set(), backgroundLifetime: new AbortController(),
         };
         connections.set(connection.id, connection);
@@ -455,12 +459,13 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
               void disconnect(connection).catch(error => {
                 if (!disposed) context.ui.notify(error.message, "error");
               });
-            }, ssh);
+            }, promptedSsh);
             if (disposed || connection.state !== "waiting for login" || signal?.aborted) {
               await connection.terminal.close();
               throw new Error("SSH login cancelled.");
             }
             if (await connection.terminal.needsLoginInput(signal)) {
+              connection.interactiveLogin = true;
               await attach(connection, context, "login", signal);
             }
             signal?.throwIfAborted();
@@ -489,7 +494,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           });
         });
       },
-      async perform(context: ExtensionContext, id: string, action: "disk" | "identity" | "terminal" | "disconnect", signal?: AbortSignal) {
+      async perform(context: ExtensionContext, id: string, action: "disk" | "identity" | "terminal" | "disconnect", signal?: AbortSignal, userRequested?: boolean) {
         const connection = connections.get(id);
         if (!connection || disposed) throw new Error("No managed SSH connection with that ID belongs to this Pi session.");
         if (action === "terminal") {
@@ -501,6 +506,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
             if (connection.backgroundTasks.size) {
               throw new Error("Background jobs or watches still need this SSH connection. Keep it open until they finish. To disconnect manually, press x twice in Work Navigator.");
             }
+            if (connection.interactiveLogin && connection.state === "connected") requireUserRequestedClose(userRequested);
             return disconnect(connection);
           });
           return "SSH connection closed.";
@@ -565,12 +571,13 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
   pi.registerTool({
     name: "ssh_session",
     label: "Managed SSH",
-    description: "Open a persistent SSH connection to a target alias or user@host. OpenSSH handles ProxyJump and private authentication. Opening runs no diagnostics. Request identity or disk only when needed. The user can view the terminal read-only in Work Navigator. The terminal action requests interactive access. Shared menus are unsupported. Requires local tmux.",
+    description: "Open a persistent SSH connection to a target alias or user@host. Connections expire after 24 hours even during active use. OpenSSH handles ProxyJump and private authentication. Opening runs no diagnostics. Request identity or disk only when needed. The user can view the terminal read-only in Work Navigator. The terminal action requests interactive access. Shared menus are unsupported. Requires local tmux.",
     promptSnippet: "Keep an SSH connection open for ongoing work or interactive login",
     promptGuidelines: [
       "Prefer ssh_session for ongoing work on one host, even without a password. Use it for interactive authentication (password or MFA) or when asked to keep a connection open. Never request credentials in chat.",
       "Reuse a matching ssh_session or open one and keep it open while related work continues across commands and turns, including waits, background jobs, watches and verification. Pass its session_id to remote_bash for each requested command.",
-      "Use ssh_session disconnect without asking when the user requests it or when all related work is complete and you opened the connection for that task. Leave pre-existing sessions and connections the user asked to keep open until the user requests disconnection.",
+      "Keep interactive SSH logins (password, passphrase, MFA or other login prompts) open across tasks, including those opened by remote_bash. Use ssh_session disconnect with user_requested:true only when the user explicitly asks to disconnect.",
+      "After all related work finishes, ssh_session disconnect may clean up a silent login you opened for that task. Leave pre-existing sessions and connections the user asked to keep open until the user asks to disconnect.",
       "If the user only asks to connect, stop after connecting and leave ssh_session open. Request identity or disk only when asked. Use terminal only for the user's own interactive input.",
     ],
     parameters: Parameters,
@@ -584,14 +591,14 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
           if (!params.host || params.session_id !== undefined) throw new Error("Opening SSH requires a host and no session ID.");
           const connection = await ownerFor(ctx).open(ctx, params.host, signal);
           const connected = `SSH connected to ${connection.host}. Session ID ${connection.id}.\nFor requested commands, use remote_bash with {"session_id":"${connection.id}","command":"..."}.`;
-          return reply(connected, connection.id);
+          return reply(`${connected}\n${connection.interactiveLogin ? keepInteractiveLogin : "SSH login completed without input."}`, connection.id);
         }
         const owner = owners.get(scope);
         const id = params.session_id;
         if (!id || params.host !== undefined) throw new Error("Use only the session ID to act on an existing SSH connection.");
         if (!(["identity", "disk", "terminal", "disconnect"] as const).includes(params.action)) throw new Error("Unsupported managed SSH action.");
         if (!owner) throw new Error("No managed SSH connection with that ID belongs to this Pi session.");
-        return reply(await owner.perform(ctx, id, params.action, signal), id);
+        return reply(await owner.perform(ctx, id, params.action, signal, params.user_requested), id);
       });
     },
   });
