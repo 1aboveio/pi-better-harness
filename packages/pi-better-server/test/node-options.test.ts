@@ -42,6 +42,40 @@ test("managed Node launch preserves unrelated options and their quoting", () => 
   assert.equal(managedNodeLaunch({ NODE_OPTIONS: '-r "./installer hook.cjs" --no-warnings', PI_SERVER_INSTALLER_PRELOAD: "./installer hook.cjs" }).env.NODE_OPTIONS, "--no-warnings");
 });
 
+test("managed Node launch drops npm credentials and retains non-secret runtime settings", () => {
+  const credentials = {
+    NPM_TOKEN: "fixture-only",
+    Node_Auth_Token: "fixture-only",
+    Npm_Auth_Token: "fixture-only",
+    NPM_CONFIG__AUTH: "fixture-only",
+    NPM_CONFIG_KEY: "fixture-only",
+    "npm_config_//mirror.example.invalid:8443/npm/:_authToken": "fixture-only",
+    "NPM_CONFIG_//mirror.example.invalid/npm/:_AUTH": "fixture-only",
+    "NPM_CONFIG_//mirror.example.invalid/npm/:USERNAME": "fixture-only",
+    "npm_config_//mirror.example.invalid/npm/:_password": "fixture-only",
+    ProXy: "http://fixture-user:fixture-pass@proxy.example.invalid:8080",
+    http_proxy: "http://fixture-user@proxy.example.invalid:8080",
+    HTTPS_PROXY: "http://:fixture-pass@proxy.example.invalid:8080",
+    ALL_PROXY: "socks5://fixture-user:fixture-pass@proxy.example.invalid:1080",
+    "NPM_CONFIG_HTTPS-PROXY": "http://fixture-user:fixture-pass@proxy.example.invalid:8080",
+    npm_config_https_proxy: "fixture-user:fixture-pass@proxy.example.invalid:8080",
+    npm_config_registry: "https://fixture-user:fixture-pass@mirror.example.invalid/npm/",
+  };
+  const retained = {
+    PATH: "/fixture/bin",
+    HOME: "/fixture/home",
+    OPENAI_API_KEY: "fixture-only",
+    npm_config_proxy: "http://proxy.example.invalid:8080/route@name",
+    NO_PROXY: "localhost,.example.invalid",
+    npm_config_noproxy: "localhost",
+    npm_config_cafile: "/fixture/ca.pem",
+    "npm_config_@scope:registry": "https://mirror.example.invalid/npm/",
+  };
+  const inherited = { ...credentials, ...retained };
+  assert.deepEqual(managedNodeLaunch(inherited).env, retained);
+  assert.deepEqual(inherited, { ...credentials, ...retained });
+});
+
 test("managed Node launch respects Windows environment key matching", { skip: process.platform !== "win32" }, () => {
   const result = managedNodeLaunch({ Node_Options: "--import=./installer.mjs --no-warnings", Pi_Server_Installer_Preload: "./installer.mjs" });
   assert.deepEqual(result.env, { Node_Options: "--no-warnings" });

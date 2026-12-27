@@ -41,7 +41,8 @@ function fixture(t: any) {
     return rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   const pkg = join(home, "source");
-  mkdirSync(join(pkg, "src"), { recursive: true });
+  mkdirSync(join(pkg, "src/startup"), { recursive: true });
+  copyFileSync(join(ownPackageDir, "src/startup/npm-network.mjs"), join(pkg, "src/startup/npm-network.mjs"));
   cpSync(join(ownPackageDir, "scripts/private-runtime"), join(pkg, "scripts/private-runtime"), { recursive: true });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "installer-fixture", version: "1.0.0", type: "module" }));
   writeFileSync(join(pkg, "src/cli.ts"), "throw new Error('staging must not start the CLI');");
@@ -453,6 +454,16 @@ test("local staging verifies the cached release without a shell or download", as
 
 function localNodeArchiveFixture(t: TestContext, npmScript?: string) {
   const setup = fixture(t);
+  // The cold installer reads npm settings. Never involve the developer's own
+  // credentials or proxy in a fixture that substitutes the npm executable.
+  const original = process.env;
+  t.after(() => { process.env = original; });
+  process.env = { ...original, HOME: setup.home, USERPROFILE: setup.home };
+  for (const key of Object.keys(process.env)) {
+    if (/^(npm_config_|(?:https?_proxy|no_proxy|proxy)$)/i.test(key)) delete process.env[key];
+  }
+  process.env.npm_config_globalconfig = join(setup.home, "global.npmrc");
+  process.env.npm_config_userconfig = join(setup.home, ".npmrc");
   const { platform } = setup.artifact.build;
   const distribution = nodeDistribution(platform);
   // POSIX can use a small wrapper. Windows needs the pinned node.exe in a zip.
@@ -474,6 +485,25 @@ function localNodeArchiveFixture(t: TestContext, npmScript?: string) {
   const cache = join(setup.root, `${distribution.directory}-${archiveSha256}${extension}`);
   return { ...setup, pins, distribution, bytes, cache, options: { artifact: setup.artifact, installRoot: setup.root } };
 }
+
+test("local installer releases the lock if its caller disconnects before supplying the npm plan", async t => {
+  const setup = fixture(t);
+  const work = setup.work("disconnected");
+  const child = spawn(join(work, setup.nodePath), [join(work, "installer.ts"), work, setup.root,
+    setup.artifact.sha256, "local", setup.artifact.build.contentId, "--caller-cleans"], {
+    cwd: work, env: { HOME: setup.home, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot }, timeout: 10_000,
+  });
+  let stderr = "";
+  child.stderr.on("data", chunk => {
+    stderr += chunk;
+    if (stderr.includes("prepare-local-npm")) child.stdin.end();
+  });
+  assert.deepEqual(await once(child, "close"), [1, null], stderr);
+  assert.match(stderr, /prepare-local-npm/);
+  assert.equal(existsSync(setup.trace), false);
+  assert.deepEqual(readdirSync(join(setup.root, "locks")), []);
+  assert.deepEqual(readdirSync(join(setup.root, "releases")), []);
+});
 
 for (const stop of ["caller exit", "cooperative cancellation"] as const) {
 test(`a failed local installer removes its private stage after ${stop}`, { skip: process.platform === "win32", timeout: 20_000 }, async t => {
@@ -616,7 +646,7 @@ for (const [source, expected] of [
     const globalConfig = join(setup.home, "global.npmrc");
     process.env = { HOME: setup.home, PATH: env.PATH, npm_config_globalconfig: globalConfig,
       ...(process.platform === "win32" ? { SystemRoot: env.SystemRoot, USERPROFILE: setup.home, TEMP: setup.home, TMP: setup.home } : {}),
-      npm_config_proxy: "http://proxy.invalid", EXTERNAL_SECRET: "fixture" };
+      EXTERNAL_SECRET: "fixture" };
     if (source !== "default") writeFileSync(globalConfig, "registry=https://global.example.org/npm/\n");
     if (source === "relative global config") process.env.npm_config_globalconfig = "global.npmrc";
     if (source === "expanded global config") {
