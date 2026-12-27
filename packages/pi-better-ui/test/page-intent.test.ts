@@ -5,6 +5,7 @@ import { Worker } from "node:worker_threads";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import extension from "../src/index.ts";
 import { registerUiGen } from "../src/command.ts";
+import { BIND_RESULT_DATA, type DataRegistration } from "../src/result-data.ts";
 
 const table = { title: "Public sample", publicTable: { columns: ["Unit"], rows: [[1]] } };
 const page = { ...table, intent: "result-page" };
@@ -139,6 +140,39 @@ test("strict provider null placeholders are omissions while concrete mixed paylo
   const mixed = { ...strictProvider, ref: "business-ref" };
   run.call("replacement", mixed);
   assert.match(await run.execute("replacement", mixed), /only title, intent, and a public table/);
+  await run.unsuccessfulSettlement();
+});
+
+test("generated data references require the originating live grant and current user turn", async () => {
+  const run = fixture();
+  let authorized = true;
+  let dataRef: string | undefined;
+  const result = {
+    workspace: run.ctx.cwd, session: run.ctx.sessionManager.getSessionId(), body: "",
+    available: () => authorized,
+    binding: { descriptor: { action: "sample" as const, scope: "read scope" }, async read() {} },
+  };
+  const register = (ctx = run.ctx) => run.events.emit(BIND_RESULT_DATA, {
+    ctx, result, accept(ref) { dataRef = ref; },
+  } satisfies DataRegistration);
+  const generated = { ...page, jsx: "export default () => <p>Total</p>" };
+  register();
+  assert.equal(dataRef, undefined);
+  run.submit("Open this analysis as an interactive result");
+  register(run.other);
+  assert.equal(dataRef, undefined);
+  register();
+  assert.ok(dataRef);
+  const old = { ...generated, dataRef };
+  run.submit("Show a different result");
+  run.call("expired-ref", old);
+  assert.match(await run.execute("expired-ref", old), /data reference cannot be used/);
+  register();
+  assert.notEqual(dataRef, old.dataRef);
+  const revoked = { ...generated, dataRef };
+  run.call("revoked-ref", revoked);
+  authorized = false;
+  assert.match(await run.execute("revoked-ref", revoked), /data reference cannot be used/);
   await run.unsuccessfulSettlement();
 });
 
