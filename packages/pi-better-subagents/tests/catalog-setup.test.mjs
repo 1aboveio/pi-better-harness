@@ -7,7 +7,7 @@ import { executeAgentsCommand } from "../agent-commands.ts";
 import { suggestCatalogSetup } from "../catalog-setup.ts";
 import { loadCatalog } from "../catalog-store.ts";
 import { writeCatalogPreferences, initializeCatalogPreferences } from "../catalog-preferences.ts";
-import { resolveSelection } from "../catalog-resolver.ts";
+import { resolveSelection, resolveUserProxyRole } from "../catalog-resolver.ts";
 import { assessCatalog } from "../model-resolution.ts";
 
 function fixture(t) {
@@ -78,7 +78,7 @@ test("one non-blocking invitation per profile, never for headless or fully avail
     assert.equal(existsSync(path), false);
 });
 
-test("tier setup keeps each role effort, adjusts unsupported levels and makes all roles launchable", async t => {
+test("tier setup adjusts unsupported effort and configures worker and User Proxy models", async t => {
     const { host, path, location, picks, run } = fixture(t);
     picks.push("Frontier", "local/reason", "Balanced", "local/reason", "Efficient", "local/fast", "Writing", "local/fast", "Save");
     let preview;
@@ -89,12 +89,15 @@ test("tier setup keeps each role effort, adjusts unsupported levels and makes al
     assert.match(preview, /Reviewer  local\/reason@medium/);
     assert.match(preview, /Writer  local\/fast@off/);
     const { defaults } = JSON.parse(readFileSync(path, "utf8"));
-    assert.equal(Object.keys(defaults).length, 8);
     assert.deepEqual(defaults["role.reviewer"], { model: "local/reason" });
     assert.deepEqual(defaults["role.explorer"], { model: "local/fast", effort: "off" });
     const catalog = loadCatalog(location);
     assert.equal(resolveSelection(catalog, { roleId: "role.supervisor" }).effective.model.value, "local/reason");
-    assert.ok(assessCatalog(catalog, { registry: host.modelRegistry }).every(entry => entry.launchable && entry.availability === "preferred"));
+    const choices = assessCatalog(catalog, { registry: host.modelRegistry });
+    assert.ok(choices.filter(entry => entry.id !== "role.user-proxy").every(entry => entry.launchable && entry.availability === "preferred"));
+    const proxy = resolveUserProxyRole(catalog);
+    assert.equal(proxy.model.value, "local/fast");
+    assert.equal(proxy.effort.value, "off");
     assert.equal((await run()).wrote, false);
 });
 

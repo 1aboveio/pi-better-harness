@@ -4,6 +4,7 @@ const levels = ["request", "context", "session"];
 const overrides = {
   instruction: ["model-template", "harness", "agents-md", "system-addendum", "role", "skill-selection", "skill-content"],
   supervisor: ["profile", "classifier", "role", "triggers", "budgets", "follow-up"],
+  "user-proxy": ["preferences"],
 };
 // Pi effort levels, including off. Availability for the pinned model belongs to the executor.
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -60,7 +61,7 @@ function effort(value) {
 export function pinSpec(spec) {
   fields(spec, ["target", "level", "dataset", "rubric", "controls", "change", "samples", "budget"], "experiment specification");
   const { target, level, controls, change, samples, budget } = spec;
-  requireExperiment(Object.hasOwn(overrides, target), "Expected the Instruction or Supervisor target");
+  requireExperiment(Object.hasOwn(overrides, target), "Expected the Instruction or Supervisor target, or the User Proxy replay target");
   requireExperiment(levels.includes(level), "Expected the Request, Context or Session level");
   fields(controls, ["piVersion", "model", "effort", "settings", "resources", "tools"], "experiment controls");
   requireExperiment(text(controls.piVersion), "Expected a pinned native Pi version");
@@ -88,6 +89,9 @@ export function pinSpec(spec) {
   requireExperiment(level !== "request" || (budget.modelCallsPerArm === 1 && budget.toolCallsPerArm === 0),
     "Request experiments allow one model call and zero tool calls per arm");
   requireExperiment(mode !== "none" || budget.toolCallsPerArm === 0, "Tool calls require an executable tool scope");
+  requireExperiment(target !== "user-proxy" || (level === "context" && change.kind === "preferences" && samples === 1 &&
+    mode === "none" && names.length === 0 && budget.modelCallsPerArm === 1),
+    "User Proxy replay requires a single Context sample, a preferences comparison, one model call per arm and no tools");
   return spec;
 }
 

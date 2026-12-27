@@ -18,6 +18,7 @@ export interface AgentSessionSettings {
     reset(id: string): void;
     clear(): void;
 }
+export declare function readAgentSessionSettings(ctx: AgentSessionContext, onlyId?: string): AgentSessionOverrides;
 /** The host must restore from the current context before constructing catalog hosts. */
 export declare function createAgentSessionSettings(pi: {
     appendEntry(customType: string, data: unknown): void;

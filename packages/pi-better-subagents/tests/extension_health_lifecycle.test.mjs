@@ -69,7 +69,6 @@ const { openStore } = await import("../shared-operation-coordinator/index.ts");
 openStore({ path: join(process.env.PI_CODING_AGENT_DIR, "operation-coordinator.sqlite") }).close();
 const { startWorkRuntimeFixture } = await import("./work-runtime-fixture.mjs");
 const stopWorkRuntime = await startWorkRuntimeFixture({ ...process.env, PI_TEST_SUPERVISOR_WORK_LOG: "1" });
-after(stopWorkRuntime);
 
 const { managedDomainPort } = await import("./managed-domain-port.mjs");
 const { sdkRecipient } = await import("./sdk-recipient-fixture.mjs");
@@ -174,7 +173,7 @@ async function makeHarness(options = {}) {
     return { pi, tools, handlers, sent, notes, ctx, shutdown, get recipient() { return recipient; } };
 }
 
-async function spawnRun({ tools, ctx, runTeardownOwner }, overrides = {}) {
+async function spawnRun({ tools, ctx, runTeardownOwner }, { removeAfterRuntime, ...overrides } = {}) {
     const res = await tools.get("subagent_spawn").execute(
         "tc", { prompt: "lifecycle test task", clean: true, sandbox: false, cwd: tmpdir(), ...overrides },
         undefined, undefined, ctx,
@@ -182,8 +181,9 @@ async function spawnRun({ tools, ctx, runTeardownOwner }, overrides = {}) {
     const out = res.content[0].text;
     const id = out.match(/id=(\S+)/)[1];
     const pid = Number(out.match(/\(pid (\d+)\)/)[1]);
-    registerFixtureRun({ id, pid }, ownedExits, liveRuns, runTeardownOwner);
-    return { id, pid, out };
+    const run = { id, pid, out, removeAfterRuntime };
+    registerFixtureRun(run, ownedExits, liveRuns, runTeardownOwner);
+    return run;
 }
 
 /** Lose the original worker only while its manager is absent, so recovery
@@ -222,31 +222,36 @@ async function waitFor(fn, { timeoutMs = 5000, intervalMs = 20 } = {}) {
  * reaping is required for isolation — the file-level after() is only a
  * backstop for failures.
  */
-async function reapRun({ id, pid }) {
+async function reapRun({ id, pid, removeAfterRuntime }, { runtimeStopped = false } = {}) {
     const owned = ownedExits.get(id);
     if (!owned && !readMeta(id)) return;
     assert.ok(owned?.completion && owned.pid === pid, "removal requires this fixture's exact child exit acknowledgement");
-    const batcher = getCallbackBatcher(owned.pi);
-    batcher.cancel();
-    if (realProcessProbe.pidExists(pid)) {
-        assert.ok(owned.start && processStartToken(pid) === owned.start && realProcessProbe.groupId(pid) === pid,
-            "never signal an unverified or recycled child owner");
-        killProcessTree(pid, "SIGKILL");
+    if (!owned.locallySettled) {
+        const batcher = getCallbackBatcher(owned.pi);
+        batcher.cancel();
+        if (realProcessProbe.pidExists(pid)) {
+            assert.ok(owned.start && processStartToken(pid) === owned.start && realProcessProbe.groupId(pid) === pid,
+                "never signal an unverified or recycled child owner");
+            killProcessTree(pid, "SIGKILL");
+        }
+        let timeout;
+        try {
+            const quiescence = (async () => {
+                await owned.completion;
+                batcher.cancel();
+                await batcher.settled();
+                batcher.cancel();
+                assert.equal(realProcessProbe.groupAlive(pid), false, "child process group must be quiescent before removal");
+            })();
+            await Promise.race([quiescence, new Promise((_, reject) => {
+                timeout = setTimeout(() => reject(new Error(`Owned finalizer did not settle for ${id}`)), 2000);
+            })]);
+        } finally { clearTimeout(timeout); }
+        if (removeAfterRuntime) owned.locallySettled = true;
     }
-    let timeout;
-    try {
-        const quiescence = (async () => {
-            await owned.completion;
-            batcher.cancel();
-            await batcher.settled();
-            batcher.cancel();
-            assert.equal(realProcessProbe.groupAlive(pid), false, "child process group must be quiescent before removal");
-        })();
-        await Promise.race([quiescence, new Promise((_, reject) => {
-            timeout = setTimeout(() => reject(new Error(`Owned finalizer did not settle for ${id}`)), 2000);
-        })]);
-    } finally { clearTimeout(timeout); }
-    rmSync(runDir(id), { recursive: true, force: true, maxRetries: 3, retryDelay: 20 });
+    // Failure folding and receipt writes can outlive local worker settlement.
+    if (removeAfterRuntime && !runtimeStopped) return;
+    rmSync(runDir(id), { recursive: true, force: !removeAfterRuntime, maxRetries: 3, retryDelay: 20 });
     retireFixtureRun({ id, pid }, owned, ownedExits, liveRuns);
 }
 
@@ -268,15 +273,24 @@ async function withFakeClock(fn) {
 }
 
 afterEach(async () => {
-    await Promise.all(recipients.splice(0).map(recipient => recipient.close()));
-    for (const run of liveRuns.splice(0)) await reapRun(run);
+    await Promise.all(recipients.map(recipient => recipient.close()));
+    recipients.length = 0;
+    const runs = liveRuns.splice(0);
+    liveRuns.push(...runs.filter(run => run.removeAfterRuntime));
+    for (const run of runs) {
+        if (!run.removeAfterRuntime || !ownedExits.get(run.id)?.locallySettled) await reapRun(run);
+    }
     for (const id of dirOnly.splice(0)) rmSync(runDir(id), { recursive: true, force: true });
 });
 
 after(async () => {
-    await Promise.all(recipients.map(recipient => recipient.close()));
+    const shutdown = await Promise.allSettled(recipients.map(recipient => recipient.close()));
+    const [runtime] = await Promise.allSettled([stopWorkRuntime()]);
+    const failures = [...shutdown, runtime].flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, "Lifecycle fixture writers failed to shut down");
     process.env.PATH = originalPath;
-    for (const run of liveRuns) await reapRun(run);
+    for (const run of [...liveRuns]) await reapRun(run, { runtimeStopped: true });
     for (const id of dirOnly) rmSync(runDir(id), { recursive: true, force: true });
     rmSync(binDir, { recursive: true, force: true });
 });
@@ -534,10 +548,11 @@ describe("#325 failed launches", () => {
 describe("navigator rows keep incident summaries out of the work rail", () => {
 
     it("keeps model/tool/tokens columns for both history-only and actionable failures", async () => {
-        const h = await makeHarness();
+        const h = await makeHarness({ sessionId: "navigator-failure-columns" });
         try {
             await h.handlers.get("session_start")({}, h.ctx);
-            const { id, pid } = await spawnRun(h, { model: "openai/gpt-test" });
+            const run = await spawnRun(h, { model: "openai/gpt-test", removeAfterRuntime: true });
+            const { id } = run;
             const log = join(runDir(id), "output.log");
             const fail = (callId) => [
                 { type: "tool_execution_start", toolCallId: callId, toolName: "bash", args: { command: "npm test" } },
@@ -563,7 +578,8 @@ describe("navigator rows keep incident summaries out of the work rail", () => {
             assert.ok(!failedDetail.metadata.some((item) => item.label === "failure"));
             assert.doesNotMatch(failedDetail.subtitle ?? "", /Action required/);
             assert.doesNotMatch(failedDetail.transcriptDiagnostic ?? "", /Action required|unclassified|history/);
-            await reapRun({ id, pid });
+            await reapRun(run);
+            assert.ok(existsSync(runDir(id)), "keep the run directory until the recipient and runtime writers exit");
         } finally { await h.shutdown(); }
     });
 });

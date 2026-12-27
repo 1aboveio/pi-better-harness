@@ -480,7 +480,7 @@ describe("catalog discovery and inheritance", () => {
                 assert.equal(entry.definition.defaults.effort, approved.effort);
                 assert.equal(entry.definition.defaults.tier, approved.tier);
                 const resolved = resolveSelection(snapshot, { roleId: approved.id });
-                assert.equal(resolved.launchable, true);
+                assert.equal(resolved.launchable, approved.id !== "role.user-proxy");
                 assert.equal(resolved.effective.model.value, approved.model);
                 assert.equal(resolved.effective.model.explicit, false);
                 assert.equal(resolved.effective.effort.value, approved.effort);
@@ -488,7 +488,7 @@ describe("catalog discovery and inheritance", () => {
                 const inspection = inspectCatalog(snapshot, approved.id);
                 assert.equal(inspection.found, true);
                 assert.equal(inspection.winningSource.scope, "bundled");
-                assert.equal(inspection.launchable, true);
+                assert.equal(inspection.launchable, approved.id !== "role.user-proxy");
             }
             assert.deepEqual(
                 listCatalog(snapshot).map((entry) => entry.id),

@@ -796,9 +796,10 @@ describe("harness timing: stuck wake", () => {
 
     it("does not count time inside a running tool call, and re-arms after new progress", async () => {
         await withFakeClock(async () => {
-            const h = await makeHarness();
+            // Failure observations can outlive the worker. Keep their recipient scoped to this test.
+            const h = await makeHarness({ sessionId: "timing-tool-progress" });
             try {
-                const run = await spawnRun(h, { deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.002 });
+                const run = await spawnRun(h, { deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.002, removeAfterRuntime: true });
                 appendEvents(run.id, [
                     { type: "message_end", message: { role: "assistant", timestamp: Date.now(), content: [] } },
                     { type: "tool_execution_start", toolCallId: "long-test", toolName: "bash", args: { command: "npm test" } },
@@ -834,6 +835,7 @@ describe("harness timing: stuck wake", () => {
                 await waitFor(() => wakes(h, "stuck").length === 2);
                 assert.equal(wakes(h, "stuck").length, 2, "a new stuck spell after progress wakes again");
                 await reap(run);
+                assert.ok(existsSync(runDir(run.id)), "keep the run until the failure recipient and daemon have exited");
             } finally { await h.shutdown(); }
         });
     });

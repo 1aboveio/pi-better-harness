@@ -37,6 +37,7 @@
       "extensions/tool-call-guard/index.ts",
       "extensions/recap/index.ts",
       "extensions/supervisor/activate.ts",
+      "extensions/user-proxy/index.ts",
       "extensions/settings/index.ts",
       "extensions/runtime-doctor/index.ts",
       "extensions/harness-instructions/index.ts"
@@ -65,6 +66,7 @@
     "docs/runtime-doctor.md",
     "docs/case-discovery.md",
     "docs/supervisor-replay.md",
+    "docs/user-proxy-replay.md",
     "CHANGELOG.md",
     "bin/*.mjs",
     "lib/*.mjs",
@@ -89,7 +91,7 @@
     "prepack": "node ../../scripts/sync-runtime-client.mjs pi-better-harness && npm run build:web && node ../../scripts/generate-harness-changelog.mjs && node ../../scripts/sync-shared-log-utils.mjs && node lib/compile-extensions.mjs --pack",
     "build:web": "node lib/build-session-chat.mjs",
     "pretest": "npm run build:doctor -w pi-better-server",
-    "typecheck": "tsc --noEmit --allowImportingTsExtensions --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck --types node extensions/minimal-output/index.ts extensions/minimal-output/hook.ts extensions/settings/index.ts extensions/execution-policy.ts extensions/worktree-context.ts extensions/project-context/index.ts extensions/tool-call-guard/index.ts extensions/tool-call-guard/waits.ts extensions/recap/index.ts extensions/supervisor/index.ts extensions/supervisor/replay.ts extensions/task-context/index.ts extensions/runtime-generation/index.ts extensions/runtime-generation/activate.ts",
+    "typecheck": "tsc --noEmit --allowImportingTsExtensions --module NodeNext --moduleResolution NodeNext --target ES2022 --strict --skipLibCheck --types node extensions/minimal-output/index.ts extensions/minimal-output/hook.ts extensions/settings/index.ts extensions/execution-policy.ts extensions/worktree-context.ts extensions/project-context/index.ts extensions/tool-call-guard/index.ts extensions/tool-call-guard/waits.ts extensions/recap/index.ts extensions/supervisor/index.ts extensions/supervisor/replay.ts extensions/user-proxy/index.ts extensions/user-proxy/replay.ts extensions/task-context/index.ts extensions/runtime-generation/index.ts extensions/runtime-generation/activate.ts",
     "test": "node --import tsx --import ../../scripts/isolate-registry.mjs --test test/*.test.mjs test/*.test.ts test/task-context/*.test.ts"
   },
   "dependencies": {

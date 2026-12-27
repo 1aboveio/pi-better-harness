@@ -342,7 +342,7 @@ jobs:
           node-version: 24.14.1
 
       - name: Windows installer registry, cancellation and same-build retry
-        run: node --import tsx --test --test-name-pattern="a cleanup error during cancellation|npm registry and keeps npm isolated|rejects registry credentials" packages/pi-better-server/test/startup-install.test.ts
+        run: node --import tsx --test --test-name-pattern="a cleanup error during cancellation|npm registry and keeps npm isolated|rejects registry credentials|release publication handles" packages/pi-better-server/test/startup-install.test.ts
 
   windows-installed:
     name: windows-installed (${{ matrix.name }})
@@ -782,6 +782,15 @@ jobs:
           test -x "$chrome"
           "$chrome" --version
           python3 packages/pi-better-harness/test/interactive-selection.browser.py --evidence "$RUNNER_TEMP/local-conversation" --browser-executable "$chrome"
+
+      - name: Review a pending User Proxy proposal in Conversation
+        if: matrix.lane == 'browser'
+        env:
+          PI_CONSOLE_BROWSER_ACCEPTANCE: '1'
+          AGENT_BROWSER_EXECUTABLE_PATH: /usr/bin/google-chrome
+        run: |
+          export PATH="$RUNNER_TEMP/supervisor-browser/node_modules/.bin:$PATH"
+          node --import tsx --import ./scripts/isolate-registry.mjs --test --test-name-pattern='^browser (opens a live Shadow review while the question is still pending|shows a native reserved decision with its question and recommendation)$' packages/pi-better-harness/test/local-session-console.test.mjs
 
       - name: Upload local Conversation browser evidence
         if: ${{ always() && matrix.lane == 'browser' }}

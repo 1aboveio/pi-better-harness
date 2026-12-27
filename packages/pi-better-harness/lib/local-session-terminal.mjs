@@ -29,6 +29,7 @@ const TOOL_OUTPUT_PARTS = 64;
 // Alongside the 60,000-character transcript and bounded metadata, this leaves
 // room under the 1 MiB WebSocket limit even at six JSON bytes per code unit.
 const TOOL_DETAIL_CHARS = 40000;
+const USER_PROXY_ENTRY = "harness-user-proxy";
 
 function toolInput(args, limit) {
   let text = "";
@@ -81,6 +82,72 @@ function toolOutput(content, limit) {
   return { text, clipped: count > TOOL_OUTPUT_PARTS };
 }
 
+function userProxyReview(id, data, limit) {
+  if (data?.source !== "User Proxy" || !["shadow", "auto"].includes(data.mode) || typeof data.receipt !== "string") return;
+  const fields = [];
+  let size = 0, clipped = data.receipt.length > 80;
+  function add(label, value) {
+    if (typeof value !== "string" || !value) return;
+    const text = value.slice(0, Math.max(0, Math.min(4096, limit - size - label.length)));
+    if (text) {
+      fields.push([label, text]);
+      size += label.length + text.length;
+    }
+    clipped ||= text.length < value.length;
+  }
+  function each(values, visit) {
+    if (!Array.isArray(values)) return;
+    clipped ||= values.length > 16;
+    values.slice(0, 16).forEach(visit);
+  }
+  function inline(value) {
+    if (typeof value !== "string") return "";
+    clipped ||= value.length > 1024;
+    return value.slice(0, 1024);
+  }
+  add("Scope", data.scope);
+  add("Model", data.model);
+  add("Thinking", data.thinking);
+  add("Role revision", data.roleRevision);
+  add("Settings revision", data.settingsRevision);
+  add("Authority", data.authority);
+  add("Tool call", data.toolCallId);
+  if (typeof data.at === "number" && Math.abs(data.at) <= 8.64e15) add("Recorded at", new Date(data.at).toISOString());
+  add("Disposition", data.decision?.disposition);
+  add("Rationale", data.decision?.rationale);
+  add("Fallback reason", data.reason);
+  each(data.questions, (question, index) => {
+    if (typeof question?.question !== "string") return;
+    const lines = [inline(question.header), inline(question.question)];
+    each(question.options, (option, optionIndex) => {
+      if (typeof option?.label !== "string") return;
+      const badge = question.recommendedIndex === optionIndex ? " (recommended)" : "";
+      lines.push(`${optionIndex + 1}. ${inline(option.label)}${badge}`, inline(option.description));
+    });
+    add(`Question ${index + 1}${question.multiSelect ? " (multiple selections)" : ""}`, lines.filter(Boolean).join("\n"));
+  });
+  each(data.decision?.answers, answer => {
+    if (!Number.isSafeInteger(answer?.questionIndex) || answer.questionIndex < 0) return;
+    const choices = [];
+    each(answer.optionIndexes, index => {
+      if (!Number.isSafeInteger(index) || index < 0) return;
+      const label = inline(data.questions?.[answer.questionIndex]?.options?.[index]?.label);
+      choices.push(label ? `${index + 1}. ${label}` : `Option ${index + 1}`);
+    });
+    add(`Answer to question ${answer.questionIndex + 1}`, [...choices, inline(answer.text)].filter(Boolean).join("\n"));
+  });
+  each(data.decision?.evidence, evidence => add("Evidence", evidence));
+  return { row: { id, role: "user-proxy", mode: data.mode, receipt: data.receipt.slice(0, 80), fields, clipped }, size };
+}
+
+function isUserProxyResult(result) {
+  const marker = result?.details?.userProxy;
+  if (marker?.source === "User Proxy" || marker === true) return true;
+  const parts = result?.content;
+  const text = typeof parts === "string" ? parts : parts?.[0]?.type === "text" ? parts[0].text : "";
+  return typeof text === "string" && text.startsWith("User Proxy (");
+}
+
 function conversationEntries(manager, pending, turnStart) {
   const entries = [], results = new Map();
   let remaining = 60000;
@@ -88,13 +155,21 @@ function conversationEntries(manager, pending, turnStart) {
   let clipped = false;
   let entry = manager.getLeafEntry();
   for (let scanned = 0; entry && scanned < 320 && entries.length < 80 && remaining > 0; scanned++) {
-    const { id, parentId, message: m } = entry;
+    const { id, parentId, message: m, type, customType, data } = entry;
     entry = parentId && manager.getEntry(parentId);
     if (id === turnStart || m?.role === "user") pending = false;
+    if (type === "custom" && customType === USER_PROXY_ENTRY) {
+      const review = userProxyReview(`${boundedEntryId(id)}:proxy`, data, detailRemaining);
+      if (review) {
+        entries.push(review.row);
+        detailRemaining -= review.size;
+      }
+      continue;
+    }
     if (m?.role === "toolResult") results.set(m.toolCallId, m);
     if (m?.role !== "user" && m?.role !== "assistant") continue;
     const parts = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content || [];
-    const entryId = id.length <= 64 ? id : `#${createHash("sha256").update(id).digest("hex")}`;
+    const entryId = boundedEntryId(id);
     if (m.role === "assistant" && m.stopReason === "error") {
       const message = m.errorMessage || "Pi could not complete this reply.";
       const text = message.slice(0, Math.min(remaining, 4000));
@@ -115,6 +190,7 @@ function conversationEntries(manager, pending, turnStart) {
         results.delete(part.id);
         const status = result ? (result.isError ? "Failed" : "Done") : pending ? "Pending" : "No result";
         const tool = { id: key, role: "tool", name: part.name.slice(0, 120), status };
+        if (part.name === "ask_user_question" && isUserProxyResult(result)) tool.source = "User Proxy";
         if (part.arguments !== undefined) {
           const input = toolInput(part.arguments, Math.min(detailRemaining, TOOL_INPUT_CHARS));
           if (input.text) tool.input = input.text;
@@ -134,6 +210,8 @@ function conversationEntries(manager, pending, turnStart) {
   }
   return { entries: entries.reverse(), limited: Boolean(entry) || clipped };
 }
+
+const boundedEntryId = id => id.length <= 64 ? id : `#${createHash("sha256").update(id).digest("hex")}`;
 
 export function registerLocalSessions(pi, agentDir) {
   let current, selectionHandle;
@@ -271,6 +349,9 @@ export function registerLocalSessions(pi, agentDir) {
     for (const file of readdirSync(dir)) sync(file);
     current = {
       refreshConversation,
+      proxyRecorded(sessionId) {
+        if (sessionId && sessionId === manager.getSessionId?.()) refreshConversation();
+      },
       setSelectionHandle: selection.setHandle,
       rename(name) {
         sessionName = name || "";
@@ -316,6 +397,7 @@ export function registerLocalSessions(pi, agentDir) {
   pi.on("turn_end", () => current?.update());
   pi.on("session_tree", () => current?.update());
   pi.on("session_shutdown", () => { current?.close(); current = undefined; });
+  pi.events?.on("harness-user-proxy:recorded", notice => current?.proxyRecorded(notice?.sessionId));
 }
 
 function localSelectionOwner() {

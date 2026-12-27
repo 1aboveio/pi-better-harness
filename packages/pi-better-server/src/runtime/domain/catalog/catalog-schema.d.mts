@@ -34,11 +34,8 @@ export declare const PARSER_LIMITS: {
     readonly maxDescriptionLength: 2000;
     readonly maxStringLength: number;
 };
-/**
- * Approved bundled-role defaults from DEV-23. Short model names in the product
- * table are OpenAI model ids; stored values use the provider/model form the
- * runtime already uses. Tiers are catalog policy, not benchmark rankings.
- */
+export declare const USER_PROXY_ROLE_ID = "role.user-proxy";
+/** Bundled model setup defaults. Tiers are catalog policy, not benchmark rankings. */
 export declare const APPROVED_ROLE_DEFAULTS: readonly [{
     readonly id: "role.researcher";
     readonly name: "Researcher";
@@ -81,6 +78,12 @@ export declare const APPROVED_ROLE_DEFAULTS: readonly [{
     readonly model: "openai/gpt-6.3-astra";
     readonly effort: "high";
     readonly tier: "frontier";
+}, {
+    readonly id: "role.user-proxy";
+    readonly name: "User Proxy";
+    readonly model: "openai/gpt-6-luna";
+    readonly effort: "low";
+    readonly tier: "efficient";
 }, {
     readonly id: "role.writer";
     readonly name: "Writer";

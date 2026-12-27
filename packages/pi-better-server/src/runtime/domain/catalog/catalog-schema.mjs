@@ -60,11 +60,8 @@ export const PARSER_LIMITS = {
     maxDescriptionLength: 2_000,
     maxStringLength: 64 * 1024,
 };
-/**
- * Approved bundled-role defaults from DEV-23. Short model names in the product
- * table are OpenAI model ids; stored values use the provider/model form the
- * runtime already uses. Tiers are catalog policy, not benchmark rankings.
- */
+export const USER_PROXY_ROLE_ID = "role.user-proxy";
+/** Bundled model setup defaults. Tiers are catalog policy, not benchmark rankings. */
 export const APPROVED_ROLE_DEFAULTS = [
     { id: "role.researcher", name: "Researcher", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
     { id: "role.explorer", name: "Explorer", model: "openai/gpt-6-luna", effort: "medium", tier: "efficient" },
@@ -73,6 +70,7 @@ export const APPROVED_ROLE_DEFAULTS = [
     { id: "role.reviewer", name: "Reviewer", model: "openai/gpt-6.3-astra", effort: "medium", tier: "frontier" },
     { id: "role.architect", name: "Architect", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
     { id: "role.supervisor", name: "Supervisor", model: "openai/gpt-6.3-astra", effort: "high", tier: "frontier" },
+    { id: USER_PROXY_ROLE_ID, name: "User Proxy", model: "openai/gpt-6-luna", effort: "low", tier: "efficient" },
     { id: "role.writer", name: "Writer", model: "openai/gpt-6.1-terra", effort: "medium", tier: undefined },
 ];
 export const DiagnosticCodes = {

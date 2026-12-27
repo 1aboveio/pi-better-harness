@@ -277,6 +277,7 @@ The navigation stays in place while the selection scrolls. Esc returns from a pa
 | Remote | Connect to a host, pull a session or move it to a host |
 | Audio | Read a reply or selected text aloud and stop playback |
 | Runtime | Global execution default, Subagents override and Background Tasks override |
+| Auto Mode | Delegate ordinary task decisions for the session, workspace or all sessions in this Pi agent directory |
 
 The menu shows actions from loaded extensions. Remote appears when remote sessions are enabled.
 Audio appears when `pi-better-read-aloud` is installed. For scripts and direct access, both settings
@@ -591,6 +592,18 @@ The hub is TUI-only and is included by the installer. To load the settings exten
 ```sh
 pi -e ./packages/pi-better-harness/extensions/settings/index.ts
 ```
+
+### Auto Mode
+
+Auto Mode starts **Off**. In `/harness-settings` choose **Auto Mode → Current session**. **Shadow** records a proposal while you answer normally. **Auto** lets User Proxy answer ordinary implementation questions within your existing instructions. Your own answer wins until the questionnaire accepts a response. Press Ctrl+Alt+U during inference to turn delegation off for this session. You can always use the original dialog.
+
+The session selection overrides **This workspace**, which overrides **All sessions** in the same Pi agent directory. Choose **Inherit** to clear a narrower override. Use **User Proxy preferences** for explicit decision preferences. Edit `role.user-proxy` in the Agent Catalog for model, effort and instructions. This role cannot launch as a worker.
+
+Install `@juicesharp/rpiv-ask-user-question@2.16.0` separately in your Pi user profile. Auto Mode listens to the existing `ask_user_question` dialog in native Pi TUI sessions with Embedded, Managed or Direct work providers. It needs neither Goal nor Supervisor. RPC dialogs, missing provider provenance, a paused Goal, a changed branch or settings, an unavailable model and invalid or late answers leave the decision with you.
+
+Each eligible question makes one tool-free model request with the current task, options, scoped evidence and preferences. The role interprets ordinary engineering questions in that context. It can accept an explicit recommendation, choose another option, suggest a direction, request a specific check or leave the question open for you. Say “Ask me before choosing” to reserve a decision. Harness verifies owner and question identity and keeps detected credential material out of the role request and proxy review. When Pi records task completion, a new user instruction and the new task, Harness uses that boundary to scope prior evidence.
+
+Proxy answers are advice within your existing instructions. Sandbox permissions and operation-specific approvals still require their usual authorization, and only the user can resume a paused Goal. Review the source, rationale and receipt in the terminal transcript or local Web Conversation view. [Offline replay guide](docs/user-proxy-replay.md)
 
 ### Agent Supervisor
 

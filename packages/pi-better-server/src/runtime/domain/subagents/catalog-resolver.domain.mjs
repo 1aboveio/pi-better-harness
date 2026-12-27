@@ -1,5 +1,5 @@
 // Generated fixed launch domain from packages/pi-better-subagents/catalog-resolver.ts. Do not edit directly.
-import { DiagnosticCodes, hasBlockingDiagnostic, shortRoleName, } from "./catalog-schema.domain.mjs";
+import { DiagnosticCodes, hasBlockingDiagnostic, shortRoleName, USER_PROXY_ROLE_ID, } from "./catalog-schema.domain.mjs";
 import { sessionPreferences } from "./agent-session-settings.domain.mjs";
 const CAPABILITIES = {
     grantedByCatalog: false,
@@ -123,10 +123,15 @@ function resolveCached(snapshot, id, compute) {
 function resolveRole(snapshot, roleId) {
     return resolveCached(snapshot, roleId, () => resolveRoleUncached(snapshot, roleId));
 }
+export function resolveUserProxyRole(snapshot) {
+    const result = resolveRoleUncached(snapshot, USER_PROXY_ROLE_ID, true);
+    if (result.launchable)
+        return result.effective;
+}
 function resolveAgent(snapshot, agentId) {
     return resolveCached(snapshot, agentId, () => resolveAgentUncached(snapshot, agentId));
 }
-function resolveRoleUncached(snapshot, roleId) {
+function resolveRoleUncached(snapshot, roleId, decisionCall = false) {
     const entry = findEntry(snapshot, roleId);
     if (!entry || entry.kind !== "role") {
         return {
@@ -140,10 +145,14 @@ function resolveRoleUncached(snapshot, roleId) {
     }
     const definition = entry.definition;
     const preferences = sessionPreferences(definition, snapshot.sessionSettings, snapshot.savedSettings);
-    const launchable = entry.schemaLaunchable;
-    const diagnostics = launchable
-        ? [...entry.diagnostics]
-        : [...entry.diagnostics, blockedDiagnostic(DiagnosticCodes.notLaunchable, `Role ${roleId} is listed but not launchable. Resolve the diagnostics on ${entry.path} before launching it.`, roleId, entry.path, entry.scope)];
+    const diagnostics = [...entry.diagnostics];
+    if (!entry.schemaLaunchable) {
+        diagnostics.push(blockedDiagnostic(DiagnosticCodes.notLaunchable, `Role ${roleId} is listed but not launchable. Resolve the diagnostics on ${entry.path} before launching it.`, roleId, entry.path, entry.scope));
+    }
+    if (roleId === USER_PROXY_ROLE_ID && !decisionCall) {
+        diagnostics.push(userProxyLaunchDiagnostic(entry));
+    }
+    const launchable = !hasBlockingDiagnostic(diagnostics);
     return {
         status: launchable ? "resolved" : "blocked",
         launchable,
@@ -198,6 +207,8 @@ function resolveAgentUncached(snapshot, agentId) {
         };
     }
     const role = roleEntry.definition;
+    if (role.id === USER_PROXY_ROLE_ID)
+        diagnostics.push(userProxyLaunchDiagnostic(entry));
     if (!roleEntry.schemaLaunchable) {
         diagnostics.push(...roleEntry.diagnostics.filter((item) => item.blocking).map((item) => ({ ...item, id: agentId })));
         diagnostics.push(blockedDiagnostic(DiagnosticCodes.unusableRole, `Role ${role.id} blocks launch (${roleEntry.path}). Agent ${agentId} inherits nothing into a launch until that role is launchable. Inspection still shows the role's current defaults.`, agentId, entry.path, entry.scope));
@@ -295,7 +306,7 @@ function absentField() {
     return { value: null, source: "absent", explicit: false };
 }
 function validRoleNames(snapshot) {
-    return [...snapshot.roles.keys()].map(shortRoleName).sort();
+    return [...snapshot.roles.keys()].filter(id => id !== USER_PROXY_ROLE_ID).map(shortRoleName).sort();
 }
 function validRolesSentence(snapshot) {
     const names = validRoleNames(snapshot);
@@ -340,6 +351,9 @@ function blockedEntry(snapshot, entry, diagnostics) {
             capabilities: CAPABILITIES,
         } : undefined,
     };
+}
+function userProxyLaunchDiagnostic(entry) {
+    return blockedDiagnostic(DiagnosticCodes.notLaunchable, `${USER_PROXY_ROLE_ID} is reserved for Auto Mode decisions and cannot be launched as a subagent.`, entry.id, entry.path, entry.scope);
 }
 function blockedDiagnostic(code, message, id, path, scope) {
     return {
