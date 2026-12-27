@@ -117,6 +117,7 @@ export interface GoalSnapshot {
   status: GoalStatus;
   /** Present only while `status` is "paused". */
   pauseReason?: GoalPauseReason;
+  reviewSummary?: string;
   tokenBudget: number | null;
   usage: GoalUsage;
   createdAt: number;
