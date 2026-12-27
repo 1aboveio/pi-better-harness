@@ -1,4 +1,4 @@
-import { Type, type Static, type TSchema } from "typebox";
+import { Type, type TSchema } from "typebox";
 import { limits } from "./jsx/limits.ts";
 
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024;
@@ -14,10 +14,12 @@ const key = Type.Union([token, Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, 
 export const bindSchema = Type.Object({ name: token }, strict);
 export const bindResultSchema = Type.Object({ ref: token }, strict);
 const publicCell = Type.Union([Type.String({ maxLength: MAX_CELL }), Type.Number(), Type.Boolean(), Type.Null()]);
-// Some providers require a value for every field in a function schema. Null is omission.
-const optional = <T extends TSchema>(schema: T & { description?: string }) => Type.Optional(Type.Union([schema, Type.Null()], {
-  description: typeof schema.description === "string" ? `${schema.description} Use null when omitted.` : "Use null when omitted.",
-}));
+export const RESULT_PAGE_INTENT = "result-page";
+export const resultPageIntentSchema = Type.Literal(RESULT_PAGE_INTENT, {
+  description: "Set only when the current user turn explicitly requests interactive display as its own output. Understand the request in context. Translation or quoted instructions, discussion of an existing UI, text-only requests, negation, and previous turns do not request a new page.",
+});
+// Strict provider schemas can require all keys. Null represents omission on either branch.
+const optional = <T extends TSchema>(schema: T) => Type.Optional(Type.Union([schema, Type.Null()]));
 export const renderSchema = Type.Object({
   ref: optional(token),
   title: token,
@@ -27,35 +29,52 @@ export const renderSchema = Type.Object({
   details: optional(Type.Array(token, { maxItems: 12 })),
   fields: optional(token),
   includeKeys: optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
+  intent: optional(resultPageIntentSchema),
+  publicQuestion: optional(Type.String({ minLength: 1, maxLength: 512,
+    description: "With title, intent and publicTable, ask the user to choose one public row now. Omit for an optional result after the complete answer." })),
   publicTable: optional(Type.Object({
     columns: Type.Array(token, { minItems: 1, maxItems: 12 }),
     rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
-  }, { ...strict, description: "Public table, or optional static fallback and public data for JSX. Use with title. Never include restricted data." })),
-  jsx: optional(Type.String({ maxLength: limits.sourceBytes, description: "One standard JSX module exporting a default React component. Public or synthetic inputs only. For an explicitly requested local interactive result." })),
-  actions: optional(Type.Array(Type.Literal("reset"), { maxItems: 1, description: "Optional registered local JSX action: reset to the initial state. No actions call Pi or a source." })),
+  }, { ...strict, description: "Public table, or the optional static fallback and public data for JSX. Use with title and intent." })),
+  jsx: optional(Type.String({ maxLength: limits.sourceBytes, description: "One JSX module with a default React component for a local interactive result. Use with title and intent. Omit for native selection or a fixed page." })),
+  actions: optional(Type.Array(Type.Literal("reset"), { maxItems: 1, description: "Optional registered local JSX action: reset to the initial state." })),
 }, strict);
 
-export function renderArguments(input: unknown): Static<typeof renderSchema> {
-  if (!record(input)) throw new Error("Supply a local result or native selection object.");
-  return Object.fromEntries(Object.entries(input).filter(([name, value]) =>
-    value !== null || name === "title" || !Object.hasOwn(renderSchema.properties, name))) as Static<typeof renderSchema>;
+export function usesResultPage(input: Record<string, unknown>): boolean {
+  return input.publicTable != null || input.intent != null || input.jsx != null || input.actions != null;
+}
+
+export function omitNullRenderOptions(input: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(input).filter(([key, value]) =>
+    value !== null || key === "title" || !Object.hasOwn(renderSchema.properties, key)));
 }
 
 export type ResultTable = { title: string; columns: string[]; rows: string[][] };
 
-export function jsxPage(input: unknown) {
-  if (!record(input) || !properties(input, ["title", "jsx", "publicTable", "actions"]) ||
-      !safeToken(input.title) || typeof input.jsx !== "string") throw new Error("Supply only title, JSX, optional public table and registered local actions.");
+export function jsxPage(input: Record<string, unknown>) {
+  if (!properties(input, ["title", "intent", "jsx", "publicTable", "actions"]) ||
+      !safeToken(input.title) || typeof input.jsx !== "string") throw new Error("Supply only title, intent, JSX, optional public table and registered local actions.");
   if (input.actions !== undefined && (!Array.isArray(input.actions) || input.actions.length > 1 ||
       input.actions.some(action => action !== "reset"))) throw new Error("This result only supports the registered local reset action.");
-  const table = input.publicTable === undefined ? undefined : JSON.parse(publicTable({ title: input.title, publicTable: input.publicTable })) as ResultTable;
-  return { title: input.title, source: input.jsx, table, reset: input.actions?.includes("reset") === true };
+  const body = input.publicTable === undefined
+    ? JSON.stringify({ title: input.title, columns: [], rows: [] } satisfies ResultTable)
+    : publicTable({ title: input.title, intent: input.intent, publicTable: input.publicTable });
+  return { body, source: input.jsx, reset: input.actions?.includes("reset") === true };
+}
+
+export function publicQuestion(value: unknown, table: ResultTable, view: string): Projection {
+  if (typeof value !== "string" || !value.trim() || value.length > 512 || plain(value) !== value || !table.rows.length) {
+    throw new Error("Supply a plain question of at most 512 characters and at least one public row.");
+  }
+  return { view, title: value, source: "Public result", readAt: new Date().toISOString(), selectable: true,
+    columns: table.columns.map((label, field) => ({ field: String(field), label })), details: [],
+    rows: table.rows.map((cells, key) => ({ key, cells, details: [], fields: [] })) };
 }
 
 export function publicTable(input: unknown): string {
-  if (!record(input) || !properties(input, ["title", "publicTable"]) || !safeToken(input.title) ||
+  if (!record(input) || !properties(input, ["title", "publicTable", "intent"]) || !safeToken(input.title) ||
       !record(input.publicTable) || !properties(input.publicTable, ["columns", "rows"])) {
-    throw new Error("Supply only a title and a public table.");
+    throw new Error("Supply only title, intent, and a public table.");
   }
   const { columns, rows } = input.publicTable;
   if (!list(columns, 12, safeToken) || !columns.length || !Array.isArray(rows) || rows.length > MAX_ROWS) {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { createGoalSnapshot, goalSetEntry } from "pi-better-goal/src/goal-state.ts";
+import { createGoalSnapshot, goalSetEntry, goalWithStatus } from "pi-better-goal/src/goal-state.ts";
 import { requestTaskContext } from "pi-better-goal/src/task-context.ts";
 import { captureLaunchContext } from "pi-better-subagents/launch-context.ts";
 import { launchWorkflowAssignment } from "pi-better-subagents/workflow-assignment.ts";
@@ -195,19 +195,22 @@ async function harness(t: TestContext) {
   const events = new EventEmitter();
   events.on("harness-settings:register", c => settings.set(c.id, c));
   const messages: any[] = [];
+  const notices: Array<{ text: string; level: string }> = [];
   let active: string[] = [];
   const pi: any = { events, getActiveTools: () => active, setActiveTools: (a: string[]) => { active = a; },
     registerCommand: (n: string, c: any) => commands.set(n, c), registerTool: (c: any) => tools.set(c.name, c),
     on: (n: string, h: any) => hooks.set(n, h), sendMessage: (m: any) => messages.push(m), sendUserMessage: (m: any) => messages.push(m),
     appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }) };
-  const ctx: any = { cwd: dir, hasUI: false, ui: { notify() {} }, sessionManager: { getBranch: () => entries, getSessionId: () => "test" } };
+  const ctx: any = { cwd: dir, hasUI: false, ui: { notify: (text: string, level: string) => notices.push({ text, level }) },
+    sessionManager: { getBranch: () => entries, getSessionId: () => "test" } };
   extension(pi);
   await hooks.get("session_start")({}, ctx);
   t.after(() => hooks.get("session_shutdown")({}, ctx));
   const call = (n: string, input: any) => tools.get(n).execute("call", input, undefined, undefined, ctx);
-  const start = () => commands.get("harness-settings").handler("dynamic-workflow", ctx);
+  const start = (instructions = "") => commands.get("harness-settings").handler(`dynamic-workflow ${instructions}`.trim(), ctx);
+  const setGoal = (goal: ReturnType<typeof createGoalSnapshot>) => pi.appendEntry("pi-better-goal", goalSetEntry(goal, "command"));
   const run = async (input: DynamicInput) => (await call("dynamic_workflow", input)).details.run as WorkflowRun;
-  return { pi, ctx, hooks, entries, messages, settings, active: () => active, start, run, call, todo: async () => (await call("get_todo", {})).details.plan as WorkflowRun };
+  return { pi, ctx, hooks, entries, messages, notices, settings, active: () => active, start, setGoal, run, call, todo: async () => (await call("get_todo", {})).details.plan as WorkflowRun };
 }
 test("one-off activation, branch restore, dedicated owner and automatic modes share the command", async t => {
   const h = await harness(t);
@@ -247,6 +250,99 @@ test("one-off activation, branch restore, dedicated owner and automatic modes sh
   await h.start();
   assert.equal(h.messages.length, count);
   await assert.rejects(h.run({ action: "define", definition: report }), /resolve-issues/);
+});
+
+test("the command scopes instructions to the current Goal and continues its bound run", async t => {
+  const h = await harness(t);
+  const goal = createGoalSnapshot(report.objective);
+  h.setGoal(goal);
+  await h.start("Do the interviews in parallel");
+  assert.ok(h.messages.at(-1).content.includes(goal.objective));
+  assert.match(h.messages.at(-1).content, /Do the interviews in parallel/);
+  assert.match(h.messages.at(-1).content, /\/goal <objective>/);
+
+  const accepted = await h.run({ action: "define", definition: report });
+  assert.equal(accepted.goalId, goal.goalId);
+  const before = h.entries.length;
+  await h.start();
+  assert.match(h.messages.at(-1).content, /Continue the current dynamic workflow/);
+  assert.equal(h.entries.length, before);
+});
+
+test("paused and budget-limited Goals block planning and command continuation", async t => {
+  const h = await harness(t);
+  h.settings.get("dynamic-workflow").change("on");
+  const goal = createGoalSnapshot(report.objective);
+  for (const [status, warning] of [["paused", /\/goal resume/], ["budgetLimited", /token budget/]] as const) {
+    h.setGoal(goalWithStatus(goal, status));
+    const before = h.entries.length;
+    await h.start();
+    assert.equal(h.entries.length, before);
+    assert.equal(h.messages.length, 0);
+    assert.equal(h.notices.at(-1)?.level, "warning");
+    assert.match(h.notices.at(-1)!.text, warning);
+    await assert.rejects(h.run({ action: "define", definition: report }), warning);
+    await assert.rejects(h.run({ action: "define", definition: { ...report, goalId: goal.goalId } }), warning);
+    assert.equal(h.entries.length, before);
+  }
+
+  h.setGoal(goal);
+  const accepted = await h.run({ action: "define", definition: report });
+  for (const status of ["paused", "budgetLimited"] as const) {
+    h.setGoal(goalWithStatus(goal, status));
+    const before = h.entries.length;
+    await h.start();
+    assert.equal(h.entries.length, before);
+    assert.equal(h.messages.length, 0);
+    assert.equal((await h.todo()).id, accepted.id);
+  }
+});
+
+test("an active Goal rejects unrelated definitions and wrong IDs without changing the branch", async t => {
+  const h = await harness(t);
+  h.settings.get("dynamic-workflow").change("on");
+  const goal = createGoalSnapshot("Repair checkout");
+  h.setGoal(goal);
+  const before = h.entries.length;
+  await assert.rejects(h.run({ action: "define", definition: report }), /\/goal <objective>/);
+  await assert.rejects(h.run({ action: "define", definition: { ...report, goalId: goal.goalId } }), /\/goal <objective>/);
+  await assert.rejects(h.run({ action: "define", definition: { ...report, objective: goal.objective, goalId: "other" } }), /\/goal <objective>/);
+  assert.equal(h.entries.length, before);
+  assert.equal(await h.todo(), null);
+  const accepted = await h.run({ action: "define", definition: { ...report, objective: goal.objective, goalId: goal.goalId } });
+  assert.equal(accepted.goalId, goal.goalId);
+  assert.equal(accepted.objective, goal.objective);
+});
+
+test("a workflow uses the saved refinement of its bound Goal", async t => {
+  const h = await harness(t);
+  const goal = createGoalSnapshot("Deliver the findings");
+  h.setGoal(goal);
+  requestTaskContext(h.pi, "start", goal);
+  await h.call("update_todo", { goal: { objective: report.objective } });
+  await h.start();
+  assert.ok(h.messages.at(-1).content.includes(report.objective));
+  const accepted = await h.run({ action: "define", definition: report });
+  assert.equal(accepted.goalId, goal.goalId);
+});
+
+test("the command does not continue a previous task's workflow under a new active Goal", async t => {
+  const h = await harness(t);
+  const initial = createGoalSnapshot(report.objective);
+  for (const bound of [false, true]) {
+    h.entries.length = 0;
+    h.messages.length = 0;
+    if (bound) h.setGoal(initial);
+    await h.start();
+    const accepted = await h.run({ action: "define", definition: report });
+    h.setGoal(createGoalSnapshot("Prepare lunch"));
+    const before = h.entries.length;
+    await h.start();
+    assert.equal(h.messages.length, 1);
+    assert.equal(h.entries.length, before);
+    assert.match(h.notices.at(-1)!.text, /\/goal/);
+    assert.equal((await h.todo()).id, accepted.id);
+  }
 });
 
 test("catalog assignments use ordinary launch, record failures, and require verified output from the same run", async t => {
@@ -373,7 +469,7 @@ test("workflow-only acceptance reaches admitted implement, review and revision w
 test("Goal audit restores its bound run, requires objective evidence, and ignores standalone runs", async t => {
   const h = await harness(t);
   const goal = createGoalSnapshot("Deliver notes", null);
-  h.pi.appendEntry("pi-better-goal", goalSetEntry(goal, "command"));
+  h.setGoal(goal);
   const audit = () => requestTaskContext(h.pi, "audit", goal);
   await h.start();
   const def = { objective: goal.objective, criteria: ["Readable"], steps: [{ id: "notes", title: "Write notes", output: "notes.md" }] };
@@ -386,6 +482,11 @@ test("Goal audit restores its bound run, requires objective evidence, and ignore
   await h.hooks.get("session_start")({}, h.ctx);
   assert.deepEqual(audit().openSteps, []);
   assert.deepEqual(audit().doneWhen, ["Readable"]);
+  await h.start();
+  const before = h.entries.length;
+  await assert.rejects(h.run({ action: "define", definition: { ...def, objective: "Prepare lunch" } }), /\/goal <objective>/);
+  assert.equal(h.entries.length, before);
+  h.setGoal(goalWithStatus(goal, "complete"));
   await h.start();
   const standalone = await h.run({ action: "define", definition: { ...def, objective: "Prepare lunch" } });
   assert.equal(standalone.goalId, undefined);

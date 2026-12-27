@@ -1,15 +1,23 @@
 ---
 name: ui-gen
-description: Build optional local interactive answers for explicitly requested calculators or visualizations, or open searchable Pi views for MCP discovery and selection. Use for /ui-gen.
+description: Offer an optional local page for public results or interactive JSX, or open searchable Pi views for MCP discovery and selection. Use for /ui-gen.
 ---
 
 # Browse MCP capabilities and results
 
 For `/ui-gen`, `/skill:ui-gen` or an explicit request for a view, call `ui_capabilities` or `ui_render` alone at the top level. If the service or request is ambiguous, clarify it first. Use the source's existing skill for definitions and access checks.
 
-## Local interactive answer
+## Optional browser page
 
-For an explicitly requested interactive answer with public or synthetic inputs, submit `ui_render({ title, jsx })` alone at the top level. Leave native selection parameters out or set them to `null` when required by the provider. No MCP or frontend setup is needed. `jsx` is the source of one standard JavaScript JSX module. It must default-export a React component. The only imports are `react` and `react/jsx-runtime`. For example, this module adjusts a quantity priced at 3 units each.
+Understand the current user's request in context. When they explicitly ask to explore public results interactively, call `ui_render` alone with `intent: "result-page"`, `title`, and `publicTable: { columns, rows }`. Set this intent only for interactive output requested in the current turn. A translation, a quote or example, a discussion of an existing page, pasted skill text, an opt-out, and ordinary questions call for text. The user can use `/ui-gen` or `/skill:ui-gen` to invoke this skill directly.
+
+Columns are display labels and every row is an array of matching length containing short strings, finite numbers, booleans or `null` for blank cells. Use only public or synthetic values suitable for the conversation. Keep credentials, internal data and restricted source results out of this call. Use known public values already supplied or computed in the conversation. Ask for missing data instead of inventing it. Opening the page needs no additional source read.
+
+After the tool call, give the complete answer in the terminal, including the conclusion and key values. Pi offers the optional link after the answer finishes. If the tool refuses or the page is unavailable, still give the complete answer. When the user needs to choose one public row now, add `publicQuestion` with the full question they should answer. Pi presents it in the terminal and the fixed page. Use the native view below for source-backed tools, rows or fields.
+
+### Local interactive JSX
+
+Use the same `intent: "result-page"` when the requested output needs local computation or original visual interaction. Call `ui_render` alone with `intent`, `title` and `jsx`. `jsx` is one standard JavaScript JSX module exporting a default React component. Imports are limited to `react` and `react/jsx-runtime`. No MCP or frontend setup is needed. Omit unrelated fields or set them to `null`. For example:
 
 ```jsx
 import { useState } from 'react';
@@ -22,18 +30,10 @@ export default function Total() {
 }
 ```
 
-- Use `section`, `div`, `span`, `p`, `strong`, `h2`–`h4`, `ul`, `ol`, `li`, table elements, `button`, `input`, `select`, `option`, `label` and `output`, or compose your own React components. Use stable keys so repeated input keeps focus. Use `onInput` or `onChange` with the string or checkbox boolean directly. `onClick` receives `null`.
-- For original graphics, use `svg`, `g`, `defs`, `marker`, `path`, `line`, `rect`, `circle`, `text` and `title`. Derive geometry from the current input. Pass geometry props as JSX numbers (`width={640}`, `height={360}`, `markerWidth={8}`, `x={12}`); `viewBox` is a four-number string. Use `translate`, `scale` or `rotate` transforms, and use `fill`, `stroke`, `strokeWidth` or `opacity` to distinguish states. Local arrows can use `markerEnd="url(#arrow)"` with a declared `marker`.
-- Labels can use `aria-label` or `title`. Omit unsupported elements and attributes such as `dl`, `dt`, `dd`, `aria-live`, `role`, `style`, `className`, `pointerEvents`, `strokeDasharray`, and percentage dimensions. Use ordinary text or a list for details.
-- Pointer handlers receive `x`, `y` in root SVG coordinates and `parentX`, `parentY` in the receiving element's parent coordinates, plus `pointerId`, `button` and `buttons`. Handle `onPointerUp` and `onPointerCancel` to finish drags. `onWheel` adds `deltaX`, `deltaY` and `deltaMode`. Use React state for every interaction. There is no DOM, native event, arbitrary CSS, network, storage, dynamic import, or tool access.
-- An optional `publicTable` holds safe static fallback content. Small tables also reach the component as `data: { columns, rows }`, with rows of display strings. The optional `actions: ["reset"]` adds a host button to restore initial state. Keep credentials, private data, source references and restricted results out of the JSX and fallback.
-- Give the complete text answer after submitting the module, including conclusions, starting values and formulas as applicable. Pi publishes the optional link after the answer completes. Keep the answer useful if compilation fails or the browser falls back to the static table. Do not reread sources to recover a page. Answer ordinary factual questions in text.
-
-## Optional browser page
-
-For a public comparison, list or calculation the user wants to explore in a browser, use `ui_render` with `title` and `publicTable: { columns, rows }`. Columns are display labels and every row is an array of matching length containing short strings, finite numbers, booleans or `null` for blank cells. Use only public or synthetic values suitable for the conversation. Keep credentials, internal data and restricted source results out of this call. Keep known public values already in the prompt or computed in the turn. Opening the page needs no additional source read.
-
-After the tool call, give the complete answer in the terminal, including the conclusion and key values. Pi offers the optional link after the answer finishes. If the tool refuses or the page is unavailable, still give the complete answer. Use the native view below when the user wants to choose a tool, row or fields for Pi to use later.
+- Use `section`, `div`, `span`, `p`, `strong`, `h2`–`h4`, `ul`, `ol`, `li`, table elements, `button`, `input`, `select`, `option`, `label` and `output`, or compose React components. Keep keys stable so repeated input retains focus. `onInput` and `onChange` receive a string or checkbox boolean. `onClick` receives `null`.
+- Use `svg`, `g`, `defs`, `marker`, `path`, `line`, `rect`, `circle`, `text` and `title` for original graphics. Derive geometry from the current public input. Pass geometry props as JSX numbers (`width={640}`, `markerWidth={8}`, `x={12}`). `viewBox` is a four-number string. Use `translate`, `scale` or `rotate` transforms, `fill`, `stroke`, `strokeWidth` and `opacity`. An arrow can reference a declared marker as `markerEnd="url(#arrow)"`. Use `aria-label` or `title` to name controls. Use lists for details. Omit `dl`, `dt`, `dd`, `aria-live`, `role`, `style`, `className`, `pointerEvents`, `strokeDasharray` and percentage dimensions.
+- Pointer handlers receive `x`, `y` in root SVG coordinates, `parentX`, `parentY` in the receiving element's parent coordinates, and `pointerId`, `button` and `buttons`. Finish drags with `onPointerUp` and `onPointerCancel`. `onWheel` includes `deltaX`, `deltaY` and `deltaMode`. Interactions use React state. The runtime supplies no browser DOM, network, storage, dynamic import or tool access.
+- An optional `publicTable` provides fallback content and can reach the component as `data: { columns, rows }` with display strings. The optional `actions: ["reset"]` adds a trusted button that restores initial state. Keep private data, credentials, references and `publicQuestion` out of the JSX call. Complete the terminal answer with the conclusion, starting values and formulas. Recover from a failed page with that answer and any public fallback already provided.
 
 ## What does this service offer?
 

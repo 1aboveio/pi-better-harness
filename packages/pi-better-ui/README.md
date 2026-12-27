@@ -16,7 +16,19 @@ Show these public sample readings in a filterable browser table: North 12, South
 
 Pi gives the complete text answer and then shows **Open local result**. Click the link in a terminal that supports OSC 8 hyperlinks. You can keep using the terminal with the page open or closed. Filtering uses the table already delivered to that page. The optional page needs only `ui_render` on your Pi tool allowlist and works in standalone Pi or alongside Harness, with no MCP configuration required. Ordinary questions use the usual text flow.
 
+For natural-language requests, the agent interprets the whole current turn and sends structured page intent with the tool call. Asking to translate an example or explain an existing interface keeps the answer in the terminal. Use either slash entry to load the skill directly.
+
 The link is private to whoever has it on this machine. It expires 15 minutes after publication or when its Pi session is cleared. You can keep different results open or copy the same link into another tab. Each tab starts with its own filter and shows a short ID that also appears in Pi. Reloading starts a fresh tab without extending the result's expiry. Pi delivers the link in the terminal UI outside conversation history and keeps the result in memory. The browser receives public values only. Use the native flow for MCP data and selections.
+
+Type in the filter to preview matching rows. Apply the filter or press Enter to select those rows for Pi. **Clear filter** selects the full public table. Pi's **Result target** status follows the most recent committed change. In the original terminal, use `/ui-ask current What stands out?` to ask about the target shown in the status. General questions go through normally.
+
+- `/ui-ask R1.1 What stands out?` uses that tab for one question.
+- `/ui-target R1.1` pins that tab for page-related questions. `/ui-target auto` resumes following browser selections.
+- `/ui-compare R1.1 R2.1 How do they differ?` uses both named tabs.
+
+Use the tab IDs shown in your own session. Pi preserves your draft during browser changes and asks you to confirm the intended scope if it changed while drafting or became unavailable. A page-related question receives the public title, column labels, row counts and up to three short rows per requested tab. Pi attaches that sample to the current request, outside the saved conversation.
+
+**Explain visible rows** asks Pi the displayed question about the tab's current filtered rows. Pi answers in the terminal and beside that table. The action needs an idle Pi session and uses the public selection without tools. Changing the selection, reloading, or cancelling the page reply clears that reply from the page. When Pi presents a pending public row question, **Submit answer** completes the same selection that is available in the terminal. Apply filter changes before using either action.
 
 ### Native browsing and selection
 
@@ -63,6 +75,12 @@ UI_IRIS_CSV=/absolute/path/to/iris.csv python3 packages/pi-better-ui/test/instal
 ```
 
 The default installed suite runs `iris-admission` and `iris-denied` without a CSV. The opt-in `iris` case uses the pinned file and observes Pi's serialized model requests on a loopback test endpoint.
+
+For a fixed browser table, use `irisResult(source, ctx.cwd, sessionId, currentCredential)` from `src/iris-result.ts` in an explicit trusted Pi command. Display the returned summary in Pi and publish the prepared result with `publishControlledResult`. A summary-only account gets the totals. A sample-authorized account can request the displayed virginica scope of three rows and three fields. The request requires confirmation in Pi and goes back to the initiating tab. Live grants and checkout-scoped credentials stay in the source adapter.
+
+`linkedResult(source, sessionId)` from `src/linked-result.ts` prepares a fixed page for a trusted read-only issue adapter. The adapter supplies the registered authority, a live grant with its revision, and bounded paginated queries for issues, statuses, and blocking links. The page reads only after **Refresh data** and confirmation in Pi. Review the frame shape and revocation requirements before connecting another consumer. [Controlled Data binding](PROTOCOL.md#controlled-data-binding)
+
+For the real CSV browser journey, set `UI_IRIS_CSV` to the pinned file and run `packages/pi-better-harness/test/interactive-selection.browser.py` with `--case result-data-iris`, a fresh `--evidence` directory and the local Chromium executable. The default browser suite exercises `result-data-graph` using a scoped local issue fixture.
 
 ## Reproduce with synthetic sources
 

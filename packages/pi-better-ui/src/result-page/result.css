@@ -7,20 +7,33 @@
   --muted: light-dark(#475750, #b8c9c1);
 }
 body { margin: 0; }
-main { max-width: 68rem; margin: 0 auto; padding: 2rem 1rem; }
-h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1.25rem; overflow-wrap: anywhere; }
-label { display: block; font-weight: 600; margin-bottom: .25rem; }
-input { box-sizing: border-box; width: min(100%, 26rem); min-height: 2.5rem; font: inherit; padding: .375rem .625rem; border: 1px solid var(--line); border-radius: .25rem; }
-#status { color: var(--muted); margin: .75rem 0; }
 #interactive-status { color: var(--muted); }
 #interactive { overflow-x: auto; overflow-wrap: anywhere; }
 #interactive input[type="checkbox"] { width: auto; min-height: auto; }
 #interactive svg { max-width: 100%; touch-action: none; }
 #interactive button, #interactive select, #reset { font: inherit; }
 #reset { margin-block: .5rem; }
-#results { overflow-x: auto; border: 1px solid var(--line); border-radius: .25rem; }
+main { max-width: 68rem; margin: 0 auto; padding: 2rem 1rem; }
+h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 1.25rem; overflow-wrap: anywhere; }
+label { display: block; font-weight: 600; margin-bottom: .25rem; }
+input[type="search"] { box-sizing: border-box; width: min(100%, 26rem); min-height: 2.5rem; font: inherit; padding: .375rem .625rem; border: 1px solid var(--line); border-radius: .25rem; }
+#controls button { min-height: 2.5rem; margin-top: .25rem; font: inherit; }
+#status { color: var(--muted); margin: .75rem 0; }
+#results, #data-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: .25rem; }
+#bound-data { margin-top: 1.25rem; overflow-wrap: anywhere; }
+#bound-data h2 { font-size: 1.125rem; }
+#data-scope { white-space: pre-line; }
+#data-version, #data-status { color: var(--muted); }
 table { border-collapse: collapse; width: 100%; }
 th, td { padding: .5rem .75rem; text-align: start; vertical-align: top; min-width: 5rem; max-width: 26rem; overflow-wrap: anywhere; }
 th { background: var(--header); }
 td { border-top: 1px solid var(--line); }
 tr:nth-child(even) td { background: var(--stripe); }
+#actions { margin-top: 1.25rem; overflow-wrap: anywhere; }
+#actions p { margin: .5rem 0; }
+#action-scope, #action-status { color: var(--muted); }
+button, select { font: inherit; max-width: 100%; }
+#actions button, #actions select { padding: .375rem .625rem; }
+th button { padding: .125rem 0; border: 0; background: transparent; color: inherit; text-align: start; cursor: pointer; }
+th[aria-sort] button::after { content: " ↑"; }
+th[aria-sort="descending"] button::after { content: " ↓"; }

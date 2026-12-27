@@ -3,6 +3,9 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
+import { ACTION_TIMEOUT_MS, explanation, parseResultAction, returnText, type RequestAddress, type ResultActionFrame, type ResultQuestion, type ResultRequest } from "./result-action.ts";
+import type { DataBinding, DataReturn } from "./result-data.ts";
+import type { ResultTable } from "./view.ts";
 
 const LOOPBACK = "127.0.0.1";
 export const RESULT_TTL_MS = 15 * 60 * 1000;
@@ -28,9 +31,11 @@ const HEADERS = {
 const assetFiles = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/result.js": ["result.js", "text/javascript; charset=utf-8"],
+  "/actions.js": ["actions.js", "text/javascript; charset=utf-8"],
+  "/data.js": ["data.js", "text/javascript; charset=utf-8"],
   "/result.css": ["result.css", "text/css; charset=utf-8"],
 } as const;
-const RESULT_ROUTE = /^\/result\/([a-f0-9-]{36})\/instances(?:\/([a-f0-9-]{36})(?:\/(events|selection))?)?$/;
+const RESULT_ROUTE = /^\/result\/([a-f0-9-]{36})\/instances(?:\/([a-f0-9-]{36})(?:\/(events|selection|action))?)?$/;
 
 export type ResultTarget = Readonly<{
   resultId: string;
@@ -46,8 +51,6 @@ export type ResultSelection = Readonly<{
   rows: readonly number[] | null;
 }>;
 
-export type ResultJsx = { code: string; reset: boolean } | { failure: "invalid" | "limit" | "unavailable" };
-
 type Tab = {
   credential: Buffer;
   label: string;
@@ -55,16 +58,22 @@ type Tab = {
   selectionVersion: number;
   connectionVersion: number;
   rows: readonly number[] | null;
+  lastRequest: number;
   socket?: WebSocket;
   lease?: { expires: number; timer: NodeJS.Timeout };
 };
+
+export type ResultJsx = { code: string; reset: boolean } | { failure: "invalid" | "limit" | "unavailable" };
 
 type Publication = {
   reference: string;
   label: string;
   body: string;
   jsx?: string;
-  rowCount: number;
+  table: ResultTable;
+  question?: ResultQuestion;
+  binding?: DataBinding;
+  controlled: boolean;
   credential: Buffer;
   available: () => boolean;
   expires: number;
@@ -74,10 +83,24 @@ type Publication = {
 };
 
 type Listener = { stop: AbortController; ready: Promise<string>; server?: ReturnType<typeof createServer> };
+type ActiveRequest = { request: ResultRequest; timer: NodeJS.Timeout; deadline: number; suppressed: boolean };
+type ActiveData = { target: ResultTarget; stop: AbortController };
+type ResultFrame = ResultActionFrame | (RequestAddress & { kind: "data" } & DataReturn) | (ResultTarget & (
+  { kind: "ready"; rows: ResultSelection["rows"]; question?: { id: string; text: string } } | { kind: "selection" }
+));
 type Options = {
   leaseMs?: number;
+  actionTimeoutMs?: number;
+  allocateResultNumber?: () => number;
   onTab?: (label: string, open: boolean) => void;
+  onDisconnect?: (label: string) => void;
+  onReconnect?: (selection: ResultSelection) => void;
   onSelection?: (selection: ResultSelection) => void;
+  canExplain?: () => boolean;
+  canReadData?: () => boolean;
+  onExplain?: (request: ResultRequest) => boolean;
+  approveData?: (label: string, scope: string, signal: AbortSignal) => Promise<boolean>;
+  onData?: (label: string, kind: "iris-sample" | "linked-issues", count: number) => void;
 };
 
 function matches(authorization: string | undefined, expected: Buffer) {
@@ -105,35 +128,41 @@ function rowsValid(rows: unknown, rowCount: number): rows is number[] | null {
 export class ResultServer {
   #publications = new Map<string, Publication>();
   #runtimeAssets = new Map<string, Promise<Buffer | undefined>>();
+  #labels = new Map<string, { resultId: string; instanceId: string }>();
   #listener?: Listener;
   #closed = false;
-  #publishing = 0;
+  #publishing = new Set<() => boolean>();
   #tabCount = 0;
   #nextResult = 0;
+  #active?: ActiveRequest;
+  #data?: ActiveData;
   #events = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: 1024, perMessageDeflate: false,
     handleProtocols: () => EVENT_PROTOCOL });
 
   constructor(private readonly now = () => performance.now(), private readonly options: Options = {}) {}
 
-  async publish(body: string, available: () => boolean, jsx?: ResultJsx): Promise<{ reference: string; label: string }> {
-    if (this.#closed || !available()) throw new Error("Result is unavailable.");
-    const rowCount = JSON.parse(body).rows.length as number;
-    ++this.#publishing;
+  async publish(body: string, available: () => boolean, current = available, question?: ResultQuestion,
+      controlled?: { binding?: DataBinding }, jsx?: ResultJsx): Promise<{ reference: string; label: string }> {
+    const canPublish = () => !this.#closed && current();
+    if (!canPublish()) throw new Error("Result is unavailable.");
+    const table = JSON.parse(body) as ResultTable;
+    this.#publishing.add(canPublish);
     try {
       const host = await (this.#listener ??= this.#start()).ready;
-      if (this.#closed || !available()) throw new Error("Result is unavailable.");
+      if (!canPublish()) throw new Error("Result is unavailable.");
       if (this.#publications.size >= MAX_RESULTS) throw new Error("The local results limit has been reached.");
 
       const id = randomUUID();
       const reference = `http://${host}/#${id}`;
-      const label = `R${++this.#nextResult}`;
+      const label = `R${this.options.allocateResultNumber?.() ?? ++this.#nextResult}`;
       const expires = this.now() + RESULT_TTL_MS;
       const timer = setTimeout(() => this.revoke(id), RESULT_TTL_MS).unref();
       const credential = Buffer.from(`Bearer ${randomBytes(32).toString("base64url")}`);
-      this.#publications.set(id, { reference, label, body, jsx: jsx && JSON.stringify(jsx), rowCount, credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
+      this.#publications.set(id, { reference, label, body, jsx: jsx && JSON.stringify(jsx), table, question, binding: controlled?.binding, controlled: !!controlled,
+        credential, available, expires, timer, tabs: new Map(), nextTab: 0 });
       return { reference, label };
     } finally {
-      --this.#publishing;
+      this.#publishing.delete(canPublish);
       this.#stopWhenIdle();
     }
   }
@@ -152,6 +181,38 @@ export class ResultServer {
     return this.#selection(resultId, instanceId, tab);
   }
 
+  targetForLabel(label: string): ResultSelection | undefined {
+    const identity = this.#labels.get(label);
+    if (!identity) return;
+    const { resultId, instanceId } = identity;
+    const result = this.#publications.get(resultId);
+    const tab = result?.tabs.get(instanceId);
+    if (!result || !tab || !this.#available(resultId, result) || result.tabs.get(instanceId) !== tab ||
+        tab.socket?.readyState !== WebSocket.OPEN) return;
+    return this.#selection(resultId, instanceId, tab);
+  }
+
+  publicSummary(target: ResultTarget) {
+    const selection = this.currentTarget(target);
+    if (!selection) return;
+    const { title, columns, rows } = this.#publications.get(target.resultId)!.table;
+    const positions = selection.rows;
+    const count = positions?.length ?? rows.length;
+    return {
+      tab: selection.label, title, selectedRows: count, totalRows: rows.length, columns,
+      sample: Array.from({ length: Math.min(3, count) }, (_, i) => rows[positions?.[i] ?? i].map(cell => cell.slice(0, 120))),
+    };
+  }
+
+  selectionAuthorized(target: ResultTarget): boolean {
+    const result = this.#publications.get(target.resultId);
+    const tab = result?.tabs.get(target.instanceId);
+    // A later selection cannot retarget a submitted question. Closing the tab or changing the
+    // connection, view or publication authority withdraws its captured context from later calls.
+    return !!result && !!tab && this.#available(target.resultId, result) && result.tabs.get(target.instanceId) === tab &&
+      tab.socket?.readyState === WebSocket.OPEN && tab.viewVersion === target.viewVersion && tab.connectionVersion === target.connectionVersion;
+  }
+
   revoke(resultId: string) {
     const result = this.#publications.get(resultId);
     if (!result) return;
@@ -163,6 +224,9 @@ export class ResultServer {
 
   close() {
     this.#closed = true;
+    if (this.#active) clearTimeout(this.#active.timer);
+    this.#active = undefined;
+    this.#data?.stop.abort();
     for (const id of this.#publications.keys()) this.revoke(id);
     this.#stopListener();
   }
@@ -179,6 +243,8 @@ export class ResultServer {
     const tab = result.tabs.get(instanceId);
     if (!tab) return;
     result.tabs.delete(instanceId);
+    this.#labels.delete(tab.label);
+    this.#cancelData(instanceId);
     --this.#tabCount;
     clearTimeout(tab.lease?.timer);
     const socket = tab.socket;
@@ -205,7 +271,7 @@ export class ResultServer {
   }
 
   #stopWhenIdle() {
-    if (this.#publications.size === 0 && this.#publishing === 0) this.#stopListener();
+    if (this.#publications.size === 0 && this.#publishing.size === 0) this.#stopListener();
   }
 
   #stopListener() {
@@ -226,6 +292,8 @@ export class ResultServer {
       return [route, { type, body }] as const;
     })));
     signal.throwIfAborted();
+    // A newer admitted call can keep a shared startup live after the first call expires.
+    if (!Array.from(this.#publishing).some(current => current())) throw new Error("Result is unavailable.");
     let host: string;
     const server = createServer({ maxHeaderSize: 8192, headersTimeout: 5000, requestTimeout: 5000 }, (request, response) => {
       void this.#serve(request, response, host, assets).catch(() => {
@@ -303,7 +371,7 @@ export class ResultServer {
     if (!match) return reply(response, 404);
     const [, resultId, instanceId, action] = match;
     if (action === "events") return reply(response, 404);
-    const method = action === "selection" || !instanceId ? "POST" : "DELETE";
+    const method = action || !instanceId ? "POST" : "DELETE";
     if (request.method !== method) return reply(response, 405);
     const result = this.#publications.get(resultId);
     const tab = result?.tabs.get(instanceId);
@@ -315,8 +383,9 @@ export class ResultServer {
       return this.#open(response, resultId, result);
     }
     if (!tab || !this.#tabAvailable(result, instanceId, tab)) return reply(response, 404);
-    if (action === "selection") return result.jsx === undefined
-      ? this.#select(request, response, resultId, instanceId, result, tab) : reply(response, 404);
+    if (action && result.jsx !== undefined) return reply(response, 404);
+    if (action === "selection") return this.#select(request, response, resultId, instanceId, result, tab);
+    if (action === "action") return this.#action(request, response, resultId, instanceId, result, tab);
     this.#release(result, instanceId);
     reply(response, 204);
   }
@@ -326,15 +395,18 @@ export class ResultServer {
     const token = randomBytes(32).toString("base64url");
     const tab: Tab = {
       credential: Buffer.from(`Bearer ${token}`), label: `${result.label}.${++result.nextTab}`,
-      viewVersion: 1, selectionVersion: 0, connectionVersion: 0, rows: null,
+      viewVersion: 1, selectionVersion: 0, connectionVersion: 0, rows: null, lastRequest: 0,
     };
     result.tabs.set(id, tab);
+    this.#labels.set(tab.label, { resultId, instanceId: id });
     ++this.#tabCount;
     this.#lease(result, id, tab);
     const instance = JSON.stringify({ ...this.#selection(resultId, id, tab).target, label: tab.label, token });
     const expiresIn = Math.max(0, Math.floor(result.expires - this.now()));
+    const binding = result.binding ? `,"binding":${JSON.stringify(result.binding.descriptor)}` : "";
+    const controlled = result.controlled ? ',"controlled":true' : "";
     const jsx = result.jsx === undefined ? "" : `,"jsx":${result.jsx}`;
-    reply(response, 201, `{"instance":${instance},"expiresIn":${expiresIn},"table":${result.body}${jsx}}`, "application/json; charset=utf-8");
+    reply(response, 201, `{"instance":${instance},"expiresIn":${expiresIn},"table":${result.body}${controlled}${binding}${jsx}}`, "application/json; charset=utf-8");
     this.#tabChanged(tab.label, true);
   }
 
@@ -343,15 +415,26 @@ export class ResultServer {
     tab.lease = undefined;
     tab.socket = socket;
     ++tab.connectionVersion;
+    tab.lastRequest = 0;
     socket.on("error", () => socket.terminate());
     socket.on("message", () => this.#release(result, instanceId));
     socket.once("close", code => {
       if (result.tabs.get(instanceId) !== tab || tab.socket !== socket) return;
       tab.socket = undefined;
+      this.#cancelData(instanceId);
       if (code === TAB_RELEASED) this.#release(result, instanceId);
-      else this.#lease(result, instanceId, tab);
+      else {
+        this.#lease(result, instanceId, tab);
+        try { this.options.onDisconnect?.(tab.label); } catch { /* A UI observer cannot interrupt lifecycle cleanup. */ }
+      }
     });
-    this.#send(tab, "ready", this.#selection(resultId, instanceId, tab));
+    const question = result.question;
+    const selection = this.#selection(resultId, instanceId, tab);
+    this.#send(tab, { kind: "ready", ...selection.target, rows: tab.rows,
+      ...(question?.pending() ? { question: { id: question.id, text: question.text } } : {}) });
+    if (tab.connectionVersion > 1) {
+      try { this.options.onReconnect?.(selection); } catch { /* A UI observer cannot interrupt connection setup. */ }
+    }
   }
 
   async #select(request: IncomingMessage, response: ServerResponse, resultId: string, instanceId: string, result: Publication, tab: Tab) {
@@ -362,7 +445,7 @@ export class ResultServer {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
     const change = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (!change || Object.keys(change).length !== 4 || !rowsValid(change.rows, result.rowCount)) return reply(response, 400);
+    if (!change || Object.keys(change).length !== 4 || !rowsValid(change.rows, result.table.rows.length)) return reply(response, 400);
     if (response.destroyed || !this.#available(resultId, result) || result.tabs.get(instanceId) !== tab) return reply(response, 404);
     if (tab.socket?.readyState !== WebSocket.OPEN || !this.#versionsMatch(tab, change)) return reply(response, 409);
     const { rows } = change;
@@ -370,10 +453,133 @@ export class ResultServer {
     if (same) return reply(response, 204);
     tab.rows = rows === null ? null : Object.freeze(rows);
     ++tab.selectionVersion;
+    this.#cancelData(instanceId);
     const selection = this.#selection(resultId, instanceId, tab);
-    this.#send(tab, "selection", selection);
+    this.#send(tab, { kind: "selection", ...selection.target });
     try { this.options.onSelection?.(selection); } catch { /* A trusted observer cannot interrupt delivery. */ }
     reply(response, 200, JSON.stringify(selection.target), "application/json; charset=utf-8");
+  }
+
+  async #action(input: IncomingMessage, response: ServerResponse, resultId: string, instanceId: string, result: Publication, tab: Tab) {
+    const length = Number(input.headers["content-length"]);
+    if (input.headers["content-type"] !== "application/json" || !(length > 0 && length <= 1024)) return reply(response, 400);
+    const chunks: Buffer[] = [];
+    for await (const chunk of input) chunks.push(chunk);
+    const action = parseResultAction(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    if (!action || action.resultId !== resultId || action.instanceId !== instanceId) return reply(response, 400);
+    if (response.destroyed || !this.#available(resultId, result) || result.tabs.get(instanceId) !== tab) return reply(response, 404);
+    if (tab.socket?.readyState !== WebSocket.OPEN || !this.#versionsMatch(tab, action)) return reply(response, 409);
+
+    const active = this.#active;
+    if (action.action === "cancel") {
+      const address = active?.request.address;
+      if (!active || !address || address.resultId !== resultId || address.instanceId !== instanceId ||
+          address.requestId !== action.requestId || !this.#versionsMatch(tab, address)) return reply(response, 409);
+      active.suppressed = true;
+      clearTimeout(active.timer);
+      return reply(response, 204);
+    }
+    if (action.requestId <= tab.lastRequest) return reply(response, 409);
+    tab.lastRequest = action.requestId;
+    if (active || this.#data) return reply(response, 423);
+    if (action.action === "answer") {
+      const question = result.question;
+      if (!question || question.id !== action.questionId || !question.pending()) return reply(response, 410);
+      if (action.row >= result.table.rows.length || (tab.rows !== null && !tab.rows.includes(action.row))) return reply(response, 400);
+      return reply(response, question.answer(action.row) ? 204 : 410);
+    }
+
+    if (action.action === "sample" || action.action === "refresh") {
+      const { binding } = result;
+      if (binding?.descriptor.action !== action.action || !this.options.approveData) return reply(response, 403);
+      if (this.options.canReadData?.() === false) return reply(response, 423);
+      const { target } = this.#selection(resultId, instanceId, tab);
+      const address = Object.freeze({ ...target, component: action.component, requestId: action.requestId });
+      reply(response, 202);
+      void this.#readData(tab, target, address, binding);
+      return;
+    }
+
+    // Controlled publications do not route work to the model.
+    if (result.controlled) return reply(response, 403);
+
+    if (!this.options.onExplain || this.options.canExplain?.() === false) return reply(response, 423);
+    const prompt = explanation(result.table, tab.rows);
+    if (!prompt) return reply(response, 422);
+    const { target } = this.#selection(resultId, instanceId, tab);
+    const address = Object.freeze({ ...target, component: action.component, requestId: action.requestId });
+    const current = () => this.#active === work && !work.suppressed && !!this.currentTarget(target);
+    const deliver = (result: Parameters<ResultRequest["finish"]>[0]) => {
+      if (!current()) return;
+      const text = result.kind === "text" ? returnText(result.text) : undefined;
+      this.#send(tab, text ? { kind: "action", ...address, status: "text", text } :
+        { kind: "action", ...address, status: result.kind === "timeout" ? "timeout" : "failed" });
+    };
+    const request: ResultRequest = Object.freeze({ address, prompt, current, finish: value => {
+      if (this.#active !== work) return;
+      deliver(this.now() >= work.deadline ? { kind: "timeout" } : value);
+      clearTimeout(work.timer);
+      this.#active = undefined;
+    } });
+    const duration = this.options.actionTimeoutMs ?? ACTION_TIMEOUT_MS;
+    const work: ActiveRequest = { request, deadline: this.now() + duration, suppressed: false, timer: setTimeout(() => {
+      deliver({ kind: "timeout" });
+      work.suppressed = true;
+    }, duration).unref() };
+    this.#active = work;
+    try {
+      if (this.options.onExplain(request)) return reply(response, 202);
+    } catch { /* A failed dispatch does not leave the session reserved. */ }
+    clearTimeout(work.timer);
+    if (this.#active === work) this.#active = undefined;
+    reply(response, 423);
+  }
+
+  #cancelData(instanceId: string) {
+    if (this.#data?.target.instanceId === instanceId) this.#data.stop.abort();
+  }
+
+  async #readData(tab: Tab, target: ResultTarget, address: RequestAddress, binding: DataBinding) {
+    const stop = new AbortController();
+    const work = this.#data = { target, stop };
+    const duration = this.options.actionTimeoutMs ?? ACTION_TIMEOUT_MS;
+    const deadline = this.now() + duration;
+    let finished = false;
+    let approved = false;
+    const live = () => this.#data === work && !finished && !stop.signal.aborted && !!this.currentTarget(target);
+    const current = () => this.now() < deadline && live();
+    const finish = (value: DataReturn) => {
+      if (!live()) return;
+      finished = true;
+      if (this.now() >= deadline || (!approved && "data" in value)) value = { failure: "unavailable" };
+      const frame = JSON.stringify({ kind: "data", ...address, ...value });
+      if (Buffer.byteLength(frame) > 512 * 1024) {
+        this.#send(tab, { kind: "data", ...address, failure: "incomplete" });
+        return;
+      }
+      if (this.#sendEncoded(tab, frame) && "data" in value) {
+        const data = value.data;
+        try { this.options.onData?.(tab.label, data.type, data.type === "iris-sample" ? data.rows.length : data.issues.length); }
+        catch { /* A terminal observer cannot interrupt data delivery. */ }
+      }
+    };
+    const timer = setTimeout(() => {
+      finish({ failure: "unavailable" });
+      stop.abort();
+    }, duration).unref();
+    try {
+      const approve = async () => {
+        approved = current() && !!await this.options.approveData?.(tab.label, binding.descriptor.scope, stop.signal) && current();
+        return approved;
+      };
+      await binding.read({ target, label: tab.label, signal: stop.signal, current, approve, finish });
+    } catch { /* Adapter errors may contain private details. */ }
+    finally {
+      finish({ failure: "unavailable" });
+      stop.abort();
+      clearTimeout(timer);
+      if (this.#data === work) this.#data = undefined;
+    }
   }
 
   #versionsMatch(tab: Tab, target: Pick<ResultTarget, "viewVersion" | "selectionVersion" | "connectionVersion">) {
@@ -386,11 +592,19 @@ export class ResultServer {
     return Object.freeze({ label, rows, target: Object.freeze({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion }) });
   }
 
-  #send(tab: Tab, kind: "ready" | "selection", selection: ResultSelection) {
+  #send(tab: Tab, frame: ResultFrame) {
+    return this.#sendEncoded(tab, JSON.stringify(frame));
+  }
+
+  #sendEncoded(tab: Tab, frame: string) {
     const socket = tab.socket;
     // Keep at most one pending frame. A slow client can reconnect for its current version.
-    if (socket?.readyState !== WebSocket.OPEN) return;
-    if (socket.bufferedAmount > 0) socket.terminate();
-    else socket.send(JSON.stringify({ kind, ...selection.target }));
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    if (socket.bufferedAmount > 0) {
+      socket.terminate();
+      return false;
+    }
+    socket.send(frame);
+    return true;
   }
 }
