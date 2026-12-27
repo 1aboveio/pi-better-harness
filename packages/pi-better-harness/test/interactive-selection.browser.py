@@ -142,6 +142,11 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
     labels = {}
     check_text = "This link is missing, expired, or no longer available."
 
+    def open_tab(label, link):
+        # A URL passed to tab new can return before Chrome creates the document context.
+        browser("tab", "new", "--label", label)
+        browser("open", link)
+
     def observe(count, tab, title, query, cell, version):
         browser("tab", tab)
         browser("wait", "--text", count)
@@ -161,7 +166,7 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
 
     def first(data):
         capture(data, "South is highest with 19.")
-        browser("tab", "new", "--label", "first", links[0])
+        open_tab("first", links[0])
         browser("wait", "--text", "3 of 3 rows")
         browser("fill", "#filter", "South")
         browser("press", "Enter")
@@ -171,12 +176,12 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
     def second(data):
         capture(data, "Lima is highest with 24.")
         assert urlsplit(links[0]).netloc == urlsplit(links[1]).netloc, "The two results used different listeners"
-        browser("tab", "new", "--label", "second", links[1])
+        open_tab("second", links[1])
         browser("wait", "--text", "2 of 2 rows")
         browser("fill", "#filter", "Lima")
         browser("press", "Enter")
         labels["second"] = observe("1 of 2 rows", "second", "Public temperatures", "Lima", ["Lima"], 1)
-        browser("tab", "new", "--label", "copy", links[0])
+        open_tab("copy", links[0])
         labels["copy"] = observe("3 of 3 rows", "copy", "Public readings", "", ["North", "South", "West <img src=x>"], 0)
         assert len(set(labels.values())) == 3
         browser("fill", "#filter", "North")
