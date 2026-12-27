@@ -4,8 +4,9 @@ import { registerUiGen, requestsResultPage } from "./command.ts";
 import { capabilities, capabilitiesSchema } from "./capabilities.ts";
 import { Interaction, VERSION, type Availability, type PiUiHandle } from "./interaction.ts";
 import { guardRepeatedConfirmation, terminalView } from "./terminal.ts";
+import { resultTurns } from "./result-turn.ts";
 import type { ResultServer } from "./result-server.ts";
-import { bindResultSchema, bindSchema, copyResult, project, publicTable, record, renderSchema, summary, type Completion, type Projection } from "./view.ts";
+import { bindResultSchema, bindSchema, copyResult, project, publicQuestion, publicTable, record, renderSchema, summary, type Completion, type Projection } from "./view.ts";
 
 type Source = { name: string; path: string; parameters: unknown };
 type Ticket = {
@@ -24,6 +25,7 @@ const scopeOf = (ctx: ExtensionContext) => JSON.stringify([ctx.sessionManager.ge
 
 export default function (pi: ExtensionAPI) {
   registerUiGen(pi);
+  const turns = resultTurns(pi);
   let scope: string | undefined;
   let generation = 0;
   let ticket: Ticket | undefined;
@@ -162,27 +164,33 @@ export default function (pi: ExtensionAPI) {
     const epoch = browserEpoch;
     const available = () => epoch === browserEpoch && scope === scopeOf(ctx) && !page.signal?.aborted;
     try {
-      // Pi can explicitly capture raw terminal render output for debugging.
-      if (process.env.PI_TUI_WRITE_LOG || process.env.PI_TUI_DEBUG === "1" || process.env.PI_TUI_DEBUG_REDRAW === "1") {
-        throw new Error("Terminal render logging is enabled.");
-      }
-      const [{ ResultServer }, { installResultLinks }] = await Promise.all([import("./result-server.ts"), import("./result-link.ts")]);
-      if (!available()) return;
-      clearResultLinks ??= installResultLinks(ctx.ui, (url, id) => browser?.terminalTarget(url, id));
-      browser ??= new ResultServer(undefined, {
-        onTab(label, open) {
-          if (open) openTabLabels.add(label);
-          else openTabLabels.delete(label);
-          ctx.ui.setStatus("pi-better-ui:result-tabs", openTabLabels.size ? `Result tabs: ${[...openTabLabels].join(" ")}` : undefined);
-        },
-        onSelection: selection => pi.events.emit("pi-ui/result:selection", selection),
-      });
-      const { reference, label } = await browser.publish(page.body, available);
-      if (available()) ctx.ui.notify(`\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
+      await publishResult(ctx, page.body, available);
     } catch {
       if (available()) ctx.ui.notify("The local result page is unavailable. The text answer is above.", "warning");
     }
   });
+
+  async function publishResult(ctx: ExtensionContext, body: string, available: () => boolean, question?: Parameters<ResultServer["publish"]>[2]) {
+    // Pi can explicitly capture raw terminal render output for debugging.
+    if (process.env.PI_TUI_WRITE_LOG || process.env.PI_TUI_DEBUG === "1" || process.env.PI_TUI_DEBUG_REDRAW === "1") {
+      throw new Error("Terminal render logging is enabled.");
+    }
+    const [{ ResultServer }, { installResultLinks }] = await Promise.all([import("./result-server.ts"), import("./result-link.ts")]);
+    if (!available()) return;
+    clearResultLinks ??= installResultLinks(ctx.ui, (url, id) => browser?.terminalTarget(url, id));
+    browser ??= new ResultServer(undefined, {
+      onTab(label, open) {
+        if (open) openTabLabels.add(label);
+        else openTabLabels.delete(label);
+        ctx.ui.setStatus("pi-better-ui:result-tabs", openTabLabels.size ? `Result tabs: ${[...openTabLabels].join(" ")}` : undefined);
+      },
+      onSelection: selection => pi.events.emit("pi-ui/result:selection", selection),
+      canExplain: () => scope === scopeOf(ctx) && turns.canStart(ctx),
+      onExplain: request => scope === scopeOf(ctx) && turns.start(ctx, request),
+    });
+    const { reference, label } = await browser.publish(body, available, question);
+    if (available()) ctx.ui.notify(`\x1b]8;;${reference}\x1b\\Open local result ${label}\x1b]8;;\x1b\\ (15 min)`, "info");
+  }
 
   pi.on("tool_call", (event, ctx) => {
     const { toolName, toolCallId, parentToolCallId } = event;
@@ -286,10 +294,27 @@ export default function (pi: ExtensionAPI) {
       if (Object.hasOwn(params, "publicTable")) {
         if (ctx.mode !== "tui" || !ctx.hasUI) return output("A local result page requires interactive Pi. Give the complete text answer.");
         if (!optedIn) return output("A local result page requires an explicit request in this turn. Give the complete text answer.");
-        try { pendingPage = { id, body: publicTable(params), signal }; }
+        try {
+          if (Object.hasOwn(params, "publicQuestion")) {
+            const { publicQuestion: text, ...tableParams } = params;
+            const body = publicTable(tableParams);
+            const view = publicQuestion(text, JSON.parse(body), randomUUID());
+            const epoch = browserEpoch;
+            const current = () => interaction?.view === view && interaction.live() && !interaction.claimed ? interaction : undefined;
+            const available = () => epoch === browserEpoch && scope === scopeOf(ctx);
+            const question = { id: view.view, text: view.title, pending: () => !!current(), answer: (row: number) => current()?.submit(row, []).ok ?? false };
+            return present(ctx, signal, view, available, () => {
+              void publishResult(ctx, body, () => available() && !signal?.aborted, question).catch(() => {
+                if (current()) ctx.ui.notify("The local result page is unavailable. Choose in Pi.", "warning");
+              });
+            });
+          }
+          pendingPage = { id, body: publicTable(params), signal };
+        }
         catch (error) { return output(error instanceof Error ? error.message : "Invalid public table."); }
         return output("Public table prepared. Give the complete standalone text answer now. Pi displays the optional link after a successful answer.");
       }
+      if (Object.hasOwn(params, "publicQuestion")) return output("A public question requires a public table.");
       const current = snapshot;
       if (!current || current.ref !== params.ref) return output(failure && failure.ref === params.ref ? `${failure.reason} ${missing}` : missing);
       if (!available(current.source)) { invalidate(); return output(missing); }
@@ -313,7 +338,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  async function present(ctx: ExtensionContext, signal: AbortSignal | undefined, view: Projection, stillAvailable: () => boolean) {
+  async function present(ctx: ExtensionContext, signal: AbortSignal | undefined, view: Projection, stillAvailable: () => boolean, onReady?: () => void) {
     const revision = generation;
     const authorized = () => revision === generation && scope === scopeOf(ctx) && stillAvailable();
     if (ctx.mode !== "tui" || !ctx.hasUI) return output(summary(view));
@@ -334,7 +359,7 @@ export default function (pi: ExtensionAPI) {
         interaction = active;
         signal?.addEventListener("abort", cancel, { once: true });
         if (signal?.aborted || !authorized()) active.cancel();
-        else notify();
+        else { notify(); onReady?.(); }
         return component;
       });
       return output(JSON.stringify(completion), true);

@@ -268,6 +268,108 @@ def run_result_reconnect(root, standalone, pi, executable, browser_tmp):
     print(f"result-reconnect: PASS ({root})", flush=True)
 
 
+def run_result_actions(root, standalone, pi, executable, browser_tmp):
+    env, command = FIXTURE.prepare(root, standalone, pi, "page-actions")
+    env["UI_TEST_ACTION_GATE"] = "1"
+
+    def click(name):
+        browser("find", "role", "button", "click", "--name", name, "--exact")
+
+    def wait_for_request(number):
+        return until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "explanation" and e["turn"] == number), None),
+                     f"explanation request {number}")
+
+    def finished(turn):
+        until(lambda: any(e["kind"] == "turn" and e["number"] == turn for e in FIXTURE.trace(root)), f"Pi turn {turn}")
+
+    def check(data):
+        match = FIXTURE.LINK.search(data)
+        assert match and b"South is highest with 19." in data[:match.start()]
+        link = match.group().decode()
+        browser("tab", "new", "--label", "original", link)
+        browser("wait", "--text", "3 of 3 rows")
+        browser("set", "viewport", "390", "844")
+        click("Sort by Count")
+        assert browser("get", "text", "tbody tr:last-child td:first-child") == "South"
+        browser("fill", "#filter", "South")
+        browser("wait", "#explain:enabled")
+        assert browser("get", "text", "#explain-question") == "What do the visible rows show?"
+        assert browser("get", "text", "#action-scope").endswith("1 visible row")
+        click("Explain visible rows")
+        assert wait_for_request(3)["rows"] == [["South", "19"]]
+        browser("tab", "new", "--label", "copy", link)
+        browser("wait", "--text", "3 of 3 rows")
+        browser("fill", "#filter", "North")
+        browser("wait", "#explain:enabled")
+        click("Explain visible rows")
+        browser("wait", "--text", "Pi is busy.")
+        assert json.loads(browser("eval", "({value: document.querySelector('#filter').value})"))["value"] == "North"
+        (root / "release-3").touch()
+        finished(2)
+        browser("tab", "original")
+        browser("wait", "--text", "Reading for South is 19.")
+        assert browser("get", "text", "#explanation") == "Reading for South is 19."
+        assert browser("eval", "document.documentElement.scrollWidth === innerWidth") == "true"
+        browser("screenshot", str(root.parent / "result-action.png"))
+        browser("tab", "copy")
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+
+        click("Explain visible rows")
+        assert wait_for_request(4)["rows"] == [["North", "12"]]
+        click("Cancel page reply")
+        (root / "release-4").touch()
+        finished(3)
+        browser("wait", "--text", "Page reply cancelled.")
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+
+        click("Explain visible rows")
+        assert wait_for_request(5)["rows"] == [["North", "12"]]
+        browser("fill", "#filter", "South")
+        browser("wait", "#explain:enabled")
+        browser("reload")
+        browser("wait", "--text", "3 of 3 rows")
+        (root / "release-5").touch()
+        finished(4)
+        return "What do the visible rows show?\r"
+
+    def terminal_only(_data):
+        browser("tab", "copy")
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+        browser("tab", "original")
+        assert browser("get", "text", "#explanation") == "Reading for South is 19."
+        return "/fixture-exit\r"
+
+    with result_browser(root, env, executable, browser_tmp) as browser:
+        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show the public readings"], root, env,
+                                  [("Open local result", check), ("Next question answered.", terminal_only)], 140, timeout=60)
+    assert b"Reading for South is 19." in output and b"Reading for North is 12." in output
+    entries = FIXTURE.trace(root)
+    actions = [e for e in entries if e["kind"] == "explanation"]
+    assert [e["turn"] for e in actions] == [3, 4, 5] and all(not e["tools"] and not e["prior"] for e in actions), actions
+    requests = [e for e in entries if e["kind"] == "request"]
+    assert len(requests) == 6 and requests[0]["tools"] == requests[-1]["tools"] == ["ui_render"], requests
+    assert not any(e["kind"] in {"mcp", "capture"} or e.get("resultCredential") for e in entries)
+    print(f"result-actions: PASS ({root})", flush=True)
+
+
+def run_result_question(root, standalone, pi, executable, browser_tmp):
+    def check(root, env, link):
+        browser = stack.enter_context(result_browser(root, env, executable, browser_tmp))
+        for tab in ("first", "second"):
+            browser("tab", "new", "--label", tab, link)
+            browser("wait", "--text", "Which station should Pi use?")
+            browser("select", "#answer-row", "1" if tab == "first" else "0")
+        browser("tab", "first")
+        browser("find", "role", "button", "click", "--name", "Submit answer", "--exact")
+        browser("wait", "--text", "Answer submitted to Pi.")
+        browser("tab", "second")
+        browser("find", "role", "button", "click", "--name", "Submit answer", "--exact")
+        browser("wait", "--text", "The question is no longer available.")
+
+    with ExitStack() as stack:
+        FIXTURE.run_public_question(root, standalone, pi, browser_check=check)
+
+
 def run(root, harness, standalone, pi, case, screenshots, executable, browser_tmp):
     env, cmd = FIXTURE.prepare(root, standalone, pi, "reuse" if case == "lost" else case)
     refresh = root / "refresh"
@@ -500,7 +602,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
-    cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect"]
+    cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect",
+             "result-actions", "result-question"]
     parser.add_argument("--case", choices=cases, action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
@@ -527,6 +630,10 @@ def main():
                         run_result_tabs(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     elif case == "result-reconnect":
                         run_result_reconnect(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case == "result-actions":
+                        run_result_actions(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case == "result-question":
+                        run_result_question(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     else:
                         run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable, browser_tmp)
 

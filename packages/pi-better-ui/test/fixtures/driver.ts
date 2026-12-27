@@ -1,6 +1,7 @@
 import { appendFileSync, readFileSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
 import { Server } from "node:net";
+import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { PiUiHandle } from "../../src/interaction.ts";
@@ -42,9 +43,13 @@ export default function (pi: ExtensionAPI) {
       },
     });
     pi.on("agent_settled", (_event, ctx) => {
-      if (scenario === "page-tabs") return;
+      if (scenario === "page-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
+      if (["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
       if (turns > 1 || ["page-ordinary", "page-text-about", "page-invalid", "page-fail", "page-abort", "page-quiet"].includes(scenario!)) ctx.shutdown();
     });
+    if (["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
+      pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
+    }
     if (scenario === "page-tabs") {
       pi.registerCommand("fixture-revoke-result", {
         description: "Revoke one fixture result",
@@ -53,7 +58,6 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.notify("FIXTURE_SCOPED_REVOKED", "info");
         },
       });
-      pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
       pi.on("session_start", (event, ctx) => {
         if (event.reason === "new") ctx.ui.notify("FIXTURE_NEW_SESSION", "info");
       });
@@ -190,9 +194,17 @@ export default function (pi: ExtensionAPI) {
       const prompt = typeof user?.content === "string" ? user.content :
         user?.content.map(block => block.type === "text" ? block.text : "").join("");
       const skill = prompt?.match(/^<skill name="ui-gen" [^>]+>\n[\s\S]+?\n<\/skill>\n\n([\s\S]+)$/);
+      const lastUser = context.messages.filter(message => message.role === "user").at(-1);
+      const lastPrompt = typeof lastUser?.content === "string" ? lastUser.content :
+        lastUser?.content.map(block => block.type === "text" ? block.text : "").join("");
+      const frozen = scenario === "page-actions" && lastPrompt?.startsWith("What do the visible rows show?\nExplain only") ?
+        JSON.parse(lastPrompt.split("\n").at(-1)!) : undefined;
+      const tools = scenario === "page-actions" && [...new Set(context.messages.flatMap(message =>
+        message.role === "system" ? (message.toolsAdded ?? []).map(tool => tool.name) : []))];
       log("request", { number: ++requests, marker: encoded.includes(marker), padding: encoded.includes("z".repeat(100)),
         actions: resultText.split('"action":"continue"').length - 1, stablePrefix: system === firstPrompt,
-        skill: !!skill, question: skill?.[1], ...(resultPage ? { resultCredential: /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/.test(encoded) } : {}) });
+        skill: !!skill, question: skill?.[1], ...(resultPage ? { resultCredential: /#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}/.test(encoded) } : {}),
+        ...(scenario === "page-actions" ? { tools } : {}) });
       const call = (name: string, args: Record<string, unknown>) => ({ type: "toolCall", id: `ui-test-${requests}-${name}`, name, arguments: args });
       const reopeningPrevious = (scenario === "refresh" && requests === 4) || (scenario === "session" && !boundRef && previousRef);
       const visibleRefs = resultText.match(/[a-f0-9]{8}-[a-f0-9-]{27}/g) ?? [];
@@ -202,7 +214,14 @@ export default function (pi: ExtensionAPI) {
       let content;
       if (resultPage) {
         const rows = [["North", 12], ["South", 19], ["West <img src=x>", 15]];
-        if (scenario === "page-tabs") {
+        if (scenario === "page-actions" && frozen) {
+          log("explanation", { turn: requests, rows: frozen.rows, tools,
+            prior: encoded.includes("South is highest with 19. North has 12") });
+          content = [{ type: "text", text: `Reading for ${frozen.rows[0][0]} is ${frozen.rows[0][1]}.` }];
+        } else if (scenario === "page-question") {
+          content = [call("ui_render", { title: "Public readings", publicQuestion: "Which station should Pi use?",
+            publicTable: { columns: ["Station", "Count"], rows } })];
+        } else if (scenario === "page-tabs") {
           const second = turns === 1;
           const failed = turns === 2;
           content = requests % 2 === 1 ? [call("ui_render", { title: second ? "Public temperatures" : "Public readings", publicTable: {
@@ -252,7 +271,7 @@ export default function (pi: ExtensionAPI) {
       }
       const message = { role: "assistant", content: [], api: model.api, model: model.id, provider: model.provider,
         timestamp: Date.now(), stopReason: "pending", usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } } } as any;
-      queueMicrotask(() => {
+      const respond = () => {
         stream.push({ type: "start", partial: message });
         for (const block of content) {
           const contentIndex = message.content.length;
@@ -264,7 +283,19 @@ export default function (pi: ExtensionAPI) {
         message.stopReason = content[0].type === "toolCall" ? "toolUse" : scenario === "page-fail" ? "length" : "stop";
         stream.push({ type: "done", reason: message.stopReason, message });
         stream.end();
-      });
+      };
+      if (scenario === "page-actions" && frozen && process.env.UI_TEST_ACTION_GATE === "1") {
+        const directory = dirname(trace);
+        const name = `release-${requests}`;
+        const watcher = watch(directory, (_kind, file) => {
+          if (file !== name) return;
+          watcher.close();
+          clearTimeout(deadline);
+          respond();
+        });
+        const deadline = setTimeout(() => { watcher.close(); respond(); }, 12_000);
+        try { readFileSync(join(directory, name)); watcher.close(); clearTimeout(deadline); queueMicrotask(respond); } catch { /* Wait for the browser. */ }
+      } else queueMicrotask(respond);
       return stream;
     },
   });

@@ -18,3 +18,11 @@ th, td { padding: .5rem .75rem; text-align: start; vertical-align: top; min-widt
 th { background: var(--header); }
 td { border-top: 1px solid var(--line); }
 tr:nth-child(even) td { background: var(--stripe); }
+#actions { margin-top: 1.25rem; overflow-wrap: anywhere; }
+#actions p { margin: .5rem 0; }
+#action-scope, #action-status { color: var(--muted); }
+button, select { font: inherit; max-width: 100%; }
+#actions button, #actions select { padding: .375rem .625rem; }
+th button { padding: .125rem 0; border: 0; background: transparent; color: inherit; text-align: start; cursor: pointer; }
+th[aria-sort] button::after { content: " ↑"; }
+th[aria-sort="descending"] button::after { content: " ↓"; }

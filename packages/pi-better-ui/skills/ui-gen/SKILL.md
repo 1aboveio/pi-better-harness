@@ -11,7 +11,7 @@ For `/ui-gen`, `/skill:ui-gen` or an explicit request for a view, call `ui_capab
 
 For a public comparison, list or calculation the user wants to explore in a browser, use `ui_render` with `title` and `publicTable: { columns, rows }`. Columns are display labels and every row is an array of matching length containing short strings, finite numbers, booleans or `null` for blank cells. Use only public or synthetic values suitable for the conversation. Keep credentials, internal data and restricted source results out of this call. Keep known public values already in the prompt or computed in the turn. Opening the page needs no additional source read.
 
-After the tool call, give the complete answer in the terminal, including the conclusion and key values. Pi offers the optional link after the answer finishes. If the tool refuses or the page is unavailable, still give the complete answer. Use the native view below when the user wants to choose a tool, row or fields for Pi to use later.
+After the tool call, give the complete answer in the terminal, including the conclusion and key values. Pi offers the optional link after the answer finishes. If the tool refuses or the page is unavailable, still give the complete answer. When the user needs to choose one public row now, add `publicQuestion` with the full question they should answer. Pi presents it in the terminal and the fixed page. Use the native view below for source-backed tools, rows or fields.
 
 ## What does this service offer?
 

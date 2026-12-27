@@ -22,6 +22,8 @@ export const renderSchema = Type.Object({
   details: Type.Optional(Type.Array(token, { maxItems: 12 })),
   fields: Type.Optional(token),
   includeKeys: Type.Optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
+  publicQuestion: Type.Optional(Type.String({ minLength: 1, maxLength: 512,
+    description: "With title and publicTable, explicitly ask the user to choose one public row now. Omit for an optional result after the complete answer." })),
   publicTable: Type.Optional(Type.Object({
     columns: Type.Array(token, { minItems: 1, maxItems: 12 }),
     rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
@@ -29,6 +31,15 @@ export const renderSchema = Type.Object({
 }, strict);
 
 export type ResultTable = { title: string; columns: string[]; rows: string[][] };
+
+export function publicQuestion(value: unknown, table: ResultTable, view: string): Projection {
+  if (typeof value !== "string" || !value.trim() || value.length > 512 || plain(value) !== value || !table.rows.length) {
+    throw new Error("Supply a plain question of at most 512 characters and at least one public row.");
+  }
+  return { view, title: value, source: "Public result", readAt: new Date().toISOString(), selectable: true,
+    columns: table.columns.map((label, field) => ({ field: String(field), label })), details: [],
+    rows: table.rows.map((cells, key) => ({ key, cells, details: [], fields: [] })) };
+}
 
 export function publicTable(input: unknown): string {
   if (!record(input) || !properties(input, ["title", "publicTable"]) || !safeToken(input.title) ||

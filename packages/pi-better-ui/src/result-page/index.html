@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Local Pi result</title>
   <link rel="stylesheet" href="/result.css">
-  <script src="/result.js" defer></script>
+  <script src="/result.js" type="module"></script>
 </head>
 <body>
   <main>
@@ -19,6 +19,19 @@
     <div id="results" hidden role="region" aria-label="Results" tabindex="0">
       <table><thead></thead><tbody></tbody></table>
     </div>
+    <section id="actions" aria-label="Pi actions" hidden>
+      <form id="question" hidden>
+        <label id="question-text" for="answer-row"></label>
+        <select id="answer-row" required></select>
+        <button type="submit">Submit answer</button>
+      </form>
+      <p id="explain-question">What do the visible rows show?</p>
+      <p id="action-scope"></p>
+      <button id="explain" type="button" aria-describedby="explain-question action-scope">Explain visible rows</button>
+      <button id="cancel-reply" type="button" hidden>Cancel page reply</button>
+      <p id="action-status" role="status"></p>
+      <p id="explanation" aria-live="polite" hidden></p>
+    </section>
   </main>
 </body>
 </html>

@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import { WebSocket } from "ws";
 import { requestsResultPage } from "../src/command.ts";
 import { installResultLinks } from "../src/result-link.ts";
+import type { ResultRequest } from "../src/result-action.ts";
 import { RESULT_TTL_MS, ResultServer, type ResultTarget } from "../src/result-server.ts";
 import { publicTable } from "../src/view.ts";
 
@@ -65,6 +66,144 @@ function change(target: ResultTarget, rows: number[] | null) {
   const { viewVersion, selectionVersion, connectionVersion } = target;
   return { viewVersion, selectionVersion, connectionVersion, rows };
 }
+
+function actionRequest(link: string, tab: Instance, target: ResultTarget, requestId: number, extra: object = {}, token = tab.token) {
+  const { resultId, instanceId, viewVersion, selectionVersion, connectionVersion } = target;
+  return resultRequest(link, { route: `/result/${tab.resultId}/instances/${tab.instanceId}/action`, headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion, component: "table", requestId, action: "explain", ...extra }) });
+}
+
+test("result actions validate the exact address, reserve one run, and unicast with 1 or 16 other tabs and sessions", async t => {
+  for (const tabs of [1, 16]) await t.test(String(tabs), async t => {
+    let permitted = true;
+    let calls = 0;
+    let authority = 0;
+    let unrelatedAuthority = 0;
+    let otherSessionAuthority = 0;
+    let work!: ResultRequest;
+    const server = new ResultServer(undefined, { canExplain: () => permitted, onExplain: request => { calls++; work = request; return true; } });
+    t.after(() => server.close());
+    const link = await publish(server, body, () => { authority++; return true; });
+    const otherLink = await publish(server, body, () => { unrelatedAuthority++; return true; });
+    const { instance: tab } = await open(link);
+    const active = connect(t, link, tab);
+    await active.ready;
+    const others = await Promise.all(Array.from({ length: tabs }, async () => {
+      const { instance } = await open(otherLink);
+      const connected = connect(t, otherLink, instance);
+      await connected.ready;
+      return { instance, ...connected };
+    }));
+    const sessions = await Promise.all(Array.from({ length: tabs }, async () => {
+      const unrelated = new ResultServer();
+      t.after(() => unrelated.close());
+      const link = await publish(unrelated, body, () => { otherSessionAuthority++; return true; });
+      const { instance } = await open(link);
+      const connected = connect(t, link, instance);
+      await connected.ready;
+      return connected;
+    }));
+    const target = active.events[0];
+    const other = others[0];
+    for (const extra of [{ component: "other" }, { prompt: "arbitrary" }, { action: "read" }, { tool: "read" }, { url: "https://example.invalid" }]) {
+      assert.equal((await actionRequest(link, tab, target, 1, extra)).status, 400);
+    }
+    assert.equal((await actionRequest(link, tab, other.events[0], 1)).status, 400);
+    assert.equal((await actionRequest(link, tab, target, 1, {}, other.instance.token)).status, 404);
+    permitted = false;
+    assert.equal((await actionRequest(link, tab, target, 1)).status, 423);
+    permitted = true;
+    assert.equal((await actionRequest(link, tab, target, 1)).status, 409);
+    authority = unrelatedAuthority = otherSessionAuthority = 0;
+    const started = performance.now();
+    assert.equal((await actionRequest(link, tab, target, 2)).status, 202);
+    const admitted = performance.now();
+    assert.equal(calls, 1);
+    assert.match(work.prompt, /North/);
+    assert.equal(authority, 2);
+    assert.equal(unrelatedAuthority, 0);
+    const reply = once(active.socket, "message");
+    work.finish({ kind: "text", text: "North reading" });
+    await reply;
+    t.diagnostic(`loopback admission ${(admitted - started).toFixed(2)} ms, completion through socket ${(performance.now() - admitted).toFixed(2)} ms`);
+    assert.equal(authority, 3);
+    assert.equal(unrelatedAuthority, 0);
+    assert.equal(otherSessionAuthority, 0);
+    assert.equal((await actionRequest(link, tab, target, 2)).status, 409);
+    assert.equal((await actionRequest(link, tab, target, 3)).status, 202);
+    assert.equal((await actionRequest(otherLink, other.instance, other.events[0], 1)).status, 423);
+    assert.equal((await actionRequest(otherLink, other.instance, other.events[0], 1, { action: "cancel" })).status, 409);
+    assert.equal((await actionRequest(link, tab, target, 3, { action: "cancel" })).status, 204);
+    work.finish({ kind: "text", text: "cancelled" });
+    assert.equal((await actionRequest(otherLink, other.instance, other.events[0], 1)).status, 409);
+    assert.deepEqual(active.events.map(frame => frame.kind), ["ready", "action"]);
+    assert.ok([...others, ...sessions].every(socket => socket.events.length === 1));
+    assert.equal(otherSessionAuthority, 0);
+  });
+});
+
+test("pending public question takes a visible row once between two connected pages", async t => {
+  let selected: number | undefined;
+  const server = new ResultServer();
+  t.after(() => server.close());
+  const question = { id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", text: "Which public row?", pending: () => selected === undefined,
+    answer: (row: number) => { selected = row; return true; } };
+  const { reference } = await server.publish(body, () => true, question);
+  const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  const { instance: a } = await open(link);
+  const { instance: b } = await open(link);
+  const first = connect(t, link, a);
+  const second = connect(t, link, b);
+  await Promise.all([first.ready, second.ready]);
+  const input = { action: "answer", questionId: question.id, row: 0 };
+  assert.equal((await actionRequest(link, a, first.events[0], 1, { ...input, row: 1 })).status, 400);
+  const replies = await Promise.all([actionRequest(link, a, first.events[0], 2, input), actionRequest(link, b, second.events[0], 1, input)]);
+  assert.deepEqual(replies.map(reply => reply.status).sort(), [204, 410]);
+  assert.equal(selected, 0);
+});
+
+test("timeouts, changed selection, reconnection, close and revocation suppress late text", async t => {
+  for (const cause of ["timeout", "selection", "disconnect", "close", "revoke", "expiry"]) await t.test(cause, async t => {
+    let now = 0;
+    let work!: ResultRequest;
+    const server = new ResultServer(() => now, { actionTimeoutMs: cause === "timeout" ? 20 : 1000,
+      onExplain: request => { work = request; return true; } });
+    t.after(() => server.close());
+    const link = await publish(server, body, () => true);
+    const { instance: tab } = await open(link);
+    const first = connect(t, link, tab);
+    await first.ready;
+    const target = first.events[0];
+    assert.equal((await actionRequest(link, tab, target, 1)).status, 202);
+    let expectedFrames = 1;
+    if (cause === "timeout") {
+      await once(first.socket, "message");
+      assert.equal((first.events[1] as unknown as { status: string }).status, "timeout");
+      assert.equal((await actionRequest(link, tab, target, 2)).status, 423);
+      expectedFrames++;
+    } else if (cause === "selection") {
+      const changed = once(first.socket, "message");
+      assert.equal((await tabRequest(link, tab, "POST", change(target, []))).status, 200);
+      await changed;
+      expectedFrames++;
+    } else if (cause === "disconnect") {
+      const closed = once(first.socket, "close");
+      first.socket.close();
+      await closed;
+      const next = connect(t, link, tab);
+      await next.ready;
+      assert.equal((await actionRequest(link, tab, target, 2)).status, 409);
+      assert.equal(next.events.length, 1);
+    } else if (cause === "close") {
+      assert.equal((await tabRequest(link, tab, "DELETE")).status, 204);
+    } else if (cause === "revoke") server.revoke(tab.resultId);
+    else now += RESULT_TTL_MS;
+    assert.equal(work.current(), false);
+    work.finish({ kind: "text", text: "late" });
+    await delay(15);
+    assert.equal(first.events.length, expectedFrames);
+  });
+});
 
 test("result publication requires an explicit request in the current prompt", () => {
   for (const text of ["/ui-gen readings", "/skill:ui-gen readings", "Please show this in a filterable browser table.",

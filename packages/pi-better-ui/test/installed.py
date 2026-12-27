@@ -29,7 +29,7 @@ PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-ordinary", "page
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
-         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES]
+         "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES, "page-question"]
 
 
 def invoke(command, root, env):
@@ -53,17 +53,8 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
     data = bytearray()
     start = 0
     try:
-        while select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
-            try:
-                chunk = os.read(fd, 64 * 1024)
-            except OSError as exc:
-                if exc.errno != errno.EIO:
-                    raise
-                break
-            if not chunk:
-                break
-            data.extend(chunk)
-            if steps and steps[0][0].encode() in data[start:]:
+        while time.monotonic() < deadline:
+            if steps and data.find(steps[0][0].encode(), start) != -1:
                 match, keys = steps.pop(0)
                 start = data.index(match.encode(), start) + len(match.encode())
                 if callable(keys):
@@ -100,6 +91,18 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                     os.write(fd, b"\r")
                     continue
                 os.write(fd, keys.encode())
+                continue
+            if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                break
+            try:
+                chunk = os.read(fd, 64 * 1024)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            data.extend(chunk)
         if proc.poll() is None and time.monotonic() < deadline:
             proc.wait(timeout=2)
         assert not steps and proc.returncode == 0, (steps[:1], proc.returncode)
@@ -231,6 +234,8 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
 def run(case, root, packaged, pi):
     if case in PAGE_CASES:
         return run_page(case, root, packaged, pi)
+    if case == "page-question":
+        return run_public_question(root, packaged, pi)
     label = case
     if case in ("reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress"):
         case = "reuse"
@@ -396,6 +401,31 @@ def run(case, root, packaged, pi):
         assert b"17 rows" in output and "17 rows" in renders[0]["text"] and len(by("request")) == 3
     assert all(item["closed"] for item in renders)
     print(f"{label}: PASS ({root})", flush=True)
+
+
+def run_public_question(root, packaged, pi, browser_check=None):
+    env, command = prepare(root, packaged, pi, "page-question")
+    prompt = "/ui-gen Ask me which public station to use in a local result page."
+
+    def open_link(data):
+        link = LINK.search(data)
+        assert link, "Missing pending question link"
+        assert b"Which station should Pi use?" in data[:link.start()], "The question must appear in Pi before its link"
+        if browser_check:
+            browser_check(root, env, link.group().decode())
+            return ""
+        return "\x1b"
+
+    steps = [("Open local result", open_link), ("FIXTURE_QUESTION_SETTLED", "/fixture-exit\r")]
+    terminal(command + ["--model", "synthetic-ui/fixture", prompt], root, env, steps, 140, timeout=50)
+    entries = trace(root)
+    render, = [entry for entry in entries if entry["kind"] == "render"]
+    result = json.loads(render["text"])
+    wanted = {"action": "continue", "ids": [1], "fields": []} if browser_check else {"cancelled": True}
+    assert all(result.get(key) == value for key, value in wanted.items()), result
+    assert len([entry for entry in entries if entry["kind"] == "request"]) == 1
+    assert len([entry for entry in entries if entry["kind"] == "turn"]) == 1
+    print(f"page-question: PASS ({root})", flush=True)
 
 
 def live(root, env, base):

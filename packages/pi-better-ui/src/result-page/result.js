@@ -1,3 +1,5 @@
+import { resultActions } from "/actions.js";
+
 const heading = document.querySelector("h1");
 const label = document.querySelector("#instance-label");
 const controls = document.querySelector("#controls");
@@ -36,6 +38,14 @@ async function openResult() {
   const path = `${route}/${instance.instanceId}`;
   const headers = { Authorization: `Bearer ${instance.token}` };
   const lifetime = new AbortController();
+  let version = instance.selectionVersion;
+  let connectionVersion = 0;
+  let sendingEpoch = 0;
+  let queued;
+  const actions = resultActions(path, headers, lifetime.signal, instance.label, rows, () => ({
+    resultId, instanceId: instance.instanceId, viewVersion: instance.viewVersion, selectionVersion: version, connectionVersion,
+  }));
+  const updateActions = () => actions.available(!!connectionVersion && sendingEpoch !== connectionVersion && queued === undefined);
   const deadlineTimer = setTimeout(unavailable, Math.max(0, deadline - performance.now()));
   let socket, retryTimer, connectTimer;
   release = () => {
@@ -53,10 +63,25 @@ async function openResult() {
   label.textContent = instance.label;
   label.hidden = false;
   const columnsRow = head.insertRow();
-  for (const column of columns) {
+  let sortColumn = -1;
+  let descending = false;
+  const collator = new Intl.Collator(undefined, { numeric: true });
+  for (const [index, column] of columns.entries()) {
     const cell = document.createElement("th");
+    const sort = document.createElement("button");
+    sort.type = "button";
+    sort.textContent = column;
+    sort.setAttribute("aria-label", `Sort by ${column}`);
+    sort.onclick = () => {
+      columnsRow.cells[sortColumn]?.removeAttribute("aria-sort");
+      descending = index === sortColumn && !descending;
+      sortColumn = index;
+      cell.setAttribute("aria-sort", descending ? "descending" : "ascending");
+      const ordered = indexed.slice().sort((a, b) => (descending ? -1 : 1) * collator.compare(a.cells[index], b.cells[index]));
+      body.append(...ordered.map(entry => entry.row));
+    };
     cell.scope = "col";
-    cell.textContent = column;
+    cell.append(sort);
     columnsRow.append(cell);
   }
 
@@ -64,8 +89,9 @@ async function openResult() {
   const indexed = rows.map(cells => {
     const row = body.insertRow();
     for (const cell of cells) row.insertCell().textContent = cell;
-    return { row, text: cells.join(" ").toLocaleLowerCase() };
+    return { row, cells, text: cells.join(" ").toLocaleLowerCase() };
   });
+  let lastVisible;
   const render = () => {
     const query = filter.value.trim().toLocaleLowerCase();
     const visible = [];
@@ -75,13 +101,12 @@ async function openResult() {
     });
     results.hidden = visible.length === 0;
     status.textContent = `${visible.length} of ${indexed.length} rows`;
+    const changed = !lastVisible || lastVisible.length !== visible.length || visible.some((row, i) => row !== lastVisible[i]);
+    lastVisible = visible;
+    actions.selection(visible, changed);
     return visible.length === indexed.length ? null : visible;
   };
 
-  let version = instance.selectionVersion;
-  let connectionVersion = 0;
-  let sendingEpoch = 0;
-  let queued;
   async function send() {
     const epoch = connectionVersion;
     if (!epoch || sendingEpoch === epoch || queued === undefined || lifetime.signal.aborted) return;
@@ -89,6 +114,7 @@ async function openResult() {
     const rows = queued;
     queued = undefined;
     sendingEpoch = epoch;
+    updateActions();
     try {
       const response = await fetch(`${path}/selection`, {
         method: "POST", headers: { ...headers, "Content-Type": "application/json" }, credentials: "omit", signal: lifetime.signal,
@@ -105,6 +131,7 @@ async function openResult() {
     } finally {
       if (current()) {
         sendingEpoch = 0;
+        updateActions();
         void send();
       }
     }
@@ -133,15 +160,20 @@ async function openResult() {
         retries = 0;
         filter.disabled = false;
         controls.hidden = false;
+        actions.connected(event.question);
         render();
+        updateActions();
         void send();
-      } else if (event.kind !== "selection" || event.connectionVersion !== connectionVersion) return unavailable();
+      } else if (event.connectionVersion !== connectionVersion) return unavailable();
+      else if (event.kind === "action") return actions.receive(event);
+      else if (event.kind !== "selection") return unavailable();
       status.dataset.selectionVersion = String(event.selectionVersion);
     };
     ws.onclose = ({ code }) => {
       if (lifetime.signal.aborted || socket !== ws) return;
       clearTimeout(connectTimer);
       connectionVersion = 0;
+      actions.disconnected();
       filter.disabled = true;
       if (code === 4001 || retries === 3) return unavailable();
       retryTimer = setTimeout(connect, 200 * 2 ** retries++);
