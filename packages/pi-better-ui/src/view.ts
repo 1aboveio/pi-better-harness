@@ -1,4 +1,4 @@
-import { Type } from "typebox";
+import { Type, type TSchema } from "typebox";
 
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 const MAX_ROWS = 2000;
@@ -12,16 +12,74 @@ const token = Type.String({ minLength: 1, maxLength: MAX_TOKEN });
 const key = Type.Union([token, Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER })]);
 export const bindSchema = Type.Object({ name: token }, strict);
 export const bindResultSchema = Type.Object({ ref: token }, strict);
+const publicCell = Type.Union([Type.String({ maxLength: MAX_CELL }), Type.Number(), Type.Boolean(), Type.Null()]);
+export const RESULT_PAGE_INTENT = "result-page";
+export const resultPageIntentSchema = Type.Literal(RESULT_PAGE_INTENT, {
+  description: "Set only when the current user turn explicitly requests interactive display as its own output. Understand the request in context. Translation or quoted instructions, discussion of an existing UI, text-only requests, negation, and previous turns do not request a new page.",
+});
+// Strict provider schemas can require all keys. Null represents omission on either branch.
+const optional = <T extends TSchema>(schema: T) => Type.Optional(Type.Union([schema, Type.Null()]));
 export const renderSchema = Type.Object({
-  ref: token,
+  ref: optional(token),
   title: token,
-  path: Type.Array(token, { maxItems: 16 }),
-  key: Type.Optional(token),
-  columns: Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 }),
-  details: Type.Optional(Type.Array(token, { maxItems: 12 })),
-  fields: Type.Optional(token),
-  includeKeys: Type.Optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
+  path: optional(Type.Array(token, { maxItems: 16 })),
+  key: optional(token),
+  columns: optional(Type.Array(Type.Object({ field: token, label: token }, strict), { minItems: 1, maxItems: 12 })),
+  details: optional(Type.Array(token, { maxItems: 12 })),
+  fields: optional(token),
+  includeKeys: optional(Type.Array(key, { maxItems: MAX_ROWS, description: "Omit to show all rows. Include only known keys to show a subset. An empty array shows no rows." })),
+  intent: optional(resultPageIntentSchema),
+  publicQuestion: optional(Type.String({ minLength: 1, maxLength: 512,
+    description: "With title, intent and publicTable, ask the user to choose one public row now. Omit for an optional result after the complete answer." })),
+  publicTable: optional(Type.Object({
+    columns: Type.Array(token, { minItems: 1, maxItems: 12 }),
+    rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
+  }, { ...strict, description: "Optional browser page for public content only. Use with title and intent. Native selection uses ref, path and columns." })),
 }, strict);
+
+export function usesResultPage(input: Record<string, unknown>): boolean {
+  return input.publicTable != null || input.intent != null;
+}
+
+export function omitNullRenderOptions(input: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(input).filter(([key, value]) =>
+    value !== null || key === "title" || !Object.hasOwn(renderSchema.properties, key)));
+}
+
+export type ResultTable = { title: string; columns: string[]; rows: string[][] };
+
+export function publicQuestion(value: unknown, table: ResultTable, view: string): Projection {
+  if (typeof value !== "string" || !value.trim() || value.length > 512 || plain(value) !== value || !table.rows.length) {
+    throw new Error("Supply a plain question of at most 512 characters and at least one public row.");
+  }
+  return { view, title: value, source: "Public result", readAt: new Date().toISOString(), selectable: true,
+    columns: table.columns.map((label, field) => ({ field: String(field), label })), details: [],
+    rows: table.rows.map((cells, key) => ({ key, cells, details: [], fields: [] })) };
+}
+
+export function publicTable(input: unknown): string {
+  if (!record(input) || !properties(input, ["title", "publicTable", "intent"]) || !safeToken(input.title) ||
+      !record(input.publicTable) || !properties(input.publicTable, ["columns", "rows"])) {
+    throw new Error("Supply only title, intent, and a public table.");
+  }
+  const { columns, rows } = input.publicTable;
+  if (!list(columns, 12, safeToken) || !columns.length || !Array.isArray(rows) || rows.length > MAX_ROWS) {
+    throw new Error("Use 1–12 column labels and at most 2,000 rows.");
+  }
+  const cells: string[][] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== columns.length) throw new Error("Each row must match the table columns.");
+    cells.push(row.map((value: unknown) => {
+      if (value === null) return "";
+      if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) return String(value);
+      if (typeof value === "string" && value.length <= MAX_CELL) return plain(value);
+      throw new Error("Use only short text, finite numbers, booleans or null in cells.");
+    }));
+  }
+  const body = JSON.stringify({ title: input.title, columns, rows: cells } satisfies ResultTable);
+  if (Buffer.byteLength(body) > 512 * 1024) throw new Error("The public table exceeds 512 KiB.");
+  return body;
+}
 
 export type RowKey = string | number;
 export type Row = { key?: RowKey; cells: string[]; details: string[]; fields: string[] };
