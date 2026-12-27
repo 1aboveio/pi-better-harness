@@ -21,9 +21,9 @@ export function registerUiGen(pi: ExtensionAPI): void {
     // Pi expands the shipped skill on the original message, keeping its images and arguments.
     return { action: "transform", text: args ? `${skill} ${args}` : skill };
   });
-  pi.on("before_agent_start", ({ prompt }, ctx) => {
-    if (pending?.session === ctx.sessionManager.getSessionId() && pending.workspace === ctx.cwd &&
-        prompt.startsWith('<skill name="ui-gen" ')) pending.expanded = prompt;
+  pi.on("before_agent_start", (event, ctx) => {
+    if ("prompt" in event && pending?.session === ctx.sessionManager.getSessionId() && pending.workspace === ctx.cwd &&
+        event.prompt.startsWith('<skill name="ui-gen" ')) pending.expanded = event.prompt;
     else pending = undefined;
   });
   pi.on("message_end", ({ message }, ctx) => {

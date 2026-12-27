@@ -75,9 +75,11 @@ test("actual slash alias preserves arguments and leaves Pi to expand the skill",
     ui: { notify: (text: string) => notices.push(text) } };
   const invoke = (text: string, source = "interactive", streamingBehavior?: string) => hooks.get("input")!({ text, source, streamingBehavior, images: [{ type: "image" }] }, ctx);
   const expanded = '<skill name="ui-gen" location="/fixture/SKILL.md">\nInstalled instructions.\n</skill>\n\n"page query"';
+  const begin = (event: unknown, owner = ctx) => assert.equal(hooks.get("before_agent_start")!(event, owner), undefined);
+  const endUser = (text: string, owner = ctx) => hooks.get("message_end")!({ message: { role: "user", content: [{ type: "text", text }] } }, owner);
   const start = (owner = ctx, prompt = expanded) => {
-    assert.equal(hooks.get("before_agent_start")!({ systemPrompt: "System", prompt }, owner), undefined);
-    return hooks.get("message_end")!({ message: { role: "user", content: [{ type: "text", text: expanded }] } }, owner);
+    begin({ systemPrompt: "System", prompt }, owner);
+    return endUser(expanded, owner);
   };
   const provenance = () => {
     const change = start() as { message: { role: string; content: { text: string }[] } };
@@ -106,6 +108,17 @@ test("actual slash alias preserves arguments and leaves Pi to expand the skill",
   assert.equal(start(), undefined);
   invoke("/ui-gen query");
   assert.equal(start(ctx, "Unexpanded input"), undefined);
+
+  // A custom kickoff can interrupt an invocation even after the prompt was captured.
+  invoke('/ui-gen "page query"');
+  begin({ messageType: "user", systemPrompt: "System", prompt: expanded });
+  const beforeCustom = notices.length;
+  begin({ messageType: "custom", systemPrompt: "System", message: { role: "custom", content: expanded } });
+  assert.equal(start(), undefined, "The custom start must discard the pending invocation");
+  invoke("An unrelated user question");
+  begin({ messageType: "user", systemPrompt: "System", prompt: "An unrelated user question" });
+  assert.equal(endUser("An unrelated user question"), undefined);
+  assert.equal(notices.length, beforeCustom);
 });
 
 test("page admission requires the typed signal regardless of quoted or pasted user text", async () => {
