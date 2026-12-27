@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import { ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { SessionManager, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import goalExtension from "pi-better-goal/src/index.ts";
+import { createGoalSnapshot, currentGoalSnapshot, goalSetEntry, goalWithStatus } from "pi-better-goal/src/goal-state.ts";
+import { EXTENSION_NAME as goalEntryType } from "pi-better-goal/src/types.ts";
 import { installMinimalOutputHook } from "../extensions/minimal-output/hook.ts";
+import { harnessSettingsPath } from "../extensions/shared-harness-settings.ts";
+import { goalModeSnapshot, setGoalMode } from "../extensions/user-proxy/goal-mode.ts";
 import userProxy from "../extensions/user-proxy/index.ts";
+import taskContext from "../extensions/task-context/index.ts";
 import { OUTCOME_ENTRY, prepareOutcome } from "../extensions/task-context/outcome-state.ts";
-import { setAutoMode, setAutoModeForScope, setAutoModePreferences } from "../extensions/user-proxy/settings.ts";
+import { readAutoMode, setAutoMode, setAutoModeForScope, setAutoModePreferences } from "../extensions/user-proxy/settings.ts";
 import { callbackQuestionCompletion, goalQuestionCompletion, intent, nativeQuestionSession, question,
   questionCallId } from "./fixtures/user-proxy-native.mjs";
 
@@ -36,6 +45,133 @@ async function proxySession(t, { mode, activeGoal = false, questions, instructio
   if (mode !== "off") setAutoMode(owner.ctx, mode);
   return { ...owner, prompts, resolve: output.resolve, reject: output.reject, waitForDecision: () => owner.duringQuestion(started.promise, "User Proxy inference") };
 }
+
+function goalPanel(t) {
+  let panel;
+  return {
+    extension(pi) {
+      pi.on("session_start", (_event, ctx) => {
+        t.mock.method(ctx.ui, "setWidget", (key, factory) => {
+          if (key === "background-work-list") panel = factory?.({ requestRender() {} }, ctx.ui.theme);
+        });
+      });
+      taskContext(pi);
+    },
+    async restore(owner) {
+      const oldLeafId = owner.manager.getLeafId();
+      const newLeafId = owner.manager.appendCustomEntry(goalEntryType, goalSetEntry(createGoalSnapshot(intent, null), "command"));
+      await owner.session.extensionRunner.emit({ type: "session_tree", oldLeafId, newLeafId });
+    },
+    text() { return stripVTControlCharacters(panel.render(100).join("\n")); },
+  };
+}
+
+function otherSession(owner) {
+  const ctx = { cwd: owner.ctx.cwd, sessionManager: SessionManager.inMemory(owner.ctx.cwd) };
+  assert.notEqual(ctx.sessionManager.getSessionId(), owner.ctx.sessionManager.getSessionId());
+  return ctx;
+}
+
+function assertRedrawsUseCachedMode(t, panel) {
+  const settingsPath = harnessSettingsPath();
+  const stat = t.mock.method(fs, "statSync");
+  const read = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  try {
+    for (let i = 0; i < 60; i++) assert.match(panel.text(), /Ask me/);
+    for (const { mock } of [stat, read]) {
+      assert.equal(mock.calls.filter(({ arguments: [path] }) => path === settingsPath).length, 0);
+    }
+  } finally {
+    stat.mock.restore();
+    read.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+for (const scope of ["workspace", "all"]) {
+  test(`an opt-in at ${scope} scope discovered at question admission refreshes the Goal without answering that question`, { timeout }, async t => {
+    const panel = goalPanel(t);
+    let changeDefault;
+    const owner = await proxySession(t, { mode: "off", extensions: [panel.extension, goalExtension, pi => {
+      pi.on("tool_call", event => {
+        if (event.toolCallId === "first-inherited-question") changeDefault();
+      });
+    }] });
+    await panel.restore(owner);
+    const peer = otherSession(owner);
+    changeDefault = () => {
+      setAutoModeForScope(peer, scope, "auto");
+      if (scope === "workspace") assertRedrawsUseCachedMode(t, panel);
+    };
+    assert.match(panel.text(), /Ask me/);
+
+    owner.start({ id: "first-inherited-question" });
+    await owner.pending();
+    assert.match(panel.text(), /Autopilot/);
+    assert.deepEqual(owner.prompts, []);
+    owner.assertPending();
+    await owner.manualAnswer();
+    const manual = await owner.finish([offset]);
+    assert.equal(manual.result.details.userProxy, undefined);
+    assert.deepEqual(owner.receipts, []);
+
+    owner.start();
+    await owner.pending();
+    await owner.waitForDecision();
+    owner.resolve(recommendation);
+    const automatic = await owner.finish([keyset]);
+    assertAutomatic(owner, automatic, recommendation);
+    assert.equal(automatic.result.details.userProxy.scope, scope);
+  });
+}
+
+test("a different Pi process revoking inherited Autopilot refreshes the Goal and invalidates an unsent answer", { timeout }, async t => {
+  const panel = goalPanel(t);
+  const owner = await proxySession(t, { mode: "off", extensions: [panel.extension, goalExtension] });
+  await panel.restore(owner);
+  const peer = otherSession(owner);
+  setAutoModeForScope(peer, "workspace", "auto");
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+  assert.match(panel.text(), /Autopilot/);
+
+  const settingsUrl = new URL("../extensions/user-proxy/settings.ts", import.meta.url).href;
+  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+    import { SessionManager } from "@earendil-works/pi-coding-agent";
+    import { setAutoModeForScope } from ${JSON.stringify(settingsUrl)};
+    const [cwd] = process.argv.slice(1);
+    setAutoModeForScope({ cwd, sessionManager: SessionManager.inMemory(cwd) }, "workspace", "off");
+  `, owner.ctx.cwd], { timeout: 4000 });
+  owner.resolve(recommendation);
+  assert.equal((await owner.waitForAudit()).receipt, "manual");
+  assert.match(panel.text(), /Ask me/);
+  owner.assertPending();
+  await owner.manualAnswer();
+  assert.equal((await owner.finish([offset])).result.details.userProxy, undefined);
+  assert.deepEqual(owner.receipts, []);
+});
+
+test("a shared default change leaves an explicit Goal opt-in in effect for an unsent answer", { timeout }, async t => {
+  const panel = goalPanel(t);
+  const owner = await proxySession(t, { mode: "off", extensions: [panel.extension, goalExtension] });
+  await panel.restore(owner);
+  const peer = otherSession(owner);
+  setAutoModeForScope(peer, "all", "auto");
+  const { goalId } = currentGoalSnapshot(owner.ctx);
+  setGoalMode(owner.pi, owner.ctx, goalId, "auto");
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+
+  setAutoModeForScope(peer, "all", "off");
+  owner.resolve(recommendation);
+  const finished = await owner.finish([keyset]);
+  assertAutomatic(owner, finished, recommendation);
+  assert.equal(finished.result.details.userProxy.scope, "goal");
+  assert.match(panel.text(), /Autopilot/);
+});
 
 for (const [name, change] of [
   ["disable and re-enable", owner => { setAutoMode(owner.ctx, "off"); setAutoMode(owner.ctx, "auto"); }],
@@ -306,6 +442,87 @@ for (const activeGoal of [false, true]) {
     assertAutomatic(owner, finished, recommendation);
     if (goalWork) goalWork.assertDelivered(finished.entries);
     else callback.assertDelivered(owner, finished.entries);
+  });
+}
+
+test("Goal Ask me keeps the native question open despite a session Autopilot opt-in", { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "auto", activeGoal: true });
+  const { goalId } = currentGoalSnapshot(owner.ctx);
+  setGoalMode(owner.pi, owner.ctx, goalId, "off");
+  owner.start();
+  await owner.pending();
+  owner.assertPending();
+  await owner.manualAnswer();
+  const { result, entries } = await owner.finish([offset]);
+  assert.equal(result.details.userProxy, undefined);
+  assert.deepEqual(owner.prompts, []);
+  assert.deepEqual(goalModeSnapshot(entries, goalId), { mode: "off", decisions: [] });
+  assert.equal(readAutoMode(owner.ctx).mode, "auto");
+});
+
+test("Goal Autopilot answers with the default Off and exposes delivered history after reload", { timeout }, async t => {
+  const owner = await proxySession(t, { mode: "off", activeGoal: true });
+  const { goalId } = currentGoalSnapshot(owner.ctx);
+  setGoalMode(owner.pi, owner.ctx, goalId, "auto");
+  owner.appendUserInstruction(intent);
+  owner.manager.setSessionFile(owner.manager.getSessionFile());
+  const snapshots = [];
+  owner.pi.events.on("harness-user-proxy:recorded", () => snapshots.push(goalModeSnapshot(owner.manager.getBranch(), goalId)));
+  owner.start();
+  await owner.pending();
+  await owner.waitForDecision();
+  owner.resolve(recommendation);
+  const finished = await owner.finish([keyset]);
+  assertAutomatic(owner, finished, recommendation);
+  assert.equal(finished.result.details.userProxy.goalId, goalId);
+  assert.equal(finished.audit[0].goalId, goalId);
+  assert.equal(finished.audit[0].scope, "goal");
+  const expected = { mode: "auto", decisions: [`Question: ${question.question} · Choice: ${keyset.answer} · Reason: ${recommendation.rationale}`] };
+  assert.deepEqual(snapshots, [expected]);
+  assert.deepEqual(goalModeSnapshot(finished.entries, goalId), expected);
+  assert.equal(readAutoMode(owner.ctx).mode, "off");
+});
+
+for (const scenario of ["toggle twice", "change persisted mode", "pause while deciding", "approval required"]) {
+  test(`Goal Autopilot leaves the native question manual when users ${scenario === "approval required" ? "must approve" : scenario}`, { timeout }, async t => {
+    const approval = scenario === "approval required";
+    const owner = await proxySession(t, { mode: "off", activeGoal: true,
+      ...(approval && { questions: [{ ...question, question: "Approve the operation?" }] }) });
+    const goal = currentGoalSnapshot(owner.ctx);
+    const { goalId } = goal;
+    setGoalMode(owner.pi, owner.ctx, goalId, "off");
+    const askMe = owner.manager.getLeafEntry();
+    setGoalMode(owner.pi, owner.ctx, goalId, "auto");
+    owner.start();
+    await owner.pending();
+    if (approval) {
+      assert.deepEqual(owner.prompts, []);
+    } else {
+      const { signal } = await owner.waitForDecision();
+      if (scenario === "toggle twice") {
+        setGoalMode(owner.pi, owner.ctx, goalId, "off");
+        setGoalMode(owner.pi, owner.ctx, goalId, "auto");
+        assert.equal(signal.aborted, true);
+      } else if (scenario === "change persisted mode") {
+        // A branch update with no local event still invalidates delivery.
+        owner.manager.appendCustomEntry(askMe.customType, askMe.data);
+      } else {
+        owner.manager.appendCustomEntry(goalEntryType, goalSetEntry(goalWithStatus(goal, "paused"), "command"));
+      }
+      owner.resolve(recommendation);
+    }
+    const audit = await owner.waitForAudit();
+    assert.equal(audit.receipt, "manual");
+    assert.equal(audit.goalId, goalId);
+    if (approval) assert.equal(audit.reason, "Decision requires the user");
+    owner.assertPending();
+    if (scenario === "pause while deciding") {
+      owner.manager.appendCustomEntry(goalEntryType, goalSetEntry(goal, "command"));
+    }
+    await owner.manualAnswer();
+    const { entries, result } = await owner.finish([offset]);
+    assert.equal(result.details.userProxy, undefined);
+    assert.deepEqual(goalModeSnapshot(entries, goalId).decisions, []);
   });
 }
 

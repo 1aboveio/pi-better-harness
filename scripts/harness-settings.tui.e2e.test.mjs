@@ -19,10 +19,11 @@ const piCli = process.env.PI_HARNESS_SETTINGS_CLI ?? join(root, "node_modules/.b
 const mouseRouting = existsSync(join(dirname(createRequire(realpathSync(piCli)).resolve("@earendil-works/pi-tui")), "tui-alt-screen.js"));
 const q = text => `'${text.replaceAll("'", "'\\''")}'`;
 
-test("real TUI hub saves scoped Autopilot, autosaves callback mode, and routes packages without model requests", { skip: spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0 }, async t => {
+test("real TUI hub saves scoped decision defaults, autosaves callback mode, and routes packages without model requests", { skip: spawnSync("tmux", ["-V"], { stdio: "ignore" }).status !== 0 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "pi-harness-settings-"));
   const socket = `harness-settings-${process.pid}`;
   const log = join(dir, "calls.jsonl");
+  const defaultsLog = join(dir, "defaults-changed.jsonl");
   const ready = join(dir, "ready");
   const fixture = join(dir, "fixture.mjs");
   const agent = join(dir, "agent");
@@ -32,6 +33,9 @@ function streamSimple(){
   throw new Error('Settings must not invoke the model');
 }
 export default function(pi){
+  pi.events.on('harness-user-proxy:defaults-changed', event => {
+    appendFileSync(${JSON.stringify(defaultsLog)}, JSON.stringify(event)+'\\n');
+  });
   pi.registerProvider('harness-test',{api:'harness-test-api',apiKey:'fake',baseUrl:'http://localhost:0',streamSimple,
     models:[{id:'local',name:'Local test',reasoning:false,input:['text'],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:100000,maxTokens:4096}]});
   pi.on('session_start',async(_e,ctx)=>{
@@ -49,7 +53,7 @@ export default function(pi){
         api:'harness-test-api',provider:'harness-test',model:'local',stopReason:'stop',timestamp:0,
         usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}});
     }
-    writeFileSync(${JSON.stringify(ready)},JSON.stringify({sessionFile:ctx.sessionManager.getSessionFile()}));
+    writeFileSync(${JSON.stringify(ready)},JSON.stringify({sessionFile:ctx.sessionManager.getSessionFile(),sessionId:ctx.sessionManager.getSessionId()}));
   });
 }`;
   const tmux = (...args) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8" });
@@ -95,6 +99,7 @@ export default function(pi){
     assert.fail(`Could not select ${label}`);
   };
   const calls = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+  const defaultsEvents = () => existsSync(defaultsLog) ? readFileSync(defaultsLog, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
   let started = false;
   const failures = [];
   try {
@@ -108,32 +113,35 @@ export default function(pi){
       "new-session", "-d", "-s", "test", "-x", "100", "-y", "32", command);
     started = true;
     wait(() => existsSync(ready));
-    const originalSessionFile = JSON.parse(readFileSync(ready, "utf8")).sessionFile;
+    const { sessionFile: originalSessionFile, sessionId } = JSON.parse(readFileSync(ready, "utf8"));
     assert.equal(typeof originalSessionFile, "string");
+    assert.equal(typeof sessionId, "string");
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings") && /Auto-start Goals\s+Off/.test(pane));
     select("Autopilot");
-    wait(pane => /^> Autopilot\s+Off · Default/m.test(pane));
-    assert.match(screen(), /Let AI handle routine decisions within your existing permissions\./);
+    wait(pane => /^> Autopilot\s+Ask me · Default/m.test(pane));
+    assert.match(screen(), /Required approvals still ask you\./);
     key("Enter");
-    wait(pane => /^> Current session \(Inherit\)/m.test(pane) && pane.includes("This workspace (Inherit)") && pane.includes("All sessions (Off)"));
+    wait(pane => /^> Current session \(Inherit\)/m.test(pane) && pane.includes("This workspace (Inherit)") && pane.includes("All sessions (Ask me)"));
     key("Enter");
-    wait(pane => pane.includes("Autopilot · Current session") && pane.includes("→ Off"));
+    wait(pane => pane.includes("Decision default · Current session") && pane.includes("→ Ask me"));
     assert.doesNotMatch(screen(), /Shadow/);
     key("Down"); key("Enter");
-    wait(pane => pane.includes("Autopilot · On · Current session"));
+    wait(pane => pane.includes("Decision defaults · Autopilot · Current session") && defaultsEvents().length >= 1);
+    assert.deepEqual(defaultsEvents(), [{ sessionId }]);
     key("Up");
     wait(pane => /^> Decision preferences/m.test(pane));
     key("Enter");
     wait(pane => pane.includes("Decision preferences") && pane.includes("newline"));
     send("Prefer reversible changes."); key("Enter");
-    wait(pane => pane.includes("Autopilot · On · Current session"));
+    wait(pane => pane.includes("Decision defaults · Autopilot · Current session") && defaultsEvents().length >= 2);
+    assert.deepEqual(defaultsEvents(), [{ sessionId }, { sessionId }]);
     key("Up"); key("Enter");
     wait(pane => pane.includes("Prefer reversible changes.") && pane.includes("newline"));
     key("Escape");
-    wait(pane => pane.includes("Autopilot · On · Current session"));
+    wait(pane => pane.includes("Decision defaults · Autopilot · Current session"));
     key("Escape");
-    wait(pane => pane.includes("Harness settings") && /^> Autopilot\s+On · Current session/m.test(pane));
+    wait(pane => pane.includes("Harness settings") && /^> Autopilot\s+Autopilot · Current session/m.test(pane));
     select("Completion delivery");
     wait(pane => /Completion delivery\s+When idle/.test(pane) && pane.includes("Ctrl+S saves your default"));
     key("Enter");
@@ -141,7 +149,8 @@ export default function(pi){
     const preferences = join(agent, "settings.json");
     assert.equal(JSON.parse(readFileSync(preferences, "utf8")).piBetterHarness?.callbacks, undefined, "changing the session must not save a global default");
     key("Escape");
-    wait(pane => !pane.includes("Harness settings"));
+    wait(pane => !pane.includes("Harness settings") && defaultsEvents().length >= 3);
+    assert.deepEqual(defaultsEvents(), [{ sessionId }, { sessionId }, { sessionId }]);
     send("/better-harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
     select("Completion delivery");
@@ -185,14 +194,16 @@ export default function(pi){
     wait(pane => /Tool output\s+Compact/.test(pane) && pane.includes("Setting saved"));
     key("Escape");
     wait(pane => !pane.includes("Harness settings"));
-    const compactBorder = "≡ View Flat  ⚒ Tools Compact  ✈ Autopilot ● On";
+    const compactBorder = "≡ View Flat  ⚒ Tools Compact";
     const navigator = wait(pane => pane.includes(compactBorder));
-    assert.match(navigator, /^─+ ≡ View Flat  ⚒ Tools Compact  ✈ Autopilot ● On  ─$/m);
-    const border = pane => pane.split("\n").find(line => line.startsWith("─") && line.includes("Autopilot"));
+    assert.match(navigator, /^─+ ≡ View Flat  ⚒ Tools Compact ─$/m);
+    const border = pane => pane.split("\n").find(line => line.startsWith("─") && line.includes("≡"));
     t.diagnostic(border(navigator));
     tmux("resize-window", "-t", "test", "-x", "40", "-y", "28");
-    const narrow = wait(pane => border(pane)?.includes("≡ Flat  ⚒ Compact  ✈ Autopilot ● On"));
-    assert.equal(border(narrow).length, 40);
+    wait(pane => border(pane)?.length === 40 && border(pane).includes(compactBorder));
+    tmux("resize-window", "-t", "test", "-x", "24", "-y", "28");
+    const narrow = wait(pane => /^─+ ≡ Flat  ⚒ Compact ─$/m.test(pane));
+    assert.equal(border(narrow).length, 24);
     t.diagnostic(border(narrow));
     tmux("resize-window", "-t", "test", "-x", "100", "-y", "32");
     wait(pane => border(pane) === border(navigator));
@@ -206,23 +217,21 @@ export default function(pi){
       };
       send("keep this draft");
       wait(pane => pane.includes("keep this draft"));
-      clickBorder("✈");
-      const off = wait(pane => pane.includes("Autopilot ○ Off") && pane.includes("keep this draft"));
-      assert.equal(border(off).indexOf("Autopilot"), border(navigator).indexOf("Autopilot"));
-      t.diagnostic(border(off));
-      clickBorder("Autopilot");
-      wait(pane => pane.includes("Autopilot ● On") && pane.includes("keep this draft"));
+      clickBorder("≡");
+      wait(pane => border(pane)?.includes("View Tree") && pane.includes("keep this draft"));
+      clickBorder("View Tree");
+      wait(pane => border(pane)?.includes("View Flat") && pane.includes("keep this draft"));
       clickBorder("⚒");
-      const full = wait(pane => pane.includes("Tools Full") && !pane.includes("2 tool calls"));
+      const full = wait(pane => pane.includes("Tools Full") && pane.includes("keep this draft") && !pane.includes("2 tool calls"));
       assert.equal(border(full).indexOf("Tools"), border(navigator).indexOf("Tools"));
       t.diagnostic(border(full));
       clickBorder("Tools Full");
-      wait(pane => pane.includes("Tools Compact") && pane.includes("2 tool calls"));
+      wait(pane => pane.includes("Tools Compact") && pane.includes("keep this draft") && pane.includes("2 tool calls"));
       key("C-u");
       wait(pane => !pane.includes("keep this draft"));
     }
     send("\x1b[200~/harness-settings tool-output normal\x1b[201~"); key("Enter");
-    wait(pane => /≡ View Flat  ⚒ Tools Full +✈ Autopilot ● On/.test(pane) && !pane.includes("2 tool calls"));
+    wait(pane => /^─+ ≡ View Flat  ⚒ Tools Full {4}─$/m.test(pane) && !pane.includes("2 tool calls"));
     send("\x1b[200~/harness-settings tool-output minimal\x1b[201~"); key("Enter");
     const folded = wait(pane => pane.includes(compactBorder) && pane.includes("2 tool calls") && pane.includes("Settings journey answer"));
     assert.equal(folded.includes("TOOL_DETAIL_SENTINEL"), false);
@@ -272,7 +281,7 @@ export default function(pi){
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
     select("Autopilot");
-    assert.match(screen(), /^> Autopilot\s+On · Current session/m);
+    assert.match(screen(), /^> Autopilot\s+Autopilot · Current session/m);
     select("Completion delivery");
     assert.match(screen(), /Completion delivery\s+During run/);
     select("Tool output");
@@ -295,7 +304,7 @@ export default function(pi){
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
     select("Autopilot");
-    assert.match(screen(), /^> Autopilot\s+Off · Default/m);
+    assert.match(screen(), /^> Autopilot\s+Ask me · Default/m);
     select("Completion delivery");
     wait(pane => /Completion delivery\s+During run/.test(pane) && pane.includes("Using the default."));
     key("Enter");
@@ -310,15 +319,19 @@ export default function(pi){
     send("/harness-settings"); key("Enter");
     wait(pane => pane.includes("Harness settings"));
     select("Autopilot");
-    assert.match(screen(), /^> Autopilot\s+On · Current session/m);
+    assert.match(screen(), /^> Autopilot\s+Autopilot · Current session/m);
     key("Enter");
-    wait(pane => /^> Current session \(On\)/m.test(pane));
+    wait(pane => /^> Current session \(Autopilot\)/m.test(pane));
     key("Enter");
-    wait(pane => pane.includes("Autopilot · Current session") && pane.includes("→ Off"));
+    wait(pane => pane.includes("Decision default · Current session") && pane.includes("→ Ask me"));
     key("Enter");
-    wait(pane => pane.includes("Autopilot · Off · Current session"));
+    wait(pane => pane.includes("Decision defaults · Ask me · Current session"));
+    key("Enter");
+    wait(pane => pane.includes("Decision default · Current session") && pane.includes("Inherit"));
+    key("Down"); key("Down"); key("Enter");
+    wait(pane => pane.includes("Decision defaults · Ask me · Default"));
     key("Escape");
-    wait(pane => pane.includes("Harness settings") && /^> Autopilot\s+Off · Current session/m.test(pane));
+    wait(pane => pane.includes("Harness settings") && /^> Autopilot\s+Ask me · Default/m.test(pane));
     select("Completion delivery");
     wait(pane => /Completion delivery\s+During run/.test(pane) && pane.includes("Using this session’s setting."));
     key("Escape");

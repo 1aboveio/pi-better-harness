@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const cli = process.env.PI_OUTCOME_TODO_TUI_CLI ?? process.env.PI_HARNESS_SETTINGS_CLI ?? join(root, "node_modules/.bin/pi");
 const installed = process.env.PI_HARNESS_SETTINGS_PACKAGE_DIR;
+const manualByEnvironment = process.env.PI_BETTER_GOAL_DISABLE_WAKE === "1" || process.env.PI_BETTER_EXTENSION_DISABLE_WAKE === "1";
 const harness = installed ?? join(root, "packages/pi-better-harness");
 const runtime = join(harness, "extensions/task-context/index.ts");
 const settings = join(harness, "extensions/settings/index.ts");
@@ -148,20 +149,22 @@ export default function(pi){
   const headerLine = frame => frame.split("\n").find(line => /^todo(?:\s|$)/.test(line));
   const assertNoHeader = frame => assert.equal(headerLine(frame), undefined, `Todo display must be off:\n${frame}`);
   const assertNoStandaloneGoal = frame => assert.doesNotMatch(frame, /^goal (?:active|paused|complete|budgetLimited)\b/m, `Goal must be owned by the combined header:\n${frame}`);
-  const goalLabel = "[Goal · Alt+G]";
+  const goalLabel = "Start Goal";
+  const goalLine = frame => frame.split("\n").find(line => /^goal  /.test(line));
+  const running = frame => /● Active.*Pause.*\d+:\d\d/.test(goalLine(frame) ?? "");
   const assertCompactOutcome = (frame, { bound = false, mutedPrefix } = {}) => {
     const rows = frame.split("\n");
     const index = rows.findIndex(line => /^todo(?:\s|$)/.test(line));
     assert.ok(index > 0, `compact Todo header must be visible:\n${frame}`);
     const header = rows[index];
     assert.match(header, /^todo\s+[▸▾]\s{2}0\/9 complete\b/, `Todo keeps the caret after its title and n/total on the left:\n${frame}`);
-    if (bound) assert.match(header, /goal active\s+\d+:\d{2}\s*$/, `bound Goal status and active clock stay on the right:\n${frame}`);
-    else assert.match(header, /goal saved\s*$/, "the saved Goal is visible before execution starts");
-    const subtitle = rows[index + 1] ?? "";
+    if (bound) assert.ok(running(frame), `Goal status and active clock stay together:\n${frame}`);
+    else assert.match(goalLine(frame), /Ready.*Ask me.*Start Goal/, "the saved Goal is visible before execution starts");
+    const subtitle = rows[index - 2] ?? "";
     assert.ok(subtitle.trimStart().startsWith(objective.slice(0, 24)), `accepted Outcome is the subtitle:\n${frame}`);
     assert.ok(subtitle.trimEnd().endsWith("..."), `the Outcome subtitle must truncate instead of wrap:\n${frame}`);
-    assert.equal(rows[index + 2]?.trim(), bound ? "" : goalLabel);
-    assert.ok(rows.slice(index + 3).some(line => /Journey task 1|step_1/.test(line)), "the checklist follows the blank row");
+    assert.equal(rows[index - 1]?.trim(), "");
+    assert.ok(rows.slice(index + 1).some(line => /Journey task 1|step_1/.test(line)), "the checklist follows the Todo heading");
     assert.equal(rows.filter(line => /^\s*outcome\b/i.test(line)).length, 0, "no separate Outcome line is allowed");
     if (mutedPrefix) {
       const ansiRows = ansiScreen().split("\n").filter(row => row.includes(objective.slice(0, 24)));
@@ -217,9 +220,9 @@ export default function(pi){
     command("SEED_OUTCOME_ONLY");
     wait(frame => frame.includes("Seed complete") && calls().length === 3);
     assert.equal(calls()[2].messages.findLast(message => message.role === "toolResult")?.isError, false, "an outcome alone must be accepted without a checklist");
-    const outcomeOnly = wait(frame => frame.split("\n").some(line => /^todo(?:\s|$)/.test(line)) && frame.split("\n")[frame.split("\n").findIndex(line => /^todo(?:\s|$)/.test(line)) + 1]?.includes(objective.slice(0, 24)));
+    const outcomeOnly = wait(frame => goalLine(frame)?.includes("Ready") && frame.includes(objective.slice(0, 24)));
     assert.ok(outcomeOnly.includes(goalLabel), "Goal is visible as soon as the objective is saved without a checklist");
-    assert.ok(outcomeOnly.split("\n").slice(outcomeOnly.split("\n").findIndex(line => /^todo(?:\s|$)/.test(line)) + 3).every(line => !/step_1|Journey task/.test(line)), "an outcome without a checklist must not invent one");
+    assertNoHeader(outcomeOnly);
 
     command("SEED_OUTCOME_TODO");
     const compact = wait(frame => /todo\s+[▸▾]\s{2}0\/9 complete/i.test(frame) && frame.includes("Seed complete"));
@@ -234,10 +237,12 @@ export default function(pi){
     command(`/harness-settings ledger attach ${ledgerId}`);
     const withLedger = wait(frame => /^\s*ledger 1\/3 complete · 2 open · next: Ship worker/m.test(frame) && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame));
     const ledgerRows = withLedger.split("\n");
-    const ledgerIndex = ledgerRows.findIndex(line => /^todo(?:\s|$)/.test(line));
-    assert.match(ledgerRows[ledgerIndex + 1], new RegExp(objective.slice(0, 24)), "the Outcome subtitle stays first");
-    assert.match(ledgerRows[ledgerIndex + 2], /^\s*ledger 1\/3 complete · 2 open · next: Ship worker/, "the existing Todo surface carries the ledger counts");
-    assert.equal(ledgerRows[ledgerIndex + 3].trim(), goalLabel);
+    const ledgerIndex = ledgerRows.indexOf(goalLine(withLedger));
+    if (manualByEnvironment) assert.match(ledgerRows[ledgerIndex + 1], /Manual · Auto-continue off/);
+    const subtitleIndex = ledgerIndex + (manualByEnvironment ? 2 : 1);
+    assert.match(ledgerRows[subtitleIndex], new RegExp(objective.slice(0, 24)), "the Outcome subtitle stays above the ledger");
+    assert.match(ledgerRows[subtitleIndex + 1], /^\s*ledger 1\/3 complete · 2 open · next: Ship worker/, "the existing Todo surface carries the ledger counts");
+    assert.ok(ledgerRows[ledgerIndex].includes(goalLabel));
     assert.equal(ledgerRows.filter(line => /^\s*ledger .*complete/.test(line)).length, 1, "the ledger adds no second widget");
     command("/harness-settings ledger detach");
     const withoutLedger = wait(frame => !/^\s*ledger .*complete/m.test(frame) && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame));
@@ -249,9 +254,9 @@ export default function(pi){
     const narrowIndex = narrowRows.findIndex(line => /^todo(?:\s|$)/.test(line));
     assert.ok(narrowIndex > 0, "the header survives 40 columns");
     assert.ok(narrowRows[narrowIndex].length <= 40, "the header fits 40 columns");
-    assert.ok(narrowRows[narrowIndex + 1].length <= 40, "the subtitle fits 40 columns");
-    assert.ok(narrowRows[narrowIndex + 1].trimEnd().endsWith("..."), "the subtitle truncates at 40 columns");
-    assert.equal(narrowRows[narrowIndex + 2].trim(), goalLabel);
+    assert.ok(narrowRows[narrowIndex - 2].length <= 40, "the subtitle fits 40 columns");
+    assert.ok(narrowRows[narrowIndex - 2].trimEnd().endsWith("..."), "the subtitle truncates at 40 columns");
+    assert.ok(narrow.includes(goalLabel));
     send("EDITOR_BOUNDARY_SENTINEL");
     const withEditor = wait(frame => frame.includes("EDITOR_BOUNDARY_SENTINEL") && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame));
     assert.equal(withEditor.split("\n").filter(line => /^todo(?:\s|$)/.test(line)).length, 1, "the header never wraps into a second Todo row");
@@ -261,7 +266,7 @@ export default function(pi){
     // The header is right-aligned to the real terminal width, so a >40-column
     // row proves Pi has repainted after the grow before the next assertion.
     wait(frame => {
-      const header = headerLine(frame);
+      const header = goalLine(frame);
       return header !== undefined && header.length > 40 && !frame.includes("EDITOR_BOUNDARY_SENTINEL");
     });
 
@@ -303,9 +308,9 @@ export default function(pi){
       wait(() => buttonRow() === resting);
       send(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
     } else {
-      key("M-g");
+      command("/goal resume");
     }
-    const bound = wait(frame => /goal active\s+\d+:\d{2}\s*$/m.test(frame) && calls().length === 6);
+    const bound = wait(frame => running(frame) && calls().length === 6);
     assert.ok(!bound.includes(goalLabel), "the started Goal loses its Goal button");
     assertCompactOutcome(bound, { bound: true, mutedPrefix });
     assertNoStandaloneGoal(bound);
@@ -315,16 +320,36 @@ export default function(pi){
     const standalone = wait(frame => /^goal active \d+:\d{2}\b/m.test(frame) && !headerLine(frame));
     assert.match(standalone, new RegExp(`^goal active \\d+:\\d{2} ${objective.slice(0, 10)}`, "m"), "display off returns the clock to Goal's standalone line");
     command("/harness-settings todo show");
-    const combined = wait(frame => /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && /active\s+\d+:\d{2}\s*$/m.test(frame));
+    const combined = wait(frame => /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && running(frame));
     assertNoStandaloneGoal(combined);
 
     assert.equal(calls().length, 6, "starting queues one turn and changing display queues none");
     assert.ok(calls().every(call => !String(call.systemPrompt).includes("LEGACY_PLAN_PROMPT")), "legacy prompt hooks must never run");
 
+    const mouse = process.env.PI_TODO_TUI_MOUSE === "1" && legacyFirst;
+    const clickControl = label => {
+      const rows = screen().split("\n");
+      const y = rows.findIndex(row => row.startsWith("goal  ") && row.includes(label)) + 1;
+      assert.ok(y, rows.join("\n"));
+      const x = rows[y - 1].indexOf(label) + 2;
+      send(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
+    };
+    if (mouse) {
+      send("keep this draft");
+      wait(frame => frame.includes("keep this draft"));
+      clickControl("Ask me");
+      wait(frame => frame.includes("Decisions for this goal") && /Approvals stay with\s+you/.test(frame));
+      key("Down");
+      key("Enter");
+      wait(frame => goalLine(frame)?.includes("Autopilot") && frame.includes("keep this draft"));
+      key("C-u");
+      assert.equal(calls().length, 6, "delegating decisions never starts a model turn");
+    }
     rmSync(ready, { force: true });
     command("/reload");
     wait(() => existsSync(ready));
-    const reloaded = wait(frame => frame.includes("Reloaded keybindings") && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && /active\s+\d+:\d{2}\s*$/m.test(frame));
+    const reloaded = wait(frame => frame.includes("Reloaded keybindings") && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && running(frame));
+    assert.ok(goalLine(reloaded).includes(mouse ? "Autopilot" : "Ask me"));
     assertCompactOutcome(reloaded, { bound: true, mutedPrefix });
     assertNoStandaloneGoal(reloaded);
     const reloadedState = probeState();
@@ -334,6 +359,23 @@ export default function(pi){
     assert.ok(!reloadedState.all.includes("work_ledger"), "reload keeps the unified interface free of a public ledger tool");
     assert.ok(["update_todo", "get_todo"].every(name => reloadedState.active.includes(name)), "reload must retain the enabled Todo and its saved history");
     assert.deepEqual(readFileSync(legacyEffects, "utf8").trim().split("\n").map(JSON.parse), ["factory", "shutdown", "factory", "shutdown", "factory", "shutdown"], "each reload must mask Plan again without leaking listeners");
+    if (mouse) {
+      clickControl("Pause");
+      wait(frame => /Paused.*Autopilot.*Resume/.test(goalLine(frame)));
+      assert.equal(calls().length, 6);
+      clickControl("Resume");
+      wait(frame => running(frame) && calls().length === 7);
+      if (!manualByEnvironment) command("/goal settings auto-continue off");
+      wait(frame => frame.includes("Manual · Auto-continue off") && goalLine(frame)?.includes("Continue"));
+      clickControl("Continue");
+      wait(frame => calls().length === 8 && goalLine(frame)?.includes("Continue"));
+      assert.equal(calls().length, 8, "Continue requests one manual turn");
+      clickControl("···");
+      wait(frame => frame.includes("Goal actions") && frame.includes("Decision history"));
+      key("Escape");
+      wait(frame => !frame.includes("Goal actions") && running(frame));
+      assert.equal(calls().length, 8, "opening and dismissing the menu does not wake the Goal");
+    }
   } finally {
     spawnSync("tmux", ["-L", socket, "kill-server"], { stdio: "ignore" });
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

@@ -94,14 +94,12 @@ To resume an `escape` pause, say so plainly ("go", "continue", "ok do it",
 With conversational resume enabled, while the goal is paused the agent has a `goal_resume` tool and is told to
 call it only for such a clear go-ahead, never for questions, "why...", "what
 about...", "let me think", or discussion. `goal_resume` resumes exactly as
-`/goal resume` does. You can always resume yourself with `/goal resume` or the
-`alt+g` hotkey. On a macOS terminal without Option-as-Meta, `alt+g` types `©`
-instead; use `/goal resume` there.
+`/goal resume` does. You can always resume yourself with `/goal resume`.
 
-To stop the loop until you say otherwise, use `/goal pause`. Only you can undo
-it, with `/goal resume` or `alt+g`: the agent's `goal_resume` refuses it. A goal paused because its
-bound command or workflow is unavailable follows the same rule. A later
-`escape` never softens an explicit pause. Pi's built-in commands (`/settings`, `/model`, `/session`,
+To stop the loop until you say otherwise, use `/goal pause`. Only you can resume
+it with `/goal resume`. A goal paused because its bound command or workflow is
+unavailable follows the same rule. A later `escape` never softens an explicit
+pause. Pi's built-in commands (`/settings`, `/model`, `/session`,
 and so on) and extension commands never change goal state; note that Pi only
 recognizes a built-in by its exact text, so `/settings session` is sent to the
 model as an ordinary message.
@@ -144,9 +142,9 @@ Use `on` to enable any control again.
   or workflow safety pauses still work. Completion menus and dialogs retain
   Escape cancellation with either value.
 
-None of these settings disables `/goal <objective>` kickoff, `/goal resume`, or
-`alt+g`. An explicit resume queues one continuation even when automation is off;
-later idle turns still respect `auto-continue`. Question-result harvesting and
+Goal kickoff with `/goal <objective>` and `/goal resume` remain available with
+these settings off. An explicit resume queues one continuation even when
+automation is off; later idle turns still respect `auto-continue`. Question-result harvesting and
 other extensions' callback delivery are unchanged.
 
 Changes are saved atomically to
@@ -169,6 +167,8 @@ does not change the active settings.
 
 `PI_BETTER_GOAL_DISABLE_WAKE=1` or `PI_BETTER_EXTENSION_DISABLE_WAKE=1`
 still overrides automatic wakes for the process, even with `auto-continue on`.
+**Continue** and `/goal resume` remain available for one manual turn on an idle
+standalone Goal.
 Inspection identifies that environment override. Neither environment switch
 disables goal kickoff, explicit resume, or conversational resume.
 
@@ -243,9 +243,10 @@ Any changed result, an interactive user input, `/goal resume`, or a
 background active-to-idle transition resets the retry ledger **before the
 retry limit is exhausted**. Once held, conversation, changed callback results,
 background drains, settings changes, and reload preserve the hold. Only
-`/goal resume` or `alt+g` reopens it without replacing the objective.
-`/goal resume` does not restart a non-held active or completed goal, and
-`goal_resume` remains restricted to escape-paused goals.
+`/goal resume` reopens it without replacing the objective.
+With automatic continuation off, `/goal resume` or **Continue** requests one
+turn for an idle standalone Goal. It never restarts a completed Goal. The
+`goal_resume` tool remains restricted to eligible pauses.
 
 For non-held goals, the background-drain reset is persisted as soon as the transition is observed,
 even during a foreground turn or while automatic wakes are disabled. Cancelling
@@ -308,7 +309,7 @@ evidence, not the earlier history. Agent-reported blockers remain distinct
 from runtime-observed refusals. Raw command lines and credential paths are not
 copied into these records.
 
-`/goal resume` or `alt+g` explicitly releases **one bounded retry** of the held
+`/goal resume` explicitly releases **one bounded retry** of the held
 operation and scope, with no extra confirmation dialog. It does not grant model
 permissions, erase blockers, establish success, switch execution to the
 foreground, copy credentials, or change authentication. Changed worker settings

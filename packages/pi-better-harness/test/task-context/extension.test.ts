@@ -34,6 +34,7 @@ process.on("exit", () => {
 
 test("Todo action completions expose valid commands with context", () => {
   assert.deepEqual(planArgumentCompletions(""), [
+    { value: "controls", label: "controls", description: "Open the current Goal’s actions and decision mode" },
     { value: "clear", label: "clear", description: "Remove the current Todo and keep its Goal" },
     { value: "hide", label: "hide", description: "Hide the Todo widget" },
     { value: "show", label: "show", description: "Restore automatic Todo display" },

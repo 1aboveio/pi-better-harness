@@ -1,4 +1,4 @@
-import type { Component } from "@earendil-works/pi-tui";
+import { sliceByColumn, type Component } from "@earendil-works/pi-tui";
 import { createNavigatorPointer, type NavigatorPointerHost } from "../shared-navigator-panels.js";
 import type { WorkflowFrame } from "./workflow-view.js";
 
@@ -31,29 +31,28 @@ export function createPlanWidget(
   actionAt?: (x: number, y: number) => (() => void) | undefined,
   divider?: { resizeAt: WorkflowFrame["resizeAt"]; save(share: number): void },
   tui?: NavigatorPointerHost,
-  goalButton?: () => { y: number; left: number; right: number } | undefined,
+  goalButton?: (x: number, y: number) => { y: number; left: number; right: number } | undefined,
 ): Component & { handleMouse(event: PlanMouseEvent): PlanMouseResult | undefined } {
   let lines: string[] = [];
   let drag: { start: number; width: number; shareAt(x: number): number; preview?: number } | undefined;
   let hover: PlanMouseEvent | undefined;
-  let goalHovered = false;
+  let goalHovered: ReturnType<NonNullable<typeof goalButton>>;
   const setPointer = tui && createNavigatorPointer(tui, () => {
     hover = undefined;
-    if (goalHovered) { goalHovered = false; tui.requestRender?.(); }
+    if (goalHovered) { goalHovered = undefined; tui.requestRender?.(); }
   });
   function updateHover(event?: PlanMouseEvent) {
     const previous = goalHovered;
-    goalHovered = false;
+    goalHovered = undefined;
     hover = undefined;
     if (event && event.x >= 0 && event.x < event.width && event.y >= 1 && event.y <= lines.length) {
       const y = event.y - 1;
       const shape = divider?.resizeAt(event.x, y) ? "col-resize" : actionAt?.(event.x, y) ? "pointer" : undefined;
       if (shape) {
-        const button = goalButton?.();
-        goalHovered = !!button && button.y === y && event.x >= button.left && event.x < button.right;
+        goalHovered = goalButton?.(event.x, y);
         hover = event;
         setPointer?.(shape);
-        return { handled: true as const, render: previous !== goalHovered };
+        return { handled: true as const, render: previous?.left !== goalHovered?.left || previous?.y !== goalHovered?.y };
       }
     }
     setPointer?.();
@@ -64,11 +63,11 @@ export function createPlanWidget(
       if (drag && drag.width !== width) drag = undefined;
       lines = render(width, isFoldable() ? isExpanded() ? "▾" : "▸" : undefined, drag?.preview);
       if (hover && !drag) updateHover(hover.width === width ? hover : undefined);
-      const button = goalHovered && goalButton?.();
+      const button = goalHovered;
       if (button) {
-        // This dedicated row has a plain indent followed by the styled button.
         const line = lines[button.y]!;
-        lines[button.y] = line.slice(0, button.left) + "\x1b[7m" + line.slice(button.left) + "\x1b[27m";
+        lines[button.y] = sliceByColumn(line, 0, button.left) + "\x1b[7m" + sliceByColumn(line, button.left, button.right - button.left) + "\x1b[27m"
+          + sliceByColumn(line, button.right, width - button.right);
       }
       return lines.length ? ["", ...lines] : [];
     },

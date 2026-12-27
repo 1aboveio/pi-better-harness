@@ -15,10 +15,10 @@ import type {
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 
 import extension, { goalArgumentCompletions, toolContext } from "./extension-fixture.js";
-import { currentGoalSnapshot, type ContinuationState } from "../src/goal-state.js";
+import { continuationStateEntry, createContinuationState, createGoalSnapshot, currentGoalSnapshot, goalSetEntry, type ContinuationState } from "../src/goal-state.js";
 import { goalPreferencesPath } from "../src/preferences.js";
 import type { PermissionHold } from "../src/permission-hold.js";
-import { TASK_CONTEXT_EVENT, type TaskContextRequest } from "../src/task-context.js";
+import { GOAL_PANEL_START_EVENT, TASK_CONTEXT_EVENT, type GoalPanelStartRequest, type TaskContextRequest } from "../src/task-context.js";
 import type { BackgroundProviderSnapshot, BackgroundTerminalResult } from "../src/types.js";
 import { harnessProducerSource, installedHarnessFixture, registeredProducerTools } from "./permission-producer-fixture.js";
 import { invokeBeforeAgentStart } from "./before-agent-start.js";
@@ -665,7 +665,7 @@ test("/goal resume reopens an active no-progress hold without replacing the goal
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
-test("interrupting held conversation cannot enable conversational resume, but the hotkey can reopen it", async (t) => {
+test("interrupting held conversation still requires /goal resume to reopen the hold", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const h = createContinuationHarness();
   const readyNextStep = todoContinuationSteps(h.events, 11);
@@ -687,7 +687,7 @@ test("interrupting held conversation cannot enable conversational resume, but th
   t.mock.timers.tick(720_000);
   await flushPromises();
   assert.equal(h.messages.length, before);
-  await h.shortcuts.get("alt+g")?.handler(h.ctx);
+  await h.commands.get("goal")?.handler("resume", h.ctx);
   assert.equal(latestGoal(h.entries)?.status, "active");
   assert.equal(latestContinuationState(h.entries)?.blocked, false);
   assert.equal(h.messages.length, before + 1);
@@ -895,29 +895,26 @@ test("legacy permission state neither pauses an active goal nor gates resume of 
     assert.equal(h.messages.length, before + 1, "legacy permissions do not suppress the ordinary wake");
   });
 
-  for (const control of ["command", "hotkey"] as const) {
-    await t.test(`a paused goal resumes by ${control}`, async (subtest) => {
-      subtest.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-      const h = createContinuationHarness();
-      subtest.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
-      h.entries.push(...legacyEntries("paused", "permission-blocker"));
-      await h.handlers.get("session_start")?.({}, h.ctx);
-      const inspected = await h.tools.get("get_goal")!.execute("inspect", {}, undefined, undefined, toolContext(h.ctx));
-      const goal = (inspected.details as { goal: { status: string; pauseReason?: string } }).goal;
-      assert.equal(goal.status, "paused");
-      assert.equal(goal.pauseReason, undefined, "the obsolete reason resolves to an ordinary pause");
-      subtest.mock.timers.tick(720_000);
-      await flushPromises();
-      assert.equal(h.messages.length, 0, "legacy paused goals are not auto-resumed");
+  await t.test("a paused goal resumes by /goal resume", async (subtest) => {
+    subtest.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+    const h = createContinuationHarness();
+    subtest.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
+    h.entries.push(...legacyEntries("paused", "permission-blocker"));
+    await h.handlers.get("session_start")?.({}, h.ctx);
+    const inspected = await h.tools.get("get_goal")!.execute("inspect", {}, undefined, undefined, toolContext(h.ctx));
+    const goal = (inspected.details as { goal: { status: string; pauseReason?: string } }).goal;
+    assert.equal(goal.status, "paused");
+    assert.equal(goal.pauseReason, undefined, "the obsolete reason resolves to an ordinary pause");
+    subtest.mock.timers.tick(720_000);
+    await flushPromises();
+    assert.equal(h.messages.length, 0, "legacy paused goals are not auto-resumed");
 
-      if (control === "command") await h.commands.get("goal")?.handler("resume", h.ctx);
-      else await h.shortcuts.get("alt+g")?.handler(h.ctx);
+    await h.commands.get("goal")?.handler("resume", h.ctx);
 
-      assert.equal(latestGoal(h.entries)?.status, "active");
-      assert.equal(h.messages.length, 1, "normal resume queues one continuation");
-      assert.deepEqual((await inspectPermissionHold(h)).blockers, [fixtureBlockers()[0]], "resume neither grants nor erases diagnostics");
-    });
-  }
+    assert.equal(latestGoal(h.entries)?.status, "active");
+    assert.equal(h.messages.length, 1, "normal resume queues one continuation");
+    assert.deepEqual((await inspectPermissionHold(h)).blockers, [fixtureBlockers()[0]], "resume neither grants nor erases diagnostics");
+  });
 });
 
 test("permission diagnostics do not replace active guidance, settings, or Escape pause", async (t) => {
@@ -1628,6 +1625,36 @@ test("obsolete concurrent provider results neither publish nor rearm a drain", a
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
+for (const flag of ["PI_BETTER_GOAL_DISABLE_WAKE", "PI_BETTER_EXTENSION_DISABLE_WAKE"]) {
+  test(`${flag} leaves an idle standalone Goal one manual turn per click`, async t => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+    isolatePreferences(t);
+    const original = process.env[flag];
+    process.env[flag] = "1";
+    t.after(() => { if (original === undefined) delete process.env[flag]; else process.env[flag] = original; });
+    const fresh = await import(`${new URL("../src/index.ts", import.meta.url).href}?manual-${flag}`);
+    const h = createContinuationHarness(undefined, { factory: fresh.default, hasUI: true, mode: "tui" });
+    const sessionId = "manual";
+    Object.assign(h.ctx.sessionManager, { getSessionId: () => sessionId });
+    t.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
+    const goal = createGoalSnapshot("Check the patch");
+    h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(goal, "runtime") });
+    await h.handlers.get("session_start")?.({}, h.ctx);
+    const state = panelRequest(h.events, { action: "state" });
+    assert.equal(state.autoContinue, false);
+    assert.equal(state.canContinue, true);
+    const request = { action: "resume", sessionId, goalId: goal.goalId } as const;
+    assert.equal(panelRequest(h.events, request).handled, true);
+    assert.equal(panelRequest(h.events, request).handled, undefined);
+    await settleNetworkFailure(h);
+    t.mock.timers.tick(120_000);
+    await flushPromises();
+    assert.equal(h.messages.length, 1);
+    await h.commands.get("goal")!.handler("resume", h.ctx);
+    assert.equal(h.messages.length, 2);
+  });
+}
+
 test("wake-disabled observation preserves an exhausted hold without automatic handoffs", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   isolatePreferences(t);
@@ -1649,11 +1676,12 @@ test("wake-disabled observation preserves an exhausted hold without automatic ha
   try {
     Object.assign(process.env, overrides);
     const fresh = await import(`${new URL("../src/index.ts", import.meta.url).href}?wake-disabled`);
-    const h = createContinuationHarness(undefined, { factory: fresh.default });
+    const h = createContinuationHarness(undefined, { factory: fresh.default, hasUI: true, mode: "tui" });
     const work = fixtureBackgroundWork(h);
     h.entries.push(...structuredClone(first.entries));
     await h.handlers.get("session_start")?.({}, h.ctx);
     await h.commands.get("goal")?.handler("settings auto-continue on", h.ctx);
+    assert.equal(panelRequest(h.events, { action: "state" }).autoContinue, false, "the environment overrides the saved preference");
     assert.deepEqual(latestContinuationState(h.entries), held);
     work.start();
     await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
@@ -2149,17 +2177,21 @@ test("an escape pause persisted by an older version stays paused after reload un
   assert.equal(second.messages.length, 1, "/goal resume queues the continuation");
 });
 
-test("the resume hotkey resumes any paused goal", async (t) => {
+test("a manual pause stays paused on Alt+G and resumes by /goal resume", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const { commands, handlers, messages, ctx, entries, shortcuts } = createContinuationHarness();
+  const { commands, handlers, messages, ctx, entries, shortcuts, terminalInput } = createContinuationHarness(undefined, { hasUI: true, mode: "tui" });
+  t.after(() => handlers.get("session_shutdown")?.({}, ctx));
   await handlers.get("session_start")?.({}, ctx);
   await commands.get("goal")?.handler("keep watching", ctx);
   await commands.get("goal")?.handler("pause", ctx);
   messages.length = 0;
 
-  const hotkey = shortcuts.get("alt+g");
-  assert.ok(hotkey, "alt+g is registered");
-  await hotkey.handler(ctx);
+  assert.equal(shortcuts.has("alt+g"), false, "Goal does not register Alt+G with Pi");
+  assert.deepEqual(terminalInput("\x1bg"), [undefined], "Goal leaves Alt+G terminal input to Pi");
+  assert.equal(latestGoal(entries)?.status, "paused");
+  assert.equal(messages.length, 0);
+
+  await commands.get("goal")?.handler("resume", ctx);
   assert.equal(latestGoal(entries)?.status, "active");
   assert.equal(messages.length, 1);
 });
@@ -2200,7 +2232,7 @@ test("an escape-paused goal tells the agent to converse and when it may resume",
   await commands.get("goal")?.handler("resume", ctx);
   await commands.get("goal")?.handler("pause", ctx);
   const sticky = await invokeBeforeAgentStart(handlers, ctx, "base");
-  assert.match(sticky.systemPrompt, /Only the user can resume this goal/);
+  assert.match(sticky.systemPrompt, /Only the user can resume this goal by running \/goal resume\./);
   assert.match(sticky.systemPrompt, /do not continue the goal's work until it is resumed/);
   assert.doesNotMatch(sticky.systemPrompt, /goal_resume|pressed escape/,
     "a manual pause requires human resume without inventing an interrupt");
@@ -2444,10 +2476,10 @@ test("all settings persist across extension recreation without disabling kickoff
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   assert.equal(h.activeTools().includes("goal_resume"), false);
   await h.commands.get("goal")?.handler("resume", h.ctx);
-  assert.equal(h.messages.length, 2, "explicit command queues a turn even with both settings off");
+  assert.equal(h.messages.length, 2, "explicit resume queues a turn after an interrupt with the controls off");
   await h.commands.get("goal")?.handler("pause", h.ctx);
-  await h.shortcuts.get("alt+g")!.handler(h.ctx);
-  assert.equal(h.messages.length, 3, "explicit hotkey queues a turn even with both settings off");
+  await h.commands.get("goal")?.handler("resume", h.ctx);
+  assert.equal(h.messages.length, 3, "explicit resume queues a turn after a manual pause with the controls off");
   assert.equal(latestGoal(h.entries)?.goalId, original);
   assert.equal(latestGoal(h.entries)?.status, "active");
   await settleNetworkFailure(h, readyNextStep);
@@ -2455,6 +2487,243 @@ test("all settings persist across extension recreation without disabling kickoff
   await flushPromises();
   assert.equal(h.messages.length, 3, "explicit resume does not re-enable automatic idle continuation");
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
+});
+
+test("Goal panel starts an exact saved Goal and applies lifecycle controls once in the current session", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 100_000 });
+  isolatePreferences(t);
+  const h = createPanelHarness(t);
+  const readyNextStep = todoContinuationSteps(h.events, 1);
+  let saved = { objective: "Ship the first change", status: "active" } as NonNullable<TaskContextRequest["savedGoal"]>;
+  h.events.on(TASK_CONTEXT_EVENT, (request: TaskContextRequest) => {
+    if (request.action === "adopt" && request.goalId) saved = { ...saved, goalId: request.goalId };
+    if (request.action === "saved") request.savedGoal = saved;
+  });
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  assert.equal(panelRequest(h.events, { action: "probe" }).available, true);
+  assert.equal(panelRequest(h.events, { action: "state" }).autoContinue, true);
+  assert.equal(h.panel({ action: "start", objective: "Stale objective" }).startedGoalId, undefined);
+  const start = h.panel({ action: "start", objective: saved.objective });
+  const goalId = start.startedGoalId;
+  assert.ok(goalId);
+  assert.equal(currentGoalSnapshot(h.ctx)?.goalId, goalId);
+  assert.equal(panelRequest(h.events, { action: "state" }).goalId, goalId);
+  assert.equal(h.panel({ action: "start", objective: saved.objective }).startedGoalId, undefined);
+  assert.equal(h.messages.length, 1, "a repeated start cannot send another kickoff");
+
+  h.setBusy(true);
+  await h.handlers.get("agent_start")?.({}, h.ctx);
+  assert.equal(panelRequest(h.events, { action: "pause", sessionId: "other-session", goalId }).handled, undefined);
+  assert.equal(h.panel({ action: "pause", goalId: "older-goal" }).handled, undefined);
+  assert.equal(h.panel({ action: "pause", goalId }).handled, true);
+  assert.equal(h.panel({ action: "pause", goalId }).handled, undefined);
+  assert.equal(h.getAborts(), 1);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  h.setBusy(false);
+  await h.handlers.get("agent_settled")?.({}, h.ctx);
+
+  await h.commands.get("goal")?.handler("settings auto-continue off", h.ctx);
+  assert.equal(panelRequest(h.events, { action: "state" }).autoContinue, false);
+  const resume = { action: "resume", sessionId: h.ctx.sessionManager.getSessionId(), goalId } as const;
+  assert.equal(panelRequest(h.events, resume).handled, true);
+  assert.equal(panelRequest(h.events, resume).handled, undefined);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+  assert.equal(h.messages.length, 2, "manual resume sends one wake even with automatic continuation off");
+  await settleNetworkFailure(h, readyNextStep);
+  t.mock.timers.tick(120_000);
+  await flushPromises();
+  assert.equal(h.messages.length, 2);
+  assert.equal(h.panel({ action: "details", goalId }).handled, true);
+  const details = h.notifications.at(-1)?.message;
+  await h.commands.get("goal")?.handler("", h.ctx);
+  assert.equal(details, h.notifications.at(-1)?.message, "the panel shows the existing Goal status");
+
+  assert.equal(h.panel({ action: "complete", goalId }).handled, true);
+  assert.equal(h.panel({ action: "complete", goalId }).handled, undefined);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "complete");
+  saved = { objective: "Ship the next change", status: "active" };
+  const nextId = h.panel({ action: "start", objective: saved.objective }).startedGoalId;
+  assert.ok(nextId && nextId !== goalId);
+  h.setBusy(true);
+  assert.equal(h.panel({ action: "cancel", goalId }).handled, undefined);
+  assert.equal(currentGoalSnapshot(h.ctx)?.goalId, nextId);
+  assert.equal(h.panel({ action: "cancel", goalId: nextId }).handled, true);
+  assert.equal(h.panel({ action: "cancel", goalId: nextId }).handled, undefined);
+  assert.equal(currentGoalSnapshot(h.ctx), null);
+  assert.equal(panelRequest(h.events, { action: "state" }).goalId, undefined);
+  assert.equal(h.getAborts(), 1, "clear releases the Goal without aborting the foreground turn");
+});
+
+for (const path of ["pause", "interrupt", "handback"] as const) {
+  test(`budget debits the owning run across ${path}, excluding later paused conversation`, async t => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+    isolatePreferences(t);
+    const h = createPanelHarness(t);
+    const goal = createGoalSnapshot("Verify the patch", 100);
+    const { goalId } = goal;
+    h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(goal, "runtime") });
+    await h.handlers.get("session_start")?.({}, h.ctx);
+    await h.handlers.get("agent_start")?.({}, h.ctx);
+    if (path === "pause") assert.equal(h.panel({ action: "pause", goalId }).handled, true);
+    else if (path === "interrupt") h.terminalInput("\x1b");
+    else await h.tools.get("update_goal")!.execute("handoff", { status: "human", nextAction: "Choose a target" }, undefined, undefined, toolContext(h.ctx));
+    assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+    assert.equal(h.panel({ action: "resume", goalId }).handled, undefined, "unsettled usage cannot be bypassed");
+    const result = { messages: [{ role: "assistant", content: [], usage: { totalTokens: 110 } }] };
+    await h.handlers.get("agent_end")?.(result, h.ctx);
+    await h.handlers.get("agent_settled")?.({}, h.ctx);
+    assert.equal(currentGoalSnapshot(h.ctx)?.usage.tokensUsed, 110);
+    assert.equal(currentGoalSnapshot(h.ctx)?.status, "budgetLimited");
+    assert.equal(h.panel({ action: "resume", goalId }).handled, undefined);
+    await h.handlers.get("agent_start")?.({}, h.ctx);
+    await h.handlers.get("agent_end")?.(result, h.ctx);
+    assert.equal(currentGoalSnapshot(h.ctx)?.usage.tokensUsed, 110);
+    assert.equal(h.messages.length, 0);
+  });
+}
+
+test("a paused Goal keeps its usage and a branch switch cannot debit the restored copy", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  isolatePreferences(t);
+  const h = createPanelHarness(t);
+  const goal = createGoalSnapshot("Verify the patch", 100);
+  const { goalId } = goal;
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(goal, "runtime") });
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  const end = async () => {
+    await h.handlers.get("agent_end")?.({ messages: [{ role: "assistant", content: [], usage: { totalTokens: 60 } }] }, h.ctx);
+    await h.handlers.get("agent_settled")?.({}, h.ctx);
+  };
+  await h.handlers.get("agent_start")?.({}, h.ctx);
+  assert.equal(h.panel({ action: "pause", goalId }).handled, true);
+  await end();
+  assert.equal(currentGoalSnapshot(h.ctx)?.usage.tokensUsed, 60);
+  await h.handlers.get("agent_start")?.({}, h.ctx);
+  await end();
+  assert.equal(currentGoalSnapshot(h.ctx)?.usage.tokensUsed, 60);
+  assert.equal(h.panel({ action: "resume", goalId }).handled, true);
+  await h.handlers.get("agent_start")?.({}, h.ctx);
+  h.entries.splice(1);
+  await h.handlers.get("session_tree")?.({}, h.ctx);
+  await end();
+  assert.equal(currentGoalSnapshot(h.ctx)?.usage.tokensUsed, 0);
+});
+
+test("a manual Goal continues once per click and stops at its foreground budget", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  isolatePreferences(t);
+  const h = createPanelHarness(t);
+  const goal = createGoalSnapshot("Verify the deployment", 100);
+  const { goalId } = goal;
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(goal, "runtime") });
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  await h.commands.get("goal")?.handler("settings auto-continue off", h.ctx);
+  for (const totalTokens of [60, 45]) {
+    const count = h.messages.length;
+    assert.equal(h.panel({ action: "resume", goalId }).handled, true);
+    assert.equal(h.panel({ action: "resume", goalId }).handled, undefined);
+    await h.handlers.get("agent_start")?.({}, h.ctx);
+    await h.handlers.get("agent_end")?.({ messages: [{ role: "assistant", content: [], usage: { totalTokens } }] }, h.ctx);
+    await h.handlers.get("agent_settled")?.({}, h.ctx);
+    t.mock.timers.tick(120_000);
+    await flushPromises();
+    assert.equal(h.messages.length, count + 1);
+  }
+  assert.equal(currentGoalSnapshot(h.ctx)?.usage.tokensUsed, 105);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "budgetLimited");
+  assert.equal(h.panel({ action: "resume", goalId }).handled, undefined);
+  assert.equal(h.panel({ action: "budget", goalId, value: "200" }).handled, true);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  assert.equal(h.messages.length, 2);
+  assert.equal(h.panel({ action: "resume", goalId }).handled, true);
+  assert.equal(h.messages.length, 3);
+});
+
+test("Goal panel edits a held Goal and its budget without resetting usage or continuation", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  isolatePreferences(t);
+  const h = createPanelHarness(t);
+  const goal = createGoalSnapshot("Check the original output", 900, 100);
+  const { goalId } = goal;
+  goal.usage = { tokensUsed: 500, activeSeconds: 20 };
+  const hold = { ...createContinuationState(goalId, 100), blocked: true, noProgressRetries: 10 };
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(goal, "runtime") },
+    { type: "custom", customType: "pi-better-goal", data: continuationStateEntry(hold) });
+  const startBranch = h.entries.slice();
+  const edits: TaskContextRequest[] = [];
+  h.events.on(TASK_CONTEXT_EVENT, (request: TaskContextRequest) => {
+    if (request.action === "edit") edits.push({ ...request });
+  });
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  const reads = t.mock.method(h.ctx.sessionManager, "getBranch");
+  for (let frame = 0; frame < 60; frame++) {
+    const state = panelRequest(h.events, { action: "state" });
+    assert.equal(state.goalId, goalId);
+    assert.equal(state.held, true);
+  }
+  assert.equal(reads.mock.callCount(), 0, "redraws never replay session history");
+  assert.equal(h.panel({ action: "edit", goalId, value: "/skill:other" }).handled, undefined);
+  h.setBusy(true);
+  assert.equal(h.panel({ action: "edit", goalId, value: "A competing objective" }).handled, undefined);
+  h.setBusy(false);
+  assert.equal(h.panel({ action: "edit", goalId, value: " Check the revised output " }).handled, true);
+  assert.deepEqual(edits, [{ action: "edit", goalId, objective: "Check the revised output" }]);
+  assert.equal(h.panel({ action: "budget", goalId, value: "500" }).handled, undefined);
+  assert.equal(h.panel({ action: "budget", goalId, value: "1e3" }).handled, undefined);
+  assert.equal(h.panel({ action: "budget", goalId, value: "1200" }).handled, true);
+  const active = currentGoalSnapshot(h.ctx)!;
+  assert.deepEqual(active.usage, goal.usage);
+  assert.equal(active.activeStartedAt, goal.activeStartedAt);
+  assert.equal(active.tokenBudget, 1200);
+  assert.equal(active.status, "active");
+  assert.equal(active.objective, "Check the revised output");
+  assert.deepEqual(latestContinuationState(h.entries), hold);
+  assert.equal(panelRequest(h.events, { action: "state" }).held, true);
+  assert.equal(h.messages.length, 0);
+
+  assert.equal(h.panel({ action: "pause", goalId }).handled, true);
+  assert.equal(h.panel({ action: "edit", goalId, value: "Verify the updated result" }).handled, true);
+  assert.equal(h.panel({ action: "budget", goalId, value: "" }).handled, true);
+  assert.equal(currentGoalSnapshot(h.ctx)?.tokenBudget, null);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  assert.deepEqual(latestContinuationState(h.entries), hold);
+
+  assert.equal(h.panel({ action: "resume", goalId }).handled, true);
+  assert.equal(h.panel({ action: "resume", goalId }).handled, undefined);
+  assert.equal(panelRequest(h.events, { action: "state" }).held, false);
+  assert.equal(h.messages.length, 1);
+  assert.match((h.messages[0] as { content: string }).content, /Verify the updated result/);
+
+  h.entries.splice(0, h.entries.length, ...startBranch);
+  await h.handlers.get("session_tree")?.({}, h.ctx);
+  assert.equal(panelRequest(h.events, { action: "state" }).held, true, "changing branch reloads the persisted hold");
+});
+
+test("Goal panel refuses edits and budget changes on a command-bound Goal", async (t) => {
+  isolatePreferences(t);
+  const h = createPanelHarness(t);
+  const goal = createGoalSnapshot("/run check", null, 100, { name: "run", args: "check", path: "/fixture/run.ts", source: "extension" });
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry({ ...goal, status: "paused" }, "runtime") });
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  assert.equal(h.panel({ action: "edit", goalId: goal.goalId, value: "Another objective" }).handled, undefined);
+  assert.equal(h.panel({ action: "budget", goalId: goal.goalId, value: "1200" }).handled, undefined);
+  assert.match(h.notifications.at(-1)?.message ?? "", /bound to a command or workflow/);
+  assert.equal(h.entries.length, 1);
+});
+
+test("Goal panel edits preserve a scheduled automatic wake and use the new objective", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  isolatePreferences(t);
+  const h = createPanelHarness(t);
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  await h.commands.get("goal")?.handler("Review the build output", h.ctx);
+  const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+  await settleNetworkFailure(h, h.declareNextAction);
+  assert.equal(h.panel({ action: "edit", goalId, value: "Review the packaging output" }).handled, true);
+  t.mock.timers.tick(120_000);
+  await flushPromises();
+  assert.equal(h.messages.length, 2, "the scheduled wake follows the initial kickoff exactly once");
+  assert.match((h.messages[1] as { content: string }).content, /Review the packaging output/);
 });
 
 test("automatic continuation off cancels pending declared and drain wakes but preserves drain observation", async (t) => {
@@ -2520,6 +2789,7 @@ test("conversational resume off withdraws and refuses the tool while retaining p
   await h.handlers.get("input")?.({ source: "interactive", text: "go" }, h.ctx);
   const refused = await h.tools.get("goal_resume")!.execute("stale-call", { reason: "user said go" }, undefined, undefined, toolContext(h.ctx));
   assert.equal((refused.details as { ok: boolean }).ok, false, "stale or direct tool calls cannot bypass the control");
+  assert.match((refused.content[0] as { text: string }).text, /Only the user can resume with \/goal resume\./);
   assert.equal(latestGoal(h.entries)?.status, "paused");
   assert.equal(h.messages.length, before);
   const prompt = await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
@@ -2616,6 +2886,32 @@ function isolatePreferences(t: TestContext): void {
   });
 }
 
+type PanelControlRequest = Extract<GoalPanelStartRequest, { goalId: string }>;
+type PanelStartRequest = Extract<GoalPanelStartRequest, { action: "start" }>;
+
+function panelRequest<A extends "probe" | "state">(events: EventEmitter, request: { action: A }): Extract<GoalPanelStartRequest, { action: A }>;
+function panelRequest(events: EventEmitter, request: PanelStartRequest): PanelStartRequest;
+function panelRequest(events: EventEmitter, request: PanelControlRequest): PanelControlRequest;
+function panelRequest(events: EventEmitter, request: GoalPanelStartRequest): GoalPanelStartRequest {
+  const response = { ...request };
+  events.emit(GOAL_PANEL_START_EVENT, response);
+  return response;
+}
+
+function createPanelHarness(t: TestContext) {
+  const h = createContinuationHarness(undefined, { hasUI: true, mode: "tui" });
+  const sessionId = "panel-session";
+  Object.assign(h.ctx.sessionManager, { getSessionId: () => sessionId });
+  t.after(async () => { await h.handlers.get("session_shutdown")?.({}, h.ctx); });
+  function panel(request: Omit<PanelStartRequest, "sessionId">): PanelStartRequest;
+  function panel(request: Omit<PanelControlRequest, "sessionId">): PanelControlRequest;
+  function panel(request: Omit<PanelStartRequest, "sessionId"> | Omit<PanelControlRequest, "sessionId">) {
+    if (request.action === "start") return panelRequest(h.events, { ...request, sessionId });
+    return panelRequest(h.events, { ...request, sessionId });
+  }
+  return { ...h, panel };
+}
+
 async function declareNextAction(tools: Map<string, ToolDefinition>, ctx: ExtensionContext): Promise<void> {
   const result = await tools.get("update_goal")!.execute("declare", {
     status: "continue", nextAction: "Review the latest result and check the next step.",
@@ -2705,7 +3001,7 @@ function createContinuationHarness(signal?: AbortSignal, options: { hasUI?: bool
   const messages: unknown[] = [];
   const sendOptions: unknown[] = [];
   const events = new EventEmitter();
-  const shortcuts = new Map<string, { handler(ctx: ExtensionContext): Promise<void> | void }>();
+  const shortcuts = new Set<string>();
   let idle = true;
   let aborts = 0;
   const terminalListeners = new Set<Parameters<ExtensionContext["ui"]["onTerminalInput"]>[0]>();
@@ -2765,8 +3061,8 @@ function createContinuationHarness(signal?: AbortSignal, options: { hasUI?: bool
       // Pi activates newly registered tools by default.
       active.push(tool.name);
     },
-    registerShortcut(name: string, shortcut: { handler(ctx: ExtensionContext): Promise<void> | void }) {
-      shortcuts.set(name, shortcut);
+    registerShortcut(name: string) {
+      shortcuts.add(name);
     },
     on(event: string, handler: (event: unknown, context: ExtensionContext) => unknown) {
       handlers.set(event, handler);

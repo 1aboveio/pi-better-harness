@@ -4,16 +4,26 @@ import type { GoalSnapshot } from "./types.js";
 /** Synchronous request bus shared with an installed `pi-better-harness` runtime. */
 export const TASK_CONTEXT_EVENT = "pi-better-harness:task-context";
 
-export type TaskContextAction = "saved" | "adopt" | "inspect" | "audit" | "continuation" | "start" | "bind" | "pause" | "resume" | "complete";
+export type TaskContextAction = "saved" | "adopt" | "inspect" | "audit" | "continuation" | "start" | "bind" | "pause" | "resume" | "complete" | "edit";
 
 export const OUTCOME_ACCEPTED_EVENT = "pi-better-harness:outcome-accepted";
 export const DETACHED_STEP_COMPLETED_EVENT = "pi-better-harness:detached-step-completed";
 
-/** The Todo panel probes once on installation and requests a start only on a user click. */
+/** Synchronous requests from the Todo panel. Only state is read on redraw. */
 export const GOAL_PANEL_START_EVENT = "pi-better-goal:panel-start";
 export type GoalPanelStartRequest =
   | { action: "probe"; available?: boolean }
-  | { action: "start"; sessionId: string; objective: string };
+  | { action: "start"; sessionId: string; objective: string; startedGoalId?: string }
+  | { action: "state"; autoContinue?: boolean; held?: boolean; goalId?: string; canContinue?: boolean }
+  | {
+      action: "pause" | "resume" | "complete" | "cancel" | "details" | "edit" | "budget";
+      sessionId: string;
+      goalId: string;
+      /** Objective text or a token count. An empty budget removes the limit. */
+      value?: string;
+      /** True when Goal accepted the action for this target. */
+      handled?: boolean;
+    };
 
 export interface OutcomeAcceptedEvent {
   sessionId: string;
@@ -74,7 +84,7 @@ export interface TaskContextRequest {
   displaySession?: ExtensionContext["sessionManager"];
   /** Display-only Goal. Null is a known absence. Undefined keeps the local fallback. */
   displayGoal?: GoalSnapshot | null;
-  /** The raw original goal trigger; returned as the refined objective on audit. */
+  /** Goal trigger or edited objective; returned as the refined objective on audit. */
   objective?: string;
   /** Hooks authority: a present Harness runtime sets this even when Outcome & Todo is off. */
   enabled?: boolean;
@@ -105,7 +115,7 @@ export function requestTaskContext(
   if (goal) {
     request.goalId = goal.goalId;
     if (action === "adopt") request.status = goal.status;
-    if (action === "start" || action === "bind" || action === "adopt") request.objective = goal.objective;
+    if (action === "start" || action === "bind" || action === "adopt" || action === "edit") request.objective = goal.objective;
   }
   pi.events.emit(TASK_CONTEXT_EVENT, request);
   return request;
