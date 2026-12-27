@@ -134,6 +134,45 @@ try {
   await text("hooks", "Summary", "50%");
   await text("hooks", "Audit", `${memos}/${memos - 1}/1/1/true/true:2`);
 
+  step = "controlled select follows option value, fallback text and child edits";
+  const selectCase = await compile(`import {useCallback,useState} from "react"; export default function A({data}) {
+    const [swap,set]=useState(false); const change=useCallback(()=>set(true),[]);
+    const first=swap?"b":"a", second=swap?"a":"b";
+    const options = data === "values" ? <><option value={first}>First</option><option value={second}>Second</option></>
+      : data === "text" ? <><option>{first}</option><option>{second}</option></>
+      : data === "nested" ? <><option><span key={first}>{first}</span></option><option><span key={second}>{second}</span></option></>
+      : swap ? <><option key="match">b</option><option key="other">c</option></> : <option key="other">c</option>;
+    return <section><select aria-label="Controlled option" value="b">{options}</select>
+      <select aria-label="Peer option" value="peer"><option>peer</option></select>
+      <button onClick={change}>Change options</button></section>;
+  }`);
+  measurements.select = [];
+  for (const kind of ["values", "text", "nested", "insert"]) {
+    const name = `select-${kind}`;
+    await mount(name, kind, selectCase);
+    await state(name, "ready");
+    const root = page.locator(`#${name}`);
+    const select = root.getByLabel("Controlled option");
+    assert.equal(await select.inputValue(), kind === "insert" ? "" : "b");
+    const peer = root.getByLabel("Peer option");
+    await peer.evaluate(element => {
+      const { get, set } = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+      element.valueReads = 0;
+      Object.defineProperty(element, "value", { get() { this.valueReads++; return get.call(this); }, set });
+    });
+    await root.getByRole("button", { name: "Change options" }).click();
+    await page.waitForFunction(id => mounts[id].samples.length === 2, name);
+    const result = await select.evaluate(element => ({ options: Array.from(element.options, option => option.value),
+      value: element.value, selectedIndex: element.selectedIndex }));
+    assert.deepEqual(result.options, ["b", kind === "insert" ? "c" : "a"]);
+    const peerReads = await peer.evaluate(element => element.valueReads);
+    const turn = await page.evaluate(id => mounts[id].samples[1], name);
+    measurements.select.push({ kind, ...result, peerReads, turn });
+    await page.evaluate(id => { mounts[id].handle.dispose(); document.getElementById(id).remove(); }, name);
+  }
+  assert.deepEqual(measurements.select.filter(({ value, selectedIndex, peerReads }) =>
+    value !== "b" || selectedIndex !== 0 || peerReads !== 0), []);
+
   step = "transformed SVG hover, click, drag, pan, zoom and cancel";
   await mount("graph");
   await state("graph", "ready");

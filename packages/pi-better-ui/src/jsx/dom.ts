@@ -23,12 +23,19 @@ function point(element: SVGGraphicsElement, event: MouseEvent) {
   return { x, y, parentX, parentY };
 }
 
-function children(parent: Node, ordered: Node[]) {
+function children(parent: Element, ordered: Node[], changed: (parent: Element) => void) {
   let current = parent.firstChild;
+  let inserted = false;
   for (const child of ordered) {
     if (current === child) current = current.nextSibling;
-    else parent.insertBefore(child, current);
+    else {
+      const previous = child.parentElement;
+      if (previous && previous !== parent) changed(previous);
+      parent.insertBefore(child, current);
+      inserted = true;
+    }
   }
+  if (inserted || current) changed(parent);
   while (current) {
     const next = current.nextSibling;
     parent.removeChild(current);
@@ -39,6 +46,7 @@ function children(parent: Node, ordered: Node[]) {
 export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) => boolean, pendingInput: (id: number) => boolean) {
   const prefix = `pi-better-ui-marker-${++nextInstance}-`;
   const dom = new Map<number, DomNode>();
+  const selectIds = new WeakMap<Element, number>();
   let projection = createProjection();
   let capture: Capture | undefined;
   let nextGesture = 0;
@@ -228,9 +236,18 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
     },
     apply(raw: string, inputId?: number) {
       const patch = projection.apply(raw);
+      const controls = new Set<number>();
+      if (inputId !== undefined) controls.add(inputId);
+      // Native option edits can change selection even when the select itself is absent from the patch.
+      const markSelect = (element: Element | null) => {
+        const select = element?.closest("select");
+        const id = select ? selectIds.get(select) : undefined;
+        if (id !== undefined) controls.add(id);
+      };
       for (const id of patch.removed) {
         const rendered = dom.get(id)!;
         const { element } = rendered;
+        markSelect(element.parentElement);
         retireCapture(element);
         detach(rendered);
         element.parentNode?.removeChild(element);
@@ -242,6 +259,7 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
           const element = node.tag === "#" ? document.createTextNode(node.text!) : scope !== undefined
             ? document.createElementNS(SVG, node.tag) : document.createElement(node.tag);
           if (node.tag === "button") (element as HTMLButtonElement).type = "button";
+          if (node.tag === "select") selectIds.set(element as Element, node.id);
           rendered = { element, listeners: new Map() };
           if (node.tag === "svg") {
             (element as SVGSVGElement).style.touchAction = "none";
@@ -249,20 +267,27 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
           }
           dom.set(node.id, rendered);
         }
+        controls.add(node.id);
         update(node, before, rendered, scope);
+        if (node.tag === "option" && before?.props.value !== node.props.value) {
+          markSelect(rendered.element.parentElement);
+        } else if (node.tag === "#" && before?.text !== node.text) {
+          const option = rendered.element.parentElement?.closest("option");
+          if (option && !option.hasAttribute("value")) markSelect(option.parentElement);
+        }
       }
       for (const { node, before } of patch.nodes) {
         if (node.tag === "#") continue;
         if (node.children.length !== before?.children.length || node.children.some((id, i) => before.children[i] !== id)) {
-          children(dom.get(node.id)!.element, node.children.map(id => dom.get(id)!.element));
+          children(dom.get(node.id)!.element as Element, node.children.map(id => dom.get(id)!.element), markSelect);
         }
       }
       if (patch.roots) {
         container.addEventListener("pointerdown", resetPointer, true);
-        children(container, patch.roots.map(id => dom.get(id)!.element));
+        children(container, patch.roots.map(id => dom.get(id)!.element), markSelect);
       }
-      for (const id of new Set([...patch.nodes.map(({ node }) => node.id), inputId])) {
-        const node = id === undefined ? undefined : projection.node(id);
+      for (const id of controls) {
+        const node = projection.node(id);
         if (node) control(node, dom.get(node.id)!.element as Element);
       }
       return { changed: patch.nodes.length, guestInspected: patch.guestInspected, hostInspected: patch.hostInspected };
