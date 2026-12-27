@@ -81,14 +81,17 @@ async function openResult() {
   let version = instance.selectionVersion;
   let connectionVersion = 0;
   let sendingEpoch = 0;
+  let committedFilter = "";
+  let submitted;
   let queued;
   async function send() {
     const epoch = connectionVersion;
     if (!epoch || sendingEpoch === epoch || queued === undefined || lifetime.signal.aborted) return;
     const current = () => connectionVersion === epoch && !lifetime.signal.aborted;
-    const rows = queued;
+    const { text, rows } = queued;
     queued = undefined;
     sendingEpoch = epoch;
+    submitted = { text, baseVersion: version };
     try {
       const response = await fetch(`${path}/selection`, {
         method: "POST", headers: { ...headers, "Content-Type": "application/json" }, credentials: "omit", signal: lifetime.signal,
@@ -98,8 +101,11 @@ async function openResult() {
       if (!response.ok) return unavailable();
       if (response.status !== 204) {
         const { selectionVersion } = await response.json();
-        if (current()) version = Math.max(version, selectionVersion);
+        if (!current()) return;
+        version = Math.max(version, selectionVersion);
       }
+      committedFilter = text;
+      submitted = undefined;
     } catch {
       if (current()) unavailable();
     } finally {
@@ -112,7 +118,7 @@ async function openResult() {
 
   filter.oninput = () => {
     if (performance.now() >= deadline) return unavailable();
-    queued = render();
+    queued = { text: filter.value, rows: render() };
     void send();
   };
 
@@ -130,11 +136,14 @@ async function openResult() {
         clearTimeout(connectTimer);
         connectionVersion = event.connectionVersion;
         version = event.selectionVersion;
+        // Only the last in-flight edit could have committed without a receipt.
+        if (submitted && version > submitted.baseVersion) committedFilter = submitted.text;
+        submitted = queued = undefined;
+        filter.value = committedFilter;
         retries = 0;
         filter.disabled = false;
         controls.hidden = false;
         render();
-        void send();
       } else if (event.kind !== "selection" || event.connectionVersion !== connectionVersion) return unavailable();
       status.dataset.selectionVersion = String(event.selectionVersion);
     };
