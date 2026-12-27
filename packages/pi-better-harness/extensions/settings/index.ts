@@ -16,8 +16,10 @@ export default function harnessSettingsExtension(pi: ExtensionAPI): void {
 
   harnessMenu(pi).open = async (ctx, actions, selected) => {
     const defaultsChanged = () => {
+      const sessionId = ctx.sessionManager?.getSessionId?.();
+      if (!sessionId) return;
       publishAutoMode(pi, ctx);
-      pi.events.emit("harness-user-proxy:defaults-changed", { sessionId: ctx.sessionManager.getSessionId() });
+      pi.events.emit("harness-user-proxy:defaults-changed", { sessionId });
     };
     const reported = new Set<string>();
     const readSettings = (): ReturnType<typeof getCallbackSettings> => {
