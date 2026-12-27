@@ -5,6 +5,9 @@ import { plain, record, type ResultTable } from "./view.ts";
 export const EXPLAIN_QUESTION = "What do the visible rows show?";
 export const RESULT_COMPONENT = "table";
 export const ACTION_TIMEOUT_MS = 45_000;
+const MAX_UPDATE_INSTRUCTION_LENGTH = 512;
+// JSON may escape a UTF-16 code unit as six ASCII bytes. Leave 512 bytes for the address and keys.
+export const MAX_UPDATE_ACTION_BYTES = 6 * MAX_UPDATE_INSTRUCTION_LENGTH + 512;
 const MAX_EXPLANATION_BYTES = 16 * 1024;
 
 export type RequestAddress = ResultTarget & { component: typeof RESULT_COMPONENT; requestId: number };
@@ -49,7 +52,7 @@ export function parseResultAction(value: unknown): ResultAction | undefined {
 }
 
 export const validInstruction = (text: unknown): text is string =>
-  typeof text === "string" && text.trim().length > 0 && text.length <= 512 && plain(text) === text;
+  typeof text === "string" && text.trim().length > 0 && text.length <= MAX_UPDATE_INSTRUCTION_LENGTH && plain(text) === text;
 
 export const updatePrompt = (instruction: string, summary: unknown) =>
   `The user explicitly requests an in-place update of the selected public result. Use only ui_render with intent: "result-page", title and JSX, optional publicTable and registered actions. The host chooses the target. Preserve compatible row selection. Give a complete terminal answer after the tool call.\n${JSON.stringify({ instruction, summary })}`;

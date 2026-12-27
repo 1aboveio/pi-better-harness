@@ -17,7 +17,11 @@ const staleLabel = scenario === "page-stale-label";
 const followup = scenario === "page-followup" || staleLabel;
 const generated = scenario === "page-generated" || scenario === "page-generated-question";
 const questionPage = scenario === "page-question" || scenario === "page-generated-question";
-const generatedRows = { columns: ["Year", "Count"], rows: [[2024, 12], [2025, 19]] };
+const captured = generated ? JSON.parse(readFileSync(new URL("./model-observatory.json", import.meta.url), "utf8")) : undefined;
+const originalView = captured?.arguments;
+if (captured && createHash("sha256").update(originalView.jsx).digest("hex") !== captured.provenance.jsxSha256) {
+  throw new Error("The captured observatory JSX does not match its recorded hash.");
+}
 const generatedActions = ["select", "answer", "explain", "update"];
 const generatedView = (title: string) => `import { useState } from 'react';
 export default function View({ data }) {
@@ -275,11 +279,11 @@ export default function (pi: ExtensionAPI) {
       const ref = (reopeningPrevious ? previousRef : currentRef ??
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
-      let updateGate = false;
+      let replyGate = false;
       if (questionPage && requests > 1) {
         const result = results.at(-1);
         const selection = JSON.parse(resultText);
-        const rows = generated ? generatedRows.rows : [["North", 12], ["South", 19], ["West <img src=x>", 15]];
+        const rows = generated ? originalView.publicTable.rows : [["North", 12], ["South", 19], ["West <img src=x>", 15]];
         const row = rows[selection.ids?.[0]];
         log("resumed-question", { request: requests, selection, toolCallId: result?.toolCallId, original: skill?.[1],
           userMessages: context.messages.filter(message => message.role === "user").length });
@@ -289,31 +293,33 @@ export default function (pi: ExtensionAPI) {
         const update = [text, ...summaries].find(part => part.startsWith("The user explicitly requests an in-place update"));
         const precedingTool = context.messages.at(-1)?.role === "toolResult";
         if (scenario === "page-generated-question") {
-          content = [call("ui_render", { intent: "result-page", title: "Generated question", jsx: generatedView("Year selection"), actions: generatedActions,
-            publicTable: generatedRows, publicQuestion: "Which year should Pi use?" })];
+          content = [call("ui_render", { ...originalView, actions: generatedActions, publicQuestion: "Which year should Pi use?" })];
         } else if (update) {
           const { instruction, summary } = JSON.parse(update.split("\n").at(-1)!);
-          const title = instruction.includes("year") ? "By year" : "Revised readings";
+          const byYear = instruction === "按年份比较".repeat(80);
+          const title = byYear ? "By year" : "Revised readings";
           const oversized = instruction === "Change with oversized JSX";
           log("generated-update", { instruction, summary, precedingTool });
-          updateGate = !precedingTool && instruction === "Compare by year";
+          replyGate = !precedingTool && byYear;
           content = precedingTool ? [{ type: "text", text: oversized
             ? "The oversized update leaves the public readings at 12 and 19."
             : "The public readings remain 12 and 19." }] :
             [call("ui_render", { intent: "result-page", title, actions: instruction.includes("clear") ? ["update"] : generatedActions,
-              ...(oversized ? { publicTable: generatedRows } : {}),
+              ...(oversized ? { publicTable: originalView.publicTable } : {}),
               jsx: oversized ? generatedView(title).padEnd(limits.sourceBytes + 1) :
                 instruction.includes("startup") ? "export default function Broken() { throw new Error('fixture startup'); }" :
                 instruction.includes("compile") ? 'import x from "other"; export default () => <p>{x}</p>;' : generatedView(title) })];
         } else if (text.startsWith("What do the visible rows show?\n")) {
           const { rows } = JSON.parse(text.split("\n").at(-1)!);
+          log("generated-explanation", { request: requests, rows });
+          replyGate = true;
           content = [{ type: "text", text: `Selected year is ${rows[0][0]}.` }];
         } else if (summaries.length === 1) {
           const [summary] = JSON.parse(summaries[0].split("\n").at(-1)!);
           content = [{ type: "text", text: `Pi sees ${summary.tab}: ${summary.sample[0][0]}.` }];
         } else {
           content = precedingTool ? [{ type: "text", text: "Public fixture: 2024 has 12 and 2025 has 19." }] :
-            [call("ui_render", { intent: "result-page", title: "Generated readings", jsx: generatedView("Initial readings"), publicTable: generatedRows, actions: generatedActions })];
+            [call("ui_render", { ...originalView, actions: generatedActions })];
         }
       } else if (jsxPage) {
         const asciiOverflow = scenario === "page-jsx-ascii-limit" || scenario === "page-jsx-invalid-fallback";
@@ -418,7 +424,7 @@ export default function (pi: ExtensionAPI) {
         stream.push({ type: "done", reason: message.stopReason, message });
         stream.end();
       };
-      if (updateGate || scenario === "page-actions" && process.env.UI_TEST_ACTION_GATE === "1" &&
+      if (replyGate || scenario === "page-actions" && process.env.UI_TEST_ACTION_GATE === "1" &&
           (overlap ? requests === 3 || (requests === 5 && !frozen) : !!frozen)) {
         const directory = dirname(trace);
         const name = `release-${requests}`;
