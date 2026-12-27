@@ -145,17 +145,31 @@ async function openResult() {
     data?.available(ready && (!jsx || generated) && !candidate?.acknowledging);
   };
   const showSelection = changed => actions.selection(selected ?? presented.rows.map((_, i) => i), changed);
+  function setSelectionVersion(next) {
+    version = next;
+    status.dataset.selectionVersion = String(version);
+  }
+  function advanceSelection(next) {
+    if (next <= version) return;
+    setSelectionVersion(next);
+    data?.selectionChanged(version);
+  }
   function select(rows) {
-    if (!actions?.canSelect()) return;
+    if (!actions?.canSelect()) return false;
     queued = { text: "", rows };
     void send();
+    return true;
   }
   interactive.addEventListener("click", event => {
-    if (!event.isTrusted || !generated) return;
+    if (!event.isTrusted || !generated || !registered.includes("select")) return;
     const button = event.target.closest("button[data-pi-row]");
     if (!button || button.disabled) return;
     const row = Number(button.dataset.piRow);
-    if (Number.isSafeInteger(row) && row >= 0 && row < presented.rows.length) select([row]);
+    if (!Number.isSafeInteger(row) || row < 0 || row >= presented.rows.length || !select([row])) {
+      // A row click that Pi cannot accept must not change the generated selection either.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
   }, { capture: true, signal: lifetime.signal });
   function discardCandidate() {
     const staged = candidate;
@@ -178,7 +192,7 @@ async function openResult() {
     staged.committed = true;
     interactive.hidden = interactive.inert = false;
     viewVersion = frame.viewVersion;
-    version = frame.selectionVersion;
+    setSelectionVersion(frame.selectionVersion);
     queued = undefined;
     sendingEpoch = 0;
     presented = staged.frame.table;
@@ -345,7 +359,7 @@ async function openResult() {
       if (response.status !== 204) {
         const { selectionVersion } = await response.json();
         if (!current()) return;
-        version = Math.max(version, selectionVersion);
+        advanceSelection(selectionVersion);
       }
       committedFilter = text;
       submitted = undefined;
@@ -353,7 +367,6 @@ async function openResult() {
       if (current() && generated) {
         selected = rows;
         showSelection(response.status !== 204);
-        if (response.status !== 204) data?.selectionChanged();
       }
     } catch {
       if (current()) unavailable();
@@ -401,7 +414,7 @@ async function openResult() {
         connectionVersion = event.connectionVersion;
         if (event.viewVersion !== viewVersion && !commitCandidate(event)) return unavailable();
         if (candidate) discardCandidate();
-        version = event.selectionVersion;
+        setSelectionVersion(event.selectionVersion);
         if (Object.hasOwn(event, "rows")) selected = event.rows;
         retries = 0;
         question = event.question;
@@ -410,7 +423,6 @@ async function openResult() {
           actions.connected(question);
           showSelection(false);
           updateActions();
-          status.dataset.selectionVersion = String(version);
           return;
         }
         if (jsx) {
@@ -435,7 +447,6 @@ async function openResult() {
               updateActions();
             }, () => props(presented, selected, publicSnapshot !== undefined));
           }
-          status.dataset.selectionVersion = String(version);
           return;
         }
         // Only the last in-flight edit could have committed without a receipt.
@@ -460,11 +471,8 @@ async function openResult() {
       }
       else if (event.kind === "action") return actions?.receive(event);
       else if (event.kind === "data") return data?.receive(event);
-      else if (event.kind !== "selection") return unavailable();
-      else if (event.selectionVersion <= Number(status.dataset.selectionVersion)) return;
-      version = Math.max(version, event.selectionVersion);
-      status.dataset.selectionVersion = String(event.selectionVersion);
-      data?.selectionChanged();
+      else if (event.kind === "selection") advanceSelection(event.selectionVersion);
+      else return unavailable();
     };
     ws.onclose = ({ code }) => {
       if (lifetime.signal.aborted || socket !== ws) return;

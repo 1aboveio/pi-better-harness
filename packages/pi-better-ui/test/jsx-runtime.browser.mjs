@@ -154,20 +154,47 @@ try {
   assert.equal(await refreshFilter.evaluate(field => field === document.activeElement), true);
   await page.evaluate(() => { mounts.refresh.handle.dispose(); document.querySelector("#refresh").remove(); });
 
-  step = "generated public row selection leaves directed Data refresh available";
+  step = "generated public row selection and directed refresh reconcile delayed receipts";
   {
     const results = new ResultServer(undefined, { approveData: async () => true });
     const copies = await browser.newContext();
     const [a, b] = await Promise.all([copies.newPage(), copies.newPage()]);
     try {
-      const code = await compile(`export default function View({data}) {
-        return <section><button data-pi-row={0}>North</button>
+      let reads = 0;
+      await a.addInitScript(() => {
+        const onmessage = Object.getOwnPropertyDescriptor(WebSocket.prototype, "onmessage");
+        Object.defineProperty(WebSocket.prototype, "onmessage", { ...onmessage, set(handler) {
+          let selection;
+          onmessage.set.call(this, event => {
+            const { kind } = JSON.parse(event.data);
+            if (kind === "selection" && window.holdSelectionFrame) {
+              selection = event;
+              window.holdSelectionFrame = false;
+              return;
+            }
+            if (kind === "data" && selection) {
+              handler.call(this, selection);
+              selection = undefined;
+              handler.call(this, event);
+            }
+            handler.call(this, event);
+          });
+        } });
+        window.holdSelectionFrame = true;
+      });
+      const code = await compile(`import {useState} from 'react'; export default function View({data}) {
+        const [picked, set] = useState('');
+        return <section><button data-pi-row={0} aria-pressed={picked === 'North'} onClick={() => set('North')}>North</button>
+          <button data-pi-row={1} aria-pressed={picked === 'South'} onClick={() => set('South')}>South</button>
+          <button disabled={picked === ''}>Fixture control</button>
+          <output aria-label="Picked">{picked}</output>
           <output aria-label="Version">{data.snapshot?.version ?? 'Initial'}</output></section>;
       }`);
-      const { reference } = await results.publish(JSON.stringify({ title: "Readings", columns: ["Station"], rows: [["North"]] }),
+      const { reference } = await results.publish(JSON.stringify({ title: "Readings", columns: ["Station"], rows: [["North"], ["South"]] }),
         () => true, undefined, undefined, undefined, { code, reset: false, actions: ["select"] }, {
           descriptor: { action: "refresh", scope: "Public fixture", publicView: "linked-issues" },
           async read(request) {
+            reads++;
             if (await request.approve()) request.finish({ data: { type: "linked-issues", completeness: "complete", source: "Fixture",
               version: "Updated", readAt: "2026-01-01T00:00:00Z", units: { estimateHours: "h" }, issues: [], statuses: [], blocks: [] } });
           },
@@ -176,12 +203,53 @@ try {
       assert.ok(link);
       await Promise.all([a.goto(link), b.goto(link)]);
       await b.getByLabel("Version").filter({ hasText: "Initial" }).waitFor();
+      const north = a.getByRole("button", { name: "North", exact: true });
+      const south = a.getByRole("button", { name: "South", exact: true });
+      const refresh = a.getByRole("button", { name: "Refresh data" });
+      const nativeControl = a.getByRole("button", { name: "Fixture control" });
+      await north.waitFor();
+      assert.equal(await north.getAttribute("aria-pressed"), "false");
+      assert.equal(await nativeControl.isDisabled(), true);
       const selected = a.waitForResponse(response => new URL(response.url()).pathname.endsWith("/selection"));
-      await a.getByRole("button", { name: "North" }).click();
+      await north.click();
       assert.equal((await selected).status(), 200);
-      await a.getByRole("button", { name: "Refresh data" }).click({ timeout: 3000 });
+      await a.getByRole("button", { name: "North", pressed: true }).waitFor();
+      assert.equal(await north.getAttribute("aria-pressed"), "true");
+      assert.equal(await nativeControl.isEnabled(), true);
+      await a.evaluate(() => {
+        window.dataPaints = 0;
+        new MutationObserver(records => { window.dataPaints += records.length; })
+          .observe(document.querySelector("#data-version"), { childList: true });
+      });
+      await refresh.click({ timeout: 3000 });
       await a.getByLabel("Version").filter({ hasText: "Updated" }).waitFor();
+      assert.equal(reads, 1);
+      assert.equal(await a.evaluate(() => window.dataPaints), 1);
       assert.equal(await b.getByLabel("Version").textContent(), "Initial");
+
+      const release = Promise.withResolvers();
+      const committed = Promise.withResolvers();
+      await a.route("**/selection", async route => {
+        const response = await route.fetch();
+        committed.resolve(response.status());
+        await release.promise;
+        await route.fulfill({ response });
+      }, { times: 1 });
+      await south.click();
+      assert.equal(await committed.promise, 200);
+      await a.getByRole("button", { name: "South", pressed: true }).waitFor();
+      await north.click();
+      release.resolve();
+      await refresh.click({ trial: true, timeout: 3000 });
+      const summary = () => results.publicSummary(results.targetForLabel("R1.1").target);
+      assert.equal(await a.getByLabel("Picked").textContent(), "South");
+      assert.equal(summary().sample[0][0], "South");
+      assert.equal(await north.getAttribute("aria-pressed"), "false");
+      const next = a.waitForResponse(response => new URL(response.url()).pathname.endsWith("/selection"));
+      await north.click();
+      assert.equal((await next).status(), 200);
+      await a.getByRole("button", { name: "North", pressed: true }).waitFor();
+      assert.equal(summary().sample[0][0], "North");
     } finally {
       await copies.close();
       results.close();

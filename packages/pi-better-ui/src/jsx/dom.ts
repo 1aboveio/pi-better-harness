@@ -213,7 +213,7 @@ export function createDom(container: HTMLElement, enqueue: (event: ViewEvent) =>
     for (const [key, value] of Object.entries(node.props)) {
       if (before?.props[key] === value || htmlControl && (key === "checked" || key === "value")) continue;
       const name = attribute(key);
-      if (typeof value === "boolean") element.toggleAttribute(name, value);
+      if (typeof value === "boolean" && key !== "aria-pressed") element.toggleAttribute(name, value);
       else if (key === "id") element.setAttribute(name, `${prefix}${scope}-${value}`);
       else if (key === "markerStart" || key === "markerEnd") element.setAttribute(name, `url(#${prefix}${scope}-${markerReference(String(value))})`);
       else element.setAttribute(name, String(value));

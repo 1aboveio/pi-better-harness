@@ -152,7 +152,11 @@ export function resultData(path, headers, signal, binding, address, onSnapshot) 
     available(value) { ready = value; read.disabled = !ready || !!pending; },
     connected() { section.hidden = false; },
     disconnected() { ready = false; clear(); onSnapshot(undefined); complete("Connection interrupted."); },
-    selectionChanged() { if (pending) complete("Selection changed. Submit again to read."); },
+    selectionChanged(version) {
+      if (pending && (version === undefined || pending.selectionVersion < version)) {
+        complete("Selection changed. Submit again to read.");
+      }
+    },
     receive(event) {
       if (!pending || event.component !== pending.component || event.requestId !== pending.requestId ||
           event.connectionVersion !== pending.connectionVersion || event.selectionVersion !== pending.selectionVersion) return;
