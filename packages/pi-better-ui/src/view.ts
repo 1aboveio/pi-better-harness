@@ -1,4 +1,4 @@
-import { Type, type TSchema } from "typebox";
+import { Type, type Static, type TSchema } from "typebox";
 
 export const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 const MAX_ROWS = 2000;
@@ -12,6 +12,9 @@ const token = Type.String({ minLength: 1, maxLength: MAX_TOKEN });
 const key = Type.Union([token, Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER })]);
 export const bindSchema = Type.Object({ name: token }, strict);
 export const bindResultSchema = Type.Object({ ref: token }, strict);
+export const resultContextSchema = Type.Object({
+  mode: Type.Union([Type.Literal("inspect"), Type.Literal("update")]),
+}, strict);
 const publicCell = Type.Union([Type.String({ maxLength: MAX_CELL }), Type.Number(), Type.Boolean(), Type.Null()]);
 export const RESULT_PAGE_INTENT = "result-page";
 export const resultPageIntentSchema = Type.Literal(RESULT_PAGE_INTENT, {
@@ -34,11 +37,17 @@ export const renderSchema = Type.Object({
   publicTable: optional(Type.Object({
     columns: Type.Array(token, { minItems: 1, maxItems: 12 }),
     rows: Type.Array(Type.Array(publicCell, { minItems: 1, maxItems: 12 }), { maxItems: MAX_ROWS }),
-  }, { ...strict, description: "Optional browser page for public content only. Use with title and intent. Native selection uses ref, path and columns." })),
+  }, { ...strict, description: "Public table, or the optional static fallback and public data for JSX. Use with title and intent." })),
+  // The compiler checks the byte limit before starting a worker so a valid table can still reach the fallback.
+  jsx: optional(Type.String({ description: "One JSX module of at most 64 KiB with a default React component for a local interactive result. Use with title and intent. Omit for native selection or a fixed page." })),
+  dataRef: optional(Type.String({ minLength: 1, maxLength: MAX_TOKEN, description: "Only for a new JSX page: an opaque result-data reference returned by a trusted read tool on this turn. Pi supplies its separate approved data control." })),
+  actions: optional(Type.Array(Type.Union([Type.Literal("reset"), Type.Literal("select"), Type.Literal("explain"), Type.Literal("answer"), Type.Literal("update")]), {
+    maxItems: 5, uniqueItems: true, description: "Registered JSX actions. Use select with numeric data-pi-row buttons and a public table. Pi actions require an explicit gesture on host controls.",
+  })),
 }, strict);
 
 export function usesResultPage(input: Record<string, unknown>): boolean {
-  return input.publicTable != null || input.intent != null;
+  return input.publicTable != null || input.intent != null || input.jsx != null || input.actions != null || input.dataRef != null;
 }
 
 export function omitNullRenderOptions(input: Record<string, unknown>): Record<string, unknown> {
@@ -47,6 +56,20 @@ export function omitNullRenderOptions(input: Record<string, unknown>): Record<st
 }
 
 export type ResultTable = { title: string; columns: string[]; rows: string[][] };
+export type JsxAction = NonNullable<Static<typeof renderSchema>["actions"]>[number];
+
+export function jsxPage(input: Record<string, unknown>) {
+  if (!properties(input, ["title", "intent", "jsx", "publicTable", "actions"]) ||
+      !safeToken(input.title) || typeof input.jsx !== "string") throw new Error("Supply only title, intent, JSX, optional public table and registered local actions.");
+  const actions = (input.actions ?? []) as JsxAction[];
+  if (!Array.isArray(actions) || actions.length > 5 || new Set(actions).size !== actions.length ||
+      actions.some(action => !["reset", "select", "explain", "answer", "update"].includes(action))) {
+    throw new Error("Use only registered JSX actions.");
+  }
+  const table = input.publicTable === undefined ? undefined :
+    JSON.parse(publicTable({ title: input.title, intent: input.intent, publicTable: input.publicTable })) as ResultTable;
+  return { title: input.title, source: input.jsx, table, actions };
+}
 
 export function publicQuestion(value: unknown, table: ResultTable, view: string): Projection {
   if (typeof value !== "string" || !value.trim() || value.length > 512 || plain(value) !== value || !table.rows.length) {

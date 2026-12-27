@@ -771,6 +771,30 @@ jobs:
           path: ${{ runner.temp }}/supervisor-console
           if-no-files-found: warn
 
+      - name: Standalone isolated JSX runtime in Chromium
+        if: matrix.lane == 'browser'
+        timeout-minutes: 3
+        env:
+          UI_CHROME: /usr/bin/google-chrome
+          UI_RUNTIME_EVIDENCE: ${{ runner.temp }}/isolated-jsx
+        run: |
+          npm run build:runtime -w pi-better-ui
+          node --import tsx packages/pi-better-ui/test/jsx-runtime.browser.mjs
+          PYTHONDONTWRITEBYTECODE=1 python3 packages/pi-better-ui/test/installed.py --pi "$PWD/node_modules/.bin/pi" \
+            --browser-executable "$UI_CHROME" --evidence "$RUNNER_TEMP/installed-jsx" \
+            page-jsx page-jsx-invalid page-jsx-at-limit page-jsx-ascii-limit page-jsx-limit page-jsx-dynamic page-jsx-dom page-jsx-stall
+
+      - name: Upload isolated JSX browser evidence
+        if: ${{ always() && matrix.lane == 'browser' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolated-jsx-browser
+          path: |
+            ${{ runner.temp }}/isolated-jsx
+            ${{ runner.temp }}/installed-jsx/*/browser.*
+            ${{ runner.temp }}/installed-jsx/*/failure.png
+          if-no-files-found: warn
+
       - name: Packaged local Conversation selection
         if: matrix.lane == 'browser'
         timeout-minutes: 3

@@ -1,0 +1,14 @@
+{
+  "provenance": {
+    "model": "openai/gpt-6.2-sol",
+    "capture": "#1381 impl-3-live-year-retry, installed Pi 1.7.0, public fictional data",
+    "jsxSha256": "213faeefb935f321acfe3a64389634137b5ffa327416684dbc3c8a1e725d785b"
+  },
+  "arguments": {
+    "intent": "result-page",
+    "title": "Observatory public night sessions",
+    "actions": ["select"],
+    "publicTable": { "columns": ["Year", "Public night sessions"], "rows": [[2024, 12], [2025, 19]] },
+    "jsx": "export default function Comparison({data}) {\n  return <section><h2>Public night sessions</h2><ul>{data.rows.map(([year, count], index) => <li key={year}><button data-pi-row={index} aria-label={`${year}: ${count} public night sessions`}><span>{year}: {count} </span><svg width={160} height={16} viewBox=\"0 0 160 16\"><rect x={0} y={2} width={160} height={12} fill=\"#e5e7eb\"/><rect x={0} y={2} width={Number(count) * 8} height={12} fill={index === 0 ? '#426785' : '#08786a'}/></svg></button></li>)}</ul><p>2025 vs. 2024: +7 sessions (+58.3%)</p></section>;\n}"
+  }
+}

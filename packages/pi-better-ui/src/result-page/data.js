@@ -18,11 +18,10 @@ const failures = {
   changed: "The source version changed during refresh.", declined: "The read was declined in Pi.",
 };
 
-export function resultData(path, headers, signal, binding, currentTarget) {
+export function resultData(path, headers, signal, binding, address, onSnapshot) {
   const sample = binding.action === "sample";
   let ready = false;
   let pending;
-  let requestId = 0;
   let snapshot;
   let selected;
   let indexed = [];
@@ -123,9 +122,9 @@ export function resultData(path, headers, signal, binding, currentTarget) {
   }
 
   filter.oninput = applyFilter;
-  read.onclick = async () => {
-    if (!ready || pending || signal.aborted) return;
-    const request = { ...currentTarget(), component: "table", action: binding.action, requestId: ++requestId };
+  read.onclick = async event => {
+    if (!event.isTrusted || !ready || pending || signal.aborted) return;
+    const request = { ...address(), action: binding.action };
     pending = request;
     read.disabled = true;
     status.textContent = "Waiting for authorization in Pi…";
@@ -142,6 +141,7 @@ export function resultData(path, headers, signal, binding, currentTarget) {
   };
   signal.addEventListener("abort", () => {
     section.hidden = true;
+    filter.oninput = read.onclick = null;
     scope.textContent = filter.value = "";
     ready = false;
     clear();
@@ -150,16 +150,20 @@ export function resultData(path, headers, signal, binding, currentTarget) {
 
   return {
     available(value) { ready = value; read.disabled = !ready || !!pending; },
-    connected() { requestId = 0; section.hidden = false; },
-    disconnected() { ready = false; clear(); complete("Connection interrupted."); },
-    selectionChanged() { if (pending) complete("Selection changed. Submit again to read."); },
+    connected() { section.hidden = false; },
+    disconnected() { ready = false; clear(); onSnapshot(undefined); complete("Connection interrupted."); },
+    selectionChanged(version) {
+      if (pending && (version === undefined || pending.selectionVersion < version)) {
+        complete("Selection changed. Submit again to read.");
+      }
+    },
     receive(event) {
       if (!pending || event.component !== pending.component || event.requestId !== pending.requestId ||
           event.connectionVersion !== pending.connectionVersion || event.selectionVersion !== pending.selectionVersion) return;
       if (event.failure) return complete(failures[event.failure] ?? failures.unavailable);
       snapshot = event.data;
       render(snapshot);
-      complete("");
+      complete(onSnapshot(snapshot) === false ? "The snapshot is available in this table. The interactive view was not updated." : "");
     },
   };
 }

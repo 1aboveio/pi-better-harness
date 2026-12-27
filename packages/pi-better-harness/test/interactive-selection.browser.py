@@ -142,6 +142,11 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
     labels = {}
     check_text = "This link is missing, expired, or no longer available."
 
+    def open_tab(label, link):
+        # A URL passed to tab new can return before Chrome creates the document context.
+        browser("tab", "new", "--label", label)
+        browser("open", link)
+
     def observe(count, tab, title, query, cell, version):
         browser("tab", tab)
         browser("wait", "--text", count)
@@ -161,7 +166,7 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
 
     def first(data):
         capture(data, "South is highest with 19.")
-        browser("tab", "new", "--label", "first", links[0])
+        open_tab("first", links[0])
         browser("wait", "--text", "3 of 3 rows")
         browser("fill", "#filter", "South")
         browser("press", "Enter")
@@ -171,12 +176,12 @@ def run_result_tabs(root, standalone, pi, executable, browser_tmp):
     def second(data):
         capture(data, "Lima is highest with 24.")
         assert urlsplit(links[0]).netloc == urlsplit(links[1]).netloc, "The two results used different listeners"
-        browser("tab", "new", "--label", "second", links[1])
+        open_tab("second", links[1])
         browser("wait", "--text", "2 of 2 rows")
         browser("fill", "#filter", "Lima")
         browser("press", "Enter")
         labels["second"] = observe("1 of 2 rows", "second", "Public temperatures", "Lima", ["Lima"], 1)
-        browser("tab", "new", "--label", "copy", links[0])
+        open_tab("copy", links[0])
         labels["copy"] = observe("3 of 3 rows", "copy", "Public readings", "", ["North", "South", "West <img src=x>"], 0)
         assert len(set(labels.values())) == 3
         browser("fill", "#filter", "North")
@@ -489,13 +494,20 @@ window.WebSocket = class extends WebSocket {
     print(f"result-overlap: PASS ({root})", flush=True)
 
 
-def run_result_question(root, standalone, pi, executable, browser_tmp):
+def run_result_question(root, standalone, pi, executable, browser_tmp, *, generated=False):
     def check(root, env, link):
         browser = stack.enter_context(result_browser(root, env, executable, browser_tmp))
         for tab in ("first", "second"):
             browser("tab", "new", "--label", tab, link)
-            browser("wait", "--text", "Which station should Pi use?")
-            browser("select", "#answer-row", "1" if tab == "first" else "0")
+            browser("wait", "--text", "Which year should Pi use?" if generated else "Which station should Pi use?")
+            row = "1" if tab == "first" else "0"
+            if generated:
+                name = "2025: 19 public night sessions" if tab == "first" else "2024: 12 public night sessions"
+                browser("find", "role", "button", "click", "--name", name, "--exact")
+                browser("wait", "--fn", "document.querySelector('#status').dataset.selectionVersion === '1'")
+                assert json.loads(browser("eval", "Array.from(document.querySelector('#answer-row').options, option => option.value)")) == ["", row]
+            browser("select", "#answer-row", row)
+        assert sum(e["kind"] == "request" for e in FIXTURE.trace(root)) == 1
         browser("tab", "first")
         browser("find", "role", "button", "click", "--name", "Submit answer", "--exact")
         browser("wait", "--text", "Answer submitted to Pi.")
@@ -504,7 +516,135 @@ def run_result_question(root, standalone, pi, executable, browser_tmp):
         browser("wait", "--text", "The question is no longer available.")
 
     with ExitStack() as stack:
-        FIXTURE.run_public_question(root, standalone, pi, browser_check=check)
+        FIXTURE.run_public_question(root, standalone, pi, browser_check=check,
+                                    case="page-generated-question" if generated else "page-question")
+
+
+def run_generated_update(root, standalone, pi, executable, browser_tmp):
+    env, command = FIXTURE.prepare(root, standalone, pi, "page-generated")
+    long_instruction = "按年份比较" * 80
+    action_receipts = "performance.getEntriesByType('resource').filter(entry => new URL(entry.name).pathname.endsWith('/action'))"
+    link = None
+
+    def button(name):
+        browser("find", "role", "button", "click", "--name", name, "--exact")
+
+    def select_year(year, version):
+        button("2024: 12 public night sessions" if year == 2024 else "2025: 19 public night sessions")
+        browser("wait", "--fn", f"document.querySelector('#status').dataset.selectionVersion === '{version}'")
+
+    def start(data):
+        nonlocal link
+        link = FIXTURE.LINK.search(data).group().decode()
+        for tab in ("first", "second"):
+            browser("tab", "new", "--label", tab, link)
+            browser("wait", "--text", "Observatory public night sessions")
+        browser("tab", "first")
+        browser("eval", "document.querySelector('button[data-pi-row]').click()")
+        assert browser("get", "text", "#action-scope") == "R1.1 · 2 visible rows"
+        select_year(2024, 1)
+        select_year(2025, 2)
+        button("Clear selection")
+        browser("wait", "--fn", "document.querySelector('#status').dataset.selectionVersion === '3'")
+        assert len([entry for entry in FIXTURE.trace(root) if entry["kind"] == "request"]) == 2
+        select_year(2025, 4)
+        return "/ui-ask current What stands out in this selection?\r"
+
+    def from_browser(_data):
+        button("Explain visible rows")
+        explanation = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "generated-explanation"), None), "directed explanation")
+        assert explanation["rows"] == [["2025", "19"]]
+        browser("tab", "second")
+        (root / f"release-{explanation['request']}").touch()
+        browser("tab", "first")
+        browser("wait", "--text", "Selected year is 2025.")
+        browser("tab", "second")
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+        browser("tab", "first")
+        button("Explain visible rows")
+        cancelled = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "generated-explanation"
+                                       and e["request"] > explanation["request"]), None), "explanation to cancel")
+        browser("wait", "#cancel-reply:not([hidden])")
+        button("Cancel page reply")
+        browser("wait", "--text", "Page reply cancelled.")
+        browser("wait", "--fn", f"{action_receipts}.at(-1)?.responseStatus === 204")
+        (root / f"release-{cancelled['request']}").touch()
+        until(lambda: any(e["kind"] == "turn" and e["requests"] == cancelled["request"] for e in FIXTURE.trace(root)),
+              "cancelled explanation turn")
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+        browser("fill", "#update-instruction", long_instruction)
+        button("Update view")
+        browser("wait", "--fn", f"{action_receipts}.length === 4")
+        status = browser("eval", f"{action_receipts}.at(-1).responseStatus")
+        assert status == "202", f"400-character update POST returned HTTP {status}, expected 202"
+        admitted = until(lambda: next((e for e in FIXTURE.trace(root) if e["kind"] == "generated-update"), None), "browser update admission")
+        assert admitted["summary"]["sample"] == [["2025", "19"]], admitted
+        number = len([e for e in FIXTURE.trace(root) if e["kind"] == "request"])
+        browser("tab", "second")
+        select_year(2024, 1)
+        (root / f"release-{number}").touch()
+        browser("tab", "first")
+        browser("wait", "--text", "Carried selection: 1")
+        assert browser("get", "text", "h1") == "By year"
+        browser("tab", "second")
+        assert browser("get", "text", "h1") == "Observatory public night sessions"
+        assert browser("eval", "document.querySelector('#explanation').hidden") == "true"
+        browser("tab", "new", "--label", "copy", link)
+        browser("wait", "--text", "Observatory public night sessions")
+        assert browser("get", "text", "#action-scope") == "R1.3 · 2 visible rows"
+        return "/ui-update R1.1 Change startup\r"
+
+    def startup_failed(data):
+        assert b"Result target R1.2" in data and b"The public readings remain 12 and 19." in data
+        browser("tab", "first")
+        browser("wait", "--text", "The result view could not be updated.")
+        assert browser("get", "text", "h1") == "By year"
+        assert browser("get", "text", "#action-scope") == "R1.1 · 1 visible row"
+        assert browser("get", "text", "#interactive output") == "Local clicks: 0"
+        button("Select 2025 (19)")
+        browser("wait", "--text", "Local clicks: 1")
+        assert browser("get", "text", "#action-scope") == "R1.1 · 1 visible row"
+        return "/ui-update R1.1 Change compile\r"
+
+    def compile_failed(_data):
+        assert browser("get", "text", "h1") == "By year"
+        browser("eval", "window.fixturePreviousView = document.querySelector('#interactive output')")
+        return "/ui-update R1.1 Change with oversized JSX\r"
+
+    def oversized_failed(_data):
+        assert browser("get", "text", "h1") == "By year"
+        assert browser("eval", "window.fixturePreviousView === document.querySelector('#interactive output')") == "true"
+        assert browser("get", "text", "#interactive output") == "Local clicks: 1"
+        assert browser("get", "text", "#action-scope") == "R1.1 · 1 visible row"
+        return "/ui-update R1.1 Change and clear\r"
+
+    def finish(data):
+        browser("wait", "--text", "The new view cleared an incompatible selection.")
+        assert browser("get", "text", "h1") == "Revised readings"
+        assert data.rfind(b"Result target R1.2") > data.rfind(b"Result target R1.1"), "Updating A changed the terminal target"
+        return "/ui-ask current What stands out in this selection?\r"
+
+    with result_browser(root, env, executable, browser_tmp) as browser:
+        output = FIXTURE.terminal(command + ["--model", "synthetic-ui/fixture", "/ui-gen Show an interactive chart of public years"],
+                                  root, env, [("Open local result R1", start), ("Pi sees R1.1: 2025.", from_browser),
+                                  ("The result view could not be updated.", startup_failed),
+                                  ("The result view could not be updated.", compile_failed),
+                                  ("The oversized update leaves the public readings at 12 and 19.", oversized_failed),
+                                  ("The public readings remain 12 and 19.", finish), ("Pi sees R1.2: 2024.", "/fixture-exit\r")],
+                                  140, timeout=55)
+    assert len(set(FIXTURE.LINK.findall(output))) == 1
+    assert output.rfind(b"Result target R1.2") > output.rfind(b"Result target R1.1")
+    entries = FIXTURE.trace(root)
+    updates = [entry for entry in entries if entry["kind"] == "generated-update" and not entry["precedingTool"]]
+    assert [entry["instruction"] for entry in updates] == [long_instruction, "Change startup", "Change compile", "Change with oversized JSX", "Change and clear"]
+    assert all(entry["summary"]["tab"] == "R1.1" and entry["summary"]["sample"] == [["2025", "19"]] for entry in updates)
+    oversized_index, = [i for i, e in enumerate(entries) if e["kind"] == "declaration" and len(e["input"].get("jsx", "").encode()) == 65_537]
+    oversized = entries[oversized_index]
+    render_index = next(i for i, e in enumerate(entries) if e["kind"] == "render" and e["id"] == oversized["id"])
+    assert entries[render_index]["text"] == "The update could not be prepared. Give the terminal answer."
+    assert not any(e["kind"] == "jsx-compiler-start" for e in entries[oversized_index:render_index])
+    assert not any(e["kind"] in {"mcp", "capture"} or e.get("resultCredential") for e in entries)
+    print(f"result-generated: PASS ({root})", flush=True)
 
 
 def run_result_followup(root, standalone, pi, executable, browser_tmp):
@@ -1106,7 +1246,8 @@ def main():
     parser.add_argument("--pi", default=str(ROOT / "node_modules/.bin/pi"))
     parser.add_argument("--evidence", type=Path, required=True)
     cases = ["reuse", "issues", "lost", "oversized", "standalone-page", "harness-page", "result-tabs", "result-reconnect",
-             "result-actions", "result-question", "result-overlap", "result-followup", "result-stale-label", "result-data-graph"]
+             "result-actions", "result-question", "result-overlap", "result-followup", "result-stale-label", "result-data-graph",
+             "result-generated", "result-generated-question"]
     parser.add_argument("--case", choices=[*cases, "result-data-iris"], action="append")
     parser.add_argument("--browser-executable")
     args = parser.parse_args()
@@ -1145,6 +1286,10 @@ def main():
                         run_result_stale_label(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
                     elif case in {"result-data-graph", "result-data-iris"}:
                         run_result_data(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp, case.removeprefix("result-data-"))
+                    elif case == "result-generated":
+                        run_generated_update(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp)
+                    elif case == "result-generated-question":
+                        run_result_question(evidence / case, standalone, args.pi, args.browser_executable, browser_tmp, generated=True)
                     else:
                         run(evidence / case, harness, standalone, args.pi, case, evidence, args.browser_executable, browser_tmp)
 

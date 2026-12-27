@@ -1,17 +1,41 @@
 import { appendFileSync, readFileSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { Server } from "node:net";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { PiUiHandle } from "../../src/interaction.ts";
+import { limits } from "../../src/jsx/limits.ts";
 
 const scenario = process.env.UI_TEST_CASE;
 const web = process.env.UI_WEB_TEST === "1";
 const resultPage = scenario?.startsWith("page-");
+const jsxPage = scenario?.startsWith("page-jsx");
 const overlap = process.env.UI_TEST_ACTION_OVERLAP === "1";
 const staleLabel = scenario === "page-stale-label";
 const followup = scenario === "page-followup" || staleLabel;
+const capacity = scenario === "page-capacity";
+const generated = scenario === "page-generated" || scenario === "page-generated-question" || capacity;
+const questionPage = scenario === "page-question" || scenario === "page-generated-question";
+const capacityTable = () => ({ columns: Array.from({ length: 12 }, (_, i) => `Field ${i + 1}`),
+  rows: Array.from({ length: 1800 }, (_, row) => Array.from({ length: 12 }, (_, col) => `Reading ${row}-${col}`)) });
+const captured = generated && !capacity ? JSON.parse(readFileSync(new URL("./model-observatory.json", import.meta.url), "utf8")) : undefined;
+if (captured && createHash("sha256").update(captured.arguments.jsx).digest("hex") !== captured.provenance.jsxSha256) {
+  throw new Error("The captured observatory JSX does not match its recorded hash.");
+}
+const generatedActions = ["select", "answer", "explain", "update"];
+const generatedView = (title: string) => `import { useState } from 'react';
+export default function View({ data }) {
+  const [clicks, count] = useState(0);
+  return <section><h2>${title}</h2><p>{data.selectedRows ? 'Carried selection: ' + data.selectedRows.join(',') : 'Public readings'}</p>
+    {data.rows.map(([year, value], row) => <button key={year} data-pi-row={row} onClick={() => count(clicks + 1)}>Select {year} ({value})</button>)}
+    <output>Local clicks: {clicks}</output></section>;
+}`;
+const originalView = capacity ? {
+  intent: "result-page", title: "Generated readings", jsx: generatedView("Initial readings"),
+  publicTable: { columns: ["Year", "Count"], rows: [[2024, 12], [2025, 19]] },
+} : captured?.arguments;
 const trace = process.env.UI_TEST_TRACE!;
 const marker = "中段_81X";
 const source = scenario === "issues" ? "mcp__issues__list" : "mcp__catalog__list";
@@ -25,6 +49,24 @@ export default function (pi: ExtensionAPI) {
   let boundRef: string | undefined;
   let previousRef: string | undefined;
   let viewHandle: PiUiHandle | undefined;
+  if (jsxPage || generated) {
+    const threads = createRequire(import.meta.url)("node:worker_threads") as typeof import("node:worker_threads");
+    const Worker = threads.Worker;
+    threads.Worker = new Proxy(Worker, {
+      construct(target, args, newTarget) {
+        const [file, options] = args;
+        if (file instanceof URL && file.pathname.endsWith("/runtime/compiler.mjs")) {
+          log("jsx-compiler-start", { bytes: Buffer.byteLength(options.workerData) });
+        }
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    syncBuiltinESMExports();
+    pi.on("session_shutdown", () => {
+      threads.Worker = Worker;
+      syncBuiltinESMExports();
+    });
+  }
   if (resultPage) {
     const listen = Server.prototype.listen;
     Server.prototype.listen = function (...args: unknown[]) {
@@ -55,16 +97,17 @@ export default function (pi: ExtensionAPI) {
       },
     });
     pi.on("agent_settled", (_event, ctx) => {
-      if (scenario === "page-question") ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
+      if (questionPage) ctx.ui.notify("FIXTURE_QUESTION_SETTLED", "info");
       if (overlap && turns === 2) ctx.ui.notify("FIXTURE_OVERLAP_SETTLED", "info");
-      if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
+      if (generated || followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) return;
       if (turns > 1 || scenario?.startsWith("page-opt-out-") || scenario?.startsWith("page-text-") ||
-          ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-pasted-skill"].includes(scenario!)) ctx.shutdown();
+          ["page-ordinary", "page-invalid", "page-fail", "page-abort", "page-quiet", "page-pasted-skill",
+            "page-jsx-ordinary", "page-jsx-unbound", "page-jsx-invalid-fallback"].includes(scenario!)) ctx.shutdown();
     });
-    if (followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
+    if (generated || followup || ["page-tabs", "page-actions", "page-question"].includes(scenario!)) {
       pi.registerCommand("fixture-exit", { description: "End the result fixture", async handler(_args, ctx) { ctx.shutdown(); } });
     }
-    if (scenario === "page-tabs" || followup) {
+    if (generated || scenario === "page-tabs" || followup) {
       pi.registerCommand("fixture-revoke-result", {
         description: "Revoke one fixture result",
         async handler(args, ctx) {
@@ -242,7 +285,72 @@ export default function (pi: ExtensionAPI) {
       const ref = (reopeningPrevious ? previousRef : currentRef ??
         ((scenario === "parentfail" || scenario === "branch") ? boundRef : undefined)) ?? "missing";
       let content;
-      if (resultPage) {
+      let replyGate = false;
+      if (questionPage && requests > 1) {
+        const result = results.at(-1);
+        const selection = JSON.parse(resultText);
+        const rows = generated ? originalView.publicTable.rows : [["North", 12], ["South", 19], ["West <img src=x>", 15]];
+        const row = rows[selection.ids?.[0]];
+        log("resumed-question", { request: requests, selection, toolCallId: result?.toolCallId, original: skill?.[1],
+          userMessages: context.messages.filter(message => message.role === "user").length });
+        content = [{ type: "text", text: `Continuing the original task with ${row?.[0]} (${row?.[1]}).` }];
+      } else if (generated) {
+        const text = lastPrompt ?? "";
+        const update = [text, ...summaries].find(part => part.startsWith("The user explicitly requests an in-place update"));
+        const precedingTool = context.messages.at(-1)?.role === "toolResult";
+        if (scenario === "page-generated-question") {
+          content = [call("ui_render", { ...originalView, actions: generatedActions, publicQuestion: "Which year should Pi use?" })];
+        } else if (update) {
+          const { instruction, summary } = JSON.parse(update.split("\n").at(-1)!);
+          const byYear = instruction === "按年份比较".repeat(80);
+          const title = byYear ? "By year" : "Revised readings";
+          const oversized = instruction === "Change with oversized JSX";
+          log("generated-update", { instruction, summary, precedingTool });
+          replyGate = !precedingTool && byYear;
+          content = precedingTool ? [{ type: "text", text: oversized
+            ? "The oversized update leaves the public readings at 12 and 19."
+            : "The public readings remain 12 and 19." }] :
+            [call("ui_render", { intent: "result-page", title, actions: instruction.includes("clear") ? ["update"] : generatedActions,
+              ...(oversized ? { publicTable: originalView.publicTable } : {}),
+              jsx: oversized ? generatedView(title).padEnd(limits.sourceBytes + 1) :
+                instruction.includes("startup") ? "export default function Broken() { throw new Error('fixture startup'); }" :
+                instruction.includes("compile") ? 'import x from "other"; export default () => <p>{x}</p>;' : generatedView(title) })];
+        } else if (capacity && turns === 1) {
+          content = precedingTool ? [{ type: "text", text: "The public station table has 1,800 readings." }] :
+            [call("ui_render", { intent: "result-page", title: "Public station table", publicTable: capacityTable() })];
+        } else if (text.startsWith("What do the visible rows show?\n")) {
+          const { rows } = JSON.parse(text.split("\n").at(-1)!);
+          log("generated-explanation", { request: requests, rows });
+          replyGate = true;
+          content = [{ type: "text", text: `Selected year is ${rows[0][0]}.` }];
+        } else if (summaries.length === 1) {
+          const [summary] = JSON.parse(summaries[0].split("\n").at(-1)!);
+          content = [{ type: "text", text: `Pi sees ${summary.tab}: ${summary.sample[0][0]}.` }];
+        } else {
+          content = precedingTool ? [{ type: "text", text: "Public fixture: 2024 has 12 and 2025 has 19." }] :
+            [call("ui_render", { ...originalView, actions: generatedActions })];
+        }
+      } else if (jsxPage) {
+        const asciiOverflow = scenario === "page-jsx-ascii-limit" || scenario === "page-jsx-invalid-fallback";
+        const calculator = () => readFileSync(new URL("./local-calculator.jsx", import.meta.url), "utf8");
+        const jsx = scenario === "page-jsx-invalid" ? 'import thing from "other"; export default () => <p>{thing}</p>;' :
+          asciiOverflow ? "export default () => <p/>".padEnd(limits.sourceBytes + 1) :
+          scenario === "page-jsx-at-limit" ? calculator().padEnd(limits.sourceBytes) :
+          scenario === "page-jsx-limit" ? "/* " + "点".repeat(25_000) + " */ export default () => <p>Hello</p>;" :
+          scenario === "page-jsx-dynamic" ? 'export default () => <button onClick={() => import("react")}>Load</button>;' :
+          scenario === "page-jsx-dom" ? 'export default () => <p>{[typeof fetch, typeof document, typeof localStorage, typeof process].join(",")}</p>;' :
+          scenario === "page-jsx-stall" ? 'export default () => <button onClick={() => { while (true) {} }}>Stall</button>;' :
+          calculator();
+        const publicTable = asciiOverflow
+          ? { columns: ["Guests"], rows: scenario === "page-jsx-invalid-fallback" ? [[4, 80]] : [[4]] }
+          : { columns: ["Guests", "Grams per guest"], rows: [[4, 80]] };
+        content = requests === 1 ? [call("ui_render", { title: asciiOverflow ? "Fallback" : "Purchase amount", jsx,
+          ...(scenario === "page-jsx-ordinary" ? {} : { intent: "result-page" }),
+          publicTable, actions: ["reset"],
+          ...(scenario === "page-jsx" ? { ref: null, path: null, key: null, columns: null, details: null, fields: null, includeKeys: null, publicQuestion: null } : {}),
+          ...(scenario === "page-jsx-unbound" ? { ref: "untrusted" } : {}),
+        })] : [{ type: "text", text: requests === 2 ? "Four guests need 320 g at 80 g per guest." : "Next question answered." }];
+      } else if (resultPage) {
         const rows = [["North", 12], ["South", 19], ["West <img src=x>", 15]];
         if (scenario === "page-actions" && frozen) {
           log("explanation", { turn: requests, rows: frozen.rows, tools,
@@ -251,12 +359,6 @@ export default function (pi: ExtensionAPI) {
         } else if (scenario === "page-question" && requests === 1) {
           content = [call("ui_render", { intent: "result-page", title: "Public readings", publicQuestion: "Which station should Pi use?",
             publicTable: { columns: ["Station", "Count"], rows } })];
-        } else if (scenario === "page-question") {
-          const result = results.at(-1);
-          const selection = JSON.parse(resultText);
-          const row = rows[selection.ids?.[0]];
-          log("resumed-question", { request: requests, selection, toolCallId: result?.toolCallId, original: skill?.[1], userMessages: context.messages.filter(m => m.role === "user").length });
-          content = [{ type: "text", text: `Continuing the original task with ${row?.[0]} (${row?.[1]}).` }];
         } else if (overlap && requests > 2) {
           content = [{ type: "text", text: `Terminal reply for: ${lastPrompt}.` }];
         } else if (followup && turns >= 2) {
@@ -331,7 +433,7 @@ export default function (pi: ExtensionAPI) {
         stream.push({ type: "done", reason: message.stopReason, message });
         stream.end();
       };
-      if (scenario === "page-actions" && process.env.UI_TEST_ACTION_GATE === "1" &&
+      if (replyGate || scenario === "page-actions" && process.env.UI_TEST_ACTION_GATE === "1" &&
           (overlap ? requests === 3 || (requests === 5 && !frozen) : !!frozen)) {
         const directory = dirname(trace);
         const name = `release-${requests}`;

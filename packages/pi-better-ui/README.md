@@ -30,6 +30,8 @@ Use the tab IDs shown in your own session. Pi preserves your draft during browse
 
 **Explain visible rows** asks Pi the displayed question about the tab's current filtered rows. Pi answers in the terminal and beside that table. The action needs an idle Pi session and uses the public selection without tools. Changing the selection, reloading, or cancelling the page reply clears that reply from the page. When Pi presents a pending public row question, **Submit answer** completes the same selection that is available in the terminal. Apply filter changes before using either action.
 
+Generated pages can let you select rows in the view and use these same Pi controls. To change a generated view, enter the requested change in **Change this view**, or use `/ui-update R1.1 Show a comparison by year` in Pi with your tab ID. A successful update replaces the view in that tab and carries over rows that still match. **Clear selection** returns to all public rows. To get a new link, explicitly request a new page with `/ui-gen`.
+
 ### Native browsing and selection
 
 Keep the existing business package, skill and MCP configuration. Enable Pi's built-in MCP and Codemode extensions for that source. If you use an explicit tool allowlist, include `codemode`, `ui_capabilities`, `ui_bind`, `ui_render` and the exact permitted MCP tools.

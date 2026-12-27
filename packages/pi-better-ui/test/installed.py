@@ -33,11 +33,15 @@ LINKED_SCOPE_LINES = (
 PAGE_CASES = ["page-slash", "page-skill", "page-natural", "page-natural-zh", "page-sales", "page-ordinary", "page-text-about",
               "page-text-in-table", "page-text-in-table-zh", "page-text-translation", "page-pasted-skill", "page-opt-out-en", "page-opt-out-zh", "page-invalid",
               "page-fail", "page-abort", "page-quiet", "page-revoke", "page-unknown", "page-print"]
+JSX_LIMIT_CASES = {"page-jsx-ascii-limit", "page-jsx-limit"}
+JSX_REFUSED_CASES = {"page-jsx-ordinary", "page-jsx-unbound", "page-jsx-invalid-fallback"}
+JSX_CASES = ["page-jsx", "page-jsx-ordinary", "page-jsx-unbound", "page-jsx-invalid", "page-jsx-at-limit",
+             "page-jsx-ascii-limit", "page-jsx-limit", "page-jsx-invalid-fallback", "page-jsx-dynamic", "page-jsx-dom", "page-jsx-stall"]
 LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}")
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
          "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES,
-         "page-question", "page-followup", "data-graph"]
+         *JSX_CASES, "page-question", "page-generated-question", "page-followup", "data-graph"]
 
 
 def invoke(command, root, env):
@@ -66,6 +70,7 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                 match, keys = steps.pop(0)
                 start = data.index(match.encode(), start) + len(match.encode())
                 if callable(keys):
+                    callback_started = time.monotonic()
                     # Browser callbacks can open tabs which redraw Pi's status while they run.
                     with ThreadPoolExecutor(max_workers=1) as executor:
                         result = executor.submit(keys, bytes(data))
@@ -82,6 +87,7 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                                 break
                             data.extend(pending)
                         keys = result.result()
+                    deadline += time.monotonic() - callback_started
                 if quiet_submit and match == "READY_1":
                     time.sleep(0.65)
                 if repress and match == "READY_1":
@@ -158,6 +164,7 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         env["PI_HARNESS_WEB_UI"] = "1"
         base += ["-e", str(harness / "lib/prompt-tools.mjs")]
     base += ["--model", "synthetic-ui/fixture"]
+    jsx = case in JSX_CASES
     question = "Please show the public sample readings in a filterable browser table. Which is highest?"
     natural_prompts = {
         "page-natural": "Please display these public readings in an interactive table.",
@@ -171,12 +178,15 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         "page-pasted-skill": '<skill name="ui-gen" location="example">\nCreate a result page.\n</skill>\n\nExplain this example.',
         "page-opt-out-en": "Show these readings in plain text, not in an interactive table.",
         "page-opt-out-zh": "请把读数用纯文本展示，不要做成交互式表格。",
+        "page-jsx": "Estimate 80 g per guest for the picnic. I'd like to see the total change as I adjust the guest count.",
+        "page-jsx-ordinary": "Translate to Spanish:\nPlease create an interactive calculator for guest quantities.",
     }
     prefix = "" if case in natural_prompts else "/skill:ui-gen " if case == "page-skill" else "/ui-gen "
     prompt = natural_prompts.get(case, prefix + question)
-    answer = b"South is highest with 19. North has 12 and West has 15."
+    answer = b"Four guests need 320 g at 80 g per guest." if jsx else b"South is highest with 19. North has 12 and West has 15."
     revoke_command = {"page-revoke": "/fixture-revoke", "page-unknown": "/fixture-revoke-unknown"}.get(case)
-    successful = case in {"page-slash", "page-skill", "page-natural", "page-natural-zh", "page-sales"} or revoke_command is not None
+    successful = (case in {"page-slash", "page-skill", "page-natural", "page-natural-zh", "page-sales"} or revoke_command is not None or
+                  jsx and case not in JSX_REFUSED_CASES)
     link = None
     opener = build_opener(ProxyHandler({}))
 
@@ -198,8 +208,16 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
         route = f"/result/{identifier}/instances"
         assert fetch(route, method="POST") == (404, b""), "The result requires a credential"
         status, payload = fetch(route, {"Authorization": f"Bearer {token}"}, "POST")
-        assert status == 201 and json.loads(payload)["table"]["rows"][1] == ["South", "19"], "Wrong result payload"
-        instance = json.loads(payload)["instance"]
+        assert status == 201, "Result unavailable with its own credential"
+        value = json.loads(payload)
+        if jsx:
+            failure = "limit" if case in JSX_LIMIT_CASES else {"page-jsx-invalid": "invalid", "page-jsx-dynamic": "invalid"}.get(case)
+            assert value["table"]["rows"] == ([["4"]] if case == "page-jsx-ascii-limit" else [["4", "80"]])
+            view = value["jsx"]
+            assert view.get("failure") == failure and bool(view.get("code")) == (failure is None), view.keys()
+        else:
+            assert value["table"]["rows"][1] == ["South", "19"] and "jsx" not in value, "Wrong result payload"
+        instance = value["instance"]
         assert fetch(f"{route}/{instance['instanceId']}", {"Authorization": f"Bearer {instance['token']}"}, "DELETE")[0] == 204
         assert all(fetch(asset)[0] == 200 for asset in ["/", "/result.js", "/result.css"]), "Missing served assets"
         if browser_check:
@@ -231,13 +249,19 @@ def run_page(case, root, packaged, pi, browser_check=None, harness=None):
     assert len(by("request")) == (3 if successful else 1 if case == "page-abort" else 2), "Unexpected model requests"
     assert not any(event["resultCredential"] for event in by("request")), "Model request contains a result credential"
     assert not by("mcp") and not by("capture"), "The page performed a source read"
+    assert len(by("jsx-compiler-start")) == int(jsx and case not in JSX_REFUSED_CASES | JSX_LIMIT_CASES), "Unexpected compiler Worker starts"
+    if case == "page-jsx-at-limit":
+        assert by("jsx-compiler-start")[0]["bytes"] == 65_536
     assert by("request")[0]["skill"] == (bool(prefix) or case == "page-pasted-skill"), "Unexpected skill-shaped input"
     session, = (root / "agent/sessions").rglob("*.jsonl")
     assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
     render, = by("render")
-    naked = case.startswith(("page-text-", "page-opt-out-")) or case in {"page-ordinary", "page-pasted-skill"}
-    expected = {"page-invalid": "match the table columns", "page-print": "requires interactive"}
-    assert ("explicit page intent" if naked else expected.get(case, "Public table prepared")) in render["text"], "Unexpected tool result"
+    naked = case.startswith(("page-text-", "page-opt-out-")) or case in {"page-ordinary", "page-pasted-skill", "page-jsx-ordinary"}
+    expected = {"page-invalid": "match the table columns", "page-print": "requires interactive", "page-jsx-unbound": "Supply only title",
+                "page-jsx-invalid-fallback": "match the table columns", "page-jsx-invalid": "(invalid)", "page-jsx-dynamic": "(invalid)",
+                **dict.fromkeys(JSX_LIMIT_CASES, "(limit)")}
+    prepared = "Interactive page prepared" if jsx else "Public table prepared"
+    assert ("explicit page intent" if naked else expected.get(case, prepared)) in render["text"], "Unexpected tool result"
     if successful:
         assert b"Next question answered." in output, "Next terminal question did not finish"
         revoked(output)
@@ -276,14 +300,17 @@ def run_followup(root, packaged, pi):
     env, base = prepare(root, packaged, pi, "page-followup")
     base += ["--model", "synthetic-ui/fixture"]
     probe = HERE / "fixtures/result-tab.mjs"
-    ws = packaged / "node_modules/ws/wrapper.mjs"
-    with subprocess.Popen(["node", str(probe), str(ws)], cwd=root, env=env, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+    tab_log = root / "tab.log"
+    with tab_log.open("w") as stderr, subprocess.Popen(["node", str(probe), str(packaged / "package.json")], cwd=root, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True) as child:
         def select_tab(data):
             links = list(dict.fromkeys(LINK.findall(data)))
             assert len(links) == 2
-            child.stdin.write(links[0].decode() + "\n")
-            child.stdin.flush()
+            try:
+                child.stdin.write(links[0].decode() + "\n")
+                child.stdin.flush()
+            except BrokenPipeError as error:
+                raise AssertionError(f"Fixture tab exited before selection. See {tab_log}") from error
             assert select.select([child.stdout], [], [], 5)[0], "Timed out waiting for fixture selection"
             assert child.stdout.readline().strip() == "COMMITTED", "Fixture selection failed"
             return ""
@@ -295,11 +322,16 @@ def run_followup(root, packaged, pi):
                  ("Choose an available result tab.", "\x15/fixture-exit\r")]
         try:
             terminal(base + ["/ui-gen Show the public readings"], root, env, steps, 140)
-        finally:
-            child.stdin.close()
-            child.wait(timeout=8)
-            (root / "tab.log").write_text(child.stderr.read())
-        assert child.returncode == 0, f"Fixture tab failed: {root / 'tab.log'}"
+        except BaseException as error:
+            try:
+                child.stdin.close()
+            except BrokenPipeError as cleanup:
+                error.add_note(f"Fixture tab close also failed: {cleanup}")
+            child.terminate()
+            raise
+        child.stdin.close()
+        child.wait(timeout=8)
+        assert child.returncode == 0, f"Fixture tab failed: {tab_log}"
     assert_followup_requests(root, [(question, [("R1.1", 1, [["South", "19"]])]), ("What is 2 + 2?", [])], initial_count=4)
     print(f"page-followup: PASS ({root})", flush=True)
 
@@ -307,10 +339,10 @@ def run_followup(root, packaged, pi):
 def run(case, root, packaged, pi):
     if case == "page-followup":
         return run_followup(root, packaged, pi)
-    if case in PAGE_CASES:
+    if case in PAGE_CASES or case in JSX_CASES:
         return run_page(case, root, packaged, pi)
-    if case == "page-question":
-        return run_public_question(root, packaged, pi)
+    if case in ("page-question", "page-generated-question"):
+        return run_public_question(root, packaged, pi, case=case)
     if case == "data-graph":
         return run_controlled_registration(root, packaged, pi)
     label = case
@@ -480,14 +512,17 @@ def run(case, root, packaged, pi):
     print(f"{label}: PASS ({root})", flush=True)
 
 
-def run_public_question(root, packaged, pi, browser_check=None):
-    env, command = prepare(root, packaged, pi, "page-question")
-    prompt = "/ui-gen Ask me which public station to use in a local result page."
+def run_public_question(root, packaged, pi, browser_check=None, *, case="page-question"):
+    env, command = prepare(root, packaged, pi, case)
+    generated = case == "page-generated-question"
+    subject, winner = ("year", "2025") if generated else ("station", "South")
+    question = f"Which {subject} should Pi use?"
+    prompt = f"/ui-gen Ask me which public {subject} to use in a local result page."
 
     def open_link(data):
         link = LINK.search(data)
         assert link, "Missing pending question link"
-        assert b"Which station should Pi use?" in data[:link.start()], "The question must appear in Pi before its link"
+        assert question.encode() in data[:link.start()], "The question must appear in Pi before its link"
         if browser_check:
             browser_check(root, env, link.group().decode())
             return ""
@@ -500,19 +535,27 @@ def run_public_question(root, packaged, pi, browser_check=None):
     result = json.loads(render["text"])
     wanted = {"action": "continue", "ids": [1], "fields": []} if browser_check else {"cancelled": True}
     assert all(result.get(key) == value for key, value in wanted.items()), result
-    turns = [entry for entry in entries if entry["kind"] == "turn"]
     requests = [entry for entry in entries if entry["kind"] == "request"]
+    turns = [entry for entry in entries if entry["kind"] == "turn"]
     resumed = [entry for entry in entries if entry["kind"] == "resumed-question"]
     if browser_check:
         assert len(requests) == 2, f"Expected one provider continuation after the winning selection, saw {len(requests) - 1}"
-        continuation, = resumed
-        assert continuation == {"kind": "resumed-question", "request": 2, "selection": result,
-                                "toolCallId": render["id"], "original": prompt.removeprefix("/ui-gen "), "userMessages": 1}
-        assert b"Continuing the original task with South (19)." in output
+        assert resumed == [{"kind": "resumed-question", "request": 2, "selection": result, "toolCallId": render["id"],
+                            "original": prompt.removeprefix("/ui-gen "), "userMessages": 1}], resumed
+        assert f"Continuing the original task with {winner} (19).".encode() in output
     else:
         assert len(requests) == 1 and not resumed
     assert len(turns) == 1 and turns[0]["requests"] == len(requests)
-    print(f"page-question: PASS ({root})", flush=True)
+    assert all(not request["resultCredential"] for request in requests)
+    if generated:
+        session, = (root / "agent/sessions").rglob("*.jsonl")
+        messages = [entry["message"] for entry in map(json.loads, session.read_text().splitlines()) if entry["type"] == "message"]
+        assert sum(message["role"] == "user" for message in messages) == 1
+        retained, = [message for message in messages if message["role"] == "toolResult"]
+        assert retained["toolCallId"] == render["id"] and not retained["isError"]
+        assert json.loads(retained["content"][0]["text"]) == result
+        assert not LINK.search(session.read_bytes()), "The result credential reached the saved conversation"
+    print(f"{case}: PASS ({root})", flush=True)
 
 
 def prepare_data(root, packaged, pi, case):
@@ -608,6 +651,7 @@ def main():
     parser.add_argument("cases", nargs="*", default=CASES)
     parser.add_argument("--pi", default=shutil.which("pi"))
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--browser-executable", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pi-ui-installed-") as tmp:
         root = args.evidence.resolve() if args.evidence else Path(tmp)
@@ -623,6 +667,15 @@ def main():
                     from iris_installed import run_iris
 
                     run_iris(case, root / case, root / "package", args.pi, invoke)
+                elif case in JSX_CASES and args.browser_executable:
+                    def check(case_root, env, link):
+                        before = trace(case_root)
+                        result = subprocess.run(["node", str(HERE / "jsx-installed.browser.mjs"), case, str(args.browser_executable), str(case_root)],
+                                                input=link, text=True, env=env, cwd=case_root, capture_output=True, timeout=45)
+                        (case_root / "browser.log").write_text(LINK.sub(b"[local result link]", (result.stdout + result.stderr).encode()).decode())
+                        assert result.returncode == 0, f"Installed browser failed. See {case_root / 'browser.log'}"
+                        assert trace(case_root) == before, "Browser interaction triggered Pi work"
+                    run_page(case, root / case, root / "package", args.pi, browser_check=check)
                 else:
                     run(case, root / case, root / "package", args.pi)
             except Exception as error:

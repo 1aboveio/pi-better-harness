@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ResultRequest } from "./result-action.ts";
+import type { Replacement } from "./result-replacement.ts";
 
 const MESSAGE_TYPE = "pi-better-ui:explain-result";
 
@@ -11,6 +12,8 @@ type Explanation = {
   started: boolean;
   explaining: boolean;
   finished: boolean;
+  attempted?: boolean;
+  replacement?: Replacement;
 };
 
 export function resultTurns(pi: ExtensionAPI) {
@@ -25,7 +28,7 @@ export function resultTurns(pi: ExtensionAPI) {
   function restrictTools(work: Explanation) {
     if (work.tools) return;
     work.tools = pi.getActiveTools();
-    pi.setActiveTools([]);
+    pi.setActiveTools(work.request.mode === "update" ? work.tools.filter(name => name === "ui_render") : []);
   }
 
   function restoreTools(work: Explanation) {
@@ -38,7 +41,9 @@ export function resultTurns(pi: ExtensionAPI) {
   function finish(work: Explanation, text?: string) {
     if (work.finished) return;
     work.finished = true;
-    work.request.finish(text ? { kind: "text", text } : { kind: "failed" });
+    work.request.finish(!text ? { kind: "failed" } : work.request.mode === "update"
+      ? work.replacement ? { kind: "ui", replacement: work.replacement } : { kind: "failed" }
+      : { kind: "text", text });
   }
 
   pi.on("ui_prompt_start", () => { blockedByPrompt = true; });
@@ -49,21 +54,29 @@ export function resultTurns(pi: ExtensionAPI) {
     if (!active || active.finished) return;
     for (let index = messages.length - 1; index >= 0; index--) {
       const message = messages[index];
-      if (message.role === "user") return;
+      if (message.role === "user") {
+        restoreTools(active);
+        return finish(active);
+      }
       if (!owns(message, active.id)) continue;
       active.explaining = true;
       restrictTools(active);
       if (!active.request.current()) ctx.abort();
-      return { messages: [message] };
+      return { messages: active.request.mode === "update" ? messages.slice(index) : [message] };
     }
   });
-  pi.on("tool_call", (_event, ctx) => {
+  pi.on("tool_call", (event, ctx) => {
     if (!active?.explaining) return;
+    if (active.request.mode === "update" && event.toolName === "ui_render" && !active.attempted && active.request.current()) {
+      active.attempted = true;
+      return;
+    }
     ctx.abort();
     return { block: true, reason: "Tools are unavailable for result explanations." };
   });
   pi.on("turn_end", ({ message }) => {
     if (!active?.explaining) return;
+    if (active.request.mode === "update" && message.role === "assistant" && message.stopReason === "toolUse") return;
     active.explaining = false;
     // Pi prepares the next queued terminal turn before the run settles.
     restoreTools(active);
@@ -83,6 +96,8 @@ export function resultTurns(pi: ExtensionAPI) {
   return {
     idle,
     canStart,
+    update() { return active?.explaining && !active.finished && active.request.mode === "update" ? active.request : undefined; },
+    prepared(replacement: Replacement) { if (active?.request.mode === "update") active.replacement = replacement; },
     start(ctx: ExtensionContext, request: ResultRequest) {
       if (!canStart(ctx) || !request.current()) return false;
       const id = randomUUID();

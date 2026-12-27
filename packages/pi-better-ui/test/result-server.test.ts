@@ -8,10 +8,11 @@ import { WebSocket } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installResultFollowup } from "../src/result-followup.ts";
 import { installResultLinks } from "../src/result-link.ts";
-import type { ResultRequest } from "../src/result-action.ts";
+import { MAX_UPDATE_ACTION_BYTES, type ResultRequest } from "../src/result-action.ts";
 import type { DataRequest, ResultData } from "../src/result-data.ts";
+import type { ReplacementFrame } from "../src/result-replacement.ts";
 import { RESULT_TTL_MS, ResultServer, type ResultTarget } from "../src/result-server.ts";
-import { publicTable } from "../src/view.ts";
+import { jsxPage, omitNullRenderOptions, publicTable } from "../src/view.ts";
 
 const body = publicTable({ title: "Readings", publicTable: { columns: ["Station", "Count"], rows: [["North", 12]] } });
 
@@ -76,10 +77,56 @@ function actionRequest(link: string, tab: Instance, target: ResultTarget, reques
     body: JSON.stringify({ resultId, instanceId, viewVersion, selectionVersion, connectionVersion, component: "table", requestId, action: "explain", ...extra }) });
 }
 
+test("update POST bounds account for UTF-8 and JSON escapes without enlarging other actions", async t => {
+  const admitted: ResultRequest[] = [];
+  const server = new ResultServer(undefined, { onExplain: work => { admitted.push(work); return true; } });
+  t.after(() => server.close());
+  const { reference } = await server.publish(body, () => true, undefined, undefined, undefined,
+    { code: "fixture", reset: false, actions: ["update", "explain"] });
+  const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  const { instance: tab } = await open(link);
+  const connected = connect(t, link, tab);
+  await connected.ready;
+  const { resultId, instanceId, viewVersion, selectionVersion, connectionVersion } = connected.events[0];
+  const address = { resultId, instanceId, viewVersion, selectionVersion, connectionVersion, component: "table" };
+  const post = (raw: string, token = tab.token) => resultRequest(link, {
+    route: `/result/${resultId}/instances/${instanceId}/action`, headers: { Authorization: `Bearer ${token}` }, body: raw,
+  });
+  const action = (requestId: number, instruction: string) => ({ ...address, requestId, action: "update", instruction });
+  const controls = ["界".repeat(512), '"\\'.repeat(256), "\ud800".repeat(512)];
+  for (const [index, instruction] of controls.entries()) {
+    const requestId = Number.MAX_SAFE_INTEGER - controls.length + index;
+    const raw = JSON.stringify(action(requestId, instruction));
+    assert.ok(Buffer.byteLength(raw) > 1024 && Buffer.byteLength(raw) <= MAX_UPDATE_ACTION_BYTES);
+    assert.equal((await post(raw, "invalid")).status, 404);
+    assert.equal((await post(raw)).status, 202);
+    assert.equal(admitted.length, index + 1);
+    const work = admitted[index];
+    assert.equal(work.mode, "update");
+    assert.equal(JSON.parse(work.prompt.split("\n").at(-1)!).instruction, instruction);
+    assert.equal(work.current(), true);
+    assert.equal((await post(JSON.stringify({ ...address, requestId, action: "cancel" }))).status, 204);
+    assert.equal(work.current(), false);
+    work.finish({ kind: "failed" });
+  }
+  const next = action(Number.MAX_SAFE_INTEGER, "界".repeat(512));
+  const malformed = [
+    JSON.stringify({ ...next, instruction: next.instruction + "界" }),
+    JSON.stringify({ ...next, instruction: next.instruction.slice(1) + "\n" }),
+    JSON.stringify({ ...next, extra: "unexpected" }),
+    JSON.stringify(next).slice(0, -1),
+    JSON.stringify(next).padEnd(MAX_UPDATE_ACTION_BYTES + 1),
+    JSON.stringify({ ...address, requestId: next.requestId, action: "explain" }).padEnd(1025),
+  ];
+  for (const raw of malformed) assert.equal((await post(raw)).status, 400);
+  assert.equal(admitted.length, controls.length);
+  assert.deepEqual(connected.events.map(frame => frame.kind), ["ready"]);
+});
+
 const snapshot = { type: "linked-issues", source: "issues", version: "v1", readAt: "2026-01-01T00:00:00Z", completeness: "complete",
   units: { estimateHours: "h" }, issues: [], statuses: [], blocks: [] } satisfies ResultData;
 
-test("approved Data reads unicast once with 1 or 16 unrelated tabs and sessions", async t => {
+test("approved generated Data reads unicast once with 1 or 16 unrelated tabs and sessions", async t => {
   for (const count of [1, 16]) await t.test(String(count), async t => {
     let checks = 0;
     let unrelatedChecks = 0;
@@ -87,14 +134,15 @@ test("approved Data reads unicast once with 1 or 16 unrelated tabs and sessions"
     let approvals = 0;
     const server = new ResultServer(undefined, { approveData: async () => { approvals++; return true; } });
     t.after(() => server.close());
-    const { reference } = await server.publish(body, () => { checks++; return true; }, undefined, undefined, { binding: {
-      descriptor: { action: "refresh", scope: "issues" },
+    const { reference } = await server.publish(body, () => { checks++; return true; }, undefined, undefined, undefined,
+      { code: "fixture", reset: false, actions: ["select"] }, {
+      descriptor: { action: "refresh", scope: "issues", publicView: "linked-issues" },
       async read(work) {
         if (!await work.approve()) return;
         reads++;
         work.finish({ data: snapshot });
       },
-    } });
+    });
     const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
     const otherLink = await publish(server, body, () => { unrelatedChecks++; return true; });
     const { instance: tab } = await open(link);
@@ -132,6 +180,55 @@ test("approved Data reads unicast once with 1 or 16 unrelated tabs and sessions"
   });
 });
 
+test("a generated tab interleaves directed Text, Data and UI without retargeting its copy", async t => {
+  let selected: string | undefined;
+  let text!: ResultRequest;
+  let releaseRead!: () => void;
+  const gate = new Promise<void>(resolve => { releaseRead = resolve; });
+  const server = new ResultServer(undefined, {
+    approveData: async () => true, onExplain(request) { text = request; return true; },
+    onSelection(selection) { selected = selection.label; },
+  });
+  t.after(() => server.close());
+  const jsx = { code: "fixture", reset: false, actions: ["select", "explain", "update"] } as const;
+  const { reference } = await server.publish(body, () => true, undefined, undefined, undefined, { ...jsx, actions: [...jsx.actions] }, {
+    descriptor: { action: "refresh", scope: "issues" },
+    async read(request) {
+      if (!await request.approve()) return;
+      await gate;
+      request.finish({ data: snapshot });
+    },
+  });
+  const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  const { instance: a } = await open(link);
+  const { instance: b } = await open(link);
+  const first = connect(t, link, a);
+  const copy = connect(t, link, b);
+  await Promise.all([first.ready, copy.ready]);
+  const target = first.events[0];
+  assert.equal((await actionRequest(link, a, target, 1)).status, 202);
+  assert.equal((await tabRequest(link, b, "POST", change(copy.events[0], [0]))).status, 200);
+  const answer = once(first.socket, "message");
+  text.finish({ kind: "text", text: "North has 12." });
+  assert.equal(JSON.parse(String((await answer)[0])).text, "North has 12.");
+  assert.equal((await actionRequest(link, a, target, 1, { action: "refresh" })).status, 409);
+  assert.equal((await actionRequest(link, a, target, 2, { action: "refresh" })).status, 202);
+  assert.equal((await tabRequest(link, b, "POST", change(copy.events[1], null))).status, 200);
+  const data = once(first.socket, "message");
+  releaseRead();
+  assert.deepEqual(JSON.parse(String((await data)[0])).data, snapshot);
+  assert.equal((await actionRequest(link, a, target, 3, { action: "update", instruction: "Change the layout" })).status, 202);
+  const prepare = once(first.socket, "message");
+  text.finish({ kind: "ui", replacement: { title: "New layout", jsx: { ...jsx, actions: [...jsx.actions] } } });
+  const { updateId } = JSON.parse(String((await prepare)[0]));
+  const commit = once(first.socket, "message");
+  assert.equal((await resultRequest(link, { route: `/result/${a.resultId}/instances/${a.instanceId}/replacement`,
+    headers: { Authorization: `Bearer ${a.token}` }, body: JSON.stringify({ updateId, ready: true }) })).status, 204);
+  assert.equal(JSON.parse(String((await commit)[0])).kind, "commit-ui");
+  assert.equal(selected, b.label);
+  assert.ok(copy.events.every(frame => frame.kind === "ready" || frame.kind === "selection"));
+});
+
 test("Data rejects a page credential, scope overrides, duplicates and late returns", async t => {
   for (const cause of ["revocation", "selection", "disconnect", "denial"]) await t.test(cause, async t => {
     let grant = true;
@@ -160,6 +257,9 @@ test("Data rejects a page credential, scope overrides, duplicates and late retur
     const active = connect(t, link, tab);
     await active.ready;
     const target = active.events[0];
+    assert.equal(await server.prepareReplacement(target, { title: "Unapproved view", jsx: { code: "fixture", reset: false } }), false);
+    assert.equal(server.currentTarget(target)?.target.viewVersion, target.viewVersion);
+    assert.deepEqual(active.events.map(event => event.kind), ["ready"]);
     assert.equal((await actionRequest(link, tab, target, 1, { action: "refresh" }, token)).status, 404);
     assert.equal((await actionRequest(link, tab, target, 1, { action: "refresh", workspace: "other", limit: 4 })).status, 400);
     assert.equal((await actionRequest(link, tab, target, 1, { action: "sample" })).status, 403);
@@ -185,6 +285,89 @@ test("Data rejects a page credential, scope overrides, duplicates and late retur
     assert.ok(work.signal.aborted);
     assert.equal(reads, 1);
     assert.ok(active.events.every(event => event.kind !== "data"));
+  });
+});
+
+test("a generated replacement advances only its ready target and rejects old, foreign and withdrawn acknowledgments", async t => {
+  for (const count of [1, 16]) await t.test(`${count} unrelated tabs and sessions`, async t => {
+    let ownChecks = 0;
+    let unrelatedChecks = 0;
+    const server = new ResultServer();
+    t.after(() => server.close());
+    const jsx = { code: "fixture", reset: false, actions: ["select", "update"] as const };
+    const compiled = { ...jsx, actions: [...jsx.actions] };
+    const { reference } = await server.publish(body, () => { ownChecks++; return true; }, undefined, undefined, undefined, compiled);
+    const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+    const { instance: tab } = await open(link);
+    const owner = connect(t, link, tab);
+    await owner.ready;
+    const siblingLink = await publish(server, body, () => { unrelatedChecks++; return true; });
+    const others = await Promise.all(Array.from({ length: count }, async () => {
+      const session = new ResultServer();
+      t.after(() => session.close());
+      const foreignLink = await publish(session, body, () => { unrelatedChecks++; return true; });
+      const { instance: sibling } = await open(siblingLink);
+      const { instance: foreign } = await open(foreignLink);
+      const pair = [connect(t, siblingLink, sibling), connect(t, foreignLink, foreign)];
+      await Promise.all(pair.map(connection => connection.ready));
+      return pair;
+    }));
+    const ack = (updateId: string, ready: boolean, token = tab.token) => resultRequest(link, {
+      route: `/result/${tab.resultId}/instances/${tab.instanceId}/replacement`, headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ updateId, ready }),
+    });
+    const stage = async (target: ResultTarget) => {
+      const frame = once(owner.socket, "message");
+      const result = server.prepareReplacement(target, { title: "Next", jsx: compiled });
+      const [message] = await frame;
+      const prepared = JSON.parse(message.toString()) as Extract<ReplacementFrame, { kind: "prepare-ui" }>;
+      assert.equal(prepared.kind, "prepare-ui");
+      return { result, prepared };
+    };
+    await tabRequest(link, tab, "POST", change(owner.events[0], [0]));
+    const target = server.targetForLabel(tab.label)!.target;
+    const start = performance.now();
+    ownChecks = unrelatedChecks = 0;
+    const { result, prepared } = await stage(target);
+    assert.deepEqual(prepared.rows, [0]);
+    assert.equal(prepared.cleared, false);
+    assert.equal((await ack(prepared.updateId, true, "invalid")).status, 404);
+    assert.equal(server.publicSummary(target)?.title, "Readings");
+    assert.equal((await ack(prepared.updateId, true)).status, 204);
+    assert.equal(await result, true);
+    assert.equal(ownChecks, 4);
+    assert.equal(unrelatedChecks, 0);
+    assert.deepEqual(owner.events.map(frame => frame.kind), ["ready", "selection", "prepare-ui", "commit-ui"]);
+    assert.ok(others.flat().every(connection => connection.events.length === 1));
+    t.diagnostic(`one prepare and one commit, 4 owner authority checks, zero unrelated work, ${(performance.now() - start).toFixed(2)} ms loopback`);
+    assert.equal((await ack(prepared.updateId, true)).status, 409);
+    assert.equal((await tabRequest(link, tab, "POST", change(target, null))).status, 409);
+    assert.equal((await actionRequest(link, tab, target, 1, { action: "update", instruction: "Change chart" })).status, 409);
+    const current = server.targetForLabel(tab.label)!.target;
+    const failed = await stage(current);
+    assert.equal((await ack(failed.prepared.updateId, false)).status, 204);
+    assert.equal(await failed.result, false);
+    assert.deepEqual(server.targetForLabel(tab.label)?.target, current);
+    const changed = await stage(current);
+    assert.equal((await tabRequest(link, tab, "POST", change(current, null))).status, 200);
+    assert.equal(await changed.result, false);
+    assert.equal((await ack(changed.prepared.updateId, true)).status, 409);
+    const disconnected = await stage(server.targetForLabel(tab.label)!.target);
+    const closed = once(owner.socket, "close");
+    owner.socket.close();
+    await closed;
+    assert.equal(await disconnected.result, false);
+    const reconnect = connect(t, link, tab);
+    await reconnect.ready;
+    assert.equal((await ack(disconnected.prepared.updateId, true)).status, 409);
+    assert.equal(reconnect.events[0].viewVersion, current.viewVersion);
+    assert.equal(reconnect.events[0].connectionVersion, current.connectionVersion + 1);
+    const revoked = server.prepareReplacement(reconnect.events[0], { title: "Denied", jsx: compiled });
+    server.revoke(tab.resultId);
+    assert.equal(await revoked, false);
+    assert.equal((await ack(disconnected.prepared.updateId, true)).status, 404);
+    const copy = await resultRequest(siblingLink);
+    assert.equal(JSON.parse(copy.body).table.title, "Readings");
   });
 });
 
@@ -330,6 +513,14 @@ test("public table projects only bounded scalar cells", () => {
   assert.throws(() => table(Array.from({ length: 2000 }, () => ["x".repeat(512)])), /512 KiB/);
 });
 
+test("local JSX accepts null omissions and the registered reset action", () => {
+  const params = { title: "Total", jsx: "export default () => <p>Total</p>", actions: ["reset"] };
+  const omitted = omitNullRenderOptions({ ...params, ref: null, columns: null, publicTable: null });
+  assert.deepEqual(jsxPage(omitted), { title: "Total", source: params.jsx, table: undefined, actions: ["reset"] });
+  assert.throws(() => jsxPage({ ...params, ref: "current" }), /Supply only title/);
+  assert.throws(() => jsxPage({ ...params, actions: ["read"] }), /registered JSX actions/);
+});
+
 test("loopback requires the exact Host, allowed origin, and publication credential before delivering", async t => {
   let now = 100;
   let allowed = true;
@@ -421,6 +612,7 @@ test("one delivery checks one authority with 1 or 16 unrelated sessions", async 
 test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", { timeout: 5000 }, async t => {
   function session() {
     const counts = { callbacks: 0, status: 0, draftReads: 0, authority: 0, historyScans: 0, tools: 0 };
+    const statuses: (string | undefined)[] = [];
     const handlers = new Map<string, Function>();
     const pi = {
       on(name: string, handler: Function) { handlers.set(name, handler); },
@@ -429,7 +621,7 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     };
     const emit = (name: string, event = {}, context = ctx) => handlers.get(name)!(event, context);
     const ctx = { mode: "tui", hasUI: true, isIdle: () => true,
-      ui: { setStatus() { counts.status++; }, getEditorText() { counts.draftReads++; return ""; } },
+      ui: { setStatus(_key: string, status?: string) { counts.status++; statuses.push(status); }, getEditorText() { counts.draftReads++; return ""; } },
       sessionManager: { getBranch() { counts.historyScans++; throw new Error("unexpected history scan"); } },
     };
     let allowed = true;
@@ -442,11 +634,13 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     });
     t.after(() => server.close());
     emit("session_start");
-    return { counts, emit, server, allow: (value: boolean) => { allowed = value; }, available: () => { counts.authority++; return allowed; } };
+    return { counts, statuses, emit, followup, server, allow: (value: boolean) => { allowed = value; }, available: () => { counts.authority++; return allowed; } };
   }
 
   const own = session();
-  const link = await publish(own.server, body, own.available);
+  const { reference } = await own.server.publish(body, own.available, undefined, undefined, undefined,
+    { code: "fixture", reset: false, actions: ["select"] });
+  const link = own.server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
   const { instance } = await open(link);
   const tab = connect(t, link, instance);
   const [ready] = await tab.ready;
@@ -461,17 +655,32 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     if (size !== 1 && size !== 16) continue;
     const before = { ...own.counts };
     const unrelated = others.map(session => ({ ...session.counts }));
-    const changed = await tabRequest(link, instance, "POST", change(target, size === 1 ? [] : null));
+    const changed = await tabRequest(link, instance, "POST", change(target, [0]));
     assert.equal(changed.status, 200);
     const stale = target;
     target = JSON.parse(changed.body);
     const increments = Object.fromEntries(Object.entries(own.counts).map(([key, value]) => [key, value - before[key as keyof typeof before]]));
     assert.deepEqual(increments, { callbacks: 1, status: 1, draftReads: 1, authority: 2, historyScans: 0, tools: 0 });
+    assert.equal(own.statuses.at(-1), `Result target ${instance.label} · 1 selected · North`);
     assert.deepEqual(others.map(session => session.counts), unrelated);
     t.diagnostic(`${size} unrelated sessions: ${JSON.stringify(increments)} in the owner, all increments zero elsewhere`);
     assert.equal(await tabRequest(link, instance, "POST", change(stale, [0])).then(reply => reply.status), 409);
     assert.equal(own.counts.callbacks, before.callbacks + 1);
+    if (size === 1) {
+      const cleared = await tabRequest(link, instance, "POST", change(target, null));
+      assert.equal(cleared.status, 200);
+      target = JSON.parse(cleared.body);
+    }
   }
+
+  const natural = "What is in this selection?";
+  own.emit("input", { text: natural, source: "interactive" });
+  own.emit("before_agent_start", { prompt: natural });
+  assert.equal(own.emit("context", { messages: [{ role: "user", content: natural, timestamp: 0 }] }), undefined);
+  assert.equal((await tabRequest(link, instance, "POST", change(target, []))).status, 200);
+  assert.match(own.followup.resolve("inspect")!, /"sample":\[\["North","12"\]\]/);
+  assert.equal(own.followup.resolve("update"), undefined, "a captured turn authorizes at most one operation");
+  target = JSON.parse((await tabRequest(link, instance, "POST", change(tab.events.at(-1)!, [0]))).body);
 
   const prompt = "/ui-ask current What is in this selection?";
   assert.equal(own.emit("input", { text: prompt, source: "interactive" }), undefined);
@@ -602,6 +811,153 @@ test("failed publications leave healthy links and a new session rejects old resu
   replay.host = new URL(next).host;
   assert.equal((await resultRequest(replay.href)).status, 404);
   assert.equal((await tabRequest(next, instance, "DELETE")).status, 404);
+});
+
+test("capacity reserves generated tab and replacement Workers without evicting open tabs", async t => {
+  let now = 0;
+  const server = new ResultServer(() => now);
+  t.after(() => server.close());
+  const jsx = { code: "fixture", reset: true };
+  const generated = async () => {
+    const { reference } = await server.publish(body, () => true, undefined, undefined, undefined, jsx);
+    return server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  };
+  const original = await generated();
+  const { instance: old } = await open(original);
+  now++;
+  const link = await generated();
+  const fixed = await publish(server, body, () => true);
+  const active = await open(link);
+  const fixedTab = await open(fixed);
+  const fixedSocket = connect(t, fixed, fixedTab.instance);
+  const activeSocket = connect(t, link, active.instance);
+  await Promise.all([fixedSocket.ready, activeSocket.ready]);
+  await Promise.all(Array.from({ length: 14 }, () => open(link)));
+  const full = async (limit: string, url = link) => {
+    const response = await resultRequest(url);
+    assert.equal(response.status, 429);
+    assert.deepEqual(JSON.parse(response.body), { limit });
+  };
+  const stage = async (tab: Instance, connection: ReturnType<typeof connect>, url: string, ready: boolean,
+    whileStaged: () => Promise<void>) => {
+    const nextFrame = once(connection.socket, "message");
+    const outcome = server.prepareReplacement(server.targetForLabel(tab.label)!.target, { title: "Next", jsx });
+    const [frame] = await nextFrame;
+    const { kind, updateId } = JSON.parse(frame.toString());
+    assert.equal(kind, "prepare-ui");
+    await whileStaged();
+    assert.equal((await resultRequest(url, {
+      route: `/result/${tab.resultId}/instances/${tab.instanceId}/replacement`, headers: { Authorization: `Bearer ${tab.token}` },
+      body: JSON.stringify({ updateId, ready }),
+    })).status, 204);
+    assert.equal(await outcome, ready);
+  };
+  await stage(fixedTab.instance, fixedSocket, fixed, false, () => full("workers"));
+  const seventeenth = await open(link);
+  await connect(t, link, seventeenth.instance).ready;
+  await full("workers");
+  assert.equal(await server.prepareReplacement(fixedSocket.events[0], { title: "Next", jsx }), "capacity");
+  await stage(active.instance, activeSocket, link, true, () => full("workers"));
+  assert.equal(server.publicSummary(server.targetForLabel(active.instance.label)!.target)?.title, "Next");
+
+  // Expiring just one publication returns its Worker reservation without closing newer tabs.
+  now = RESULT_TTL_MS;
+  assert.equal((await resultRequest(original)).status, 404);
+  assert.equal((await tabRequest(original, old, "DELETE")).status, 404);
+  await stage(fixedTab.instance, fixedSocket, fixed, true, () => full("workers"));
+  await full("workers");
+  assert.equal((await tabRequest(link, seventeenth.instance, "DELETE")).status, 204);
+  const recovered = await open(link);
+
+  const fallback = await server.publish(body, () => true, undefined, undefined, undefined, { failure: "invalid" });
+  const fallbackLink = server.terminalTarget(fallback.reference, new URL(fallback.reference).hash.slice(1))!;
+  await open(fallbackLink);
+  await Promise.all(Array.from({ length: 14 }, () => open(fixed)));
+  await full("tabs", fixed);
+  assert.equal((await tabRequest(link, recovered.instance, "DELETE")).status, 204);
+  await open(link);
+  assert.ok(server.targetForLabel(active.instance.label));
+  assert.ok(server.targetForLabel(fixedTab.instance.label));
+});
+
+test("generated Data bindings count toward payload and session memory limits", async t => {
+  const server = new ResultServer();
+  t.after(() => server.close());
+  const jsx = { code: "fixture", reset: false };
+  const publishBound = (scope: string) => server.publish(body, () => true, undefined, undefined, undefined, jsx, {
+    descriptor: { action: "refresh", scope },
+    async read() {},
+  });
+  await assert.rejects(publishBound("\u754c".repeat(3000)), /payload is too large/);
+  const { reference } = await publishBound("Public fixture");
+  const link = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  const first = await resultRequest(link);
+  assert.equal(first.status, 201);
+  assert.deepEqual(JSON.parse(first.body).binding, { action: "refresh", scope: "Public fixture" });
+  let next = await resultRequest(link);
+  for (let count = 2; count < 18 && next.status === 201; count++) next = await resultRequest(link);
+  assert.deepEqual(next, { status: 429, body: '{"limit":"memory"}' });
+  assert.equal((await tabRequest(link, JSON.parse(first.body).instance, "DELETE")).status, 204);
+  assert.equal((await resultRequest(link)).status, 201);
+});
+
+test("the shared memory budget refuses mixed allocations before the count ceilings and recovers", { timeout: 5000 }, async t => {
+  let clock = 0;
+  const server = new ResultServer(() => clock);
+  t.after(() => server.close());
+  const table = { columns: Array.from({ length: 12 }, (_, i) => `Field ${i + 1}`),
+    rows: Array.from({ length: 1800 }, (_, row) => Array.from({ length: 12 }, (_, col) => `Reading ${row}-${col}`)) };
+  const denseBody = publicTable({ title: "Dense", publicTable: table });
+  const dense = await publish(server, denseBody, () => true);
+  clock++;
+  const jsx = { code: "fixture", reset: false, actions: ["select"] as const };
+  const compiled = { ...jsx, actions: [...jsx.actions] };
+  const { reference } = await server.publish(body, () => true, undefined, undefined, undefined, compiled);
+  const generated = server.terminalTarget(reference, new URL(reference).hash.slice(1))!;
+  const active = await open(generated);
+  const socket = connect(t, generated, active.instance);
+  await socket.ready;
+  await Promise.all(Array.from({ length: 16 }, () => open(generated)));
+  const fixed = await Promise.all(Array.from({ length: 4 }, () => open(dense)));
+  assert.deepEqual(await resultRequest(dense), { status: 429, body: '{"limit":"memory"}' });
+  const replacement = { title: "New view", jsx: compiled };
+  assert.equal(await server.prepareReplacement(socket.events[0], replacement), "memory");
+  assert.equal((await tabRequest(generated, active.instance, "POST", change(socket.events[0], [0]))).status, 200);
+
+  const target = server.targetForLabel(active.instance.label)!.target;
+  const largePayload = publicTable({ title: "Larger payload", publicTable: { columns: ["Reading"],
+    rows: Array.from({ length: 1000 }, () => ["x".repeat(500)]) } });
+  let published = 2;
+  await assert.rejects(async () => {
+    for (; published < 12; published++) await publish(server, largePayload, () => true);
+  }, /session memory budget/);
+  assert.ok(published > 2 && published < 12);
+  assert.equal((await tabRequest(dense, fixed[0].instance, "DELETE")).status, 204);
+
+  const stage = async (ready: boolean) => {
+    const frame = once(socket.socket, "message");
+    const outcome = server.prepareReplacement(target, replacement);
+    const [message] = await frame;
+    const { kind, updateId } = JSON.parse(message.toString());
+    assert.equal(kind, "prepare-ui");
+    assert.deepEqual(await resultRequest(dense), { status: 429, body: '{"limit":"memory"}' });
+    assert.equal((await resultRequest(generated, {
+      route: `/result/${target.resultId}/instances/${target.instanceId}/replacement`,
+      headers: { Authorization: `Bearer ${active.instance.token}` }, body: JSON.stringify({ updateId, ready }),
+    })).status, 204);
+    assert.equal(await outcome, ready);
+  };
+  await stage(false);
+  assert.ok(server.currentTarget(target));
+  const reopened = await open(dense);
+  assert.equal((await tabRequest(dense, reopened.instance, "DELETE")).status, 204);
+  await stage(true);
+  const current = server.targetForLabel(active.instance.label)!.target;
+  assert.equal(server.publicSummary(current)?.title, "New view");
+  clock = RESULT_TTL_MS;
+  assert.equal((await resultRequest(dense)).status, 404);
+  await publish(server, largePayload, () => true);
+  assert.ok(server.currentTarget(current));
 });
 
 test("the renderer and its diagnostics see a reference while the terminal writer receives a clickable credential", async t => {
