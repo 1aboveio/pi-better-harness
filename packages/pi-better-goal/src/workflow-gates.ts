@@ -33,6 +33,7 @@ export interface SchedulerAction {
   detail: string;
   wakeAt?: number | string;
   settlement?: unknown[];
+  reviewHold?: { blockers: unknown; dependentUnits: unknown };
   prerequisites?: string[];
 }
 
@@ -42,7 +43,7 @@ export type SchedulerRun =
 
 /** A gate either lets the call through (optionally with a warning when it could not check) or refuses it. */
 export type GateVerdict =
-  | { allow: true; warning?: string; humanNeed?: string }
+  | { allow: true; warning?: string; humanNeed?: string; reviewSummary?: string }
   | { allow: false; message: string; due?: SchedulerAction[]; probeKey?: string; wake?: WorkflowWake };
 
 export interface WorkflowWake {
@@ -52,6 +53,7 @@ export interface WorkflowWake {
   reason: string;
   wakeAt?: number;
   humanNeed?: string;
+  reviewSummary?: string;
   isCurrent: () => boolean;
   milestones?: { runId: string; revision: number; open: string[]; succeeded: string[] };
 }
@@ -216,6 +218,9 @@ function parseSchedulerOutput(stdout: string): SchedulerRun {
       detail: typeof item.detail === "string" ? item.detail : "",
       ...((typeof item.wakeAt === "string" || typeof item.wakeAt === "number") && { wakeAt: item.wakeAt }),
       ...(Array.isArray(item.settlement) && { settlement: item.settlement }),
+      ...(item.action === "handoff" && item.reason === "review-handback" && item.resumeRequired === true &&
+        (!parsed.waiting || (Array.isArray(parsed.waiting) && !parsed.waiting.length)) && !parsed.busy &&
+        { reviewHold: { blockers: item.blockers, dependentUnits: item.dependentUnits } }),
       ...(prerequisites.length > 0 && { prerequisites }),
     });
   }
@@ -423,8 +428,7 @@ function humanNeed(unit: Record<string, unknown> | undefined): string | undefine
 }
 
 /**
- * Releasing (pausing the goal) is allowed only for genuine human holds. Every unfinished unit must be
- * either quiet (the scheduler has nothing due for it) or blocked on human-decision item 2-5.
+ * A verified review stop or human decision pauses the Goal. Keep the same verdict as idle wake.
  */
 export async function pauseGate(
   entries: Iterable<EntryLike>,
@@ -447,7 +451,7 @@ export async function pauseGate(
   }
   if (!run.ok) return unchecked(`could not check the ${owner.name} run (${run.reason})`);
   const wake = evidence && classifyWorkflowWake(evidence, run.due);
-  if (wake?.kind === "human") return { allow: true, humanNeed: wake.reason };
+  if (wake?.kind === "human") return { allow: true, humanNeed: wake.reason, ...(wake.reviewSummary && { reviewSummary: wake.reviewSummary }) };
 
   const refusals: string[] = [];
   const byId = evidence?.units ?? new Map(units.filter(isRecord).map(unit => [String(unit.id), unit]));
@@ -642,10 +646,23 @@ async function checkWorkflowScheduler(
   }
 }
 
-function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): string | undefined {
+function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): { reason: string; reviewSummary?: string } | undefined {
   if (action.unit !== null || !action.settlement?.length) return undefined;
   const covered = new Set<string>();
   const needs: string[] = [];
+  const roots = new Set<string>();
+  const reviews: string[] = [];
+  const dependents = new Set<string>();
+  const children = new Map<string, string[]>();
+  const excluded = new Map<string, Record<string, unknown>>();
+  if (action.reviewHold && Array.isArray(evidence.plan.excluded)) {
+    for (const item of evidence.plan.excluded) {
+      if (!isRecord(item)) return undefined;
+      const id = String(item.issue ?? item.id);
+      if (excluded.has(id) || evidence.units.has(id)) return undefined;
+      excluded.set(id, item);
+    }
+  }
   for (const row of action.settlement) {
     if (!isRecord(row) || typeof row.unit !== "string" || covered.has(row.unit)) return undefined;
     covered.add(row.unit);
@@ -654,12 +671,41 @@ function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): strin
       if (unit && !FINISHED_STATUSES.has(String(unit.status))) return undefined;
       continue;
     }
-    const need = humanNeed(unit);
-    if (row.status !== "blocked" || !need) return undefined;
-    needs.push(`Unit ${row.unit} (item ${String(unit!.humanItem)}): ${need}`);
+    const item = unit ?? excluded.get(row.unit);
+    if (row.status !== "blocked" || !item || item.acceptanceWait ||
+      (item.worker != null && item.worker !== "")) return undefined;
+    const need = humanNeed(unit ?? { ...item, status: "blocked" });
+    if (need) {
+      roots.add(row.unit);
+      needs.push(`Unit ${row.unit} (item ${String(item.humanItem)}): ${need}`);
+    } else if (!action.reviewHold || !unit) return undefined;
+    else if (unit.status === "blocked" && unit.blockedReason === "review-handback") {
+      roots.add(row.unit);
+      reviews.push(`#${row.unit}`);
+    } else {
+      if ((unit.status !== "pending" && unit.status !== "in-flight") || !Array.isArray(unit.dependsOn)) return undefined;
+      dependents.add(row.unit);
+      for (const parent of unit.dependsOn) {
+        const id = String(parent);
+        if (!children.has(id)) children.set(id, []);
+        children.get(id)!.push(row.unit);
+      }
+    }
   }
   if (evidence.milestones.open.some((id) => !covered.has(id))) return undefined;
-  return needs.length > 0 ? needs.join("\n") : undefined;
+  if (!action.reviewHold) return needs.length ? { reason: `Workflow awaits human action:\n${needs.join("\n")}` } : undefined;
+  const matches = (ids: unknown, expected: Set<string>) => Array.isArray(ids) && ids.length === expected.size &&
+    new Set(ids).size === ids.length && ids.every(id => expected.has(id));
+  if (!reviews.length || !matches(action.reviewHold.blockers, roots) || !matches(action.reviewHold.dependentUnits, dependents)) return undefined;
+  for (const id of excluded.keys()) if (!covered.has(id)) return undefined;
+  // Validate the scheduler's claim against the saved graph, including indirect dependencies.
+  const reached = new Set(roots);
+  for (const parent of reached) for (const child of children.get(parent) ?? []) reached.add(child);
+  for (const id of dependents) if (!reached.has(id)) return undefined;
+  const { succeeded, open } = evidence.milestones;
+  const progress = `${succeeded.length}/${succeeded.length + open.length} completed`;
+  const reviewSummary = `Review stopped on ${reviews.join(", ")} · ${dependents.size} dependent task${dependents.size === 1 ? "" : "s"} blocked · ${progress}`;
+  return { reviewSummary, reason: [reviewSummary, ...needs].join("\n") };
 }
 
 const NON_ACTIONABLE = new Set(["handoff", "finish", "wait", "sync"]);
@@ -687,8 +733,8 @@ function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]
   const wake = { isCurrent, milestones };
   if (due.length === 1 && due[0]!.action === "handoff") {
     const need = handoffNeed(evidence, due[0]!);
-    return need ? { ...wake, kind: "human", reason: `Workflow awaits human action:\n${need}`, humanNeed: need }
-      : { ...wake, kind: "unknown", reason: "The scheduler handoff does not verify a human-only hold for every open item." };
+    return need ? { ...wake, kind: "human", ...need, humanNeed: need.reason }
+      : { ...wake, kind: "unknown", reason: "The scheduler handoff does not verify the blockers for every open item." };
   }
   const actionable = due.filter((action) => !NON_ACTIONABLE.has(action.action));
   if (actionable.length > 0) {

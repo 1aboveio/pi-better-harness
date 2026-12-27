@@ -562,6 +562,97 @@ function saveVerifiedPlan(h: { runDir: string }, units: Unit[], planRevision = 1
   }));
 }
 
+// Minimal projection of issue-1372 revision 148. In-flight rows have kept code but no worker.
+function reviewHandoff1372() {
+  const delivered = ["1374", "1375", "1377", "1378", "1379", "1380"];
+  const units: Unit[] = [
+    ...delivered.map(id => ({ id, status: "succeeded", stage: "done" })),
+    { id: "1373", status: "blocked", stage: "done", blockedReason: "review-handback", attempt: 6,
+      headSha: "57f9ed4e201bfad1472afce3142690b67db040de", note: "PR #1387 review r6: empty option selection" },
+    { id: "1376", status: "in-flight", stage: "implement", dependsOn: ["1373", "1374"] },
+    { id: "1381", status: "in-flight", stage: "done", dependsOn: ["1378", "1379", "1376"] },
+    { id: "1382", status: "pending", dependsOn: ["1380", "1381"] },
+    ...["1383", "1384"].map(id => ({ id, status: "pending", dependsOn: ["1381"] })),
+  ];
+  const handoff = { action: "handoff", unit: null, detail: "write the handoff", reason: "review-handback",
+    blockers: ["1373"], dependentUnits: ["1376", "1381", "1382", "1383", "1384"], resumeRequired: true,
+    settlement: units.map(({ id, status }) => ({ unit: id, status: status === "succeeded" ? "delivered" : "blocked" })),
+  };
+  return { units, handoff };
+}
+
+for (const entry of ["release_workflow", "agent_settled"]) {
+  test(`#1372 ${entry}: pause for review, retain the reason across reload and resume the same plan once`, async t => {
+    const h = setup(t);
+    await h.startGoal();
+    const { units, handoff } = reviewHandoff1372();
+    saveVerifiedPlan(h, units, 148);
+    h.scheduler([handoff]);
+    const before = h.userMessages.length;
+    if (entry === "release_workflow") assert.equal(((await h.run(entry)).details as {released: boolean}).released, true);
+    else await h.handlers.get(entry)!({}, h.ctx);
+    assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+    assert.equal(currentWorkflowOwner(h.entries), null);
+    await h.handlers.get("session_start")!({ reason: "reload" }, h.ctx);
+    t.mock.timers.tick(24 * 3600_000);
+    assert.equal(h.userMessages.length, before);
+    const status = h.text(await h.run("get_goal"));
+    assert.match(status, /review.*#1373/i);
+    assert.match(status, /5 dependent/);
+    assert.match(status, /6\/12 completed/);
+    assert.match(status, /\/goal resume/);
+    await h.commands.get("goal")!.handler("resume", h.ctx);
+    assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+    const owner = currentWorkflowOwner(h.entries)!;
+    assert.equal(owner.name, "rush-issues");
+    assert.equal((await workflowWake(h.entries, owner, { reserveProbe: () => false })).milestones?.revision, 148);
+    assert.equal(h.userMessages.length, before + 1);
+    assert.match(h.userMessages.at(-1)!, /--resume/);
+    assert.match(h.userMessages.at(-1)!, /#1373/);
+  });
+}
+
+test("#1372: /goal resume on the old active hold rechecks and reenters once", { timeout: 5000 }, async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const { units, handoff } = reviewHandoff1372();
+  saveVerifiedPlan(h, units, 148);
+  h.scheduler([{ action: "handoff", unit: null, detail: "write the handoff", settlement: handoff.settlement }]);
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+  assert.match(h.text(await h.run("get_goal")), /does not verify/);
+  const before = h.userMessages.length;
+  h.scheduler([handoff]);
+  const sent = new Promise<void>(resolve => h.events.on("test:sent", () => resolve()));
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  await sent;
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.equal(h.userMessages.length, before + 1);
+  assert.match(h.userMessages.at(-1)!, /#1373.*--resume/);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+});
+
+test("#1372: reject false dependency claims, missing coverage and live work", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const { units, handoff } = reviewHandoff1372();
+  const owner = currentWorkflowOwner(h.entries)!;
+  const wake = () => workflowWake(h.entries, owner, { reserveProbe: () => false });
+  for (const changed of [{ dependsOn: [] }, { worker: 1 }, { acceptanceWait: { watch: "ci-1" } }]) {
+    saveVerifiedPlan(h, units.map(u => u.id === "1381" ? { ...u, ...changed } : u), 148);
+    h.scheduler([handoff]);
+    assert.equal((await wake()).kind, "unknown");
+    assert.equal((await pauseGate(h.entries, owner)).allow, false);
+  }
+  saveVerifiedPlan(h, units, 148);
+  const incomplete = { ...handoff, dependentUnits: ["1376"] };
+  h.scheduler([incomplete]);
+  assert.equal((await wake()).kind, "unknown");
+  h.scheduler([handoff, { action: "start-fix", unit: "1384", detail: "independent fix" }]);
+  assert.equal((await wake()).kind, "ready");
+  assert.equal((await pauseGate(h.entries, owner)).allow, false);
+});
+
 test("workflow wake and release agree on a verified sole human handoff", async (t) => {
   const h = setup(t);
   await h.startGoal();

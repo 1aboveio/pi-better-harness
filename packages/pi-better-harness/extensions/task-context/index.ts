@@ -732,7 +732,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
                 clock: header.runtime?.clock, auto: snapshot.mode === "auto", manual: state.autoContinue === false,
                 canContinue: !!state.canContinue && !boundGoal?.workflowBinding && !snapshot.hasWorkflow,
                 waiting: !!boundGoal && [...questions.values()].includes(boundGoal.goalId),
-                decisions: snapshot.decisions.length, feedback: modeFeedback?.task === saved ? modeFeedback.message : undefined, button,
+                decisions: snapshot.decisions.length, feedback: modeFeedback?.task === saved ? modeFeedback.message : boundGoal?.reviewSummary, button,
               };
             } else if (startControl.available && ready && !saved) {
               header.onStartButton = (y, left, right) => button("start", y, left, right);
