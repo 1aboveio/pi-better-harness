@@ -33,6 +33,23 @@ Switching sessions or branches, compacting, reloading, changing the known source
 
 Keep credentials and sensitive values out of view definitions, IDs and field options. Use only safe IDs the user can review. The extension keeps raw rows in memory and never recovers them from history or disk. Pi itself may save oversized MCP text to a local temporary file, and an agent can deliberately emit text from a source. This flow cannot guarantee zero writes or prevent an agent from explicitly returning source values. `pi remove` with the same install source followed by a restart removes the extension and skill. Existing selections remain in session history.
 
+### Controlled local Iris source
+
+A trusted extension can opt into `createIrisSource` from `src/iris-source.ts` and `registerIrisSummaryTool` from `src/iris-tool.ts`. Supply a fixed local CSV path, an authenticator that resolves the live credential to a subject, workspace and `summary` or `sample` permission, and the current authenticated credential for the Pi session. Pi admits `ui_iris_summary` through its normal Codemode tool selection. Its result contains the source ID, version, total and species counts. Keep credentials, paths and authority decisions in trusted code.
+
+For local detail delivery, bind a single authenticated workspace, Pi session and instance/view/selection target with `source.bindTarget(binding, currentAccess, receive)`. The host constructs this binding from its validated route and supplies a fresh access snapshot at each check. After explicit user confirmation, call `select({ species, fields, limit })` with one species, one to three rows and the allowed fields `species`, `sepal_length_cm_rounded`, `petal_length_cm_rounded` and `sample_id`. Measurements are rounded to whole centimeters and sample IDs are random aliases. The reference expires after 60 seconds and belongs to that exact source version, target handle, subject and selection. Keep it in the trusted host.
+
+Call `await handle.read(ref, signal)` to stage the projection privately, then `handle.deliver(ref, signal)` at the point of synchronous delivery to the receiver registered for that target. A successful delivery consumes the reference. Call `handle.revoke()` on disconnect, replacement, session end or a known authority change to close that target and discard staged data. Use a fresh binding when a target or its authority is established again. Consumers keep the synchronous receiver on the authorized local route and must discard already delivered data when their route loses authority. The adapter has one in-flight read and one expiring reference per binding. It exposes no detail tool or browser endpoint.
+
+To reproduce the authenticated run, use Python 3.12 or later and the public `iris.csv` at seaborn-data commit `71e2436a092d714350de0fc409ca8a8714e7e78f`. Use the source URL below or an identical local copy. SHA-256 is `9cc1c345c71bcc9b486b74cbf6063fa66f4bb5e0f603a4b3c3471ec2e5e8e355`. The installed test creates two fresh in-memory test credentials for the same isolated workspace, assigns sample access to A and summary access to B, and uses an independent CSV reader to check 150 records with 50 of each species. Temporary profiles, sessions and local model transport are cleaned up at exit. Delete any CSV copy you made when finished. An optional `--evidence` directory retains redacted decisions and counts for these cases. [Pinned Iris CSV](https://raw.githubusercontent.com/mwaskom/seaborn-data/71e2436a092d714350de0fc409ca8a8714e7e78f/iris.csv)
+
+```sh
+UI_IRIS_CSV=/absolute/path/to/iris.csv python3 packages/pi-better-ui/test/installed.py \
+  --pi "$PWD/node_modules/.bin/pi" iris-admission iris-denied iris
+```
+
+The default installed suite runs `iris-admission` and `iris-denied` without a CSV. The opt-in `iris` case uses the pinned file and observes Pi's serialized model requests on a loopback test endpoint.
+
 ## Reproduce with synthetic sources
 
 From the repository root after `npm ci`, run the focused tests and the installed acceptance test on macOS or Linux. Use Python 3.12 or later and set `--pi` to the desired Pi CLI.
