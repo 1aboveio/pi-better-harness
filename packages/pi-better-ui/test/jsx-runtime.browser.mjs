@@ -208,12 +208,22 @@ try {
       const refresh = a.getByRole("button", { name: "Refresh data" });
       const nativeControl = a.getByRole("button", { name: "Fixture control" });
       await north.waitFor();
+      const [aLabel, bLabel] = await Promise.all([a, b].map(tab => tab.locator("#instance-label").textContent()));
+      assert.ok(aLabel && bLabel);
+      assert.notEqual(aLabel, bLabel);
+      const owner = results.targetForLabel(aLabel);
+      const copy = results.targetForLabel(bLabel);
+      assert.ok(owner && copy);
+      assert.notEqual(owner.target.instanceId, copy.target.instanceId);
+      assert.equal(copy.rows, null);
+      const summary = () => results.publicSummary(results.targetForLabel(aLabel).target);
       assert.equal(await north.getAttribute("aria-pressed"), "false");
       assert.equal(await nativeControl.isDisabled(), true);
       const selected = a.waitForResponse(response => new URL(response.url()).pathname.endsWith("/selection"));
       await north.click();
       assert.equal((await selected).status(), 200);
       await a.getByRole("button", { name: "North", pressed: true }).waitFor();
+      assert.deepEqual(summary().sample, [["North"]]);
       assert.equal(await north.getAttribute("aria-pressed"), "true");
       assert.equal(await nativeControl.isEnabled(), true);
       await a.evaluate(() => {
@@ -241,15 +251,17 @@ try {
       await north.click();
       release.resolve();
       await refresh.click({ trial: true, timeout: 3000 });
-      const summary = () => results.publicSummary(results.targetForLabel("R1.1").target);
       assert.equal(await a.getByLabel("Picked").textContent(), "South");
-      assert.equal(summary().sample[0][0], "South");
+      assert.deepEqual(summary().sample, [["South"]]);
       assert.equal(await north.getAttribute("aria-pressed"), "false");
       const next = a.waitForResponse(response => new URL(response.url()).pathname.endsWith("/selection"));
       await north.click();
       assert.equal((await next).status(), 200);
       await a.getByRole("button", { name: "North", pressed: true }).waitFor();
-      assert.equal(summary().sample[0][0], "North");
+      assert.deepEqual(summary().sample, [["North"]]);
+      assert.deepEqual(results.targetForLabel(bLabel), copy);
+      assert.equal(await b.getByLabel("Picked").textContent(), "");
+      assert.equal(await b.getByLabel("Version").textContent(), "Initial");
     } finally {
       await copies.close();
       results.close();
