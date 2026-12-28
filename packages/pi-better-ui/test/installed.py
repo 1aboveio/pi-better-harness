@@ -13,6 +13,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import termios
@@ -41,7 +42,7 @@ LINK = re.compile(rb"http://127\.0\.0\.1:[0-9]+/#[a-f0-9-]{36}\.[A-Za-z0-9_-]{43
 CASES = ["reuse", "reuse-single", "reuse-split", "reuse-cell", "reuse-held", "reuse-quiet", "reuse-repress", "issues", "cancel", "deny", "redact", "mixed", "ambiguous", "concurrent", "late", "parentfail",
          "revoked", "claim-revoked", "restricted", "branch", "refresh", "session", "print", "json", "rpc",
          "capabilities", "catalog-empty", "catalog-denied", "catalog-unavailable", "iris-admission", "iris-denied", *PAGE_CASES,
-         *JSX_CASES, "page-question", "page-generated-question", "page-followup", "page-followup-inspect", "data-graph"]
+         *JSX_CASES, "page-question", "page-generated-question", "page-followup", "page-followup-inspect", "page-link-click", "data-graph"]
 
 
 def invoke(command, root, env):
@@ -56,9 +57,9 @@ def install_page_dependencies(packaged):
             "--no-audit", "--no-fund", "--prefer-offline"], packaged, os.environ)
 
 
-def terminal(command, root, env, steps, width, *, split_submit=False, quiet_submit=False, followup_delivery=None, repress=False, timeout=20):
+def terminal(command, root, env, steps, width, *, rows=40, split_submit=False, quiet_submit=False, followup_delivery=None, repress=False, timeout=20):
     fd, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, width, 0, 0))
     proc = subprocess.Popen(command, cwd=root, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
     deadline = time.monotonic() + (float(os.environ.get("UI_TEST_TIMEOUT", "90")) if env["UI_TEST_CASE"].startswith("live") else timeout)
@@ -88,6 +89,11 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
                             data.extend(pending)
                         keys = result.result()
                     deadline += time.monotonic() - callback_started
+                if isinstance(keys, tuple):
+                    columns, height = keys
+                    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, columns, 0, 0))
+                    proc.send_signal(signal.SIGWINCH)
+                    continue
                 if quiet_submit and match == "READY_1":
                     time.sleep(0.65)
                 if repress and match == "READY_1":
@@ -122,7 +128,8 @@ def terminal(command, root, env, steps, width, *, split_submit=False, quiet_subm
         assert not steps and proc.returncode == 0, (steps[:1], proc.returncode)
         return bytes(data)
     finally:
-        (root / "terminal.ansi").write_bytes(LINK.sub(b"[local result link]", data))
+        if env["UI_TEST_CASE"] != "page-link-click":
+            (root / "terminal.ansi").write_bytes(LINK.sub(b"[local result link]", data))
         os.close(fd)
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -153,6 +160,60 @@ def prepare(root, packaged, pi, case):
 
 def trace(root):
     return [json.loads(line) for line in (root / "trace.jsonl").read_text().splitlines()]
+
+
+def run_link_click(root, packaged, pi, browser_executable, term_version="1.3.1"):
+    env, base = prepare(root, packaged, pi, "page-link-click")
+    env.update(TERM="xterm-ghostty", TERM_PROGRAM="ghostty", COLORTERM="truecolor")
+    # The acceptance launcher forwards the above variables, but omits the version.
+    if term_version:
+        env["TERM_PROGRAM_VERSION"] = term_version
+    shim = root / ("open" if sys.platform == "darwin" else "xdg-open")
+    shim.write_text(f"#!{sys.executable}\n" + (HERE / "fixtures/result-click.py").read_text())
+    shim.chmod(0o700)
+    env.update(PATH=f"{root}{os.pathsep}{env['PATH']}", UI_CLICK_RECEIPT=str(root / "click.json"),
+               UI_CLICK_BROWSER=str(browser_executable or ""), UI_CLICK_BROWSER_SCRIPT=str(HERE / "fixtures/result-click.mjs"))
+
+    first = None
+
+    def after_answer(data):
+        nonlocal first
+        match = LINK.search(data)
+        assert match and b"South is highest with 19." in data[:match.start()], "Expected authorized OSC after the final answer"
+        first = match.group()
+        return "click draft"
+
+    def click_latest(data):
+        frame = data[data.rfind(b"\x1b[?2026h"):]
+        lines = re.split(rb"\x1b\[(\d+);1H\x1b\[2K", frame)
+        rows = [(y, line) for y, line in zip(lines[1::2], lines[2::2]) if b"Open local result R1" in line]
+        assert len(rows) == 1 and LINK.findall(rows[0][1]) == [first], "The resized screen must emit the same authorized OSC target"
+        y, line = rows[0]
+        before = line.split(b"\x1b]8;;" + first, 1)[0]
+        column = len(re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", before)) + 1
+        return f"\x1b[<0;{column};{int(y)}M\x1b[<0;{column};{int(y)}m"
+
+    def wait_click(_data):
+        deadline = time.monotonic() + 9
+        while not (root / "click.json").exists() and time.monotonic() < deadline:
+            time.sleep(.025)
+        assert (root / "click.json").exists(), "Pi did not activate the link from its fullscreen screen"
+        result = json.loads((root / "click.json").read_text())
+        assert result.get("authorized"), "Fullscreen click did not hand off an authorized result"
+        assert not browser_executable or result.get("selected"), "Chrome did not commit the expected result row"
+        return "\x15Next terminal question\r"
+
+    # Reposition the result through a complete frame before delivering the mouse click.
+    steps = [("Open local result R1", after_answer), ("click draft", (131, 55)),
+             ("Open local result R1", click_latest), ("\x1b[?2026l", wait_click)]
+    output = terminal(base + ["Please display these public readings in an interactive table."], root, env, steps, 132, rows=56)
+    targets = re.findall(rb"\x1b\]8;;(http://127\.0\.0\.1:\d+/#[-.\w]+)(?=\x1b\\|\x07)", output)
+    assert len(targets) >= 2 and all(target == first for target in targets), "Result redraw emitted a different or uncredentialed link"
+    entries = trace(root)
+    assert not any(entry.get("resultCredential") for entry in entries), "Model request contains a result credential"
+    session, = (root / "agent/sessions").rglob("*.jsonl")
+    assert not LINK.search(session.read_bytes()), "Session history contains a result credential"
+    print("page-link-click: PASS (fullscreen redraw, draft, authorized activation)", flush=True)
 
 
 def run_page(case, root, packaged, pi, browser_check=None, harness=None):
@@ -679,7 +740,9 @@ def main():
         print(invoke([args.pi, "--version"], root, os.environ).decode().strip(), flush=True)
         for case in args.cases:
             try:
-                if case in ("iris", "iris-admission", "iris-denied"):
+                if case == "page-link-click":
+                    run_link_click(root / case, root / "package", args.pi, args.browser_executable)
+                elif case in ("iris", "iris-admission", "iris-denied"):
                     from iris_installed import run_iris
 
                     run_iris(case, root / case, root / "package", args.pi, invoke)

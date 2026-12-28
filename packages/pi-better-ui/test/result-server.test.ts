@@ -1024,10 +1024,18 @@ test("the renderer and its diagnostics see a reference while the terminal writer
   const writes: string[] = [];
   const terminal = { write(data: string) { writes.push(data); } };
   type UI = Parameters<typeof installResultLinks>[0];
-  let widget: { dispose(): void } | undefined;
-  const ui = { setWidget(_key: string, create?: (tui: { terminal: typeof terminal }) => typeof widget) {
+  const activated: string[] = [];
+  const originalOpen = (url: string) => { activated.push(url); };
+  const renderer = { terminal, openUrl: originalOpen, children: [] };
+  let active = renderer;
+  const tui = new Proxy({} as typeof renderer, {
+    get: (_target, name, _receiver) => Reflect.get(active, name),
+    set: (_target, name, value) => Reflect.set(active, name, value),
+  });
+  let widget: { render(): string[]; dispose(): void } | undefined;
+  const ui = { setWidget(_key: string, create?: (context: typeof tui) => typeof widget) {
     widget?.dispose();
-    widget = create?.({ terminal });
+    widget = create?.(tui);
   } } as UI;
   const original = terminal.write;
   const stop = installResultLinks(ui, (url, id) => server.terminalTarget(url, id));
@@ -1039,6 +1047,32 @@ test("the renderer and its diagnostics see a reference while the terminal writer
   const unissued = rendered.replace(reference, differentOrigin.href);
   terminal.write(unissued);
   assert.equal(writes[1] === unissued, true, "The terminal writer must pass an unissued destination through unchanged");
+  renderer.openUrl(reference);
+  assert.equal(activated.at(-1) === server.terminalTarget(reference, new URL(reference).hash.slice(1)), true);
+  renderer.openUrl(differentOrigin.href);
+  assert.equal(activated.at(-1) === differentOrigin.href, true);
+  const logging = process.env.PI_TUI_WRITE_LOG;
+  try {
+    process.env.PI_TUI_WRITE_LOG = "1";
+    terminal.write(rendered);
+    renderer.openUrl(reference);
+    assert.equal(writes.at(-1) === rendered, true);
+    assert.equal(activated.at(-1) === reference, true);
+  } finally {
+    if (logging === undefined) delete process.env.PI_TUI_WRITE_LOG;
+    else process.env.PI_TUI_WRITE_LOG = logging;
+  }
+
+  active = { terminal, openUrl: originalOpen, children: [] };
+  widget?.render();
+  active.openUrl(reference);
+  assert.equal(activated.at(-1) === server.terminalTarget(reference, new URL(reference).hash.slice(1)), true);
+  renderer.openUrl(reference);
+  assert.equal(activated.at(-1) === reference, true, "Retired renderer must pass only the uncredentialed reference");
+  server.revoke(new URL(reference).hash.slice(1));
+  active.openUrl(reference);
+  assert.equal(activated.at(-1) === reference, true, "Revoked link must not receive a credential");
   stop();
   assert.equal(terminal.write, original);
+  assert.equal(active.openUrl, originalOpen);
 });
