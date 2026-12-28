@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 
 const { WebSocket } = createRequire(process.argv[2])("ws");
 const input = createInterface({ input: process.stdin });
-let socket;
+const sockets = [];
 try {
   for await (const line of input) {
     const url = new URL(line);
@@ -15,7 +15,8 @@ try {
     assert.equal(open.status, 201);
     const { instance } = await open.json();
     const tab = `${route}/${instance.instanceId}`;
-    socket = new WebSocket(tab.replace(/^http:/, "ws:") + "/events", ["pi-result-v1", `tab.${instance.token}`], { origin: url.origin });
+    const socket = new WebSocket(tab.replace(/^http:/, "ws:") + "/events", ["pi-result-v1", `tab.${instance.token}`], { origin: url.origin });
+    sockets.push(socket);
     const [ready] = await once(socket, "message");
     const { viewVersion, selectionVersion, connectionVersion } = JSON.parse(ready);
     const result = await fetch(`${tab}/selection`, {
@@ -29,6 +30,6 @@ try {
   console.error(`Tab protocol fixture failed: ${error.code ?? error.name}`);
   process.exitCode = 1;
 } finally {
-  socket?.terminate();
+  for (const socket of sockets) socket.terminate();
   input.close();
 }

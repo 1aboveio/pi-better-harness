@@ -14,7 +14,8 @@ const resultPage = scenario?.startsWith("page-");
 const jsxPage = scenario?.startsWith("page-jsx");
 const overlap = process.env.UI_TEST_ACTION_OVERLAP === "1";
 const staleLabel = scenario === "page-stale-label";
-const followup = scenario === "page-followup" || staleLabel;
+const inspectFollowup = scenario === "page-followup-inspect";
+const followup = scenario === "page-followup" || staleLabel || inspectFollowup;
 const capacity = scenario === "page-capacity";
 const generated = scenario === "page-generated" || scenario === "page-generated-question" || capacity;
 const questionPage = scenario === "page-question" || scenario === "page-generated-question";
@@ -253,7 +254,10 @@ export default function (pi: ExtensionAPI) {
     streamSimple(model, context) {
       const stream = createAssistantMessageEventStream();
       const encoded = JSON.stringify(context.messages);
-      const system = JSON.stringify(context.messages[0]);
+      const leading = context.messages[0];
+      // Compare provider-visible fields independently of property order and transcript timestamps.
+      const system = JSON.stringify(inspectFollowup && leading?.role === "system"
+        ? [leading.content, leading.sections, leading.toolsAdded, leading.toolsRemoved] : leading);
       firstPrompt ??= system;
       const results = context.messages.filter(message => message.role === "toolResult");
       const resultText = results.map(message => message.content.map(block => block.type === "text" ? block.text : "").join("")).join("\n");
@@ -361,6 +365,16 @@ export default function (pi: ExtensionAPI) {
             publicTable: { columns: ["Station", "Count"], rows } })];
         } else if (overlap && requests > 2) {
           content = [{ type: "text", text: `Terminal reply for: ${lastPrompt}.` }];
+        } else if (inspectFollowup && turns === 2) {
+          const last = context.messages.at(-1);
+          if (last?.role === "toolResult" && last.toolName === "ui_result_context") {
+            const result = last.content.find(block => block.type === "text");
+            const summary = result && JSON.parse(result.text.split("\n").at(-1)!);
+            log("inspect-result", { summary });
+            content = [{ type: "text", text: "Follow-up answered." }];
+          } else {
+            content = [call("ui_result_context", { mode: "inspect" })];
+          }
         } else if (followup && turns >= 2) {
           content = [{ type: "text", text: "Follow-up answered." }];
         } else if (staleLabel) {

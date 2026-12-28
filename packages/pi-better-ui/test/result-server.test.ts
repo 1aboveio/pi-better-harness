@@ -664,6 +664,14 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
     assert.equal(own.statuses.at(-1), `Result target ${instance.label} · 1 selected · North`);
     assert.deepEqual(others.map(session => session.counts), unrelated);
     t.diagnostic(`${size} unrelated sessions: ${JSON.stringify(increments)} in the owner, all increments zero elsewhere`);
+    const namedQuestion = `/ui-ask ${instance.label} Which reading is selected?`;
+    own.emit("input", { text: namedQuestion, source: "interactive" });
+    own.emit("before_agent_start", { prompt: namedQuestion });
+    const beforeInspect = own.counts.authority;
+    assert.match(own.followup.resolve("inspect") ?? "", /"sample":\[\["North","12"\]\]/);
+    assert.equal(own.counts.authority - beforeInspect, 1);
+    assert.deepEqual(others.map(session => session.counts), unrelated);
+    t.diagnostic(`${size} unrelated sessions: one owner authority check per named inspection, zero checks elsewhere`);
     assert.equal(await tabRequest(link, instance, "POST", change(stale, [0])).then(reply => reply.status), 409);
     assert.equal(own.counts.callbacks, before.callbacks + 1);
     if (size === 1) {
@@ -698,13 +706,56 @@ test("one commit reaches only its owning TUI with 1 or 16 unrelated sessions", {
   await connect(t, link, instance).ready;
   assert.equal(own.counts.callbacks, callbacks, "reconnect emitted a selection");
   assert.match(own.emit("context", { messages }).messages[0].content[1].text, /no longer available/);
+  assert.equal(own.followup.resolve("inspect"), undefined, "a stale connection cannot inspect the previous capture");
   assert.equal(own.emit("input", { text: prompt, source: "interactive" }), undefined);
   own.emit("before_agent_start", { prompt });
   assert.match(own.emit("context", { messages }).messages[0].content[1].text, /"selectedRows":0/);
-  own.allow(false);
-  assert.match(own.emit("context", { messages }).messages[0].content[1].text, /no longer available/);
-  assert.equal(own.server.targetForLabel(instance.label), undefined);
   assert.equal(messages[0].content, prompt, "provider context mutated the saved user message");
+
+  const named = own.server.targetForLabel(instance.label)!;
+  assert.equal((await tabRequest(link, instance, "POST", change(named.target, [0]))).status, 200);
+  let otherChecks = 0;
+  const second = await publish(own.server, JSON.stringify({ title: "Other readings", columns: ["Site", "Value"], rows: [["East", "99"]] }),
+    () => { otherChecks++; return true; });
+  const { instance: secondTab } = await open(second);
+  const secondConnection = connect(t, second, secondTab);
+  await secondConnection.ready;
+  assert.equal((await tabRequest(second, secondTab, "POST", change(secondConnection.events.at(-1)!, [0]))).status, 200);
+  assert.ok(own.statuses.at(-1)?.includes(secondTab.label));
+
+  const explicit = `/ui-ask ${instance.label} How much is selected?`;
+  const explicitMessages = [{ role: "user", content: explicit, timestamp: 3 }];
+  const submitExplicit = () => {
+    own.emit("input", { text: explicit, source: "interactive" });
+    own.emit("before_agent_start", { prompt: explicit });
+  };
+  submitExplicit();
+  const attached = own.emit("context", { messages: explicitMessages }).messages[0].content[1].text;
+  const [summary] = JSON.parse(attached.split("\n", 2)[1]);
+  assert.equal(summary.tab, instance.label);
+  assert.deepEqual(summary.sample, [["North", "12"]]);
+  assert.equal(own.followup.resolve("update"), undefined, "a question cannot become an update");
+  const beforeInspect = own.counts.authority;
+  otherChecks = 0;
+  const inspected = own.followup.resolve("inspect");
+  assert.ok(inspected, "named inspection must disclose the already-authorized summary");
+  assert.deepEqual(JSON.parse(inspected), summary);
+  assert.equal(own.counts.authority - beforeInspect, 1);
+  assert.equal(otherChecks, 0);
+  assert.equal(own.followup.resolve("inspect"), undefined);
+  assert.equal(own.followup.resolve("update"), undefined);
+  assert.equal(own.followup.replacement(), undefined);
+  assert.equal(others[0].followup.resolve("inspect"), undefined);
+
+  submitExplicit();
+  const revokedContext = own.emit("context", { messages: explicitMessages });
+  assert.match(revokedContext.messages[0].content[1].text, /"North","12"/);
+  own.allow(false);
+  assert.equal(own.followup.resolve("inspect"), undefined, "execution rechecks authority after submission");
+  assert.match(own.emit("context", { messages: explicitMessages }).messages[0].content[1].text, /no longer available/);
+  assert.equal(own.server.targetForLabel(instance.label), undefined);
+  assert.equal(own.followup.resolve("inspect"), undefined, "a revoked target cannot expose cached rows");
+  assert.ok(own.statuses.at(-1)?.includes(secondTab.label));
 });
 
 test("tabs use distinct credentials, versions, and unicast events at 1 and 16 unrelated tabs", { timeout: 5000 }, async t => {
@@ -973,10 +1024,18 @@ test("the renderer and its diagnostics see a reference while the terminal writer
   const writes: string[] = [];
   const terminal = { write(data: string) { writes.push(data); } };
   type UI = Parameters<typeof installResultLinks>[0];
-  let widget: { dispose(): void } | undefined;
-  const ui = { setWidget(_key: string, create?: (tui: { terminal: typeof terminal }) => typeof widget) {
+  const activated: string[] = [];
+  const originalOpen = (url: string) => { activated.push(url); };
+  const renderer = { terminal, openUrl: originalOpen, children: [] };
+  let active = renderer;
+  const tui = new Proxy({} as typeof renderer, {
+    get: (_target, name, _receiver) => Reflect.get(active, name),
+    set: (_target, name, value) => Reflect.set(active, name, value),
+  });
+  let widget: { render(): string[]; dispose(): void } | undefined;
+  const ui = { setWidget(_key: string, create?: (context: typeof tui) => typeof widget) {
     widget?.dispose();
-    widget = create?.({ terminal });
+    widget = create?.(tui);
   } } as UI;
   const original = terminal.write;
   const stop = installResultLinks(ui, (url, id) => server.terminalTarget(url, id));
@@ -988,6 +1047,62 @@ test("the renderer and its diagnostics see a reference while the terminal writer
   const unissued = rendered.replace(reference, differentOrigin.href);
   terminal.write(unissued);
   assert.equal(writes[1] === unissued, true, "The terminal writer must pass an unissued destination through unchanged");
+  renderer.openUrl(reference);
+  assert.equal(activated.at(-1) === server.terminalTarget(reference, new URL(reference).hash.slice(1)), true);
+  renderer.openUrl(differentOrigin.href);
+  assert.equal(activated.at(-1) === differentOrigin.href, true);
+  const logging = process.env.PI_TUI_WRITE_LOG;
+  try {
+    process.env.PI_TUI_WRITE_LOG = "1";
+    terminal.write(rendered);
+    renderer.openUrl(reference);
+    assert.equal(writes.at(-1) === rendered, true);
+    assert.equal(activated.at(-1) === reference, true);
+  } finally {
+    if (logging === undefined) delete process.env.PI_TUI_WRITE_LOG;
+    else process.env.PI_TUI_WRITE_LOG = logging;
+  }
+
+  active = { terminal, openUrl: originalOpen, children: [] };
+  widget?.render();
+  active.openUrl(reference);
+  assert.equal(activated.at(-1) === server.terminalTarget(reference, new URL(reference).hash.slice(1)), true);
+  renderer.openUrl(reference);
+  assert.equal(activated.at(-1) === reference, true, "Retired renderer must pass only the uncredentialed reference");
+  server.revoke(new URL(reference).hash.slice(1));
+  active.openUrl(reference);
+  assert.equal(activated.at(-1) === reference, true, "Revoked link must not receive a credential");
   stop();
   assert.equal(terminal.write, original);
+  assert.equal(active.openUrl, originalOpen);
+});
+
+test("disposing result links preserves a later opener and deactivates the retained wrapper", async t => {
+  const server = new ResultServer();
+  t.after(() => server.close());
+  const { reference } = await server.publish(body, () => true);
+  const opened: string[] = [];
+  const renderer = { terminal: { write() {} }, children: [], openUrl: (url: string) => { opened.push(url); } };
+  // Pi's stable TUI proxy creates a forwarding function for every read of a renderer method.
+  const tui = new Proxy(renderer, {
+    get(target, name) {
+      const value = Reflect.get(target, name);
+      return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, target, args) : value;
+    },
+  });
+  let widget: { dispose(): void } | undefined;
+  const ui = { setWidget(_key: string, create?: (context: typeof tui) => typeof widget) {
+    widget?.dispose();
+    widget = create?.(tui);
+  } } as Parameters<typeof installResultLinks>[0];
+  const stop = installResultLinks(ui, (url, id) => server.terminalTarget(url, id));
+  const retained = renderer.openUrl;
+  renderer.openUrl(reference);
+  assert.equal(opened.at(-1) !== reference, true, "active wrapper must resolve the issued reference");
+  const later = (url: string) => { opened.push(url); };
+  renderer.openUrl = later;
+  stop();
+  assert.equal(renderer.openUrl, later);
+  retained.call(renderer, reference);
+  assert.equal(opened.at(-1) === reference, true, "retained wrapper must not resolve after disposal");
 });

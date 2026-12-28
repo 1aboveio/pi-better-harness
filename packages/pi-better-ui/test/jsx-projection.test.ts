@@ -17,6 +17,19 @@ test("generated toggle buttons project only Boolean aria-pressed values", () => 
   assert.throws(() => apply(createProjection(), { roots: [1], changed: [node(1, "div", [], { "aria-pressed": true })] }), /invalid-patch/);
 });
 
+test("a graphic and its mapped selection reject unsupported props atomically", () => {
+  const view = createProjection();
+  const svg = node(1, "svg", [], { width: 100, height: 100, "aria-label": "Readings" });
+  const button = node(2, "button", [3], { "data-pi-row": 0 });
+  const text = { ...node(3, "#"), text: "Select reading" };
+  const roots = [1, 2];
+  assert.throws(() => apply(view, { roots, changed: [{ ...svg, props: { ...svg.props, role: "img" } }, button, text] }), /invalid-patch/);
+  assert.throws(() => apply(view, { roots, changed: [svg, { ...button, props: { ...button.props, type: "button" } }, text] }), /invalid-patch/);
+  assert.equal(view.node(2), undefined);
+  apply(view, { roots, changed: [svg, button, text] });
+  assert.deepEqual(view.node(2), button);
+});
+
 test("patches reject orphaning, double-parenting and disconnected cycles without mutating the live tree", () => {
   const view = createProjection();
   const original = [node(1, "main", [2, 3]), node(2, "section", [4]), node(3, "section"), node(4, "div", [5]), node(5, "p")];
