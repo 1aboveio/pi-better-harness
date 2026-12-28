@@ -6,6 +6,34 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.87.0] - 2026-12-28
+
+- Start, pause or resume work from the Goal bar. Choose Ask me or Autopilot for each Goal. Approvals stay with you in either mode.
+- In `/harness-settings`, choose separate models for answering routine questions and reviewing suggested follow-ups. Suggestion review is off by default.
+- Update Server to 0.23.0, Subagents to 0.52.0, Background Tasks to 0.28.1, Goal to 0.22.0 and SSH to 0.9.0.
+
+## [pi-better-server@0.23.0] - 2026-12-28
+
+- In a source checkout, the next runtime sync can recover interrupted updates to the runtime clients and Server archive.
+
+## [pi-better-subagents@0.52.0] - 2026-12-28
+
+- Use the new UX Designer role to design or independently review user flows. Configure User Proxy and Suggestion Reviewer separately in Agent Catalog. Both roles are reserved for Autopilot.
+
+## [pi-better-background-tasks@0.28.1] - 2026-12-28
+
+- The Autopilot switch moves from Work Navigator's editor border to the Goal bar. Tool display controls stay on the border.
+
+## [pi-better-goal@0.22.0] - 2026-12-28
+
+- Confirm before replacing an unfinished Goal and switching its workflow and Todo.
+- When review findings block all remaining work, Goal pauses and shows the blocker. Use `/goal resume` to return to the same workflow and address the findings.
+
+## [pi-better-ssh@0.9.0] - 2026-12-28
+
+- Reuse interactive SSH logins across tasks. The 30-second login timer pauses while OpenSSH waits for you to answer a prompt.
+- Managed logins close when Pi exits or after 24 hours, including time spent signing in. Cleanup checks that a stalled OpenSSH master belongs to the login before forcing it to exit.
+
 ## [pi-better-harness@0.86.0] - 2026-12-27
 
 - Live Agent Supervisor is now off by default, even if you previously enabled it. To use saved scenarios again, start Pi, the Web Console and any Managed server with `PI_BETTER_HARNESS_ENABLE_SUPERVISOR=1`. Offline replay remains available.
