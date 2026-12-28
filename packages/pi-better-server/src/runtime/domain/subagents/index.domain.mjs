@@ -3015,7 +3015,7 @@ function installSubagents(pi, managed, generationFd) {
             if (legacyToolLoading && cfg.inheritExtensions)
                 extensionConfig = { ...cfg, toolExtensions: {} };
             if (supervisorScope)
-                extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {} };
+                extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {}, defaultExtensions: [] };
             const capturedModels = !resume && p.catalogResolved === true ? foregroundModels(ctx) : undefined;
             const dependencyOptions = {
                 model, virtual: capturedModels ? capturedModels.isVirtual(model) : (() => {

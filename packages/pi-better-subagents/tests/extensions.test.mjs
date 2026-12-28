@@ -243,3 +243,69 @@ describe("toolList", () => {
         assert.deepEqual(r.specs, ["npm:pi-mcp-adapter", "npm:other"]);
     });
 });
+
+// ---------------------------------------------------------------------------
+// defaultExtensions for non-clean isolated launches
+// ---------------------------------------------------------------------------
+describe("defaultExtensions", () => {
+    // @covers extensions.default-extensions
+    // @level unit
+    it("loads a single string defaultExtensions spec in isolated mode even with builtins-only tools", () => {
+        const cfg = { ...CFG, defaultExtensions: "npm:pi-default-ext" };
+        const r = resolveExtensions({ tools: "read,bash", config: cfg });
+        assert.equal(r.mode, "isolated");
+        assert.deepEqual(r.specs, ["npm:pi-default-ext"]);
+        assert.deepEqual(r.reasons["npm:pi-default-ext"], ["default"]);
+    });
+
+    // @covers extensions.default-extensions
+    // @level unit
+    it("loads an array of defaultExtensions in declared order and ignores blanks", () => {
+        const cfg = { ...CFG, defaultExtensions: ["npm:pi-first", "  ", "/abs/second.ts", ""] };
+        const r = resolveExtensions({ tools: DEFAULT_TOOLS, model: "xai/grok-4.5", config: cfg });
+        assert.deepEqual(r.specs, [WEB, "npm:pi-xai-oauth", "npm:pi-first", "/abs/second.ts"]);
+        assert.deepEqual(r.reasons["npm:pi-first"], ["default"]);
+        assert.deepEqual(r.reasons["/abs/second.ts"], ["default"]);
+    });
+
+    // @covers extensions.default-extensions
+    // @level unit
+    it("deduplicates defaultExtensions with tool and provider specs and records all reasons", () => {
+        const cfg = { ...CFG, defaultExtensions: [WEB, "npm:pi-xai-oauth", "npm:pi-extra"] };
+        const r = resolveExtensions({ tools: DEFAULT_TOOLS, model: "xai/grok-4.5", config: cfg });
+        assert.deepEqual(r.specs, [WEB, "npm:pi-xai-oauth", "npm:pi-extra"]);
+        assert.deepEqual(r.reasons[WEB], ["tool:web_search", "tool:web_fetch", "default"]);
+        assert.deepEqual(r.reasons["npm:pi-xai-oauth"], ["provider:xai", "default"]);
+        assert.deepEqual(r.reasons["npm:pi-extra"], ["default"]);
+    });
+
+    // @covers extensions.default-extensions
+    // @level unit
+    it("skips defaultExtensions in clean mode", () => {
+        const cfg = { ...CFG, defaultExtensions: ["npm:pi-default-ext"] };
+        const r = resolveExtensions({ tools: DEFAULT_TOOLS, model: "xai/grok-4.5", clean: true, config: cfg });
+        assert.equal(r.mode, "clean");
+        assert.deepEqual(r.specs, []);
+        assert.deepEqual(extensionArgs(r, (s) => `/p/${s}`).args, ["--no-extensions"]);
+    });
+
+    // @covers extensions.default-extensions
+    // @level unit
+    it("skips defaultExtensions in inheritExtensions mode", () => {
+        const cfg = { ...CFG, inheritExtensions: true, defaultExtensions: ["npm:pi-default-ext"] };
+        const r = resolveExtensions({ tools: DEFAULT_TOOLS, model: "xai/grok-4.5", config: cfg });
+        assert.equal(r.mode, "inherit");
+        assert.deepEqual(r.specs, [WEB]);
+        assert.ok(!r.specs.includes("npm:pi-default-ext"));
+    });
+
+    // @covers extensions.default-extensions
+    // @level unit
+    it("surfaces missing defaultExtensions through extensionArgs", () => {
+        const cfg = { ...CFG, defaultExtensions: ["npm:pi-missing-default"] };
+        const r = resolveExtensions({ tools: "read,bash", config: cfg });
+        const { args, missing } = extensionArgs(r, () => undefined);
+        assert.deepEqual(missing, ["npm:pi-missing-default"]);
+        assert.deepEqual(args, ["--no-extensions"]);
+    });
+});

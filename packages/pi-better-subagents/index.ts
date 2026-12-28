@@ -3598,7 +3598,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             let extensionConfig = cfg;
             if (!sandboxEnabled && !legacyToolLoading) extensionConfig = normalProviders;
             if (legacyToolLoading && cfg.inheritExtensions) extensionConfig = { ...cfg, toolExtensions: {} };
-            if (supervisorScope) extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {} };
+            if (supervisorScope) extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {}, defaultExtensions: [] };
             const capturedModels = !resume && p.catalogResolved === true ? foregroundModels(ctx) : undefined;
             const dependencyOptions = {
                 model, virtual: capturedModels ? capturedModels.isVirtual(model) : (() => {

@@ -650,9 +650,14 @@ export class ManagedSubagentHost {
     executionContext(record) {
         const ctx = this.session.extensionRunner.createContext();
         const branch = [...record.settings, ...(record.owner.goalId ? [{ type: "custom", customType: "pi-better-goal", data: { kind: "set", goal: { goalId: record.owner.goalId } } }] : []), { id: record.owner.branchId }];
-        const model = record.model?.split("/");
+        const slash = typeof record.model === "string" ? record.model.indexOf("/") : -1;
+        const provider = slash > 0 ? record.model.slice(0, slash) : "";
+        const id = slash > 0 ? record.model.slice(slash + 1) : "";
+        const model = provider.trim() && id.trim()
+            ? ctx.modelRegistry.find(provider, id) ?? { provider, id }
+            : undefined;
         return { ...ctx, cwd: record.owner.workspace, hasUI: false, isProjectTrusted: () => record.projectTrusted,
-            model: model ? ctx.modelRegistry.find(model[0], model.slice(1).join("/")) : undefined,
+            model,
             sessionManager: { getSessionId: () => record.owner.sessionId, getBranch: () => branch, getLeafId: () => record.owner.branchId,
                 getSessionFile: () => undefined, getEntries: () => branch } };
     }
