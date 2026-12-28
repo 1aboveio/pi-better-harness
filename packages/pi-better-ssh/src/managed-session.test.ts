@@ -625,6 +625,7 @@ export default function(pi) {
     finishLogin();
     detach("F12");
     const changedId = JSON.parse(await expectResult(/SSH connected to build\.example/)).details.session_id;
+    expect(changedId).not.toBe(id);
     await confirmIdentity(changedId);
     const changedAccount = join(root, "change-account");
     writeFileSync(changedAccount, "");
@@ -767,8 +768,26 @@ export default function(pi) {
     expect(existsSync(attachments)).toBe(false);
     line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
     const fastId = JSON.parse(await expectResult(/SSH connected to ops@prod:blue/)).details.session_id;
+    const repeated = [];
+    for (let i = 0; i < 2; i++) {
+      line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
+      repeated.push(JSON.parse(await expectResult(/"session_id"|"error":/)).details?.session_id);
+    }
+    line('/fixture-ssh {"action":"rows"}');
+    const listed: { id: string; name: string; status: string }[] = JSON.parse(await expectResult(/ops@prod:blue/));
+    const activeRows = listed.filter(row => row.name === "SSH ops@prod:blue" && row.status === "connected");
+    expect(activeRows.map(row => row.id)).toEqual([fastId]);
+    expect(repeated).toEqual([fastId, fastId]);
     expect(existsSync(attachments)).toBe(false);
     expect(readFileSync(join(root, "key-logins"), "utf8")).toBe("login\n");
+    line('/fixture-ssh {"action":"open","host":"ops@prod:blue","new_connection":true}');
+    const independentId = JSON.parse(await expectResult(/SSH connected to ops@prod:blue/)).details.session_id;
+    expect(independentId).not.toBe(fastId);
+    line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
+    await expectResult(/Multiple SSH connections match/);
+    expect(sshSockets()).toHaveLength(2);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: independentId })}`);
+    await expectResult(/SSH connection closed/);
     line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: fastId, foreign: "session" })}`);
     await expectResult(/belongs to this Pi session/);
     expect(sshSockets()).toHaveLength(1);
@@ -808,6 +827,9 @@ export default function(pi) {
     } });
     expect(readFileSync(mfaCommands, "utf8")).toBe("first\n");
 
+    line(`/fixture-ssh ${JSON.stringify({ action: "open", host: mfaHost })}`);
+    const reused = JSON.parse(await expectResult(/"session_id"|"error":/));
+    expect(reused.details.session_id).toBe(first.details.session_id);
     line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id, user_requested: false })}`);
     await expectResult(/connection remains open/);
     runByHost("second");
