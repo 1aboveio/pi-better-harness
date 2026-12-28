@@ -82,6 +82,10 @@ For example, open the target alias configured below with `ssh_session`:
 {"action":"open","host":"airflow-prod"}
 ```
 
+Repeating `open` in the same Pi session and workspace returns the existing connection ID for the same target and SSH settings. It keeps one active row in Work Navigator and preserves the original expiry time. After the connection closes, `open` starts a new login.
+
+For a separate login, use `{"action":"open","host":"airflow-prod","new_connection":true}`. If several connections match, use the desired `session_id` for commands. Pi will not choose between them.
+
 Pass the returned ID to `remote_bash` in the same Pi session and workspace.
 
 ```json
