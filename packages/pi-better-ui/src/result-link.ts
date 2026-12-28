@@ -24,20 +24,28 @@ export function installResultLinks(ui: ExtensionContext["ui"], resolve: (url: st
     // The widget's TUI reference follows renderer changes. Each renderer has its own children array.
     const renderer = tui as typeof tui & { openUrl?: (url: string) => void };
     let children: typeof tui.children | undefined;
-    let originalOpen: typeof renderer.openUrl;
     let deactivateOpen: (() => void) | undefined;
     function bindOpen() {
       if (children === tui.children) return;
       deactivateOpen?.();
       children = tui.children;
-      const open = originalOpen = renderer.openUrl;
-      if (!open) return;
-      let active = true;
-      deactivateOpen = () => { active = false; };
-      renderer.openUrl = url => {
+      const originalOpen = renderer.openUrl;
+      if (!originalOpen) return;
+      const open = originalOpen;
+      let resolveTarget: typeof resolve | undefined = resolve;
+      let owner: Pick<typeof renderer, "openUrl"> = renderer;
+      function openResult(this: typeof owner | undefined, url: string) {
+        // Pi's stable TUI proxy returns a fresh forwarding function on each read.
+        // A native click calls this wrapper on the concrete renderer.
+        if (this?.openUrl === openResult) owner = this;
         const match = RESULT_REFERENCE.exec(url);
-        open(match && active && !diagnosticsEnabled() ? resolve(url, match[1]) ?? url : url);
+        open.call(this, match && !diagnosticsEnabled() ? resolveTarget?.(url, match[1]) ?? url : url);
+      }
+      deactivateOpen = () => {
+        resolveTarget = undefined;
+        if (owner.openUrl === openResult) owner.openUrl = open;
       };
+      renderer.openUrl = openResult;
     }
     bindOpen();
     installed = true;
@@ -47,7 +55,6 @@ export function installResultLinks(ui: ExtensionContext["ui"], resolve: (url: st
       dispose() {
         deactivateOpen?.();
         if (terminal.write === write) terminal.write = original;
-        if (children === tui.children && originalOpen) renderer.openUrl = originalOpen;
       },
     };
   });

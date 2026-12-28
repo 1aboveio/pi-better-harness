@@ -1076,3 +1076,33 @@ test("the renderer and its diagnostics see a reference while the terminal writer
   assert.equal(terminal.write, original);
   assert.equal(active.openUrl, originalOpen);
 });
+
+test("disposing result links preserves a later opener and deactivates the retained wrapper", async t => {
+  const server = new ResultServer();
+  t.after(() => server.close());
+  const { reference } = await server.publish(body, () => true);
+  const opened: string[] = [];
+  const renderer = { terminal: { write() {} }, children: [], openUrl: (url: string) => { opened.push(url); } };
+  // Pi's stable TUI proxy creates a forwarding function for every read of a renderer method.
+  const tui = new Proxy(renderer, {
+    get(target, name) {
+      const value = Reflect.get(target, name);
+      return typeof value === "function" ? (...args: unknown[]) => Reflect.apply(value, target, args) : value;
+    },
+  });
+  let widget: { dispose(): void } | undefined;
+  const ui = { setWidget(_key: string, create?: (context: typeof tui) => typeof widget) {
+    widget?.dispose();
+    widget = create?.(tui);
+  } } as Parameters<typeof installResultLinks>[0];
+  const stop = installResultLinks(ui, (url, id) => server.terminalTarget(url, id));
+  const retained = renderer.openUrl;
+  renderer.openUrl(reference);
+  assert.equal(opened.at(-1) !== reference, true, "active wrapper must resolve the issued reference");
+  const later = (url: string) => { opened.push(url); };
+  renderer.openUrl = later;
+  stop();
+  assert.equal(renderer.openUrl, later);
+  retained.call(renderer, reference);
+  assert.equal(opened.at(-1) === reference, true, "retained wrapper must not resolve after disposal");
+});

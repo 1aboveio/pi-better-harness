@@ -789,7 +789,7 @@ jobs:
           node --import tsx packages/pi-better-ui/test/jsx-runtime.browser.mjs
           PYTHONDONTWRITEBYTECODE=1 python3 packages/pi-better-ui/test/installed.py --pi "$PWD/node_modules/.bin/pi" \
             --browser-executable "$UI_CHROME" --evidence "$RUNNER_TEMP/installed-jsx" \
-            page-jsx page-jsx-invalid page-jsx-at-limit page-jsx-ascii-limit page-jsx-limit page-jsx-dynamic page-jsx-dom page-jsx-stall
+            page-jsx page-jsx-invalid page-jsx-at-limit page-jsx-ascii-limit page-jsx-limit page-jsx-dynamic page-jsx-dom page-jsx-stall page-link-click
 
       - name: Upload isolated JSX browser evidence
         if: ${{ always() && matrix.lane == 'browser' }}
