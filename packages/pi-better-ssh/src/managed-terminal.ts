@@ -129,7 +129,7 @@ export async function startManagedTerminal(host: string, cwd: string, lost: () =
   try {
     await writeFile(configPath, config, { mode: 0o600 });
     await writeFile(askpassPath, askpass, { mode: 0o700 });
-    server = await startLoginServer(base, ["-s", "ssh", "-x", "90", "-y", "24",
+    server = await startLoginServer(base, "ssh", ["-x", "90", "-y", "24",
       "-e", `SSH_ASKPASS=${askpassPath}`, "-e", "SSH_ASKPASS_REQUIRE=force",
       "-e", "HISTFILE=/dev/null", "/bin/bash", "--noprofile", "--norc", "-pic", monitorLogin, "pi-ssh", control, ...ssh],
       cwd, disconnected, { control, host }, lifetimeSeconds);

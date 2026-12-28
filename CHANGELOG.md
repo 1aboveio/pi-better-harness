@@ -32,6 +32,8 @@ All notable changes to this project are documented in this file. The format is b
 ## [pi-better-ssh@0.9.0] - 2026-12-28
 
 - Reuse interactive SSH logins across tasks. The 30-second login timer pauses while OpenSSH waits for you to answer a prompt.
+- Repeating `ssh_session open` with the same target and settings reuses the connection in the current session and workspace. Set `new_connection: true` for a separate login.
+- When a login exits immediately, Pi reports the disconnect without waiting for the login timer to expire.
 - Managed logins close when Pi exits or after 24 hours, including time spent signing in. Cleanup checks that a stalled OpenSSH master belongs to the login before forcing it to exit.
 
 ## [pi-better-harness@0.86.0] - 2026-12-27

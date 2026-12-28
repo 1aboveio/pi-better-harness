@@ -32,7 +32,7 @@ const ownerCode = `
   const [root, control, mode] = process.argv.slice(1);
   const host = 'embedded-fixture';
   const guard = await startLoginServer(['-S', root + '/socket', '-f', '/dev/null'],
-    ['-s', 'login', '/bin/sh', '-c',
+    'login', ['/bin/sh', '-c',
       'ssh -f -N -M -S "$1" -o ControlPersist=no -o BatchMode=yes -o ConnectTimeout=5 -- "$2" 2>"$3" || exit 1; exec /bin/sh',
       'fixture', control, host, root + '/login.log'], root, () => {}, {control, host}, mode === 'expiry' ? ${lifetime} : undefined);
   process.on('message', async message => {

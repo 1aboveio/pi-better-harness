@@ -27,13 +27,13 @@ fi
 exec tmux "$1" "$2" kill-server </dev/null >/dev/null
 `;
 
-export async function startLoginServer(base: string[], session: string[], cwd: string, lost: () => void,
+export async function startLoginServer(base: string[], name: string, args: string[], cwd: string, lost: () => void,
   master?: { control: string; host: string }, lifetimeSeconds = LOGIN_LIFETIME_SECONDS) {
   const env = { ...process.env, TMUX: "" };
   // Pin the cleanup code for this login, even if Pi is upgraded while it runs.
   const helper = master ? await readFile(new URL("./master-guard.mjs", import.meta.url), "utf8") : "";
   const guard = spawn("/bin/bash", ["-pc", guardLogin, "pi-ssh-owner", String(lifetimeSeconds),
-    master?.control ?? "", master?.host ?? "", process.execPath, helper, ...base, "new-session", "-d", ...session],
+    master?.control ?? "", master?.host ?? "", process.execPath, helper, ...base, "new-session", "-d", "-s", name, ...args],
     { cwd, env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
   const exited = new Promise<void>(resolve => guard.once("close", () => resolve()));
   const release = () => guard.stdin.end();
@@ -55,8 +55,11 @@ export async function startLoginServer(base: string[], session: string[], cwd: s
     });
   });
 
-  // Observe remote logout without attaching to the pane or reading its output.
-  const observer = spawn("tmux", [...base, "wait-for", "pi-ssh-closed"], { cwd, env, stdio: "ignore" });
+  // A wait-for client can outlive the last session on a fast login failure.
+  // Follow the exact session without forwarding pane output or resizing it.
+  const observer = spawn("tmux", [...base, "-C", "attach-session", "-f", "no-output,ignore-size", "-t", `=${name}`],
+    { cwd, env, stdio: ["pipe", "ignore", "ignore"] });
+  observer.stdin.on("error", release);
   observer.once("error", release);
   observer.once("close", release);
   void exited.then(lost);
