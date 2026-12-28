@@ -24,6 +24,33 @@ function isRunning(pid: number) {
   }
 }
 
+it.skipIf(!hasTmux).each(["ssh", "login"])("reports a closed %s session even while its tmux server stays alive", async name => {
+  const root = mkdtempSync("/tmp/pi-ssh-lost-");
+  const config = join(root, "tmux.conf");
+  const base = ["-S", join(root, "socket"), "-f", config];
+  // A fast login failure can leave the server alive with no session. Do not
+  // query tmux after the failure: another client can wake a stuck waiter.
+  writeFileSync(config, "set-option -s exit-empty off\n");
+  let lost = false;
+  try {
+    const guard = await startLoginServer(base, name, ["/bin/sh", "-c", "tmux wait-for finish; exit 1"], root, () => { lost = true; });
+    try {
+      await expect.poll(() => execFileSync(systemTmux,
+        [...base, "list-clients", "-t", `=${name}`, "-F", "#{client_control_mode}"],
+        { encoding: "utf8", timeout: 2000 }).trim(), { timeout: 3000 }).toBe("1");
+      expect(lost).toBe(false);
+      execFileSync(systemTmux, [...base, "wait-for", "-S", "finish"], { timeout: 2000 });
+      await expect.poll(() => lost, { timeout: 3000 }).toBe(true);
+    } finally {
+      guard.release();
+      await guard.exited;
+    }
+  } finally {
+    spawnSync(systemTmux, [...base, "kill-server"], { stdio: "ignore", timeout: 3000 });
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 8000);
+
 it.skipIf(!hasTmux)("expires even when the master accepts the exit request but never replies", async () => {
   const root = mkdtempSync("/tmp/pi-ssh-stall-");
   const control = join(root, "control");
@@ -37,7 +64,7 @@ it.skipIf(!hasTmux)("expires even when the master accepts the exit request but n
   try {
     server.listen(control);
     await once(server, "listening");
-    const guard = await startLoginServer(base, ["-s", "login", "/bin/sh"], root, () => {},
+    const guard = await startLoginServer(base, "login", ["/bin/sh"], root, () => {},
       { control, host: "fixture.invalid" }, 1);
     expect(spawnSync("tmux", [...base, "has-session"]).status).toBe(0);
     await guard.exited;
