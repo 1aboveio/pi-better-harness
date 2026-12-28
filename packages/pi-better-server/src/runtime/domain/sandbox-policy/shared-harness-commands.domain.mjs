@@ -25,6 +25,8 @@ const features = [
     { name: "subagents", tab: "Agents", label: "Historical subagent waits", operations: { "History": [["Inspect historical waits", "history"]] } },
     { name: "agents", tab: "Agents", label: "Agent catalog", link: "agents" },
     { name: "agents", tab: "Agents", label: "Initialize agent models", operations: { Catalog: [["Initialize agent models", "init"]] } },
+    { name: "agents", tab: "Autopilot", label: "User Proxy model", operations: { Catalog: [["User Proxy", "show role.user-proxy"]] } },
+    { name: "agents", tab: "Autopilot", label: "Suggestion Reviewer model", operations: { Catalog: [["Suggestion Reviewer", "show role.suggestion-reviewer"]] } },
     { name: "sandbox", tab: "Sandbox", label: "Sandbox settings", link: "sandbox" },
     { name: "sandbox", tab: "Sandbox", label: "Sandbox activation", operations: { "Session": [
                 ["Show status", "status"], ["Enable for session", "on"], ["Disable for session", "off"],

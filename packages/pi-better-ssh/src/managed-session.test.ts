@@ -24,6 +24,33 @@ function isRunning(pid: number) {
   }
 }
 
+it.skipIf(!hasTmux).each(["ssh", "login"])("reports a closed %s session even while its tmux server stays alive", async name => {
+  const root = mkdtempSync("/tmp/pi-ssh-lost-");
+  const config = join(root, "tmux.conf");
+  const base = ["-S", join(root, "socket"), "-f", config];
+  // A fast login failure can leave the server alive with no session. Do not
+  // query tmux after the failure: another client can wake a stuck waiter.
+  writeFileSync(config, "set-option -s exit-empty off\n");
+  let lost = false;
+  try {
+    const guard = await startLoginServer(base, name, ["/bin/sh", "-c", "tmux wait-for finish; exit 1"], root, () => { lost = true; });
+    try {
+      await expect.poll(() => execFileSync(systemTmux,
+        [...base, "list-clients", "-t", `=${name}`, "-F", "#{client_control_mode}"],
+        { encoding: "utf8", timeout: 2000 }).trim(), { timeout: 3000 }).toBe("1");
+      expect(lost).toBe(false);
+      execFileSync(systemTmux, [...base, "wait-for", "-S", "finish"], { timeout: 2000 });
+      await expect.poll(() => lost, { timeout: 3000 }).toBe(true);
+    } finally {
+      guard.release();
+      await guard.exited;
+    }
+  } finally {
+    spawnSync(systemTmux, [...base, "kill-server"], { stdio: "ignore", timeout: 3000 });
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 8000);
+
 it.skipIf(!hasTmux)("expires even when the master accepts the exit request but never replies", async () => {
   const root = mkdtempSync("/tmp/pi-ssh-stall-");
   const control = join(root, "control");
@@ -37,7 +64,7 @@ it.skipIf(!hasTmux)("expires even when the master accepts the exit request but n
   try {
     server.listen(control);
     await once(server, "listening");
-    const guard = await startLoginServer(base, ["-s", "login", "/bin/sh"], root, () => {},
+    const guard = await startLoginServer(base, "login", ["/bin/sh"], root, () => {},
       { control, host: "fixture.invalid" }, 1);
     expect(spawnSync("tmux", [...base, "has-session"]).status).toBe(0);
     await guard.exited;
@@ -625,6 +652,7 @@ export default function(pi) {
     finishLogin();
     detach("F12");
     const changedId = JSON.parse(await expectResult(/SSH connected to build\.example/)).details.session_id;
+    expect(changedId).not.toBe(id);
     await confirmIdentity(changedId);
     const changedAccount = join(root, "change-account");
     writeFileSync(changedAccount, "");
@@ -767,8 +795,26 @@ export default function(pi) {
     expect(existsSync(attachments)).toBe(false);
     line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
     const fastId = JSON.parse(await expectResult(/SSH connected to ops@prod:blue/)).details.session_id;
+    const repeated = [];
+    for (let i = 0; i < 2; i++) {
+      line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
+      repeated.push(JSON.parse(await expectResult(/"session_id"|"error":/)).details?.session_id);
+    }
+    line('/fixture-ssh {"action":"rows"}');
+    const listed: { id: string; name: string; status: string }[] = JSON.parse(await expectResult(/ops@prod:blue/));
+    const activeRows = listed.filter(row => row.name === "SSH ops@prod:blue" && row.status === "connected");
+    expect(activeRows.map(row => row.id)).toEqual([fastId]);
+    expect(repeated).toEqual([fastId, fastId]);
     expect(existsSync(attachments)).toBe(false);
     expect(readFileSync(join(root, "key-logins"), "utf8")).toBe("login\n");
+    line('/fixture-ssh {"action":"open","host":"ops@prod:blue","new_connection":true}');
+    const independentId = JSON.parse(await expectResult(/SSH connected to ops@prod:blue/)).details.session_id;
+    expect(independentId).not.toBe(fastId);
+    line('/fixture-ssh {"action":"open","host":"ops@prod:blue"}');
+    await expectResult(/Multiple SSH connections match/);
+    expect(sshSockets()).toHaveLength(2);
+    line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: independentId })}`);
+    await expectResult(/SSH connection closed/);
     line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: fastId, foreign: "session" })}`);
     await expectResult(/belongs to this Pi session/);
     expect(sshSockets()).toHaveLength(1);
@@ -808,6 +854,9 @@ export default function(pi) {
     } });
     expect(readFileSync(mfaCommands, "utf8")).toBe("first\n");
 
+    line(`/fixture-ssh ${JSON.stringify({ action: "open", host: mfaHost })}`);
+    const reused = JSON.parse(await expectResult(/"session_id"|"error":/));
+    expect(reused.details.session_id).toBe(first.details.session_id);
     line(`/fixture-ssh ${JSON.stringify({ action: "disconnect", session_id: first.details.session_id, user_requested: false })}`);
     await expectResult(/connection remains open/);
     runByHost("second");

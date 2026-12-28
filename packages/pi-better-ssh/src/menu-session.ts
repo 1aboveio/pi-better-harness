@@ -69,7 +69,7 @@ export function registerMenuSession(pi: ExtensionAPI) {
         sessions.set(id, s);
         const socket = s.socket;
         try {
-          await startLoginServer(["-L", socket, "-f", "/dev/null"], ["-s", "login", "ssh", "-tt", "-o", "ControlMaster=no", "--", host],
+          await startLoginServer(["-L", socket, "-f", "/dev/null"], "login", ["ssh", "-tt", "-o", "ControlMaster=no", "--", host],
             ctx.cwd, () => sessions.delete(id));
           const status = await ctx.ui.custom<number | null>((tui, _theme, _keys, done) => {
             tui.stop();

@@ -214,12 +214,12 @@ export function createSshMuxController(options) {
                 "-o", `ControlPath=${controlPath}`,
             ], true);
         },
-        ensure: async () => {
+        ensure: async (openMaster = spec => options.runner.runOnce(spec)) => {
             const existing = await status();
             if (existing.state === "up")
                 return { ...existing, state: "up", reused: true };
             rmSync(controlPath, { force: true });
-            const opened = await options.runner.runOnce(muxCommandSpec(options.commandSpec, target, [
+            const opened = await openMaster(muxCommandSpec(options.commandSpec, target, [
                 "-o", "ControlMaster=yes",
                 "-o", `ControlPersist=${DEFAULT_SSH_CONTROL_PERSIST_SECONDS}`,
                 "-o", `ControlPath=${controlPath}`,

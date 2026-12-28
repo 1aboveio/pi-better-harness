@@ -32,6 +32,7 @@ const MENU_LIMIT = "Shared menus are unsupported. Use a target SSH alias with Pr
 const Parameters = Type.Object({
   action: Type.Union([Type.Literal("open"), Type.Literal("identity"), Type.Literal("disk"), Type.Literal("terminal"), Type.Literal("disconnect")]),
   host: Type.Optional(Type.String({ description: "Requested target alias or user@host. Required for open only." })),
+  new_connection: Type.Optional(Type.Boolean({ description: "For open only. Set true only when the user explicitly wants a separate login to the same target." })),
   user_requested: userRequestedClose,
   session_id: Type.Optional(Type.String({ description: "ID returned by ssh_session open. Required for actions on an existing connection." })),
 }, { additionalProperties: false });
@@ -390,6 +391,12 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
     };
     pi.events?.emit(REGISTER_PROVIDER, { ctx, provider, registered: (dispose: () => void) => { unregister = dispose; } });
 
+    function matchingConnection(key: string) {
+      const matches = [...connections.values()].filter(row => row.connectionKey === key && row.state !== "closed");
+      if (matches.length > 1) throw new Error("Multiple SSH connections match this target. Choose a session_id.");
+      return matches[0];
+    }
+
     return {
       resolveBackgroundChannel(id: string): ManagedSshBackgroundChannel | undefined {
         const connection = connections.get(id);
@@ -432,21 +439,25 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         });
       },
       matchingId(ssh: ResolvedSshIdentity) {
-        const key = connectionKey(ssh.target, ssh);
-        const matches = [...connections.values()].filter(row => row.connectionKey === key && row.state !== "closed");
-        if (matches.length > 1) throw new Error("Multiple SSH connections match this target. Choose a session_id.");
-        return matches[0]?.id;
+        return matchingConnection(connectionKey(ssh.target, ssh))?.id;
       },
-      async open(context: ExtensionContext, host: string, signal?: AbortSignal, promptedSsh?: ResolvedSshIdentity) {
+      async open(context: ExtensionContext, host: string, signal?: AbortSignal, options: { promptedSsh?: ResolvedSshIdentity; newConnection?: boolean } = {}) {
         if (!validTarget(host)) {
           throw new Error("Use an SSH Host alias or user@host for the target.");
         }
-        if ([...connections.values()].filter(row => row.state !== "closed").length >= MAX_CONNECTIONS) throw new Error("Disconnect an SSH connection before opening another.");
         signal?.throwIfAborted();
         if (disposed) throw new Error("SSH login cancelled.");
         checkPermission();
+        const { promptedSsh, newConnection } = options;
+        const key = connectionKey(host, promptedSsh);
+        const existing = newConnection ? undefined : matchingConnection(key);
+        if (existing) {
+          requireConnected(existing);
+          return { connection: existing, reused: true };
+        }
+        if ([...connections.values()].filter(row => row.state !== "closed").length >= MAX_CONNECTIONS) throw new Error("Disconnect an SSH connection before opening another.");
         const connection: Connection = {
-          id: randomUUID(), connectionKey: connectionKey(host, promptedSsh), started: Date.now(), host, state: "waiting for login", busy: true, handingOff: false,
+          id: randomUUID(), connectionKey: key, started: Date.now(), host, state: "waiting for login", busy: true, handingOff: false,
           // remote_bash only opens a managed login after detecting an input prompt.
           interactiveLogin: promptedSsh !== undefined,
           backgroundChannels: 0, backgroundTasks: new Set(), backgroundLifetime: new AbortController(),
@@ -471,7 +482,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
             signal?.throwIfAborted();
             if (disposed || connection.state !== "waiting for login") throw new Error("SSH login cancelled.");
             setState(connection, "connected");
-            return connection;
+            return { connection, reused: false };
           });
         } finally { connection.busy = false; }
       },
@@ -571,7 +582,7 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
   pi.registerTool({
     name: "ssh_session",
     label: "Managed SSH",
-    description: "Open a persistent SSH connection to a target alias or user@host. Connections expire after 24 hours even during active use. OpenSSH handles ProxyJump and private authentication. Opening runs no diagnostics. Request identity or disk only when needed. The user can view the terminal read-only in Work Navigator. The terminal action requests interactive access. Shared menus are unsupported. Requires local tmux.",
+    description: "Open or reuse a persistent SSH connection to a target alias or user@host in this workspace and Pi session. Connections expire after 24 hours even during active use. OpenSSH handles ProxyJump and private authentication. Opening runs no diagnostics. Request identity or disk only when needed. The user can view the terminal read-only in Work Navigator. The terminal action requests interactive access. Shared menus are unsupported. Requires local tmux.",
     promptSnippet: "Keep an SSH connection open for ongoing work or interactive login",
     promptGuidelines: [
       "Prefer ssh_session for ongoing work on one host, even without a password. Use it for interactive authentication (password or MFA) or when asked to keep a connection open. Never request credentials in chat.",
@@ -589,10 +600,13 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
         const reply = (text: string, session_id: string) => ({ content: [{ type: "text" as const, text }], details: { session_id } });
         if (params.action === "open") {
           if (!params.host || params.session_id !== undefined) throw new Error("Opening SSH requires a host and no session ID.");
-          const connection = await ownerFor(ctx).open(ctx, params.host, signal);
+          const { connection, reused } = await ownerFor(ctx).open(ctx, params.host, signal, { newConnection: params.new_connection === true });
           const connected = `SSH connected to ${connection.host}. Session ID ${connection.id}.\nFor requested commands, use remote_bash with {"session_id":"${connection.id}","command":"..."}.`;
-          return reply(`${connected}\n${connection.interactiveLogin ? keepInteractiveLogin : "SSH login completed without input."}`, connection.id);
+          const note = reused ? "Reused an existing SSH login. Leave it open unless the user asks to disconnect."
+            : connection.interactiveLogin ? keepInteractiveLogin : "SSH login completed without input.";
+          return reply(`${connected}\n${note}`, connection.id);
         }
+        if (params.new_connection !== undefined) throw new Error("new_connection is only valid for ssh_session open.");
         const owner = owners.get(scope);
         const id = params.session_id;
         if (!id || params.host !== undefined) throw new Error("Use only the session ID to act on an existing SSH connection.");
@@ -622,8 +636,8 @@ export function registerManagedSsh(pi: ExtensionAPI, localTty = () => Boolean(pr
       open: () => interact(async () => {
         requireTerminal(ctx, signal);
         if (scope !== scopeOf(ctx)) throw new Error("SSH login cancelled.");
-        const owner = ownerFor(ctx);
-        return owner.matchingId(ssh) ?? (await owner.open(ctx, ssh.target, signal, ssh)).id;
+        const { connection } = await ownerFor(ctx).open(ctx, ssh.target, signal, { promptedSsh: ssh });
+        return connection.id;
       }),
     };
   }
