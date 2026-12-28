@@ -14,7 +14,7 @@ export function createServerArtifact(options: { platform: RuntimePlatform; packa
   return { build: header!.build, bytes, sha256: digest(bytes) };
 }
 
-export function createServerArchiveParts(platforms: readonly RuntimePlatform[], root = ownPackageDir, nodeVersions: readonly string[] = [PINNED_NODE_VERSION], nodeIntegrity?: ServerBuild["nodeIntegrity"]) {
+export function createServerArchiveParts(platforms: readonly RuntimePlatform[], root = ownPackageDir, nodeVersions: readonly string[] = [PINNED_NODE_VERSION], nodeIntegrity?: ServerBuild["nodeIntegrity"], generatedRuntime?: string) {
   for (const path of ["package.json", "scripts", "scripts/private-runtime", "scripts/private-runtime/package-lock.json"]) {
     if (lstatSync(join(root, path)).isSymbolicLink()) throw new Error(`Artifact: symlink is forbidden: ${path}`);
   }
@@ -22,16 +22,23 @@ export function createServerArchiveParts(platforms: readonly RuntimePlatform[], 
   const lock = JSON.parse(readFileSync(join(root, "scripts/private-runtime/package-lock.json"), "utf8"));
   const files: ArtifactPayload["files"] = [];
   function add(path: string) {
-    const stat = lstatSync(join(root, path));
-    if (stat.isSymbolicLink()) throw new Error(`Artifact: symlink is forbidden: ${path}`);
+    // Merge staged runtime output without first overwriting the live Server.
+    const live = join(root, path);
+    const staged = generatedRuntime && (path === "src/runtime" || path.startsWith("src/runtime/"))
+      ? join(generatedRuntime, path.slice("src/runtime".length)) : undefined;
+    const original = lstatSync(live, { throwIfNoEntry: false });
+    const overlay = staged && lstatSync(staged, { throwIfNoEntry: false });
+    const stat = overlay || original;
+    if (!stat || original?.isSymbolicLink() || stat.isSymbolicLink()) throw new Error(`Artifact: symlink is forbidden: ${path}`);
     if (stat.isDirectory()) {
-      for (const name of readdirSync(join(root, path)).sort()) {
+      const names = new Set([...(original ? readdirSync(live) : []), ...(overlay ? readdirSync(staged!) : [])]);
+      for (const name of [...names].sort()) {
         if (["node_modules", ".git", "test-support"].includes(name) || name.startsWith(".env") || ["auth.json", "settings.json"].includes(name)) continue;
         add(`${path}/${name}`);
       }
     } else if (stat.isFile()) {
       if (stat.size > 12 * 1024 * 1024) throw new Error(`Artifact: oversized source file: ${path}`);
-      files.push({ path, data: readFileSync(join(root, path)).toString("base64") });
+      files.push({ path, data: readFileSync(overlay ? staged! : live).toString("base64") });
       if (files.length > 10000) throw new Error("Artifact: file count limit");
     }
     else throw new Error(`Artifact: non-regular source: ${path}`);

@@ -100,6 +100,9 @@ test("installed generation checks follow the generation entry and archive inputs
   for (const path of [
     "packages/pi-better-harness/extensions/runtime-generation/generation.ts",
     "packages/pi-better-server/test/support/run-installed-generation-update.mjs",
+    "scripts/runtime-publication.mjs",
+    "scripts/runtime-generation.mjs",
+    "scripts/runtime-sync-lock.mjs",
     "scripts/sync-runtime-client.mjs",
   ]) assert.equal(selectAreas([path]).server, true, path);
 });
@@ -173,6 +176,11 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "scripts/sync-operation-coordinator.mjs",
     "scripts/sync-runtime-client.mjs",
+    "scripts/sync-runtime-client.test.mjs",
+    "scripts/runtime-sync-lock.mjs",
+    "scripts/runtime-publication.mjs",
+    "scripts/runtime-generation.mjs",
+    "scripts/atomic-write.mjs",
     "scripts/sync-shared-sandbox-core.mjs",
     "scripts/sync-task-sandbox.mjs",
     "scripts/sync-shared-ssh-core.mjs",
@@ -230,6 +238,10 @@ test("resource measurements follow their runtime, fixtures and packaging inputs"
     "packages/pi-better-server/test/runtime-standalone.test.ts",
     "packages/pi-better-server/test/support/subagent-offline-model.ts",
     "packages/pi-better-server/scripts/measure-full-runtime/probe.mjs",
+    "scripts/runtime-sync-lock.mjs",
+    "scripts/runtime-publication.mjs",
+    "scripts/runtime-generation.mjs",
+    "scripts/sync-runtime-client.test.mjs",
     "scripts/sync-runtime-client.mjs",
   ]) assert.equal(selectAreas([path]).resources, true, path);
   for (const path of [

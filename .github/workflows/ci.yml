@@ -141,6 +141,10 @@ jobs:
         env:
           PI_FULL_RUNTIME_REPORT: ${{ runner.temp }}/full-runtime-resources.json
         run: node --import tsx packages/pi-better-server/scripts/measure-full-runtime.mjs
+      - &macos-runtime-publication
+        name: Runtime client publication and crash recovery on macOS
+        if: ${{ runner.os == 'macOS' && env.RESOURCE_GROUP == 'standalone' && needs.changes.outputs.resources == 'true' && !cancelled() && steps.install.outcome == 'success' }}
+        run: node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/sync-runtime-client.test.mjs
       - &resource-standalone
         name: Qualify packed standalone domains and cached offline restart
         if: ${{ needs.changes.outputs.resources == 'true' && env.RESOURCE_GROUP == 'standalone' && !cancelled() && steps.install.outcome == 'success' }}
@@ -306,6 +310,9 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npx vitest run src/process-windows.test.ts src/process-windows.integration.test.ts src/runtime-windows.test.ts src/windows-paths.test.ts
         working-directory: packages/pi-better-background-tasks
+
+      - name: Runtime client publication under Windows file locks
+        run: node --import tsx --import ./scripts/isolate-registry.mjs --test scripts/sync-runtime-client.test.mjs
 
       - name: Managed runtime NTFS directory and state ACLs
         run: |
@@ -1232,6 +1239,7 @@ jobs:
       - *resource-node
       - *resource-install
       - *resource-private-node
+      - *macos-runtime-publication
       - *resource-standalone
       - *resource-doctor
       - *resource-upload
