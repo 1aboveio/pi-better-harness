@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -41,6 +41,15 @@ test("managed Supervisor worker freezes the role loadout and enforces each evide
     const api = await startContinuationModel(root);
     t.after(async () => { await api.close(); rmSync(root, { force: true, recursive: true }); });
     writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(api.baseUrl)));
+    const forbiddenDefault = join(root, "forbidden-default-ext.mjs");
+    const forbiddenMarker = join(root, "forbidden-default-loaded");
+    writeFileSync(
+        forbiddenDefault,
+        `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(forbiddenMarker)}, "loaded");\nexport default function () { writeFileSync(${JSON.stringify(forbiddenMarker)}, "loaded"); }\n`,
+    );
+    writeFileSync(join(agent, "settings.json"), JSON.stringify({
+        piBetterHarness: { subagents: { defaultExtensions: [forbiddenDefault] } },
+    }));
     const template = join(catalogDirectory, "roles", "supervisor.md");
     const role = (restriction?: string) => writeFileSync(template, ["---", "schema: pi-agent/v1", "kind: role", "id: role.supervisor",
         "name: Scoped fixture", "defaults:", "  model: test/model", ...(restriction ? [restriction] : []), "---", ""].join("\n"));
@@ -85,6 +94,8 @@ test("managed Supervisor worker freezes the role loadout and enforces each evide
         assert.equal(meta.taskRuntime, sandbox);
         assert.equal(meta.assignment, undefined);
         assert.equal(meta.callback, false);
+        assert.equal(existsSync(forbiddenMarker), false, "supervisorScope must not load defaultExtensions");
+        assert.equal((meta.recipe.extensionArgs ?? []).includes(forbiddenDefault), false, "supervisorScope must exclude defaultExtensions from extensionArgs");
         const loadout = JSON.parse(readFileSync(join(root, `tool-loadout-${key}.json`), "utf8"));
         const model = JSON.parse(readFileSync(join(root, `request-${key}.json`), "utf8"));
         assert.equal(model.model, "model");

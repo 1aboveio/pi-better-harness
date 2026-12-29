@@ -3020,7 +3020,12 @@ function installSubagents(pi, managed, generationFd) {
             const dependencyOptions = {
                 model, virtual: capturedModels ? capturedModels.isVirtual(model) : (() => {
                     const slash = model?.indexOf("/") ?? -1;
-                    return slash > 0 && ctx.modelRegistry?.find?.(model.slice(0, slash), model.slice(slash + 1))?.api === "pi-virtual";
+                    if (slash <= 0)
+                        return false;
+                    const provider = model.slice(0, slash), id = model.slice(slash + 1);
+                    const resolved = ctx.modelRegistry?.find?.(provider, id)
+                        ?? (ctx.model?.provider === provider && ctx.model?.id === id ? ctx.model : undefined);
+                    return resolved?.api === "pi-virtual";
                 })(), config: extensionConfig, resolvePath: workerResolvePath,
                 configPaths: [configPath(), workerPath(join(selfDir(), "config.json"))],
             };

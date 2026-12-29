@@ -10,13 +10,18 @@
  * // @level unit
  */
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { resolveChildClosure } from "../child-dependencies.mjs";
 import { resolveExtensions } from "../extensions.mjs";
 import { ManagedSubagentHost } from "../managed-launch-host.ts";
 
-function makeRecord(model) {
+function makeRecord(model, modelApi) {
     return {
         model,
+        ...(modelApi !== undefined ? { modelApi } : {}),
         settings: [],
         projectTrusted: false,
         owner: {
@@ -28,7 +33,7 @@ function makeRecord(model) {
     };
 }
 
-function callExecutionContext(model, find = () => undefined) {
+function callExecutionContext(model, find = () => undefined, modelApi) {
     const calls = [];
     const host = {
         session: {
@@ -44,7 +49,7 @@ function callExecutionContext(model, find = () => undefined) {
             },
         },
     };
-    const ctx = ManagedSubagentHost.prototype.executionContext.call(host, makeRecord(model));
+    const ctx = ManagedSubagentHost.prototype.executionContext.call(host, makeRecord(model, modelApi));
     return { ctx, calls };
 }
 
@@ -82,5 +87,38 @@ describe("ManagedSubagentHost.executionContext", () => {
             assert.equal(ctx.model, undefined, `expected undefined for ${JSON.stringify(value)}`);
             assert.deepEqual(calls, [], `expected no registry lookup for ${JSON.stringify(value)}`);
         }
+    });
+
+    it("omits api on the fallback model when modelApi is absent, empty, or whitespace", () => {
+        for (const modelApi of [undefined, "", "   ", null]) {
+            const { ctx } = callExecutionContext("ollama-cloud/deepseek-v4.1-flash", undefined, modelApi);
+            assert.deepEqual(ctx.model, { provider: "ollama-cloud", id: "deepseek-v4.1-flash" });
+            assert.equal(Object.hasOwn(ctx.model, "api"), false);
+        }
+    });
+
+    it("preserves api: pi-virtual so resolveChildClosure enforces the virtual-model safeguard", async (t) => {
+        const fakePkg = mkdtempSync(join(tmpdir(), "virtual-router-pkg-"));
+        t.after(() => rmSync(fakePkg, { recursive: true, force: true }));
+        writeFileSync(join(fakePkg, "package.json"), JSON.stringify({ name: "pi-better-model-router", version: "0.0.0" }));
+
+        const { ctx, calls } = callExecutionContext("router/auto", undefined, "pi-virtual");
+        assert.deepEqual(calls, [["router", "auto"]]);
+        assert.deepEqual(ctx.model, { provider: "router", id: "auto", api: "pi-virtual" });
+
+        const model = `${ctx.model.provider}/${ctx.model.id}`;
+        const resolution = resolveExtensions({ tools: "read", model, config: {} });
+        assert.deepEqual(resolution.specs, ["npm:pi-better-model-router"]);
+
+        await assert.rejects(
+            resolveChildClosure({
+                resolution,
+                model,
+                virtual: ctx.model.api === "pi-virtual",
+                config: {},
+                resolvePath: (spec) => (spec === "npm:pi-better-model-router" ? fakePkg : undefined),
+            }),
+            /Virtual model router\/auto has no mapped supplier with a childRequirements contract/,
+        );
     });
 });
