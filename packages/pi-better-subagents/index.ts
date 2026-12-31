@@ -67,7 +67,7 @@ import { completeOwnedExit } from "./owned-exit.ts";
 import { selectSessionByName } from "./session-selection.ts";
 import { isWithinWorkspace } from "./workspace-scope.ts";
 import { BUILTIN_TOOLS } from "./extensions.ts";
-import { ORDINARY_TOOL_PROVIDERS, activeChildProviders, ordinaryChildConfig, addEditablePatch, loadConfig, writeDelegationMode, writeSubagentSettings, isConcurrencyCap, normalizeConcurrencyCap, normalizeTools, resolveExtensionPath, configPath, selfDir, SAFE_DEFAULT_TOOLS, SAFE_CLEAN_TOOLS } from "./config.ts";
+import { ORDINARY_TOOL_PROVIDERS, activeChildProviders, ordinaryChildConfig, addEditablePatch, loadConfig, writeDelegationMode, writeSubagentSettings, isConcurrencyCap, normalizeConcurrencyCap, normalizeLaunchMode, normalizeTools, resolveExtensionPath, configPath, selfDir, SAFE_DEFAULT_TOOLS, SAFE_CLEAN_TOOLS, type LaunchMode } from "./config.ts";
 import { settingsHeight, type PaneOptions } from "./shared-harness-menu.ts";
 import { createSubagentSettingsPage, type SubagentSettingsHandlers } from "./settings-page.ts";
 import { deliverSubagentPrompt, effectiveSubagentSettings, formatSubagentSettings, subagentPromptSettings, subagentSettingsTool, SUBAGENT_SETTINGS_CONTEXT } from "./effective-settings.ts";
@@ -132,6 +132,7 @@ import {
     listMetasForParent,
     onMetaChanged,
     effectiveStatus,
+    isFinalResultStatus,
     ownedByThisParent as ownedByFrontend,
     navigatorVisibleRuns,
     isDismissed,
@@ -186,6 +187,8 @@ import {
     subagentStopTool,
 } from "./tools.ts";
 import { stopRun } from "./stop.ts";
+import { assembleOrphanedResult, assembleSubagentResult } from "./output-payload.ts";
+import { waitForSubagentResult, type SerialWaitResult } from "./serial-wait.ts";
 import {
     WIDGET_CLEAR,
     fmtElapsed,
@@ -2680,6 +2683,19 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         return { value: skillsOverride.mode === "none" ? [] : [...skillsOverride.paths] };
     };
     const activeConcurrencyCap = (): number => capOverride ?? normalizeConcurrencyCap(loadConfig().maxConcurrent);
+    const activeLaunchMode = (): LaunchMode => normalizeLaunchMode(loadConfig().launchMode);
+    const waitSerialRun = (id: string, signal?: AbortSignal | null): Promise<SerialWaitResult> =>
+        waitForSubagentResult(id, {
+            readMeta,
+            effectiveStatus,
+            isFinalResultStatus,
+            assembleResult: (runId, meta, observed) =>
+                assembleSubagentResult(runId, meta, { maxBytes: 8192 }, "", `serial:${runId}`, observed),
+            assembleOrphaned: (runId, meta) =>
+                assembleOrphanedResult(runId, meta, "", { maxBytes: 8192 }, `serial:${runId}`),
+            stopRun: (runId) => { stopRun(runId); },
+            signal,
+        });
     const timingSettingsFor = (cfg = loadConfig()): TimingSettings => ({ ...cfg, ...timingOverride });
     /** A per-run max_minutes wins; otherwise a session timeout choice beats the environment. */
     const launchTimingParams = (params: TimingParams = {}): TimingParams => ({
@@ -4330,6 +4346,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         promptGuidelines: [
             "When delegation is permitted by the active mode, use subagent_spawn for assigned work that can run independently. It returns at once with a run id; report the id and continue.",
             "After subagent_spawn, do NOT call subagent_output or subagent_result in a loop to wait for the result, and do NOT sleep. The run completes on its own and reports back on the next turn.",
+            "When piBetterHarness.subagents.launchMode is 'serial', subagent_spawn waits for the child run to finish and returns its final result inline (no follow-up callback).",
             "Call subagent_result after a completion or attention callback, or when the user explicitly asks for the result. Use subagent_output only when the user explicitly asks how a run is progressing; never use either tool to poll.",
             ...SUBAGENT_ORCHESTRATION_GUIDELINES,
             "The tools param is both the tool allowlist AND what determines which extensions load in the child (e.g. tools='read,bash,web_fetch' loads only the web-tools package). Ask for the tools the task needs and nothing more; clean:true gives a built-ins-only child. When the task already names its SKILL.md by path, pass skills with those absolute paths (or [] for none) so the child does not advertise the whole skills catalog. Without an agent or role, pick a model with the model param (e.g. 'xai/grok-4.5@high'); providerless model patterns are resolved by Pi, while provider/model is deterministic and loads mapped provider extensions.",
@@ -4370,7 +4387,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             ...timingSchemaFields(),
         }),
 
-        async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<{
+        async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<{
             content: { type: "text"; text: string }[];
             details: Record<string, unknown>;
         }> {
@@ -4385,6 +4402,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             const blankSelector = blankCatalogSelector(p);
             if (blankSelector) throw new Error(blankSelector);
 
+            const serial = activeLaunchMode() === "serial";
             const maxConcurrent = activeConcurrencyCap();
             // Shared with batch-spawn: reserve before any async work so an interleaved
             // batch cannot oversubscribe after this check and before writeMeta.
@@ -4406,7 +4424,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                         prompt: p.prompt,
                         model: p.model,
                         thinking: p.thinking,
-                        callback: p.callback,
+                        callback: serial ? false : p.callback,
                         isolation: p.isolation,
                         recover_in_clone: p.recover_in_clone,
                         deadline_minutes: p.deadline_minutes,
@@ -4420,6 +4438,28 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     );
                     gate.commit(1);
                     reserved = 0;
+                    if (serial) {
+                        const waited = await waitSerialRun(id, signal);
+                        return {
+                            content: [{ type: "text" as const, text:
+                                `Subagent completed (serial): ${plan.recipe.name ? `${plan.recipe.name} ` : ""}id=${id} from ${plan.prior.id}.\n` +
+                                `Conversation: session ${plan.conversation.sessionId} — pass session_id=${plan.conversation.sessionId} for the next follow-up.\n` +
+                                (modelNote ? `${modelNote[0]!.toUpperCase()}${modelNote.slice(1)}.\n` : "") +
+                                (sandboxDir ? `Sandboxed: project root ${sandboxDir}; current launch permissions apply.\n` : "") +
+                                `${waited.text}\nLog: ${logPathFor(id)}`,
+                            }],
+                            details: {
+                                status: waited.status,
+                                completed: true,
+                                launched: true,
+                                launchMode: "serial",
+                                priorId: plan.prior.id,
+                                runId: id,
+                                sessionId: plan.conversation.sessionId,
+                                rootRunId: plan.rootRunId,
+                            },
+                        };
+                    }
                     return {
                         content: [{ type: "text" as const, text:
                             `Subagent continued: ${plan.recipe.name ? `${plan.recipe.name} ` : ""}id=${id} (pid ${spawned.pid}) from ${plan.prior.id}${plan.prior.status === "killed" ? " (interrupted attempt)" : ""}.\n` +
@@ -4449,6 +4489,37 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     return catalogResult(catalog);
                 }
                 if (catalog.jobs.length > 1) {
+                    if (serial) {
+                        const completed: { name?: string; id: string; modelNote?: string; result: SerialWaitResult }[] = [];
+                        for (let i = 0; i < catalog.jobs.length; i++) {
+                            if (i > 0) {
+                                if (signal?.aborted) break;
+                                if (!gate.tryReserve(1, activeConcurrencyCap())) {
+                                    throw new Error(`Max concurrent subagents (${activeConcurrencyCap()}) reached before split job ${i + 1}.`);
+                                }
+                                reserved = 1;
+                            }
+                            const job = { ...catalog.jobs[i], callback: false };
+                            const { id, modelNote } = await spawnSubagentRun(ctx, job);
+                            gate.commit(1);
+                            reserved = 0;
+                            const result = await waitSerialRun(id, signal);
+                            completed.push({ name: job.name, id, modelNote, result });
+                            if (result.status === "cancelled") break;
+                        }
+                        return {
+                            content: [{ type: "text" as const, text: completed.map((item) =>
+                                `Subagent completed (serial): ${item.name ? `${item.name} ` : ""}id=${item.id} (session ${item.id}).${item.modelNote ? ` ${item.modelNote}.` : ""}\n${item.result.text}\nLog: ${logPathFor(item.id)}`,
+                            ).join("\n\n") }],
+                            details: {
+                                status: "completed" as const,
+                                completed: true,
+                                launched: true,
+                                launchMode: "serial",
+                                runIds: completed.map((item) => item.id),
+                            },
+                        };
+                    }
                     const extra = catalog.jobs.length - 1;
                     if (extra > 0 && !gate.tryReserve(extra, activeConcurrencyCap())) {
                         gate.release(1);
@@ -4469,9 +4540,30 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     };
                 }
                 Object.assign(p, catalog.jobs[0]);
+                if (serial) p.callback = false;
                 const { id, meta, spawned, runtime, warn, sandboxDir, modelNote } = await spawnSubagentRun(ctx, p);
                 gate.commit(1);
                 reserved = 0;
+                if (serial) {
+                    const waited = await waitSerialRun(id, signal);
+                    return {
+                        content: [{ type: "text" as const, text:
+                            `Subagent completed (serial): ${p.name ? `${p.name} ` : ""}id=${id}.\n` +
+                            `Session: ${meta.sessionId} — pass it as session_id to continue this conversation.\n` +
+                            (modelNote ? `${modelNote[0]!.toUpperCase()}${modelNote.slice(1)}.\n` : "") +
+                            (sandboxDir ? `Sandboxed: project root ${sandboxDir}; launch permissions apply.\n` : "") +
+                            `${waited.text}\nLog: ${logPathFor(id)}`,
+                        }],
+                        details: {
+                            status: waited.status,
+                            completed: true,
+                            launched: true,
+                            launchMode: "serial",
+                            runId: id,
+                            sessionId: meta.sessionId,
+                        },
+                    };
+                }
                 return {
                     content: [{ type: "text" as const, text:
                         `Subagent launched: ${p.name ? `${p.name} ` : ""}id=${id} (pid ${spawned.pid}).\n` +
@@ -4572,7 +4664,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             onCapacity: Type.Optional(Type.String({ description: 'Capacity behavior: "reject" (default) or "launch-available".' })),
         }),
 
-        async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        async execute(_toolCallId, params, signal, _onUpdate, ctx) {
             const p = params as {
                 batchName?: string;
                 shared?: Partial<SpawnParams>;
@@ -4581,6 +4673,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             };
 
             const cfg = loadConfig();
+            const serial = activeLaunchMode() === "serial";
             const launchAvailable = p.onCapacity === "launch-available";
             // Shared with single-spawn. Reservations count against maxConcurrent so a
             // concurrent single spawn cannot take a slot the batch already admitted.
@@ -4625,10 +4718,9 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 validateBatchPlan({ shared: undefined, jobs: p.jobs, onCapacity: p.onCapacity, config: cfg });
             }
 
-            // reject mode: whole-batch reservation is all-or-nothing. Holding the slots
-            // until each job commits (or the unused remainder is released) closes the
-            // interleaving oversubscribe class — a stale plan alone is not enough.
-            if (!launchAvailable) {
+            // reject mode: whole-batch reservation is all-or-nothing. In serial mode
+            // only one job runs at a time, so reserve one slot per job inside the loop.
+            if (!launchAvailable && !serial) {
                 const maxConcurrent = activeConcurrencyCap();
                 // planBatchLaunches still produces the public error text (incl. pending).
                 planBatchLaunches({
@@ -4652,13 +4744,13 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             const names = assignBatchJobNames(p.jobs);
             const batchId = nextBatchId();
             const launched: { job: number; name: string; id: string; sessionId: string; continuedFrom?: string; modelNote?: string }[] = [];
+            const serialResults: { job: number; name: string; id: string; text: string; status: string }[] = [];
             const failed: { job: number; name: string; reason: string }[] = [];
             const skipped: { job: number; name: string }[] = [];
             // How many reject-mode reserved slots are still held (not yet committed/released).
-            let reservedRemaining = launchAvailable ? 0 : p.jobs.length;
+            let reservedRemaining = (launchAvailable || serial) ? 0 : p.jobs.length;
 
-            // Walk every job in order. launch-available reserves one slot at a time and
-            // backfills when a job fails before a normal run is launched (slot released).
+            // Walk every job in order. launch-available (and serial) reserve one slot at a time.
             for (let i = 0; i < p.jobs.length; i++) {
                 const job = p.jobs[i];
                 let name = names[i];
@@ -4670,9 +4762,25 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 const launch: Partial<SpawnParams> & { prompt: string; name: string } = !isContinuation
                     ? { ...merged, name }
                     : { ...merged, name, model: job.model, thinking: job.thinking };
+                if (serial) launch.callback = false;
 
-                if (launchAvailable) {
+                if (serial && signal?.aborted) {
+                    for (let j = i; j < p.jobs.length; j++) {
+                        skipped.push({ job: j + 1, name: names[j] });
+                    }
+                    break;
+                }
+
+                if (launchAvailable || serial) {
                     if (!gate.tryReserve(1, activeConcurrencyCap())) {
+                        if (!launchAvailable) {
+                            throw new Error(formatCapacityRejectMessage({
+                                jobCount: 1,
+                                runningCount: countRunning(),
+                                pendingCount: gate.pending,
+                                maxConcurrent: activeConcurrencyCap(),
+                            }));
+                        }
                         for (let j = i; j < p.jobs.length; j++) {
                             skipped.push({ job: j + 1, name: names[j] });
                         }
@@ -4707,15 +4815,25 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     }
                     const { id, meta, modelNote } = await spawnSubagentRun(ctx, { ...launch, name }, { batchId, batchName: p.batchName }, plan);
                     gate.commit(1);
-                    if (!launchAvailable) reservedRemaining -= 1;
+                    if (!launchAvailable && !serial) reservedRemaining -= 1;
                     launched.push({
                         job: i + 1, name, id, sessionId: meta.sessionId,
                         ...(plan ? { continuedFrom: plan.prior.id } : {}),
                         ...(modelNote ? { modelNote } : {}),
                     });
+                    if (serial) {
+                        const waited = await waitSerialRun(id, signal);
+                        serialResults.push({ job: i + 1, name, id, text: waited.text, status: waited.status });
+                        if (waited.status === "cancelled") {
+                            for (let j = i + 1; j < p.jobs.length; j++) {
+                                skipped.push({ job: j + 1, name: names[j] });
+                            }
+                            break;
+                        }
+                    }
                 } catch (err) {
                     gate.release(1);
-                    if (!launchAvailable) reservedRemaining -= 1;
+                    if (!launchAvailable && !serial) reservedRemaining -= 1;
                     const reason = err instanceof Error ? err.message : String(err);
                     failed.push({ job: i + 1, name, reason });
                     if (!launchAvailable) {
@@ -4747,7 +4865,17 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 reservedRemaining = 0;
             }
 
-            return batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
+            const receipt = batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
+            if (!serial) return receipt;
+            const summary = serialResults.map((r) =>
+                `Job ${r.job} (${r.name}, id=${r.id}, status=${r.status}):\n${r.text}\nLog: ${logPathFor(r.id)}`,
+            ).join("\n\n");
+            const combined = [receipt.content[0]?.text, summary].filter(Boolean).join("\n\n");
+            return {
+                ...receipt,
+                content: [{ type: "text" as const, text: combined }],
+                details: { ...(receipt.details as Record<string, unknown>), launchMode: "serial" },
+            };
         },
     });
 
