@@ -204,6 +204,16 @@ export function observeForegroundSandboxPolicy(pi) {
     });
     events.emit(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
 }
+export function readMirroredForegroundSandboxPolicy(pi) {
+    observeForegroundSandboxPolicy(pi);
+    const events = eventBusOf(pi);
+    if (!events)
+        return undefined;
+    const mirror = mirrors.get(events);
+    if (mirror?.error)
+        throw mirror.error;
+    return mirror?.policy;
+}
 export function currentForegroundSandboxPolicy(pi) {
     observeForegroundSandboxPolicy(pi);
     const events = eventBusOf(pi);

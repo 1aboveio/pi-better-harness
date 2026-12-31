@@ -365,6 +365,21 @@ export function observeForegroundSandboxPolicy(pi: unknown): void {
 }
 
 /**
+ * Read the last mirrored foreground sandbox policy without requesting a
+ * re-publication. Safe to call inside a `FOREGROUND_SANDBOX_POLICY_CHANNEL`
+ * listener, where emitting `FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL` would
+ * trigger a synchronous re-entrant broadcast storm across all listeners.
+ */
+export function readMirroredForegroundSandboxPolicy(pi: unknown): ForegroundSandboxPolicy | undefined {
+  observeForegroundSandboxPolicy(pi);
+  const events = eventBusOf(pi);
+  if (!events) return undefined;
+  const mirror = mirrors.get(events);
+  if (mirror?.error) throw mirror.error;
+  return mirror?.policy;
+}
+
+/**
  * The foreground policy as of right now, or `undefined` when no sandbox
  * extension is publishing one.
  *
