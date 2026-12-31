@@ -1564,6 +1564,12 @@ export class ObservedWaitHost {
     const token = `launch_${randomUUID()}`;
     const taskId = supervisorTaskIdForToken(token);
     this.options.assertAdmission?.();
+    // Confine and validate execution argv before registering any durable
+    // operation or transferring result supervision, so a sandbox-blocked launch
+    // never leaves a stuck `running` row with `runnerId: null`.
+    const supervisorOptions = this.prepareSupervisorOptions({
+      token, taskId, kind: input.kind, params: input.params, prepared, operationId,
+    });
     this.options.beforeParentOperation?.({ operationId, taskId, token });
     store.registerOperation({
       operationId,
@@ -1604,7 +1610,7 @@ export class ObservedWaitHost {
       await this.handoffResults([store.getOperation(operationId)!], true, deliveryWatch);
     }
     const started = await this.startSupervisor({
-      token, taskId, kind: input.kind, params: input.params, prepared, operationId,
+      options: supervisorOptions, operationId,
     });
     this.launches.set(taskId, launchContext);
     this.emitDurableTaskChange(owner, taskId);
@@ -2481,6 +2487,9 @@ export class ObservedWaitHost {
     const operationId = `op_${randomUUID()}`;
     const token = `launch_${randomUUID()}`;
     const taskId = supervisorTaskIdForToken(token);
+    const supervisorOptions = this.prepareSupervisorOptions({
+      token, taskId, kind: input.kind, params: input.params, prepared, operationId,
+    });
     store.registerOperation({
       operationId,
       taskId,
@@ -2510,7 +2519,7 @@ export class ObservedWaitHost {
     this.launches.set(taskId, launchContext);
     if (this.options.serverOwnedResults) await this.handoffResults([store.getOperation(operationId)!], true);
     const started = await this.startSupervisor({
-      token, taskId, kind: input.kind, params: input.params, prepared, operationId, assertDispatch: assertWorkerPolicy,
+      options: supervisorOptions, operationId, assertDispatch: assertWorkerPolicy,
     });
     this.launches.set(taskId, launchContext);
     this.emitDurableTaskChange(owner, taskId);
@@ -3338,17 +3347,18 @@ export class ObservedWaitHost {
     };
   }
 
-  private async startSupervisor(input: {
+  private prepareSupervisorOptions(input: {
     token: string;
     taskId: string;
     kind: DurableTaskKind;
     params: Record<string, unknown>;
     prepared: ReturnType<ObservedWaitHost["prepareLaunch"]>;
     operationId: string;
-    assertDispatch?: () => void;
-  }): Promise<{ started: boolean; claimed: boolean }> {
+  }): SupervisorStartOptions {
     const { token, taskId, kind, params, prepared, operationId } = input;
-    const profilePath = join(supervisorPaths(this.directory, taskId).dir, "sandbox.sb");
+    const taskPaths = supervisorPaths(this.directory, taskId);
+    const existed = existsSync(taskPaths.dir);
+    const profilePath = join(taskPaths.dir, "sandbox.sb");
     let spec = prepared.spec;
     if (prepared.gated) {
       spec = {
@@ -3358,10 +3368,23 @@ export class ObservedWaitHost {
       };
     }
     const notices: string[] = [];
-    const confined = confineCommandSpec(spec, prepared.plan, profilePath, {}, (line) => notices.push(line));
+    const tool = kind === "watch" ? "bg_task_watch" : "bg_task_spawn";
+    let confined: CommandSpec;
+    let execPath: string;
+    let execArgs: string[];
+    try {
+      confined = confineCommandSpec(spec, prepared.plan, profilePath, {}, (line) => notices.push(line), tool);
+      ({ execPath, execArgs } = commandExecution(confined));
+    } catch (error) {
+      // Nothing was registered or started; remove only a task directory created
+      // for this refused attempt.
+      if (!existed && !existsSync(taskPaths.launch)) {
+        try { rmSync(taskPaths.dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+      }
+      throw error;
+    }
     prepared.notices.push(...notices);
-    const { execPath, execArgs } = commandExecution(confined);
-    const options: SupervisorStartOptions = {
+    return {
       token,
       argv: [execPath, ...execArgs],
       cwd: confined.cwd ?? prepared.cwd,
@@ -3373,6 +3396,14 @@ export class ObservedWaitHost {
       ...(typeof params.max_log_bytes === "number" ? { maxLogBytes: params.max_log_bytes } : {}),
       ...(kind === "watch" ? this.watchOptions(params) : this.processTimeout(params)),
     };
+  }
+
+  private async startSupervisor(input: {
+    options: SupervisorStartOptions;
+    operationId: string;
+    assertDispatch?: () => void;
+  }): Promise<{ started: boolean; claimed: boolean }> {
+    const { options, operationId } = input;
     try { this.options.assertAdmission?.(); input.assertDispatch?.(); }
     catch (error) {
       const operation = this.requireStore().getOperation(operationId);
