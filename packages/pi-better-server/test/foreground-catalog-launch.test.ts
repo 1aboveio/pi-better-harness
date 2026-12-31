@@ -73,7 +73,7 @@ for (const backend of ["embedded", "managed", "direct"] as const) test(`catalog 
         const manifest = { name: packageName, type: "module", pi: { extensions: ["./index.mjs"] } };
         writeFileSync(join(dir, "package.json"), JSON.stringify(manifest));
         const base = continuationModels(service.baseUrl).providers.test;
-        const config = { ...base, apiKey: name === "xai" ? undefined : offlineKey, headers: { "X-Test": "fixture-header" }, models: ids.map(id => ({ ...base.models[0], id, reasoning: true, thinkingLevelMap: { xhigh: "fixture-xhigh" } })) };
+        const config = { ...base, apiKey: offlineKey, headers: { "X-Test": "fixture-header" }, models: ids.map(id => ({ ...base.models[0], id, reasoning: true, thinkingLevelMap: { xhigh: "fixture-xhigh" } })) };
         const extension = join(dir, "index.mjs");
         writeFileSync(extension, `import { appendFileSync } from "node:fs";
 export default function (pi) {
@@ -85,7 +85,8 @@ export default function (pi) {
     provider("pi-provider-litellm", "litellm", [primary]);
     provider("pi-xai-oauth", "xai", ["grok-fixture"]);
     provider("pi-foreground-later", "next", [later]);
-    writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ xai: { type: "api_key", key: offlineKey } }), { mode: 0o600 });
+    // Keep even an unintended SDK fallback on the local test transport.
+    writeFileSync(join(agentDir, "models.json"), JSON.stringify(continuationModels(service.baseUrl)));
     const modules = join(agentDir, "npm", "node_modules");
     const router = join(modules, "pi-foreground-router"), bridge = join(modules, "pi-foreground-model-bridge");
     mkdirSync(router);
@@ -101,6 +102,8 @@ export default function (pi) {
     pi.on("session_start", (_event, ctx) => { registry = ctx.modelRegistry; });
     pi.registerVirtualModel({ provider: "router", id: "review", name: "Offline reviewer route", thinkingLevels: ["off", "medium"],
         route: ({ thinkingLevel }) => ({ model: registry.find("xai", "grok-fixture"), thinkingLevel }) });
+    pi.registerVirtualModel({ provider: "router", id: "undeclared", name: "Route without child requirements",
+        route: () => ({ model: registry.find("xai", "grok-fixture") }) });
 }\n`);
     extensions.push(join(router, "index.mjs"));
     writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: { subagents: {
@@ -173,6 +176,11 @@ export default function (pi) {
             return receipt;
         };
         const laterModel = `next/${later}`;
+        const verifyInherited = async (provider: string, id: string, reads: number) => {
+            const child = await launch({}, `${backend} inherit ${provider}`);
+            assert.equal(child.reads, reads, "ordinary inheritance must not enumerate the foreground catalog");
+            assert.equal((await verifyChild(logFor(child), provider, id)).model, `${provider}/${id}`);
+        };
         const switchForeground = async () => {
             const switched = await foreground.send({ action: "switch", params: { current: ["next", later], remove: "litellm" } });
             assert.equal(switched.error, undefined, switched.error);
@@ -183,6 +191,7 @@ export default function (pi) {
             const next = await launch({ role: "reviewer" }, "after foreground switch");
             assert.equal(next.reads, readsBeforeLaunch + 1);
             assert.equal((await verifyChild(logFor(next), "next", later, "medium")).model, laterModel);
+            await verifyInherited("next", later, next.reads);
             t.diagnostic(`${backend}: same-session switch ${model} → ${laterModel}, inspection and actual fallback response agree at medium`);
             return next.reads;
         };
@@ -203,6 +212,7 @@ export default function (pi) {
         const roleFree = await launch({ model }, `${backend} role-free`);
         assert.equal(roleFree.reads, explicit.reads);
         assert.equal((await verifyChild(logFor(roleFree), "litellm", primary)).model, model);
+        await verifyInherited("litellm", primary, roleFree.reads);
         const countStarts = () => readdirSync(runs).length;
         const beforeRejected = countStarts();
         const rejected = await call("subagent_spawn", { ...launchOptions, prompt: "missing explicit", role: "reviewer", model: "litellm/missing" });
@@ -215,9 +225,9 @@ export default function (pi) {
             const malformed = await foreground.send({ tool, params, action: "malformed-availability" });
             assert.match(malformed.error, /Cannot read foreground model availability.*No child was started/);
         }
-        assert.equal(requests.length, 3);
+        assert.equal(requests.length, 4);
         assert.equal(countStarts(), beforeRejected);
-        t.diagnostic(`${backend}: inspected ${model}, three actual child responses, unavailable explicit choice and malformed single/batch contexts blocked`);
+        t.diagnostic(`${backend}: inspected ${model}, four actual child responses, unavailable explicit choice and malformed single/batch contexts blocked`);
         if (backend === "embedded") {
             const loadedBy = (pid: number) => readFileSync(join(root, "loaded.log"), "utf8").trim().split("\n")
                 .map(line => JSON.parse(line)).filter(load => load.pid === pid).map(load => load.provider);
@@ -237,7 +247,9 @@ export default function (pi) {
             assert.equal(countStarts(), prior);
             const xaiExtension = join(modules, "pi-xai-oauth", "index.mjs");
             const xaiSource = readFileSync(xaiExtension, "utf8"), callsBeforePreflight = requests.length;
-            writeFileSync(xaiExtension, "export default () => {};\n");
+            // Keep the provider available while removing the specific model required by the route.
+            const substitute = continuationModels(service.baseUrl).providers.test;
+            writeFileSync(xaiExtension, `export default pi => pi.registerProvider("xai", ${JSON.stringify(substitute)});\n`);
             try {
                 const failed = await launch({ role: "reviewer", model: "router/review" }, "virtual with unavailable child model group");
                 const log = logFor(failed), meta = await terminalMeta(log);
@@ -326,6 +338,12 @@ export default function (pi) {
             await switchForeground();
             await verifyUpdatedFallback();
         }
+        const switched = await foreground.send({ action: "switch", params: { current: ["router", "undeclared"], remove: "next" } });
+        assert.equal(switched.error, undefined, switched.error);
+        const starts = countStarts();
+        const refused = await call("subagent_spawn", { ...launchOptions, prompt: "inherit undeclared route" });
+        assert.match(refused.error, /Virtual model router\/undeclared has no mapped supplier with a childRequirements contract/);
+        assert.equal(countStarts(), starts, "an undeclared virtual model must fail before a child starts");
         passed = true;
     } catch (error) {
         t.diagnostic(`First failure evidence at ${root}`);

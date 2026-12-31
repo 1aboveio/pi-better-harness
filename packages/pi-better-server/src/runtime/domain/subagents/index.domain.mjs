@@ -5,7 +5,7 @@ import { shouldRestoreWorkObservation } from "./shared-work-client.mjs";
 import { appendTimingWake, removeTimingReceipt, receiptTimingWake, timingWakeReceipt } from "./timing-notifications.domain.mjs";
 import { embeddedRecipientTranscript, savedSubagentReceiptReader } from "./embedded-recipient.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
-import { captureForegroundModels, foregroundModels, newCatalogLaunch, withForegroundModels } from "./foreground-model-view.domain.mjs";
+import { captureForegroundModels, foregroundModels, newCatalogLaunch, parseQualifiedModel, withForegroundModels } from "./foreground-model-view.domain.mjs";
 import { DirectOwner, ensureOwnedDirectory } from "./direct-owner.domain.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { directStorage, sharedSubagentStorage } from "./session-store.domain.mjs";
@@ -3019,8 +3019,12 @@ function installSubagents(pi, managed, generationFd) {
             const capturedModels = !resume && p.catalogResolved === true ? foregroundModels(ctx) : undefined;
             const dependencyOptions = {
                 model, virtual: capturedModels ? capturedModels.isVirtual(model) : (() => {
-                    const slash = model?.indexOf("/") ?? -1;
-                    return slash > 0 && ctx.modelRegistry?.find?.(model.slice(0, slash), model.slice(slash + 1))?.api === "pi-virtual";
+                    const selected = parseQualifiedModel(model);
+                    if (!selected)
+                        return false;
+                    if (ctx.model?.provider === selected.provider && ctx.model.id === selected.id)
+                        return ctx.model.api === "pi-virtual";
+                    return ctx.modelRegistry?.find?.(selected.provider, selected.id)?.api === "pi-virtual";
                 })(), config: extensionConfig, resolvePath: workerResolvePath,
                 configPaths: [configPath(), workerPath(join(selfDir(), "config.json"))],
             };

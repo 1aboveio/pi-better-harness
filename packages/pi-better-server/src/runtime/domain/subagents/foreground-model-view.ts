@@ -93,10 +93,12 @@ function modelProvider(value: unknown): value is string {
     return modelId(value) && !value.includes("/");
 }
 
-function qualifiedModel(value: unknown): value is string {
-    if (typeof value !== "string") return false;
+export function parseQualifiedModel(value: unknown) {
+    if (typeof value !== "string") return undefined;
     const separator = value.indexOf("/");
-    return separator > 0 && modelProvider(value.slice(0, separator)) && modelId(value.slice(separator + 1));
+    if (separator <= 0) return undefined;
+    const provider = value.slice(0, separator), id = value.slice(separator + 1);
+    return modelProvider(provider) && modelId(id) ? { provider, id } : undefined;
 }
 
 function effortValue(value: unknown): value is string | null {
@@ -133,7 +135,7 @@ function modelRows(value: unknown): value is AvailableModel[] {
 export function readForegroundModels(value: unknown): ForegroundModelView {
     if (value === undefined) throw new Error("Missing foreground model view for this catalog launch. Update or restart the foreground Pi and runtime together. No child was started.");
     if (!recordWithKeys(value, ["current", "available"])
-        || !(value.current === null || qualifiedModel(value.current))
+        || (value.current !== null && (typeof value.current !== "string" || !parseQualifiedModel(value.current)))
         || !modelRows(value.available)) {
         throw new Error("Invalid foreground model view for this catalog launch. Update or restart the foreground Pi and runtime together. No child was started.");
     }
