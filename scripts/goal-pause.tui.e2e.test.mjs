@@ -78,7 +78,7 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
   assert.doesNotMatch(paused, /goal paused ·|goal held:|waiting: no progress/,
     "the paused widget remains visible without Goal footer text");
   assert.equal(modelCalls().length, 1, "only the first continuation reached the model");
-  assert.equal(modelCalls()[0].tools.includes("goal_resume"), false, "a running goal hides goal_resume");
+  assert.equal(modelCalls()[0].tools.includes("goal_resume"), true, "goal_resume stays statically registered while running");
 
   // Pi queues a prompt submitted while the aborted turn is still streaming and
   // drains it as a continuation of that run, which never re-runs
@@ -92,8 +92,9 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
   const afterQuestion = modelCalls();
   assert.equal(afterQuestion.length, 2, "the question is answered and the goal loop does not restart");
   assert.equal(afterQuestion[1].kind, "question");
-  assert.ok(afterQuestion[1].tools.includes("goal_resume"), "a paused goal offers goal_resume");
-  assert.match(afterQuestion[1].system, /Call goal_resume only when/);
+  assert.deepEqual(afterQuestion[1].tools, afterQuestion[0].tools, "pausing does not rewrite the active tool list");
+  assert.equal(afterQuestion[1].system, afterQuestion[0].system, "pausing does not mutate the system prompt");
+  assert.match(afterQuestion[1].guidance, /Call goal_resume only when/);
 
   sendLiteral("go");
   sendKey("Enter");
@@ -243,11 +244,18 @@ function textOf(message) {
 }
 
 function respond(context) {
-  // Pi records tool-list changes as system messages, including after goal_resume.
-  // Read the latest conversational message and resolve tools from the full transcript.
-  const last = context.messages.findLast((message) => message.role !== "system");
+  // Pi appends tail custom guidance messages after the prompt; ignore those when
+  // classifying the latest conversational turn.
+  const guidanceMessages = context.messages.filter((message) =>
+    message.role !== "system" &&
+    (textOf(message).startsWith("Pi Better Goal ") || textOf(message).startsWith("Active workflow: ")));
+  const last = context.messages.findLast((message) =>
+    message.role !== "system" &&
+    !textOf(message).startsWith("Pi Better Goal ") &&
+    !textOf(message).startsWith("Active workflow: "));
   const tools = (context.tools ?? ai.getCurrentTools?.(context.messages) ?? []).map((tool) => tool.name);
   const system = context.systemPrompt ?? ai.getCurrentSystemPrompt?.(context.messages) ?? "";
+  const guidance = guidanceMessages.map(textOf).join("\\n\\n");
   let kind;
   let reply;
   if (last?.role === "toolResult" && last.toolName === "goal_resume") {
@@ -282,7 +290,7 @@ function respond(context) {
     kind = "question";
     reply = fauxAssistantMessage("Because the widget needs it.");
   }
-  appendFileSync(LOG, JSON.stringify({ kind, tools, system }) + "\\n");
+  appendFileSync(LOG, JSON.stringify({ kind, tools, system, guidance }) + "\\n");
   lastKind = kind;
   return reply;
 }

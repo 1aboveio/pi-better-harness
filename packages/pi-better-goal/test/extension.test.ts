@@ -102,9 +102,11 @@ test("active background work adds completion-audit guidance to the agent prompt"
   await commands.get("goal")?.handler("ship coordinated work", ctx);
 
   const update = await invokeBeforeAgentStart(handlers, ctx, "base prompt");
-  assert.match(update.systemPrompt ?? "", /keep any structured plan current/);
-  assert.match(update.systemPrompt ?? "", /do not mark verification, the plan, or the goal complete/);
-  assert.match(update.systemPrompt ?? "", /inspected and integrated/);
+  assert.equal(update.systemPrompt, "base prompt");
+  assert.deepEqual(update.sections, {});
+  assert.match(update.message?.content ?? "", /keep any structured plan current/);
+  assert.match(update.message?.content ?? "", /do not mark verification, the plan, or the goal complete/);
+  assert.match(update.message?.content ?? "", /inspected and integrated/);
 
   await handlers.get("session_shutdown")?.({}, ctx);
 });
@@ -685,7 +687,7 @@ test("interrupting held conversation still requires /goal resume to reopen the h
   await h.handlers.get("agent_end")?.({ messages: [{ role: "assistant", content: [], stopReason: "aborted" }] }, h.ctx);
   await h.handlers.get("agent_settled")?.({}, h.ctx);
   assert.equal(latestGoal(h.entries)?.status, "paused");
-  assert.equal(h.activeTools().includes("goal_resume"), false);
+  assert.ok(h.activeTools().includes("goal_resume"), "goal_resume stays statically registered");
   const refused = await h.tools.get("goal_resume")!.execute("resume", { reason: "go" }, undefined, undefined, toolContext(h.ctx));
   assert.equal((refused.details as { ok: boolean }).ok, false);
   assert.deepEqual(latestContinuationState(h.entries), held);
@@ -935,8 +937,10 @@ test("permission diagnostics do not replace active guidance, settings, or Escape
     await h.commands.get("goal")?.handler(command, h.ctx);
   }
   const prompt = await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
-  assert.match(prompt.systemPrompt, /Keep working through clear low-risk next steps/, "ordinary active guidance remains");
-  assert.doesNotMatch(prompt.systemPrompt, /do not advance goal or workflow work|ONE bounded retry|permission constraints override|fixture-cache-read/i,
+  assert.equal(prompt.systemPrompt, "base");
+  assert.deepEqual(prompt.sections, {});
+  assert.match(prompt.message?.content ?? "", /Keep working through clear low-risk next steps/, "ordinary active guidance remains");
+  assert.doesNotMatch(prompt.message?.content ?? "", /do not advance goal or workflow work|ONE bounded retry|permission constraints override|fixture-cache-read/i,
     "diagnostics inject no work prohibition or retry scope");
   assert.equal(latestGoal(h.entries)?.status, "active");
   assert.deepEqual(permissionRecords(h), history, "settings changes do not rewrite diagnostics");
@@ -1849,7 +1853,7 @@ test("Escape pause Off preserves idle wakes, manual pauses, and toggles back On 
   t.mock.timers.tick(60_000);
   await flushPromises();
   assert.equal(h.messages.length, 2, "Escape Off leaves automatic continuation enabled");
-  assert.equal(h.activeTools().includes("goal_resume"), false);
+  assert.ok(h.activeTools().includes("goal_resume"), "goal_resume stays statically registered");
   await h.commands.get("goal")?.handler("pause", h.ctx);
   h.terminalInput("\x1b");
   assert.equal(latestGoal(h.entries)?.status, "paused", "Off never overrides a manual pause");
@@ -2153,33 +2157,36 @@ test("goal_resume resumes an escape-paused goal and its continuation runs", asyn
   assert.equal((result.details as { ok: boolean }).ok, true);
   assert.equal(latestGoal(entries)?.status, "active");
   assert.equal(latestGoal(entries)?.pauseReason, undefined);
-  assert.equal(activeTools().includes("goal_resume"), false, "the tool leaves the model's list once the goal runs");
+  assert.ok(activeTools().includes("goal_resume"), "goal_resume stays statically registered once the goal runs");
   assert.equal(messages.length, 1, "resuming queues the continuation, as /goal resume does");
   assert.match(String((messages[0] as { content?: unknown }).content), /Continue working toward the active thread goal/);
 });
 
-test("goal_resume is absent and refused unless the goal is escape-paused", async (t) => {
+test("goal_resume stays statically registered and is refused unless the goal is escape-paused", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const { commands, handlers, messages, ctx, entries, tools, activeTools } = createContinuationHarness();
+  const { commands, handlers, messages, ctx, entries, tools, activeTools, setActiveToolsCalls } = createContinuationHarness();
   await handlers.get("session_start")?.({}, ctx);
   const goalResume = tools.get("goal_resume")!;
-  assert.equal(activeTools().includes("goal_resume"), false, "no goal: the tool is not offered");
+  assert.ok(activeTools().includes("goal_resume"), "no goal: tool stays statically registered");
   const noGoal = await goalResume.execute("call", {}, undefined, undefined, toolContext(ctx));
   assert.equal((noGoal.details as { ok: boolean }).ok, false);
+  assert.match((noGoal.content[0] as { text: string }).text, /No goal is paused/);
 
   await commands.get("goal")?.handler("keep watching", ctx);
-  assert.equal(activeTools().includes("goal_resume"), false, "active goal: the tool is not offered");
+  assert.ok(activeTools().includes("goal_resume"), "active goal: tool stays statically registered");
   const whileActive = await goalResume.execute("call", {}, undefined, undefined, toolContext(ctx));
   assert.equal((whileActive.details as { ok: boolean }).ok, false);
+  assert.match((whileActive.content[0] as { text: string }).text, /No goal is paused/);
 
   await commands.get("goal")?.handler("pause", ctx);
   messages.length = 0;
-  assert.equal(activeTools().includes("goal_resume"), false, "/goal pause: only the user resumes");
+  assert.ok(activeTools().includes("goal_resume"), "/goal pause: tool stays statically registered");
   const afterPause = await goalResume.execute("call", {}, undefined, undefined, toolContext(ctx));
   assert.equal((afterPause.details as { ok: boolean }).ok, false);
   assert.match((afterPause.content[0] as { text: string }).text, /\/goal resume/);
   assert.equal(latestGoal(entries)?.status, "paused");
   assert.equal(messages.length, 0);
+  assert.equal(setActiveToolsCalls(), 0, "Goal never rewrites the active tool list");
 });
 
 test("an escape pause persisted by an older version stays paused after reload until /goal resume", async (t) => {
@@ -2254,17 +2261,21 @@ test("an escape-paused goal tells the agent to converse and when it may resume",
   await handlers.get("agent_end")?.(abortedOutcome, ctx);
 
   const update = await invokeBeforeAgentStart(handlers, ctx, "base");
-  assert.match(update.systemPrompt ?? "", /paused because the user pressed escape/);
-  assert.match(update.systemPrompt ?? "", /do not continue the goal's work/);
-  assert.match(update.systemPrompt ?? "", /Call goal_resume only when the user's latest message clearly says to proceed/);
-  assert.match(update.systemPrompt ?? "", /Never call it for questions/);
+  assert.equal(update.systemPrompt, "base");
+  assert.deepEqual(update.sections, {});
+  assert.match(update.message?.content ?? "", /paused because the user pressed escape/);
+  assert.match(update.message?.content ?? "", /do not continue the goal's work/);
+  assert.match(update.message?.content ?? "", /Call goal_resume only when the user's latest message clearly says to proceed/);
+  assert.match(update.message?.content ?? "", /Never call it for questions/);
 
   await commands.get("goal")?.handler("resume", ctx);
   await commands.get("goal")?.handler("pause", ctx);
   const sticky = await invokeBeforeAgentStart(handlers, ctx, "base");
-  assert.match(sticky.systemPrompt, /Only the user can resume this goal by running \/goal resume\./);
-  assert.match(sticky.systemPrompt, /do not continue the goal's work until it is resumed/);
-  assert.doesNotMatch(sticky.systemPrompt, /goal_resume|pressed escape/,
+  assert.equal(sticky.systemPrompt, "base");
+  assert.deepEqual(sticky.sections, {});
+  assert.match(sticky.message?.content ?? "", /Only the user can resume this goal by running \/goal resume\./);
+  assert.match(sticky.message?.content ?? "", /do not continue the goal's work until it is resumed/);
+  assert.doesNotMatch(sticky.message?.content ?? "", /goal_resume|pressed escape/,
     "a manual pause requires human resume without inventing an interrupt");
 });
 
@@ -2430,8 +2441,10 @@ test("running background work warns the agent that a blocking question holds com
   await commands.get("goal")?.handler("keep watching", ctx);
 
   const update = await invokeBeforeAgentStart(handlers, ctx, "base");
-  assert.match(update.systemPrompt ?? "", /ask_user_question\) holds this whole turn/);
-  assert.match(update.systemPrompt ?? "", /Harvest finished background results before asking/);
+  assert.equal(update.systemPrompt, "base");
+  assert.deepEqual(update.sections, {});
+  assert.match(update.message?.content ?? "", /ask_user_question\) holds this whole turn/);
+  assert.match(update.message?.content ?? "", /Harvest finished background results before asking/);
 });
 
 const abortedOutcome = { messages: [{ role: "assistant", content: [], stopReason: "aborted" }] };
@@ -2504,7 +2517,9 @@ test("all settings persist across extension recreation without disabling kickoff
   await h.handlers.get("agent_start")?.({}, h.ctx);
   await h.handlers.get("agent_end")?.(abortedOutcome, h.ctx);
   await h.handlers.get("agent_settled")?.({}, h.ctx);
-  assert.equal(h.activeTools().includes("goal_resume"), false);
+  assert.ok(h.activeTools().includes("goal_resume"), "goal_resume stays statically registered");
+  const refused = await h.tools.get("goal_resume")!.execute("disabled", {}, undefined, undefined, toolContext(h.ctx));
+  assert.equal((refused.details as { ok: boolean }).ok, false);
   await h.commands.get("goal")?.handler("resume", h.ctx);
   assert.equal(h.messages.length, 2, "explicit resume queues a turn after an interrupt with the controls off");
   await h.commands.get("goal")?.handler("pause", h.ctx);
@@ -2803,17 +2818,18 @@ test("automatic continuation off cancels pending declared and drain wakes but pr
   }
 });
 
-test("conversational resume off withdraws and refuses the tool while retaining paused conversation guidance", async (t) => {
+test("conversational resume off refuses the tool without mutating active tools while retaining paused guidance", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   isolatePreferences(t);
   const h = createContinuationHarness(undefined, { hasUI: true });
   await h.handlers.get("session_start")?.({}, h.ctx);
   await h.commands.get("goal")?.handler("keep watching", h.ctx);
   await h.handlers.get("agent_end")?.(abortedOutcome, h.ctx);
-  const otherTools = h.activeTools().filter((name) => name !== "goal_resume");
-  assert.ok(h.activeTools().includes("goal_resume"));
+  const toolsBefore = h.activeTools();
+  assert.ok(toolsBefore.includes("goal_resume"));
   await h.commands.get("goal")?.handler("settings conversational-resume off", h.ctx);
-  assert.deepEqual(h.activeTools(), otherTools, "the control changes only the resume tool");
+  assert.deepEqual(h.activeTools(), toolsBefore, "the control does not rewrite the active tool list");
+  assert.equal(h.setActiveToolsCalls(), 0);
   assert.deepEqual(h.statuses, []);
   const before = h.messages.length;
   await h.handlers.get("input")?.({ source: "interactive", text: "go" }, h.ctx);
@@ -2823,10 +2839,13 @@ test("conversational resume off withdraws and refuses the tool while retaining p
   assert.equal(latestGoal(h.entries)?.status, "paused");
   assert.equal(h.messages.length, before);
   const prompt = await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
-  assert.match(prompt.systemPrompt, /do not continue the goal's work until it is resumed/);
-  assert.doesNotMatch(prompt.systemPrompt, /goal_resume/, "the model is not invited to call a disabled tool");
+  assert.equal(prompt.systemPrompt, "base");
+  assert.deepEqual(prompt.sections, {});
+  assert.match(prompt.message?.content ?? "", /do not continue the goal's work until it is resumed/);
+  assert.doesNotMatch(prompt.message?.content ?? "", /goal_resume/, "the model is not invited to call a disabled tool");
   await h.commands.get("goal")?.handler("settings conversational-resume on", h.ctx);
-  assert.ok(h.activeTools().includes("goal_resume"));
+  assert.deepEqual(h.activeTools(), toolsBefore);
+  assert.equal(h.setActiveToolsCalls(), 0);
   assert.equal(h.messages.length, before, "enabling the control itself does not resume the goal");
   await h.commands.get("goal")?.handler("resume", h.ctx);
   await h.commands.get("goal")?.handler("settings conversational-resume off", h.ctx);
@@ -2899,7 +2918,7 @@ test("preference save failures report an error without changing runtime settings
   assert.equal(h.notifications.at(-1)?.type, "error");
   assert.match(h.notifications.at(-1)?.message ?? "", /not valid JSON/);
   assert.equal(h.entries.length, before);
-  assert.equal(h.activeTools().includes("goal_resume"), false);
+  assert.ok(h.activeTools().includes("goal_resume"), "goal_resume stays statically registered");
   const inspected = await h.tools.get("get_goal")!.execute("inspect", {}, undefined, undefined, toolContext(h.ctx));
   assert.equal((inspected.details as { preferences: { conversationalResume: boolean } }).preferences.conversationalResume, false);
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
@@ -3034,6 +3053,7 @@ function createContinuationHarness(signal?: AbortSignal, options: { hasUI?: bool
   const shortcuts = new Set<string>();
   let idle = true;
   let aborts = 0;
+  let setActiveToolsCalls = 0;
   const terminalListeners = new Set<Parameters<ExtensionContext["ui"]["onTerminalInput"]>[0]>();
   let autocomplete = false;
   let overlay = false;
@@ -3074,6 +3094,7 @@ function createContinuationHarness(signal?: AbortSignal, options: { hasUI?: bool
     })),
     getActiveTools: () => [...active],
     setActiveTools(names: string[]) {
+      setActiveToolsCalls += 1;
       active = [...names];
     },
     appendEntry(customType: string, data: unknown) {
@@ -3120,6 +3141,7 @@ function createContinuationHarness(signal?: AbortSignal, options: { hasUI?: bool
     setTerminalFocus: (value: unknown) => { terminalFocus = value; },
     restoreEditorFocus: () => { terminalFocus = editor; },
     activeTools: () => [...active],
+    setActiveToolsCalls: () => setActiveToolsCalls,
     setBusy: (busy: boolean) => {
       idle = !busy;
     },
