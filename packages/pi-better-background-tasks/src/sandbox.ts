@@ -27,7 +27,7 @@
 
 import { accessSync, constants, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, resolve, sep } from "node:path";
 
 import { commandExecution } from "./process.js";
 import { baseDir } from "./registry.js";
@@ -390,6 +390,33 @@ export function backgroundProcessDiagnosticsAccess(pi: unknown): "read" | "off" 
   const mirror = events ? mirrors.get(events) : undefined;
   const access = mirror?.processAccess ?? "unknown";
   return access === "read" && mirror?.mainConfined ? "confined" : access;
+}
+
+function isWithinRoot(target: string, root: string): boolean {
+  if (target === root) return true;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return target.startsWith(prefix);
+}
+
+/**
+ * Concise 1-line launch notice when a local task is confined to a restricted
+ * write scope so agents do not assume `/tmp` or home caches are writable.
+ * Returns `undefined` when unconfined or when writes outside the project are allowed.
+ */
+export function formatSandboxNotice(plan: ForegroundSandboxPlan, cwd?: string): string | undefined {
+  if (!plan.confined) return undefined;
+  const outside = plan.permissions?.outsideProject;
+  if (outside === "read-write" || outside === "write") return undefined;
+  const project = plan.permissions?.projectFiles;
+  const projectWritable = project !== "off" && project !== "read";
+  const roots = projectWritable ? [canonicalizePath(plan.writableRoot)] : [];
+  const base = roots.length > 0
+    ? `Sandboxed: writable roots ${roots.join(", ")}; paths outside (including /tmp and home caches) are read-only.`
+    : "Sandboxed: writable roots none; paths outside (including /tmp and home caches) are read-only.";
+  if (!cwd) return base;
+  const resolvedCwd = canonicalizePath(cwd);
+  if (roots.some((root) => isWithinRoot(resolvedCwd, root))) return base;
+  return `${base} Note: cwd ${cwd} is read-only inside the sandbox.`;
 }
 
 export function sandboxProvenance(plan: ForegroundSandboxPlan, remote = false): TaskSandboxProvenance {

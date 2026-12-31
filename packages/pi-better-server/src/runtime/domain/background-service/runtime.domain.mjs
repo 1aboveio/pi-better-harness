@@ -10,7 +10,7 @@ import { commandExecution, inspectOwnedCommandCleanup, parseStepGateFailure, pro
 import { currentProcessStartToken, readProcessStartToken } from "./process-identity.domain.mjs";
 import { DEFAULT_TMUX_BOOTSTRAP_TIMEOUT_MS, expandSshRemoteTaskPreset } from "./remote-task-preset.domain.mjs";
 import { checkpointSshMeta, ensureTaskDir, logPathFor, nextTaskId, readMeta, sandboxProfilePathFor, writeMeta } from "./registry.domain.mjs";
-import { assertBackgroundExecutionAllowed, backgroundExecutionLimits, confineCommandSpec, isCommandTimeoutSeconds, resolveForegroundSandboxPlan, sandboxProvenance } from "./sandbox.domain.mjs";
+import { assertBackgroundExecutionAllowed, backgroundExecutionLimits, confineCommandSpec, formatSandboxNotice, isCommandTimeoutSeconds, resolveForegroundSandboxPlan, sandboxProvenance } from "./sandbox.domain.mjs";
 import { takeRecoverySnapshot } from "./shared-sandbox-core.domain.mjs";
 import { failurePath, readTaskIntent, recordExitFailure, recordFailure, recoverDeclaredOperation, recoverFailure, createFailureAttention, defaultAttention, terminalFailureAttention } from "./failures.domain.mjs";
 import { markFailureAttentionDelivered } from "./shared-failure-observations.domain.mjs";
@@ -259,6 +259,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             });
         }
         const now = Date.now();
+        const sandboxNotice = remoteTask ? undefined : formatSandboxNotice(sandboxPlan, cwd);
         const meta = withCommandPolicy({
             id,
             name: params.name,
@@ -280,6 +281,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             env: params.env,
             launchArgv: launchArgvOf(commandSpec, launchSpec),
             sandbox: sandboxProvenance(sandboxPlan, !!remoteTask),
+            ...(sandboxNotice ? { sandboxNotice } : {}),
             maxLogBytes: resolveMaxLogBytes(params.max_log_bytes),
             pid: spawned?.child.pid,
             pidStartTime: spawned?.child.pid ? readProcessStartToken(spawned.child.pid) : undefined,
@@ -646,6 +648,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             ? commandSpec
             : confineCommandSpec(commandSpec, sandboxPlan, sandboxProfilePathFor(id), {}, (line) => sandboxNotices.push(line), "bg_task_watch");
         const invocation = resolvedWindowsShell ? commandExecution(launchSpec) : undefined;
+        const sandboxNotice = remoteTask ? undefined : formatSandboxNotice(sandboxPlan, cwd);
         const meta = withCommandPolicy({
             id,
             name: params.name,
@@ -665,6 +668,7 @@ export function createBackgroundTaskRuntime(attention = createFailureAttention()
             env: params.env,
             launchArgv: invocation ? [invocation.execPath, ...invocation.execArgs] : launchArgvOf(commandSpec, launchSpec),
             sandbox: sandboxProvenance(sandboxPlan, !!remoteTask),
+            ...(sandboxNotice ? { sandboxNotice } : {}),
             maxLogBytes: resolveMaxLogBytes(params.max_log_bytes),
             spawnPid: process.pid,
             spawnPidStartTime: currentProcessStartToken(),

@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import { backgroundProcessDiagnosticsAccess, FOREGROUND_SANDBOX_POLICY_CHANNEL, FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL,
-  resolveForegroundSandboxPlan, sandboxProvenance } from "./sandbox.js";
+  formatSandboxNotice, resolveForegroundSandboxPlan, sandboxProvenance } from "./sandbox.js";
 
 function publisher() {
   const events = new EventEmitter();
@@ -60,5 +60,69 @@ describe("background sandbox provenance", () => {
     expect(sandboxProvenance(resolveForegroundSandboxPlan(h.pi))).toMatchObject({ confinement: "unconfined", policySource: "main-legacy" });
     expect(sandboxProvenance(resolveForegroundSandboxPlan({}))).toMatchObject({ confinement: "unconfined", policySource: "no-publisher" });
     expect(sandboxProvenance(resolveForegroundSandboxPlan(h.pi, true), true)).toMatchObject({ confinement: "unknown", policySource: "remote" });
+  });
+
+  it("emits a 1-line sandbox notice only when writes outside the project are restricted", () => {
+    const h = publisher();
+    // Unsandboxed plan emits no notice.
+    expect(formatSandboxNotice(resolveForegroundSandboxPlan(h.pi), "/tmp")).toBeUndefined();
+
+    // Restricted outsideProject ("read") emits writable roots + /tmp read-only, plus cwd warning when outside.
+    h.set({
+      state: "disabled",
+      permissions: h.permissions,
+      background: {
+        state: "enabled",
+        writableRoot: "/workspace/repo",
+        denyWrite: [],
+        reason: "on",
+        permissions: { ...h.permissions, enabled: true, projectFiles: "read-write", outsideProject: "read" },
+      },
+    });
+    const restricted = resolveForegroundSandboxPlan(h.pi);
+    expect(formatSandboxNotice(restricted, "/workspace/repo/src"))
+      .toBe("Sandboxed: writable roots /workspace/repo; paths outside (including /tmp and home caches) are read-only.");
+    expect(formatSandboxNotice(restricted, "/tmp"))
+      .toBe("Sandboxed: writable roots /workspace/repo; paths outside (including /tmp and home caches) are read-only. Note: cwd /tmp is read-only inside the sandbox.");
+
+    // Default project-only confinement (no explicit permissions) also emits the notice.
+    h.set({
+      state: "disabled",
+      permissions: h.permissions,
+      background: { state: "enabled", writableRoot: "/workspace/repo", denyWrite: [], reason: "on" },
+    });
+    expect(formatSandboxNotice(resolveForegroundSandboxPlan(h.pi), "/tmp"))
+      .toBe("Sandboxed: writable roots /workspace/repo; paths outside (including /tmp and home caches) are read-only. Note: cwd /tmp is read-only inside the sandbox.");
+
+    // outsideProject: "read-write" and "write" must not claim /tmp is read-only.
+    for (const outsideProject of ["read-write", "write"] as const) {
+      h.set({
+        state: "disabled",
+        permissions: h.permissions,
+        background: {
+          state: "enabled",
+          writableRoot: "/workspace/repo",
+          denyWrite: [],
+          reason: "on",
+          permissions: { ...h.permissions, enabled: true, projectFiles: "read-write", outsideProject },
+        },
+      });
+      expect(formatSandboxNotice(resolveForegroundSandboxPlan(h.pi), "/tmp")).toBeUndefined();
+    }
+
+    // projectFiles: "read" with outsideProject: "off" reports no writable roots.
+    h.set({
+      state: "disabled",
+      permissions: h.permissions,
+      background: {
+        state: "enabled",
+        writableRoot: "/workspace/repo",
+        denyWrite: [],
+        reason: "on",
+        permissions: { ...h.permissions, enabled: true, projectFiles: "read", outsideProject: "off" },
+      },
+    });
+    expect(formatSandboxNotice(resolveForegroundSandboxPlan(h.pi), "/workspace/repo"))
+      .toBe("Sandboxed: writable roots none; paths outside (including /tmp and home caches) are read-only. Note: cwd /workspace/repo is read-only inside the sandbox.");
   });
 });

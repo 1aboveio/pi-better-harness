@@ -12,7 +12,7 @@ import { currentProcessStartToken, readProcessStartToken } from "./process-ident
 import { DEFAULT_TMUX_BOOTSTRAP_TIMEOUT_MS, expandSshRemoteTaskPreset } from "./remote-task-preset.js";
 import type { RemoteRunner, ResolvedSshRemoteTask } from "./remote-task-preset.js";
 import { checkpointSshMeta, ensureTaskDir, logPathFor, nextTaskId, readMeta, sandboxProfilePathFor, writeMeta } from "./registry.js";
-import { assertBackgroundExecutionAllowed, backgroundExecutionLimits, confineCommandSpec, isCommandTimeoutSeconds, resolveForegroundSandboxPlan, sandboxProvenance } from "./sandbox.js";
+import { assertBackgroundExecutionAllowed, backgroundExecutionLimits, confineCommandSpec, formatSandboxNotice, isCommandTimeoutSeconds, resolveForegroundSandboxPlan, sandboxProvenance } from "./sandbox.js";
 import { takeRecoverySnapshot } from "./shared-sandbox-core.js";
 import { failurePath, readTaskIntent, recordExitFailure, recordFailure, recoverDeclaredOperation, recoverFailure, createFailureAttention, defaultAttention, terminalFailureAttention } from "./failures.js";
 import { markFailureAttentionDelivered } from "./shared-failure-observations.js";
@@ -412,6 +412,7 @@ function spawnTask(
     });
   }
   const now = Date.now();
+  const sandboxNotice = remoteTask ? undefined : formatSandboxNotice(sandboxPlan, cwd);
   const meta = withCommandPolicy({
     id,
     name: params.name,
@@ -433,6 +434,7 @@ function spawnTask(
     env: params.env,
     launchArgv: launchArgvOf(commandSpec, launchSpec),
     sandbox: sandboxProvenance(sandboxPlan, !!remoteTask),
+    ...(sandboxNotice ? { sandboxNotice } : {}),
     maxLogBytes: resolveMaxLogBytes(params.max_log_bytes),
     pid: spawned?.child.pid,
     pidStartTime: spawned?.child.pid ? readProcessStartToken(spawned.child.pid) : undefined,
@@ -792,6 +794,7 @@ function startWatchTask(
     ? commandSpec
     : confineCommandSpec(commandSpec, sandboxPlan, sandboxProfilePathFor(id), {}, (line) => sandboxNotices.push(line), "bg_task_watch");
   const invocation = resolvedWindowsShell ? commandExecution(launchSpec) : undefined;
+  const sandboxNotice = remoteTask ? undefined : formatSandboxNotice(sandboxPlan, cwd);
   const meta = withCommandPolicy({
     id,
     name: params.name,
@@ -811,6 +814,7 @@ function startWatchTask(
     env: params.env,
     launchArgv: invocation ? [invocation.execPath, ...invocation.execArgs] : launchArgvOf(commandSpec, launchSpec),
     sandbox: sandboxProvenance(sandboxPlan, !!remoteTask),
+    ...(sandboxNotice ? { sandboxNotice } : {}),
     maxLogBytes: resolveMaxLogBytes(params.max_log_bytes),
     spawnPid: process.pid,
     spawnPidStartTime: currentProcessStartToken(),

@@ -380,6 +380,9 @@ describe("parent durable launches", () => {
     expect(status.terminalRevision).toBe(1);
     expect(status.sandbox?.confinement).toBe("unconfined");
     expect(host.formatStatus(status)).toContain("sandbox: unconfined");
+    expect(host.formatLaunch(launch)).not.toContain("Sandboxed:");
+    const notice = "Sandboxed: writable roots /workspace/repo; paths outside (including /tmp and home caches) are read-only. Note: cwd /tmp is read-only inside the sandbox.";
+    expect(host.formatLaunch({ ...launch, sandboxNotice: notice })).toContain(notice);
     expect(readFileSync(marker, "utf8")).toBe("ok");
 
     const revision = status.terminalRevision;
@@ -1294,6 +1297,8 @@ describe("worker operation service", () => {
     const confinedView = host.service.statusForWorker(run, launched.id);
     expect(confinedView.sandbox).toMatchObject({ confinement: "confined", policySource: "background" });
     expect(host.formatStatus(confinedView)).toMatch(/sandbox: confined(?:; [^;]+)?; source: background/);
+    expect(launched.sandboxNotice).toContain("Sandboxed: writable roots none; paths outside (including /tmp and home caches) are read-only.");
+    expect(host.formatLaunch(launched)).toContain(launched.sandboxNotice!);
     expect(starts).toHaveLength(1);
     expect(starts[0]?.argv[0]).toBe(process.platform === "linux" ? "/usr/bin/bwrap" : "/usr/bin/sandbox-exec");
     const wrapped = JSON.parse(starts[0]!.argv.at(-1)!) as { executable: string; args: string[] };

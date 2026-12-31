@@ -183,6 +183,8 @@ export interface BackgroundTaskMeta {
   launchArgv?: string[];
   /** Launch-time evidence, never inferred from current settings or missing profile files. */
   sandbox?: TaskSandboxProvenance;
+  /** Concise 1-line launch receipt notice when the local sandbox restricts writes. */
+  sandboxNotice?: string;
   maxLogBytes?: number;
   logDiscardedBytes?: number;
   logRetentionEvents?: number;

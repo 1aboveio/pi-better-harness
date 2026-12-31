@@ -257,6 +257,18 @@ describe("progress observations and launch provenance (#572)", () => {
     expect(verbose.sandbox).toEqual(sandbox);
   });
 
+  it("includes sandboxNotice on launch receipts when set without altering compact status", () => {
+    const notice = "Sandboxed: writable roots /workspace/repo; paths outside (including /tmp and home caches) are read-only. Note: cwd /tmp is read-only inside the sandbox.";
+    const task = Object.assign(running(), {
+      sandbox: { confinement: "confined" as const, backend: "bubblewrap", policySource: "background" as const, policySummary: "project=read-write; outside=read", changesAffectTask: false as const },
+      sandboxNotice: notice,
+    });
+    const launch = formatLaunch(task);
+    expect(launch).toContain(notice);
+    expect(utf8ByteLength(launch)).toBeLessThanOrEqual(1024);
+    expect(formatStatus(task)).not.toContain(notice);
+  });
+
   it("continues verbose metadata when live process samples change or are omitted", () => {
     const task = running();
     task.argv = ["first-argument", "x".repeat(10_000), "final-argument"];

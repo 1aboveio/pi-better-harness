@@ -48,6 +48,7 @@ import {
   assertBackgroundExecutionAllowed,
   backgroundExecutionLimits,
   confineCommandSpec,
+  formatSandboxNotice,
   resolveForegroundSandboxPlan,
   currentForegroundSandboxPolicy,
   resolveWorkerSandboxPlan,
@@ -180,6 +181,7 @@ export interface DurableLaunch {
   readonly started: boolean;
   readonly claimed: boolean;
   readonly notices: readonly string[];
+  readonly sandboxNotice?: string;
   readonly firstCheck?: DurableFirstCheck;
 }
 
@@ -1622,6 +1624,7 @@ export class ObservedWaitHost {
       started: started.started,
       claimed: started.claimed,
       notices: prepared.notices,
+      ...(prepared.sandboxNotice ? { sandboxNotice: prepared.sandboxNotice } : {}),
     };
     if (input.kind === "watch" && input.waitForFirstCheck !== false) {
       const check = await this.firstCheck(taskId);
@@ -1643,6 +1646,7 @@ export class ObservedWaitHost {
       if (launch.firstCheck.stdout.trim()) lines.push(`stdout: ${tailText(launch.firstCheck.stdout, 10)}`);
       if (launch.firstCheck.stderr.trim()) lines.push(`stderr: ${tailText(launch.firstCheck.stderr, 10)}`);
     }
+    if (launch.sandboxNotice) lines.push(launch.sandboxNotice);
     for (const notice of launch.notices) lines.push(`Notice: ${notice}`);
     return lines.join("\n");
   }
@@ -2528,6 +2532,7 @@ export class ObservedWaitHost {
       started: started.started,
       claimed: started.claimed,
       notices: prepared.notices,
+      ...(prepared.sandboxNotice ? { sandboxNotice: prepared.sandboxNotice } : {}),
     };
   }
 
@@ -3282,6 +3287,7 @@ export class ObservedWaitHost {
     cwd: string;
     env?: Record<string, string>;
     notices: string[];
+    sandboxNotice?: string;
     gated: boolean;
     provenance: TaskSandboxProvenance;
     commandTimeoutSeconds?: number;
@@ -3326,12 +3332,14 @@ export class ObservedWaitHost {
         throw new Error("Invalid step gate: require_successful_steps needs a non-empty shell command. The task was not started.");
       }
     }
+    const sandboxNotice = formatSandboxNotice(plan, cwd);
     return {
       plan,
       spec,
       cwd,
       ...(spec.env ? { env: spec.env } : {}),
       notices: [],
+      ...(sandboxNotice ? { sandboxNotice } : {}),
       gated,
       provenance: sandboxProvenance(plan, false),
       ...(limits.commandTimeoutSeconds !== undefined ? { commandTimeoutSeconds: limits.commandTimeoutSeconds } : {}),
