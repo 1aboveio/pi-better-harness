@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from './managed-authority.js';
 import { readAdmissionStartToken, readProcessStartTokenFresh } from './process-identity.js';
-import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from './sandbox.js';
+import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL, readMirroredForegroundSandboxPolicy } from './sandbox.js';
 import { backgroundListNeedsHistory, backgroundObservation, subscribeBackgroundObservation } from './work-observation.js';
 import { supervisorConsultTool, supervisorOutcome } from './ci-observation.js';
 import type { RuntimeFailure } from './shared-runtime-mode.ts';
@@ -15,6 +15,28 @@ import { verifyExistingManagedOwner } from './shared-runtime-fallback-state.ts';
 import { readManagedTaskOwner } from './managed-task-owner.ts';
 import { isDefaultBackgroundList } from './list-schema.js';
 import { formatObservedList } from './output.js';
+const policyWatchers = new WeakMap<object, { listeners: Set<() => void>; off: unknown }>();
+function watchForegroundSandboxPolicy(events: ExtensionAPI['events'], listener: () => void): () => void {
+    let entry = policyWatchers.get(events);
+    if (!entry) {
+        const listeners = new Set<() => void>();
+        const off = events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, () => {
+            for (const notify of [...listeners]) notify();
+        });
+        entry = { listeners, off };
+        policyWatchers.set(events, entry);
+    }
+    entry.listeners.add(listener);
+    return () => {
+        const current = policyWatchers.get(events);
+        if (!current) return;
+        current.listeners.delete(listener);
+        if (current.listeners.size === 0) {
+            policyWatchers.delete(events);
+            if (typeof current.off === 'function') current.off();
+        }
+    };
+}
 /** Native host proof carries scope and captured policy. Watch evidence can reference the native session file. */
 export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionContext, key: string, tool: string, params: unknown, parameters?: unknown, signal?: AbortSignal, existingTask = false): Promise<any> {
     if (signal?.aborted)
@@ -119,15 +141,16 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         const staged = `${path}.tmp`;
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         renameSync(staged, path);
-        let checking = false;
-        off = pi.events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, () => { if (checking)
-            return; checking = true; try {
-            if (backgroundDigest(currentForegroundSandboxPolicy(pi) ?? null) !== backgroundDigest(policy ?? null))
+        const policyDigest = backgroundDigest(policy ?? null);
+        off = watchForegroundSandboxPolicy(pi.events, () => {
+            try {
+                if (backgroundDigest(readMirroredForegroundSandboxPolicy(pi) ?? null) !== policyDigest)
+                    rmSync(path, { force: true });
+            }
+            catch {
                 rmSync(path, { force: true });
-        }
-        finally {
-            checking = false;
-        } });
+            }
+        });
         signal?.throwIfAborted();
         const result = await client.request('runtime_background_tool', {
             authority: { id, secret }, ...(projectedList && { projection: 'background-list-v1' }),

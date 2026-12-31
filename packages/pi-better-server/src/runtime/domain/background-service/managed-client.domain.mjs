@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from "./managed-authority.domain.mjs";
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "./process-identity.domain.mjs";
-import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from "./sandbox.domain.mjs";
+import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL, readMirroredForegroundSandboxPolicy } from "./sandbox.domain.mjs";
 import { backgroundListNeedsHistory, backgroundObservation, subscribeBackgroundObservation } from "./work-observation.domain.mjs";
 import { supervisorConsultTool, supervisorOutcome } from "./ci-observation.domain.mjs";
 import { isHostedRuntime, observedProfile, supervisorFeatureEnabled, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
@@ -15,6 +15,31 @@ import { verifyExistingManagedOwner } from "./shared-runtime-fallback-state.doma
 import { readManagedTaskOwner } from "./managed-task-owner.domain.mjs";
 import { isDefaultBackgroundList } from "./list-schema.domain.mjs";
 import { formatObservedList } from "./output.domain.mjs";
+const policyWatchers = new WeakMap();
+function watchForegroundSandboxPolicy(events, listener) {
+    let entry = policyWatchers.get(events);
+    if (!entry) {
+        const listeners = new Set();
+        const off = events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, () => {
+            for (const notify of [...listeners])
+                notify();
+        });
+        entry = { listeners, off };
+        policyWatchers.set(events, entry);
+    }
+    entry.listeners.add(listener);
+    return () => {
+        const current = policyWatchers.get(events);
+        if (!current)
+            return;
+        current.listeners.delete(listener);
+        if (current.listeners.size === 0) {
+            policyWatchers.delete(events);
+            if (typeof current.off === 'function')
+                current.off();
+        }
+    };
+}
 export async function requestBackgroundTool(pi, ctx, key, tool, params, parameters, signal, existingTask = false) {
     if (signal?.aborted)
         throw new Error('Background request cancelled before admission');
@@ -117,17 +142,14 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
         const staged = `${path}.tmp`;
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         renameSync(staged, path);
-        let checking = false;
-        off = pi.events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, () => {
-            if (checking)
-                return;
-            checking = true;
+        const policyDigest = backgroundDigest(policy ?? null);
+        off = watchForegroundSandboxPolicy(pi.events, () => {
             try {
-                if (backgroundDigest(currentForegroundSandboxPolicy(pi) ?? null) !== backgroundDigest(policy ?? null))
+                if (backgroundDigest(readMirroredForegroundSandboxPolicy(pi) ?? null) !== policyDigest)
                     rmSync(path, { force: true });
             }
-            finally {
-                checking = false;
+            catch {
+                rmSync(path, { force: true });
             }
         });
         signal?.throwIfAborted();
