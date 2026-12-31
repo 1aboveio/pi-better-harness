@@ -49,7 +49,8 @@ import { continuationTimingParams, configuredMaxMinutes, decideTiming, describeT
 import { readAppendedLines } from "./log-cursor.domain.mjs";
 import { launchWorkflowAssignment } from "./workflow-assignment.domain.mjs";
 import { DELEGATION_MODES, DELEGATION_MODE_REQUEST, isDelegationMode, normalizeDelegationMode } from "./delegation.domain.mjs";
-import { resolveExtensions, extensionArgs } from "./extensions.domain.mjs";
+import { defaultExtensionSpecs, resolveExtensions, extensionArgs } from "./extensions.domain.mjs";
+import { createDefaultExtensionPolicy } from "./default-extension-policy.domain.mjs";
 import { prepareTaskRuntime, applyDirectApplicationLoadout, DEFAULT_TASK_PERMISSIONS, RUN_APPLICATION, SDK_BUILTIN_TOOLS } from "./task-policy.domain.mjs";
 import { worktreePolicyNotice } from "./worktree-feedback.domain.mjs";
 import { canonicalizePath, compileWritePolicy, describeSandboxSupport, takeRecoverySnapshot } from "./shared-sandbox-core.domain.mjs";
@@ -2973,8 +2974,8 @@ function installSubagents(pi, managed, generationFd) {
             const continuationRuntime = selectContinuationRuntime({ currentDir: selfDir(), recipe: resume?.recipe });
             const workerPath = (path) => continuationRuntime?.mapPath(path) ?? path;
             const workerArgs = (args) => continuationRuntime?.mapArgs(args) ?? args;
-            const workerResolvePath = (spec) => {
-                const path = resolveExtensionPath(spec);
+            const workerResolvePath = (spec, declaringRoot) => {
+                const path = resolveExtensionPath(spec, declaringRoot);
                 return path ? workerPath(path) : path;
             };
             const normalProviders = ordinaryChildConfig(cfg, managed?.activeProviders?.() ?? activeChildProviders(pi));
@@ -3015,7 +3016,15 @@ function installSubagents(pi, managed, generationFd) {
             if (legacyToolLoading && cfg.inheritExtensions)
                 extensionConfig = { ...cfg, toolExtensions: {} };
             if (supervisorScope)
-                extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {} };
+                extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {}, defaultExtensions: [] };
+            const defaults = clean || supervisorScope || extensionConfig.inheritExtensions ? []
+                : defaultExtensionSpecs(resume ? resume.recipe.defaultExtensions : extensionConfig.defaultExtensions);
+            extensionConfig = { ...extensionConfig, defaultExtensions: defaults };
+            const defaultPolicy = defaults.length ? createDefaultExtensionPolicy({
+                settings: configPath(), workspace: ctx.cwd, cwd, source: isolated?.source, sandboxRoot: requestedSandboxDir,
+                confined: sandboxEnabled, projectTrusted: ctx.isProjectTrusted?.() === true,
+                permissions: taskPermissions ?? DEFAULT_TASK_PERMISSIONS,
+            }) : undefined;
             const capturedModels = !resume && p.catalogResolved === true ? foregroundModels(ctx) : undefined;
             const dependencyOptions = {
                 model, virtual: capturedModels ? capturedModels.isVirtual(model) : (() => {
@@ -3025,7 +3034,7 @@ function installSubagents(pi, managed, generationFd) {
                     if (ctx.model?.provider === selected.provider && ctx.model.id === selected.id)
                         return ctx.model.api === "pi-virtual";
                     return ctx.modelRegistry?.find?.(selected.provider, selected.id)?.api === "pi-virtual";
-                })(), config: extensionConfig, resolvePath: workerResolvePath,
+                })(), config: extensionConfig, resolvePath: workerResolvePath, defaultPolicy,
                 configPaths: [configPath(), workerPath(join(selfDir(), "config.json"))],
             };
             const extensionAllowlist = () => allow.split(",")
@@ -3259,6 +3268,7 @@ function installSubagents(pi, managed, generationFd) {
             }
             const recipe = buildLaunchRecipe({
                 ...(!legacyToolLoading ? { toolLoadingVersion: 1 } : {}),
+                ...(defaults.length ? { defaultExtensions: defaults } : {}),
                 ...(isolated ? { workspace: isolated, workspaceAuthority } : {}),
                 attemptId: id, sessionId, sessionDir: childSessionDir, cwd, model, effort: thinking,
                 tools: supervisorScope ? selectedTools.join(",") : callerLaunchTools(allow), excludeTools: requestedExcludes.size ? [...requestedExcludes].join(",") : undefined,

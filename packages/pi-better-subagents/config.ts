@@ -21,7 +21,7 @@ import { isDelegationMode, type DelegationMode } from "./delegation.ts";
 import { normalizeSkillExposure } from "./skills.ts";
 import { validatedTimingMinutes, type TimingSettings } from "./timing.ts";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.ts";
-import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.ts";
+import { legacySubagentSettings, readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.ts";
 import { legacySubagentsModePath, resolveRuntimeMode, type ExecutionMode, type ExecutionOverride, type ResolvedRuntimeMode } from "./shared-runtime-mode.ts";
 export { EXECUTION_MODES, isExecutionMode, type ExecutionMode } from "./shared-runtime-mode.ts";
 
@@ -41,8 +41,7 @@ export interface SubagentConfig extends TimingSettings {
     /** Default concurrency cap; /subagents cap overrides it for the current session. */
     maxConcurrent?: number | null;
     /**
-     * Tool name → extension package(s) that provide it. Drives which extension
-     * CODE loads in a child: only packages backing a requested tool are loaded.
+     * Tool name → extension package(s) loaded for a requested tool.
      * Builtins (read/bash/edit/write) need no entry.
      */
     toolExtensions?: Record<string, string | string[]> | null;
@@ -52,6 +51,8 @@ export interface SubagentConfig extends TimingSettings {
      * Entries here override built-in mappings, including Ollama Cloud and LiteLLM.
      */
     providerExtensions?: Record<string, string | string[]> | null;
+    /** Extra extension specs for isolated children. Set in global user settings. */
+    defaultExtensions?: string | string[] | null;
     /**
      * OPERATOR-ONLY escape hatch: load every globally-installed extension in
      * children (pre-#17 behavior). Never model-selectable. Re-exposes the
@@ -146,7 +147,7 @@ function parseConfig(parsed: unknown): SubagentConfig {
 
 function savedConfig(): SubagentConfig {
     const user = readHarnessSetting("subagents", configSeams(), configPathForTests ? undefined : {
-        path: legacySubagentsModePath(piAgentDir()), parse: parseConfig,
+        path: legacySubagentsModePath(piAgentDir()), parse: legacySubagentSettings,
     });
     return user === undefined ? {} : parseConfig(user);
 }
@@ -159,7 +160,12 @@ function bundledConfig(): SubagentConfig {
     const path = bundledConfigPath();
     if (!path) return {};
     try {
-        return readConfig(path);
+        const config = readConfig(path);
+        // The package can ship an empty list. Only the user can opt into loading defaults.
+        if (!Array.isArray(config.defaultExtensions) || config.defaultExtensions.length !== 0) {
+            delete config.defaultExtensions;
+        }
+        return config;
     } catch {
         return {};
     }

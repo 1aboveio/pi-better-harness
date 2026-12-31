@@ -99,7 +99,8 @@ import {
 import { readAppendedLines, type LogCursor } from "./log-cursor.ts";
 import { launchWorkflowAssignment } from "./workflow-assignment.ts";
 import { DELEGATION_MODES, DELEGATION_MODE_REQUEST, isDelegationMode, normalizeDelegationMode, type DelegationMode } from "./delegation.ts";
-import { resolveExtensions, extensionArgs } from "./extensions.ts";
+import { defaultExtensionSpecs, resolveExtensions, extensionArgs } from "./extensions.ts";
+import { createDefaultExtensionPolicy } from "./default-extension-policy.ts";
 import { prepareTaskRuntime, applyDirectApplicationLoadout, DEFAULT_TASK_PERMISSIONS, RUN_APPLICATION, SDK_BUILTIN_TOOLS } from "./task-policy.ts";
 import { worktreePolicyNotice } from "./worktree-feedback.ts";
 import type { IsolatedWorkspace } from "./isolated-workspace.ts";
@@ -3548,8 +3549,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             const continuationRuntime = selectContinuationRuntime({ currentDir: selfDir(), recipe: resume?.recipe });
             const workerPath = (path: string) => continuationRuntime?.mapPath(path) ?? path;
             const workerArgs = (args: string[]) => continuationRuntime?.mapArgs(args) ?? args;
-            const workerResolvePath = (spec: string) => {
-                const path = resolveExtensionPath(spec);
+            const workerResolvePath = (spec: string, declaringRoot?: string) => {
+                const path = resolveExtensionPath(spec, declaringRoot);
                 return path ? workerPath(path) : path;
             };
             const normalProviders = ordinaryChildConfig(cfg, managed?.activeProviders?.() ?? activeChildProviders(pi));
@@ -3598,7 +3599,15 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             let extensionConfig = cfg;
             if (!sandboxEnabled && !legacyToolLoading) extensionConfig = normalProviders;
             if (legacyToolLoading && cfg.inheritExtensions) extensionConfig = { ...cfg, toolExtensions: {} };
-            if (supervisorScope) extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {} };
+            if (supervisorScope) extensionConfig = { ...extensionConfig, inheritExtensions: false, toolExtensions: {}, defaultExtensions: [] };
+            const defaults: string[] = clean || supervisorScope || extensionConfig.inheritExtensions ? []
+                : defaultExtensionSpecs(resume ? resume.recipe.defaultExtensions : extensionConfig.defaultExtensions);
+            extensionConfig = { ...extensionConfig, defaultExtensions: defaults };
+            const defaultPolicy = defaults.length ? createDefaultExtensionPolicy({
+                settings: configPath(), workspace: ctx.cwd, cwd, source: isolated?.source, sandboxRoot: requestedSandboxDir,
+                confined: sandboxEnabled, projectTrusted: ctx.isProjectTrusted?.() === true,
+                permissions: taskPermissions ?? DEFAULT_TASK_PERMISSIONS,
+            }) : undefined;
             const capturedModels = !resume && p.catalogResolved === true ? foregroundModels(ctx) : undefined;
             const dependencyOptions = {
                 model, virtual: capturedModels ? capturedModels.isVirtual(model) : (() => {
@@ -3606,7 +3615,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     if (!selected) return false;
                     if (ctx.model?.provider === selected.provider && ctx.model.id === selected.id) return ctx.model.api === "pi-virtual";
                     return ctx.modelRegistry?.find?.(selected.provider, selected.id)?.api === "pi-virtual";
-                })(), config: extensionConfig, resolvePath: workerResolvePath,
+                })(), config: extensionConfig, resolvePath: workerResolvePath, defaultPolicy,
                 configPaths: [configPath(), workerPath(join(selfDir(), "config.json"))],
             };
             // Bridge tools are supplied by the worker bridge extension, not by a
@@ -3878,6 +3887,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             // Freeze the ordinary recipe before the durable external-launch intent.
             const recipe = buildLaunchRecipe({
                 ...(!legacyToolLoading ? { toolLoadingVersion: 1 as const } : {}),
+                ...(defaults.length ? { defaultExtensions: defaults } : {}),
                 ...(isolated ? { workspace: isolated, workspaceAuthority } : {}),
                 attemptId: id, sessionId, sessionDir: childSessionDir, cwd, model, effort: thinking,
                 tools: supervisorScope ? selectedTools.join(",") : callerLaunchTools(allow), excludeTools: requestedExcludes.size ? [...requestedExcludes].join(",") : undefined,

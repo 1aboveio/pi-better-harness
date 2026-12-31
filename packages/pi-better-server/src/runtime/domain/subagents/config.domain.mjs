@@ -10,7 +10,7 @@ import { isDelegationMode } from "./delegation.domain.mjs";
 import { normalizeSkillExposure } from "./skills.domain.mjs";
 import { validatedTimingMinutes } from "./timing.domain.mjs";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
-import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.domain.mjs";
+import { legacySubagentSettings, readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.domain.mjs";
 import { legacySubagentsModePath, resolveRuntimeMode } from "./shared-runtime-mode.domain.mjs";
 export { EXECUTION_MODES, isExecutionMode } from "./shared-runtime-mode.domain.mjs";
 export const DEFAULT_MAX_CONCURRENT = 6;
@@ -55,7 +55,7 @@ function parseConfig(parsed) {
 }
 function savedConfig() {
     const user = readHarnessSetting("subagents", configSeams(), configPathForTests ? undefined : {
-        path: legacySubagentsModePath(piAgentDir()), parse: parseConfig,
+        path: legacySubagentsModePath(piAgentDir()), parse: legacySubagentSettings,
     });
     return user === undefined ? {} : parseConfig(user);
 }
@@ -67,7 +67,11 @@ function bundledConfig() {
     if (!path)
         return {};
     try {
-        return readConfig(path);
+        const config = readConfig(path);
+        if (!Array.isArray(config.defaultExtensions) || config.defaultExtensions.length !== 0) {
+            delete config.defaultExtensions;
+        }
+        return config;
     }
     catch {
         return {};

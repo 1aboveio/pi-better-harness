@@ -10,6 +10,7 @@
   },
 
   "providerExtensions": {},
+  "defaultExtensions": [],
 
   "inheritExtensions": false
 }

@@ -21,10 +21,8 @@
  *
  *     pi -p --no-extensions -e <needed> -e <needed>
  *
- * That is what this module computes. The needed set is DERIVED from the tool
- * allowlist the caller already passes, so least privilege falls out with no new
- * vocabulary for the model to get wrong, and every future lifetime-breaking
- * package is excluded by default rather than by name.
+ * That is what this module computes. The needed set comes from the tool
+ * allowlist, provider mappings, and defaults explicitly set by the user.
  *
  * Pure: no fs, no env. Path materialization lives in index.ts.
  */
@@ -64,6 +62,26 @@ function toSpecList(value) {
         return value.filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim());
     return [];
 }
+/**
+ * Parse the user setting into unique, trimmed specs in declaration order.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function defaultExtensionSpecs(value) {
+    if (value === undefined || value === null)
+        return [];
+    const entries = Array.isArray(value) ? value : [value];
+    /** @type {Set<string>} */
+    const specs = new Set();
+    for (const entry of entries) {
+        if (typeof entry !== "string")
+            throw new TypeError("defaultExtensions must be a string, an array of strings, or null.");
+        const spec = entry.trim();
+        if (spec)
+            specs.add(spec);
+    }
+    return [...specs];
+}
 /** Parse a comma/space separated tool allowlist into unique bare names. */
 export function toolList(tools) {
     if (!tools)
@@ -84,7 +102,7 @@ export function toolList(tools) {
  * @param {string} [a.model]        Model as "provider/id" — pulls in provider auth.
  * @param {boolean} [a.clean]       Hermetic builtins-only child.
  * @param {boolean} [a.allowNested] Child may spawn its own subagents.
- * @param {object} [a.config]       Extension config (toolExtensions, providerExtensions, inheritExtensions).
+ * @param {object} [a.config]       Extension config (toolExtensions, providerExtensions, defaultExtensions, inheritExtensions).
  * @returns {{mode: "isolated"|"clean"|"inherit", specs: string[], unmapped: string[], reasons: Record<string,string[]>}}
  *   mode     — "isolated" passes --no-extensions + explicit -e (the default);
  *              "clean" passes --no-extensions with no -e;
@@ -97,25 +115,29 @@ export function toolList(tools) {
  */
 export function resolveExtensions(a = {}) {
     const cfg = a.config ?? {};
-    const specs = [];
-    const reasons = {};
+    /** @type {Map<string, string[]>} */
+    const reasons = new Map();
+    const unmapped = [];
     const add = (spec, why) => {
         if (!spec)
             return;
-        if (!specs.includes(spec))
-            specs.push(spec);
-        (reasons[spec] ??= []).push(why);
+        const existing = reasons.get(spec);
+        if (existing)
+            existing.push(why);
+        else
+            reasons.set(spec, [why]);
     };
+    /** @param {"isolated" | "clean" | "inherit"} mode */
+    const result = (mode) => ({ mode, specs: [...reasons.keys()], unmapped, reasons: Object.fromEntries(reasons) });
     // allow_nested is honored in every mode: it is an explicit caller request,
     // and without our own package loaded the child has no subagent tools at all.
     const inherit = cfg.inheritExtensions === true;
     if (a.allowNested && !inherit)
         add(SELF_SPEC, "allow_nested");
     if (a.clean === true) {
-        return { mode: inherit ? "inherit" : "clean", specs, unmapped: [], reasons };
+        return result(inherit ? "inherit" : "clean");
     }
     const toolMap = cfg.toolExtensions ?? {};
-    const unmapped = [];
     for (const tool of toolList(a.tools)) {
         if (BUILTIN_TOOLS.includes(tool))
             continue;
@@ -129,7 +151,7 @@ export function resolveExtensions(a = {}) {
             add(spec, `tool:${tool}`);
     }
     if (inherit)
-        return { mode: "inherit", specs, unmapped, reasons };
+        return result("inherit");
     // Model auth is not tool-shaped: xai/grok needs pi-xai-oauth loaded or the
     // child cannot authenticate at all, whatever tools it was granted. A user
     // entry for a provider wins over the built-in one, including an empty list
@@ -141,7 +163,9 @@ export function resolveExtensions(a = {}) {
             add(spec, `provider:${provider}`);
         }
     }
-    return { mode: "isolated", specs, unmapped, reasons };
+    for (const spec of defaultExtensionSpecs(cfg.defaultExtensions))
+        add(spec, "default");
+    return result("isolated");
 }
 /**
  * Build the pi CLI flags for a resolution. `resolvePath` maps a spec to an
