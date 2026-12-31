@@ -13,6 +13,14 @@ import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from ".
 import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.domain.mjs";
 import { legacySubagentsModePath, resolveRuntimeMode } from "./shared-runtime-mode.domain.mjs";
 export { EXECUTION_MODES, isExecutionMode } from "./shared-runtime-mode.domain.mjs";
+export const LAUNCH_MODES = ["async", "serial"];
+export const DEFAULT_LAUNCH_MODE = "async";
+export function isLaunchMode(value) {
+    return value === "async" || value === "serial";
+}
+export function normalizeLaunchMode(value) {
+    return isLaunchMode(value) ? value : DEFAULT_LAUNCH_MODE;
+}
 export const DEFAULT_MAX_CONCURRENT = 6;
 export function isConcurrencyCap(value) {
     return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -140,6 +148,11 @@ export function writeSubagentSettings(settings, path = configPath()) {
         delegationMode: settings.delegationMode,
         maxConcurrent: settings.maxConcurrent,
     };
+    if (settings.launchMode !== undefined) {
+        if (!isLaunchMode(settings.launchMode))
+            throw new Error("Invalid launch mode.");
+        next.launchMode = settings.launchMode;
+    }
     if (settings.gitWorkspace !== undefined) {
         if (settings.gitWorkspace !== "clone" && settings.gitWorkspace !== "worktree")
             throw new Error("Unknown Git workspace mode.");
