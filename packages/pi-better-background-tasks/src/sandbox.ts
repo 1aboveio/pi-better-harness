@@ -265,6 +265,7 @@ const VALID_STATES = new Set<string>(["inactive", "enabled", "disabled", "unavai
  * policy.
  */
 type PolicyMirror = { policy: ForegroundSandboxPolicy | undefined; error?: Error; processAccess?: "off" | "read"; mainConfined?: boolean };
+export type { PolicyMirror };
 const mirrors = new WeakMap<PolicyEventBus, PolicyMirror>();
 
 function eventBusOf(pi: unknown): PolicyEventBus | undefined {
@@ -327,6 +328,41 @@ function readPermissions(value: unknown): ForegroundSandboxPolicy["permissions"]
 }
 
 /**
+ * Apply one foreground-policy publication to a mirror. Pure: no bus traffic.
+ *
+ * A subscriber that must react to the policy it is being handed (the launch
+ * paths revoke a grant when the policy changes under it) calls this with the
+ * event payload instead of `currentForegroundSandboxPolicy`. Reading the
+ * current policy re-requests a publication, the publisher answers with another
+ * policy event, and that re-enters every subscriber: an unbounded emit loop
+ * that never yields to the event loop. The payload in hand is already the
+ * newest policy, so nothing is lost by not asking.
+ */
+export function applyForegroundSandboxPolicy(mirror: PolicyMirror, data: unknown): ForegroundSandboxPolicy | undefined {
+  try {
+    const published = data && typeof data === "object" ? data as Record<string, unknown> : undefined;
+    const hasBackground = published && Object.hasOwn(published, "background");
+    const main = readPolicy(data);
+    const policy = hasBackground ? readPolicy(published.background, "Background tasks") : main;
+    if (hasBackground && (!main || !policy)) throw new Error("Invalid Background tasks sandbox policy; update permissions in /harness-settings sandbox.");
+    if (!policy || !main) return undefined;
+    const isOff = (scope: ForegroundSandboxPolicy) => scope.state === "disabled" || scope.state === "inactive";
+    const allowsRead = (scope: ForegroundSandboxPolicy) => scope.permissions !== undefined &&
+      (isOff(scope) || scope.permissions.processAccess === "read");
+    mirror.mainConfined = !isOff(main);
+    mirror.processAccess = allowsRead(main) && allowsRead(policy) ? "read" : "off";
+    Object.assign(policy, { policySource: hasBackground ? "background" : "main-legacy" });
+    mirror.policy = policy;
+    mirror.error = undefined;
+    return policy;
+  } catch (error) {
+    mirror.error = error as Error;
+    mirror.processAccess = "off";
+    return undefined;
+  }
+}
+
+/**
  * Start mirroring foreground policy on this session's event bus.
  *
  * Idempotent, and safe in either extension load order. If `pi-better-sandbox`
@@ -341,25 +377,7 @@ export function observeForegroundSandboxPolicy(pi: unknown): void {
   const mirror: PolicyMirror = { policy: undefined };
   mirrors.set(events, mirror);
   events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, (data) => {
-    try {
-      const published = data && typeof data === "object" ? data as Record<string, unknown> : undefined;
-      const hasBackground = published && Object.hasOwn(published, "background");
-      const main = readPolicy(data);
-      const policy = hasBackground ? readPolicy(published.background, "Background tasks") : main;
-      if (hasBackground && (!main || !policy)) throw new Error("Invalid Background tasks sandbox policy; update permissions in /harness-settings sandbox.");
-      if (!policy || !main) return;
-      const isOff = (scope: ForegroundSandboxPolicy) => scope.state === "disabled" || scope.state === "inactive";
-      const allowsRead = (scope: ForegroundSandboxPolicy) => scope.permissions !== undefined &&
-        (isOff(scope) || scope.permissions.processAccess === "read");
-      mirror.mainConfined = !isOff(main);
-      mirror.processAccess = allowsRead(main) && allowsRead(policy) ? "read" : "off";
-      Object.assign(policy, { policySource: hasBackground ? "background" : "main-legacy" });
-      mirror.policy = policy;
-      mirror.error = undefined;
-    } catch (error) {
-      mirror.error = error as Error;
-      mirror.processAccess = "off";
-    }
+    applyForegroundSandboxPolicy(mirror, data);
   });
   events.emit(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
 }
