@@ -2,23 +2,26 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const cli = process.env.PI_RECAP_TEST_CLI || join(root, "node_modules/.bin/pi");
 const harness = process.env.PI_RECAP_TEST_PACKAGE || join(root, "packages/pi-better-harness");
 const supported = process.env.PI_RECAP_TEST_CLI || typeof ModelRegistry.prototype.streamSimple === "function";
-test(
-  "edit recap settings and isolate auxiliary requests in a real foreground Pi conversation",
+for (const tuiMode of ["regular", "fullscreen"]) test(
+  `${tuiMode}: edit recap settings and isolate auxiliary requests in a real foreground Pi conversation`,
   {
     skip: !supported || spawnSync("tmux", ["-V"]).status !== 0,
   },
   async (t) => {
+    const fullscreen = tuiMode === "fullscreen";
     const dir = mkdtempSync(join(tmpdir(), "pi-recap-tui-"));
     const agent = join(dir, "agent");
     const socket = "pi-recap-" + process.pid;
@@ -26,7 +29,9 @@ test(
     const affinity = [];
     const prompt = "RECAP-STYLE-CANARY";
     const panel = "RECAP-OUTPUT-CANARY";
-    const suggestion = "Check deployment status?";
+    const questions = ["Check deployment status?", "Inspect the deployment logs?", "Verify the rollout?"];
+    const [suggestion, followUp, finalSuggestion] = questions;
+    let question = suggestion;
     const server = createServer(async (req, res) => {
       let raw = "";
       for await (const chunk of req) raw += chunk;
@@ -39,7 +44,12 @@ test(
         body.previous_response_id,
       ]);
       const isRecap = body.messages.some((m) => String(m.content).includes(prompt));
-      const text = isRecap ? JSON.stringify({ recap: panel, next: "Verify the staged install.", suggestion }) : "Confirmed foreground answer.";
+      if (!isRecap) {
+        const content = body.messages.at(-1).content;
+        const text = typeof content === "string" ? content : content[0].text;
+        question = text === suggestion ? followUp : text === followUp ? finalSuggestion : suggestion;
+      }
+      const text = isRecap ? JSON.stringify({ recap: panel, next: "Verify the staged install.", suggestion: question }) : "Confirmed foreground answer.";
       res.writeHead(200, { "content-type": "text/event-stream" });
       for (const [delta, finish_reason] of [
         [{ role: "assistant", content: text }, null],
@@ -67,7 +77,8 @@ test(
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     mkdirSync(agent);
-    writeFileSync(join(agent, "settings.json"), JSON.stringify({ quietStartup: true, packages: [] }));
+    const settings = JSON.stringify({ tuiMode, fullscreenCopyOnSelect: false, quietStartup: true, packages: [] });
+    writeFileSync(join(agent, "settings.json"), settings);
     writeFileSync(
       join(agent, "models.json"),
       JSON.stringify({
@@ -91,6 +102,18 @@ test(
     const screen = () => tmux("capture-pane", "-p", "-t", "recap");
     const key = (k) => tmux("send-keys", "-t", "recap", k);
     const send = (value) => tmux("send-keys", "-t", "recap", "-l", value);
+    const actionRow = (pane, question) => pane.split("\n").findIndex((line, i, rows) =>
+      rows[i - 1] === question && line.endsWith("[ Send ]"));
+    const clickSend = (pane, question) => {
+      const rows = pane.split("\n");
+      const row = actionRow(pane, question);
+      const draftRow = rows.findIndex(line => line.includes("My draft"));
+      assert.ok(row > draftRow && rows.slice(draftRow + 1, row).some(line => line.includes("────")),
+        "the action sits below the editor");
+      assert.equal(visibleWidth(rows[row]), 120, "Send is right-aligned in the pane");
+      const x = visibleWidth(rows[row].slice(0, rows[row].indexOf("Send"))) + 1;
+      send(`\x1b[<0;${x};${row + 1}M\x1b[<0;${x};${row + 1}m`.repeat(3));
+    };
     const wait = async (predicate) => {
       for (let i = 0; i < 240; i++) {
         const pane = screen();
@@ -187,10 +210,10 @@ test(
     const lines = first.split("\n");
     const recapRow = lines.findIndex(line => line.includes("↳ Recap:"));
     assert.ok(lines[recapRow + 1].includes("Next: Verify the staged install."));
-    assert.equal(first.split(suggestion).length, 2, "the suggestion appears only in the editor");
+    assert.equal(first.split(suggestion).length, 2, "the suggestion appears only once");
     assert.doesNotMatch(first, /Suggestion:/);
     send("My draft");
-    await wait(p => p.includes("My draft") && !p.includes(suggestion));
+    await wait(p => p.includes("My draft") && (fullscreen ? actionRow(p, suggestion) >= 0 : !p.includes(suggestion)));
     key("C-u");
     await wait(p => !p.includes("My draft") && p.includes(suggestion));
     assert.equal(requests.length, 2, "clearing a draft restores the preview without a new request");
@@ -217,13 +240,33 @@ test(
     }
     assert.deepEqual(requests[2].messages.slice(0, requests[0].messages.length), requests[0].messages);
     assert.deepEqual(requests[0].tools, requests[2].tools);
+    if (fullscreen) {
+      send("My draft");
+      for (const [question, next, count] of [[suggestion, followUp, 6], [followUp, finalSuggestion, 8]]) {
+        const pane = await wait(p => p.includes("My draft") && actionRow(p, question) >= 0);
+        clickSend(pane, question);
+        const reply = await wait(p => requests.length >= count && actionRow(p, next) >= 0);
+        assert.equal(requests.length, count, "one foreground request and one recap per burst of clicks");
+        const foreground = requests[count - 2];
+        const message = foreground.messages.at(-1);
+        assert.equal(message.role, "user");
+        assert.deepEqual(message.content, typeof message.content === "string" ? question : [{ type: "text", text: question }]);
+        assert.ok(!JSON.stringify(foreground).includes("My draft"));
+        assert.ok(JSON.stringify(requests[count - 1].messages).includes(prompt));
+        assert.ok(reply.includes("My draft"), "the draft survives the reply and fresh suggestion");
+      }
+      key("C-u");
+      await wait(p => !p.includes("My draft"));
+    }
+    const beforeReload = requests.length;
     send("/reload");
     key("Enter");
-    await wait(p => p.includes("Reloaded") && p.split(panel).length === 3 && !p.includes(suggestion));
-    assert.equal(requests.length, 4);
+    await wait(p => p.includes("Reloaded") && p.split(panel).length === beforeReload / 2 + 1 &&
+      !p.includes(fullscreen ? finalSuggestion : suggestion));
+    assert.equal(requests.length, beforeReload);
     tmux("new-session", "-d", "-s", "keep-alive");
     tmux("kill-session", "-t", "recap");
-    writeFileSync(join(agent, "settings.json"), JSON.stringify({ quietStartup: true, packages: [] }));
+    writeFileSync(join(agent, "settings.json"), settings);
     tmux(
       "new-session",
       "-d",
@@ -242,13 +285,13 @@ test(
     await wait((p) => p.includes("answer") || p.includes("Recap fixture"));
     send("First exchange");
     key("Enter");
-    await wait((p) => requests.length === 5 && p.includes("Confirmed foreground answer."));
+    await wait((p) => requests.length === beforeReload + 1 && p.includes("Confirmed foreground answer."));
     send("Second exchange");
     key("Enter");
-    await wait((p) => requests.length === 6 && p.includes("Confirmed foreground answer."));
-    assert.deepEqual(requests[0], requests[4]);
-    assert.deepEqual(requests[2], requests[5]);
-    assert.deepEqual(affinity[0], affinity[4]);
-    assert.deepEqual(affinity[2], affinity[5]);
+    await wait((p) => requests.length === beforeReload + 2 && p.includes("Confirmed foreground answer."));
+    assert.deepEqual(requests[0], requests[beforeReload]);
+    assert.deepEqual(requests[2], requests[beforeReload + 1]);
+    assert.deepEqual(affinity[0], affinity[beforeReload]);
+    assert.deepEqual(affinity[2], affinity[beforeReload + 1]);
   },
 );
