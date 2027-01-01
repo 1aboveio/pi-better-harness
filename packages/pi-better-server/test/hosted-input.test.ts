@@ -61,7 +61,9 @@ test("a lost reply and concurrent retries with distinct RPC IDs claim and admit 
   const a = await connect(t, child.socketPath);
   const b = await connect(t, child.socketPath);
   const sessionId = await create(sent, env);
-  const original = { type: "prompt", sessionId, messageId: "first-message", message: "tool once" };
+  const { data: { runId } } = await sent.request({ type: "get_state", sessionId });
+  assert.ok(runId);
+  const original = { type: "prompt", sessionId, messageId: "first-message", message: "tool once", expectedRunId: runId };
   sent.sendRaw(encodeLine({ ...original, id: "discarded-rpc" }));
   const before = gate(env, "before-pi-admits");
   await waitFor("first SDK admission held in preflight", before.started);
@@ -202,6 +204,36 @@ test("active steering and follow-up keep their order and attachments, with immut
   const blocked = await wire.request({ ...follow, retryOnly: true });
   assert.match(blocked.error!, /fenced for a move/);
   assert.equal(blocked.data, undefined);
+});
+
+test("an idle target cannot claim or queue fresh guarded input during preflight", { timeout: 30_000 }, async t => {
+  const { env, client, sessionId } = await fixture(t);
+  process.env.PI_FAKE_HELD_INPUT = "held";
+  const { data: { runId } } = await client.request({ type: "get_state", sessionId });
+  assert.ok(runId);
+  const start = client.request({ type: "prompt", sessionId, message: "held", messageId: "start" });
+  const before = gate(env, "before-pi-admits");
+  try {
+    await waitFor("input hook held before agent_start", before.started);
+    const guardedInputs = [
+      { type: "steer", messageId: "late-steer" },
+      { type: "follow_up", messageId: "late-follow-up" },
+      { type: "prompt", streamingBehavior: "steer", messageId: "late-prompt-steer" },
+      { type: "prompt", streamingBehavior: "followUp", messageId: "late-prompt-follow-up" },
+    ];
+    const replies = await Promise.all(guardedInputs.map(command => client.request({
+      ...command, sessionId, message: command.messageId, expectedRunId: runId,
+    })));
+    assert.deepEqual(replies.map(({ command, success, error }) => ({ command, success, error })), guardedInputs.map(({ type }) => ({
+      command: type, success: false, error: "Remote run changed; hosted input skipped",
+    })));
+    assert.deepEqual(readClaims(env, sessionId).map(row => row.id), ["start"]);
+    assert.equal((await client.request({ type: "get_state", sessionId })).data.pendingMessageCount, 0);
+    assert.deepEqual(inputs(env), ["held"]);
+  } finally {
+    before.release();
+    await start;
+  }
 });
 
 test("preflight inputs use the starting turn's queue and retry with their original disposition", { timeout: 30_000 }, async t => {

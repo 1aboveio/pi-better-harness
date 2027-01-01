@@ -229,6 +229,11 @@ export class HostedSession {
     return this.promptsInFlight > 0 || this.session.isStreaming;
   }
 
+  private matchesRunTarget(expectedRunId: string): boolean {
+    // During preflight the idle ID is still visible, but a turn has already claimed it.
+    return expectedRunId === this.runId && (this.runStarted || !this.turnActive);
+  }
+
   /** Waiting for human input is idle, even when Pi still considers its turn streaming. */
   get executionActive(): boolean {
     return (this.activity?.busy ?? false) || this.executionActiveWithoutProviders();
@@ -500,8 +505,7 @@ export class HostedSession {
           !["abort", "dequeue", "abort_and_dequeue", "abort_retry", "abort_compaction", "abort_bash"].includes(action)) {
         return fail(command.id, command.type, "cancel_run requires expectedRunId and a valid action");
       }
-      const stale = action === "abort_bash" ? expectedRunId !== this.bashId :
-        expectedRunId !== this.runId || (!this.runStarted && this.turnActive);
+      const stale = action === "abort_bash" ? expectedRunId !== this.bashId : !this.matchesRunTarget(expectedRunId);
       if (stale) return fail(command.id, command.type, "Remote run changed; cancellation skipped");
     }
     try { if (!command.type.startsWith("get_")) assertHostedAdmission(this.session, command.type === "set_session_name"); }
@@ -540,7 +544,7 @@ export class HostedSession {
       existing = store.lookup(sessionId, messageId);
       if (!existing) {
         if (retryOnly) return reject("No hosted input with that message ID in this session");
-        if (expectedRunId !== undefined && expectedRunId !== this.runId) return reject("Remote run changed; hosted input skipped");
+        if (expectedRunId !== undefined && !this.matchesRunTarget(expectedRunId)) return reject("Remote run changed; hosted input skipped");
         const target = JSON.stringify({ ownershipEpoch: ownershipEpoch(), generation: this.generation, runId: this.runId,
           leafId: this.session.sessionManager.getLeafId(), turnActive: this.turnActive });
         store.claim(sessionId, messageId, target, payload);
