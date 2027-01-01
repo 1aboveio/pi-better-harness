@@ -1,0 +1,100 @@
+name: Installed KV cache rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Installed workload to rehearse
+        type: choice
+        options: [long, structure]
+        default: long
+  pull_request:
+    paths:
+      - '.github/workflows/installed-kv-rehearsal.yml'
+      - 'scripts/performance/*installed-kv*.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    name: ${{ matrix.mode }} / ${{ matrix.provider }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [direct, embedded, daemon]
+        provider: [openai-completions, openai-responses]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.14.1
+      - name: Prepare pinned candidate and engine
+        id: prepare
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/kv"
+          mkdir "$RUNNER_TEMP/kv/tmp" "$RUNNER_TEMP/kv/cache"
+          date +%s > "$RUNNER_TEMP/kv/setup-start"
+          export TMPDIR="$RUNNER_TEMP/kv/tmp" npm_config_cache="$RUNNER_TEMP/kv/cache"
+          /usr/bin/time -f 'dependencies elapsed=%e CPU=%P peakKiB=%M' -o "$RUNNER_TEMP/kv/setup.time" \
+            npm ci --no-audit --no-fund > "$RUNNER_TEMP/kv/npm.log" 2>&1 || { tail -30 "$RUNNER_TEMP/kv/npm.log"; exit 1; }
+          /usr/bin/time -a -f 'install elapsed=%e CPU=%P peakKiB=%M' -o "$RUNNER_TEMP/kv/setup.time" \
+            node scripts/performance/prepare-installed-runtime.mjs "$RUNNER_TEMP/kv/p" "$npm_config_cache" > "$RUNNER_TEMP/kv/install.log" 2>&1 || { tail -30 "$RUNNER_TEMP/kv/install.log"; exit 1; }
+          node scripts/performance/kv-engine.mjs --setup "$npm_config_cache" > "$RUNNER_TEMP/kv/engine-setup.json"
+      - name: Run installed structural scenarios
+        id: structure
+        if: github.event_name == 'pull_request' || inputs.suite == 'structure'
+        env:
+          CASE_MODE: ${{ matrix.mode }}
+          CASE_PROVIDER: ${{ matrix.provider }}
+          PI_KV_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/kv"
+          export TMPDIR="$root/tmp" npm_config_cache="$root/cache"
+          cases='long automatic oneShot subagent'
+          if [ "$CASE_MODE" = daemon ]; then cases="$cases reconnect"; fi
+          failed=0
+          if [ "$CASE_MODE" = direct ] && [ "$CASE_PROVIDER" = openai-completions ]; then
+            cases="$cases peers1 peers16"
+            node --import tsx --import ./scripts/isolate-registry.mjs --test \
+              packages/pi-better-server/test/background-notification-reads.test.ts > "$root/notification-budget.log" 2>&1 || failed=1
+          fi
+          for case_id in $cases; do
+            deadline_ms=$(( (780 + $(<"$root/setup-start") - $(date +%s)) * 1000 ))
+            node scripts/performance/watch-installed-kv.mjs "$root/watch-$case_id" --deadline-ms "$deadline_ms" \
+              node --import tsx scripts/performance/run-installed-kv.mjs \
+              "$root/p" "$root/$case_id" "$CASE_MODE" "$CASE_PROVIDER" "$case_id" structure || failed=1
+          done
+          exit "$failed"
+      - name: Run installed long-context case
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (github.event_name == 'pull_request' || inputs.suite == 'long') }}
+        env:
+          CASE_MODE: ${{ matrix.mode }}
+          CASE_PROVIDER: ${{ matrix.provider }}
+          PI_KV_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/kv"
+          export TMPDIR="$root/tmp" npm_config_cache="$root/cache" PI_KV_CACHE="$root/cache"
+          deadline_ms=$(( (780 + $(<"$root/setup-start") - $(date +%s)) * 1000 ))
+          node scripts/performance/watch-installed-kv.mjs "$root/watch-measured" --deadline-ms "$deadline_ms" \
+            node --import tsx scripts/performance/run-installed-kv.mjs \
+            "$root/p" "$root/measured" "$CASE_MODE" "$CASE_PROVIDER" long measured
+      - name: Retain report and failure evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installed-kv-${{ matrix.mode }}-${{ matrix.provider }}
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/kv/setup.time
+            ${{ runner.temp }}/kv/engine-setup.json
+            ${{ runner.temp }}/kv/p/prepared.json
+            ${{ runner.temp }}/kv/*/report.json
+            ${{ runner.temp }}/kv/watch*/watchdog.json

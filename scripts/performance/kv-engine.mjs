@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,19 +11,28 @@ import { sha256 } from "./kv-prefix.mjs";
 
 const release = "b7550";
 const assets = {
-  "darwin-arm64": ["macos-arm64", "92d66bee864840ab7cb01fb6cf40dd22411cc51e973ea72b42174d59910bf81b"],
-  "linux-x64": ["ubuntu-x64", "04639404544d44f5d5da4e5632ab1208117f648550961b9b234b7be2dae8cc40"],
+  "darwin-arm64": ["macos-arm64", "92d66bee864840ab7cb01fb6cf40dd22411cc51e973ea72b42174d59910bf81b", "676c67a1a814641ac21eacbb0d0d972aa9da7fca5a621ed975f11956ca95fbdc"],
+  "linux-x64": ["ubuntu-x64", "04639404544d44f5d5da4e5632ab1208117f648550961b9b234b7be2dae8cc40", "7adcd29cc7756b77e2ed16fc1893a510a819816517d31a5963165d1e74cf0727"],
 };
 const modelRevision = "499bc8821c6b12b4e53c5bffcb21ec206f212d81";
 export const modelSha256 = "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d";
 export const seed = 42;
 const completionDeadlineMs = 110_000;
 const watchdogMs = 170_000;
+const defaultContext = 24_576;
+const threads = 4;
+
+export function pinnedEngineIdentity(platform = process.platform, arch = process.arch, context = defaultContext) {
+  const key = `${platform}-${arch}`;
+  assert.ok(Object.hasOwn(assets, key), `Unsupported llama-server platform ${key}`);
+  const [, engineSha256, executableSha256] = assets[key];
+  return { engine: "llama-server-cpu", release, engineSha256, executableSha256, modelSha256, modelRevision,
+    context, seed, slot: 0, threads, outputTokens: 1, completionDeadlineMs, watchdogMs };
+}
 
 function pins(cache) {
-  const platform = `${process.platform}-${process.arch}`;
-  assert.ok(Object.hasOwn(assets, platform), `Unsupported llama-server platform ${platform}`);
-  const [target, engineSha256] = assets[platform];
+  const { engineSha256 } = pinnedEngineIdentity();
+  const [target] = assets[`${process.platform}-${process.arch}`];
   const archive = `llama-${release}-bin-${target}.tar.gz`;
   return { archive: join(cache, archive), model: join(cache, "stories260K.gguf"), engineSha256,
     engineUrl: `https://github.com/ggml-org/llama.cpp/releases/download/${release}/${archive}`,
@@ -66,8 +76,10 @@ async function loopbackPort() {
   return port;
 }
 
-export async function startEngine({ cache, work, context = 24_576 }) {
+export async function startEngine({ cache, work, context = defaultContext, deadlines, threadsBatch = threads }) {
   const started = performance.now();
+  const identity = pinnedEngineIdentity(process.platform, process.arch, context);
+  assert.ok(Number.isSafeInteger(threadsBatch) && threadsBatch >= 1 && threadsBatch <= 8, "invalid CPU batch thread count");
   const { archive, model, engineSha256 } = pins(cache);
   verify(archive, engineSha256);
   verify(model, modelSha256);
@@ -75,13 +87,12 @@ export async function startEngine({ cache, work, context = 24_576 }) {
   const extracted = spawnSync("tar", ["-xzf", archive, "-C", unpack], { encoding: "utf8", timeout: 10_000 });
   assert.equal(extracted.status, 0, extracted.error?.message ?? extracted.stderr);
   const executable = join(unpack, `llama-${release}`, "llama-server");
-  const executableSha256 = sha256(readFileSync(executable));
+  verify(executable, identity.executableSha256);
   const port = await loopbackPort();
   const log = join(work, "llama-server.log");
   const fd = openSync(log, "w", 0o600);
-  const threads = 4;
   const args = ["--model", model, "--host", "127.0.0.1", "--port", String(port), "--ctx-size", String(context),
-    "--parallel", "1", "--seed", String(seed), "--threads", String(threads), "--threads-batch", String(threads), "--poll", "0", "--poll-batch", "0",
+    "--parallel", "1", "--seed", String(seed), "--threads", String(threads), "--threads-batch", String(threadsBatch), "--poll", "0", "--poll-batch", "0",
     "--device", "none", "--n-gpu-layers", "0", "--no-op-offload", "--fit", "off", "--no-context-shift",
     "--override-kv", `llama.context_length=int:${context}`, "--flash-attn", "on", "--cache-ram", "0", "--ctx-checkpoints", "0",
     "--slot-save-path", unpack, "--no-webui"];
@@ -91,12 +102,17 @@ export async function startEngine({ cache, work, context = 24_576 }) {
   let spawnError;
   child.on("error", error => { spawnError = error; });
   const closed = new Promise(resolve => child.once("close", resolve));
-  const watchdog = setTimeout(() => child.kill("SIGKILL"), watchdogMs);
+  const limits = deadlines ?? { headerMs: completionDeadlineMs, bodyMs: completionDeadlineMs, processMs: watchdogMs };
+  let watchdogFired = false;
+  const watchdog = setTimeout(() => { watchdogFired = true; child.kill("SIGKILL"); }, limits.processMs);
   async function close() {
     clearTimeout(watchdog);
     child.kill("SIGTERM");
     const kill = setTimeout(() => child.kill("SIGKILL"), 2_000);
-    try { await closed; } finally {
+    try {
+      await closed;
+      assert.ok(!watchdogFired, "llama-server process watchdog fired");
+    } finally {
       clearTimeout(kill);
       rmSync(unpack, { recursive: true, force: true });
     }
@@ -132,29 +148,78 @@ export async function startEngine({ cache, work, context = 24_576 }) {
     const startup = readFileSync(log, "utf8");
     assert.match(startup, /offloaded 0\/\d+ layers to GPU/);
     assert.match(startup, /CPU KV buffer size/);
-    return { close, identity: { release, engineSha256, executableSha256, modelSha256, modelRevision,
-      context, seed, slot: 0, threads, outputTokens: 1, completionDeadlineMs, watchdogMs,
-      engine: "llama-server-cpu", setupMs: performance.now() - started },
+    return { close, identity: { ...identity, setupMs: performance.now() - started,
+      ...(deadlines && { pid: child.pid, deadlines, threadsBatch }) },
     async reset() {
       const erased = await request("/slots/0?action=erase", {});
       assert.equal(erased.id_slot, 0, "wrong slot erased");
     },
-    async observe(prompt, expectedTokens) {
+    async observe(prompt, expectedTokens, onTokenized) {
       const { tokens } = await request("/tokenize", { content: prompt, add_special: true, parse_special: false });
+      onTokenized?.(tokens.length);
       assert.ok(tokens.length > 0 && tokens.length + 1 < context, "tokenized input exceeds context or is empty");
       if (expectedTokens) assert.ok(tokens.length >= expectedTokens.minCold && tokens.length <= expectedTokens.maxCold,
-        `initial: expected approximately 20K input tokens, got ${tokens.length}`);
-      const completion = await request("/completion", { prompt: tokens, seed, id_slot: 0,
-        cache_prompt: true, n_predict: 1, temperature: 0, stream: false }, completionDeadlineMs);
+        `initial: expected ${expectedTokens.minCold}–${expectedTokens.maxCold} input tokens, got ${tokens.length}`);
+      const input = { prompt: tokens, seed, id_slot: 0, cache_prompt: true, n_predict: 1, temperature: 0 };
+      const { completion, timing } = deadlines ? await measuredCompletion(port, input, deadlines)
+        : { completion: await request("/completion", { ...input, stream: false }, completionDeadlineMs) };
       return { request: sha256(prompt), slot: completion.id_slot, truncated: completion.truncated,
         total: tokens.length, evaluated: completion.tokens_evaluated, generated: completion.tokens_predicted,
         seed: completion.generation_settings?.seed, cache_n: completion.timings?.cache_n,
-        prompt_n: completion.timings?.prompt_n, prefillMs: completion.timings?.prompt_ms };
+        prompt_n: completion.timings?.prompt_n, prefillMs: completion.timings?.prompt_ms, ...timing };
     } };
   } catch (error) {
     await close().catch(cleanupError => console.error(`Engine cleanup failed: ${cleanupError.message}`));
     throw error;
   }
+}
+
+// Node's fetch dispatcher has its own header deadline. Use a dedicated loopback
+// client with independent absolute deadlines, including while reading SSE.
+function measuredCompletion(port, input, { headerMs, bodyMs }) {
+  const started = performance.now();
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify({ ...input, stream: true, return_tokens: true });
+    const req = httpRequest({ host: "127.0.0.1", port, path: "/completion", method: "POST", agent: false,
+      headers: { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } });
+    let bodyTimer;
+    const headersTimer = setTimeout(() => req.destroy(new Error(`llama-server completion header deadline (${headerMs} ms)`)), headerMs);
+    const fail = error => { clearTimeout(headersTimer); clearTimeout(bodyTimer); reject(error); };
+    req.on("error", fail);
+    req.on("response", res => {
+      clearTimeout(headersTimer);
+      const streamOpenMs = performance.now() - started;
+      bodyTimer = setTimeout(() => res.destroy(new Error(`llama-server completion body deadline (${bodyMs} ms)`)), bodyMs);
+      res.on("error", fail);
+      if (res.statusCode !== 200) {
+        res.destroy(new Error(`llama-server completion HTTP ${res.statusCode}`));
+        return;
+      }
+      let buffer = "", completion, firstTokenMs;
+      res.setEncoding("utf8");
+      res.on("data", data => {
+        buffer += data;
+        try {
+          let end;
+          while ((end = buffer.indexOf("\n")) !== -1) {
+            const line = buffer.slice(0, end).trimEnd();
+            buffer = buffer.slice(end + 1);
+            if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+            const chunk = JSON.parse(line.slice(6));
+            if ((chunk.tokens?.length || chunk.content?.length) && firstTokenMs === undefined) firstTokenMs = performance.now() - started;
+            if (chunk.stop === true) completion = chunk;
+          }
+          assert.ok(buffer.length <= 1_048_576, "oversized llama-server SSE frame");
+        } catch (error) { res.destroy(error); }
+      });
+      res.on("end", () => {
+        clearTimeout(bodyTimer);
+        if (!completion || firstTokenMs === undefined) return reject(new Error("llama-server stream lacked a token or final timings"));
+        resolve({ completion, timing: { streamOpenMs, firstTokenMs, completionMs: performance.now() - started } });
+      });
+    });
+    req.end(payload);
+  });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === new URL(import.meta.url).pathname) {

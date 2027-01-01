@@ -19,7 +19,7 @@ const defaultPaths = [
   ...harnessExtensionFilters.map(path => join(packages, "pi-better-harness", path)),
 ];
 
-function reply(res, api, index, output) {
+export function reply(res, api, index, output, { streamText = false } = {}) {
   const { text = "Acknowledged.", tool } = output;
   const id = String(index);
   res.writeHead(200, { "content-type": "text/event-stream" });
@@ -33,6 +33,11 @@ function reply(res, api, index, output) {
       : { id: `msg_${id}`, type: "message", role: "assistant", status: "completed",
         content: [{ type: "output_text", text, annotations: [] }] };
     send({ type: "response.output_item.added", output_index: 0, item: tool ? { ...item, arguments: "" } : { ...item, content: [] } });
+    if (!tool && streamText) {
+      send({ type: "response.content_part.added", item_id: item.id, output_index: 0, content_index: 0,
+        part: { ...item.content[0], text: "" } });
+      send({ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text });
+    }
     send({ type: "response.output_item.done", output_index: 0, item });
     send({ type: "response.completed", response: { id: `resp_${id}`, status: "completed", output: [item],
       usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } });

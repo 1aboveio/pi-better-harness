@@ -131,3 +131,71 @@ fixture's deadlines bound startup and HTTP exchanges, including response bodies.
 The structural fixture follows the local prompt-cache prototype's loopback
 provider approach. It adds default package selection, callback wakes, compaction
 evidence and the pinned engine replay.
+## Installed 153K KV cache rehearsal
+
+Use a fresh private root and a private npm cache. Long POSIX fixture paths use
+a disposable short Unix socket directory. The preparation step uses the pinned
+Pi installation from the installed runtime baseline and the candidate workspace
+archives. Run it from the SHA being measured.
+
+```sh
+npm ci --no-audit --no-fund
+node scripts/performance/prepare-installed-runtime.mjs "$trial_root/p" "$npm_config_cache"
+node scripts/performance/kv-engine.mjs --setup "$npm_config_cache"
+export PI_KV_CACHE="$npm_config_cache" PI_KV_SHA="$(git rev-parse HEAD)"
+node scripts/performance/watch-installed-kv.mjs "$trial_root/watch" \
+  node --import tsx scripts/performance/run-installed-kv.mjs "$trial_root/p" \
+  "$trial_root/long" direct openai-completions long measured
+```
+
+Use `restart measured` for the cold and post-restart checkpoint. `long measured`
+also exercises reload, a real Background completion, Goal pause and resume,
+and compaction with two follow-ups. Replace `direct` with `embedded` or `daemon`
+and `openai-completions` with `openai-responses` for independent trials. The
+Managed setup stages the installed artifact's verified private Node and runtime
+dependencies before starting Pi. Inference in every trial stays on loopback.
+The [hosted rehearsal](../../.github/workflows/installed-kv-rehearsal.yml)
+uses standard Linux x64 with six independently schedulable mode/provider jobs.
+A PR touching the rehearsal runs structural cases first, then the long
+measurement. The setup, structural work and engine share a 13-minute allowance
+from setup start within a 15-minute job limit. The remaining time is for
+checkout, runner setup and artifact collection. Use the elapsed setup and
+watchdog reports, plus the hosted job timestamps, to check the real critical
+path including runner scheduling. Manual `structure` and `long` selectors
+become available when the workflow is on the default branch.
+
+`report.json` names the case, source SHA, package and dependency digests,
+provider, native executor, live backends, recovery timings, expected turns,
+and actual engine observations. Use the trusted `installedKvManifest()` for
+the selected case and call `validateTrial()` on `report.turns`. Require
+`watchdog.status === "passed"`, `watchdog.samplingComplete === true` and
+the matching source SHA, mode, provider, scenario and engine pins. The
+shared `pinnedEngineIdentity(platform, arch, context)` export matches the
+#1427 20K verifier. That verifier selects its own trial and controls. Use
+the installed manifest and the installed control ID for this workload.
+The observation includes complete token counts, prefill time,
+and first-token time separate from stream-open time. Pi's scripted output and
+interaction timings are separate from engine measurements. Slot 0 is local to
+each fresh llama-server process and remains open across the foreground
+restart. Each measured run checks a short erased-slot control and then resets
+the slot before the installed cold turn. The short control and local CPU
+probes are reported separately from required long turns.
+
+`automatic structure` and `oneShot structure` verify installed workflows.
+`subagent structure` verifies one real worker, the exact owner wake and
+result, and a quiet peer. `reconnect structure` runs in `daemon` mode. It
+opens a new client socket, recovers the original hosted input receipt and
+history, and verifies that the next provider request keeps its prefix.
+`peers1 structure` and `peers16 structure` use separate fresh states and one
+identical Background completion each. Run those cases on the same machine
+with the same prepared inputs. The report records work in distinct setup,
+admission, idle, completion and result-inspection windows. Counter names
+describe observed read operations, bulk SQLite queries, directory scans and
+process-start calls. The idle and completion windows also group reads by
+process role and source type. The existing `background-notification-reads.test.ts`
+checks source-level notification budgets for the same peer counts. Resource
+sampling measures observed descendants and sums RSS, so shared pages may be
+counted more than once and short-lived children can fall between samples.
+Keep structural runs, logs and the native-engine result distinct. Upload the
+compact JSON and setup timings. Keep disposable session files and raw engine
+logs local.
