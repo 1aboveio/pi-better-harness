@@ -73,6 +73,17 @@ The Goal lane checks the actual prefix per session and real cache use per turn.
 Its Background task IDs vary across trials, so the ordinary lane supplies the
 byte-comparable request series used by the timing summary.
 
+For the retained `584980c5` calibration, run **ordinary** A and B from the
+exact `584980c564078cf83e740c0b43396e86cf5156e2` workload checkout with its
+locked dependencies. Its driver SHA-256 is
+`5dddf33fa10f0e16e32a2e925e50a8a13071fce39ea68290cd30e0f7c73b3162`.
+Use a separate pinned workload checkout for `hosted-goal-prefix/2`. Record
+that full commit and its driver digest once and use it for Goals and controls
+on both archive targets. With either workload checkout, set the archive target
+path and revision independently through `PI_HOSTED_NATIVE_TARGET` and
+`PI_HOSTED_NATIVE_REVISION`. Keep the original calibration samples and report
+the two workload identities separately.
+
 Preregister the exact revisions and workload, the order `A1 B1 B2 A2 ...`, and
 a policy file before collecting the complete A/A run. Use two independent A
 installs first. The short local dry run may use two pairs in this order. Before

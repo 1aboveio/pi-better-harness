@@ -15,6 +15,11 @@ import { hostedNativeTarget } from './hosted-native-target.mjs';
 const workspace = fileURLToPath(new URL('../../../..', import.meta.url));
 const [enginePath, modelPath, scale = '1', mode, goalControl, ...extra] = process.argv.slice(2);
 const goalWorkload = mode === 'goal';
+// The pinned stories260K vocabulary has 512 tokens. Leave several visible one-byte pieces
+// available to the model at each turn. llama.cpp accepts false as a hard exclusion alongside tools.
+const goalVisiblePieces = new Set([411, 418, 431, 444, 445, 447, 451, 457, 475, 477, 483]);
+const goalLogitBias = goalWorkload ? Array.from({ length: 512 }, (_, id) => [id, false])
+  .filter(([id]) => !goalVisiblePieces.has(id)) : undefined;
 const control = goalWorkload ? goalControl : mode;
 assert.ok(enginePath && modelPath && ['1', '16'].includes(scale) && [undefined, 'no-cache', 'prefix-drift'].includes(control) &&
   (goalWorkload || goalControl === undefined) && extra.length === 0,
@@ -38,7 +43,7 @@ const target = targetPath ? hostedNativeTarget(workspace, targetPath, targetRevi
 const runtimeRoot = target?.root ?? workspace;
 const rows = [], turns = [];
 const report = {
-  workload: goalWorkload ? 'hosted-goal-prefix/1' : 'hosted-input/1',
+  workload: goalWorkload ? 'hosted-goal-prefix/2' : 'hosted-input/1',
   host: target ? 'source-archive-daemon' : 'source-daemon', executor: 'native', target,
   trial: { id: randomUUID(), startedAt: Date.now(), runner: sha(hostname()) },
   unrelatedSessions: Number(scale), cacheEnabled: control !== 'no-cache', control: control ?? null, phases,
@@ -50,7 +55,8 @@ const report = {
   source: sourceProvenance(workspace), lockSha256: sha(readFileSync(join(workspace, 'package-lock.json'))),
   machine: { platform: process.platform, arch: arch(), release: release(), node: process.version,
     cpu: cpus()[0]?.model, cpus: cpus().length, memoryBytes: totalmem() },
-  inference: { modelSha256: modelSha, executableSha256: sha(readFileSync(engine)) },
+  inference: { modelSha256: modelSha, executableSha256: sha(readFileSync(engine)),
+    ...(goalWorkload && { generation: { allowedTokenIds: [...goalVisiblePieces], logitBiasSha256: digest(goalLogitBias) } }) },
   requests: rows, turns, starts: { daemon: 0, engine: 0 },
 };
 
@@ -180,7 +186,8 @@ async function run() {
         row.prefix = input.map(message => ({ role: message.role, sha256: digest(message) }));
       }
       const response = await engineFetch(req.url, { method: 'POST',
-        body: JSON.stringify({ ...settings, messages: input, tools, timings_per_token: true }) });
+        body: JSON.stringify({ ...settings, messages: input, tools, timings_per_token: true,
+          ...(goalWorkload && { logit_bias: goalLogitBias }) }) });
       assert.equal(response.status, 200, `inference HTTP ${response.status}`);
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       let buffered = '', generated = '', done = false;
@@ -303,6 +310,7 @@ async function run() {
       }
       assert.equal(assistant.role, 'assistant');
       assert.ok(text(assistant.content) && Number.isFinite(observation.clientFirstTokenMs), 'no generated text reached the client');
+      if (goalWorkload) assert.match(text(assistant.content), /^[A-Za-z0-9]$/, 'Goal fixture must generate one visible ASCII character');
       observation.assistantSha256 = sha(text(assistant.content));
       assert.equal(sha(generated), observation.assistantSha256, 'client output differs from hosted history');
       assert.equal(rows[index].generatedSha256, observation.assistantSha256, 'provider output differs from hosted history');

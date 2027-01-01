@@ -64,6 +64,8 @@ With the same locally available engine, model and locked dependencies, run:
 node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs \
   "$LLAMA_SERVER" "$STORIES_GGUF" 1 goal > "$REPORT_DIR/goal-prefix.json"
 node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs \
+  "$LLAMA_SERVER" "$STORIES_GGUF" 16 goal > "$REPORT_DIR/goal-prefix-16.json"
+node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs \
   "$LLAMA_SERVER" "$STORIES_GGUF" 1 goal prefix-drift > "$REPORT_DIR/goal-prefix-drift.json"
 node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs \
   "$LLAMA_SERVER" "$STORIES_GGUF" 1 goal no-cache > "$REPORT_DIR/goal-no-cache.json"
@@ -78,6 +80,18 @@ delivery path appends the completion and triggers its turn with no client
 prompt. The fixture turns off Goal automatic continuation to isolate that
 Background callback. Goal alone handles its pause and resume commands.
 
+With the `hosted-goal-prefix/1` fixture the engine could count one sampled
+token and emit no text. `hosted-goal-prefix/2` applies a llama.cpp `logit_bias`
+only on the Goal relay's upstream request. For the pinned 512-token model it
+excludes all tokens except a set of visible one-byte ASCII letters and digits.
+The engine still scores and chooses a token at temperature zero, with the same
+one-token cap, prompt, tools and real usage counters. The report records the
+allowed token IDs and bias digest. Every Goal turn requires visible streamed
+output, a first-token timing from the engine relay and the RPC client, and
+matching output hashes at the relay, client and hosted history. Engine builds
+used for this workload must support llama.cpp's boolean token exclusions with
+tool definitions present.
+
 The relay captures the actual provider-bound message, tool and settings
 digests in order. Only the first request is cold. The model uses a single CPU
 slot for the trial. Each warm request must append to the previous prefix and
@@ -90,7 +104,9 @@ appends paused guidance and the post-resume reconnect appends active guidance.
 the second request at the loopback relay. Its report must show high real reuse
 and a failed prefix check on that request. `no-cache` must show zero real reuse
 and an unchanged prefix on all warm requests. Both controls must fail their
-corresponding assertions. The ordinary run forwards unmodified messages.
+corresponding assertions after all seven turns emit visible output and persist
+their usage. A valid control also shuts down cleanly. The ordinary run forwards
+unmodified messages.
 
 Inspect `measurement` separately from `outcome` and `cleanupErrors`. Earlier
 native runs passed the request checks and failed daemon shutdown with a stale
@@ -102,7 +118,7 @@ reaps its children and removes the private directory on either outcome.
 ## Later A/B comparison
 
 Use the [native reinstall and paired calibration procedure](native-pairs.md)
-to prepare both targets and collect paired evidence with one driver revision.
+to prepare both targets and pin the workload revision for each lane.
 
 Run the same workload revision, locked dependencies for each checkout, pinned
 engine build and model, and runner when comparing the native versions. Keep
