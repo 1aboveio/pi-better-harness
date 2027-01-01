@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
-    currentSandboxPermissions, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveSubagentPermissions,
+    currentSandboxPermissions, watchSandboxPermissions, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveSubagentPermissions,
     SANDBOX_POLICY_CHANNEL, SANDBOX_POLICY_REQUEST_CHANNEL,
 } from "../permission-policy.ts";
 import { maybeBuildSandboxCommand } from "../sandbox.ts";
@@ -201,4 +201,54 @@ it('captures immutable Background policy alongside worker permissions for restor
  assert.equal(captured.backgroundPolicy.permissions.commands,false);
  background.permissions.commands=true;assert.equal(captured.backgroundPolicy.permissions.commands,false);
  assert.equal(currentSandboxPermissions(pi).backgroundPolicy.permissions.commands,true);
+});
+
+for (const asynchronous of [false, true]) it(`does not re-request policy from 16 pending launch watchers (async=${asynchronous})`, async () => {
+    const bus = new EventEmitter();
+    const events = { on: bus.on.bind(bus), emit(channel, data) {
+        if (asynchronous) queueMicrotask(() => bus.emit(channel, data));
+        else bus.emit(channel, data);
+    } };
+    const pi = { events };
+    let requests = 0;
+    const initial = { state: "enabled", permissions: main, subagentPermissions: child };
+    bus.on(SANDBOX_POLICY_REQUEST_CHANNEL, () => { requests++; events.emit(SANDBOX_POLICY_CHANNEL, initial); });
+    observeSandboxPermissions(pi);
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    await flush();
+    const captured = currentSandboxPermissions(pi);
+    await flush();
+    assert.ok(captured);
+    const revoked = new Set();
+    const notified = [];
+    const off = Array.from({ length: 16 }, (_, i) => watchSandboxPermissions(pi, (policy, invalid) => {
+        notified.push(i);
+        if (invalid || JSON.stringify(policy) !== JSON.stringify(captured)) revoked.add(i);
+    }));
+    assert.equal(bus.listenerCount(SANDBOX_POLICY_CHANNEL), 1);
+    requests = 0;
+    events.emit(SANDBOX_POLICY_CHANNEL, initial);
+    await flush();
+    assert.equal(requests, 0);
+    assert.equal(revoked.size, 0);
+    events.emit(SANDBOX_POLICY_CHANNEL, { ...initial, subagentPermissions: { ...child, commands: false } });
+    await flush();
+    assert.equal(revoked.size, 16);
+    assert.equal(requests, 0);
+    revoked.clear();
+    events.emit(SANDBOX_POLICY_CHANNEL, { ...initial, subagentPermissions: { ...child, commands: "invalid" } });
+    await flush();
+    assert.equal(revoked.size, 16);
+    for (const stop of off.slice(0, 8)) stop();
+    notified.length = 0;
+    events.emit(SANDBOX_POLICY_CHANNEL, initial);
+    await flush();
+    assert.deepEqual(notified.sort((a, b) => a - b), [8, 9, 10, 11, 12, 13, 14, 15]);
+
+    for (const stop of off.slice(8)) stop();
+    notified.length = 0;
+    events.emit(SANDBOX_POLICY_CHANNEL, { ...initial, subagentPermissions: { ...child, commands: false } });
+    await flush();
+    assert.deepEqual(notified, []);
+    assert.equal(requests, 0);
 });
