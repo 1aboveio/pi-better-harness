@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { createDisplayBranch } from "../src/display-branch.js";
+import { createBranchProjection } from "../src/display-branch.js";
 
 for (const index of ["intact", "missing parent", "wrong entry", "cycle", "replaced anchor"] as const) {
   test(`display rebuilds from the active branch with ${index}`, t => {
@@ -9,7 +9,7 @@ for (const index of ["intact", "missing parent", "wrong entry", "cycle", "replac
     const append = (content: string) => manager.appendMessage({ role: "user", content, timestamp: 1 });
     const root = append("root");
     const anchor = append("anchor");
-    const display = createDisplayBranch<string[]>((entries, previous = []) => [...previous, ...entries.map(e => e.id)]);
+    const display = createBranchProjection<string[]>((entries, previous = []) => [...previous, ...entries.map(e => e.id)]);
     assert.deepEqual(display.read(manager), [root, anchor]);
 
     if (index === "intact" || index === "wrong entry") manager.branch(root);

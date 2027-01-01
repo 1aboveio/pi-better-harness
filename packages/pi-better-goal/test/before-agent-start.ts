@@ -2,21 +2,25 @@
  * Invoke a `before_agent_start` handler the way pi's extension runner does.
  *
  * The runner normalizes one options object per turn and lets handlers mutate
- * `sections` in place; the rendered prompt is the base plus those sections.
- * Reading `.systemPrompt` off the handler's return therefore asserts a contract
- * pi does not have, and would pass even if the handler published nothing.
- *
- * Sections render in publication order, which is why goal guidance lands exactly
- * where the old appended string did.
+ * `sections` in place or return a tail `message`; the rendered prompt is the
+ * base plus those sections. Returning `systemPrompt` sets `forceSystemPrompt`
+ * and would hide every published section, so fail loudly if that happens.
  */
+export interface BeforeAgentStartMessage {
+  customType: string;
+  display: boolean;
+  content: string;
+  details?: unknown;
+}
+
 export async function invokeBeforeAgentStart(
   handlers: { get(event: string): ((...args: any[]) => unknown) | undefined },
   ctx: unknown,
   base = "base",
-): Promise<{ systemPrompt: string; sections: Record<string, string> }> {
+): Promise<{ systemPrompt: string; sections: Record<string, string>; message?: BeforeAgentStartMessage }> {
   const options: { sections: Record<string, string> } = { sections: {} };
   const returned = await handlers.get("before_agent_start")?.({ systemPromptOptions: options, systemPrompt: base }, ctx) as
-    | { systemPrompt?: string }
+    | { systemPrompt?: string; message?: BeforeAgentStartMessage }
     | undefined;
   // pi sets forceSystemPrompt whenever a handler returns `systemPrompt`, and the
   // request then carries that rendered snapshot instead of the sections. A caller
@@ -29,5 +33,6 @@ export async function invokeBeforeAgentStart(
   return {
     systemPrompt: rendered.length > 0 ? `${base}\n\n${rendered.join("\n\n")}` : base,
     sections: options.sections,
+    ...(returned?.message ? { message: returned.message } : {}),
   };
 }

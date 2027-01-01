@@ -67,8 +67,10 @@ test("workflow metadata opts in through Pi's skill command provenance", async (t
   await handlers.get("input")?.({ source: "interactive", text: "/skill:fixture implement task" }, ctx);
   assert.equal(currentWorkflowOwner(entries)?.name, "fixture");
   const prompt = await invokeBeforeAgentStart(handlers, ctx, "base");
-  assert.match(prompt.systemPrompt, /Only coordinate work/);
-  assert.doesNotMatch(prompt.systemPrompt, /Keep working through clear low-risk next steps/);
+  assert.equal(prompt.systemPrompt, "base");
+  assert.deepEqual(prompt.sections, {});
+  assert.match(prompt.message?.content ?? "", /Only coordinate work/);
+  assert.doesNotMatch(prompt.message?.content ?? "", /Keep working through clear low-risk next steps/);
 
   await commands.get("goal")?.handler("/skill:fixture implement task", ctx);
   assert.equal(currentGoalSnapshot(ctx)?.command?.path, skillPath);
@@ -86,7 +88,8 @@ test("workflow metadata opts in through Pi's skill command provenance", async (t
   assert.match(userMessages[1]?.content ?? "", /Continue the existing goal/);
   assert.equal(currentWorkflowOwner(entries)?.name, "fixture");
   const resumed = await invokeBeforeAgentStart(handlers, ctx, "base");
-  assert.match(resumed.systemPrompt, /Only coordinate work/);
+  assert.equal(resumed.systemPrompt, "base");
+  assert.match(resumed.message?.content ?? "", /Only coordinate work/);
   await tools.get("release_workflow")!.execute("release", {}, undefined, undefined, toolContext(ctx));
   assert.equal(currentWorkflowOwner(entries), null);
   assert.equal(currentGoalSnapshot(ctx)?.status, "paused");
@@ -99,7 +102,8 @@ test("workflow metadata opts in through Pi's skill command provenance", async (t
   await handlers.get("session_start")?.({ reason: "resume" }, ctx);
   assert.equal(currentGoalSnapshot(ctx)?.status, "paused");
   const unavailable = await invokeBeforeAgentStart(handlers, ctx, "base");
-  assert.match(unavailable.systemPrompt, /no longer a registered, valid skill/);
+  assert.equal(unavailable.systemPrompt, "base");
+  assert.match(unavailable.message?.content ?? "", /no longer a registered, valid skill/);
   assert.equal(currentWorkflowOwner(entries), null, "a stale skill path loses ownership on resume");
   await commands.get("harness-settings")?.handler("workflow clear", ctx);
   assert.equal(currentWorkflowOwner(entries), null);
@@ -224,9 +228,11 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   await goalHandlers.get("input")?.({ source: "interactive", text: "/skill:resolve-issues #312" }, ctx);
   assert.deepEqual(currentWorkflowOwner(entries), rushOwner);
   const prompt = await invokeBeforeAgentStart(goalHandlers, ctx, "base");
-  assert.match(prompt.systemPrompt, /Coordinate the rush run/, "resumed turns carry the coordinator's instructions");
-  assert.doesNotMatch(prompt.systemPrompt, /Active objective:/, "Harness owns the structured outcome text");
-  assert.match(prompt.systemPrompt, /Complete the goal only after the workflow completion audit/);
+  assert.equal(prompt.systemPrompt, "base");
+  assert.deepEqual(prompt.sections, {});
+  assert.match(prompt.message?.content ?? "", /Coordinate the rush run/, "resumed turns carry the coordinator's instructions");
+  assert.doesNotMatch(prompt.message?.content ?? "", /Active objective:/, "Harness owns the structured outcome text");
+  assert.match(prompt.message?.content ?? "", /Complete the goal only after the workflow completion audit/);
   const synced = await harnessTools.get("update_todo")!.execute("bind", { workflow: { path: planPath, revision: 1 } }, undefined, undefined, toolContext(ctx));
   assert.equal((synced.details as { runId: string }).runId, "run-1");
 
@@ -352,18 +358,23 @@ test("an escape-paused workflow goal puts the paused instruction before, and ove
   await handlers.get("agent_end")?.({ messages: [{ role: "assistant", content: [], stopReason: "aborted" }] }, ctx);
   assert.equal(currentGoalSnapshot(ctx)?.pauseReason, "interrupt");
 
-  const prompt = (await invokeBeforeAgentStart(handlers, ctx, "base")).systemPrompt;
+  const promptResult = await invokeBeforeAgentStart(handlers, ctx, "base");
+  assert.equal(promptResult.systemPrompt, "base");
+  assert.deepEqual(promptResult.sections, {});
+  const prompt = promptResult.message?.content ?? "";
   const paused = prompt.indexOf("paused because the user pressed escape");
   const override = prompt.indexOf("this overrides the workflow instructions below");
   const workflow = prompt.indexOf("Follow the workflow instructions below");
   const skillText = prompt.indexOf("Only coordinate work.");
-  assert.ok(paused > 0 && override > paused, "the paused instruction states that it overrides the workflow");
+  assert.ok(paused >= 0 && override > paused, "the paused instruction states that it overrides the workflow");
   assert.ok(workflow > override && skillText > workflow, "the workflow text follows the paused instruction");
   assert.match(prompt, /with a choice that means proceed/);
 
   await commands.get("goal")?.handler("settings conversational-resume off", ctx);
   await handlers.get("session_start")?.({ reason: "reload" }, ctx);
-  const disabled = (await invokeBeforeAgentStart(handlers, ctx, "base")).systemPrompt;
+  const disabledResult = await invokeBeforeAgentStart(handlers, ctx, "base");
+  assert.equal(disabledResult.systemPrompt, "base");
+  const disabled = disabledResult.message?.content ?? "";
   assert.equal(currentGoalSnapshot(ctx)?.status, "paused", "reloading the saved control never resumes the goal");
   assert.match(disabled, /do not continue the goal's work until it is resumed/);
   assert.match(disabled, /this overrides the workflow instructions below/);
@@ -380,14 +391,18 @@ test("an escape-paused workflow goal puts the paused instruction before, and ove
   assert.equal(currentGoalSnapshot(ctx)?.status, "paused");
   assert.equal(currentGoalSnapshot(ctx)?.pauseReason, undefined);
   assert.ok(currentWorkflowOwner(entries), "legacy replay retains the workflow owner");
-  const legacy = (await invokeBeforeAgentStart(handlers, ctx, "base")).systemPrompt;
+  const legacyResult = await invokeBeforeAgentStart(handlers, ctx, "base");
+  assert.equal(legacyResult.systemPrompt, "base");
+  const legacy = legacyResult.message?.content ?? "";
   assert.match(legacy, /do not continue the goal's work until it is resumed/);
   assert.match(legacy, /this overrides the workflow instructions below/);
   assert.doesNotMatch(legacy, /pressed escape|goal_resume/,
     "a legacy pause neither invents an Escape nor allows conversational resume");
 
   await commands.get("goal")?.handler("resume", ctx);
-  const running = (await invokeBeforeAgentStart(handlers, ctx, "base")).systemPrompt;
+  const runningResult = await invokeBeforeAgentStart(handlers, ctx, "base");
+  assert.equal(runningResult.systemPrompt, "base");
+  const running = runningResult.message?.content ?? "";
   assert.doesNotMatch(running, /pressed escape|overrides the workflow/);
   await handlers.get("session_shutdown")?.({}, ctx);
 });

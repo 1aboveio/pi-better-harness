@@ -142,7 +142,7 @@ function createTaskContextHarness(options: {
       await commands.get("goal")!.handler(args, ctx);
     },
     async prompt(base = "base prompt") {
-      return invokeBeforeAgentStart(handlers, ctx, base) as Promise<{ systemPrompt?: string } | undefined>;
+      return invokeBeforeAgentStart(handlers, ctx, base);
     },
     async shutdown() {
       await handlers.get("session_shutdown")?.({}, ctx);
@@ -211,15 +211,19 @@ test("standalone Goal keeps its objective prompts when no Harness runtime is pre
 
   const active = await harness.prompt();
   assert.equal(harness.requests.at(-1)?.action, "inspect");
-  assert.match(active?.systemPrompt ?? "", /Pi Better Goal active objective: watch the build/);
+  assert.equal(active.systemPrompt, "base prompt");
+  assert.deepEqual(active.sections, {});
+  assert.match(active.message?.content ?? "", /Pi Better Goal active objective: watch the build/);
   assert.equal(harness.requests.at(-1)?.enabled, undefined, "no provider leaves enabled undefined");
 
   await harness.handlers.get("agent_end")?.(abortedOutcome, harness.ctx);
   const paused = await harness.prompt();
-  assert.match(paused?.systemPrompt ?? "", /paused because the user pressed escape/);
-  assert.match(paused?.systemPrompt ?? "", /Goal: watch the build/);
-  assert.match(paused?.systemPrompt ?? "", /do not continue the goal's work/);
-  assert.match(paused?.systemPrompt ?? "", /Call goal_resume only when/);
+  assert.equal(paused.systemPrompt, "base prompt");
+  assert.deepEqual(paused.sections, {});
+  assert.match(paused.message?.content ?? "", /paused because the user pressed escape/);
+  assert.match(paused.message?.content ?? "", /Goal: watch the build/);
+  assert.match(paused.message?.content ?? "", /do not continue the goal's work/);
+  assert.match(paused.message?.content ?? "", /Call goal_resume only when/);
 
   await harness.shutdown();
 });
@@ -233,19 +237,21 @@ test("Harness presence suppresses duplicate Goal outcome text while enabled or o
     assert.equal(latestRequest(harness).objective, "watch the build", "start still seeds the raw trigger");
 
     const active = await harness.prompt();
-    assert.doesNotMatch(active?.systemPrompt ?? "", /Pi Better Goal active objective/);
-    assert.ok(!(active?.systemPrompt ?? "").includes("watch the build"), "the outcome text is not duplicated");
+    assert.equal(active.systemPrompt, "base prompt");
+    assert.equal(active.message, undefined, "the outcome text is not duplicated");
     assert.equal(harness.requests.at(-1)?.action, "inspect");
     assert.equal(harness.requests.at(-1)?.enabled, providerEnabled, "a present Harness reports its on/off state");
 
     await harness.handlers.get("agent_end")?.(abortedOutcome, harness.ctx);
     const paused = await harness.prompt();
-    assert.doesNotMatch(paused?.systemPrompt ?? "", /Pi Better Goal active objective/);
-    assert.ok(!(paused?.systemPrompt ?? "").includes("watch the build"), "the paused prompt omits the raw objective");
-    assert.match(paused?.systemPrompt ?? "", /paused because the user pressed escape/);
-    assert.match(paused?.systemPrompt ?? "", /do not continue the goal's work/);
-    assert.match(paused?.systemPrompt ?? "", /Call goal_resume only when/);
-    assert.match(paused?.systemPrompt ?? "", /Never call it for questions/);
+    assert.equal(paused.systemPrompt, "base prompt");
+    assert.deepEqual(paused.sections, {});
+    assert.doesNotMatch(paused.message?.content ?? "", /Pi Better Goal active objective/);
+    assert.ok(!(paused.message?.content ?? "").includes("watch the build"), "the paused prompt omits the raw objective");
+    assert.match(paused.message?.content ?? "", /paused because the user pressed escape/);
+    assert.match(paused.message?.content ?? "", /do not continue the goal's work/);
+    assert.match(paused.message?.content ?? "", /Call goal_resume only when/);
+    assert.match(paused.message?.content ?? "", /Never call it for questions/);
 
     await harness.shutdown();
   }
@@ -265,10 +271,12 @@ test("Harness presence keeps background completion guidance without repeating th
   await harness.goal("ship the change");
 
   const update = await harness.prompt();
-  assert.match(update?.systemPrompt ?? "", /delegated background work running/);
-  assert.match(update?.systemPrompt ?? "", /inspected and integrated/);
-  assert.ok(!(update?.systemPrompt ?? "").includes("ship the change"));
-  assert.doesNotMatch(update?.systemPrompt ?? "", /Pi Better Goal active objective/);
+  assert.equal(update.systemPrompt, "base prompt");
+  assert.deepEqual(update.sections, {});
+  assert.match(update.message?.content ?? "", /delegated background work running/);
+  assert.match(update.message?.content ?? "", /inspected and integrated/);
+  assert.ok(!(update.message?.content ?? "").includes("ship the change"));
+  assert.doesNotMatch(update.message?.content ?? "", /Pi Better Goal active objective/);
 
   await harness.shutdown();
 });
@@ -285,7 +293,9 @@ test("a send limit hold does not tell the agent that progress stopped", async (t
   );
   await harness.start();
   t.after(() => harness.shutdown());
-  const prompt = (await harness.prompt())?.systemPrompt ?? "";
+  const update = await harness.prompt();
+  assert.equal(update.systemPrompt, "base prompt");
+  const prompt = update.message?.content ?? "";
   assert.match(prompt, /automatic continuation limit/i);
   assert.doesNotMatch(prompt, /no progress/);
   assert.match(prompt, /Only \/goal resume reopens this hold/);
@@ -311,10 +321,12 @@ test("Harness presence keeps the no-progress hold without repeating the objectiv
   await harness.start();
 
   const update = await harness.prompt();
-  assert.match(update?.systemPrompt ?? "", /Automatic Goal continuation is held for no progress/);
-  assert.match(update?.systemPrompt ?? "", /Only \/goal resume reopens this hold/);
-  assert.ok(!(update?.systemPrompt ?? "").includes("hold this objective"));
-  assert.doesNotMatch(update?.systemPrompt ?? "", /Pi Better Goal active objective/);
+  assert.equal(update.systemPrompt, "base prompt");
+  assert.deepEqual(update.sections, {});
+  assert.match(update.message?.content ?? "", /Automatic Goal continuation is held for no progress/);
+  assert.match(update.message?.content ?? "", /Only \/goal resume reopens this hold/);
+  assert.ok(!(update.message?.content ?? "").includes("hold this objective"));
+  assert.doesNotMatch(update.message?.content ?? "", /Pi Better Goal active objective/);
 
   await harness.shutdown();
 });
@@ -331,18 +343,20 @@ test("Harness presence suppresses Goal's workflow objective line but retains wor
   await standalone.start();
   await standalone.goal("/skill:fixture implement task");
   const standalonePrompt = await standalone.prompt();
-  assert.match(standalonePrompt?.systemPrompt ?? "", /Only coordinate work/);
-  assert.match(standalonePrompt?.systemPrompt ?? "", /Active objective: \/skill:fixture implement task/);
+  assert.equal(standalonePrompt.systemPrompt, "base prompt");
+  assert.match(standalonePrompt.message?.content ?? "", /Only coordinate work/);
+  assert.match(standalonePrompt.message?.content ?? "", /Active objective: \/skill:fixture implement task/);
   await standalone.shutdown();
 
   const harness = createTaskContextHarness({ skills, providerEnabled: false });
   await harness.start();
   await harness.goal("/skill:fixture implement task");
   const update = await harness.prompt();
-  assert.match(update?.systemPrompt ?? "", /Only coordinate work/, "workflow instructions are retained");
-  assert.match(update?.systemPrompt ?? "", /Complete the goal only after the workflow completion audit/);
-  assert.doesNotMatch(update?.systemPrompt ?? "", /Active objective:/);
-  assert.ok(!(update?.systemPrompt ?? "").includes("/skill:fixture implement task"), "Goal does not repeat the raw trigger");
+  assert.equal(update.systemPrompt, "base prompt");
+  assert.match(update.message?.content ?? "", /Only coordinate work/, "workflow instructions are retained");
+  assert.match(update.message?.content ?? "", /Complete the goal only after the workflow completion audit/);
+  assert.doesNotMatch(update.message?.content ?? "", /Active objective:/);
+  assert.ok(!(update.message?.content ?? "").includes("/skill:fixture implement task"), "Goal does not repeat the raw trigger");
   await harness.shutdown();
 });
 
