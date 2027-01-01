@@ -12,6 +12,19 @@ import {
 import { planBatchLaunches } from "../batch.mjs";
 
 describe("capacity gate — shared admission accounting", () => {
+    it("a Managed parent that consumes every refill yields to a waiting peer", () => {
+        let time = 0;
+        const reserve = createLaunchRate(() => time);
+        for (let i = 0; i < 32; i++) assert.equal(reserve(1, "A"), undefined);
+        let a = 0, b = 0;
+        for (let i = 0; i < 240; i++) {
+            time += 250;
+            if (!reserve(3, "A")) a += 3;
+            if (!reserve(1, "B")) b++;
+        }
+        assert.ok(a > 0 && b > 0, JSON.stringify({ a, b }));
+        assert.ok(a + b <= 720, "fairness must retain the 12 starts/s aggregate rate");
+    });
     it("process-local launch budgets charge failed starts without changing pending slots", () => {
         let now = 0;
         const owner = createCapacityGate(() => 0);

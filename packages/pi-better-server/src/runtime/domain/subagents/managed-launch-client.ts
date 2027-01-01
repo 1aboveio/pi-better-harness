@@ -90,7 +90,10 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         });
         signal?.throwIfAborted();
         dispatched = true;
-        return await client.request("runtime_launch_subagent", { authority: { id, secret } });
+        return await client.request("runtime_launch_subagent", { authority: { id, secret },
+            ...(embedded && hello.capabilities?.includes("runtime-subagent-request-class-v1") && {
+                requestClass: tool.startsWith("subagent_spawn") ? "launch" : "control",
+            }) });
     } catch (error) {
         launchFailure = error;
         if (!dispatched) signal?.throwIfAborted();

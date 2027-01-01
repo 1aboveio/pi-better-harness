@@ -229,8 +229,10 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
       try {
         const readTree = tree.prepare(`SELECT json_extract(a.value,'$.id') AS id, json_extract(a.value,'$.delegation.depth') AS depth
           FROM subagent_launch_intents, json_each(attempts) AS a WHERE json_extract(a.value,'$.delegation.root')=? ORDER BY depth`);
-        const deadline = Date.now() + 10000;
         for (const level of [1, 2, 3]) {
+          // Each admitted child has its own startup and model turn. The test's
+          // outer timeout still bounds the full restart and all three levels.
+          const deadline = Date.now() + 10000;
           const file = join(root, `nested-${level}-tool-result.json`);
           while (!existsSync(file)) {
             const rows = readTree.all(top.details.runId);

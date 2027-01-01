@@ -84,7 +84,9 @@ export function createLaunchRate(now = () => performance.now()) {
     const startsPerSecond = 12;
     let sampled = now();
     let balance = burst * 1000;
-    return count => {
+    const waiting = new Map();
+    // Direct has one caller. Managed supplies the verified parent identity.
+    return (count, parent = undefined) => {
         if (count <= 0)
             return;
         if (count > burst)
@@ -93,11 +95,21 @@ export function createLaunchRate(now = () => performance.now()) {
         balance = Math.min(burst * 1000, balance + (time - sampled) * startsPerSecond);
         sampled = time;
         const needed = count * 1000;
-        if (balance < needed) {
-            const backoff = Math.max(250, Math.ceil((needed - balance) / startsPerSecond));
-            return `Subagent launch rate capacity reached. Retry after ${backoff} ms.`;
+        for (const [owner, expires] of waiting) {
+            if (expires > time)
+                break;
+            waiting.delete(owner);
         }
-        balance -= needed;
+        const first = waiting.keys().next().value;
+        if ((first === undefined || first === parent) && balance >= needed) {
+            balance -= needed;
+            waiting.delete(parent);
+            return;
+        }
+        if (parent !== undefined && waiting.size < 32 && !waiting.has(parent))
+            waiting.set(parent, time + 5000);
+        const backoff = Math.max(250, Math.ceil((needed - balance) / startsPerSecond));
+        return `Subagent launch rate capacity reached. Retry after ${backoff} ms.`;
     };
 }
 export function withLaunchRate(gate, charge) {

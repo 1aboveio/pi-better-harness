@@ -400,7 +400,7 @@ describe("registered extension path: main-window navigator actions", () => {
             assert.match(nav.notices.at(-1).message, /failed.*Durable cancellation unavailable/s);
             const result = await nav.tools.get("subagent_stop").execute("stop-history", { id });
             assert.equal(result.isError, true);
-            assert.match(result.content[0].text, /Durable cancellation unavailable/);
+            assert.match(result.content[0].text, /exact parked assignment owner is required/);
             assert.deepEqual(registry.readParkRecord(id), original);
             await nav.shutdown();
             await nav.start();

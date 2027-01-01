@@ -475,6 +475,8 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const pressureId = (await observer.call(launch(prompt))).details?.runId;
     assert.ok(pressureId);
     await until("pressure worker bootstrapped", () => requests.includes(prompt) ? true : undefined);
+    await until("control foreground has a cold adapter", async () =>
+      (await owner.call({ tool: "subagent-state" }))?.state === "prepared" ? true : undefined);
     workerPids.add(JSON.parse(String(operation(pressureId)?.data)).writerPid);
     const bad = { ...launch("bad").params, isolation: false, git_clone_workspace: true };
     const batch = { tool: "subagent_spawn_batch", key: "burst", params: { shared: bad, onCapacity: "launch-available",
@@ -484,10 +486,20 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     const burst = observer.call(batch);
     void burst.catch(() => undefined);
     await until("burst began charging slots", () => journal.admissionStatus().chargedStarts > before.chargedStarts ? true : undefined);
+    const stopped = owner.call({ tool: "launch-adapter-pressure", params: { id: pressureId } });
     const peerLaunch = owner.call(launch("peer-during-burst"));
-    const stopped = owner.call(control("subagent_stop", pressureId));
-    const [failures, peer, cancellation] = await Promise.all([burst, peerLaunch, stopped]);
-    assert.equal(cancellation.status, "requested", JSON.stringify(cancellation));
+    const [failures, peer, overloaded] = await Promise.all([burst, peerLaunch, stopped]);
+    assert.ok(overloaded.cold && overloaded.warm, JSON.stringify(overloaded));
+    const { cold, warm } = overloaded;
+    assert.equal(cold.state, "prepared");
+    assert.equal(warm.state, "active");
+    for (const wave of [cold, warm]) {
+      assert.equal(wave.queueRefusals, 60, JSON.stringify(wave));
+      assert.ok(wave.checksAtControl <= 9, JSON.stringify(wave)); // At most two proofs per admitted launch plus control.
+    }
+    assert.equal(overloaded.metrics.peakLaunchRequests, 4);
+    assert.equal(cold.response.status, "running");
+    assert.equal(warm.response.status, "requested", JSON.stringify(warm.response));
     assert.ok(failures.details.failed.length > 0 && failures.details.skipped.length > 0, JSON.stringify(failures.details));
     assert.ok(failures.details.failed.every(({ reason }: { reason: string }) => /Choose either live checkout/.test(reason)));
     assert.equal(failures.details.launched.length, 0);
@@ -516,7 +528,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     pressureAttempts = 2;
     const bounded = { failedStarts: failures.details.failed.length, skipped: failures.details.skipped.length,
       chargedBefore: before.chargedStarts, chargedAfter: after.chargedStarts, queuedOwners: after.queuedOwners,
-      peerId, pressureId, pressureBackgroundId, slotsAfterSubagents: 1, remainingReservations: count() };
+      peerId, pressureId, pressureBackgroundId, cold, warm, slotsAfterSubagents: 1, remainingReservations: count() };
     t.diagnostic(JSON.stringify({ bounded }));
     saveReport("launch-pressure-verified", { bounded });
     // Drain retry tickets before the independent crash scenario, even when a

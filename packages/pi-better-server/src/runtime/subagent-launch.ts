@@ -59,12 +59,13 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
   let adapter: Promise<{ host: any; inScope<T>(fn: () => T): T }> | undefined;
   let closing: Promise<void> | undefined;
   let commands = 0;
+  let launches = 0;
   let retryAt = 0;
   let failure: unknown;
   let localTimer: NodeJS.Timeout | undefined;
   let closed = false;
   const counters = { inspectionPolls: 0, claimAttempts: 0, claimWaitMs: 0, inspectionClaims: 0,
-    activeReads: 0, writerChecks: 0, safetyRechecks: 0, maintenancePasses: 0 };
+    activeReads: 0, writerChecks: 0, safetyRechecks: 0, maintenancePasses: 0, peakLaunchRequests: 0 };
   const recheckAbsent = (candidate: SharedSubagentOwner) => {
     counters.safetyRechecks++;
     return executionOwnerAbsent(candidate);
@@ -217,16 +218,25 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
     attachRecipient: observation.attach,
     lookup: (id: string) => journal.lookup(id),
     hasOwnedWork: () => commands !== 0 || journal.ownedSlots(owner).length !== 0,
-    async handle(command: Record<string, unknown>, admitting: () => boolean, enter: (launch: boolean) => (() => void) | undefined) {
+    async handle(command: Record<string, unknown>, admitting: () => boolean, enter: (control: boolean) => (() => void) | undefined) {
+      const control = command.requestClass === "control";
+      if (!control && launches >= 4) throw new Error("not_accepted: Subagent launch queue is full. Retry after 250 ms.");
+      const release = enter(control);
+      if (!release) throw new Error("not_accepted: Subagent request capacity. Retry after 250 ms.");
+      if (!control) counters.peakLaunchRequests = Math.max(counters.peakLaunchRequests, ++launches);
       commands++;
       try {
         const { host, inScope } = await openAdapter();
-        const result = await inScope(() => host.handle(command, undefined, admitting, enter));
+        const result = await inScope(() => host.handle(command, undefined, admitting));
         // A Goal can check for work before the next maintenance pass.
         // Observation failure must never turn an accepted launch into a retry.
         try { observation.refresh(); } catch { /* retry on the next tick */ }
         return result;
-      } finally { commands--; }
+      } finally {
+        commands--;
+        if (!control) launches--;
+        release();
+      }
     },
     status: () => failure === undefined ? { state: adapter ? "active" : "prepared" } : { state: "failed", reason: String(failure) },
     metrics: () => ({ ...counters, admission: journal.admissionStatus() }),

@@ -527,7 +527,7 @@ export class ManagedSubagentHost {
                                 if (refusal || !host.managedCapacityAvailable(needed, supervisor) || !gate.tryReserve(count, cap)) return false;
                                 if (host.current.continuation) host.nextContinuationAt = Date.now() + 125;
                                 else if (!supervisor) {
-                                    refusal = host.launchRate(count);
+                                    refusal = host.launchRate(count, JSON.stringify([host.current.pid, host.current.start]));
                                     if (refusal) { gate.release(count); return false; }
                                 }
                                 return true;
@@ -733,23 +733,24 @@ export class ManagedSubagentHost {
             runId: meta.id, sessionId: meta.sessionId, status: meta.status,
         })) }, content: [{ type: "text", text: `Original launch ${status}; no replacement attempt was dispatched.` }] };
     }
-    handle(command: Record<string, unknown>, onAccepted?: (id: string) => void, admitting = () => true,
-        enterSharedRequest?: (launch: boolean) => (() => void) | undefined) {
-        if (Object.keys(command).some(key => !["id", "type", "authority"].includes(key))) return Promise.reject(new Error("unsupported launch field"));
+    handle(command: Record<string, unknown>, onAccepted?: (id: string) => void, admitting = () => true) {
+        const fields = this.shared ? ["id", "type", "authority", "requestClass"] : ["id", "type", "authority"];
+        if (Object.keys(command).some(key => !fields.includes(key))) return Promise.reject(new Error("unsupported launch field"));
         if (this.shared) {
-            return Promise.resolve().then(async () => {
+            return Promise.resolve().then(() => {
                 const record = this.grant(command.authority);
                 this.shared!.verify();
                 const launch = record.tool.startsWith("subagent_spawn");
-                const release = enterSharedRequest?.(launch);
-                if (enterSharedRequest && !release) throw new Error("not_accepted: Subagent request capacity. Retry after 250 ms.");
-                try {
-                    if (!launch) return await this.sharedControl(record);
-                    return await this.dispatch(() => {
-                        if (!admitting()) throw new Error("not_accepted: Embedded admissions are fenced");
-                        return this.grant(command.authority);
-                    }, command.authority, onAccepted);
-                } finally { release?.(); }
+                if (command.requestClass !== undefined && command.requestClass !== (launch ? "launch" : "control")) {
+                    throw new Error("not_accepted: Subagent request class does not match the launch grant");
+                }
+                if (!launch) return this.sharedControl(record);
+                return this.dispatch(() => {
+                    if (!admitting()) throw new Error("not_accepted: Embedded admissions are fenced");
+                    const current = this.grant(command.authority);
+                    if (!current.tool.startsWith("subagent_spawn")) throw new Error("not_accepted: Subagent launch grant changed");
+                    return current;
+                }, command.authority, onAccepted);
             });
         }
         return Promise.resolve().then(() => {

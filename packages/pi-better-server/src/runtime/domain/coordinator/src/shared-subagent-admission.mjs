@@ -22,15 +22,19 @@ export function admitSharedSubagent(context, parent, count, free) {
     const { burst, startsPerSecond, queueLimit, ticketMs, retryMs } = SHARED_SUBAGENT_ADMISSION;
     // Millitokens allow refill without rounding away the remainder on each request.
     const saved = db.prepare("SELECT balance,sampled_ms FROM shared_subagent_launch_rate_v1 WHERE singleton=1").get();
-    const sampled = Math.max(now, Number(saved?.sampled_ms ?? now));
+    const previousSample = Number(saved?.sampled_ms ?? now);
+    // Preserve spent tokens on a clock rollback, but rebase even a refused
+    // reservation so a replacement owner can refill from the corrected time.
+    if (now < previousSample)
+        db.prepare("UPDATE shared_subagent_launch_rate_v1 SET sampled_ms=? WHERE singleton=1").run(now);
     const balance = Math.min(burst * 1000, Number(saved?.balance ?? burst * 1000)
-        + (sampled - Number(saved?.sampled_ms ?? now)) * startsPerSecond);
+        + Math.max(0, now - previousSample) * startsPerSecond);
     db.prepare("DELETE FROM shared_subagent_launch_queue_v1 WHERE expires_ms<=? OR expires_ms>?").run(now, now + ticketMs);
     const first = db.prepare("SELECT parent FROM shared_subagent_launch_queue_v1 ORDER BY seq LIMIT 1").get()?.parent;
     const needed = count * 1000;
     if ((first === undefined || first === parent) && free && balance >= needed) {
         db.prepare(`INSERT INTO shared_subagent_launch_rate_v1 VALUES (1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET
-            balance=excluded.balance,sampled_ms=excluded.sampled_ms,starts=starts+excluded.starts`).run(balance - needed, sampled, count);
+            balance=excluded.balance,sampled_ms=excluded.sampled_ms,starts=starts+excluded.starts`).run(balance - needed, now, count);
         if (first === parent)
             db.prepare("DELETE FROM shared_subagent_launch_queue_v1 WHERE parent=?").run(parent);
         return { admitted: true };

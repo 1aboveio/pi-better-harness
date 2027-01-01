@@ -9,6 +9,31 @@ import { cleanupHarnesses, createHarness } from "./support.ts";
 
 afterEach(cleanupHarnesses);
 
+test("shared launch refill rebases a refused request across connections after a backward clock change", t => {
+    const root = join(realpathSync(dirname(createHarness().path)), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    let now = 3_600_000;
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const a = openStore({ path, sharedBackground: true, now: () => now });
+    const b = openStore({ path, sharedBackground: true, now: () => now });
+    t.after(() => { a.close(); b.close(); });
+    const first = a.sharedSubagentLaunchJournal(), peer = b.sharedSubagentLaunchJournal();
+    const writer = { instance: "original", pid: 100, start: "parent" };
+    first.accept("owner", "burst", "payload", writer);
+    assert.equal(first.reserveBounded("owner", "burst", writer, 32).admitted, true);
+    first.finish("owner", "burst", writer, {});
+    now = 0;
+    first.accept("owner", "corrected", "payload", writer);
+    assert.deepEqual(first.reserveBounded("owner", "corrected", writer, 1), { admitted: false, reason: "launch-rate", retryAfterMs: 250 });
+    first.finish("owner", "corrected", writer, {});
+    now = 250;
+    const successor = { ...writer, instance: "replacement" };
+    peer.accept("owner", "retry", "payload", successor);
+    assert.equal(peer.reserveBounded("owner", "retry", successor, 3).admitted, true);
+    assert.equal(peer.reserveBounded("owner", "retry", successor, 1).admitted, false);
+    assert.equal(peer.admissionStatus().chargedStarts, 35);
+});
+
 test("delegation charges survive coordinator reopen and bound starts and continuations independently", () => {
     const fixture = createHarness();
     const first = fixture.store.subagentLaunchJournal();

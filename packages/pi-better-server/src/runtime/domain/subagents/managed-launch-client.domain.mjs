@@ -98,7 +98,10 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
         });
         signal?.throwIfAborted();
         dispatched = true;
-        return await client.request("runtime_launch_subagent", { authority: { id, secret } });
+        return await client.request("runtime_launch_subagent", { authority: { id, secret },
+            ...(embedded && hello.capabilities?.includes("runtime-subagent-request-class-v1") && {
+                requestClass: tool.startsWith("subagent_spawn") ? "launch" : "control",
+            }) });
     }
     catch (error) {
         launchFailure = error;
