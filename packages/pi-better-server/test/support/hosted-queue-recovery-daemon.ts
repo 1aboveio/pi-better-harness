@@ -31,7 +31,7 @@ HostedInputStore.prototype.recordEvidence = function (sessionId, messageId, stag
   if (messageId === "checkpoint" && (fault === "no-receipt" || (fault === "late-evidence" && stage === "handedToPi"))) {
     throw new Error("injected receipt write failure");
   }
-  recordEvidence.call(this, sessionId, messageId, stage, evidence);
+  return recordEvidence.call(this, sessionId, messageId, stage, evidence);
 };
 HostedInputStore.prototype.complete = function (sessionId, messageId, response) {
   if (messageId === "checkpoint" && (fault === "no-receipt" || fault === "late-evidence")) throw new Error("injected reply write failure");
