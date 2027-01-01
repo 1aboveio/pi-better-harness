@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi Better Harness · Interactive demo</title>
+<style>
+  * { box-sizing: border-box }
+  :root {
+    color-scheme: dark;
+    --page: #191d21; --screen: #0e1216; --bar: #1c2228; --line: #323a41;
+    --ink: #f2f6fa; --muted: #a8b5c0; --green: #72e6c2; --gold: #f6c15d;
+    --active: #c0b2ff; --blue: #90cef2; --rule: #5a94b7; --red: #ff9e91;
+    --user: #1e3747; --hover: #222d33; --on-green: #0a2920;
+  }
+  :root.light {
+    color-scheme: light;
+    --page: #eff2f3; --screen: #fff; --bar: #f6f8f9; --line: #d4dce0;
+    --ink: #172125; --muted: #52616c; --green: #00664e; --gold: #915800;
+    --active: #6f47b1; --blue: #005888; --rule: #40769b; --red: #b22c1d;
+    --user: #e1f1fc; --hover: #edf3f5; --on-green: #fff;
+  }
+  body { margin: 0; min-height: 100svh; background: var(--page); color: var(--ink); display: grid; place-items: start center; font: 15px/1.45 system-ui,sans-serif }
+  button,input { color: inherit; font: inherit; border: none; padding: 0; background: transparent; min-width: 0 }
+  button,summary { cursor: pointer; touch-action: manipulation }
+  button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border-radius: 5px; min-height: 36px }
+  button:hover,summary:hover { background-color: var(--hover); color: var(--ink) }
+  button:disabled { cursor: default; opacity: .4; background: none }
+  :focus-visible { outline: 2px solid var(--green); outline-offset: -2px }
+  ::selection { background: var(--green); color: var(--on-green) }
+  [hidden] { display: none !important }
+  svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; flex-shrink: 0 }
+  main { width: min(928px, 100vw - 48px); padding: max(12px, (100svh - 790px) / 2) 0 14px }
+  nav, .group, header, h1, footer, form, .heading, summary, .identity { display: flex; align-items: center }
+  nav, header, footer, .heading { justify-content: space-between }
+  nav { margin-bottom: 12px; gap: 8px; color: var(--muted) }
+  .group { gap: 4px }
+  .scenes button { padding: 0 13px; font-weight: 550 }
+  .scenes [aria-pressed=true] { color: var(--green); background: color-mix(in srgb, var(--green) 10%, transparent) }
+  .icon { width: 36px; position: relative; flex-shrink: 0 }
+  .icon[data-tip]::after {
+    content: attr(data-tip); pointer-events: none; position: absolute; top: calc(100% + 5px); right: 0; z-index: 3;
+    width: max-content; padding: 5px 9px; background: var(--ink); color: var(--screen); font: 13px system-ui;
+    border-radius: 4px; opacity: 0; transition: opacity .14s;
+  }
+  .icon[data-tip]:is(:hover,:focus-visible)::after { opacity: 1; transition-delay: .3s }
+  #theme { margin-left: 10px }
+  .terminal { border-radius: 8px; border: 1px solid var(--line); background: var(--screen); overflow: hidden; box-shadow: 0 16px 50px #0002 }
+  header { padding: 0 20px; height: 49px; background: var(--bar); border-bottom: 1px solid var(--line); position: relative }
+  .lights { display: flex; gap: 8px }
+  .lights i { width: 12px; height: 12px; background: #f4766d; border-radius: 50% }
+  .lights i:nth-child(2) { background: #f4bf58 }
+  .lights i:nth-child(3) { background: #67ca83 }
+  h1 { position: absolute; left: 50%; transform: translateX(-50%); gap: 8px; font-size: 16px; font-weight: 600; margin: 0; white-space: nowrap }
+  header span { font-size: 13px; color: var(--muted) }
+  .screen { padding: 20px 22px 16px; font: 17px/1.5 Menlo, Consolas, 'Liberation Mono', monospace; overflow-wrap: anywhere }
+  #history { height: clamp(152px, 100svh - 588px, 214px); overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; overflow-anchor: none }
+  .prompt { padding: 9px 13px; background: var(--user); font-weight: 600; margin-bottom: 7px; white-space: pre-wrap }
+  .answer { padding: 3px 12px; margin: 4px 0 9px; white-space: pre-wrap }
+  .entry { animation: appear .28s cubic-bezier(.16,1,.3,1) }
+  @keyframes appear { from { opacity: .3; transform: translateY(6px) } }
+  summary { gap: 10px; color: var(--muted); list-style: none; min-height: 31px; padding: 2px 10px; border-radius: 3px }
+  summary::-webkit-details-marker { display: none }
+  summary > svg:first-child { width: 16px; transition: transform .16s ease-out; color: var(--muted) }
+  details[open] > summary > svg:first-child { transform: rotate(90deg) }
+  details[open] > summary { background: var(--hover) }
+  .output, .calls { margin: 5px 0 8px 36px; font-size: 15px; line-height: 1.6; color: var(--muted); white-space: pre-wrap }
+  .calls { display: grid; gap: 5px; white-space: normal }
+  .call { display: flex; align-items: baseline; gap: 14px }
+  .call b { color: var(--ink); min-width: 16ch; font-weight: 400 }
+  section { margin-top: 17px }
+  .heading { padding: 0 9px 3px; color: var(--muted); font-size: 15px; gap: 12px }
+  .heading b { color: var(--gold); font-size: 17px }
+  #goal { margin-left: auto }
+  .row { color: var(--ink) }
+  .row .name { flex: 1; min-width: 0 }
+  .row small { font-size: 15px; flex-shrink: 0; white-space: nowrap }
+  .row .age { width: 4ch; text-align: right; color: var(--muted) }
+  .row svg:nth-child(2) { width: 16px; height: 16px }
+  .row .running, .running { color: var(--active) }
+  .row .done, .done { color: var(--green) }
+  .row .failed, .failed { color: var(--red) }
+  .pending, .idle, .muted { color: var(--muted) }
+  .row svg.pending { width: 13px; margin: 0 1.5px }
+  .row svg.running { animation: live 1.7s ease-in-out infinite }
+  .stopped .row svg.running { animation-play-state: paused }
+  @keyframes live { 50% { opacity: .55 } }
+  .primary { background: var(--green); color: var(--on-green); font-weight: 650 }
+  .primary:hover { background: var(--green); color: var(--on-green); filter: brightness(1.1) }
+  #retry { font: 600 14px system-ui; padding: 5px 14px; margin: 9px 0 2px 36px }
+  form { border-block: 1px solid var(--rule); gap: 11px; margin-top: 18px; padding: 8px 9px; color: var(--green) }
+  form:focus-within { border-color: var(--green) }
+  input { flex: 1; color: var(--ink); caret-color: var(--green); outline: 0 !important; height: 36px }
+  input::placeholder { color: var(--muted); opacity: 1 }
+  #send:disabled { background: var(--line); color: var(--muted); opacity: 1 }
+  #suggestions { display: flex; gap: 6px 16px; flex-wrap: wrap; margin: 5px 3px 0 }
+  #suggestions button { color: var(--blue); gap: 5px; font: 14px system-ui; padding: 0 6px }
+  #suggestions svg, footer svg { width: 15px; height: 15px }
+  footer { color: var(--muted); padding: 7px 9px 0; font-size: 14px; gap: 6px }
+  .identity { gap: 8px }
+  @media (max-width: 760px) {
+    main { width: calc(100vw - 20px); padding: 8px 0 12px }
+    nav { flex-wrap: wrap; margin: 0 0 6px; gap: 4px }
+    .scenes { width: 100%; justify-content: space-between }
+    .scenes button { padding: 0 5px; font-size: 13px; gap: 4px; min-height: 40px }
+    .scenes svg { width: 15px }
+    .controls { width: 100%; justify-content: end }
+    .controls .icon { width: 40px; min-height: 40px }
+
+    header { height: 39px; padding: 0 12px }
+    header h1 { position: static; transform: none; font-size: 14px }
+    header h1 img { width: 20px; height: 20px }
+    .lights { display: none }
+    .controls #theme { margin-left: auto }
+    .controls .icon[data-tip]::after { left: 0; right: auto }
+    .controls #theme[data-tip]::after { left: auto; right: 0 }
+    .screen { font-size: 14px; padding: 12px 9px 10px }
+    #history { height: clamp(154px, 100svh - 600px, 200px) }
+    .row small, .heading, footer { font-size: 12px }
+    .heading b { font-size: 15px }
+    .heading { gap: 7px; padding-inline: 5px }
+    summary { padding: 4px 3px; min-height: 38px; gap: 5px }
+    .output, .calls { margin-left: 21px; font-size: 13px }
+    .call { display: block }
+    .call b { margin-right: 7px }
+    .row .age { width: 3ch }
+    section { margin-top: 10px }
+    form { padding: 5px; gap: 6px; margin-top: 10px }
+    input { font-size: 16px }
+    #suggestions { gap: 0 6px; margin: 3px 0 0 }
+    #suggestions button { font-size: 13px; padding: 0 3px; min-height: 36px }
+    .prompt, .answer { padding-inline: 7px }
+    footer { padding-inline: 4px }
+    .identity span, footer svg { display: none }
+  }
+  @media (max-width: 380px) { .scenes svg { display: none } .scenes button { font-size: 12px } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important } }
+</style>
+<main>
+  <nav aria-label="Demo">
+    <div class="group scenes" role="group" aria-label="Scenario">
+      <button data-scene="0" data-icon="git-pull-request">PR review</button>
+      <button data-scene="1" data-icon="flask-conical">Failing test</button>
+      <button data-scene="2" data-icon="users">Two reviewers</button>
+    </div>
+    <div class="group controls">
+      <button class="icon" id="pause"></button>
+      <button class="icon" id="next"></button>
+      <button class="icon" id="reset"></button>
+      <button class="icon" id="theme"></button>
+    </div>
+  </nav>
+  <div class="terminal">
+    <header>
+      <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+      <h1><img width="25" height="25" alt="" src="data:image/webp;base64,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">Pi Better Harness</h1>
+      <span>Simulation</span>
+    </header>
+    <div class="screen">
+      <div id="history" aria-label="Conversation" tabindex="0">
+        <div id="request" class="prompt"></div>
+        <details id="tools"><summary></summary><div class="calls"></div></details>
+        <div id="messages" role="log" aria-label="Replies"></div>
+      </div>
+      <section aria-label="Todo">
+        <div class="heading"><b>todo</b><span id="count"></span><span id="goal" role="status"></span></div>
+        <div id="todos"></div>
+      </section>
+      <section aria-label="Work">
+        <div class="heading"><b>work</b><span id="clock"></span></div>
+        <div id="jobs"></div>
+        <button hidden class="primary" id="retry" data-icon="wrench">Fix quoting &amp; retry</button>
+      </section>
+      <form>
+        <svg aria-hidden="true"><use href="#i-chevron-right"/></svg>
+        <input aria-label="Ask about this run" placeholder="Ask about this run…" maxlength="240" autocomplete="off">
+        <button class="icon primary" id="send" aria-label="Send" disabled data-icon="arrow-up"></button>
+      </form>
+      <div id="suggestions"></div>
+      <footer><div class="identity">~/csv-demo <svg aria-hidden="true"><use href="#i-git-branch"/></svg><span>feature/csv</span></div><span>gpt-6.2-sol • low</span></footer>
+    </div>
+  </div>
+</main>
+<!-- Lucide v0.468.0
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+-->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-git-pull-request" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3" />
+  <circle cx="6" cy="6" r="3" />
+  <path d="M13 6h3a2 2 0 0 1 2 2v7" />
+  <line x1="6" x2="6" y1="9" y2="21" /></symbol>
+<symbol id="i-flask-conical" viewBox="0 0 24 24"><path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2" />
+  <path d="M6.453 15h11.094" />
+  <path d="M8.5 2h7" /></symbol>
+<symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+  <circle cx="9" cy="7" r="4" />
+  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+  <path d="M16 3.13a4 4 0 0 1 0 7.75" /></symbol>
+<symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+<symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7" />
+  <path d="M12 19V5" /></symbol>
+<symbol id="i-git-branch" viewBox="0 0 24 24"><line x1="6" x2="6" y1="3" y2="15" />
+  <circle cx="18" cy="6" r="3" />
+  <circle cx="6" cy="18" r="3" />
+  <path d="M18 9a9 9 0 0 1-9 9" /></symbol>
+<symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" /></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
+<symbol id="i-circle-dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
+  <circle cx="12" cy="12" r="1" /></symbol>
+<symbol id="i-circle-x" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
+  <path d="m15 9-6 6" />
+  <path d="m9 9 6 6" /></symbol>
+<symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" />
+  <path d="M12 2v2" />
+  <path d="M12 20v2" />
+  <path d="m4.93 4.93 1.41 1.41" />
+  <path d="m17.66 17.66 1.41 1.41" />
+  <path d="M2 12h2" />
+  <path d="M20 12h2" />
+  <path d="m6.34 17.66-1.41 1.41" />
+  <path d="m19.07 4.93-1.41 1.41" /></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><rect x="14" y="4" width="4" height="16" rx="1" />
+  <rect x="6" y="4" width="4" height="16" rx="1" /></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3" /></symbol>
+<symbol id="i-corner-down-left" viewBox="0 0 24 24"><polyline points="9 10 4 15 9 20" />
+  <path d="M20 4v7a4 4 0 0 1-4 4H4" /></symbol>
+<symbol id="i-rotate-ccw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+  <path d="M3 3v5h5" /></symbol>
+<symbol id="i-step-forward" viewBox="0 0 24 24"><line x1="6" x2="6" y1="4" y2="20" />
+  <polygon points="10,4 20,12 10,20" /></symbol>
+</svg>
+<script>
+  const scenes = [
+    {
+      prompt: 'Review this PR and run the tests.',
+      intro: 'The review and tests are running in parallel.',
+      steps: ['Review the CSV exporter', 'Run the tests', 'Summarize the findings'],
+      workers: ['reviewer-1', 'npm test'],
+      calls: [['Update todo', '3 steps'], ['Subagent spawn', 'reviewer-1 · Check CSV quoting'], ['Bg task spawn', 'npm test']],
+      questions: ['What does npm test run?', 'What is the reviewer checking?'],
+      times: [3, 6, 9],
+    }, {
+      prompt: 'Test a CSV field that contains a line break.',
+      intro: 'I added a two-line address to the test cases. Running all four now.',
+      steps: ['Add a multiline field', 'Run all four tests', 'Verify the fix'],
+      workers: ['npm test'],
+      calls: [['Read', 'csv.mjs'], ['Edit', 'test.mjs · Add a multiline address'], ['Bg task spawn', 'npm test']],
+      questions: ['Show the test case', 'Why does it fail?'],
+      times: [3, 6, 9],
+    }, {
+      prompt: 'Ask two reviewers to check the exporter and its tests.',
+      intro: 'One reviewer is checking csv.mjs. The other is looking for gaps in test.mjs.',
+      steps: ['Check field quoting', 'Check test coverage', 'Compare the reviews'],
+      workers: ['reviewer-1', 'reviewer-2'],
+      calls: [['Update todo', '3 steps'], ['Subagent spawn', 'reviewer-1 · Inspect csv.mjs'], ['Subagent spawn', 'reviewer-2 · Inspect test.mjs']],
+      questions: ['Who is reviewing what?', 'What do the tests cover?'],
+      times: [3, 6, 9],
+    }
+  ];
+
+  const address = '42 Park St\nApt 3';
+  const expected = '"' + address + '"';
+  function quote(value, fixed) {
+    const mustQuote = fixed ? /[",\r\n]/ : /[",]/;
+    return mustQuote.test(value) ? '"' + value.replaceAll('"','""') + '"' : value;
+  }
+  function example(fixed) {
+    const printable = value => value.replaceAll('\n', '\\n');
+    return `Expected   ${printable(expected)}\nReceived   ${printable(quote(address, fixed))}`;
+  }
+  function snapshot({id, seconds, retry}) {
+    const scene = scenes[id];
+    const [first, second, end] = scene.times;
+    const a = seconds >= first, b = seconds >= second, done = seconds >= end;
+    const failed = id === 1 && a && !retry;
+    const tests = 'Plain text, embedded commas and double quotes all passed.';
+    const review = 'A field containing only a line break can split a CSV record in two.';
+    const gap = 'No test covers a field with a line break.';
+    const calls = [...scene.calls];
+    let states, details, event;
+    if (id === 1) {
+      states = ['done', failed ? 'failed' : b ? 'done' : 'running', done ? 'done' : b ? 'running' : 'pending'];
+      details = [
+        'test.mjs · The address must stay inside one quoted field.',
+        !a ? 'node test.mjs · Checking a two-line address…' : failed ? example(false) : !b ? 'Testing the updated quoting rule…' : example(true),
+        done ? 'The quoted address stays in one record. The three original cases still pass.' : 'Verify that the exporter produces one record and that all four tests pass.'
+      ];
+      if (a) calls.push(['Bg task log', '3 passed · 1 failed']);
+      if (retry) calls.push(['Edit', 'csv.mjs · Quote fields with CR or LF'], ['Bg task spawn', 'npm test']);
+      if (b) calls.push(['Bg task log', '4 passed']);
+      if (failed) event = 'The address split into two rows. The exporter skipped the quotes.';
+      else if (done) event = 'All 4 tests passed. The address now stays in one CSV record.';
+      else if (b) event = 'All 4 tests passed. Verifying the exported row…';
+    } else {
+      const parallel = id === 2;
+      const results = parallel ? [review, gap] : [review, tests];
+      states = [parallel ? a : b, parallel ? b : a].map(complete => complete ? 'done' : 'running');
+      states.push(done ? 'done' : b ? 'running' : 'pending');
+      details = [
+        states[0] === 'done' ? results[0] : 'reviewer-1 · Inspecting quoteField() in csv.mjs for commas, quotes and line breaks.',
+        states[1] === 'done' ? results[1] : parallel ? 'reviewer-2 · Checking which edge cases test.mjs covers.' : 'npm test runs node test.mjs in the background.',
+        done ? (parallel ? 'Both reviewers identified the same risk.' : 'The tests passed, but the review found a missing case.') : 'Waiting for both results before reporting back.'
+      ];
+      if (a) calls.push(parallel ? ['Subagent result', 'reviewer-1 · Unquoted line break'] : ['Bg task log', 'npm test · 3 passed']);
+      if (b) calls.push(['Subagent result', parallel ? 'reviewer-2 · Missing test' : 'reviewer-1 · Unquoted line break']);
+      if (done) event = parallel ? 'Both reviewers flagged line breaks. Quote multiline fields and add a regression test.' : 'All 3 tests passed. The review found a bug in multiline fields that the tests missed.';
+      else if (b) event = parallel ? `reviewer-2 · ${gap}` : `reviewer-1 · ${review}`;
+      else if (a) event = parallel ? `reviewer-1 · ${review}` : 'npm test · 3 tests passed. The review is still running.';
+    }
+    if (done) calls.push(['Update todo', '3/3 complete']);
+    const jobs = scene.workers.map((name, index) => {
+      const step = id === 1 ? 1 : index;
+      const until = id === 1 || (id === 0 ? index === 0 : index === 1) ? second : first;
+      const age = Math.min(seconds, until) - (retry ? first : 0);
+      const state = states[step];
+      const log = name === 'npm test' ? '$ npm test\n> node test.mjs\n' : `${name} · read-only\n`;
+      return {name, state, age, output: log + details[step]};
+    });
+    return {states, details, jobs, calls, event, failed, done};
+  }
+
+  function answer(question, run) {
+    const {id, retry} = run;
+    const {jobs, done, failed} = snapshot(run);
+    if (/status|progress|running|how long|进度|状态|运行中/i.test(question)) return jobs.map(j => `${j.name} · ${j.state} · ${j.age}s`).join('\n');
+    if (/who|review|审查|评审|谁/i.test(question)) return id === 2 ? 'reviewer-1 checks the quoting logic. reviewer-2 checks the test cases.' : id === 0 ? 'reviewer-1 is responsible for comma, quote and line break handling in csv.mjs.' : 'This run uses npm test without a reviewer.';
+    if (/npm|command|命令|执行/i.test(question)) return 'npm test runs node test.mjs. The script is defined in package.json.';
+    if (/test case|example|样例|示例|用例/i.test(question)) return example(retry);
+    if (/why|fix|fail|bug|line break|换行|失败|为什么|修复/i.test(question)) return retry ? 'The updated rule quotes fields containing a comma, a double quote, CR or LF.' : 'The original rule checks only commas and quotes. A bare line break starts a new row.';
+    if (/test|cover|测试|覆盖/i.test(question)) return 'The suite covers plain text, commas and double quotes.' + (id === 1 ? ' This run adds a multiline address.' : ' It misses line breaks.');
+    if (/result|summary|结果|总结/i.test(question)) return done || failed ? snapshot(run).event : 'The final result is still pending.';
+    return 'I don’t have a simulated answer for that. The current tasks are ' + jobs.map(job => `${job.name} (${job.state})`).join(' and ') + '.';
+  }
+</script>
+<script>
+  const $ = selector => document.querySelector(selector);
+  const field = $('input'), log = $('#history'), tools = $('#tools');
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const icon = (name, style = '') => `<svg class="${style}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  const symbols = { running: 'circle-dot', done: 'check', failed: 'circle-x', pending: 'circle' };
+  let run, timer;
+  function control(id, glyph, label, disabled = false) {
+    const button = $(id);
+    if (button.dataset.tip === label && button.disabled === disabled) return;
+    button.dataset.tip = label;
+    button.setAttribute('aria-label', label);
+    button.innerHTML = icon(glyph);
+    button.disabled = disabled;
+  }
+  function theme(light) {
+    document.documentElement.classList.toggle('light', light);
+    control('#theme', light ? 'moon' : 'sun', light ? 'Dark theme' : 'Light theme');
+  }
+  function post(message, style = '') {
+    const entry = document.createElement('div');
+    entry.className = `entry ${style === 'prompt' ? 'prompt' : 'answer ' + style}`;
+    entry.textContent = message;
+    $('#messages').append(entry);
+  }
+  function latest() {
+    log.scrollTo({ top: log.scrollHeight, behavior: reduced.matches ? 'instant' : 'smooth' });
+  }
+  function row(parent, index, name, state, output, age) {
+    let item = parent.children[index];
+    if (!item) {
+      item = document.createElement('details');
+      item.innerHTML = '<summary class="row"></summary><div class="output"></div>';
+      parent.append(item);
+    }
+    const summary = item.firstElementChild;
+    if (item.dataset.state !== state) {
+      item.dataset.state = state;
+      summary.innerHTML = icon('chevron-right') + icon(symbols[state], state) +
+        `<span class="name">${name}</span><small class="${state}">${state}</small>` +
+        (age === undefined ? '' : '<small class="age"></small>');
+    }
+    if (age !== undefined) summary.lastElementChild.textContent = `${age}s`;
+    if (item.lastChild.textContent !== output) item.lastChild.textContent = output;
+  }
+  function render() {
+    const scene = scenes[run.id];
+    const {states, details, jobs, calls, event, failed, done} = snapshot(run);
+    const stopped = done || failed;
+    const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 12;
+    if (calls.length !== $('.calls').children.length) {
+      $('#tools summary').innerHTML = `${icon('chevron-right')}${calls.length} tool calls`;
+      $('.calls').innerHTML = calls.map(([label, detail]) => `<div class="call"><b>${label}</b><span>${detail}</span></div>`).join('');
+    }
+    if (event && event !== run.lastMessage) {
+      post(event, failed ? 'failed' : done ? 'done' : '');
+      run.lastMessage = event;
+      if (nearEnd && !tools.open) latest();
+    }
+    $('#count').textContent = `${states.filter(state => state === 'done').length}/3 complete`;
+    const goal = done ? 'goal complete' : failed ? 'needs a fix' : 'goal saved';
+    if ($('#goal').textContent !== goal) {
+      $('#goal').textContent = goal;
+      $('#goal').className = done ? 'done' : failed ? 'failed' : '';
+    }
+    scene.steps.forEach((name, i) => row($('#todos'), i, name, states[i], details[i]));
+    jobs.forEach((job, i) => row($('#jobs'), i, job.name, job.state, job.output, job.age));
+    $('#retry').hidden = !failed;
+    $('#clock').textContent = `${run.paused && !stopped ? 'paused · ' : ''}${run.seconds}s`;
+    document.body.classList.toggle('stopped', run.paused || stopped);
+    control('#pause', run.paused ? 'play' : 'pause', run.paused ? 'Resume' : 'Pause', stopped && !run.tour);
+    $('#next').disabled = stopped;
+    clearTimeout(timer);
+    if (document.hidden || run.paused) return;
+    if (stopped) {
+      if (run.tour) timer = setTimeout(() => {
+        if (failed) retry();
+        else start((run.id + 1) % scenes.length, true);
+      }, 4000);
+      return;
+    }
+    timer = setTimeout(() => {
+      run.seconds++;
+      render();
+    }, 1000);
+  }
+
+  function ask(question) {
+    if (!question.trim()) return;
+    stayOnScene();
+    post(question.trim(), 'prompt');
+    post(answer(question, run));
+    latest();
+  }
+  // Keep the current conversation once a visitor starts interacting with it.
+  function stayOnScene() {
+    if (!run.tour) return;
+    run.tour = false;
+    render();
+  }
+  function start(id, tour = false) {
+    const scene = scenes[id];
+    run = {id, seconds: 0, retry: false, paused: reduced.matches, tour};
+    for (const button of document.querySelectorAll('[data-scene]')) {
+      button.setAttribute('aria-pressed', Number(button.dataset.scene) === id);
+    }
+    $('#request').textContent = scene.prompt;
+    tools.open = false;
+    for (const selector of ['.calls', '#messages', '#todos', '#jobs', '#suggestions']) $(selector).replaceChildren();
+    post(scene.intro);
+    for (const question of scene.questions) {
+      const option = document.createElement('button');
+      option.innerHTML = icon('corner-down-left') + question;
+      option.onclick = () => ask(question);
+      $('#suggestions').append(option);
+    }
+    field.value = '';
+    $('#send').disabled = true;
+    log.scrollTop = 0;
+    render();
+  }
+
+  document.querySelectorAll('[data-icon]').forEach(el => el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon)));
+  document.querySelectorAll('[data-scene]').forEach(el => el.onclick = () => {
+    if (run.id !== Number(el.dataset.scene)) start(Number(el.dataset.scene));
+    else stayOnScene();
+  });
+  $('#theme').onclick = () => theme(!document.documentElement.classList.contains('light'));
+  $('#reset').onclick = () => start(run.id);
+  $('#pause').onclick = () => { run.paused = !run.paused; render() };
+  $('#next').onclick = () => {
+    run.tour = false;
+    run.seconds = scenes[run.id].times.find(time => time > run.seconds);
+    render();
+  };
+  function retry() {
+    run.retry = true;
+    run.paused = reduced.matches;
+    post('Quote fields containing CR or LF and rerun the tests.', 'prompt');
+    post('Updated csv.mjs. Running all four cases again.');
+    render();
+    latest();
+  }
+  $('#retry').onclick = () => {
+    run.tour = false;
+    retry();
+    $('#jobs summary').focus({preventScroll:true});
+  };
+  $('.screen').addEventListener('focusin', stayOnScene);
+  $('.screen').addEventListener('click', stayOnScene);
+  field.oninput = () => { $('#send').disabled = !field.value.trim() };
+  $('form').onsubmit = event => {
+    event.preventDefault();
+    ask(field.value);
+    field.value = '';
+    $('#send').disabled = true;
+    field.focus();
+  };
+  document.addEventListener('visibilitychange', render);
+  reduced.onchange = () => { if (reduced.matches) { run.tour = false; run.paused = true; render() } };
+  control('#reset', 'rotate-ccw', 'Restart scenario');
+  control('#next', 'step-forward', 'Next result');
+  theme(false);
+  start(0, !reduced.matches);
+</script>
+</html>
