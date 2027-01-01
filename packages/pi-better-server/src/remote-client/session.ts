@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { buildContextEntries, buildSessionContext, SettingsManager, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import type { DaemonClient } from "../client.ts";
-import { HOSTED_INPUT_CAPABILITY, type CancelRunCommand, type HostedInputIdentity, type HostedInputType } from "../protocol.ts";
+import { HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, type CancellationIdentity, type CancellationReceipt, type HostedInputIdentity, type HostedInputType, type RetrievedQueue } from "../protocol.ts";
 import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
 
@@ -51,6 +51,15 @@ export interface ReplacementRemoteTransport {
 
 class SupersededTransportError extends Error {
   constructor() { super("The remote transport changed during this request. Its outcome is not replayed; check the refreshed remote history."); }
+}
+
+export class CancellationUnconfirmedError extends Error {
+  readonly operation: CancellationIdentity;
+  constructor(operation: CancellationIdentity, cause?: unknown) {
+    super(`Cancellation result pending verification (${operation.action}, operation ${operation.operationId}, target ${operation.expectedRunId}): ${cause ?? "no final receipt"}`);
+    this.name = "CancellationUnconfirmedError";
+    this.operation = operation;
+  }
 }
 
 function upgradeNotice(event: Presentation): RuntimeUpgradeNotice | undefined {
@@ -702,7 +711,7 @@ export class RemoteClientSession {
   abortCompaction(): Promise<void> { return this.cancelFromUi("abort_compaction"); }
   private cancelFromUi(action: "abort_bash" | "abort_retry" | "abort_compaction"): Promise<void> {
     // Pi's Escape handlers are synchronous and do not await these methods.
-    const operation = this.cancelRun(action);
+    const operation = this.cancelRun(action).then(() => undefined);
     void operation.catch(error => this.report(error));
     return operation;
   }
@@ -777,16 +786,41 @@ export class RemoteClientSession {
     return new Promise((resolve, reject) => this.idleWaiters.add({ resolve, reject }));
   }
 
-  private async cancelRun(action: CancelRunCommand["action"]): Promise<any> {
+  private async cancelRun(action: CancellationIdentity["action"]): Promise<CancellationReceipt> {
     this.assertConnected();
     const expectedRunId = action === "abort_bash" ? this.bashId : this.cache.snapshot.state.runId;
     if (!expectedRunId) throw new Error("Update the remote server to enable run-scoped cancellation");
-    return this.request("cancel_run", { expectedRunId, action });
+    if (!this.client.server?.capabilities?.includes(HOSTED_CANCELLATION_CAPABILITY)) {
+      throw new Error("Update the remote server to enable hosted cancellation receipts");
+    }
+    const operation = { operationId: randomUUID(), expectedRunId, action };
+    let receipt: CancellationReceipt;
+    try { receipt = await this.requestCancellation(operation, false); }
+    catch (error) { throw new CancellationUnconfirmedError(operation, error); }
+    if (receipt.status === "pending_verification") throw new CancellationUnconfirmedError(operation);
+    if (receipt.status === "rejected") throw new Error(receipt.error);
+    return receipt;
   }
 
-  async clearQueue(options?: { abort?: boolean }): Promise<{ steering: string[]; followUp: string[] }> {
+  readCancellation(operation: CancellationIdentity): Promise<CancellationReceipt> {
+    return this.requestCancellation(operation, true);
+  }
+
+  private async requestCancellation(operation: CancellationIdentity, retryOnly: boolean): Promise<CancellationReceipt> {
+    const receipt: CancellationReceipt | undefined = await this.request("cancel_run", { ...operation, retryOnly });
+    if (!receipt || receipt.sessionId !== this.sessionId || receipt.operationId !== operation.operationId ||
+        receipt.action !== operation.action || receipt.expectedRunId !== operation.expectedRunId ||
+        !["accepted", "terminated", "rejected", "pending_verification"].includes(receipt.status)) {
+      throw new Error("Invalid hosted cancellation receipt");
+    }
+    return receipt;
+  }
+
+  async clearQueue(options?: { abort?: boolean }): Promise<RetrievedQueue> {
     // queue_update owns the cache. A delayed reply may arrive after another run has queued input.
-    return this.cancelRun(options?.abort ? "abort_and_dequeue" : "dequeue");
+    const receipt = await this.cancelRun(options?.abort ? "abort_and_dequeue" : "dequeue");
+    if (!("queue" in receipt) || !receipt.queue) throw new Error("Hosted cancellation receipt is missing its queue result");
+    return receipt.queue;
   }
   async cycleThinkingLevel(): Promise<string | undefined> {
     const result = await this.request("cycle_thinking_level");
@@ -872,8 +906,9 @@ export class RemoteClientSession {
   private async request(type: string, payload: Presentation = {}): Promise<any> {
     this.assertConnected();
     const reads = ["client_snapshot", "subscribe", "acquire_control", "get_available_thinking_levels", "get_available_models"];
-    if (this.reconnecting && !reads.includes(type)) throw new Error("Remote server upgrade is reconnecting; commands are disabled until it completes");
-    if (this.reconciling && !reads.includes(type)) throw new Error("Remote snapshot reconciliation is in progress; commands are disabled until it completes");
+    const read = reads.includes(type) || (type === "cancel_run" && payload.retryOnly === true);
+    if (this.reconnecting && !read) throw new Error("Remote server upgrade is reconnecting; commands are disabled until it completes");
+    if (this.reconciling && !read) throw new Error("Remote snapshot reconciliation is in progress; commands are disabled until it completes");
     if (!this.transportReady) throw new Error("Remote server upgrade is reconnecting; requests are paused");
     const client = this.client;
     const epoch = this.transportEpoch;

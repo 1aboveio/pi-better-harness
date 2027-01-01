@@ -6,7 +6,8 @@ import { test, type TestContext } from "node:test";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { DaemonClient } from "../src/client.ts";
 import { startDaemon } from "../src/index.ts";
-import { encodeLine, LineDecoder } from "../src/protocol.ts";
+import { HostedInputStore } from "../src/hosted-input-store.ts";
+import { encodeLine, HOSTED_CANCELLATION_CAPABILITY, LineDecoder } from "../src/protocol.ts";
 import { RemoteClientSession, RemoteModelRuntime, RemoteSessionCache, RemoteSessionManager, SnapshotRequiredError, type ClientSnapshot } from "../src/remote-client/session.ts";
 import { gate, makeEnv, waitFor } from "./helpers.ts";
 
@@ -54,6 +55,7 @@ async function wire(t: TestContext, initial = snapshot()) {
             case "acquire_control": data = { needsInput: [] }; break;
             case "get_available_thinking_levels": data = { levels: ["off"] }; break;
             case "bash": data = { output: "wire-bash", exitCode: 0 }; break;
+            case "cancel_run": data = { ...command, status: "accepted" }; break;
           }
         }
         socket.write(encodeLine({ id: command.id, type: "response", success: true, data }));
@@ -63,6 +65,7 @@ async function wire(t: TestContext, initial = snapshot()) {
   });
   await new Promise<void>(resolve => server.listen(join(root, "daemon.sock"), resolve));
   const client = await DaemonClient.connect(join(root, "daemon.sock"), { hello: false });
+  client.server = { protocolVersion: 1, piVersion: VERSION, extensionVersions: {}, capabilities: [HOSTED_CANCELLATION_CAPABILITY] };
   t.after(async () => {
     client.close();
     for (const socket of sockets) socket.destroy();
@@ -675,12 +678,19 @@ test("Esc from a mid-run snapshot returns A's messages without clearing B's cach
   const session = await f.attach(client);
   await session.steer("original steering");
   await session.followUp("original follow-up");
+  const native = f.daemon.registry.get(f.sessionId)!.session;
+  const dequeue = t.mock.method(native, "clearQueue");
+  const abort = t.mock.method(native, "abort");
   const call = client.call.bind(client);
+  let original: { operationId: string; expectedRunId: string; action: "abort_and_dequeue" } | undefined;
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
   client.call = async command => {
     const response = await call(command);
-    if (command.type === "cancel_run") await delayed;
+    if (command.type === "cancel_run" && !command.retryOnly) {
+      original = { operationId: String(command.operationId), expectedRunId: String(command.expectedRunId), action: "abort_and_dequeue" };
+      await delayed;
+    }
     return response;
   };
   const done = untilEvent(session, terminalEvent);
@@ -693,6 +703,13 @@ test("Esc from a mid-run snapshot returns A's messages without clearing B's cach
   await waitFor("new queue", () => session.pendingMessageCount === 1);
   release();
   assert.deepEqual(await restoring, { steering: ["original steering"], followUp: ["original follow-up"] });
+  assert.ok(original);
+  const receipt = await session.readCancellation(original);
+  assert.equal(receipt.status, "terminated");
+  assert.deepEqual("queue" in receipt && receipt.queue, { steering: ["original steering"], followUp: ["original follow-up"] });
+  assert.equal(dequeue.mock.callCount(), 1);
+  assert.equal(abort.mock.callCount(), 1);
+  t.diagnostic("Delayed A reply and lookup with B active caused one SDK clearQueue and one SDK abort total");
   assert.deepEqual(session.getSteeringMessages(), ["next steering"]);
   assert.equal(session.isStreaming, true);
   gate(f.env, "next").release();
@@ -715,6 +732,65 @@ test("real daemon: asynchronous queue restoration clears only the remote queued 
   await settled;
   await session.waitForIdle();
   assert.equal(session.getLastAssistantText(), "tool-done:gate:restore-queue");
+});
+
+test("cancel, retry and authorization touch only the addressed queue with one or sixteen unrelated sessions", { timeout: 30_000 }, async t => {
+  const f = await hosted(t);
+  const session = await f.attach();
+  await session.prompt("tool queue-count");
+  const held = gate(f.env, "queue-count");
+  await waitFor("target tool starts", held.started);
+  const live = f.daemon.registry.get(f.sessionId)!;
+  const { runId } = (await f.owner.call({ type: "get_state", sessionId: f.sessionId })).data;
+  const unrelated: string[] = [];
+  let request = {};
+  for (const size of [1, 16]) {
+    while (unrelated.length < size) unrelated.push((await f.owner.call({ type: "create_session", cwd: f.env.cwd })).sessionId!);
+    await session.steer(`withdraw ${size}`);
+    await waitFor("client observes queued input", () => session.pendingMessageCount === 1);
+    const events: string[] = [];
+    const off = f.owner.onEvent(message => {
+      if ((message.event as { type?: string } | undefined)?.type === "queue_update") events.push(message.sessionId!);
+    });
+    const get = t.mock.method(f.daemon.registry, "get");
+    const ownership = t.mock.method(f.daemon.registry.ownership, "blockedReason");
+    const lookup = t.mock.method(HostedInputStore.prototype, "lookupCancellation");
+    const claim = t.mock.method(HostedInputStore.prototype, "claimCancellation");
+    const write = t.mock.method(HostedInputStore.prototype, "completeCancellation");
+    const dequeue = t.mock.method(live.session, "clearQueue");
+    const abort = t.mock.method(live.session, "abort");
+    request = { type: "cancel_run", action: "dequeue", sessionId: f.sessionId, expectedRunId: runId, operationId: `retrieve-${size}` };
+    try {
+      const { data } = await f.owner.call(request);
+      assert.equal(data.status, "accepted");
+      assert.deepEqual(data.queue, { steering: [`withdraw ${size}`], followUp: [] });
+      assert.deepEqual((await f.owner.call({ ...request, retryOnly: true })).data, data);
+      const addressed = Array.from({ length: 4 }, () => [f.sessionId]);
+      assert.deepEqual(get.mock.calls.map(c => c.arguments), addressed);
+      assert.deepEqual(ownership.mock.calls.map(c => c.arguments), addressed);
+      assert.deepEqual(lookup.mock.calls.map(c => c.arguments), [[f.sessionId, `retrieve-${size}`], [f.sessionId, `retrieve-${size}`]]);
+      assert.equal(claim.mock.callCount(), 1);
+      assert.equal(write.mock.callCount(), 1);
+      assert.equal(dequeue.mock.callCount(), 1);
+      assert.equal(abort.mock.callCount(), 0);
+      assert.deepEqual(events, [f.sessionId]);
+      t.diagnostic(`${size} unrelated: registry=4 ownership=4 receipt reads=2 claim=1 completion=1 dequeue=1 abort=0 queue events=1 all for target`);
+    } finally {
+      off();
+      for (const observed of [get, ownership, lookup, claim, write, dequeue, abort]) observed.mock.restore();
+    }
+  }
+  f.daemon.registry.ownership.fence(f.sessionId, "move-cancellation-scope");
+  try {
+    const denied = await f.owner.request({ ...request, retryOnly: true });
+    assert.equal(denied.success, false);
+    assert.match(denied.error!, /fenced for a move/);
+    assert.equal(denied.data, undefined);
+  } finally {
+    f.daemon.registry.ownership.unfence(f.sessionId, "move-cancellation-scope");
+    held.release();
+  }
+  await session.waitForIdle();
 });
 
 test("native command metadata retains the local remote menu and disconnect suggestions", async t => {

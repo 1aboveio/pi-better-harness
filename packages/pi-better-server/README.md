@@ -175,6 +175,23 @@ be delivered again. A success response retains Pi's original disposition and
 does not attest that a model or tool ran. Older clients can omit `messageId`
 and receive the same RPC response shape, without the ability to retry by ID.
 
+For cancellation on a native daemon advertising `hosted-cancel-receipt-v1`,
+send `cancel_run { sessionId, expectedRunId, action, operationId }`. Retain those
+fields and use `retryOnly: true` with a fresh RPC `id` to read the receipt after
+a disconnect or restart. The operation ID uses the same format as `messageId`.
+A lookup requires the same session authorization as the original operation.
+Reusing the ID with a different action or target is refused. Older clients can
+still send a run-scoped cancellation without an operation ID.
+
+The receipt reports `accepted` for a dequeue or abort request without observed
+termination, `terminated` once Pi's awaited abort settles, `rejected` for a
+refused operation, or `pending_verification` for a claim without a known result.
+Completed retrievals return the original `queue.steering` and `queue.followUp`.
+A pending claim never authorizes another dequeue or abort. On reconnecting to
+the same hosted session in the same Pi TUI, the remote editor reads an unconfirmed
+Esc receipt and restores recovered text alongside the current draft. The remote
+line console prints the `/abort-result` lookup command when sending `/abort`.
+
 ## Handshake
 
 A client may open with `hello { protocolVersion, piVersion?, extensionVersions?, capabilities? }`.

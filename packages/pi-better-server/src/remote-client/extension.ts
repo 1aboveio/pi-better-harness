@@ -326,7 +326,7 @@ export async function connectHost(options: RemoteOptions, local: LocalFrontend):
     catch (error) { remote.dispose(); throw error; }
     const dispose = remote.dispose.bind(remote);
     remote.dispose = () => { dispose(); void closeInitialTransport().catch(() => undefined); };
-    await bridge.attach(remote);
+    await bridge.attach(remote, JSON.stringify([options.host, remoteDir, connection.server?.agentDir, sessionId]));
     endBrowse = undefined;
     attached = true;
     ui.notify(`Attached to ${options.host}:${cwd}. /harness-settings remote opens the server's sessions; /harness-settings remote disconnect returns locally.`, "info");
