@@ -32,8 +32,9 @@ test("worker sees a release written immediately before its watcher is installed"
   try {
     let provider;
     offline({ registerProvider: (_name, config) => { provider = config; } });
+    const context = { messages: [{ role: "user", content: "Wait for the release barrier.", timestamp: 0 }] };
     let result;
-    void provider.streamSimple(provider.models[0]).result().then(message => { result = message; });
+    void provider.streamSimple(provider.models[0], context).result().then(message => { result = message; });
     assert.equal(watchCall.mock.callCount(), 1, "release must race with watcher registration");
     const message = await waitFor("worker to observe the release at watcher registration", () => result, 500);
     assert.equal(message.content[0].name, "report_assignment_result");
@@ -71,7 +72,9 @@ async function startSubagent(fixture, name, callback, env) {
   fixture.beforeClose.push(() => writeFileSync(env.LAUNCH_RELEASE, ""));
   await waitFor("real worker bootstrapped with its default extension", () => {
     if (!existsSync(env.LAUNCH_ENTERED) || !existsSync(env.PI_KV_WORKER_DEFAULT)) return false;
-    const worker = JSON.parse(readFileSync(env.LAUNCH_ENTERED, "utf8"));
+    const proof = readFileSync(env.LAUNCH_ENTERED, "utf8");
+    if (!proof) return false; // File creation can become visible before the worker writes its proof.
+    const worker = JSON.parse(proof);
     return worker.model === "gpt-4.1" && String(worker.pid) === readFileSync(env.PI_KV_WORKER_DEFAULT, "utf8");
   }, 12_000);
   return { id, async complete() {
