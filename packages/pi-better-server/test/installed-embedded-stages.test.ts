@@ -4,8 +4,9 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { assertOwnedProcessesGone, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource, windowsProcessSampler } from "./support/installed-embedded-stages.mjs";
+import { assertEmbeddedCancellationReceipt, assertEmbeddedCancellationReply, assertOwnedProcessesGone, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource, windowsProcessSampler } from "./support/installed-embedded-stages.mjs";
 import { startContinuationModel } from "./support/subagent-offline-model.ts";
 
 const owner = ["worker-ready", "b-ready", "live-owner", "ownership-checked"];
@@ -83,6 +84,50 @@ test("the hosted lifecycle and policy checks require their own completion eviden
   assert.throws(() => embeddedInvocation({ hostedCheck: "policy", scenario: "full", nextPacks: ["B"], evidence: "receipt" }),
     /Invalid hosted Embedded check/);
   assert.throws(() => fixtureStage("policy"), /Unknown Embedded stage/);
+});
+
+test("the installed stop check requires a terminal acknowledgement from the protected Embedded path", () => {
+  const params = { id: "task-a", request_id: "fixture-stop:op-a" };
+  const operationId = "op-a";
+  const accepted = "Cancellation request: fixture-stop:op-a\ntask-a process: cancelled (terminal)\noperation: op-a; terminal revision: 1 (cancelled)";
+  const reply = (text: string) => ({ isError: false, result: { content: [{ type: "text", text }],
+    details: { executionMode: "embedded", backgroundOwnership: { id: "task-a", operationId: "op-a",
+      owner: { kind: "parent-session", sessionId: "parent", workspace: "fixture" } } } } });
+  assertEmbeddedCancellationReply(reply(accepted), params, operationId);
+  for (const refusal of ["outcome_unknown: cancellation fixture-stop:op-a", "not_accepted: cancellation is outside the protected native grant"]) {
+    assert.throws(() => assertEmbeddedCancellationReply(reply(refusal), params, operationId), /acknowledge the exact request/);
+  }
+  assert.throws(() => assertEmbeddedCancellationReply({ ...reply(accepted), isError: true }, params, operationId), /stop tool failed/);
+  assert.throws(() => assertEmbeddedCancellationReply(reply(accepted.replace("fixture-stop:op-a", "other-request")), params, operationId), /exact request/);
+  assert.throws(() => assertEmbeddedCancellationReply(reply(accepted.replace("cancelled (terminal)", "running (running)")), params, operationId), /cancelled and terminal/);
+  const unprotected = reply(accepted);
+  unprotected.result.details.executionMode = "direct";
+  assert.throws(() => assertEmbeddedCancellationReply(unprotected, params, operationId), /Embedded route/);
+  const wrongOperation = reply(accepted);
+  wrongOperation.result.details.backgroundOwnership.operationId = "op-b";
+  assert.throws(() => assertEmbeddedCancellationReply(wrongOperation, params, operationId), /identify the original operation/);
+});
+
+test("the installed receipt check counts all rows for the original operation and requires a terminal cancellation", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE task_cancellation_requests (operation_id TEXT NOT NULL, request_key TEXT NOT NULL, result_json TEXT)");
+    const insert = db.prepare("INSERT INTO task_cancellation_requests VALUES (?, 'key', ?)");
+    const cancelled = JSON.stringify({ status: "cancelled", terminal: true });
+    insert.run("other", cancelled);
+    const verify = () => assertEmbeddedCancellationReceipt(db, "original", "key");
+    assert.throws(verify, /one cancellation request/);
+    insert.run("original", JSON.stringify({ status: "outcome_unknown", terminal: false }));
+    assert.throws(verify, /cancelled result/);
+    const update = db.prepare("UPDATE task_cancellation_requests SET result_json = ? WHERE operation_id = ?");
+    update.run(JSON.stringify({ status: "cancelled", terminal: false }), "original");
+    assert.throws(verify, /terminal result/);
+    update.run(cancelled, "original");
+    verify();
+    assert.throws(() => assertEmbeddedCancellationReceipt(db, "original", "different"), /original cancellation key/);
+    insert.run("original", null);
+    assert.throws(verify, /one cancellation request/);
+  } finally { db.close(); }
 });
 
 test("a fresh guest admits only the exact approved controller receipts", async () => {
