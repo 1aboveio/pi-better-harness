@@ -118,6 +118,21 @@ function readPolicy(data: unknown): PermissionSnapshot | undefined {
     });
 }
 
+/**
+ * Parse one sandbox-policy publication into the snapshot a launch compares
+ * against. Pure: no bus traffic.
+ *
+ * A subscriber that must react to the policy it is being handed (the launch
+ * path revokes a grant when the policy changes under it) calls this with the
+ * event payload instead of `currentSandboxPermissions`. Reading the current
+ * policy re-requests a publication, the publisher answers with another policy
+ * event, and that re-enters every subscriber: an unbounded emit loop that never
+ * yields to the event loop. The payload in hand is already the newest policy.
+ */
+export function applySandboxPermissions(data: unknown): PermissionSnapshot | undefined {
+    return readPolicy(data);
+}
+
 /** Subscribe before launching; request a replay for either extension load order. */
 export function observeSandboxPermissions(pi: unknown): void {
     const bus = busOf(pi);
@@ -126,7 +141,7 @@ export function observeSandboxPermissions(pi: unknown): void {
     mirrors.set(bus, mirror);
     bus.on(SANDBOX_POLICY_CHANNEL, (data) => {
         try {
-            const next = readPolicy(data);
+            const next = applySandboxPermissions(data);
             if (next) { mirror.policy = next; mirror.error = undefined; }
         } catch (error) {
             mirror.error = error as Error;

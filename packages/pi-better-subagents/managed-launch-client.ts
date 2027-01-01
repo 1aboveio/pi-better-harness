@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { currentSandboxPermissions } from "./permission-policy.ts";
+import { applySandboxPermissions, currentSandboxPermissions } from "./permission-policy.ts";
 import { ownerBindingFromContext, getWorkerOperationService, resolveProductionSchemas, DEFAULT_WORKER_BRIDGE_TOOLS } from "./worker-waits.ts";
 import { processStartToken } from "./registry.ts";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
@@ -84,11 +84,18 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         writeFileSync(staging, serialized, { flag: "wx", mode: 0o600 });
         renameSync(staging, path);
         let checking = false;
-        unsubscribe = pi.events.on(SANDBOX_POLICY_CHANNEL, () => {
+        // React to the publication in hand. Reading `currentSandboxPermissions`
+        // here would re-request a publication, whose answer re-enters this handler
+        // (the bus wraps every handler in an async reporter, so `checking` is
+        // already reset by then): an unbounded emit loop that never yields.
+        unsubscribe = pi.events.on(SANDBOX_POLICY_CHANNEL, (data) => {
             if (checking) return;
             checking = true;
             try {
-                if (canonicalJson(currentSandboxPermissions(pi) ?? {}) !== canonicalJson(payload.permissions)) revoke();
+                const published = applySandboxPermissions(data);
+                // Same comparison as before, minus the re-request: an unusable
+                // publication digests as {} exactly as a missing policy did.
+                if (canonicalJson(published ?? {}) !== canonicalJson(payload.permissions)) revoke();
             } catch { revoke(); }
             finally { checking = false; }
         });

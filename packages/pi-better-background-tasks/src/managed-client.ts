@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from './managed-authority.js';
 import { readAdmissionStartToken, readProcessStartTokenFresh } from './process-identity.js';
-import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from './sandbox.js';
+import { applyForegroundSandboxPolicy, currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL, type PolicyMirror } from './sandbox.js';
 import { backgroundListNeedsHistory, backgroundObservation, subscribeBackgroundObservation } from './work-observation.js';
 import { supervisorConsultTool, supervisorOutcome } from './ci-observation.js';
 import type { RuntimeFailure } from './shared-runtime-mode.ts';
@@ -120,9 +120,17 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         renameSync(staged, path);
         let checking = false;
-        off = pi.events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, () => { if (checking)
+        // React to the publication in hand. Reading `currentForegroundSandboxPolicy`
+        // here would re-request a publication, whose answer re-enters this handler
+        // (the bus wraps every handler in an async reporter, so `checking` is already
+        // reset by then): an unbounded emit loop that never yields to the event loop.
+        const scratch: PolicyMirror = { policy: undefined };
+        off = pi.events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, (data) => { if (checking)
             return; checking = true; try {
-            if (backgroundDigest(currentForegroundSandboxPolicy(pi) ?? null) !== backgroundDigest(policy ?? null))
+            const published = applyForegroundSandboxPolicy(scratch, data);
+            // Same comparison as before, minus the re-request: an unusable
+            // publication digests as null exactly as a missing policy did.
+            if (backgroundDigest(published ?? null) !== backgroundDigest(policy ?? null))
                 rmSync(path, { force: true });
         }
         finally {

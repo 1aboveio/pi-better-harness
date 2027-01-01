@@ -9,6 +9,7 @@ import { commandExecution, stepGateScript } from "./process.js";
 import { baseDir, readMeta, taskDir, writeMeta } from "./registry.js";
 import { resumeRunningTask, spawnTask, startWatchTask, stopTask } from "./runtime.js";
 import {
+  applyForegroundSandboxPolicy,
   assertBackgroundExecutionAllowed,
   backgroundExecutionLimits,
   confineCommandSpec,
@@ -233,6 +234,42 @@ describe("foreground sandbox policy contract", () => {
       ...enabledPolicy(varTmp), permissions: { enabled: true, commands: "no" },
     });
     expect(() => resolveForegroundSandboxPlan(pi)).toThrow(/Invalid Main sandbox permission profile/);
+  });
+
+  // @covers background-task.sandbox-policy-contract
+  // @level unit
+  it("lets a subscriber compare the publication in hand without re-requesting it", () => {
+    // Regression: the launch paths subscribe to the policy channel to revoke a
+    // grant whose policy changes. They used to read `currentForegroundSandboxPolicy`
+    // inside that subscription, which emits a fresh policy-request; the sandbox
+    // publisher answers with another policy event, and that re-enters every
+    // subscriber again. The bus wraps each handler in an async reporter, so a
+    // `checking` guard is already reset when the re-entrant delivery runs: an
+    // unbounded emit loop that never yields to the event loop and ends in an
+    // out-of-memory crash on session resume.
+    const { pi, events } = createPi();
+    observeForegroundSandboxPolicy(pi);
+    const publisher = createSandboxPublisher(events);
+    publisher.announce(enabledPolicy(varTmp));
+
+    let requests = 0;
+    events.on(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, () => { requests += 1; });
+    const seen: Array<string | undefined> = [];
+    const onPolicy = (data: unknown) => {
+      // What the launch path does: digest the publication it was handed.
+      seen.push(applyForegroundSandboxPolicy({ policy: undefined }, data)?.state);
+    };
+    events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, onPolicy);
+    requests = 0;
+
+    publisher.announce(enabledPolicy(varTmp));
+    publisher.announce({ state: "disabled", reason: "a human turned it off" });
+    events.off(FOREGROUND_SANDBOX_POLICY_CHANNEL, onPolicy);
+
+    // One comparison per publication, and no request at all: the subscriber
+    // never asks, it only answers.
+    expect(seen).toEqual(["enabled", "disabled"]);
+    expect(requests).toBe(0);
   });
 
   // @covers background-task.sandbox-policy-contract
