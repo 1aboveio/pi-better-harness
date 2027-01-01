@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import { sha256 } from "./kv-prefix.mjs";
 
 const release = "b7550";
@@ -76,13 +77,32 @@ async function loopbackPort() {
   return port;
 }
 
-export async function startEngine({ cache, work, context = defaultContext, deadlines, threadsBatch = threads }) {
+export function pinnedInstalledEngineIdentity(platform = process.platform, arch = process.arch, context = 176_128) {
+  return { ...pinnedEngineIdentity(platform, arch, context), modelRevision: "installed-kv-v1",
+    modelSha256: "57464119196754cd47d245060591f5fb22279fd3a1ef26f73c2c508f22b194d4",
+    tokenizerSourceSha256: modelSha256, flashAttention: false, batch: 2048, microbatch: 512 };
+}
+
+// Only accept numeric progress from the current request's log suffix. This is
+// diagnostic evidence, never a substitute for the completion counters.
+export function prefillProgress(log, total) {
+  const matches = log.matchAll(/^slot update_slots: id\s+0 \| task \d+ \| prompt processing progress, n_tokens = (\d+), batch.n_tokens = (\d+), progress = [\d.]+$/gm);
+  let last;
+  for (const [, count, batch] of matches) {
+    const tokens = Number(count), batchTokens = Number(batch);
+    if (tokens > 0 && tokens <= total && batchTokens > 0 && batchTokens <= 2048) last = { tokens, batchTokens };
+  }
+  return last;
+}
+
+export async function startEngine({ cache, work, context = defaultContext, deadlines, threadsBatch = threads, installed = false }) {
   const started = performance.now();
-  const identity = pinnedEngineIdentity(process.platform, process.arch, context);
+  const identity = (installed ? pinnedInstalledEngineIdentity : pinnedEngineIdentity)(process.platform, process.arch, context);
   assert.ok(Number.isSafeInteger(threadsBatch) && threadsBatch >= 1 && threadsBatch <= 8, "invalid CPU batch thread count");
-  const { archive, model, engineSha256 } = pins(cache);
+  const { archive, model: standardModel, engineSha256 } = pins(cache);
+  const model = installed ? fileURLToPath(new URL("./installed-kv-v1.gguf", import.meta.url)) : standardModel;
   verify(archive, engineSha256);
-  verify(model, modelSha256);
+  verify(model, identity.modelSha256);
   const unpack = mkdtempSync(join(work, "engine-"));
   const extracted = spawnSync("tar", ["-xzf", archive, "-C", unpack], { encoding: "utf8", timeout: 10_000 });
   assert.equal(extracted.status, 0, extracted.error?.message ?? extracted.stderr);
@@ -94,7 +114,8 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
   const args = ["--model", model, "--host", "127.0.0.1", "--port", String(port), "--ctx-size", String(context),
     "--parallel", "1", "--seed", String(seed), "--threads", String(threads), "--threads-batch", String(threadsBatch), "--poll", "0", "--poll-batch", "0",
     "--device", "none", "--n-gpu-layers", "0", "--no-op-offload", "--fit", "off", "--no-context-shift",
-    "--override-kv", `llama.context_length=int:${context}`, "--flash-attn", "on", "--cache-ram", "0", "--ctx-checkpoints", "0",
+    ...(installed ? ["--flash-attn", "off", "--batch-size", String(identity.batch), "--ubatch-size", String(identity.microbatch)]
+      : ["--override-kv", `llama.context_length=int:${context}`, "--flash-attn", "on"]), "--cache-ram", "0", "--ctx-checkpoints", "0",
     "--slot-save-path", unpack, "--no-webui"];
   const child = spawn(executable, args, { cwd: dirname(executable), stdio: ["ignore", fd, fd],
     env: { PATH: process.env.PATH, TMPDIR: work, GGML_METAL_DEVICE_INDEX: "-1" } });
@@ -148,6 +169,14 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
     const startup = readFileSync(log, "utf8");
     assert.match(startup, /offloaded 0\/\d+ layers to GPU/);
     assert.match(startup, /CPU KV buffer size/);
+    if (installed) {
+      assert.match(startup, /flash_attn\s+= disabled/);
+      assert.match(startup, /n_layer\s+= 1\b/);
+      assert.match(startup, /n_head\s+= 1\b/);
+      assert.match(startup, /n_batch\s+= 2048\b/);
+      assert.match(startup, /n_ubatch\s+= 512\b/);
+      assert.match(startup, new RegExp(`${context} cells,\\s+1 layers`));
+    }
     const tokenize = async prompt => {
       const { tokens } = await request("/tokenize", { content: prompt, add_special: true, parse_special: false });
       assert.ok(Array.isArray(tokens) && tokens.length > 0, "empty tokenizer response");
@@ -159,15 +188,32 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
       const erased = await request("/slots/0?action=erase", {});
       assert.equal(erased.id_slot, 0, "wrong slot erased");
     },
-    async observe(prompt, expectedTokens, onTokenized) {
+    async observe(prompt, expectedTokens, onTokenized, onProgress) {
       const tokens = await tokenize(prompt);
       onTokenized?.(tokens.length);
       assert.ok(tokens.length > 0 && tokens.length + 1 < context, "tokenized input exceeds context or is empty");
       if (expectedTokens) assert.ok(tokens.length >= expectedTokens.minCold && tokens.length <= expectedTokens.maxCold,
         `initial: expected ${expectedTokens.minCold}–${expectedTokens.maxCold} input tokens, got ${tokens.length}`);
       const input = { prompt: tokens, seed, id_slot: 0, cache_prompt: true, n_predict: 1, temperature: 0 };
-      const { completion, timing } = deadlines ? await measuredCompletion(port, input, deadlines)
-        : { completion: await request("/completion", { ...input, stream: false }, completionDeadlineMs) };
+      const start = performance.now();
+      const offset = onProgress ? statSync(log).size : 0;
+      let last = 0;
+      const sample = () => {
+        const progress = prefillProgress(readFileSync(log, "utf8").slice(offset), tokens.length);
+        if (progress && progress.tokens > last) {
+          last = progress.tokens;
+          onProgress({ ...progress, elapsedMs: performance.now() - start });
+        }
+      };
+      const timer = onProgress && setInterval(sample, 1_000);
+      let completion, timing;
+      try {
+        ({ completion, timing } = deadlines ? await measuredCompletion(port, input, deadlines)
+          : { completion: await request("/completion", { ...input, stream: false }, completionDeadlineMs) });
+      } finally {
+        clearInterval(timer);
+        if (onProgress) sample();
+      }
       return { request: sha256(prompt), slot: completion.id_slot, truncated: completion.truncated,
         total: tokens.length, evaluated: completion.tokens_evaluated, generated: completion.tokens_predicted,
         seed: completion.generation_settings?.seed, cache_n: completion.timings?.cache_n,

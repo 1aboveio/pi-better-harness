@@ -1,10 +1,29 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { workerReady } from "./installed-kv-host.mjs";
+import { pinnedEngineIdentity, pinnedInstalledEngineIdentity, prefillProgress } from "./kv-engine.mjs";
+import { sha256 } from "./kv-prefix.mjs";
+
+test("the installed profile pins its trained model separately from the 20K fixture", () => {
+  const installed = pinnedInstalledEngineIdentity("linux", "x64");
+  const short = pinnedEngineIdentity("linux", "x64");
+  assert.equal(sha256(readFileSync(new URL("./installed-kv-v1.gguf", import.meta.url))), installed.modelSha256);
+  assert.equal(installed.tokenizerSourceSha256, short.modelSha256);
+  assert.notEqual(installed.modelSha256, short.modelSha256);
+  assert.equal(installed.executableSha256, short.executableSha256);
+  assert.equal(short.context, 24_576);
+});
+
+test("prefill diagnostics retain only bounded progress from slot zero", () => {
+  const line = (slot, count) => `slot update_slots: id  ${slot} | task 7 | prompt processing progress, n_tokens = ${count}, batch.n_tokens = 2048, progress = 0.1`;
+  const log = [line(0, 2048), "private prompt and credentials", line(0, 4096), line(1, 6144), line(0, 999999)].join("\n");
+  assert.deepEqual(prefillProgress(log, 153000), { tokens: 4096, batchTokens: 2048 });
+  assert.equal(prefillProgress("private prompt and credentials", 153000), undefined);
+});
 
 function scratch(t) {
   const root = mkdtempSync(join(tmpdir(), "kv-boundary-"));

@@ -156,6 +156,9 @@ async function record(request, host, timing) {
   const observed = await engine.observe(enginePrompt(request), planned.eligibility === "cold" ? expected : undefined, total => {
     report.structuralTurns.at(-1).tokenizedTotal = total;
     save();
+  }, progress => {
+    report.structuralTurns.at(-1).prefillProgress = progress;
+    save();
   });
   const { engine: kind, engineSha256, modelSha256, context } = engine.identity;
   report.turns.push({ trial: expected.trial, turn: planned.id, eligibility: planned.eligibility, digests,
@@ -533,7 +536,7 @@ try {
   const peers = await warmPeers(scenario === "subagent" ? 1 : peerCount);
   if (measurement !== "structure") {
     step = "engine-startup";
-    engine = await startEngine({ cache: resolve(cache), work, context: installedKvContext, deadlines: installedKvDeadlines });
+    engine = await startEngine({ cache: resolve(cache), work, context: installedKvContext, deadlines: installedKvDeadlines, installed: true });
     report.engine = engine.identity;
   }
   if (measurement === "measured") {

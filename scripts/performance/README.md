@@ -169,9 +169,9 @@ provider, native executor, live backends, recovery timings, expected turns,
 and actual engine observations. Use the trusted `installedKvManifest()` for
 the selected case and call `validateTrial()` on `report.turns`. Require
 `watchdog.status === "passed"`, `watchdog.samplingComplete === true` and
-the matching source SHA, mode, provider, scenario and engine pins. The
-shared `pinnedEngineIdentity(platform, arch, context)` export matches the
-#1427 20K verifier. That verifier selects its own trial and controls. Use
+the matching source SHA, mode, provider, scenario and engine pins. Use
+`pinnedInstalledEngineIdentity(platform, arch, context)` for the long trial.
+The #1427 20K verifier uses `pinnedEngineIdentity` and its own controls. Use
 the installed manifest and the installed control ID for this workload.
 The observation includes complete token counts, prefill time,
 and first-token time separate from stream-open time. Pi's scripted output and
@@ -184,6 +184,29 @@ sizes the inventory with the pinned tokenizer on a disposable installed
 session's provider framing. It checks the actual cold input again in a fresh
 session before prefill. Use `long tokenize` to check all input lengths without
 prefill. Its `tokenized-only` report carries no cache measurements.
+
+The installed profile uses the same pinned llama.cpp b7550 CPU executable and
+the 512-token vocabulary from the pinned `stories260K.gguf`. Its separately
+trained `installed-kv-v1.gguf` has one causal Llama block, one attention head,
+eight embedding dimensions and a 176,128-cell KV cache. It uses full causal
+attention with flash attention disabled, batch 2048 and microbatch 512. The
+smaller model keeps the full input and cache while reducing attention work.
+It is a fixture for cache behavior, with no language quality benchmark.
+
+The checked-in 47,488-byte GGUF is verified by SHA-256 before launch. To
+rebuild it, use Python 3.12.12, NumPy 2.2.6, gguf 0.17.1, PyYAML 6.0.2 and
+tqdm 4.67.1. The recipe trains from seed 42 on generated inventory records
+for 500 updates. The pinned GGUF is authoritative across BLAS implementations.
+
+```sh
+OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python3 scripts/performance/train-installed-kv.py \
+  "$PI_KV_CACHE/stories260K.gguf" "$trial_root/rebuilt.gguf"
+cmp "$trial_root/rebuilt.gguf" scripts/performance/installed-kv-v1.gguf
+```
+
+During inference the runner saves the latest numeric `prefillProgress` in the
+structural row. This shows how far the engine reached before a deadline.
+Only the final native completion supplies the counts used for acceptance.
 
 `automatic structure` and `oneShot structure` verify installed workflows.
 `omitCompaction structure` skips the compact RPC and requires the same
