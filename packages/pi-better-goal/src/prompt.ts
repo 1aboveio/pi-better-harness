@@ -14,6 +14,7 @@ interface BranchState {
   status?: string;
   revision: number;
   latest: Guidance | undefined;
+  summarizedGuidance: boolean;
 }
 
 function latestGuidance(entries: readonly unknown[]): Guidance | undefined {
@@ -35,9 +36,14 @@ function latestGuidance(entries: readonly unknown[]): Guidance | undefined {
 
 function projectGuidance(entries: readonly SessionEntry[], previous: BranchState | undefined,
   manager: ExtensionContext["sessionManager"]): BranchState {
-  const state = { ...previous, revision: previous?.revision ?? 0, latest: previous?.latest };
+  const state: BranchState = previous ? { ...previous } : { revision: 0, latest: undefined, summarizedGuidance: false };
   let rebuild = !previous;
+  let sawGuidance = previous?.latest !== undefined;
   for (const entry of entries) {
+    // A free-text summary may still describe a pause or pending work after Pi
+    // drops the original message. Remember that possibility on this branch.
+    if (entry.type === "custom_message" && entry.customType === GOAL_GUIDANCE_UPDATE) sawGuidance = true;
+    if (entry.type === "compaction" && sawGuidance) state.summarizedGuidance = true;
     if (entry.type === "compaction" || entry.type === "context_edit") rebuild = true;
     if (entry.type !== "custom" || entry.customType !== EXTENSION_NAME) continue;
     const data = entry.data as GoalCustomEntry | undefined;
@@ -70,8 +76,8 @@ export function createGoalGuidancePublisher() {
   const branch = createBranchProjection(projectGuidance);
   return (ctx: Pick<ExtensionContext, "sessionManager">, goal: GoalSnapshot | null, ...parts: Array<string | undefined | false>) => {
     const text = parts.filter(part => typeof part === "string" && part.trim()).join("\n\n");
-    const { latest, revision } = branch.read(ctx.sessionManager);
-    if (!text && !latest) return;
+    const { latest, revision, summarizedGuidance } = branch.read(ctx.sessionManager);
+    if (!text && !latest && !summarizedGuidance) return;
     const content = text || clearedGuidance(goal);
     if (latest?.content === content && latest.revision === revision) return;
     return { message: { customType: GOAL_GUIDANCE_UPDATE, display: false, content, details: { revision } } };

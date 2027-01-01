@@ -19,8 +19,7 @@ function toolContext(ctx: ExtensionContext) {
 }
 
 function createCacheHarness(options: { providerEnabled?: boolean } = {}) {
-  const entries: Array<Record<string, unknown>> = [];
-  let projection: Array<Record<string, unknown>> | null = null;
+  const sessionManager = SessionManager.inMemory();
   const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> | void }>();
   const handlers = new Map<string, (event: any, ctx: ExtensionContext) => unknown>();
   const tools = new Map<string, ToolDefinition>();
@@ -41,11 +40,7 @@ function createCacheHarness(options: { providerEnabled?: boolean } = {}) {
     hasUI: false,
     isIdle: () => true,
     cwd: "/tmp/project",
-    sessionManager: {
-      getBranch: () => entries,
-      getSessionId: () => "prompt-cache-session",
-      buildSessionProjection: () => ({ messages: projection ?? entries }),
-    },
+    sessionManager,
     ui: { notify() {}, setStatus() {}, setWidget() {} },
   } as unknown as ExtensionContext;
 
@@ -57,7 +52,7 @@ function createCacheHarness(options: { providerEnabled?: boolean } = {}) {
       active = [...names];
     },
     appendEntry(customType: string, data: unknown) {
-      entries.push({ type: "custom", customType, data });
+      sessionManager.appendCustomEntry(customType, data);
     },
     sendMessage(message: unknown) {
       messages.push(message);
@@ -77,7 +72,7 @@ function createCacheHarness(options: { providerEnabled?: boolean } = {}) {
   extension(pi);
 
   return {
-    entries,
+    sessionManager,
     commands,
     handlers,
     tools,
@@ -89,14 +84,13 @@ function createCacheHarness(options: { providerEnabled?: boolean } = {}) {
     async turn(base = "STATIC BASE PROMPT") {
       const result = await invokeBeforeAgentStart(handlers, ctx, base);
       if (result.message) {
-        const stored = { type: "custom_message", ...result.message };
-        entries.push(stored);
-        if (projection) projection.push(stored);
+        const { customType, content, display, details } = result.message;
+        sessionManager.appendCustomMessageEntry(customType, content, display, details);
       }
       return result;
     },
-    compact() {
-      projection = [];
+    compact(summary = "summary") {
+      sessionManager.appendCompaction(summary, null, 1000);
     },
   };
 }
@@ -229,6 +223,39 @@ test("system prompt stays byte-for-byte identical across background task and pau
   await h.handlers.get("session_shutdown")?.({}, h.ctx);
 });
 
+for (const action of ["resume", "clear", "complete", "drain"] as const) {
+  test(`a compacted Goal notice is superseded once after ${action}`, async t => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+    const h = createCacheHarness({ providerEnabled: true });
+    const command = (args: string) => h.commands.get("goal")!.handler(args, h.ctx);
+    let running = false;
+    h.events.emit("pi-better-goal:register-provider", {
+      id: "fixture",
+      getActivity: () => ({ providerId: "fixture", items: running
+        ? [{ id: "bgs_1", label: "build", status: "running", active: true }] : [] }),
+    });
+    await h.handlers.get("session_start")!({ reason: "startup" }, h.ctx);
+    t.after(async () => { await h.handlers.get("session_shutdown")!({}, h.ctx); });
+    await command("ship caching fix");
+    h.compact("The user asked about caching.");
+    assert.equal((await h.turn()).message, undefined, "no prior guidance to correct");
+
+    if (action === "drain") running = true;
+    else await command("pause");
+    const prior = (await h.turn()).message!;
+    assert.match(prior.content, running ? /bgs_1/ : /is paused/);
+    h.compact(prior.content);
+    if (action === "drain") running = false;
+    else await command(action);
+
+    const update = await h.turn();
+    assert.equal(update.systemPrompt, "STATIC BASE PROMPT");
+    const expected = action === "clear" ? /has been cleared/ : action === "complete" ? /is complete/ : /is active.*superseded/;
+    assert.match(update.message?.content ?? "", expected);
+    assert.equal((await h.turn()).message, undefined);
+  });
+}
+
 test("guidance reads only appended entries until a branch switch, edit or compaction", t => {
   const manager = SessionManager.inMemory();
   const ctx = { sessionManager: manager };
@@ -265,13 +292,13 @@ test("goal_resume stays statically registered and is a safe no-op when no goal i
   const initialTools = h.activeTools();
   assert.ok(initialTools.includes("goal_resume"));
   const goalResume = h.tools.get("goal_resume")!;
-  const entriesBefore = h.entries.length;
+  const entriesBefore = h.sessionManager.getEntries().length;
   const messagesBefore = h.messages.length;
 
   const noGoal = await goalResume.execute("call-1", {}, undefined, undefined, toolContext(h.ctx));
   assert.equal((noGoal.details as { ok: boolean }).ok, false);
   assert.match((noGoal.content[0] as { text: string }).text, /No goal is paused/);
-  assert.equal(h.entries.length, entriesBefore);
+  assert.equal(h.sessionManager.getEntries().length, entriesBefore);
   assert.equal(h.messages.length, messagesBefore);
   assert.deepEqual(h.activeTools(), initialTools);
   assert.equal(h.setActiveToolsCalls(), 0);
