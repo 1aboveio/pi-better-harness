@@ -136,17 +136,19 @@ Daemon commands: `list_sessions`, `create_session`, `open_session`,
 Responses use Pi's `{ type: "response", command, success }` shape and echo `id`
 and `sessionId`.
 
-Omit `executor` in `create_session` for the native Pi executor. `"native"`
-selects the same executor explicitly. This host refuses `"pi-durable"` until
-the hosted recovery and extension-permission bridge is available. The evaluated
-SDK is `@earendil-works/pi-durable@1.12.0`. Native clients and hosted sessions
-require no Durable installation. A saved Durable identity is refused on reopen
-while that capability is unavailable.
+Omit `executor` in `create_session` for native Pi, or select it explicitly with
+`"native"`. Native clients and hosted sessions require no Durable installation.
+`"pi-durable"` uses the experimental `@earendil-works/pi-durable@1.12.0` SDK when
+the exact optional peer is installed on the server. This bridge currently
+requires Pi 1.0.0, a fixed model route and tool set, and extensions limited to
+input, context, tool-call and tool-result hooks. Image inputs, slash commands,
+idle follow-ups, compaction, interactive bash, live reload, and session moves
+require additional support. The server refuses unavailable capabilities.
 
-In SDK 1.12.0, resuming an interrupted tool checkpoint can make another model
-request with retries disabled. A thrown `beforeRequest` hook is reported while
-the request proceeds. Hosted integration must fence the stored task before
-scheduling and enforce permissions before any provider or tool invocation.
+Pi Durable owns the SQLite checkpoint. On reopen the server verifies the saved
+writer, model and tool set, marks an interrupted task before scheduling, and
+withdraws unrecoverable queued work. A receipt with no correlated evidence
+remains unknown. Cancelling a run uses its scoped `expectedRunId`.
 
 Events reach a connection only after `subscribe` (or, for the connection that
 issued `create_session`, from the start). `open_session` loads a session but

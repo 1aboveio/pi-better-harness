@@ -734,6 +734,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               return reply({ sessionId, data: summary });
             }
             if (type === "start_companion") {
+              if (registry.entry(sessionId)?.executor === "pi-durable") throw new Error("Attach companion requires a supported Pi Durable bridge");
               const summary = await registry.open(sessionId);
               const info = await companions.start(sessionId, summary.cwd);
               return reply({ sessionId, data: info });

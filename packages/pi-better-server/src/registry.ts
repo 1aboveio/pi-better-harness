@@ -13,6 +13,7 @@ import { OwnershipStore } from "./core/ownership.ts";
 import { indexPathFor, ownershipPathFor } from "./paths.ts";
 import { isHostedMessageId, type DaemonCommand, type HostedExecutorId, type SessionStatus, type SessionSummary } from "./protocol.ts";
 import { assertHostedExecutorAvailable } from "./hosted-executor-selection.ts";
+import type { DurableHostedExecutor } from "./durable-hosted-executor.ts";
 
 export interface IndexEntry {
   sessionId: string;
@@ -23,6 +24,7 @@ export interface IndexEntry {
   name?: string;
   /** Last model in use; covers a session that crashed before its first message reached disk. */
   model?: { provider: string; modelId: string };
+  thinkingLevel?: AgentSession["thinkingLevel"];
   createdAt: string;
   updatedAt: string;
   /** Meaningful activity, independent of metadata writes. Offline time counts as idle. */
@@ -187,21 +189,23 @@ export class SessionRegistry {
     assertHostedExecutorAvailable(request.executor);
     const sessionId = randomUUID();
     const cwd = request.cwd ?? process.cwd();
-    const manager = SessionManager.create(cwd, undefined, { id: sessionId });
+    const durable = request.executor === "pi-durable";
+    const manager = durable ? SessionManager.inMemory(cwd, { id: sessionId }) : SessionManager.create(cwd, undefined, { id: sessionId });
     const now = new Date(this.now()).toISOString();
     const entry: IndexEntry = { sessionId, cwd, sessionFile: manager.getSessionFile() ?? "", status: "running",
+      ...(durable ? { model: request.model, thinkingLevel: request.thinkingLevel } : {}),
       ...(request.executor !== undefined ? { executor: request.executor } : {}), createdAt: now, updatedAt: now, lastActivityAt: now };
     this.entries.set(sessionId, entry);
     return this.serialize(sessionId, async () => {
       try {
         const hosted = await this.host(entry, manager, !request.model && !this.options.sessionOptions?.model);
-        if (request.model) {
+        if (request.model && !durable) {
           const models = await hosted.session.modelRuntime.getAvailable();
           const model = models.find((m) => m.provider === request.model?.provider && m.id === request.model?.modelId);
           if (!model) throw new Error(`Model not found: ${request.model.provider}/${request.model.modelId}`);
           await hosted.session.setModel(model);
         }
-        if (request.thinkingLevel) hosted.session.setThinkingLevel(request.thinkingLevel);
+        if (request.thinkingLevel && !durable) hosted.session.setThinkingLevel(request.thinkingLevel);
         if (request.name) hosted.session.setSessionName(request.name);
         this.touch(sessionId);
       } catch (error) {
@@ -229,6 +233,9 @@ export class SessionRegistry {
       if (typeof name !== "string" || !name.trim()) throw new Error("name must be a non-empty string");
       const trimmed = name.trim();
       const hosted = this.live.get(sessionId);
+      if (entry.executor === "pi-durable" && !hosted) {
+        throw new Error(this.resumeErrors.get(sessionId) ?? "Open the Pi Durable session before renaming it");
+      }
       if (hosted) {
         hosted.session.setSessionName(trimmed);
         this.touch(sessionId, false);
@@ -281,8 +288,13 @@ export class SessionRegistry {
     if (releasing) await releasing;
     if (!this.live.has(sessionId)) {
       if (entry.status === "closed") assertHostedExecutorAvailable(entry.executor);
+      const previous = entry.status;
       entry.status = "running";
-      await this.host(entry);
+      try { await this.host(entry); }
+      catch (error) {
+        if (entry.executor === "pi-durable") entry.status = previous;
+        throw error;
+      }
       this.resumeErrors.delete(sessionId);
       this.persist();
     }
@@ -422,11 +434,15 @@ export class SessionRegistry {
 
   private async start(entry: IndexEntry, manager?: SessionManager, useDefaultModel = false): Promise<HostedSession> {
     assertHostedExecutorAvailable(entry.executor);
-    const sessionManager = manager ?? this.reopen(entry);
-    this.maintenance.registerManager(sessionManager);
+    const durable = entry.executor === "pi-durable";
+    if (durable && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(entry.sessionId)) throw new Error("Invalid Pi Durable checkpoint identity");
+    const sessionManager = manager ?? (durable ? SessionManager.inMemory(entry.cwd, { id: entry.sessionId }) : this.reopen(entry));
+    if (durable && entry.name) sessionManager.appendSessionInfo(entry.name);
+    this.maintenance.registerManager(sessionManager, durable);
     const activity = new SessionActivity(this.log, () => this.maintenance.enterTool(sessionManager), () => this.maintenance.enterSessionOperation(), this.options.workClient);
     let session: AgentSession | undefined;
     let hosted: HostedSession | undefined;
+    let executor: DurableHostedExecutor | undefined;
     try {
       const supplied = this.options.sessionOptions;
       const settingsManager = supplied?.settingsManager ?? SettingsManager.create(entry.cwd, supplied?.agentDir ?? getAgentDir());
@@ -463,17 +479,25 @@ export class SessionRegistry {
       };
       ({ session } = await createAgentSession({ ...supplied, sessionStartEvent, customTools: supplied?.customTools?.map((tool) => activity.wrapTool(tool)), settingsManager, resourceLoader, cwd: entry.cwd, sessionManager }));
       if (useDefaultModel) await this.initializeDefaultModel(session);
-      if (!manager) await this.restoreSavedModel(session, sessionManager, entry.model);
+      if (!manager && !durable) await this.restoreSavedModel(session, sessionManager, entry.model);
+      const writerEpoch = () => {
+        const owner = this.ownership.get(entry.sessionId);
+        return owner.state === "owned" ? owner.epoch : undefined;
+      };
+      const canDispatch = () => !this.stopping && (this.options.canDispatchInput?.() ?? true);
+      if (durable) {
+        const { DurableHostedExecutor } = await import("./durable-hosted-executor.ts");
+        executor = await DurableHostedExecutor.open({ session, checkpoint: join(this.options.serverDir, "durable", `${entry.sessionId}.sqlite`),
+          creating: manager !== undefined, savedModel: entry.model, thinkingLevel: entry.thinkingLevel, writerEpoch, canDispatch, log: this.log });
+        entry.model = { provider: session.model!.provider, modelId: session.model!.id };
+      }
       const events = new EventLog(join(this.options.serverDir, "events", `${entry.sessionId}.jsonl`), this.options.eventLog);
       const runtime = new HostedSession(session, events, (kind) => {
         if (this.live.get(entry.sessionId) !== runtime || runtime.isDisposed) return;
         if (kind === "work") this.workChanged(entry.sessionId);
         else this.touch(entry.sessionId, kind !== "metadata");
-      }, activity, { store: this.inputs, sessionId: entry.sessionId, writerEpoch: () => {
-        const owner = this.ownership.get(entry.sessionId);
-        return owner.state === "owned" ? owner.epoch : undefined;
-      }, canDispatch: () => !this.stopping && (this.options.canDispatchInput?.() ?? true),
-        canRead: () => (this.ownership.peek(entry.sessionId)?.state ?? "owned") === "owned", log: this.log });
+      }, activity, { store: this.inputs, sessionId: entry.sessionId, writerEpoch, canDispatch,
+        canRead: () => (this.ownership.peek(entry.sessionId)?.state ?? "owned") === "owned", log: this.log }, executor);
       hosted = runtime;
       await runtime.bindUi();
       this.live.set(entry.sessionId, runtime);
@@ -489,6 +513,7 @@ export class SessionRegistry {
       this.live.delete(entry.sessionId);
       activity.dispose();
       if (hosted) await hosted.dispose({ abort: true });
+      else if (executor) await executor.dispose();
       else session?.dispose();
       throw error;
     }

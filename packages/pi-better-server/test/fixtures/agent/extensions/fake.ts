@@ -37,6 +37,7 @@ export default function (pi: ExtensionAPI) {
   // `hold <gate>` holds the starting prompt open on that gate, then handles the input so no turn runs.
   pi.on("input", async (event) => {
     if (logFile()) appendFileSync(`${logFile()}.inputs`, `${JSON.stringify({ text: event.text, source: event.source })}\n`);
+    if (process.env.PI_FAKE_DURABLE_FOCUSED === "1" && event.text === "deny admission") throw new Error("test input policy denied");
     if (event.text === process.env.PI_FAKE_HELD_INPUT) await holdGate("before-pi-admits");
     if (process.env.PI_FAKE_RECEIPT_INTERCEPT === "1" && event.text === "receipt extension echo" && event.source === "rpc") {
       pi.sendUserMessage(event.text, { deliverAs: "followUp" });
@@ -52,11 +53,19 @@ export default function (pi: ExtensionAPI) {
   if (process.env.PI_FAKE_RECEIPT_CONTEXT === "1") {
     pi.on("context", event => ({ messages: event.messages.filter(message => message.role !== "user" || textOf(message) !== "removed from request") }));
   }
+  if (process.env.PI_FAKE_DURABLE_FOCUSED === "1") {
+    pi.on("context", event => {
+      if (event.messages.at(-1)?.role === "user" && textOf(event.messages.at(-1)!) === "deny provider") throw new Error("test context policy denied");
+    });
+  }
 
   // `/kick <text>` starts a turn from inside the extension, so no daemon prompt is waiting on it.
   pi.registerCommand("kick", { description: "Start a turn with the given text", handler: async (args) => void pi.sendUserMessage(args) });
 
   pi.on("tool_call", async event => {
+    if (process.env.PI_FAKE_DURABLE_FOCUSED === "1" && event.toolName === "gate" && event.input.name === "denied-tool") {
+      throw new Error("test tool policy denied");
+    }
     if (event.toolCallId === "supervisor-live-tool" && event.toolName === "read") await holdGate("supervisor-live-tool");
   });
 
@@ -67,7 +76,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   // Pi 1.x only: while `settle.hold` exists in the gate dir, agent_settled blocks until `settle.release` appears.
-  (pi as unknown as { on(event: string, handler: () => Promise<void>): void }).on("agent_settled", async () => {
+  if (process.env.PI_FAKE_DURABLE_FOCUSED !== "1") (pi as unknown as { on(event: string, handler: () => Promise<void>): void }).on("agent_settled", async () => {
     if (!existsSync(join(gateDir(), "settle.hold"))) return;
     writeFileSync(join(gateDir(), "settle.started"), String(Date.now()));
     const deadline = Date.now() + 20_000;
