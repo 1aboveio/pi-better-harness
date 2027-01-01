@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { HOSTED_INPUT_CAPABILITY } from "../protocol.ts";
 import type { Subcommand } from "./context.ts";
 
 export const command: Subcommand = {
@@ -22,13 +24,18 @@ export const command: Subcommand = {
       ...(model ? { model } : {}),
     });
     const sessionId = created.sessionId as string;
+    const messageId = randomUUID();
     // The daemon answers once the turn is accepted; it keeps running after we disconnect.
     try {
-      await client.call({ type: "prompt", sessionId, message: prompt });
+      await client.call({ type: "prompt", sessionId, message: prompt, messageId });
     } catch (error) {
       // The session already exists; name it so the user can retry or inspect it instead of hunting through `ls`.
       context.stdout(context.json ? `${JSON.stringify(created.data)}\n` : `${sessionId}\n`);
-      context.stderr(`session ${sessionId} was created but its prompt was refused\n`);
+      const disconnected = error instanceof Error && error.message === "connection closed";
+      context.stderr(`session ${sessionId} was created but its prompt ${disconnected ? "reply was lost" : "was refused"}\n`);
+      if (client.server?.capabilities?.includes(HOSTED_INPUT_CAPABILITY)) {
+        context.stderr(`For a lookup-only retry, use the original prompt with messageId ${messageId} and retryOnly true on session ${sessionId}.\n`);
+      }
       throw error;
     }
     context.stdout(context.json ? `${JSON.stringify(created.data)}\n` : `${sessionId}\n`);

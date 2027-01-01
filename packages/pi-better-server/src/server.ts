@@ -12,7 +12,7 @@ import { ConnectionControl } from "./control.ts";
 import { checkHello, SERVER_VERSION } from "./handshake.ts";
 import { defaultServerDir, ensureServerDir, socketPathFor } from "./paths.ts";
 import { MoveService } from "./move/service.ts";
-import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, LineDecoder, MOVE_COMMANDS, type CancelRunCommand, type MoveCommand, type ServerMessage } from "./protocol.ts";
+import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, isHostedInputType, LineDecoder, MOVE_COMMANDS, type CancelRunCommand, type HostedInputCommand, type MoveCommand, type ServerMessage } from "./protocol.ts";
 import { SessionRegistry, type SessionRegistryOptions } from "./registry.ts";
 import { NativeClientHost, NATIVE_HOST_COMMANDS } from "./remote-client/host.ts";
 import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, sameOwner, validateDaemonOwnerIdentity } from "./daemon-owner.ts";
@@ -392,6 +392,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
         const markSnapshotErrorSent = type === "runtime_get_snapshot" ? markReplySent : undefined;
         const reply = (message: Record<string, unknown>): void => send({ ...(id !== undefined ? { id } : {}), type: "response", command: type, success: true, ...message } as ServerMessage);
         let releaseSessionOperation: (() => void) | undefined;
+        let hostedInputSessionId: string | undefined;
         if (draining) {
           send(failure(id, type || "unknown", "Daemon is shutting down; reconnect to start it again"), markSnapshotErrorSent);
           return;
@@ -420,7 +421,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return;
           }
           if (type === "hello") {
-            const verdict = checkHello(command, { build: advertisedBuild, nodeVersion, instanceId, safeUpgrade, restartBuildId, runtimeLifecycle: true, agentDir });
+            const verdict = checkHello(command, { build: advertisedBuild, nodeVersion, instanceId, safeUpgrade, restartBuildId, runtimeLifecycle: true, agentDir, durableHostedInputs: true });
             if (verdict.ok) {
               reconnectControllers.set(control, Array.isArray(command.capabilities) && command.capabilities.includes("runtime-reconnect-v1"));
               if (!greeted && command.runtimeRoot === undefined) startupUntil = Math.max(startupUntil, now() + startupGraceMs);
@@ -802,7 +803,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return reply({ sessionId, data });
           }
           const { sessionId: _addressed, ...rpc } = command;
-          const response = await hosted.handle(rpc as RpcCommand | CancelRunCommand);
+          if (isHostedInputType(type)) hostedInputSessionId = sessionId;
+          const response = await hosted.handle(rpc as RpcCommand | CancelRunCommand | HostedInputCommand);
           send({ ...response, sessionId } as ServerMessage);
         } catch (error) {
           evidenceFailed = true;
@@ -817,7 +819,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           requests.delete(request);
           // A passive console poll (including its handshake) cannot change session ownership.
           if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello") {
-            if (registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
+            const activeTarget = hostedInputSessionId && registry.get(hostedInputSessionId) && !registry.ownership.blockedReason(hostedInputSessionId);
+            if (activeTarget || registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
             else zeroSince ??= now();
           }
         }

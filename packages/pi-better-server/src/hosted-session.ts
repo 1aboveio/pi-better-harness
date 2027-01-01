@@ -2,13 +2,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { VERSION as PI_VERSION, type AgentSession, type AgentSessionEvent, type RpcCommand, type RpcResponse, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import type { EventLog, LoggedEvent, Replay } from "./event-log.ts";
-import { type CancelRunCommand, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
+import type { HostedInputStore } from "./hosted-input-store.ts";
+import { isHostedInputType, type HostedInputCommand, type CancelRunCommand, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
 import { assertHostedAdmission, fenceHostedSession, reloadHostedSession, hostedCacheReasons } from "./maintenance.ts";
 import type { SessionActivity } from "./session-activity.ts";
 import { UiBridge, type PendingDialog } from "./ui-bridge.ts";
 
 type Listener = (logged: LoggedEvent) => void;
 type CommandWork = { kind: string; dialogs: number; id: number; startedAt: number };
+type InputScope = { store: HostedInputStore; sessionId: string; ownershipEpoch: () => number };
 
 function ok(id: string | undefined, command: string, data?: unknown): RpcResponse {
   return { ...(id !== undefined ? { id } : {}), type: "response", command, success: true, ...(data !== undefined ? { data } : {}) } as RpcResponse;
@@ -101,8 +103,11 @@ export class HostedSession {
   private readonly log: EventLog;
   private readonly ui: UiBridge;
   private controller: unknown;
+  private readonly inputs?: InputScope;
+  private readonly inputReplies = new Map<string, Promise<RpcResponse>>();
 
-  constructor(session: AgentSession, log: EventLog, onActivity: (kind?: "work" | "metadata") => void, activity?: SessionActivity) {
+  constructor(session: AgentSession, log: EventLog, onActivity: (kind?: "work" | "metadata") => void, activity?: SessionActivity,
+    inputs?: InputScope) {
     this.session = session;
     this.log = log;
     this.log.onCommitted(entry => {
@@ -110,6 +115,7 @@ export class HostedSession {
     });
     this.onActivity = onActivity;
     this.activity = activity;
+    this.inputs = inputs;
     this.ui = new UiBridge((event) => {
       const request = event as { type?: string; method?: string; id?: string };
       if (request.id && request.type === "extension_ui_request" && ["input", "confirm", "select", "editor"].includes(request.method ?? "")) {
@@ -221,6 +227,11 @@ export class HostedSession {
   /** A turn is starting or running: queue steers for it instead of starting another one. */
   get turnActive(): boolean {
     return this.promptsInFlight > 0 || this.session.isStreaming;
+  }
+
+  private matchesRunTarget(expectedRunId: string): boolean {
+    // During preflight the idle ID is still visible, but a turn has already claimed it.
+    return expectedRunId === this.runId && (this.runStarted || !this.turnActive);
   }
 
   /** Waiting for human input is idle, even when Pi still considers its turn streaming. */
@@ -482,7 +493,7 @@ export class HostedSession {
       });
   }
 
-  async handle(command: RpcCommand | CancelRunCommand): Promise<RpcResponse> {
+  async handle(command: RpcCommand | CancelRunCommand | HostedInputCommand): Promise<RpcResponse> {
     if (this.disposed) return fail(command.id, command.type, "Session runtime is closed; explicitly reopen the session");
     if (["abort", "abort_retry", "abort_bash", "abort_compaction", "clear_queue"].includes(command.type)) {
       return fail(command.id, command.type, "Unscoped cancellation is unsafe. Update the client to use cancel_run.");
@@ -494,13 +505,72 @@ export class HostedSession {
           !["abort", "dequeue", "abort_and_dequeue", "abort_retry", "abort_compaction", "abort_bash"].includes(action)) {
         return fail(command.id, command.type, "cancel_run requires expectedRunId and a valid action");
       }
-      const stale = action === "abort_bash" ? expectedRunId !== this.bashId :
-        expectedRunId !== this.runId || (!this.runStarted && this.turnActive);
+      const stale = action === "abort_bash" ? expectedRunId !== this.bashId : !this.matchesRunTarget(expectedRunId);
       if (stale) return fail(command.id, command.type, "Remote run changed; cancellation skipped");
     }
-    const passive = command.type.startsWith("get_") || command.type === "set_session_name";
     try { if (!command.type.startsWith("get_")) assertHostedAdmission(this.session, command.type === "set_session_name"); }
     catch (error) { return fail(command.id, command.type, String(error)); }
+    if (isHostedInputType(command.type)) {
+      const input = command as HostedInputCommand;
+      if (this.inputs) return this.submitInput(input, this.inputs);
+      if (input.messageId !== undefined || input.retryOnly !== undefined || input.expectedRunId !== undefined) {
+        return fail(command.id, command.type, "Hosted input storage unavailable; no input was handed to Pi by this request");
+      }
+    }
+    return this.execute(command);
+  }
+
+  private async submitInput(command: HostedInputCommand, { store, sessionId, ownershipEpoch }: InputScope): Promise<RpcResponse> {
+    const { id, type, expectedRunId, retryOnly, message, images } = command;
+    const messageId = command.messageId === undefined ? randomUUID() : command.messageId;
+    const streamingBehavior = type === "prompt" ? command.streamingBehavior : undefined;
+    const reject = (error: string) => fail(id, type, error);
+    if (typeof messageId !== "string" || !/^[\x21-\x7e]{1,200}$/.test(messageId) ||
+        (retryOnly !== undefined && typeof retryOnly !== "boolean") || (retryOnly && command.messageId === undefined) ||
+        (expectedRunId !== undefined && (typeof expectedRunId !== "string" || !expectedRunId))) {
+      return reject("Invalid hosted input identity");
+    }
+    if (typeof message !== "string" || (streamingBehavior !== undefined && streamingBehavior !== "steer" && streamingBehavior !== "followUp") ||
+        (images !== undefined && (!Array.isArray(images) || images.some(image => !image || image.type !== "image" ||
+          typeof image.data !== "string" || typeof image.mimeType !== "string")))) {
+      return reject("Invalid hosted input payload");
+    }
+    const payload = JSON.stringify({ type, message, images: images?.map(({ type, data, mimeType }) => ({ type, data, mimeType })), streamingBehavior, expectedRunId });
+    const uncertain = () => reject("Hosted input was accepted, but its Pi outcome is unknown. This message ID will not be delivered again.");
+    let existing;
+    try {
+      // All socket dispatches share this owner. Keep the lookup, target selection and
+      // unique insert synchronous so no new command can change the target after the claim.
+      existing = store.lookup(sessionId, messageId);
+      if (!existing) {
+        if (retryOnly) return reject("No hosted input with that message ID in this session");
+        if (expectedRunId !== undefined && !this.matchesRunTarget(expectedRunId)) return reject("Remote run changed; hosted input skipped");
+        const target = JSON.stringify({ ownershipEpoch: ownershipEpoch(), generation: this.generation, runId: this.runId,
+          leafId: this.session.sessionManager.getLeafId(), turnActive: this.turnActive });
+        store.claim(sessionId, messageId, target, payload);
+      }
+    } catch {
+      return reject("Hosted input storage unavailable; no input was handed to Pi by this request");
+    }
+    if (existing) {
+      if (existing.payload !== payload) return reject("Hosted input message ID already used for a different request");
+      const pending = this.inputReplies.get(messageId);
+      const response = pending ? await pending : existing.response ? JSON.parse(existing.response) as RpcResponse : undefined;
+      if (!response) return uncertain();
+      const { id: _original, ...result } = response;
+      return { ...result, ...(id !== undefined ? { id } : {}) };
+    }
+    const reply = this.execute(command).then(response => {
+      try { store.complete(sessionId, messageId, response); }
+      catch { return uncertain(); }
+      return response;
+    }).finally(() => this.inputReplies.delete(messageId));
+    this.inputReplies.set(messageId, reply);
+    return reply;
+  }
+
+  private async execute(command: RpcCommand | CancelRunCommand): Promise<RpcResponse> {
+    const passive = command.type.startsWith("get_") || command.type === "set_session_name";
     this.operations++;
     const work: CommandWork = { kind: command.type, dialogs: 0, id: ++this.operationCounter, startedAt: Date.now() };
     this.operationRecords.set(work.id, { source: passive ? 'passive-rpc' : 'command-rpc', lastProgressAt: work.startedAt });
