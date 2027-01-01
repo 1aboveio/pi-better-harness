@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { EventLog, LoggedEvent, Replay } from "./event-log.ts";
 import type { HostedInputStore, PendingHostedInput } from "./hosted-input-store.ts";
-import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type CancelRunCommand, type CancellationReceipt, type RetrievedQueue, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
+import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type HostedInputSnapshot, type CancelRunCommand, type CancellationReceipt, type RetrievedQueue, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
 import { assertHostedAdmission, fenceHostedSession, reloadHostedSession, hostedCacheReasons } from "./maintenance.ts";
 import { NativeInputReceipts } from "./native-input-receipts.ts";
 import type { SessionActivity } from "./session-activity.ts";
@@ -13,7 +13,7 @@ import { UiBridge, type PendingDialog } from "./ui-bridge.ts";
 type Listener = (logged: LoggedEvent) => void;
 type CommandWork = { kind: string; dialogs: number; id: number; startedAt: number };
 type InputScope = { store: HostedInputStore; sessionId: string; writerEpoch: () => number | undefined;
-  canDispatch: () => boolean; log: (message: string) => void };
+  canDispatch: () => boolean; canRead: () => boolean; log: (message: string) => void };
 type InputTarget = { ownershipEpoch: number; generation: string; runId: string; turnActive: boolean;
   cwd: string; sessionFile: string | null; leafId: string | null };
 type PromptOptions = { images?: RpcCommandImages; streamingBehavior?: "steer" | "followUp" };
@@ -114,12 +114,15 @@ export class HostedSession {
     this.session = session;
     this.log = log;
     this.log.onCommitted(entry => {
+      if (this.listeners.size === 0 || this.inputs?.canRead() === false) return;
       for (const listener of this.listeners) listener(entry);
     });
     this.onActivity = onActivity;
     this.activity = activity;
     this.inputs = inputs;
-    if (inputs) this.inputReceipts = new NativeInputReceipts(session, inputs.store, inputs.sessionId, inputs.log);
+    if (inputs) this.inputReceipts = new NativeInputReceipts(session, inputs.store, inputs.sessionId, inputs.log,
+      (messageId, evidence) => this.publish({ type: "hosted_input_receipt", messageId, evidence }, false),
+      messageId => this.publish({ type: "hosted_input_queued", messageId }, false));
     this.ui = new UiBridge((event) => {
       const request = event as { type?: string; method?: string; id?: string };
       if (request.id && request.type === "extension_ui_request" && ["input", "confirm", "select", "editor"].includes(request.method ?? "")) {
@@ -151,6 +154,8 @@ export class HostedSession {
           event.type === "auto_retry_end" || event.type === "compaction_start" || event.type === "compaction_end") {
         this.runId = randomUUID();
         this.publish({ ...event, runId: this.runId });
+      } else if (event.type === "queue_update" && this.inputReceipts) {
+        this.publish({ ...event, queuedMessageIds: this.inputReceipts.queuedMessageIds(session.agent) });
       } else {
         this.publish(event, event.type !== "message_update" && event.type !== "tool_execution_update");
       }
@@ -184,12 +189,12 @@ export class HostedSession {
   }
 
   /** A single JS-turn snapshot plus cursor; the native client subscribes after this cursor. */
-  async clientSnapshot(): Promise<Record<string, unknown>> {
+  async clientSnapshot(includeHostedInputs = false): Promise<Record<string, unknown>> {
     if (this.disposed) throw new Error("Session runtime is closed; explicitly reopen the session");
     this.operations++;
     const record = ++this.operationCounter;
     this.operationRecords.set(record, { source: 'client-snapshot', lastProgressAt: Date.now() });
-    try { return await this.readClientSnapshot(); }
+    try { return await this.readClientSnapshot(includeHostedInputs); }
     finally { this.operations--; this.operationRecords.delete(record); }
   }
 
@@ -211,9 +216,10 @@ export class HostedSession {
     return {kind:"projection",screen:lines.join("\n"),cursor:null};
   }
 
-  private async readClientSnapshot(): Promise<Record<string, unknown>> {
+  private async readClientSnapshot(includeHostedInputs: boolean): Promise<Record<string, unknown>> {
     const session = this.session;
     const models = await session.modelRuntime.getAvailable();
+    if (this.disposed || this.inputs?.canRead() === false) throw new Error("Session snapshot access was revoked");
     const manager = session.sessionManager;
     const commands = session.extensionRunner.getRegisteredCommands().map((entry) => ({ name: entry.invocationName, description: entry.description }));
     const snapshot = {
@@ -224,9 +230,22 @@ export class HostedSession {
       tools: session.getAllTools().map((tool) => ({ name: tool.name, description: tool.description, parameters: session.getToolDefinition(tool.name)?.parameters })),
       commands, models: models.map(clientModel), contextUsage: session.getContextUsage(), stats: session.getSessionStats(),
       activeMessage: this.activeMessage, activeTools: [...this.activeTools.values()],
+      ...(includeHostedInputs ? { hostedInputs: this.readHostedInputs() } : {}),
     };
     // Detach mutable message/entry arrays before yielding back to another model event.
     return JSON.parse(JSON.stringify(snapshot));
+  }
+
+  private readHostedInputs(): HostedInputSnapshot {
+    if (this.inputs && this.inputReceipts) {
+      try {
+        return { status: "available", receipts: this.inputs.store.sessionReceipts(this.inputs.sessionId),
+          queuedMessageIds: this.inputReceipts.queuedMessageIds(this.session.agent) };
+      } catch (error) {
+        this.inputs.log(`session ${this.inputs.sessionId}: hosted input snapshot unavailable: ${String(error)}`);
+      }
+    }
+    return { status: "unavailable" };
   }
 
   /** A turn is starting or running: queue steers for it instead of starting another one. */
@@ -704,6 +723,7 @@ export class HostedSession {
       const { id: _original, ...result } = response;
       return { ...result, ...(id !== undefined ? { id } : {}) };
     }
+    this.publish({ type: "hosted_input_receipt", messageId, evidence: {} }, false);
     return this.dispatchInput(command, messageId, scope);
   }
 

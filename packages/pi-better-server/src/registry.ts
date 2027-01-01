@@ -156,7 +156,12 @@ export class SessionRegistry {
     if (!isHostedMessageId(messageId)) throw new Error("Invalid hosted input identity");
     const blocked = this.ownership.blockedReason(sessionId);
     if (blocked) throw new Error(blocked);
-    const receipt = this.entries.has(sessionId) ? this.inputs.receipt(sessionId, messageId) : undefined;
+    let receipt;
+    try { receipt = this.entries.has(sessionId) ? this.inputs.receipt(sessionId, messageId) : undefined; }
+    catch (error) {
+      this.log(`session ${sessionId}: hosted input receipt unavailable: ${String(error)}`);
+      throw new Error("Hosted input receipt unavailable");
+    }
     if (!receipt) throw new Error("No hosted input with that message ID in this session");
     return receipt;
   }
@@ -458,7 +463,8 @@ export class SessionRegistry {
       }, activity, { store: this.inputs, sessionId: entry.sessionId, writerEpoch: () => {
         const owner = this.ownership.get(entry.sessionId);
         return owner.state === "owned" ? owner.epoch : undefined;
-      }, canDispatch: () => !this.stopping && (this.options.canDispatchInput?.() ?? true), log: this.log });
+      }, canDispatch: () => !this.stopping && (this.options.canDispatchInput?.() ?? true),
+        canRead: () => (this.ownership.peek(entry.sessionId)?.state ?? "owned") === "owned", log: this.log });
       hosted = runtime;
       await runtime.bindUi();
       this.live.set(entry.sessionId, runtime);

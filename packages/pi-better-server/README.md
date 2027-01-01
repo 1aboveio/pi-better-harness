@@ -220,6 +220,29 @@ the same hosted session in the same Pi TUI, the remote editor reads an unconfirm
 Esc receipt and restores recovered text alongside the current draft. The remote
 line console prints the `/abort-result` lookup command when sending `/abort`.
 
+Native daemons advertising `hosted-input-snapshot-v1` support
+`client_snapshot { sessionId, includeHostedInputs: true }`. Its `hostedInputs`
+view reports the original session's receipt metadata and the IDs currently in
+Pi's queues at the snapshot cursor. Input payloads and images are excluded from
+this receipt view. A legacy pending record can have unknown delivery stages
+even when its ID is absent from the live queues. A ledger read failure reports
+`hostedInputs.status: "unavailable"`.
+
+Subscribe with the snapshot's `generation` and `sinceSeq: lastSeq`. When the
+generation changed or the requested replay was truncated, this form of
+`subscribe` reports `truncated: true` and skips partial replay. Refresh the
+snapshot and subscribe again from its cursor. Apply `hosted_input_receipt`
+evidence patches by `messageId` and sequence, and follow `hosted_input_queued`
+and `queue_update.queuedMessageIds` for live queue membership. Recovery never
+resubmits the original command. `unsubscribe { sessionId }` ends that stream on
+the current connection.
+
+The native attachment reconciles this view automatically when taking a snapshot.
+`RemoteClientSession.getHostedInputStatus(messageId)` reads the reconciled view
+and distinguishes an unavailable view, a missing ID, and an available receipt
+with its current queue membership. `RemoteClientSession.getHostedInputReceipt`
+performs an explicit, authorized per-ID query against the original session.
+
 ## Handshake
 
 A client may open with `hello { protocolVersion, piVersion?, extensionVersions?, capabilities? }`.

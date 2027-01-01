@@ -393,6 +393,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
         const reply = (message: Record<string, unknown>): void => send({ ...(id !== undefined ? { id } : {}), type: "response", command: type, success: true, ...message } as ServerMessage);
         let releaseSessionOperation: (() => void) | undefined;
         let addressedHostedSessionId: string | undefined;
+        let observingHostedSession = false;
         if (draining) {
           send(failure(id, type || "unknown", "Daemon is shutting down; reconnect to start it again"), markSnapshotErrorSent);
           return;
@@ -700,7 +701,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return reply({ data: { status: "deferred", operationId: command.operationId, reason: "Waiting for accepted runtime work and idle sessions" } });
           }
           if (NATIVE_HOST_COMMANDS.has(type)) return reply({ data: await nativeHost.handle(command) });
-          if ((sessionMaintenance?.busy || nativeHost.busy) && !["list_sessions", "client_snapshot", "subscribe", "acquire_control", "release_control", "extension_ui_response"].includes(type)) {
+          if ((sessionMaintenance?.busy || nativeHost.busy) && !["list_sessions", "client_snapshot", "subscribe", "unsubscribe", "acquire_control", "release_control", "extension_ui_response"].includes(type)) {
             send(failure(id, type, "Remote extensions are being updated; retry after installation finishes"));
             return;
           }
@@ -756,13 +757,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           if (type === "get_hosted_input_receipt") {
             return reply({ sessionId, data: registry.getHostedInputReceipt(sessionId, command.messageId) });
           }
+          if (type === "unsubscribe") {
+            control.unsubscribe(sessionId);
+            return reply({ sessionId });
+          }
           const blocked = registry.ownership.blockedReason(sessionId);
           if (blocked) {
             send(failure(id, type, blocked, sessionId));
             return;
           }
           const hosted = registry.get(sessionId);
-          if (hosted && CONTROL_COMMANDS.has(type)) return control.handle(command, hosted);
+          observingHostedSession = hosted !== undefined && !hosted.isDisposed &&
+            ["client_snapshot", "subscribe", "acquire_control", "get_available_thinking_levels", "get_available_models"].includes(type);
+          if (hosted && !hosted.isDisposed && CONTROL_COMMANDS.has(type)) {
+            return control.handle(command, hosted);
+          }
           if (!hosted) {
             const reason = registry.resumeError(sessionId);
             send(failure(id, type, reason ? `Session ${sessionId} failed to resume: ${reason}` : `Session not open: ${sessionId}`, sessionId));
@@ -798,11 +807,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           }
           if (type === "client_snapshot") {
             if (socket.destroyed) return;
+            const ownership = registry.ownership.peek(sessionId);
             const data = await new Promise<unknown>((resolve, reject) => {
               const closed = () => reject(new Error('Read caller disconnected'));
               socket.once('close', closed);
-              void hosted.clientSnapshot().then(resolve, reject).finally(() => socket.off('close', closed));
+              void hosted.clientSnapshot(command.includeHostedInputs === true).then(resolve, reject).finally(() => socket.off('close', closed));
             });
+            if (registry.get(sessionId) !== hosted || hosted.isDisposed || registry.ownership.peek(sessionId) !== ownership) {
+              throw new Error("Session snapshot access was revoked");
+            }
             return reply({ sessionId, data });
           }
           const { sessionId: _addressed, ...rpc } = command;
@@ -821,7 +834,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           inFlight--;
           requests.delete(request);
           // A passive console poll (including its handshake) cannot change session ownership.
-          if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello" && type !== "get_hosted_input_receipt") {
+          if (observingHostedSession) {
+            zeroSince = undefined;
+            hostedUsed = true;
+          } else if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello" && type !== "get_hosted_input_receipt" && type !== "client_snapshot" && type !== "subscribe" && type !== "unsubscribe") {
             const activeTarget = addressedHostedSessionId && registry.get(addressedHostedSessionId) && !registry.ownership.blockedReason(addressedHostedSessionId);
             if (activeTarget || registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
             else zeroSince ??= now();

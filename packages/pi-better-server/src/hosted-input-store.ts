@@ -2,7 +2,7 @@ import { closeSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { RpcResponse } from "@earendil-works/pi-coding-agent";
-import type { CancellationReceipt, HostedInputReceipt } from "./protocol.ts";
+import { receivedHostedInput, type CancellationReceipt, type HostedInputReceipt } from "./protocol.ts";
 
 interface InputRow {
   payload: string;
@@ -27,7 +27,8 @@ export type HostedInputEvidence<S extends HostedInputStage> = Extract<ReceiptSta
 export class HostedInputStore {
   private readonly path: string;
   private connection?: { db: DatabaseSync; lookup: StatementSync; insert: StatementSync; complete: StatementSync;
-    receipt: StatementSync; recordEvidence: StatementSync; accept: StatementSync; attempt: StatementSync;
+    receipt: StatementSync; sessionReceipts: StatementSync; recordEvidence: StatementSync;
+    accept: StatementSync; attempt: StatementSync;
     pending: StatementSync; invalidate: StatementSync; withdraw: StatementSync; withdrawOne: StatementSync;
     lookupCancellation: StatementSync; claimCancellation: StatementSync; completeCancellation: StatementSync };
   private closed = false;
@@ -79,6 +80,9 @@ export class HostedInputStore {
         CREATE INDEX IF NOT EXISTS hosted_input_pending ON hosted_input_dispatch (session_id, sequence) WHERE state = 'pending';
         CREATE INDEX IF NOT EXISTS hosted_input_attempted ON hosted_input_dispatch (session_id, sequence) WHERE state = 'attempted';
       `);
+      const receiptRows = `SELECT input.message_id, stage, evidence, state, reason, response FROM hosted_inputs AS input
+        LEFT JOIN hosted_input_dispatch USING (session_id, message_id)
+        LEFT JOIN hosted_input_evidence USING (session_id, message_id) WHERE input.session_id = ?`;
       return this.connection = {
         db,
         lookup: db.prepare(`SELECT payload, response, state, reason FROM hosted_inputs
@@ -103,10 +107,8 @@ export class HostedInputStore {
               AND json_extract(input.target, '$.generation') = ? AND json_extract(input.target, '$.runId') = ?
           ))`),
         complete: db.prepare("UPDATE hosted_inputs SET response = ? WHERE session_id = ? AND message_id = ?"),
-        receipt: db.prepare(`SELECT stage, evidence, state, reason, response FROM hosted_inputs AS input
-          LEFT JOIN hosted_input_dispatch USING (session_id, message_id)
-          LEFT JOIN hosted_input_evidence USING (session_id, message_id)
-          WHERE input.session_id = ? AND input.message_id = ?`),
+        receipt: db.prepare(`${receiptRows} AND input.message_id = ?`),
+        sessionReceipts: db.prepare(receiptRows),
         recordEvidence: db.prepare(`INSERT INTO hosted_input_evidence (session_id, message_id, stage, evidence)
           VALUES (?, ?, ?, ?) ON CONFLICT (session_id, message_id, stage) DO NOTHING`),
         lookupCancellation: db.prepare("SELECT action, expected_run_id AS expectedRunId, receipt FROM hosted_cancellations WHERE session_id = ? AND operation_id = ?"),
@@ -164,26 +166,40 @@ export class HostedInputStore {
   }
 
   receipt(sessionId: string, messageId: string): HostedInputReceipt | undefined {
-    const rows = this.open().receipt.all(sessionId, messageId);
-    if (rows.length === 0) return undefined;
-    const receipt: HostedInputReceipt = { messageId, received: { status: "confirmed" },
-      handedToPi: { status: "unknown" }, history: { status: "unknown" }, modelRequest: { status: "unknown" } };
-    for (const { stage, evidence } of rows) {
+    return this.readReceipts(this.open().receipt.iterate(sessionId, messageId)).get(messageId);
+  }
+
+  sessionReceipts(sessionId: string): HostedInputReceipt[] {
+    return [...this.readReceipts(this.open().sessionReceipts.iterate(sessionId)).values()];
+  }
+
+  private readReceipts(rows: Iterable<Record<string, unknown>>): Map<string, HostedInputReceipt> {
+    const receipts = new Map<string, HostedInputReceipt>();
+    const unacknowledged = new Set<HostedInputReceipt>();
+    for (const { message_id, stage, evidence, state, reason, response } of rows) {
+      const messageId = String(message_id);
+      let receipt = receipts.get(messageId);
+      if (!receipt) {
+        receipt = receivedHostedInput(messageId);
+        receipts.set(messageId, receipt);
+        if (state === "pending") receipt.recovery = { status: "pending" };
+        else if (state === "withdrawn" || state === "invalidated") receipt.recovery = { status: state, reason: String(reason) };
+        else if (response === null) unacknowledged.add(receipt);
+      }
       if (stage === "handedToPi" || stage === "history" || stage === "modelRequest") {
         Object.assign(receipt, { [stage]: JSON.parse(String(evidence)) });
       }
     }
-    const { state, reason, response } = rows[0]!;
-    if (state === "pending") receipt.recovery = { status: "pending" };
-    else if (state === "withdrawn" || state === "invalidated") receipt.recovery = { status: state, reason: String(reason) };
-    else if (response === null && receipt.history.status === "unknown" && receipt.modelRequest.status === "unknown") {
-      receipt.recovery = { status: "pending_verification" };
+    for (const receipt of unacknowledged) {
+      if (receipt.history.status === "unknown" && receipt.modelRequest.status === "unknown") {
+        receipt.recovery = { status: "pending_verification" };
+      }
     }
-    return receipt;
+    return receipts;
   }
 
-  recordEvidence<S extends HostedInputStage>(sessionId: string, messageId: string, stage: S, evidence: HostedInputEvidence<S>): void {
-    this.open().recordEvidence.run(sessionId, messageId, stage, JSON.stringify(evidence));
+  recordEvidence<S extends HostedInputStage>(sessionId: string, messageId: string, stage: S, evidence: HostedInputEvidence<S>): boolean {
+    return this.open().recordEvidence.run(sessionId, messageId, stage, JSON.stringify(evidence)).changes === 1;
   }
 
   close(): void {

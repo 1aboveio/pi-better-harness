@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { buildContextEntries, buildSessionContext, SettingsManager, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import type { DaemonClient } from "../client.ts";
-import { HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, type CancellationIdentity, type CancellationReceipt, type HostedInputIdentity, type HostedInputType, type RetrievedQueue } from "../protocol.ts";
+import { HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, HOSTED_INPUT_SNAPSHOT_CAPABILITY, receivedHostedInput,
+  type CancellationIdentity, type CancellationReceipt, type HostedInputIdentity, type HostedInputReceipt, type HostedInputSnapshot, type HostedInputType, type RetrievedQueue } from "../protocol.ts";
 import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
 
@@ -31,7 +32,11 @@ export interface ClientSnapshot {
   stats: any;
   activeMessage?: any;
   activeTools?: any[];
+  hostedInputs?: HostedInputSnapshot;
 }
+
+export type HostedInputStatus = { status: "unavailable" | "missing" } |
+  { status: "available"; receipt: HostedInputReceipt; queued: boolean };
 
 export interface RemoteClientSessionOptions {
   initialReconnectTimeoutMs?: number;
@@ -132,6 +137,10 @@ function validateSnapshot(snapshot: ClientSnapshot): void {
   }
 }
 
+function hostedInputSnapshotRequest(client: DaemonClient): { includeHostedInputs?: true } {
+  return client.server?.capabilities?.includes(HOSTED_INPUT_SNAPSHOT_CAPABILITY) ? { includeHostedInputs: true } : {};
+}
+
 /** The authoritative remote projection. Exported so replay semantics can be tested without faking a daemon. */
 export class RemoteSessionCache {
   snapshot!: ClientSnapshot;
@@ -143,6 +152,8 @@ export class RemoteSessionCache {
   retryAttempt = 0;
   private messageIndex: number | undefined;
   private readonly argumentBuffers = new Map<number, string>();
+  private inputReceipts?: Map<string, HostedInputReceipt>;
+  private queuedInputIds = new Set<string>();
 
   constructor(snapshot: ClientSnapshot) {
     this.replace(snapshot);
@@ -151,6 +162,9 @@ export class RemoteSessionCache {
   replace(snapshot: ClientSnapshot): void {
     validateSnapshot(snapshot);
     this.snapshot = copy(snapshot);
+    const inputs = this.snapshot.hostedInputs;
+    this.inputReceipts = inputs?.status === "available" ? new Map(inputs.receipts.map(receipt => [receipt.messageId, receipt])) : undefined;
+    this.queuedInputIds = new Set(inputs?.status === "available" ? inputs.queuedMessageIds : []);
     sanitizeModels(this.snapshot);
     sanitizeModels(this.snapshot.state);
     const state = this.snapshot.state as Presentation;
@@ -168,6 +182,12 @@ export class RemoteSessionCache {
     this.messageIndex = this.streamingMessage && last >= 0 &&
       JSON.stringify(this.snapshot.messages[last]) === JSON.stringify(this.streamingMessage) ? last : undefined;
     this.argumentBuffers.clear();
+  }
+
+  hostedInputStatus(messageId: string): HostedInputStatus {
+    if (!this.inputReceipts) return { status: "unavailable" };
+    const receipt = this.inputReceipts.get(messageId);
+    return receipt ? { status: "available", receipt: copy(receipt), queued: this.queuedInputIds.has(messageId) } : { status: "missing" };
   }
 
   get state(): Presentation {
@@ -243,6 +263,16 @@ export class RemoteSessionCache {
         this.steering = event.steering;
         this.followUp = event.followUp;
         state.pendingMessageCount = this.steering.length + this.followUp.length;
+        if (event.queuedMessageIds) this.queuedInputIds = new Set(event.queuedMessageIds);
+        break;
+      case "hosted_input_receipt":
+        if (this.inputReceipts) {
+          const receipt = this.inputReceipts.get(event.messageId) ?? receivedHostedInput(event.messageId);
+          this.inputReceipts.set(event.messageId, { ...receipt, ...event.evidence });
+        }
+        break;
+      case "hosted_input_queued":
+        this.queuedInputIds.add(event.messageId);
         break;
       case "session_info_changed":
         this.snapshot.name = event.name;
@@ -544,7 +574,7 @@ export class RemoteClientSession {
     });
     const detachClose = client.onClose(() => { closed = true; session?.disconnect(client, 0); });
     try {
-      const response = await client.call({ type: "client_snapshot", sessionId });
+      const response = await client.call({ type: "client_snapshot", sessionId, ...hostedInputSnapshotRequest(client) });
       validateSnapshot(response.data);
       if (response.data.sessionId !== sessionId) throw new Error("client_snapshot returned a different session");
       session = new RemoteClientSession(client, response.data, options);
@@ -642,6 +672,16 @@ export class RemoteClientSession {
   getSessionStats(): any { return copy(this.cache.snapshot.stats); }
   getSteeringMessages(): string[] { return [...this.cache.steering]; }
   getFollowUpMessages(): string[] { return [...this.cache.followUp]; }
+  getHostedInputStatus(messageId: string): HostedInputStatus {
+    if (this.detached || this.failed || this.reconciling || this.reconnecting || this.lastSeq < this.subscribedSeq) return { status: "unavailable" };
+    return this.cache.hostedInputStatus(messageId);
+  }
+  async getHostedInputReceipt(messageId: string): Promise<HostedInputReceipt> {
+    if (!this.client.server?.capabilities?.includes(HOSTED_INPUT_RECEIPT_CAPABILITY)) {
+      throw new Error("The connected server does not support hosted input receipts");
+    }
+    return this.request("get_hosted_input_receipt", { messageId });
+  }
   getAllTools(): any[] { return copy(this.cache.snapshot.tools); }
   getActiveToolNames(): string[] { return this.cache.snapshot.tools.map((tool) => tool.name); }
   getToolDefinition(name: string): any { return copy(this.cache.snapshot.tools.find((tool) => tool.name === name)); }
@@ -867,6 +907,9 @@ export class RemoteClientSession {
     this.uiContext = undefined;
     this.bindings = {};
     this.rejectIdle(new Error("Remote session detached"));
+    if (hostedInputSnapshotRequest(this.client).includeHostedInputs) {
+      void this.client.call({ type: "unsubscribe", sessionId: this.sessionId }).catch(() => undefined);
+    }
     if (this.controller) {
       this.controller = false;
       void this.client.call({ type: "release_control", sessionId: this.sessionId }).catch(() => undefined);
@@ -923,12 +966,15 @@ export class RemoteClientSession {
     }
   }
   private async resubscribe(): Promise<void> {
-    const response = await this.request("subscribe", { sinceSeq: this.lastSeq });
+    const response = await this.subscribeAfterSnapshot();
     if (response?.truncated || (response?.generation !== undefined && response.generation !== this.generation)) {
       await this.reconcile();
     } else {
       this.trackSubscription(response);
     }
+  }
+  private subscribeAfterSnapshot(): Promise<Presentation | undefined> {
+    return this.request("subscribe", { sinceSeq: this.lastSeq, generation: this.generation });
   }
   private trackSubscription(response: Presentation | undefined): void {
     const seq = response?.lastSeq ?? this.lastSeq;
@@ -999,7 +1045,7 @@ export class RemoteClientSession {
     this.reconciling = (async () => {
       this.cancelLocalDialogs();
       for (let attempt = 0; attempt < 3; attempt++) {
-        const snapshot = await this.request("client_snapshot") as ClientSnapshot;
+        const snapshot = await this.request("client_snapshot", hostedInputSnapshotRequest(this.client)) as ClientSnapshot;
         if (snapshot.sessionId !== this.sessionId) throw new Error("client_snapshot returned a different session");
         this.assertConnected();
         this.cache.replace(snapshot);
@@ -1007,7 +1053,7 @@ export class RemoteClientSession {
         this.buffered = this.buffered.filter((envelope) =>
           (envelope.generation === undefined || envelope.generation === this.generation) &&
           typeof envelope.seq === "number" && envelope.seq > this.lastSeq);
-        const replay = await this.request("subscribe", { sinceSeq: this.lastSeq });
+        const replay = await this.subscribeAfterSnapshot();
         if (replay?.truncated || (replay?.generation !== undefined && replay.generation !== this.generation)) continue;
         this.trackSubscription(replay);
         if (this.controller) {

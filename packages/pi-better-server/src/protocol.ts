@@ -19,6 +19,7 @@ export type { DialogAnswer, PendingDialog };
 export const HOSTED_INPUT_CAPABILITY = "hosted-input-id-v1";
 export const HOSTED_INPUT_RECEIPT_CAPABILITY = "hosted-input-receipt-v1";
 export const HOSTED_CANCELLATION_CAPABILITY = "hosted-cancel-receipt-v1";
+export const HOSTED_INPUT_SNAPSHOT_CAPABILITY = "hosted-input-snapshot-v1";
 export type HostedInputType = "prompt" | "steer" | "follow_up";
 
 export interface HostedInputIdentity {
@@ -48,6 +49,17 @@ export interface HostedInputReceipt {
   modelRequest: Evidence<{ requestId: string; messageIndex: number }>;
   /** Present when recovery needs to report a pending or retired delivery. */
   recovery?: { status: "pending" | "pending_verification" } | { status: "withdrawn" | "invalidated"; reason: string };
+}
+
+export type HostedInputSnapshot = { status: "unavailable" } | {
+  status: "available";
+  receipts: HostedInputReceipt[];
+  queuedMessageIds: string[];
+};
+
+export function receivedHostedInput(messageId: string): HostedInputReceipt {
+  return { messageId, received: { status: "confirmed" }, handedToPi: { status: "unknown" },
+    history: { status: "unknown" }, modelRequest: { status: "unknown" } };
 }
 
 export function isHostedMessageId(value: unknown): value is string {
@@ -181,7 +193,8 @@ export type MoveCommand =
  * - `extension_ui_response` answers a pending dialog (`requestId`); only the lease holder may.
  */
 export type ControlCommand =
-  | { id?: string; type: "subscribe"; sessionId: string; sinceSeq?: number }
+  | { id?: string; type: "subscribe"; sessionId: string; sinceSeq?: number; generation?: string }
+  | { id?: string; type: "unsubscribe"; sessionId: string }
   | { id?: string; type: "acquire_control"; sessionId: string; /** Set by the attach companion so the daemon can tell its lease from a person's. */ companion?: boolean }
   | { id?: string; type: "release_control"; sessionId: string }
   | ({ id?: string; type: "extension_ui_response"; sessionId: string; requestId: string } & DialogAnswer);
@@ -193,7 +206,8 @@ export type ClientCommand = HelloCommand | DaemonCommand | ControlCommand | Sess
   | ({ id?: string; type: "runtime_upgrade" } & UpgradeRequest)
   | { id?: string; type: "runtime_restart"; instanceId: string }
   | { id?: string; type: "runtime_upgrade_status" }
-  | { id?: string; type: "client_reload"; sessionId: string };
+  | { id?: string; type: "client_reload"; sessionId: string }
+  | { id?: string; type: "client_snapshot"; sessionId: string; includeHostedInputs?: boolean };
 
 export type DaemonResponse =
   | { id?: string; type: "response"; command: "runtime_cancellation_status" | "runtime_cancel_task" | "runtime_query_cancellation"; success: true; data: unknown }
@@ -229,7 +243,7 @@ export const MOVE_COMMANDS: ReadonlySet<string> = new Set([
 
 export const DAEMON_COMMANDS: ReadonlySet<string> = new Set(["list_sessions", "create_session", "open_session", "rename_session", "close_session", "start_companion", "stop_companion", ...MOVE_COMMANDS]);
 
-export const CONTROL_COMMANDS: ReadonlySet<string> = new Set(["subscribe", "acquire_control", "release_control", "extension_ui_response"]);
+export const CONTROL_COMMANDS: ReadonlySet<string> = new Set(["subscribe", "unsubscribe", "acquire_control", "release_control", "extension_ui_response"]);
 
 /** Pi RPC commands that rebind the whole session; the daemon pins one session file per session id. */
 export const UNSUPPORTED_SESSION_COMMANDS: ReadonlySet<string> = new Set(["new_session", "switch_session", "fork", "clone"]);
