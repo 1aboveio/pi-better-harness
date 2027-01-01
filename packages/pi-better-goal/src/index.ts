@@ -88,6 +88,12 @@ const MAX_NO_PROGRESS_RETRIES = parseRetryLimit(
   process.env.PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES,
   DEFAULT_MAX_NO_PROGRESS_RETRIES,
 );
+const MAX_AUTOMATIC_CONTINUATIONS = parseRetryLimit(
+  process.env.PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS,
+  MAX_NO_PROGRESS_RETRIES,
+);
+const SEND_LIMIT_REASON = "Automatic continuation limit reached";
+const ZERO_RETRY_REASON = "The no-progress retry limit is set to 0";
 
 /**
  * Tools that block the foreground turn until the user answers. Background
@@ -174,11 +180,20 @@ export function idleContinuationDelay(noProgressRetries: number, baseMs = IDLE_C
 }
 
 function parseRetryLimit(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw.trim() === "") {
-    return fallback;
+  const text = raw?.trim();
+  if (!text) return fallback;
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return fallback;
+
+  // Number can round a fraction to an integer. Check the original digits after
+  // applying the exponent so exact integer forms such as 30e-1 still work.
+  const decimal = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+  if (decimal) {
+    const [, whole = "", fraction = "", exponent = "0"] = decimal;
+    const places = fraction.length - Number(exponent);
+    if (places > 0 && /[1-9]/.test((whole + fraction).slice(-places))) return fallback;
   }
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+  return parsed;
 }
 
 /**
@@ -270,11 +285,13 @@ function formatGoal(
   }
   const budget = goal.tokenBudget === null ? "none" : String(goal.tokenBudget);
   const timing = goalTiming(goal);
-  const continuationStatus = continuation?.wake?.reason
-    ? `Automatic continuation: ${continuation.wake.reason} (${continuation.wake.sends}/${MAX_NO_PROGRESS_RETRIES} sends). Use /goal resume.`
-    : continuation?.blocked
-    ? `Automatic continuation: waiting after ${continuation.noProgressRetries} identical retries (${continuation.lastEvidenceSummary})`
-    : `Automatic continuation: retry limit ${MAX_NO_PROGRESS_RETRIES}`;
+  const counts = `${continuation?.wake?.sends ?? 0}/${MAX_AUTOMATIC_CONTINUATIONS} sends, ${continuation?.noProgressRetries ?? 0}/${MAX_NO_PROGRESS_RETRIES} identical retries`;
+  const reason = continuation?.wake?.reason ?? (continuation?.blocked
+    ? `Held for no progress${continuation.lastEvidenceSummary ? ` (${continuation.lastEvidenceSummary})` : ""}`
+    : undefined);
+  const continuationStatus = reason
+    ? `Automatic continuation: ${reason} (${counts}). Use /goal resume.`
+    : `Automatic continuation: ${counts}`;
   return [
     `Goal: ${goal.objective}`,
     `Status: ${goal.status}`,
@@ -597,7 +614,7 @@ function installGoal(pi: ExtensionAPI): void {
 
   /**
    * The resume path shared by `/goal resume` and `goal_resume`:
-   * reactivate a paused goal or reopen an active no-progress hold.
+   * reactivate a paused goal or reopen an active continuation hold.
    */
   const resumeGoal = (
     ctx: ExtensionContext,
@@ -648,7 +665,7 @@ function installGoal(pi: ExtensionAPI): void {
       return { ok: false, message: current.status === "active" ? "This Goal is already running." : `This Goal is ${current.status}.` };
     }
     if (source === "tool" && continuation?.blocked) {
-      return { ok: false, message: "Only /goal resume can reopen a no-progress hold." };
+      return { ok: false, message: "Only /goal resume can reopen a continuation hold." };
     }
     const owner = resolveResumeOwner(current, ctx);
     if (typeof owner === "string") return { ok: false, message: owner };
@@ -782,7 +799,7 @@ function installGoal(pi: ExtensionAPI): void {
     const { drainSnapshot, cause } = wake;
     const state = currentContinuationState(ctx, goal.goalId) ?? createContinuationState(goal.goalId);
     const saved = wakeState(state.wake);
-    if (!cause || !wake.valid?.() || saved.used.includes(cause.key) || saved.sends >= MAX_NO_PROGRESS_RETRIES) {
+    if (!cause || !wake.valid?.() || saved.used.includes(cause.key) || saved.sends >= MAX_AUTOMATIC_CONTINUATIONS) {
       clearIdleContinuation();
       await considerWake(goal, ctx, false, undefined, undefined, wake.workflowWait);
       return;
@@ -2042,8 +2059,12 @@ function installGoal(pi: ExtensionAPI): void {
     const questionInstruction = snapshot.backgroundRunning
       ? " A blocking user question (ask_user_question) holds this whole turn until the user answers, and background completions wait behind it. Harvest finished background results before asking, and ask only when the answer is needed to proceed."
       : "";
-    const heldInstruction = goal?.status === "active" && currentContinuationState(ctx, goal.goalId)?.blocked
-      ? "Automatic Goal continuation is held for no progress. Answer the current user message or inspect delivered background results without restarting autonomous Goal work. Only /goal resume reopens this hold."
+    const continuation = goal?.status === "active" ? currentContinuationState(ctx, goal.goalId) : null;
+    const savedReason = continuation?.wake?.reason;
+    const heldReason = savedReason === SEND_LIMIT_REASON || savedReason === ZERO_RETRY_REASON
+      ? savedReason : "Automatic Goal continuation is held for no progress";
+    const heldInstruction = continuation?.blocked
+      ? `${heldReason}. Answer the current user message or inspect delivered background results without restarting autonomous Goal work. Only /goal resume reopens this hold.`
       : "";
 
     if (owner) {
@@ -2339,8 +2360,12 @@ function installGoal(pi: ExtensionAPI): void {
       : observed;
     const repeated = !milestone && evidence && previous.lastEvidenceSignature === evidence.signature;
     const noProgressRetries = repeated ? previous.noProgressRetries + 1 : !evidence && !milestone ? previous.noProgressRetries : 0;
-    const blocked = noProgressRetries >= MAX_NO_PROGRESS_RETRIES || wake.sends >= MAX_NO_PROGRESS_RETRIES;
-    if (blocked) reason = repeated ? `Stopped after ${noProgressRetries} identical retries` : "Automatic continuation limit reached";
+    const retryLimitReached = noProgressRetries >= MAX_NO_PROGRESS_RETRIES;
+    const sendLimitReached = wake.sends >= MAX_AUTOMATIC_CONTINUATIONS;
+    const blocked = retryLimitReached || sendLimitReached;
+    if (retryLimitReached) reason = MAX_NO_PROGRESS_RETRIES === 0
+      ? ZERO_RETRY_REASON : `Stopped after ${noProgressRetries} identical retries`;
+    else if (sendLimitReached) reason = SEND_LIMIT_REASON;
     if (blocked || !cause) wake.reason = reason;
     else delete wake.reason;
     const now = Date.now();

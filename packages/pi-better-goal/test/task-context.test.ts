@@ -281,6 +281,24 @@ test("Harness presence keeps background completion guidance without repeating th
   await harness.shutdown();
 });
 
+test("a send limit hold does not tell the agent that progress stopped", async (t) => {
+  const harness = createTaskContextHarness({ providerEnabled: false });
+  const goal = createGoalSnapshot("inspect results", null);
+  harness.entries.push(
+    { type: "custom", customType: "pi-better-goal", data: goalSetEntry(goal, "command") },
+    { type: "custom", customType: "pi-better-goal", data: continuationStateEntry({
+      ...createContinuationState(goal.goalId), blocked: true, noProgressRetries: 1,
+      wake: { sends: 10, used: [], reason: "Automatic continuation limit reached" },
+    }) },
+  );
+  await harness.start();
+  t.after(() => harness.shutdown());
+  const prompt = (await harness.prompt())?.systemPrompt ?? "";
+  assert.match(prompt, /automatic continuation limit/i);
+  assert.doesNotMatch(prompt, /no progress/);
+  assert.match(prompt, /Only \/goal resume reopens this hold/);
+});
+
 test("Harness presence keeps the no-progress hold without repeating the objective", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const harness = createTaskContextHarness({ providerEnabled: false });
