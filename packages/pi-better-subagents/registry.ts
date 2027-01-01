@@ -158,6 +158,7 @@ export interface LaunchRecipe {
 
 export interface RunMeta {
     purpose?: "supervision";
+    delegation?: import("./shared-operation-coordinator/src/subagent-delegation.ts").SubagentDelegation;
     outcomeSupport?: { version: 1; available: boolean; reason?: string };
     assignment?: import("./assignment-outcomes.ts").AssignmentBinding;
     id: string;

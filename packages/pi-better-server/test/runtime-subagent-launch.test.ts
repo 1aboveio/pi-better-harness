@@ -10,6 +10,14 @@ import { WorkClient } from "../src/runtime/work-client.mjs";
 import { processMatchesStart } from "../src/daemon-owner.ts";
 import { readBoundedTail } from "../../pi-better-subagents/shared-log-utils.ts";
 
+async function stopFixture(child: ReturnType<typeof fork> | undefined, message: { stop: true } | "stop") {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exit = once(child, "exit");
+  if (child.connected) child.send(message, error => { if (error) child.kill("SIGTERM"); });
+  else child.kill("SIGTERM");
+  await exit;
+}
+
 // Hold an actual cleanup read until the socket and launch receipt have both responded.
 async function launchDuringRegistryCleanup(root: string, transport: string, agent: string, launch: () => Promise<any>) {
   const dir = join(root, "pi-better-subagents");
@@ -49,10 +57,10 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
   const agent = join(root, "agent"), cwd = join(root, "workspace"); mkdirSync(join(agent, "agents/roles"), { recursive: true }); mkdirSync(cwd);
   const entered = join(cwd, "entered.json"), release = join(cwd, "release");
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { subagents: { providerExtensions: { openai: new URL("./support/subagent-offline-model.ts", import.meta.url).pathname }, defaultTools: "read", maxConcurrent: 1 } } }));
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { subagents: { executionMode: "managed", providerExtensions: { openai: new URL("./support/subagent-offline-model.ts", import.meta.url).pathname }, defaultTools: "read", maxConcurrent: 1 } } }));
   writeFileSync(join(agent, "agents/roles/fixture.md"), "---\nschema: pi-agent/v1\nkind: role\nid: role.fixture\nname: Fixture\ndefaults:\n  model: openai/gpt-4.1\n---\nFrozen launch instructions.\n");
   const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: transport, TMPDIR: root,
-    LAUNCH_WORKSPACE: cwd, LAUNCH_ENTERED: entered, LAUNCH_RELEASE: release };
+    LAUNCH_WORKSPACE: cwd, LAUNCH_ENTERED: entered, LAUNCH_RELEASE: release, LAUNCH_NESTED_EVIDENCE: root };
   const execPath = process.env.PI_TEST_PRIVATE_RUNTIME_NODE ?? process.execPath;
   let daemon = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
   let errors = ""; daemon.stderr!.on("data", data => { errors += data; });
@@ -213,6 +221,43 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     assert.equal(continued.recipe.model, prior.recipe.model);
     assert.equal(continued.cwd, prior.cwd);
     assert.equal(continued.status, "completed");
+    if (!journalOnly) {
+      const top = await launch({ prompt: "delegation-level-1", model: "openai/gpt-4.1", callback: false,
+        tools: "read", skills: [], isolation: false, sandbox: false, allow_nested: true }, "nested-root", sibling);
+      attempts.push(top.details.runId);
+      const tree = new DatabaseSync(join(agent, "operation-coordinator.sqlite"), { readOnly: true });
+      try {
+        const readTree = tree.prepare(`SELECT json_extract(a.value,'$.id') AS id, json_extract(a.value,'$.delegation.depth') AS depth
+          FROM subagent_launch_intents, json_each(attempts) AS a WHERE json_extract(a.value,'$.delegation.root')=? ORDER BY depth`);
+        for (const level of [1, 2, 3]) {
+          // Each admitted child has its own startup and model turn. The test's
+          // outer timeout still bounds the full restart and all three levels.
+          const deadline = Date.now() + 10000;
+          const file = join(root, `nested-${level}-tool-result.json`);
+          while (!existsSync(file)) {
+            const rows = readTree.all(top.details.runId);
+            for (const { id } of rows) if (typeof id === "string" && !attempts.includes(id)) attempts.push(id);
+            const id = rows.find(row => row.depth === level)?.id;
+            const run = typeof id === "string" && existsSync(join(root, "pi-better-subagents/runs", id, "meta.json")) ? metaFor(id) : undefined;
+            assert.ok(Date.now() < deadline && (!run || ["running", "orphaned"].includes(run.status)),
+              `Nested worker at depth ${level} did not return its tool result (${run?.status ?? "no attempt"}). Evidence: ${root}`);
+            await delay(25);
+          }
+          const result = JSON.parse(readFileSync(file, "utf8"));
+          assert.equal(result.isError, level === 3);
+          assert.match(JSON.stringify(result.content), level < 3 ? /Subagent launched:.*id=sa_/ : /delegation depth limit \(3\)/);
+        }
+        const rows = readTree.all(top.details.runId);
+        for (const { id } of rows) if (typeof id === "string" && !attempts.includes(id)) attempts.push(id);
+        assert.deepEqual(rows.map(row => row.depth), [1, 2, 3]);
+        for (const { id, depth } of rows) {
+          const run = await terminal(String(id));
+          assert.equal(run.delegation.root, top.details.runId);
+          assert.equal(JSON.parse(readFileSync(join(root, `nested-${depth}-writer.json`), "utf8")).pid, run.pid);
+        }
+        assert.equal(existsSync(join(root, "nested-4-writer.json")), false);
+      } finally { tree.close(); }
+    }
   } catch (error) {
     console.error("Managed launch scenario failed:", error, errors);
     // Preserve the pre-cleanup writer/journal evidence, not just a terminal label.
@@ -247,9 +292,9 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     throw error;
   } finally {
     writeFileSync(release, "release");
-    if (parent?.exitCode === null) { const exit = once(parent, "exit"); parent.send({ stop: true }); await exit; }
-    if (sibling?.exitCode === null) { const exit = once(sibling, "exit"); sibling.send({ stop: true }); await exit; }
-    if (daemon.exitCode === null) { const exit = once(daemon, "exit"); daemon.send("stop"); await exit; }
+    await stopFixture(parent, { stop: true });
+    await stopFixture(sibling, { stop: true });
+    await stopFixture(daemon, "stop");
     for (const id of attempts) {
       const meta = metaFor(id);
       if (processMatchesStart(meta.pid, meta.pidStartTime)) {

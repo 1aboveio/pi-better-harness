@@ -19,7 +19,6 @@ const registry = process.argv[2] === "--registry";
 const sandboxBaseline = process.argv.includes("--sandbox-baseline");
 const corporate = process.argv.includes("--corporate-profile");
 const timelineEnabled = corporate && process.argv.includes("--corporate-timeline");
-const record = corporateTimeline("product", timelineEnabled);
 const baseline = process.argv.includes("--baseline");
 const directOnly = process.argv.includes("--direct-only");
 const directSuite = process.argv.find(arg => arg.startsWith("--direct-suite="))?.slice("--direct-suite=".length);
@@ -40,6 +39,8 @@ const embeddedStageSource = option("--embedded-stage-source");
 const embeddedStageSourceSha256 = option("--embedded-stage-source-sha256");
 const embeddedAttempt = option("--embedded-attempt");
 const embeddedProtectedPipe = process.argv.includes("--embedded-protected-pipe");
+const record = corporateTimeline("product", timelineEnabled ||
+  (embeddedProtectedPipe && directSuite === "harness" && harnessCheck === "direct"));
 const awaitCandidatePacks = process.argv.includes("--await-candidate-packs");
 const hostedCheck = option("--hosted-embedded-check");
 if (hostedCheck !== undefined) {
@@ -69,7 +70,7 @@ let candidates;
 if (registry) {
   assert.match(process.argv[3] ?? "", /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected a published Harness version");
   candidates = ["pi-better-harness@" + process.argv[3]];
-} else if (!awaitCandidatePacks) candidates = findCandidatePacks(resolve(process.argv[2]));
+} else if (!awaitCandidatePacks) candidates = record("candidate-packs", () => findCandidatePacks(resolve(process.argv[2])));
 const ancestor = corporate ? join(homedir, "managed-policy-fixture") : homedir;
 const root = mkdtempSync(join(ancestor, "Windows managed tools "));
 const approvedCache = corporate ? readFileSync("corporate-cache.txt", "utf8") : undefined;
@@ -264,9 +265,9 @@ function verifyStartupProfile(directory, entries, modes) {
   copyFileSync(fileURLToPath(new URL("./fixtures/startup-runtime-profile.mjs", import.meta.url)), join(directory, "startup-runtime-profile.mjs"));
   copyFileSync(fileURLToPath(new URL("../packages/pi-better-server/test/support/subagent-offline-model.ts", import.meta.url)), join(directory, "subagent-offline-model.mts"));
   for (const mode of modes) {
-    execFileSync(process.execPath, ["--import", "tsx", "startup-runtime-profile.mjs", mode, ...entries], {
+    record(`startup-profile-${mode}`, () => execFileSync(process.execPath, ["--import", "tsx", "startup-runtime-profile.mjs", mode, ...entries], {
       cwd: directory, env, stdio: "inherit", windowsHide: true, timeout: 120000,
-    });
+    }));
   }
 }
 function verifyGeneration(directory) {
@@ -374,8 +375,10 @@ async function runProductAcceptance() {
       mkdirSync(install);
       npmRun(install, ["install", ...candidates, ...sdk]);
     });
-    attest = await candidateAttestation();
-    attest?.(install);
+    await record("candidate-attestation", async () => {
+      attest = await candidateAttestation();
+      attest?.(install);
+    });
     const manifest = join(install, "node_modules/pi-better-harness/package.json");
     installed = record("installed-package-checks", () => {
       if (defaultCache) assert.equal(existsSync(defaultCache), false, "npm installation selected a runtime cache");
@@ -397,7 +400,8 @@ async function runProductAcceptance() {
       for (const [check, verify] of checks) {
         console.log(JSON.stringify({ check, status: "started" }));
         try {
-          await verify(install);
+          if (check === "runtime-doctor") await record("doctor", () => verify(install));
+          else await verify(install);
           console.log(JSON.stringify({ check, status: "passed" }));
         } catch (error) {
           failures.push(error);
@@ -409,8 +413,8 @@ async function runProductAcceptance() {
   }
   if (directOnly) {
     if (directSuite !== "standalone") {
-      verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts");
-      verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), true);
+      record("direct-smoke", () => verifyDirect(install, "node_modules/pi-better-harness/extensions/subagents/index.ts", "node_modules/pi-better-harness/extensions/background-tasks/index.ts"));
+      record("direct-background", () => verifyDirectBackground(install, ["background-tasks", "sandbox", "subagents"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), true));
       verifyStartupProfile(install, ["subagents", "background-tasks", "supervisor"].map(name => `node_modules/pi-better-harness/extensions/${name}/index.ts`), ["direct", "auto", "mixed"]);
     }
     if (directSuite !== "harness") {

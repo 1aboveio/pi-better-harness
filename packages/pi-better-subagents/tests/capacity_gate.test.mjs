@@ -5,11 +5,85 @@ import assert from "node:assert/strict";
 import {
     availableSlots,
     createCapacityGate,
+    createLaunchRate,
+    withLaunchRate,
     formatCapacityRejectMessage,
 } from "../capacity.mjs";
 import { planBatchLaunches } from "../batch.mjs";
 
 describe("capacity gate — shared admission accounting", () => {
+    it("a Managed parent that consumes every refill yields to a waiting peer", () => {
+        let time = 0;
+        const reserve = createLaunchRate(() => time);
+        for (let i = 0; i < 32; i++) assert.equal(reserve(1, "A"), undefined);
+        let a = 0, b = 0;
+        for (let i = 0; i < 240; i++) {
+            time += 250;
+            if (!reserve(3, "A")) a += 3;
+            if (!reserve(1, "B")) b++;
+        }
+        assert.ok(a > 0 && b > 0, JSON.stringify({ a, b }));
+        assert.ok(a + b <= 720, "fairness must retain the 12 starts/s aggregate rate");
+    });
+
+    for (const parents of [12, 32]) {
+        it(`serves all ${parents} continuously retrying Managed parents with six-start batches`, () => {
+            let time = 0;
+            const reserve = createLaunchRate(() => time);
+            assert.equal(reserve(32, "warm"), undefined);
+            const starts = Array(parents).fill(0);
+            const next = Array(parents).fill(0);
+            for (; time < 60_000; time += 250) {
+                for (let i = 0; i < parents; i++) {
+                    if (time < next[i]) continue;
+                    const refusal = reserve(6, `parent-${i}`);
+                    if (!refusal) starts[i] += 6;
+                    const backoff = refusal ? Number(/Retry after (\d+) ms/.exec(refusal)?.[1]) : 250;
+                    assert.ok(backoff >= 250, refusal);
+                    next[i] = time + backoff;
+                }
+            }
+            assert.ok(starts.every(count => count > 0), `Managed starts per parent: ${JSON.stringify(starts)}`);
+            assert.ok(starts.reduce((sum, count) => sum + count, 0) <= 720, "aggregate refill is at most 12 starts/s");
+        });
+    }
+
+    it("clears inactive Managed tickets behind an active head without losing its turn", () => {
+        let time = 0;
+        const reserve = createLaunchRate(() => time);
+        assert.equal(reserve(32, "warm"), undefined);
+        assert.ok(reserve(6, "head"));
+        for (let i = 0; i < 31; i++) assert.ok(reserve(6, `inactive-${i}`));
+        time = 250;
+        assert.ok(reserve(6, "head"));
+        time = 5000;
+        assert.ok(reserve(1, "new"), "the active head still has the next turn");
+        assert.equal(reserve(6, "head"), undefined);
+        assert.ok(reserve(1, "late"), "expired tickets left room for the new parent to queue");
+        assert.equal(reserve(1, "new"), undefined);
+    });
+
+    it("process-local launch budgets charge failed starts without changing pending slots", () => {
+        let now = 0;
+        const owner = createCapacityGate(() => 0);
+        const charge = createLaunchRate(() => now);
+        const gate = withLaunchRate(owner, charge);
+        assert.equal(gate.tryReserve(33, 40), false);
+        assert.equal(gate.pending, 0);
+        assert.equal(gate.tryReserve(33, 6), false, "a capacity refusal cannot spend rate allowance");
+        for (let i = 0; i < 32; i++) {
+            assert.equal(withLaunchRate(owner, charge).tryReserve(1, 6), true);
+            gate.release(1);
+        }
+        assert.equal(gate.tryReserve(1, 6), false);
+        assert.match(gate.refusal, /Retry after 250 ms/);
+        assert.equal(gate.pending, 0);
+        now = 250;
+        assert.equal(gate.tryReserve(4, 6), false, "reject mode cannot take an initial subset");
+        assert.equal(gate.tryReserve(3, 6), true);
+        gate.release(3);
+        assert.equal(gate.tryReserve(1, 6), false, "releasing unspawned capacity must not refund the attempt budget");
+    });
     it("availableSlots subtracts both running and pending reservations", () => {
         assert.equal(availableSlots({ runningCount: 1, pendingCount: 1, maxConcurrent: 4 }), 2);
         assert.equal(availableSlots({ runningCount: 4, pendingCount: 0, maxConcurrent: 4 }), 0);

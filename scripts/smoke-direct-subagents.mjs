@@ -221,6 +221,25 @@ try {
     assert.equal((await call("subagent_result", { id: slow.details.runId })).details.status, "cancelled");
     assert.equal(managedConnections, 0, "Direct operations must not connect to a registered daemon");
     assert.ok(!existsSync(join(agentDir, "subagent-launch-admission")));
+    const invalid = i => ({ prompt: `Direct failed start ${i}`, git_clone_workspace: true });
+    await assert.rejects(() => call("subagent_spawn_batch", { shared: options,
+        jobs: Array.from({ length: 7 }, (_, i) => invalid(i)) }), /Batch of 7 jobs exceeds available capacity/);
+    const burstJobs = Array.from({ length: 160 }, (_, i) => invalid(i));
+    const admittedPrompt = "Direct launch-available backfill";
+    burstJobs[1] = { prompt: admittedPrompt };
+    const burstStart = performance.now();
+    const burst = await call("subagent_spawn_batch", { shared: { ...options, callback: false }, jobs: burstJobs, onCapacity: "launch-available" });
+    const { launched, failed, skipped } = burst.details;
+    assert.deepEqual(launched.map(job => job.job), [2]);
+    assert.ok(failed.length > 0 && failed.every(job => /Choose either live checkout/.test(job.reason)));
+    assert.ok(skipped.length > 0);
+    assert.equal(launched.length + failed.length + skipped.length, burstJobs.length);
+    assert.ok(launched.length + failed.length <= 32 + Math.ceil((performance.now() - burstStart) * 12 / 1000));
+    assert.match(burst.content[0].text, /launch rate capacity reached.*Retry after/);
+    await waitFor(async () => (await call("subagent_result", { id: launched[0].id })).details.status === "completed");
+    assert.equal(requests.filter(value => value === admittedPrompt).length, 1);
+    assert.equal(managedConnections, 0);
+    console.log("Direct launch pressure", JSON.stringify({ launched: launched.length, failed: failed.length, skipped: skipped.length }));
     const directRunIds = async () => (await call("subagent_list", { source: "direct", limit: 10, max_bytes: 4096 })).content[0].text.match(/sa_[a-z0-9]+_[a-z0-9]+/g);
     assert.equal((await call("subagent_settings", {})).details.executionMode, "direct");
     await bindMode("managed-unavailable", "managed", serverDir);
