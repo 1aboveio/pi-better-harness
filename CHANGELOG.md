@@ -7,7 +7,12 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 - In Goal, set `PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS` to allow longer runs without raising the no-progress retry limit. Thanks to [@mousse121](https://github.com/mousse121) for proposing this improvement and sharing real-world usage data in [#1422](https://github.com/1aboveio/pi-better-harness/issues/1422).
-- Session recap suggestions appear in the empty editor again. In fullscreen mode, click **[ Send ]** beside the suggestion, or press Tab to edit it before pressing Enter.
+
+## [pi-better-harness@0.87.3] - 2027-01-01
+
+- Session recap suggestions appear in the empty editor again. In fullscreen mode, click **[ Send ]** beside the suggestion, or press Tab to edit it before pressing Enter (#1449).
+- Review hints wait until you finish selecting text so that copying a suggestion keeps the original text.
+- Saving the Subagents runtime mode no longer imports default extensions from legacy settings (#1442).
 
 ## [pi-better-harness@0.87.2] - 2027-01-01
 
