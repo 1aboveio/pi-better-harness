@@ -1,12 +1,11 @@
 // Generated fixed launch domain from packages/pi-better-subagents/default-extension-policy.ts. Do not edit directly.
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { insideExtensionRoot as inside, isLocalExtensionPath } from "./extension-paths.mjs";
+import { createPrivateGroupCheck } from "./linux-private-group.domain.mjs";
+import { assertWindowsExtensionSource } from "./shared-windows-directory.domain.mjs";
 import { writableRuntimeAlias } from "./shared-task-sandbox.domain.mjs";
-function inside(root, path) {
-    const rest = relative(root, path);
-    return rest !== ".." && !rest.startsWith(`..${sep}`) && !isAbsolute(rest);
-}
 function projectRoot(path) {
     const cwd = realpathSync(path);
     for (let dir = cwd; dirname(dir) !== dir; dir = dirname(dir)) {
@@ -20,8 +19,19 @@ function refuse(path, reason) {
 }
 export function createDefaultExtensionPolicy(options) {
     const { settings, workspace, cwd, source, sandboxRoot, confined, permissions } = options;
-    if (!isAbsolute(settings))
-        refuse(settings, "use an absolute Pi agent directory");
+    if (!isLocalExtensionPath(settings))
+        refuse(settings, "use an absolute local Pi agent directory");
+    const windows = process.platform === "win32";
+    function verifyWindowsSource(path) {
+        try {
+            assertWindowsExtensionSource(path);
+        }
+        catch (error) {
+            refuse(path, error instanceof Error ? error.message : "cannot verify Windows source");
+        }
+    }
+    if (windows)
+        verifyWindowsSource(dirname(settings));
     const agent = realpathSync(dirname(settings));
     const foreground = projectRoot(workspace);
     const projects = new Set([foreground, cwd === workspace ? foreground : projectRoot(cwd)]);
@@ -29,9 +39,13 @@ export function createDefaultExtensionPolicy(options) {
         projects.add(projectRoot(source));
     if (sandboxRoot)
         projects.add(realpathSync(sandboxRoot));
-    const temporary = [tmpdir(), "/tmp", "/var/tmp"].filter(path => isAbsolute(path) && existsSync(path)).map(path => realpathSync(path));
+    const temporary = (windows ? [tmpdir()] : [tmpdir(), "/tmp", "/var/tmp"])
+        .filter(path => isLocalExtensionPath(path) && existsSync(path)).map(path => realpathSync(path));
     const modules = join(agent, "npm", "node_modules");
+    let privateGroup;
     function checked(path, boundary) {
+        if (windows)
+            verifyWindowsSource(path);
         if (!existsSync(path))
             refuse(path, "missing file or package");
         const actual = realpathSync(path);
@@ -49,15 +63,24 @@ export function createDefaultExtensionPolicy(options) {
         if (confined && writableRuntimeAlias(path, sandboxRoot ?? cwd, permissions, true))
             refuse(path, "task-writable symlink");
         const stat = statSync(actual);
-        if (process.getuid && ((stat.uid !== process.getuid() && stat.uid !== 0) || (stat.mode & 0o022) !== 0)) {
-            refuse(path, "expected a user-owned or system-owned source without group or public writes");
+        if (!windows) {
+            const uid = process.getuid?.();
+            if (uid === undefined || (stat.uid !== uid && stat.uid !== 0) || (stat.mode & 0o002)) {
+                refuse(path, "expected a user-owned or system-owned source without public writes");
+            }
+            if (stat.mode & 0o020) {
+                const privateWrite = process.platform === "linux" && stat.uid === uid
+                    && (privateGroup ??= createPrivateGroupCheck())(stat.gid);
+                if (!privateWrite)
+                    refuse(path, "cannot verify a private group, remove group write permission (chmod g-w)");
+            }
         }
         return actual;
     }
     if (existsSync(settings) && !statSync(checked(settings)).isFile())
         refuse(settings, "expected user settings file");
     function packageFile(root, entry) {
-        if (typeof entry !== "string" || !entry || isAbsolute(entry) || /^[!+-]/.test(entry) || /[*?{}[\]]/.test(entry)) {
+        if (typeof entry !== "string" || !entry || isAbsolute(entry) || (windows && entry.includes(":")) || /^[!+-]/.test(entry) || /[*?{}[\]]/.test(entry)) {
             refuse(root, "expected an explicit package-relative file");
         }
         const path = checked(resolve(root, entry), root);
@@ -76,11 +99,13 @@ export function createDefaultExtensionPolicy(options) {
             path = checked(installed, installed);
         }
         else if (from) {
+            if (windows && !isLocalExtensionPath(spec) && (isAbsolute(spec) || spec.includes(":")))
+                refuse(spec, "invalid local dependency path");
             path = checked(resolve(from, spec), from);
         }
         else {
-            if (!isAbsolute(spec))
-                refuse(spec, "expected npm:<package> or an absolute path");
+            if (!isLocalExtensionPath(spec))
+                refuse(spec, "expected npm:<package> or an absolute local path");
             path = checked(spec);
         }
         const stat = statSync(path);

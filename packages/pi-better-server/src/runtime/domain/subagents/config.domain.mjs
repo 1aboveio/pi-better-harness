@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { toolPackage, supportsChildProvider } from "./shared-task-tools.domain.mjs";
 import { SELF_SPEC } from "./extensions.domain.mjs";
 import { installedPackage, packageRoot } from "./child-dependencies.mjs";
+import { extensionDependencyPath } from "./extension-paths.mjs";
 import { isDelegationMode } from "./delegation.domain.mjs";
 import { normalizeSkillExposure } from "./skills.domain.mjs";
 import { validatedTimingMinutes } from "./timing.domain.mjs";
@@ -243,6 +244,6 @@ export function resolveExtensionPath(spec, declaringRoot) {
             ? join(piAgentDir(), "npm", "node_modules", spec.slice(4))
             : installedPackage(spec.slice(4), [declaringRoot, join(piAgentDir(), "npm"), selfDir(),
                 join(piAgentDir(), "npm", "node_modules", "pi-better-harness")]))
-        : declaringRoot && !spec.startsWith("/") ? join(declaringRoot, spec) : spec;
+        : extensionDependencyPath(spec, declaringRoot);
     return path && existsSync(path) ? path : undefined;
 }

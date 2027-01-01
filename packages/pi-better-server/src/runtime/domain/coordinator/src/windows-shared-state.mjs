@@ -46,7 +46,7 @@ function checkObject(handle, path, ancestor, directory, codeAncestor = false) {
     const flags = info.readUInt32LE();
     if (flags & 0x400)
         unsafe(path, "reparse point");
-    if (Boolean(flags & 0x10) !== directory)
+    if (directory !== undefined && Boolean(flags & 0x10) !== directory)
         unsafe(path, "unexpected object type");
     const owner = Buffer.alloc(8), dacl = Buffer.alloc(8), descriptor = Buffer.alloc(8);
     if (os.handleSecurity(handle, 1, 5, owner, null, dacl, null, descriptor))
@@ -92,7 +92,7 @@ function checkPath(path, directory, create, code = false, expandShortName = fals
     // profile installations. External caches must prove code ancestry to the volume.
     const profile = code ? userInfo().homedir.toLowerCase() : "";
     const inProfile = path.toLowerCase().startsWith(profile + "\\");
-    const codeAncestor = (component) => code && (!inProfile || component.length >= profile.length);
+    const codeAncestor = (component) => Boolean(code) && (!inProfile || component.length >= profile.length);
     const names = path.slice(root.length).split("\\");
     if (names.some(name => !name || /[:<>|"?*\x00-\x1f]|[. ]$/.test(name) || /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/i.test(name)))
         unsafe(path, "ambiguous Windows path");
@@ -120,13 +120,13 @@ function checkPath(path, directory, create, code = false, expandShortName = fals
             const out = Buffer.alloc(8);
             // A single component, relative to the already checked handle. OPEN_REPARSE_POINT
             // opens a link itself. FILE_OPEN_IF supplies the protected DACL at creation.
-            const access = code && !ancestor ? 0x20086 : 0x20080; // A cache must allow adding files and directories.
-            const status = os.openChild(out, access, attributes, Buffer.alloc(16), null, 0, 7, create ? 3 : 1, 0x00200000 | (ancestor || directory ? 1 : 0x40), null, 0);
+            const access = code === true && !ancestor ? 0x20086 : 0x20080; // Only a cache needs write access.
+            const status = os.openChild(out, access, attributes, Buffer.alloc(16), null, 0, 7, create ? 3 : 1, 0x00200000 | (ancestor || directory ? 1 : directory === false ? 0x40 : 0), null, 0);
             if (status < 0)
                 unsafe(current, `cannot open verified component (NTSTATUS 0x${(status >>> 0).toString(16)})`, undefined, status >>> 0);
             const child = out.readBigUInt64LE();
             handles.push(child);
-            checkObject(child, current, ancestor, ancestor || directory, ancestor && codeAncestor(current));
+            checkObject(child, current, ancestor, ancestor || directory, ancestor ? codeAncestor(current) : code === "extension");
         }
         // A shared ancestor could have been empty when opened. Once its verified
         // child exists and cannot be deleted by peers, NTFS prevents retagging it.
@@ -157,6 +157,12 @@ export function ensureWindowsDirectory(path, create = true) { checkPath(path, tr
 export function verifiedWindowsTemp(path) { return checkPath(path, true, false, false, true); }
 export function ensureWindowsCodeDirectory(path, create = true) { checkPath(path, true, create, true); }
 export function checkWindowsFile(path) { checkPath(path, false, false); }
+/** Extension code may be readable by other accounts. Never create it or grant writes. */
+export function assertWindowsExtensionSource(path) {
+    if (!/^[a-z]:[\\/]/i.test(path))
+        unsafe(path, "expected an absolute local drive path");
+    checkPath(win32.normalize(path), undefined, false, "extension");
+}
 /** Check an existing child of an already-verified private directory. */
 export function checkWindowsPrivateChild(path, directory, missingOk = false) {
     const os = api();

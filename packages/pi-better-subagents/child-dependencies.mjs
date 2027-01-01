@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { BUILTIN_PROVIDER_EXTENSIONS, providerOf } from './extensions.mjs';
+import { insideExtensionRoot } from './extension-paths.mjs';
 
 export function packageRoot(path) {
   let dir = statSync(path).isDirectory() ? path : dirname(path);
@@ -106,9 +107,10 @@ export async function resolveChildClosure({ resolution, model, virtual = false, 
       const declaration = manifest.pi ?? {};
       for (const dependency of strings(declaration.childDependencies ?? [], 'pi.childDependencies')) await visit(dependency, root, policy);
       if (declaration.childRequirements !== undefined) {
-        if (typeof declaration.childRequirements !== 'string' || isAbsolute(declaration.childRequirements)) throw new Error(`Invalid childRequirements path in ${root}`);
+        if (typeof declaration.childRequirements !== 'string' || isAbsolute(declaration.childRequirements)
+            || (process.platform === 'win32' && declaration.childRequirements.includes(':'))) throw new Error(`Invalid childRequirements path in ${root}`);
         const entry = policy ? policy.packageFile(root, declaration.childRequirements) : resolve(root, declaration.childRequirements);
-        if (!policy && !entry.startsWith(root + '/')) throw new Error(`childRequirements escapes ${root}`);
+        if (!policy && (entry === root || !insideExtensionRoot(root, entry))) throw new Error(`childRequirements escapes ${root}`);
         const fn = await load(entry);
         if (typeof fn !== 'function') throw new Error(`childRequirements in ${root} has no default function.`);
         const requirements = await fn({ model });

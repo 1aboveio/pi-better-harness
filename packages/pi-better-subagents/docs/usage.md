@@ -800,6 +800,15 @@ declaring package. Missing or untrusted sources block launch. Outside the Pi
 profile, temporary paths are refused. Project code requires a trusted foreground
 project and is always refused for sandboxed workers.
 
+On Linux, a group-writable file must belong to the current user and their
+private primary group. Harness checks that local account records list no
+other members and that the group and user have the same name. When the
+account source is ambiguous, remove group write access with `chmod g-w`.
+World-writable files are always refused. On Windows, use a full path on a
+local drive, such as `C:\\Users\\me\\hooks\\queue.js` in JSON. Shared network
+paths and junctions are unsupported. Other users may read the extension but
+must not be able to modify it. Windows does not support task confinement.
+
 Choose only code you trust. The launch host can run `pi.childRequirements`
 before the worker starts. Pi runs extension hooks as trusted runtime code.
 Loading a default extension does not add its tools to the sandbox policy.

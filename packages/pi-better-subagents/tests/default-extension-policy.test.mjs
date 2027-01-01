@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -27,7 +28,7 @@ function fixture(t) {
     manifest({});
     writeFileSync(join(pkg, 'index.mjs'), 'export default () => {};');
     const launch = async (spec, options = {}) => {
-        const defaultPolicy = createDefaultExtensionPolicy({ settings, workspace: cwd, cwd, confined: true,
+        const defaultPolicy = createDefaultExtensionPolicy({ settings, workspace: cwd, cwd, confined: process.platform !== 'win32',
             permissions: DEFAULT_TASK_PERMISSIONS, projectTrusted: true, ...options });
         return resolveChildLaunch({ defaultPolicy, resolvePath: () => assert.fail('unexpected ambient lookup'),
             resolution: resolveExtensions({ tools: 'read', config: { defaultExtensions: spec } }) });
@@ -59,6 +60,48 @@ test('default extensions reject relative, temporary, missing and project-owned s
     }
     await assert.rejects(f.launch(f.outside, { confined: false, projectTrusted: false }), /project code/);
     assert.equal(existsSync(f.marker), false);
+});
+
+test('Linux accepts mode 0664 only for a verified private primary group', { skip: process.platform !== 'linux' }, async t => {
+    const f = fixture(t);
+    const { uid, gid } = statSync(f.file);
+    chmodSync(f.settings, 0o664);
+    chmodSync(f.file, 0o664);
+    const accounts = new Map([
+        ['/etc/nsswitch.conf', 'passwd: files\ngroup: files\n'],
+        ['/etc/passwd', `worker:x:${uid}:${gid}::/home/worker:/bin/sh\n`],
+        ['/etc/group', `worker:x:${gid}:\n`],
+    ]);
+    const read = fs.readFileSync;
+    const mock = t.mock.method(fs, 'readFileSync', (path, ...args) => accounts.get(path) ?? read(path, ...args));
+    syncBuiltinESMExports();
+    t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+    assert.equal((await f.launch(f.file)).resolution.paths[f.file], f.file);
+    accounts.set('/etc/group', `worker:x:${gid}:someone\n`);
+    await assert.rejects(f.launch(f.file), /chmod g-w.*settings\.json/);
+    chmodSync(f.settings, 0o600);
+    await assert.rejects(f.launch(f.file), /chmod g-w.*hook\.mjs/);
+    chmodSync(f.file, 0o644);
+    assert.equal((await f.launch(f.file)).resolution.paths[f.file], f.file);
+});
+
+test('world writable extension code is refused even for a private group', { skip: process.platform === 'win32' }, async t => {
+    const f = fixture(t);
+    chmodSync(f.settings, 0o600);
+    chmodSync(f.file, 0o666);
+    await assert.rejects(f.launch(f.file), /public writes/);
+    chmodSync(f.file, 0o644);
+    assert.equal((await f.launch(f.file)).resolution.paths[f.file], f.file);
+});
+
+test('Windows rejects drive-relative and network defaults before file lookup', { skip: process.platform !== 'win32' }, async t => {
+    const f = fixture(t);
+    for (const spec of ['C:hook.mjs', '\\hook.mjs', '/tmp/hook.mjs', '\\\\server\\share\\hook.mjs']) {
+        await assert.rejects(f.launch(spec), /absolute local path/);
+    }
+    const link = join(f.agent, 'redirect');
+    symlinkSync(f.pkg, link, 'junction');
+    await assert.rejects(f.launch(join(link, 'index.mjs')), /defaultExtensions:.*reparse/i);
 });
 
 test('declared dependencies cannot select files outside the authorized package', async t => {

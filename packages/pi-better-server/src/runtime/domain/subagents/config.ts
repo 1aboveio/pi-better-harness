@@ -17,6 +17,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { toolPackage, supportsChildProvider } from "./shared-task-tools.ts";
 import { SELF_SPEC } from "./extensions.ts";
 import { installedPackage, packageRoot } from "./child-dependencies.mjs";
+import { extensionDependencyPath } from "./extension-paths.mjs";
 import { isDelegationMode, type DelegationMode } from "./delegation.ts";
 import { normalizeSkillExposure } from "./skills.ts";
 import { validatedTimingMinutes, type TimingSettings } from "./timing.ts";
@@ -361,6 +362,6 @@ export function resolveExtensionPath(spec: string, declaringRoot?: string): stri
             ? join(piAgentDir(), "npm", "node_modules", spec.slice(4))
             : installedPackage(spec.slice(4), [declaringRoot, join(piAgentDir(), "npm"), selfDir(),
                 join(piAgentDir(), "npm", "node_modules", "pi-better-harness")]))
-        : declaringRoot && !spec.startsWith("/") ? join(declaringRoot, spec) : spec;
+        : extensionDependencyPath(spec, declaringRoot);
     return path && existsSync(path) ? path : undefined;
 }
