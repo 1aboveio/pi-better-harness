@@ -435,11 +435,17 @@ async function reconnect(host) {
     const count = requests.length;
     const delivery = await second.getHostedInputReceipt(sessionId, submitted.messageId);
     assert.equal(delivery.messageId, submitted.messageId);
-    for (const stage of ["received", "handedToPi", "history", "modelRequest"]) {
+    for (const stage of ["received", "handedToPi", "history"]) {
       assert.equal(delivery[stage]?.status, "confirmed", `missing hosted ${stage} evidence`);
     }
-    assert.ok(delivery.history.entryId && delivery.modelRequest.requestId && Number.isSafeInteger(delivery.modelRequest.messageIndex),
-      "missing hosted delivery identifiers");
+    assert.ok(delivery.history.entryId, "missing hosted history entry ID");
+    // A context hook can rewrite the SDK transcript. Preserve the server's
+    // uncertainty and check the actual loopback request independently.
+    const modelRequest = delivery.modelRequest;
+    if (modelRequest.status === "confirmed") {
+      assert.ok(modelRequest.requestId && Number.isSafeInteger(modelRequest.messageIndex) && modelRequest.messageIndex >= 0,
+        "missing hosted request identifiers");
+    } else assert.deepEqual(modelRequest, { status: "unknown" });
     const sent = requestParts(requests[0]).history.filter(item => item.role === "user");
     assert.ok(sent.length === 1 && JSON.stringify(sent[0].content).includes(submitted.message), "hosted input missing from provider request");
     const replay = await second.call({ ...submitted, retryOnly: true });
@@ -447,7 +453,8 @@ async function reconnect(host) {
     assert.equal(requests.length, count, "receipt recovery replayed the model request");
     report.recovery.reconnect = { ms: performance.now() - began, session: sha256(sessionId), daemonPid: owner.owner.pid,
       receiptRecovered: true, duplicateRequests: 0, delivery: { historyEntry: sha256(delivery.history.entryId),
-        requestId: sha256(delivery.modelRequest.requestId), messageIndex: delivery.modelRequest.messageIndex,
+        modelRequestStatus: modelRequest.status, ...(modelRequest.status === "confirmed" && {
+          requestId: sha256(modelRequest.requestId), messageIndex: modelRequest.messageIndex }),
         providerRequest: requestDigests(requests[0]).request } };
     listen(second);
     await second.call({ type: "subscribe", sessionId });
