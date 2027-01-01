@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AgentSession, AgentSessionEvent, RpcCommand, RpcResponse, RpcSessionState } from "@earendil-works/pi-coding-agent";
+import { VERSION as PI_VERSION, type AgentSession, type AgentSessionEvent, type RpcCommand, type RpcResponse, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import type { EventLog, LoggedEvent, Replay } from "./event-log.ts";
-import { UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
+import { type CancelRunCommand, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
 import { assertHostedAdmission, fenceHostedSession, reloadHostedSession, hostedCacheReasons } from "./maintenance.ts";
 import type { SessionActivity } from "./session-activity.ts";
 import { UiBridge, type PendingDialog } from "./ui-bridge.ts";
@@ -45,6 +45,11 @@ function clientModel(model: AgentSession["model"]) {
  */
 export class HostedSession {
   readonly generation = randomUUID();
+  // An idle queue also has a distinct identity. Never reuse it across a run or a reopen.
+  private runId = randomUUID();
+  private runStarted = false;
+  // A shell command can run alongside a model run, so it has its own cancellation target.
+  private bashId?: string;
   private activeMessage: unknown;
   private readonly activeTools = new Map<string, unknown>();
   private readonly listeners = new Set<Listener>();
@@ -126,7 +131,18 @@ export class HostedSession {
       if (event.type === "tool_execution_end") this.activeTools.delete(event.toolCallId);
       // Clients use lifecycle events to decide when a turn is idle. Flush those
       // boundaries together with any preceding token or tool updates.
-      this.publish(event, event.type !== "message_update" && event.type !== "tool_execution_update");
+      const end = event.type === "agent_settled" ||
+        (event.type === "agent_end" && PI_VERSION.startsWith("0.") && !event.willRetry);
+      if (event.type === "agent_start" || end) this.runStarted = !end;
+      // Rotate at narrower Esc targets too. A delayed retry/compaction cancellation
+      // must not apply to a later attempt, even within the same agent run.
+      if (event.type === "agent_start" || end || event.type === "auto_retry_start" ||
+          event.type === "auto_retry_end" || event.type === "compaction_start" || event.type === "compaction_end") {
+        this.runId = randomUUID();
+        this.publish({ ...event, runId: this.runId });
+      } else {
+        this.publish(event, event.type !== "message_update" && event.type !== "tool_execution_update");
+      }
       if (event.type === "agent_start") this.runIdle = session.waitForIdle().catch(() => undefined);
       if (event.type === "agent_end") for (const release of [...this.releaseOnAgentEnd]) release();
       this.onActivity("work");
@@ -144,10 +160,10 @@ export class HostedSession {
     return this.session.isStreaming;
   }
 
-  private rpcState(): RpcSessionState {
+  private rpcState(): RpcSessionState & { runId: string } {
     const session = this.session;
     return {
-      model: session.model, thinkingLevel: session.thinkingLevel,
+      runId: this.runId, model: session.model, thinkingLevel: session.thinkingLevel,
       isStreaming: session.isStreaming, isCompacting: session.isCompacting,
       steeringMode: session.steeringMode, followUpMode: session.followUpMode,
       sessionFile: session.sessionFile, sessionId: session.sessionId,
@@ -466,8 +482,22 @@ export class HostedSession {
       });
   }
 
-  async handle(command: RpcCommand): Promise<RpcResponse> {
+  async handle(command: RpcCommand | CancelRunCommand): Promise<RpcResponse> {
     if (this.disposed) return fail(command.id, command.type, "Session runtime is closed; explicitly reopen the session");
+    if (["abort", "abort_retry", "abort_bash", "abort_compaction", "clear_queue"].includes(command.type)) {
+      return fail(command.id, command.type, "Unscoped cancellation is unsafe. Update the client to use cancel_run.");
+    }
+    // Reject stale requests before activity accounting can touch the session index.
+    if (command.type === "cancel_run") {
+      const { expectedRunId, action } = command;
+      if (typeof expectedRunId !== "string" || !expectedRunId ||
+          !["abort", "dequeue", "abort_and_dequeue", "abort_retry", "abort_compaction", "abort_bash"].includes(action)) {
+        return fail(command.id, command.type, "cancel_run requires expectedRunId and a valid action");
+      }
+      const stale = action === "abort_bash" ? expectedRunId !== this.bashId :
+        expectedRunId !== this.runId || (!this.runStarted && this.turnActive);
+      if (stale) return fail(command.id, command.type, "Remote run changed; cancellation skipped");
+    }
     const passive = command.type.startsWith("get_") || command.type === "set_session_name";
     try { if (!command.type.startsWith("get_")) assertHostedAdmission(this.session, command.type === "set_session_name"); }
     catch (error) { return fail(command.id, command.type, String(error)); }
@@ -491,7 +521,7 @@ export class HostedSession {
     }
   }
 
-  private async dispatch(command: RpcCommand): Promise<RpcResponse> {
+  private async dispatch(command: RpcCommand | CancelRunCommand): Promise<RpcResponse> {
     const id = command.id;
     const session = this.session;
     try {
@@ -510,9 +540,19 @@ export class HostedSession {
           return await this.startPrompt(id, "steer", command.message, { images: command.images });
         case "follow_up":
           return ok(id, "follow_up", dispositionData(await steerOrFollowUp(session, "followUp", command.message, command.images)));
-        case "abort":
-          await session.abort();
-          return ok(id, "abort");
+        case "cancel_run": {
+          // No await between admission, dequeue and initiating cancellation.
+          const { action } = command;
+          if (action === "abort_bash") session.abortBash();
+          else if (action === "abort_retry") session.abortRetry();
+          else if (action === "abort_compaction") session.abortCompaction();
+          else {
+            const queue = action === "abort" ? undefined : session.clearQueue();
+            if (action !== "dequeue" && (this.runStarted || session.isCompacting)) await session.abort();
+            return ok(id, command.type, queue);
+          }
+          return ok(id, command.type);
+        }
         case "get_state": {
           const state = this.rpcState();
           return ok(id, "get_state", { ...state, model: clientModel(session.model), lastSeq: this.lastSeq, hasController: this.hasController, needsInput: this.needsInput });
@@ -554,9 +594,6 @@ export class HostedSession {
         case "set_auto_retry":
           session.setAutoRetryEnabled(command.enabled);
           return ok(id, "set_auto_retry");
-        case "abort_retry":
-          session.abortRetry();
-          return ok(id, "abort_retry");
         case "bash": {
           let guardError: string | undefined;
           const off = session.extensionRunner.onError((error) => { if (error.event === "user_bash") guardError = error.error; });
@@ -571,11 +608,14 @@ export class HostedSession {
             session.recordBashResult(command.command, intercepted.result, { excludeFromContext: command.excludeFromContext });
             return ok(id, "bash", intercepted.result);
           }
-          return ok(id, "bash", await session.executeBash(command.command, undefined, { excludeFromContext: command.excludeFromContext, operations: intercepted?.operations, id }));
+          const bashId = "bashId" in command && typeof command.bashId === "string" ? command.bashId : undefined;
+          this.bashId = bashId;
+          try {
+            return ok(id, "bash", await session.executeBash(command.command, undefined, { excludeFromContext: command.excludeFromContext, operations: intercepted?.operations, id }));
+          } finally {
+            if (this.bashId === bashId) this.bashId = undefined;
+          }
         }
-        case "abort_bash":
-          session.abortBash();
-          return ok(id, "abort_bash");
         case "get_session_stats":
           return ok(id, "get_session_stats", session.getSessionStats());
         case "export_html":

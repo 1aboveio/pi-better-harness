@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { buildContextEntries, buildSessionContext, SettingsManager, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import type { DaemonClient } from "../client.ts";
+import type { CancelRunCommand } from "../protocol.ts";
 import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
 
@@ -18,7 +20,7 @@ export interface ClientSnapshot {
   cwd: string;
   name?: string;
   sessionFile: string;
-  state: RpcSessionState;
+  state: RpcSessionState & { runId?: string };
   messages: any[];
   entries: any[];
   leafId: string | null;
@@ -180,6 +182,7 @@ export class RemoteSessionCache {
     if (!event || typeof event.type !== "string") throw new SnapshotRequiredError("Invalid remote event");
     sanitizeModels(event);
     const state = this.snapshot.state as Presentation;
+    if (typeof event.runId === "string") state.runId = event.runId;
     switch (event.type) {
       case "agent_start":
         state.isStreaming = true;
@@ -440,7 +443,8 @@ export class RemoteClientSession {
   private buffered: Envelope[] = [];
   private receiving = false;
   private bashOutput?: (chunk: string) => void;
-  private bashRunning = false;
+  private bashId?: string;
+  private get bashRunning(): boolean { return this.bashId !== undefined; }
   private pendingBashSnapshot = false;
   private transportEpoch = 0;
   private transportReady = true;
@@ -682,9 +686,16 @@ export class RemoteClientSession {
   }
   async steer(text: string, images?: any[]): Promise<any> { return (await this.request("steer", { message: text, images }))?.disposition; }
   async followUp(text: string, images?: any[]): Promise<any> { return (await this.request("follow_up", { message: text, images }))?.disposition; }
-  async abort(): Promise<void> { await this.request("abort"); }
-  async abortBash(): Promise<void> { await this.request("abort_bash"); }
-  async abortRetry(): Promise<void> { await this.request("abort_retry"); }
+  async abort(): Promise<void> { await this.cancelRun("abort"); }
+  abortBash(): Promise<void> { return this.bashId ? this.cancelFromUi("abort_bash") : Promise.resolve(); }
+  abortRetry(): Promise<void> { return this.cancelFromUi("abort_retry"); }
+  abortCompaction(): Promise<void> { return this.cancelFromUi("abort_compaction"); }
+  private cancelFromUi(action: "abort_bash" | "abort_retry" | "abort_compaction"): Promise<void> {
+    // Pi's Escape handlers are synchronous and do not await these methods.
+    const operation = this.cancelRun(action);
+    void operation.catch(error => this.report(error));
+    return operation;
+  }
   async compact(customInstructions?: string): Promise<any> {
     const result = await this.request("compact", { customInstructions });
     await this.flushReceivedEvents();
@@ -732,10 +743,10 @@ export class RemoteClientSession {
     this.assertConnected();
     if (options.operations) return unsupported("Local bash operations");
     if (this.bashRunning) throw new Error("A remote bash command is already running on this client");
-    this.bashRunning = true;
+    this.bashId = randomUUID();
     this.bashOutput = onChunk;
     try {
-      const result = await this.request("bash", { command, excludeFromContext: options.excludeFromContext });
+      const result = await this.request("bash", { command, bashId: this.bashId, excludeFromContext: options.excludeFromContext });
       this.pendingBashSnapshot = true;
       await this.flushReceivedEvents();
       // recordBashResult persists without normal message/entry events, including
@@ -746,7 +757,7 @@ export class RemoteClientSession {
       return result;
     } finally {
       this.bashOutput = undefined;
-      this.bashRunning = false;
+      this.bashId = undefined;
       this.resolveIdle();
     }
   }
@@ -756,12 +767,16 @@ export class RemoteClientSession {
     return new Promise((resolve, reject) => this.idleWaiters.add({ resolve, reject }));
   }
 
-  async clearQueue(): Promise<{ steering: string[]; followUp: string[] }> {
-    const result = await this.request("clear_queue");
-    this.cache.steering = [];
-    this.cache.followUp = [];
-    (this.cache.snapshot.state as Presentation).pendingMessageCount = 0;
-    return copy(result);
+  private async cancelRun(action: CancelRunCommand["action"]): Promise<any> {
+    this.assertConnected();
+    const expectedRunId = action === "abort_bash" ? this.bashId : this.cache.snapshot.state.runId;
+    if (!expectedRunId) throw new Error("Update the remote server to enable run-scoped cancellation");
+    return this.request("cancel_run", { expectedRunId, action });
+  }
+
+  async clearQueue(options?: { abort?: boolean }): Promise<{ steering: string[]; followUp: string[] }> {
+    // queue_update owns the cache. A delayed reply may arrive after another run has queued input.
+    return this.cancelRun(options?.abort ? "abort_and_dequeue" : "dequeue");
   }
   async cycleThinkingLevel(): Promise<string | undefined> {
     const result = await this.request("cycle_thinking_level");
@@ -772,7 +787,6 @@ export class RemoteClientSession {
     const result = await this.request("get_available_thinking_levels");
     (this.cache.snapshot.state as Presentation).availableThinkingLevels = copy(result.levels);
   }
-  abortCompaction(): never { return unsupported("abortCompaction (no daemon RPC)"); }
   abortBranchSummary(): never { return unsupported("abortBranchSummary (no daemon RPC)"); }
   navigateTree(): never { return unsupported("navigateTree (no daemon RPC)"); }
   setScopedModels(): never { return unsupported("setScopedModels (no daemon RPC)"); }
