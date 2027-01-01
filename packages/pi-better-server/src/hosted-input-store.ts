@@ -7,6 +7,16 @@ import type { CancellationReceipt, HostedInputReceipt } from "./protocol.ts";
 interface InputRow {
   payload: string;
   response: string | null;
+  state: DispatchState | null;
+  reason: string | null;
+}
+
+type DispatchState = "pending" | "attempted" | "withdrawn" | "invalidated";
+export interface PendingHostedInput {
+  messageId: string;
+  target: string;
+  payload: string;
+  superseded: number;
 }
 
 type ReceiptStages = Pick<HostedInputReceipt, "handedToPi" | "history" | "modelRequest">;
@@ -17,7 +27,8 @@ export type HostedInputEvidence<S extends HostedInputStage> = Extract<ReceiptSta
 export class HostedInputStore {
   private readonly path: string;
   private connection?: { db: DatabaseSync; lookup: StatementSync; insert: StatementSync; complete: StatementSync;
-    receipt: StatementSync; recordEvidence: StatementSync;
+    receipt: StatementSync; recordEvidence: StatementSync; accept: StatementSync; attempt: StatementSync;
+    pending: StatementSync; invalidate: StatementSync; withdraw: StatementSync; withdrawOne: StatementSync;
     lookupCancellation: StatementSync; claimCancellation: StatementSync; completeCancellation: StatementSync };
   private closed = false;
 
@@ -56,13 +67,44 @@ export class HostedInputStore {
           receipt TEXT,
           PRIMARY KEY (session_id, operation_id)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS hosted_input_dispatch (
+          sequence INTEGER PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          message_id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          reason TEXT,
+          UNIQUE (session_id, message_id),
+          FOREIGN KEY (session_id, message_id) REFERENCES hosted_inputs (session_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS hosted_input_pending ON hosted_input_dispatch (session_id, sequence) WHERE state = 'pending';
+        CREATE INDEX IF NOT EXISTS hosted_input_attempted ON hosted_input_dispatch (session_id, sequence) WHERE state = 'attempted';
       `);
       return this.connection = {
         db,
-        lookup: db.prepare("SELECT payload, response FROM hosted_inputs WHERE session_id = ? AND message_id = ?"),
+        lookup: db.prepare(`SELECT payload, response, state, reason FROM hosted_inputs
+          LEFT JOIN hosted_input_dispatch USING (session_id, message_id) WHERE session_id = ? AND message_id = ?`),
         insert: db.prepare("INSERT INTO hosted_inputs (session_id, message_id, target, payload) VALUES (?, ?, ?, ?)"),
+        accept: db.prepare("INSERT INTO hosted_input_dispatch (session_id, message_id, state) VALUES (?, ?, 'pending')"),
+        attempt: db.prepare(`UPDATE hosted_input_dispatch SET state = 'attempted'
+          WHERE session_id = ? AND message_id = ? AND state = 'pending'`),
+        pending: db.prepare(`SELECT dispatch.message_id AS messageId, target, payload, dispatch.sequence < COALESCE((
+            SELECT MAX(sequence) FROM hosted_input_dispatch WHERE session_id = ? AND state = 'attempted'
+          ), 0) AS superseded
+          FROM hosted_input_dispatch AS dispatch JOIN hosted_inputs USING (session_id, message_id)
+          WHERE dispatch.session_id = ? AND state = 'pending' ORDER BY dispatch.sequence`),
+        invalidate: db.prepare(`UPDATE hosted_input_dispatch SET state = 'invalidated', reason = ?
+          WHERE session_id = ? AND message_id = ? AND state = 'pending'`),
+        withdrawOne: db.prepare(`UPDATE hosted_input_dispatch SET state = 'withdrawn', reason = 'Hosted input was withdrawn'
+          WHERE session_id = ? AND message_id = ? AND state = 'pending'`),
+        withdraw: db.prepare(`UPDATE hosted_input_dispatch SET state = 'withdrawn', reason = 'Hosted input was withdrawn'
+          WHERE session_id = ? AND state = 'pending' AND (? IS NULL OR message_id IN (
+            SELECT input.message_id FROM hosted_input_dispatch AS dispatch JOIN hosted_inputs AS input USING (session_id, message_id)
+            WHERE dispatch.session_id = ? AND dispatch.state = 'pending'
+              AND json_extract(input.target, '$.generation') = ? AND json_extract(input.target, '$.runId') = ?
+          ))`),
         complete: db.prepare("UPDATE hosted_inputs SET response = ? WHERE session_id = ? AND message_id = ?"),
-        receipt: db.prepare(`SELECT stage, evidence FROM hosted_inputs AS input
+        receipt: db.prepare(`SELECT stage, evidence, state, reason, response FROM hosted_inputs AS input
+          LEFT JOIN hosted_input_dispatch USING (session_id, message_id)
           LEFT JOIN hosted_input_evidence USING (session_id, message_id)
           WHERE input.session_id = ? AND input.message_id = ?`),
         recordEvidence: db.prepare(`INSERT INTO hosted_input_evidence (session_id, message_id, stage, evidence)
@@ -81,9 +123,39 @@ export class HostedInputStore {
     return this.open().lookup.get(sessionId, messageId) as InputRow | undefined;
   }
 
-  /** Commit the acceptance and in-flight marker together, before crossing into Pi. */
+  /** A committed acceptance alone proves this input has never been dispatched. */
   claim(sessionId: string, messageId: string, target: string, payload: string): void {
-    this.open().insert.run(sessionId, messageId, target, payload);
+    const { db, insert, accept } = this.open();
+    db.exec("BEGIN");
+    try {
+      insert.run(sessionId, messageId, target, payload);
+      accept.run(sessionId, messageId);
+      db.exec("COMMIT");
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Commit before any SDK invocation. A crashed attempt is never replayed. */
+  beginAttempt(sessionId: string, messageId: string): boolean {
+    return this.open().attempt.run(sessionId, messageId).changes === 1;
+  }
+
+  pending(sessionId: string): PendingHostedInput[] {
+    return this.open().pending.all(sessionId, sessionId) as unknown as PendingHostedInput[];
+  }
+
+  invalidate(sessionId: string, messageId: string, reason: string): void {
+    this.open().invalidate.run(reason, sessionId, messageId);
+  }
+
+  withdrawPending(sessionId: string, target?: { generation: string; runId: string }): void {
+    this.open().withdraw.run(sessionId, target?.generation ?? null, sessionId, target?.generation ?? null, target?.runId ?? null);
+  }
+
+  withdrawOne(sessionId: string, messageId: string): void {
+    this.open().withdrawOne.run(sessionId, messageId);
   }
 
   complete(sessionId: string, messageId: string, { id: _rpcId, ...response }: RpcResponse): void {
@@ -100,6 +172,12 @@ export class HostedInputStore {
       if (stage === "handedToPi" || stage === "history" || stage === "modelRequest") {
         Object.assign(receipt, { [stage]: JSON.parse(String(evidence)) });
       }
+    }
+    const { state, reason, response } = rows[0]!;
+    if (state === "pending") receipt.recovery = { status: "pending" };
+    else if (state === "withdrawn" || state === "invalidated") receipt.recovery = { status: state, reason: String(reason) };
+    else if (response === null && receipt.history.status === "unknown" && receipt.modelRequest.status === "unknown") {
+      receipt.recovery = { status: "pending_verification" };
     }
     return receipt;
   }
