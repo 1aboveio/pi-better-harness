@@ -6,13 +6,15 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { encodeLine } from "../src/protocol.ts";
+import { DaemonClient, HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY } from "../src/index.ts";
+import { encodeLine, type HostedInputReceiptRequest } from "../src/protocol.ts";
 import { Client, gate, llmCalls, makeEnv, spawnDaemon, waitFor, type Env } from "./helpers.ts";
 
 async function start(t: TestContext, env: Env) {
   const daemon = await spawnDaemon(env);
   t.after(() => daemon.child.kill("SIGKILL"));
   return {
+    socketPath: daemon.socketPath,
     async connect() {
       const client = await Client.connect(daemon.socketPath);
       t.after(() => client.close());
@@ -57,12 +59,26 @@ test("a dropped combined reply can be recovered after B starts and again after a
   const owner = await server.connect();
   const drop = await server.connect();
   const sessionId = await create(owner, env);
+  const wire = await DaemonClient.connect(server.socketPath);
+  t.after(() => wire.close());
+  assert.ok(wire.server?.capabilities?.includes(HOSTED_INPUT_CAPABILITY));
+  assert.ok(wire.server?.capabilities?.includes(HOSTED_CANCELLATION_CAPABILITY));
+  const receiptRequest = (messageId: string): HostedInputReceiptRequest => ({ type: "get_hosted_input_receipt", sessionId, messageId });
   const expectedRunId = await turn(owner, env, sessionId, "A");
   const restored = { steering: ["tool withdrawn-steer"], followUp: ["tool withdrawn-follow"] };
   const original = { type: "cancel_run", sessionId, operationId: "escape-A", expectedRunId, action: "abort_and_dequeue" };
   const steeringA = { type: "steer", sessionId, message: restored.steering[0], messageId: "steering-A" };
+  const followA = { type: "follow_up", sessionId, message: restored.followUp[0], messageId: "follow-A" };
   await call(owner, steeringA);
-  await call(owner, { type: "follow_up", sessionId, message: restored.followUp[0], messageId: "follow-A" });
+  await call(owner, followA);
+  const withdrawn = await Promise.all([steeringA, followA].map(async ({ messageId }) => {
+    const evidence = await wire.getHostedInputReceipt(sessionId, messageId);
+    assert.equal(evidence.received.status, "confirmed");
+    assert.equal(evidence.handedToPi.status, "confirmed");
+    assert.deepEqual(evidence.history, { status: "unknown" });
+    assert.deepEqual(evidence.modelRequest, { status: "unknown" });
+    return evidence;
+  }));
   // The transport harness drops the response after observing it cross the socket.
   // The caller resumes with only its original operation, not the response body.
   const discarded = drop.responseFor("discarded-response").then(() => drop.close());
@@ -73,7 +89,12 @@ test("a dropped combined reply can be recovered after B starts and again after a
 
   const runB = await turn(owner, env, sessionId, "B");
   await call(owner, { type: "steer", sessionId, message: "B steering" });
-  await call(owner, { type: "follow_up", sessionId, message: "B follow-up" });
+  const followB = { type: "follow_up", sessionId, message: "B follow-up", messageId: "follow-B" };
+  assert.equal((await call(owner, followB)).data.disposition, "queued");
+  const queuedB = await wire.getHostedInputReceipt(sessionId, followB.messageId);
+  assert.equal(queuedB.handedToPi.status, "confirmed");
+  assert.deepEqual(queuedB.history, { status: "unknown" });
+  assert.deepEqual(queuedB.modelRequest, { status: "unknown" });
   const reconnect = await server.connect();
   const request = { ...original, retryOnly: true };
   const { data: receipt } = await call(reconnect, request);
@@ -90,6 +111,7 @@ test("a dropped combined reply can be recovered after B starts and again after a
   assert.equal(isolated.success, false);
   assert.match(isolated.error, /No hosted cancellation/);
   assert.equal(isolated.data, undefined);
+  await assert.rejects(wire.getHostedInputReceipt(anotherSession, steeringA.messageId), /No hosted input/);
   const late = { ...original, operationId: "late-A" };
   const rejected = (await call(reconnect, late)).data;
   assert.equal(rejected.status, "rejected");
@@ -104,18 +126,37 @@ test("a dropped combined reply can be recovered after B starts and again after a
   gate(env, "B").release();
   await waitFor("B's follow-up reached the provider", () => llmCalls(env).some(call => call.messages.at(-1)?.text === "B follow-up"));
   await waitFor("B finished", async () => !(await call(owner, { type: "get_state", sessionId })).data.isStreaming);
+  const deliveredB = await wire.getHostedInputReceipt(sessionId, followB.messageId);
+  assert.deepEqual(deliveredB.handedToPi, queuedB.handedToPi);
+  if (deliveredB.history.status !== "confirmed" || deliveredB.modelRequest.status !== "confirmed") {
+    assert.fail(`B's follow-up lacked delivery evidence: ${JSON.stringify(deliveredB)}`);
+  }
+  const { entryId } = deliveredB.history;
+  const { data: { entries } } = await call(owner, { type: "get_entries", sessionId });
+  const entry = entries.find((row: { id: string }) => row.id === entryId);
+  assert.equal(entry?.message.role, "user");
+  assert.deepEqual(entry.message.content, [{ type: "text", text: followB.message }]);
+  const requests = readFileSync(env.logFile + ".requests", "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const providerRequest = requests.find(messages => messages.at(-1)?.content?.[0]?.text === followB.message);
+  const providerMessage = providerRequest?.[deliveredB.modelRequest.messageIndex];
+  assert.deepEqual(providerMessage, entry.message);
+  assert.equal(Object.hasOwn(providerMessage, "piBetterHostedInputReceipt"), false);
+  for (const evidence of withdrawn) assert.deepEqual(await wire.getHostedInputReceipt(sessionId, evidence.messageId), evidence);
   await server.crash();
 
   const restarted = await start(t, env);
   const after = await restarted.connect();
   assert.deepEqual((await call(after, request)).data, receipt);
   assert.deepEqual((await call(after, { ...late, retryOnly: true })).data, rejected);
-  await call(after, steeringA);
+  await call(after, { ...steeringA, retryOnly: true });
+  for (const evidence of [...withdrawn, deliveredB]) {
+    assert.deepEqual((await call(after, { ...receiptRequest(evidence.messageId) })).data, evidence);
+  }
   const { data } = await call(after, { type: "get_messages", sessionId });
   assert.doesNotMatch(JSON.stringify(data.messages), /withdrawn-steer|withdrawn-follow/);
   assert.doesNotMatch(JSON.stringify(llmCalls(env)), /withdrawn-steer|withdrawn-follow/);
   assert.equal(readFileSync(env.logFile + ".tools", "utf8"), "A\nB\n");
-  t.diagnostic("A reply discarded after durable termination; B retained both queues and finished; restart retained A's receipt; tool calls A=1 B=1 withdrawn=0");
+  t.diagnostic("A's withdrawn messages kept unknown history and model evidence; B's follow-up matched its history and provider request; restart retained both kinds of receipt; tool calls A=1 B=1 withdrawn=0");
 });
 
 test("a crash after dequeue and abort initiation leaves an indeterminate receipt and cannot touch the next run", { timeout: 45_000 }, async t => {

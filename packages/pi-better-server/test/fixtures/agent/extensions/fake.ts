@@ -37,12 +37,20 @@ export default function (pi: ExtensionAPI) {
   pi.on("input", async (event) => {
     if (logFile()) appendFileSync(`${logFile()}.inputs`, `${JSON.stringify({ text: event.text, source: event.source })}\n`);
     if (event.text === process.env.PI_FAKE_HELD_INPUT) await holdGate("before-pi-admits");
+    if (process.env.PI_FAKE_RECEIPT_INTERCEPT === "1" && event.text === "receipt extension echo" && event.source === "rpc") {
+      pi.sendUserMessage(event.text, { deliverAs: "followUp" });
+      return { action: "handled" as const };
+    }
     if (event.text.startsWith("hold ")) {
       await holdGate(event.text.slice(5).trim());
       return { action: "handled" as const };
     }
     return event.text.startsWith("swallow") ? { action: "handled" as const } : { action: "continue" as const };
   });
+
+  if (process.env.PI_FAKE_RECEIPT_CONTEXT === "1") {
+    pi.on("context", event => ({ messages: event.messages.filter(message => message.role !== "user" || textOf(message) !== "removed from request") }));
+  }
 
   // `/kick <text>` starts a turn from inside the extension, so no daemon prompt is waiting on it.
   pi.registerCommand("kick", { description: "Start a turn with the given text", handler: async (args) => void pi.sendUserMessage(args) });

@@ -17,6 +17,7 @@ import type { DialogAnswer, PendingDialog } from "./ui-bridge.ts";
 export type { DialogAnswer, PendingDialog };
 
 export const HOSTED_INPUT_CAPABILITY = "hosted-input-id-v1";
+export const HOSTED_INPUT_RECEIPT_CAPABILITY = "hosted-input-receipt-v1";
 export const HOSTED_CANCELLATION_CAPABILITY = "hosted-cancel-receipt-v1";
 export type HostedInputType = "prompt" | "steer" | "follow_up";
 
@@ -31,8 +32,28 @@ export interface HostedInputIdentity {
 export type HostedInputCommand = Extract<RpcCommand, { type: HostedInputType }> & HostedInputIdentity;
 export type HostedInputRequest = HostedInputCommand & { sessionId: string };
 
+export interface HostedInputReceiptRequest {
+  id?: string;
+  type: "get_hosted_input_receipt";
+  sessionId: string;
+  messageId: string;
+}
+
+type Evidence<T extends object> = { status: "unknown" } | ({ status: "confirmed" } & T);
+export interface HostedInputReceipt {
+  messageId: string;
+  received: { status: "confirmed" };
+  handedToPi: Evidence<{ at: string }>;
+  history: Evidence<{ entryId: string }>;
+  modelRequest: Evidence<{ requestId: string; messageIndex: number }>;
+}
+
+export function isHostedMessageId(value: unknown): value is string {
+  return typeof value === "string" && /^[\x21-\x7e]{1,200}$/.test(value);
+}
+
 /** A Pi RPC command addressed to one hosted session. */
-export type SessionCommand = ((Exclude<RpcCommand, { type: HostedInputType }> | CancelRunCommand) & { sessionId: string }) | HostedInputRequest;
+export type SessionCommand = ((Exclude<RpcCommand, { type: HostedInputType }> | CancelRunCommand) & { sessionId: string }) | HostedInputRequest | HostedInputReceiptRequest;
 
 export function isHostedInputType(type: string): type is HostedInputType {
   return type === "prompt" || type === "steer" || type === "follow_up";

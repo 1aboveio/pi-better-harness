@@ -3,14 +3,16 @@ import { VERSION as PI_VERSION, type AgentSession, type AgentSessionEvent, type 
 import { randomUUID } from "node:crypto";
 import type { EventLog, LoggedEvent, Replay } from "./event-log.ts";
 import type { HostedInputStore } from "./hosted-input-store.ts";
-import { isHostedInputType, type HostedInputCommand, type CancelRunCommand, type CancellationReceipt, type RetrievedQueue, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
+import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type CancelRunCommand, type CancellationReceipt, type RetrievedQueue, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
 import { assertHostedAdmission, fenceHostedSession, reloadHostedSession, hostedCacheReasons } from "./maintenance.ts";
+import { NativeInputReceipts } from "./native-input-receipts.ts";
 import type { SessionActivity } from "./session-activity.ts";
 import { UiBridge, type PendingDialog } from "./ui-bridge.ts";
 
 type Listener = (logged: LoggedEvent) => void;
 type CommandWork = { kind: string; dialogs: number; id: number; startedAt: number };
-type InputScope = { store: HostedInputStore; sessionId: string; ownershipEpoch: () => number };
+type InputScope = { store: HostedInputStore; sessionId: string; ownershipEpoch: () => number; log: (message: string) => void };
+type PromptOptions = { images?: RpcCommandImages; streamingBehavior?: "steer" | "followUp" };
 
 function ok(id: string | undefined, command: string, data?: unknown): RpcResponse {
   return { ...(id !== undefined ? { id } : {}), type: "response", command, success: true, ...(data !== undefined ? { data } : {}) } as RpcResponse;
@@ -19,11 +21,6 @@ function ok(id: string | undefined, command: string, data?: unknown): RpcRespons
 /** Preserve the RPC response shape when the session supplies no disposition. */
 function dispositionData(outcome: unknown): { disposition: string } | undefined {
   return typeof outcome === "string" ? { disposition: outcome } : undefined;
-}
-
-/** Match Pi's RPC input source for extension input handlers. */
-function steerOrFollowUp(session: AgentSession, kind: "steer" | "followUp", message: string, images: RpcCommandImages | undefined) {
-  return session[kind](message, images, { source: "rpc" });
 }
 
 function fail(id: string | undefined, command: string, error: string): RpcResponse {
@@ -104,6 +101,7 @@ export class HostedSession {
   private readonly ui: UiBridge;
   private controller: unknown;
   private readonly inputs?: InputScope;
+  private readonly inputReceipts?: NativeInputReceipts;
   private readonly inputReplies = new Map<string, Promise<RpcResponse>>();
 
   constructor(session: AgentSession, log: EventLog, onActivity: (kind?: "work" | "metadata") => void, activity?: SessionActivity,
@@ -116,6 +114,7 @@ export class HostedSession {
     this.onActivity = onActivity;
     this.activity = activity;
     this.inputs = inputs;
+    if (inputs) this.inputReceipts = new NativeInputReceipts(session, inputs.store, inputs.sessionId, inputs.log);
     this.ui = new UiBridge((event) => {
       const request = event as { type?: string; method?: string; id?: string };
       if (request.id && request.type === "extension_ui_request" && ["input", "confirm", "select", "editor"].includes(request.method ?? "")) {
@@ -131,6 +130,7 @@ export class HostedSession {
       this.onActivity("work");
     });
     this.unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+      this.inputReceipts?.observe(event);
       if (event.type === "message_start" || event.type === "message_update") this.activeMessage = event.message;
       if (event.type === "message_end") this.activeMessage = undefined;
       if (event.type === "tool_execution_start" || event.type === "tool_execution_update") this.activeTools.set(event.toolCallId, event);
@@ -366,9 +366,16 @@ export class HostedSession {
     this.session.dispose();
   }
 
-  private async queueForStartingTurn(id: string | undefined, command: string, message: string, options: { images?: RpcCommandImages; streamingBehavior?: "steer" | "followUp" }): Promise<RpcResponse> {
+  /** Match Pi's RPC input source for extension input handlers. */
+  private queueInput(kind: "steer" | "followUp", message: string, images: RpcCommandImages | undefined, messageId?: string) {
+    const options = { source: "rpc" as const };
+    const send = () => this.session[kind](message, images, options);
+    return this.inputReceipts ? this.inputReceipts.call(messageId, options, send) : send();
+  }
+
+  private async queueForStartingTurn(id: string | undefined, command: string, message: string, options: PromptOptions, messageId?: string): Promise<RpcResponse> {
     try {
-      const outcome = await steerOrFollowUp(this.session, options.streamingBehavior === "followUp" ? "followUp" : "steer", message, options.images);
+      const outcome = await this.queueInput(options.streamingBehavior === "followUp" ? "followUp" : "steer", message, options.images, messageId);
       return ok(id, command, dispositionData(outcome));
     } catch (error) {
       return fail(id, command, error instanceof Error ? error.message : String(error));
@@ -376,14 +383,14 @@ export class HostedSession {
   }
 
   /** Start a turn and answer once preflight accepted it, as Pi's RPC mode does. */
-  private startPrompt(id: string | undefined, command: string, message: string, options: { images?: RpcCommandImages; streamingBehavior?: "steer" | "followUp" }): Promise<RpcResponse> {
+  private startPrompt(id: string | undefined, command: string, message: string, options: PromptOptions, messageId?: string): Promise<RpcResponse> {
     if (this.turnActive && !options.streamingBehavior) {
       return Promise.resolve(fail(id, command, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."));
     }
     if (this.turnActive && options.streamingBehavior && !this.session.isStreaming) {
       // The turn is still in Pi's preflight, where `session.prompt` would see `isStreaming` false and start a second run.
       // Queue the message for the starting turn instead, as a steer/follow_up command would.
-      return this.queueForStartingTurn(id, command, message, options);
+      return this.queueForStartingTurn(id, command, message, options, messageId);
     }
     this.promptsInFlight++;
     return new Promise<RpcResponse>((resolve) => {
@@ -398,26 +405,27 @@ export class HostedSession {
         this.onActivity("work");
         this.runStrandedQueue();
       };
-      this.session
-        .prompt(message, {
-          images: options.images,
-          streamingBehavior: options.streamingBehavior,
-          source: "rpc",
-          // Pi 0.82 passes a boolean (false: rejected); Pi 1.x passes the disposition string and only calls this on success.
-          preflightResult: (outcome: unknown) => {
-            if (this.disposed) throw new Error("Session runtime is closed; explicitly reopen the session");
-            if (outcome === false) return;
-            accepted = true;
-            resolve(ok(id, command, dispositionData(outcome)));
-            // Pi 1.x deferred this prompt (it arrived while Pi was emitting agent_settled) and prompt() already returned.
-            // Nothing awaits the deferred run, so a started turn is released when it ends; any other outcome is already over.
-            if (returned) {
-              if (outcome === "started") this.releaseOnAgentEnd.add(release);
-              else release();
-            }
-          },
-        })
-        .then(
+      const sdkOptions = {
+        images: options.images,
+        streamingBehavior: options.streamingBehavior,
+        source: "rpc" as const,
+        // Pi 0.82 passes a boolean (false: rejected); Pi 1.x passes the disposition string and only calls this on success.
+        preflightResult: (outcome: unknown) => {
+          if (this.disposed) throw new Error("Session runtime is closed; explicitly reopen the session");
+          if (outcome === false) return;
+          accepted = true;
+          resolve(ok(id, command, dispositionData(outcome)));
+          // Pi 1.x deferred this prompt (it arrived while Pi was emitting agent_settled) and prompt() already returned.
+          // Nothing awaits the deferred run, so a started turn is released when it ends; any other outcome is already over.
+          if (returned) {
+            if (outcome === "started") this.releaseOnAgentEnd.add(release);
+            else release();
+          }
+        },
+      };
+      const send = () => this.session.prompt(message, sdkOptions);
+      const result = this.inputReceipts ? this.inputReceipts.call(messageId, sdkOptions, send) : send();
+      result.then(
           () => {
             returned = true;
             // Returned before preflight reported: Pi 1.x deferred the prompt. Keep the turn marked until it has run.
@@ -465,6 +473,7 @@ export class HostedSession {
     const run = async () => {
       // The first queued message starts the turn through session.prompt (not agent.continue), so it runs in Pi's
       // run lifecycle: isStreaming while it runs, post-run retry/compaction, and agent_settled after it.
+      // clearQueue returns text only, so the reprompt cannot carry the original receipt identity.
       const { steering, followUp } = session.clearQueue();
       const [first, ...rest] = [...steering, ...followUp];
       if (first === undefined) return;
@@ -474,7 +483,7 @@ export class HostedSession {
           preflightResult: (outcome: unknown) => {
             if (this.disposed) throw new Error("Session runtime is closed; explicitly reopen the session");
             if (outcome === false) return;
-            for (const text of rest) steerOrFollowUp(session, "followUp", text, undefined).catch((error: unknown) => refuse(error, [text]));
+            for (const text of rest) this.queueInput("followUp", text, undefined).catch((error: unknown) => refuse(error, [text]));
           },
         });
       } catch (error) {
@@ -589,7 +598,7 @@ export class HostedSession {
     const messageId = command.messageId === undefined ? randomUUID() : command.messageId;
     const streamingBehavior = type === "prompt" ? command.streamingBehavior : undefined;
     const reject = (error: string) => fail(id, type, error);
-    if (typeof messageId !== "string" || !/^[\x21-\x7e]{1,200}$/.test(messageId) ||
+    if (!isHostedMessageId(messageId) ||
         (retryOnly !== undefined && typeof retryOnly !== "boolean") || (retryOnly && command.messageId === undefined) ||
         (expectedRunId !== undefined && (typeof expectedRunId !== "string" || !expectedRunId))) {
       return reject("Invalid hosted input identity");
@@ -624,7 +633,7 @@ export class HostedSession {
       const { id: _original, ...result } = response;
       return { ...result, ...(id !== undefined ? { id } : {}) };
     }
-    const reply = this.execute(command).then(response => {
+    const reply = this.execute(command, messageId).then(response => {
       try { store.complete(sessionId, messageId, response); }
       catch { return uncertain(); }
       return response;
@@ -633,8 +642,8 @@ export class HostedSession {
     return reply;
   }
 
-  private execute(command: RpcCommand | CancelRunCommand): Promise<RpcResponse> {
-    return this.withCommandWork(command, () => this.dispatch(command));
+  private execute(command: RpcCommand | CancelRunCommand, messageId?: string): Promise<RpcResponse> {
+    return this.withCommandWork(command, () => this.dispatch(command, messageId));
   }
 
   private async withCommandWork<T>(command: RpcCommand | CancelRunCommand, run: () => Promise<T>): Promise<T> {
@@ -659,7 +668,7 @@ export class HostedSession {
     }
   }
 
-  private async dispatch(command: RpcCommand | CancelRunCommand): Promise<RpcResponse> {
+  private async dispatch(command: RpcCommand | CancelRunCommand, messageId?: string): Promise<RpcResponse> {
     const id = command.id;
     const session = this.session;
     try {
@@ -668,16 +677,16 @@ export class HostedSession {
       }
       switch (command.type) {
         case "prompt":
-          return await this.startPrompt(id, "prompt", command.message, { images: command.images, streamingBehavior: command.streamingBehavior });
+          return await this.startPrompt(id, "prompt", command.message, { images: command.images, streamingBehavior: command.streamingBehavior }, messageId);
         case "steer":
           // Starting or running turn: queue, delivered after the current tool calls and before the next LLM call.
           if (this.turnActive) {
-            return ok(id, "steer", dispositionData(await steerOrFollowUp(session, "steer", command.message, command.images)));
+            return ok(id, "steer", dispositionData(await this.queueInput("steer", command.message, command.images, messageId)));
           }
           // Idle (no turn running or starting): Pi would only queue it for a turn that never starts. Start that turn now.
-          return await this.startPrompt(id, "steer", command.message, { images: command.images });
+          return await this.startPrompt(id, "steer", command.message, { images: command.images }, messageId);
         case "follow_up":
-          return ok(id, "follow_up", dispositionData(await steerOrFollowUp(session, "followUp", command.message, command.images)));
+          return ok(id, "follow_up", dispositionData(await this.queueInput("followUp", command.message, command.images, messageId)));
         case "cancel_run": {
           const refusal = this.cancellationRefusal(command);
           if (refusal !== undefined) return fail(id, command.type, refusal);

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { DaemonClient, HOSTED_INPUT_CAPABILITY, startDaemon } from "../src/index.ts";
+import { HostedInputStore } from "../src/hosted-input-store.ts";
 import { encodeLine } from "../src/protocol.ts";
 import { RemoteClientSession } from "../src/remote-client/session.ts";
 import { deliverMessage } from "../src/remote/steer.ts";
@@ -90,6 +91,10 @@ test("a lost reply and concurrent retries with distinct RPC IDs claim and admit 
     (entry: { role: string }) => entry.role === "toolResult"));
   assert.deepEqual(lines(env, ".tools"), ["once"]);
   assert.equal(llmCalls(env).filter(call => call.messages.at(-1)?.text === original.message).length, 1);
+  const receiptRequest = { type: "get_hosted_input_receipt", sessionId, messageId: original.messageId };
+  const beforeRestart = await a.request(receiptRequest);
+  assert.equal(beforeRestart.success, true, beforeRestart.error);
+  for (const stage of ["received", "handedToPi", "history", "modelRequest"]) assert.equal(beforeRestart.data[stage].status, "confirmed");
 
   const exited = once(child.child, "exit");
   child.child.kill("SIGKILL");
@@ -99,6 +104,7 @@ test("a lost reply and concurrent retries with distinct RPC IDs claim and admit 
   const after = await connect(t, restarted.socketPath);
   const replay = await rpc(after, "after-restart", { ...original, retryOnly: true });
   assert.deepEqual(replay, { ...replies[0], id: "after-restart" });
+  assert.deepEqual((await after.request(receiptRequest)).data, beforeRestart.data);
   assert.deepEqual(inputs(env), [original.message]);
   assert.deepEqual(lines(env, ".tools"), ["once"]);
   assert.equal(readClaims(env, sessionId).length, 1);
@@ -112,28 +118,43 @@ test("a killed in-flight input stays unknown and cannot start a new turn", { tim
   const client = await connect(t, first.socketPath);
   const sessionId = await create(client, env);
   const submission = { type: "steer", sessionId, message: "held message", messageId: "in-flight" };
+  const receiptRequest = { type: "get_hosted_input_receipt", sessionId, messageId: submission.messageId };
   client.sendRaw(encodeLine({ ...submission, id: "lost" }));
   await waitFor("input handler crossed SDK boundary", gate(env, "before-pi-admits").started);
-  assert.equal(readClaims(env, sessionId)[0]!.response, null);
+  // The gate can become visible before the daemon commits its handoff receipt.
+  // Query through the daemon before the separate SQLite connection reads the claim.
+  const held = await client.request(receiptRequest);
+  assert.equal(held.success, true, held.error);
+  assert.equal(held.data.received.status, "confirmed");
+  assert.equal(held.data.handedToPi.status, "confirmed");
+  assert.deepEqual(held.data.history, { status: "unknown" });
+  assert.deepEqual(held.data.modelRequest, { status: "unknown" });
+  const claims = readClaims(env, sessionId);
+  assert.deepEqual(claims.map(({ id, response }) => ({ id, response })), [{ id: submission.messageId, response: null }]);
   const exited = once(first.child, "exit");
   first.child.kill("SIGKILL");
   await exited;
   const second = await spawnDaemon(env);
   t.after(() => second.child.kill("SIGKILL"));
   const reopened = await connect(t, second.socketPath);
+  const receipt = await reopened.request(receiptRequest);
+  assert.equal(receipt.success, true, receipt.error);
+  assert.deepEqual(receipt.data, held.data);
   const replay = await reopened.request(submission);
   assert.equal(replay.success, false);
   assert.match(replay.error, /Pi outcome is unknown/);
   assert.deepEqual(inputs(env), [submission.message]);
   assert.deepEqual(llmCalls(env), []);
-  assert.equal(readClaims(env, sessionId).length, 1);
+  assert.deepEqual(readClaims(env, sessionId), claims);
 });
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, vars: Record<string, string> = {}, { periodicMaintenance = true } = {}) {
   const env = makeEnv();
   const originalEnv = { ...process.env };
-  Object.assign(process.env, env.vars, { PI_FAKE_INPUT_LEDGER: "1" });
+  Object.assign(process.env, env.vars, { PI_FAKE_INPUT_LEDGER: "1" }, vars);
   const daemon = await startDaemon({ serverDir: env.serverDir });
+  // The work-count cases measure RPCs, while the daemon timer sweeps all sessions.
+  if (!periodicMaintenance) t.mock.method(daemon, "sweepIdle", async () => {});
   t.after(async () => {
     try { await daemon.stop(); }
     finally {
@@ -144,6 +165,141 @@ async function fixture(t: TestContext) {
   const client = await connect(t, daemon.socketPath);
   return { env, daemon, client, sessionId: await create(client, env) };
 }
+
+test("receipts identify identical queued inputs in persisted history and distinct SDK provider requests", { timeout: 30_000 }, async t => {
+  const { env, daemon, client, sessionId } = await fixture(t, { PI_FAKE_RECEIPT_INTERCEPT: "1" });
+  const wire = await DaemonClient.connect(daemon.socketPath);
+  t.after(() => wire.close());
+  const receipt = (messageId: string) => wire.getHostedInputReceipt(sessionId, messageId);
+  const tool = gate(env, "receipt-tool");
+  await wire.call({ type: "steer", sessionId, message: "tool receipt-tool", messageId: "starter" });
+  await waitFor("tool started and remains held", tool.started);
+  assert.equal((await receipt("starter")).modelRequest.status, "confirmed");
+  assert.equal(tool.finished(), false);
+
+  const queued = { type: "follow_up", sessionId, message: "identical input" };
+  for (const messageId of ["first", "second"]) {
+    assert.equal((await wire.call({ ...queued, messageId })).data.disposition, "queued");
+  }
+  const refused = await wire.request({ type: "steer", message: "/slow rejected-tool", messageId: "refused", sessionId });
+  assert.equal(refused.success, false);
+  assert.match(refused.error!, /Extension command .* cannot be queued/);
+  const rejectedBeforePi = await wire.request({ type: "prompt", message: "no queuing behavior", messageId: "not-handed", sessionId });
+  assert.match(rejectedBeforePi.error!, /Agent is already processing/);
+  const intercepted = await wire.call({ type: "steer", message: "receipt extension echo", messageId: "intercepted", sessionId });
+  assert.equal(intercepted.data.disposition, "handled");
+  for (const messageId of ["first", "second", "refused", "not-handed", "intercepted"]) {
+    const evidence = await receipt(messageId);
+    assert.equal(evidence.received.status, "confirmed");
+    assert.equal(evidence.handedToPi.status, messageId === "not-handed" ? "unknown" : "confirmed");
+    assert.deepEqual(evidence.history, { status: "unknown" });
+    assert.deepEqual(evidence.modelRequest, { status: "unknown" });
+  }
+  assert.equal(llmCalls(env).length, 1);
+  assert.equal(gate(env, "rejected-tool").started(), false);
+  tool.release();
+  await waitFor("queued messages and extension input settled", () => daemon.registry.get(sessionId)?.session.isIdle);
+
+  const requests = lines(env, ".requests").map(line => JSON.parse(line));
+  const userContent = [{ type: "text", text: queued.message }];
+  const matching = requests.filter(messages => messages.some((message: any) => message.role === "user" && message.content?.[0]?.text === queued.message));
+  assert.equal(matching.length, 3, "two follow-up requests and the extension's request");
+  assert.deepEqual(matching.slice(0, 2).map(messages => messages.filter((message: any) => message.role === "user" && message.content?.[0]?.text === queued.message).length), [1, 2]);
+  assert.deepEqual(matching[2].at(-1).content, [{ type: "text", text: "receipt extension echo" }]);
+  assert.deepEqual(requests[1].slice(0, requests[0].length), requests[0]);
+  assert.deepEqual(lines(env, ".tools"), ["receipt-tool"]);
+
+  const history = readFileSync(daemon.registry.get(sessionId)!.session.sessionFile!, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const historyIds = history.filter(entry => entry.message?.role === "user" && entry.message.content?.[0]?.text === queued.message).map(entry => entry.id);
+  assert.equal(historyIds.length, 2);
+  const [first, second] = await Promise.all([receipt("first"), receipt("second")]);
+  for (const [index, evidence] of [first, second].entries()) {
+    assert.deepEqual(evidence.history, { status: "confirmed", entryId: historyIds[index] });
+    assert.equal(evidence.modelRequest.status, "confirmed");
+    if (evidence.modelRequest.status === "confirmed") {
+      const requestMessage = matching[index][evidence.modelRequest.messageIndex];
+      assert.equal(requestMessage, matching[index].at(-1));
+      assert.deepEqual(requestMessage.content, userContent);
+      assert.deepEqual(requestMessage, history.find(entry => entry.id === historyIds[index]).message);
+    }
+  }
+  assert.notDeepEqual(first.modelRequest, second.modelRequest);
+  if (first.modelRequest.status === "confirmed" && second.modelRequest.status === "confirmed") {
+    assert.notEqual(first.modelRequest.requestId, second.modelRequest.requestId);
+  }
+  for (const id of ["refused", "not-handed", "intercepted"]) {
+    const evidence = await receipt(id);
+    assert.deepEqual(evidence.history, { status: "unknown" });
+    assert.deepEqual(evidence.modelRequest, { status: "unknown" });
+  }
+  assert.equal(history.filter(entry => entry.message?.content?.[0]?.text === "receipt extension echo").length, 1);
+  await wire.call({ ...queued, messageId: "first", retryOnly: true });
+  assert.deepEqual(await receipt("first"), first);
+  assert.deepEqual(await receipt("second"), second);
+  assert.equal(lines(env, ".requests").length, requests.length);
+
+  const other = await create(client, env);
+  await assert.rejects(wire.getHostedInputReceipt(other, "first"), /No hosted input/);
+  daemon.registry.ownership.fence(sessionId, "handoff-fence");
+  const denied = await wire.request({ type: "get_hosted_input_receipt", sessionId, messageId: "first" });
+  assert.match(denied.error!, /fenced for a move/);
+  assert.equal(denied.data, undefined);
+  t.diagnostic(`matched ${historyIds.length} disk entries to ${matching.length} raw requests, with separate first-inclusion receipts`);
+});
+
+test("a provider request after an uncorrelated context projection leaves model evidence unknown", { timeout: 30_000 }, async t => {
+  const { env, daemon, sessionId } = await fixture(t, { PI_FAKE_RECEIPT_CONTEXT: "1" });
+  const wire = await DaemonClient.connect(daemon.socketPath);
+  t.after(() => wire.close());
+  await wire.call({ type: "prompt", sessionId, message: "removed from request", messageId: "filtered" });
+  await waitFor("provider response after projection", () => daemon.registry.get(sessionId)?.session.isIdle);
+  assert.equal(llmCalls(env).length, 1);
+  assert.equal(llmCalls(env)[0]!.messages.some(message => message.role === "user"), false);
+  const evidence = await wire.getHostedInputReceipt(sessionId, "filtered");
+  assert.equal(evidence.history.status, "confirmed");
+  const file = daemon.registry.get(sessionId)!.session.sessionFile!;
+  assert.ok(readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).some(entry =>
+    evidence.history.status === "confirmed" && entry.id === evidence.history.entryId && entry.message?.content?.[0]?.text === "removed from request"));
+  assert.deepEqual(evidence.modelRequest, { status: "unknown" });
+  await wire.call({ type: "close_session", sessionId });
+  assert.deepEqual(await wire.getHostedInputReceipt(sessionId, "filtered"), evidence);
+  assert.equal(daemon.registry.get(sessionId), undefined);
+});
+
+test("recording and reading evidence touches only the target with one or sixteen unrelated subscribed sessions", { timeout: 30_000 }, async t => {
+  const { client, daemon, env, sessionId } = await fixture(t, {}, { periodicMaintenance: false });
+  const get = daemon.registry.get.bind(daemon.registry);
+  const unrelated: string[] = [];
+  for (const size of [1, 16]) {
+    while (unrelated.length < size) unrelated.push(await create(client, env));
+    const visits = t.mock.method(daemon.registry.ownership, "blockedReason");
+    const reads = t.mock.method(HostedInputStore.prototype, "receipt");
+    const writes = t.mock.method(HostedInputStore.prototype, "recordEvidence");
+    const lookups = t.mock.method(HostedInputStore.prototype, "lookup");
+    const claims = t.mock.method(HostedInputStore.prototype, "claim");
+    const replies = t.mock.method(HostedInputStore.prototype, "complete");
+    const start = client.events.length;
+    const messageId = `target-${size}`;
+    try {
+      const submission = await client.request({ type: "prompt", sessionId, messageId, message: "inspect work counts" });
+      assert.equal(submission.success, true, submission.error);
+      await waitFor("target SDK turn settled", () => get(sessionId)?.session.isIdle);
+      const query = await client.request({ type: "get_hosted_input_receipt", sessionId, messageId });
+      assert.equal(query.success, true, query.error);
+      assert.equal(query.data.modelRequest.status, "confirmed");
+      assert.deepEqual(writes.mock.calls.map(call => call.arguments.slice(0, 3)),
+        ["handedToPi", "history", "modelRequest"].map(stage => [sessionId, messageId, stage]));
+      for (const method of [claims, lookups, replies, reads]) {
+        assert.deepEqual(method.mock.calls.map(call => call.arguments.slice(0, 2)), [[sessionId, messageId]]);
+      }
+      assert.deepEqual(visits.mock.calls.map(call => call.arguments[0]), [sessionId, sessionId, sessionId]);
+      assert.deepEqual([...new Set(client.events.slice(start).map(event => event.sessionId))], [sessionId]);
+      t.diagnostic(`${size} unrelated sessions: 1 lookup, 1 claim, 1 reply write, 3 evidence writes, 1 receipt read, 3 ownership checks, 0 unrelated events`);
+    } finally {
+      for (const method of [visits, reads, writes, lookups, claims, replies]) method.mock.restore();
+    }
+  }
+});
 
 test("active steering and follow-up keep their order and attachments, with immutable IDs", { timeout: 30_000 }, async t => {
   const { env, daemon, client, sessionId } = await fixture(t);
@@ -359,7 +515,7 @@ test("the native remote adapter accepts a caller-supplied ID for an explicit ret
 });
 
 test("a repeat visits only its addressed session with one or sixteen unrelated sessions", { timeout: 30_000 }, async t => {
-  const { client, daemon, env, sessionId } = await fixture(t);
+  const { client, daemon, env, sessionId } = await fixture(t, {}, { periodicMaintenance: false });
   const request = { type: "prompt", sessionId, message: "swallow repeated", messageId: "repeat" };
   assert.equal((await client.request(request)).data.disposition, "handled");
   await waitFor("original command settled", () => !daemon.registry.get(sessionId)?.turnActive);
