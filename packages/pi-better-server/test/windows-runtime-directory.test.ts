@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs, { closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, read, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -11,30 +11,11 @@ import { runtimeRoot, verifyWindowsRuntimeState } from "../src/runtime/root.ts";
 import { prepareLocalRuntimeRoot } from "../src/startup/stage-local.ts";
 import { checkWindowsContents, ensureWindowsCodeDirectory, ensureWindowsDirectory, openWindowsPrivateFile } from "../src/runtime/windows-directory.ts";
 import { collectDoctorReport } from "../src/runtime/doctor.ts";
+import { acl } from "./support/windows-fixture-acl.ts";
 
 test("private managed state under corporate ancestor ACEs", { skip: process.platform !== "win32" }, async () => {
   const ancestor = mkdtempSync(join(userInfo().homedir, "pi-acl-"));
-  function acl(path: string, rights?: string, inherit = false) {
-    const script = `
-      $ErrorActionPreference = 'Stop'
-      $item = if ([IO.Directory]::Exists($env:ACL_FIXTURE)) { [IO.DirectoryInfo]::new($env:ACL_FIXTURE) } else { [IO.FileInfo]::new($env:ACL_FIXTURE) }
-      $acl = $item.GetAccessControl()
-      if ($env:ACL_RIGHTS) {
-        $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-5555')
-        $acl.PurgeAccessRules($sid)
-        if ($env:ACL_RIGHTS -ne 'remove') {
-          $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid,$env:ACL_RIGHTS,$env:ACL_INHERIT,'None','Allow')
-          $acl.AddAccessRule($rule)
-        }
-        $item.SetAccessControl($acl)
-      }
-      $acl.Sddl
-    `;
-    return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-      encoding: "utf8", env: { ...process.env, ACL_FIXTURE: path, ACL_RIGHTS: rights ?? "",
-        ACL_INHERIT: inherit ? "ObjectInherit,ContainerInherit" : "None" },
-    });
-  }
+
   try {
     acl(ancestor, "Write,ReadAndExecute");
     const before = acl(ancestor);

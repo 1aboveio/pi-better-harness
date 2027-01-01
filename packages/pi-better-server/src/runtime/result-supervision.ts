@@ -3,6 +3,7 @@ import { existsSync, watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import { acquireMutationStore } from "./mutation-store.ts";
+import { confirmSharedCancellation } from "./cancellation.ts";
 import { ENTITY_BUDGET } from "./work-budget.ts";
 import { DeliveryDriftAdvice } from "./delivery-drift-advice.ts";
 import { consumeDeliveryWatchTerminal } from "./delivery-drift-intake.ts";
@@ -65,6 +66,7 @@ export function recoverSharedSupervisedResult(shared: SharedBackground, store: S
   const result = store.publishSupervisedResult({ operationId: operation.operationId, epoch,
     recovery: { ...expected, hostId: `server:${epoch}`, epoch, expectedEpoch: expected.epoch },
     publication: supervisorTerminalPublication(operation, inspection) });
+  confirmSharedCancellation(store, expected.directory, result.operation, inspection);
   const deliveryWatch = (expected.capability?.captured as { deliveryWatch?: DeliveryWatchCapture } | undefined)?.deliveryWatch;
   if (result.recorded && deliveryWatch) return { delivery: { operation, deliveryWatch, inspection } };
 }
@@ -316,8 +318,9 @@ export class RuntimeResultSupervision {
             ? { ...grant, hostId: this.hostId, epoch: this.epoch, expectedEpoch: grant.epoch } : undefined;
           this.intakeDeliveryWatch(operation, grant.capability.captured.deliveryWatch, inspection);
           this.shared?.onStage?.('before-result-commit');
-          this.store.publishSupervisedResult({ operationId: operation.operationId,
+          const result = this.store.publishSupervisedResult({ operationId: operation.operationId,
             epoch: this.epoch, recovery, publication: supervisorTerminalPublication(operation, inspection) });
+          if (this.shared) confirmSharedCancellation(this.store, grant.directory, result.operation, inspection);
           this.metrics.publications++; this.forget(id);
         } else {
           entry.failure = undefined;

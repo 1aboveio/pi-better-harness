@@ -19,7 +19,7 @@ import { installSharedSubagentJournal, SharedSubagentLaunchJournal } from "./sha
 import { SHARED_OBSERVATION_SCOPE, sharedObservationLease } from "./shared-observation.ts";
 import { SupervisorReviews } from "./supervisor-reviews.ts";
 import { serverAssignmentCleanup, serverAssignmentCleanupRevision, resultSupervisionChanges, resultSupervision, resultSupervisions, activeResultSupervisionPage, resultScopeManaged, handoffResultScope, handoffResultSupervision, handoffResultSupervisions, recoverResultSupervision, publishSupervisedResult } from "./result-supervision.ts";
-import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner } from "./task-cancellation.ts";
+import { acceptTaskCancellation, getTaskCancellation, recordTaskStopRequested, admitTaskCancellation, authorizedTaskCancellation, finishTaskCancellation, cancellationRuntimeEpoch, acceptAuthorizedTaskCancellation, taskCancellationManaged, pendingTaskCancellations, finishTaskCancellationIntent, unknownTaskCancellation, sharedCancellationOwner, confirmSharedCancellation } from "./task-cancellation.ts";
 import type { TaskCancellationIntent, TaskCancellationRequest } from "./task-cancellation.ts";
 import { repairFailedResume, type RepairResumeInput } from "./recovery.ts";
 import { recordAssignmentOutcome, getAssignmentOutcome, inspectAssignmentOutcome, consumeAssignmentOutcome, registerAssignment, receiptAssignmentOutcome } from "./assignment-outcomes.ts";
@@ -167,6 +167,7 @@ export interface Store {
     recoverResultSupervision(input: Parameters<typeof recoverResultSupervision>[1]): void;
     publishSupervisedResult(input: Parameters<typeof publishSupervisedResult>[1]): ReturnType<typeof publishSupervisedResult>;
     unknownTaskCancellation(input: TaskCancellationRequest): TaskCancellationIntent;
+    confirmSharedCancellation(proof: Parameters<typeof confirmSharedCancellation>[1]): TaskCancellationIntent | undefined;
     taskCancellationManaged(operationId: string): boolean;
     pendingTaskCancellations(): ReturnType<typeof pendingTaskCancellations>;
     finishTaskCancellationIntent(input: Parameters<typeof finishTaskCancellationIntent>[1]): TaskCancellationIntent;
@@ -580,6 +581,7 @@ export function openStore(options: StoreOptions): Store {
         recoverResultSupervision(input) { alive(); recoverResultSupervision(ctx, input); },
         publishSupervisedResult(input) { alive(); return publishSupervisedResult(ctx, input); },
         unknownTaskCancellation(input) { alive(); return unknownTaskCancellation(ctx, input); },
+        confirmSharedCancellation(proof) { alive(); return confirmSharedCancellation(ctx, proof); },
         taskCancellationManaged(operationId) { alive(); return taskCancellationManaged(ctx, operationId); },
         pendingTaskCancellations() { alive(); return pendingTaskCancellations(ctx); },
         finishTaskCancellationIntent(input) { alive(); return finishTaskCancellationIntent(ctx, input); },

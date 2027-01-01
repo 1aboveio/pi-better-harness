@@ -119,6 +119,32 @@ describe("durable task cancellation intent", () => {
         } finally { db.close(); }
     });
 
+    it("repairs only the exact shared request after a matching cancellation commits", () => {
+        const harness = createHarness();
+        const { operation } = registerOperation(harness.store);
+        const runtimeEpoch = harness.store.cancellationRuntimeEpoch("shared-background-v1");
+        const { credential, hash } = cancellationCredential();
+        harness.store.admitTaskCancellation({ credentialHash: hash, request, directory: "/supervisor" });
+        harness.store.acceptAuthorizedTaskCancellation({ credential, runtimeEpoch,
+            sharedOwner: { instance: "writer", pid: process.pid, start: "original" } });
+        const unknown = harness.store.unknownTaskCancellation(request);
+        const proof = { operationId: operation.operationId, taskId: operation.taskId, launchToken: operation.launchToken,
+            eventId: "cancel-terminal", requestKey: request.idempotencyKey };
+        assert.equal(harness.store.confirmSharedCancellation(proof), undefined, "stop intent alone does not prove termination");
+        settleOperation(harness.store, operation.operationId, "cancelled", workerOwner, proof.eventId);
+        harness.reopen();
+        for (const changed of [{ requestKey: "different" }, { eventId: "different" }, { launchToken: "different" },
+            { taskId: "different" }, { operationId: "different" }]) {
+            assert.equal(harness.store.confirmSharedCancellation({ ...proof, ...changed }), undefined);
+            assert.deepEqual(harness.store.getTaskCancellation(request), unknown);
+        }
+        const before = harness.store.getOperation(operation.operationId);
+        const receipt = harness.store.confirmSharedCancellation(proof);
+        assert.deepEqual(receipt?.result, { status: "cancelled", terminal: true });
+        assert.deepEqual(harness.store.confirmSharedCancellation(proof), receipt);
+        assert.deepEqual(harness.store.getOperation(operation.operationId), before);
+    });
+
     it("does not expose or accept another owner's intent even with the same key", () => {
         const harness = createHarness();
         registerOperation(harness.store);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -14,6 +14,12 @@ import { describeSandboxSupport } from "../../pi-better-subagents/shared-sandbox
 import type { SupervisorEvidenceSource } from "../../pi-better-subagents/supervisor-evidence.ts";
 
 test("managed Supervisor worker freezes the role loadout and enforces each evidence read", { timeout: 90_000 }, async t => {
+    const previousOffline = process.env.PI_OFFLINE;
+    process.env.PI_OFFLINE = "1";
+    t.after(() => {
+        if (previousOffline === undefined) delete process.env.PI_OFFLINE;
+        else process.env.PI_OFFLINE = previousOffline;
+    });
     const root = realpathSync(mkdtempSync(join(tmpdir(), "supervisor-evidence-")));
     const agent = process.env.PI_CODING_AGENT_DIR!;
     const catalogDirectory = join(agent, "agents");
@@ -41,6 +47,15 @@ test("managed Supervisor worker freezes the role loadout and enforces each evide
     const api = await startContinuationModel(root);
     t.after(async () => { await api.close(); rmSync(root, { force: true, recursive: true }); });
     writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(api.baseUrl)));
+    const ordinaryDefault = join(agent, "extensions", "ordinary-default.mjs");
+    const defaultMarker = join(workspace, "ordinary-default-loaded");
+    mkdirSync(join(agent, "extensions"));
+    writeFileSync(ordinaryDefault, `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(defaultMarker)}, "loaded");
+export default () => {};\n`);
+    writeFileSync(join(agent, "settings.json"), JSON.stringify({
+        piBetterHarness: { subagents: { defaultExtensions: [ordinaryDefault] } },
+    }));
     const template = join(catalogDirectory, "roles", "supervisor.md");
     const role = (restriction?: string) => writeFileSync(template, ["---", "schema: pi-agent/v1", "kind: role", "id: role.supervisor",
         "name: Scoped fixture", "defaults:", "  model: test/model", ...(restriction ? [restriction] : []), "---", ""].join("\n"));
@@ -85,6 +100,8 @@ test("managed Supervisor worker freezes the role loadout and enforces each evide
         assert.equal(meta.taskRuntime, sandbox);
         assert.equal(meta.assignment, undefined);
         assert.equal(meta.callback, false);
+        assert.equal(existsSync(defaultMarker), false, "Supervisor must not load ordinary defaultExtensions");
+        assert.equal(meta.recipe.extensionArgs?.includes(ordinaryDefault) ?? false, false);
         const loadout = JSON.parse(readFileSync(join(root, `tool-loadout-${key}.json`), "utf8"));
         const model = JSON.parse(readFileSync(join(root, `request-${key}.json`), "utf8"));
         assert.equal(model.model, "model");

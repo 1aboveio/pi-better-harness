@@ -28,6 +28,7 @@ import assert from "node:assert/strict";
 import {
     BUILTIN_TOOLS,
     SELF_SPEC,
+    defaultExtensionSpecs,
     providerOf,
     toolList,
     resolveExtensions,
@@ -241,5 +242,52 @@ describe("toolList", () => {
         const cfg = { toolExtensions: { mcp_query: ["npm:pi-mcp-adapter", "npm:other"] } };
         const r = resolveExtensions({ tools: "mcp_query", config: cfg });
         assert.deepEqual(r.specs, ["npm:pi-mcp-adapter", "npm:other"]);
+    });
+});
+
+// @covers extensions.default-extensions
+// @level unit
+describe("default extensions", () => {
+    it("normalizes absent, null, single-string, and array settings", () => {
+        for (const empty of [undefined, null, [], "  ", ["", "\t"]]) {
+            assert.deepEqual(defaultExtensionSpecs(empty), []);
+        }
+        assert.deepEqual(defaultExtensionSpecs("  npm:extra  "), ["npm:extra"]);
+        assert.deepEqual(defaultExtensionSpecs([" npm:extra", "  ", "/home/user/extra.ts", "npm:extra "]),
+            ["npm:extra", "/home/user/extra.ts"]);
+    });
+
+    it("appends isolated defaults after tools and provider auth and dedupes their specs", () => {
+        const auth = "npm:pi-xai-oauth";
+        const cfg = { ...CFG, defaultExtensions: [WEB, " npm:extra ", auth, "npm:extra"] };
+        const r = resolveExtensions({ tools: DEFAULT_TOOLS, model: "xai/grok-4.5", config: cfg });
+        assert.equal(r.mode, "isolated");
+        assert.deepEqual(r.specs, [WEB, auth, "npm:extra"]);
+        assert.deepEqual(r.reasons, {
+            [WEB]: ["tool:web_search", "tool:web_fetch", "default"],
+            [auth]: ["provider:xai", "default"],
+            "npm:extra": ["default"],
+        });
+    });
+
+    it("skips defaults in clean and inherit modes while preserving existing behavior", () => {
+        const cfg = { ...CFG, defaultExtensions: "npm:extra" };
+        const clean = resolveExtensions({ tools: DEFAULT_TOOLS, clean: true, allowNested: true, config: cfg });
+        assert.equal(clean.mode, "clean");
+        assert.deepEqual(clean.specs, [SELF_SPEC]);
+        const inherit = resolveExtensions({ tools: DEFAULT_TOOLS, config: { ...cfg, inheritExtensions: true } });
+        assert.equal(inherit.mode, "inherit");
+        assert.deepEqual(inherit.specs, [WEB]);
+    });
+
+    it("rejects invalid defaults explicitly only for isolated resolution", () => {
+        for (const value of [true, 42, {}, ["npm:extra", null], [["npm:extra"]]]) {
+            const match = /defaultExtensions must be a string, an array of strings, or null/;
+            assert.throws(() => defaultExtensionSpecs(value), match);
+            const config = { defaultExtensions: value };
+            assert.throws(() => resolveExtensions({ config }), match);
+            assert.equal(resolveExtensions({ clean: true, config }).mode, "clean");
+            assert.equal(resolveExtensions({ config: { ...config, inheritExtensions: true } }).mode, "inherit");
+        }
     });
 });

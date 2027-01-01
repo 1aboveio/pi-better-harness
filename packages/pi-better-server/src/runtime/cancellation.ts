@@ -2,6 +2,8 @@ import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { createHash } from 'node:crypto';
 import { createRequire } from "node:module";
+import type { OperationRecord, Store, TaskCancellationIntent } from "../../../operation-coordinator/index.ts";
+import type { SupervisorInspection } from "../../../pi-better-background-tasks/src/supervisor/types.ts";
 import { acquireMutationStore } from "./mutation-store.ts";
 import { executionOwnerAbsent, type SharedBackground } from "./shared-background.ts";
 // @ts-expect-error Generated canonical supervisor; only stop is invoked here.
@@ -12,6 +14,23 @@ import { readStopRequest, writeStopRequest } from "./domain/background/superviso
 import { supervisorTerminalPublication } from "./domain/background/terminal-publication.mjs";
 
 export type CancellationStage = "accepted" | "before-stop-file" | "after-stop-file" | "after-process-action";
+
+/** Only an exact, already committed cancellation can supersede an uncertain receipt. */
+export function confirmSharedCancellation(store: Store, directory: string, operation: OperationRecord,
+    inspection: SupervisorInspection, requestKey?: string) {
+  if (operation.terminalOutcome !== "cancelled" || inspection.taskId !== operation.taskId
+      || inspection.token !== operation.launchToken || inspection.result?.token !== operation.launchToken
+      || inspection.result.status !== "cancelled" || !inspection.terminal) return;
+  try {
+    if (readStopRequest(directory, operation.taskId)?.token !== operation.launchToken) return;
+    const { eventId } = supervisorTerminalPublication(operation, inspection, []);
+    return store.confirmSharedCancellation({ operationId: operation.operationId, taskId: operation.taskId,
+      launchToken: operation.launchToken, eventId, requestKey });
+  } catch {
+    // A receipt fault must not undo the runner's terminal publication. An exact retry can repair it.
+    return undefined;
+  }
+}
 
 /** Startup reads only durable intents, without activating mutation ownership for query clients. */
 export function hasPendingCancellation(root: string): boolean {
@@ -58,9 +77,10 @@ export class RuntimeCancellation {
     let admission;
     try { admission = this.store.authorizedTaskCancellation(command.credential); }
     catch (error) { throw new Error(`not_accepted: ${String(error)}`); }
-    const previous = this.store.getTaskCancellation(admission.request);
+    let previous = this.store.getTaskCancellation(admission.request);
     if (this.shared) {
       if (admission.directory !== this.shared.supervisorDirectory) throw new Error("not_accepted: invalid shared Supervisor directory");
+      if (previous?.result && !previous.result.terminal) previous = this.reconcile(previous);
       if (previous && !previous.result) {
         const writer = this.store.sharedCancellationOwner(previous.operationId);
         if (executionOwnerAbsent(writer)) {
@@ -68,7 +88,8 @@ export class RuntimeCancellation {
           const inspection = createLocalSupervisor({ directory: admission.directory }).snapshot(previous.taskId);
           const operation = this.store.getOperation(previous.operationId);
           if (stop?.token === previous.expectedLaunchToken && inspection?.token === stop.token && inspection.terminal
-              && operation?.launchToken === stop.token) {
+              && (inspection.result ?? inspection.lost)?.token === stop.token
+              && operation?.launchToken === stop.token && operation.taskId === previous.taskId) {
             // Result supervision publishes the terminal revision with its own
             // fence. A replacement cancellation host only receipts this stop.
             return this.store.finishTaskCancellationIntent({ request: admission.request, status: inspection.status, terminal: true });
@@ -87,6 +108,16 @@ export class RuntimeCancellation {
     this.fault?.("accepted");
     onAccepted?.(`cancellation:${createHash('sha256').update(JSON.stringify([admission.request.owner, admission.request.idempotencyKey])).digest('hex')}`);
     return this.execute(admission, releaseControl);
+  }
+  private reconcile(intent: TaskCancellationIntent) {
+    if (!this.shared || intent.result?.terminal) return intent;
+    const operation = this.store.getOperation(intent.operationId);
+    if (operation?.terminalOutcome !== "cancelled" || operation.launchToken !== intent.expectedLaunchToken
+        || operation.taskId !== intent.taskId) return intent;
+    const directory = this.shared.supervisorDirectory;
+    const inspection = createLocalSupervisor({ directory }).snapshot(intent.taskId);
+    if (!inspection) return intent;
+    return confirmSharedCancellation(this.store, directory, operation, inspection, intent.idempotencyKey) ?? intent;
   }
   private execute(admission: any, releaseControl?: () => void): Promise<any> {
     const key = JSON.stringify([admission.request.owner, admission.request.idempotencyKey]);
@@ -125,10 +156,15 @@ export class RuntimeCancellation {
         if (!result) throw new Error("Exact launch record unavailable; no replacement execution is permitted");
         const inspection = result.inspection ?? result;
         const operation = this.store.getOperation(intent.operationId);
-        return this.store.finishTaskCancellationIntent({ request: admission.request, status: result.status, terminal: result.terminal,
+        if (result.terminal && (inspection.result ?? inspection.lost)?.token !== intent.expectedLaunchToken)
+          throw new Error("Exact terminal token mismatch; refusing recovery");
+        const receipt = this.store.finishTaskCancellationIntent({ request: admission.request, status: result.status, terminal: result.terminal,
           ...(result.terminal ? { publication: supervisorTerminalPublication(operation, inspection) } : {}) });
+        return this.reconcile(receipt);
       } catch {
-        return { ...this.store.unknownTaskCancellation(admission.request), state: "outcome_unknown" };
+        // The result owner may have published before this transaction rolled back.
+        const receipt = this.reconcile(this.store.unknownTaskCancellation(admission.request));
+        return receipt.result?.terminal ? receipt : { ...receipt, state: "outcome_unknown" };
       }
     };
     // Recovery reserves here; socket execution transfers its existing lease.

@@ -144,6 +144,8 @@ export interface LaunchRecipe {
     catalog?: CatalogLaunchSnapshot;
     /** Absent on recipes that predate explicit ordinary worker providers. */
     toolLoadingVersion?: 1;
+    /** User-authorized defaults at first launch. Older conversations had none. */
+    defaultExtensions?: string[];
     /** Resolved extension arguments; a changed implementation requires explicit replacement. */
     extensionArgs?: string[];
     /** Provider/tool runtime arguments, excluding permission-dependent trusted tools. */

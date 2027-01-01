@@ -41,12 +41,12 @@ function loadBindings() {
 let bindings: ReturnType<typeof loadBindings> | undefined;
 const api = () => bindings ??= loadBindings();
 
-function checkObject(handle: bigint, path: string, ancestor: boolean, directory: boolean, codeAncestor = false) {
+function checkObject(handle: bigint, path: string, ancestor: boolean, directory: boolean | undefined, codeAncestor = false) {
   const os = api(), info = Buffer.alloc(8);
   if (!os.info(handle, 9 /* FileAttributeTagInfo */, info, info.length)) unsafe(path, "unreadable file attributes");
   const flags = info.readUInt32LE();
   if (flags & 0x400) unsafe(path, "reparse point");
-  if (Boolean(flags & 0x10) !== directory) unsafe(path, "unexpected object type");
+  if (directory !== undefined && Boolean(flags & 0x10) !== directory) unsafe(path, "unexpected object type");
   const owner = Buffer.alloc(8), dacl = Buffer.alloc(8), descriptor = Buffer.alloc(8);
   if (os.handleSecurity(handle, 1, 5, owner, null, dacl, null, descriptor)) unsafe(path, "unreadable owner or DACL");
   try {
@@ -74,7 +74,11 @@ function checkObject(handle: bigint, path: string, ancestor: boolean, directory:
   } finally { os.free(descriptor.readBigUInt64LE()); }
 }
 
-function checkPath(path: string, directory: boolean, create: boolean, code = false, expandShortName = false) {
+function ambiguousComponent(name: string) {
+  return !name || /[:<>|"?*\x00-\x1f]|[. ]$/.test(name) || /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/i.test(name);
+}
+
+function checkPath(path: string, directory: boolean | undefined, create: boolean, code: boolean | "extension" = false, expandShortName = false) {
   const os = api(), root = win32.parse(path).root;
   if (!/^[A-Za-z]:\\$/.test(root) || path === root || win32.normalize(path) !== path || os.driveType(root) !== 3)
     unsafe(path, "expected a canonical path on a local fixed volume");
@@ -82,10 +86,13 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
   // profile installations. External caches must prove code ancestry to the volume.
   const profile = code ? userInfo().homedir.toLowerCase() : "";
   const inProfile = path.toLowerCase().startsWith(profile + "\\");
-  const codeAncestor = (component: string) => code && (!inProfile || component.length >= profile.length);
+  // An 8.3 profile name need not have the same length as its long name. Apply
+  // code ACLs from profile depth down, then prove the prefix on the open handle
+  // before accepting any system-managed ancestor above it.
+  const profileDepth = profile.split("\\").length - 1;
+  const codeAncestor = (depth: number) => Boolean(code) && (depth >= profileDepth || (code === true && !inProfile));
   const names = path.slice(root.length).split("\\");
-  if (names.some(name => !name || /[:<>|"?*\x00-\x1f]|[. ]$/.test(name) || /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/i.test(name)))
-    unsafe(path, "ambiguous Windows path");
+  if (names.some(ambiguousComponent)) unsafe(path, "ambiguous Windows path");
   const handle = os.openPipe(root, 0x20080, 7, null, 3, 0x02200000, null);
   if (!handle || BigInt.asIntN(64, handle) === -1n) unsafe(root, "cannot open volume root");
   const handles = [handle], descriptor = Buffer.alloc(8);
@@ -97,7 +104,7 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
     const size = os.finalPath(handle, final, capacity, 0);
     if (!size || size >= capacity || final.toString("utf16le", 0, size * 2).slice(4).toLowerCase() !== root.toLowerCase())
       unsafe(root, "redirected drive root");
-    checkObject(handle, root, true, true, codeAncestor(root));
+    checkObject(handle, root, true, true, codeAncestor(0));
     if (create && !os.descriptor(`D:P(A;OICI;FA;;;${userSid()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, 1, descriptor, null))
       unsafe(path, "cannot prepare private DACL");
     let current = root;
@@ -109,13 +116,13 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
       const out = Buffer.alloc(8);
       // A single component, relative to the already checked handle. OPEN_REPARSE_POINT
       // opens a link itself. FILE_OPEN_IF supplies the protected DACL at creation.
-      const access = code && !ancestor ? 0x20086 : 0x20080; // A cache must allow adding files and directories.
+      const access = code === true && !ancestor ? 0x20086 : 0x20080; // Only a cache needs write access.
       const status = os.openChild(out, access, attributes, Buffer.alloc(16), null, 0, 7, create ? 3 : 1,
-        0x00200000 | (ancestor || directory ? 1 : 0x40), null, 0);
+        0x00200000 | (ancestor || directory ? 1 : directory === false ? 0x40 : 0), null, 0);
       if (status < 0) unsafe(current, `cannot open verified component (NTSTATUS 0x${(status >>> 0).toString(16)})`, undefined, status >>> 0);
       const child = out.readBigUInt64LE();
       handles.push(child);
-      checkObject(child, current, ancestor, ancestor || directory, ancestor && codeAncestor(current));
+      checkObject(child, current, ancestor, ancestor || directory, ancestor ? codeAncestor(index + 1) : code === "extension");
     }
     // A shared ancestor could have been empty when opened. Once its verified
     // child exists and cannot be deleted by peers, NTFS prevents retagging it.
@@ -130,6 +137,18 @@ function checkPath(path: string, directory: boolean, create: boolean, code = fal
     if (!result || result >= capacity) unsafe(path, "cannot resolve verified handle");
     const canonical = final.toString("utf16le", 0, result * 2).slice(4);
     if (!expandShortName && canonical.toLowerCase() !== path.toLowerCase()) unsafe(path, "noncanonical path");
+    if (code === "extension") {
+      const parts = canonical.slice(root.length).split("\\");
+      if (!canonical.toLowerCase().startsWith(root.toLowerCase()) || parts.length !== names.length || parts.some(ambiguousComponent))
+        unsafe(path, "unexpected resolved path");
+      // Outside the OS profile even the volume root must pass the code policy.
+      // Reuse the handles we walked, never reopen a user-controlled path.
+      if (!canonical.toLowerCase().startsWith(profile + "\\")) {
+        for (let depth = 0; depth < Math.min(profileDepth, parts.length); depth++) {
+          checkObject(handles[depth]!, join(root, ...parts.slice(0, depth)), true, true, true);
+        }
+      }
+    }
     return canonical;
   } finally {
     for (const opened of handles.reverse()) os.close(opened);
@@ -141,6 +160,12 @@ export function ensureWindowsDirectory(path: string, create = true) { checkPath(
 export function verifiedWindowsTemp(path: string): string { return checkPath(path, true, false, false, true); }
 export function ensureWindowsCodeDirectory(path: string, create = true) { checkPath(path, true, create, true); }
 export function checkWindowsFile(path: string) { checkPath(path, false, false); }
+
+/** Extension code may be readable by other accounts. Never create it or grant writes. */
+export function assertWindowsExtensionSource(path: string) {
+  if (!/^[a-z]:[\\/]/i.test(path)) unsafe(path, "expected an absolute local drive path");
+  return checkPath(win32.normalize(path), undefined, false, "extension", true);
+}
 
 /** Check an existing child of an already-verified private directory. */
 export function checkWindowsPrivateChild(path: string, directory: boolean, missingOk = false) {

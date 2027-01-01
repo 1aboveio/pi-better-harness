@@ -381,7 +381,7 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
     }
   };
   let passed = false;
-  const waitForStartup = fault === "before-result-commit" || fault === "accepted";
+  const waitForStartup = fault === "before-result-commit" || fault === "accepted" || fault === "after-stop-file";
   try {
     for (const name of participants) {
       const log = openSync(join(directory, `${name}.log`), "w", 0o600);
@@ -434,6 +434,10 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
           assert.equal(startOperation, undefined);
         }
         if (fault === "before-result-commit") assert.equal(startOperation?.terminal_revision, 0);
+        if (fault === "after-stop-file") {
+          const beforeStop = database.prepare("SELECT result_json FROM task_cancellation_requests").get();
+          assert.equal(beforeStop?.result_json, null);
+        }
         if (waitForStartup) {
           signal("start-second");
           await until("replacement Pi startup", () => existsSync(pathFor("second", "ready")));
@@ -441,8 +445,9 @@ for (const fault of faults) test(fault ? `shared Background survives Pi exit at 
           assert.notEqual(hosts[0].instance, hosts[1].instance);
         }
         if (fault === "after-stop-file") {
-          const beforeStop = database.prepare("SELECT result_json FROM task_cancellation_requests").get();
-          assert.equal(beforeStop?.result_json, null);
+          const receipt = database.prepare("SELECT result_json FROM task_cancellation_requests WHERE operation_id=?");
+          await until("cancelled receipt before a replacement tool call", () =>
+            JSON.parse(String(receipt.get(startOperation!.operation_id!)?.result_json))?.status === "cancelled");
         }
         if (fault === "during-execution") signal("finish");
         if (fault === "during-execution" || fault === "before-result-commit") {

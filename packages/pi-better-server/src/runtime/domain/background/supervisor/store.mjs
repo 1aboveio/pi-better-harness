@@ -532,6 +532,11 @@ export function readStopRequest(directory, taskId) {
 /** Keep the earliest request time when a stop is repeated. */
 export function writeStopRequest(directory, request) {
     const existing = readStopRequest(directory, request.taskId);
+    // The cancellation host already published this intent before calling stop().
+    // Replacing it while the runner is reading it can fail on Windows.
+    if (existing?.token === request.token && existing.requestedAt <= request.requestedAt
+        && (existing.reason !== undefined || request.reason === undefined))
+        return existing;
     const effective = existing && existing.requestedAt <= request.requestedAt
         ? { ...request, requestedAt: existing.requestedAt, reason: existing.reason ?? request.reason }
         : request;
