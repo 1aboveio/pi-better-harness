@@ -451,12 +451,12 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
       const durable = await durableLaunchText(pi, "process", params, ctx, launch => { receipt = launch; });
       if (durable !== undefined) {
         refreshNavigator(ctx);
-        return text(durable, launchReceipt(receipt));
+        return toolResult(durable, launchReceipt(receipt));
       }
       const { spawnTask } = runtime ?? await import("./runtime.js");
       const launched = reportLaunch(() => spawnTask(pi, params, ctx.cwd, origin, getActiveSession));
       refreshNavigator(ctx);
-      return text(launched);
+      return toolResult(launched);
     },
   });
 
@@ -475,7 +475,7 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
       const { formatBatchLaunch, spawnTaskBatch } = await import("./batch.js");
       const launched = spawnTaskBatch(pi, params, ctx.cwd, origin, getActiveSession, {}, selected);
       refreshNavigator(ctx);
-      return text(formatBatchLaunch(launched), launched);
+      return toolResult({ text: formatBatchLaunch(launched), isError: launched.launched.length === 0 && launched.failed.length > 0 }, launched);
     },
   });
 
@@ -498,11 +498,11 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
       const durable = await durableLaunchText(pi, "watch", params, ctx, launch => { receipt = launch; });
       if (durable !== undefined) {
         refreshNavigator(ctx);
-        return text(durable, launchReceipt(receipt));
+        return toolResult(durable, launchReceipt(receipt));
       }
-      const launched = await launchWatch(pi, params, ctx.cwd, origin, getActiveSession, FIRST_WATCH_CHECK_WAIT_MS, signal, runtime);
+      const launched = await launchWatchOutcome(pi, params, ctx.cwd, origin, getActiveSession, FIRST_WATCH_CHECK_WAIT_MS, signal, runtime);
       refreshNavigator(ctx);
-      return text(launched);
+      return toolResult(launched);
     },
   });
 
@@ -744,8 +744,16 @@ export function registerTools(pi: ExtensionAPI, runtime?: ToolRuntime, refreshNa
   });
 }
 
+type LaunchTextResult = { text: string; isError?: boolean };
+
 export function text(textValue: string, details?: unknown) {
   return { content: [{ type: "text" as const, text: textValue }], details };
+}
+
+function toolResult(result: LaunchTextResult, details?: unknown) {
+  return result.isError
+    ? { ...text(result.text, details), isError: true as const }
+    : text(result.text, details);
 }
 
 function receiptedSpawn(pi: ExtensionAPI, params: SpawnTaskParams, ctx: ExtensionContext, origin: BackgroundTaskCallbackOrigin,
@@ -857,7 +865,7 @@ async function actionText(
     return logText(String(params.id), logOptions(params, callbackOrigin));
   }
   let receipt: DurableLaunch | undefined;
-  return text(await runAction(pi, params, ctx, callbackOrigin, getActiveSession, signal, runtime, refreshNavigator,
+  return toolResult(await runAction(pi, params, ctx, callbackOrigin, getActiveSession, signal, runtime, refreshNavigator,
     launch => { receipt = launch; }), launchReceipt(receipt));
 }
 
@@ -871,9 +879,12 @@ async function runAction(
   runtime: ToolRuntime,
   refreshNavigator: typeof refreshBackgroundTasksNavigator,
   onLaunch?: (launch: DurableLaunch) => void,
-): Promise<string> {
+): Promise<LaunchTextResult> {
   const { spawnTask } = runtime;
-  const withNavigatorRefresh = (ctx: ExtensionContext, result: string) => { refreshNavigator(ctx); return result; };
+  const withNavigatorRefresh = (ctx: ExtensionContext, result: string | LaunchTextResult): LaunchTextResult => {
+    refreshNavigator(ctx);
+    return typeof result === "string" ? { text: result } : result;
+  };
   switch (params.action) {
     case "spawn": {
       const durable = await durableLaunchText(pi, "process", params, ctx, onLaunch);
@@ -881,27 +892,27 @@ async function runAction(
       return withNavigatorRefresh(ctx, reportLaunch(() => spawnTask(pi, params, ctx.cwd, callbackOrigin, getActiveSession)));
     }
     case "watch": {
-      if (!params.success_when) return "Invalid parameters: watch requires success_when.";
+      if (!params.success_when) return { text: "Invalid parameters: watch requires success_when." };
       const durable = await durableLaunchText(pi, "watch", params, ctx, onLaunch);
       if (durable !== undefined) return withNavigatorRefresh(ctx, durable);
-      return withNavigatorRefresh(ctx, await launchWatch(pi, params as unknown as WatchTaskParams, ctx.cwd, callbackOrigin, getActiveSession, FIRST_WATCH_CHECK_WAIT_MS, signal, runtime));
+      return withNavigatorRefresh(ctx, await launchWatchOutcome(pi, params as unknown as WatchTaskParams, ctx.cwd, callbackOrigin, getActiveSession, FIRST_WATCH_CHECK_WAIT_MS, signal, runtime));
     }
     case "list":
-      return durableAwareList(pi, params, callbackOrigin, ctx);
+      return { text: await durableAwareList(pi, params, callbackOrigin, ctx) };
     case "status": {
-      if (!params.id) return "Invalid parameters: status requires id.";
+      if (!params.id) return { text: "Invalid parameters: status requires id." };
       const durable = await durableStatusText(pi, String(params.id), ctx, params);
-      if (durable !== undefined) return durable;
-      return taskStatus(pi, String(params.id), params, statusOptions(params, callbackOrigin));
+      if (durable !== undefined) return { text: durable };
+      return { text: taskStatus(pi, String(params.id), params, statusOptions(params, callbackOrigin)) };
     }
     case "log": {
-      if (!params.id) return "Invalid parameters: log requires id.";
+      if (!params.id) return { text: "Invalid parameters: log requires id." };
       const durable = await durableLogText(pi, String(params.id), params, ctx);
-      if (durable !== undefined) return durable;
-      return formatLog(String(params.id), logOptions(params, callbackOrigin));
+      if (durable !== undefined) return { text: durable };
+      return { text: formatLog(String(params.id), logOptions(params, callbackOrigin)) };
     }
     case "stop": {
-      if (!params.id) return "Invalid parameters: stop requires id.";
+      if (!params.id) return { text: "Invalid parameters: stop requires id." };
       const durable = await durableStopText(pi, String(params.id), ctx, typeof params.request_id === "string" ? params.request_id : undefined);
       if (durable !== undefined) return withNavigatorRefresh(ctx, durable);
       return withNavigatorRefresh(ctx, await formatStop(pi, String(params.id), ctx, getActiveSession, statusOptions(params, callbackOrigin), runtime));
@@ -920,7 +931,7 @@ async function runAction(
       return withNavigatorRefresh(ctx, durable === undefined ? legacy : `${legacy}\n${durable}`);
     }
     default:
-      return `Unknown action: ${String(params.action)}`;
+      return { text: `Unknown action: ${String(params.action)}` };
   }
 }
 
@@ -1010,16 +1021,16 @@ async function durableLaunchText(
   params: Record<string, unknown>,
   ctx: ExtensionContext,
   onLaunch?: (launch: DurableLaunch) => void,
-): Promise<string | undefined> {
+): Promise<LaunchTextResult | undefined> {
   if (directRegistry.getStore()) return undefined;
   const host = getObservedWaitHost(pi);
   if (!host || params.ssh || !host.available && !host.hasActivated) return undefined;
   try {
     const launched = await host.launchParent({ kind, params, ctx });
     onLaunch?.(launched);
-    return host.formatLaunch(launched);
+    return { text: host.formatLaunch(launched) };
   } catch (error) {
-    if (error instanceof ForegroundSandboxBlockedError) return error.message;
+    if (error instanceof ForegroundSandboxBlockedError) return { text: error.message, isError: true };
     throw error;
   }
 }
@@ -1085,16 +1096,41 @@ async function durableStopText(pi: ExtensionAPI, id: string, ctx: ExtensionConte
 /**
  * Report a launch, or why the foreground sandbox refused it.
  *
- * A blocked launch is an operator-facing answer, not a tool crash: the task was
- * never started, and nothing about it is retried unconfined.
+ * A blocked launch is returned with `isError: true` so the caller sees a loud
+ * failure: the task was never started, and nothing about it is retried unconfined.
  */
-function reportLaunch(launch: () => BackgroundTaskMeta): string {
+function reportLaunch(launch: () => BackgroundTaskMeta): LaunchTextResult {
   try {
-    return formatLaunch(launch());
+    return { text: formatLaunch(launch()) };
   } catch (error) {
-    if (error instanceof ForegroundSandboxBlockedError) return error.message;
+    if (error instanceof ForegroundSandboxBlockedError) return { text: error.message, isError: true };
     throw error;
   }
+}
+
+async function launchWatchOutcome(
+  pi: ExtensionAPI,
+  params: WatchTaskParams,
+  cwd: string,
+  callbackOrigin: BackgroundTaskCallbackOrigin | undefined,
+  getActiveSession: () => BackgroundTaskCallbackOrigin | undefined,
+  waitMs = FIRST_WATCH_CHECK_WAIT_MS,
+  signal?: AbortSignal,
+  runtime?: ToolRuntime,
+): Promise<LaunchTextResult> {
+  const { startWatchTask, awaitFirstWatchCheck } = runtime ?? await import("./runtime.js");
+  let meta: BackgroundTaskMeta;
+  try {
+    meta = startWatchTask(pi, params, cwd, callbackOrigin, getActiveSession);
+  } catch (error) {
+    if (error instanceof ForegroundSandboxBlockedError) return { text: error.message, isError: true };
+    throw error;
+  }
+  // Esc (the tool's abort signal) ends the wait at once; the watch itself keeps running.
+  const outcome = await awaitFirstWatchCheck(meta.id, waitMs, signal);
+  const latest = readMeta(meta.id) ?? meta;
+  if (outcome && !("pending" in outcome && isTerminalStatus(latest.status))) return { text: formatLaunch(latest, outcome) };
+  return { text: formatLaunch(latest) };
 }
 
 /**
@@ -1111,19 +1147,7 @@ export async function launchWatch(
   signal?: AbortSignal,
   runtime?: ToolRuntime,
 ): Promise<string> {
-  const { startWatchTask, awaitFirstWatchCheck } = runtime ?? await import("./runtime.js");
-  let meta: BackgroundTaskMeta;
-  try {
-    meta = startWatchTask(pi, params, cwd, callbackOrigin, getActiveSession);
-  } catch (error) {
-    if (error instanceof ForegroundSandboxBlockedError) return error.message;
-    throw error;
-  }
-  // Esc (the tool's abort signal) ends the wait at once; the watch itself keeps running.
-  const outcome = await awaitFirstWatchCheck(meta.id, waitMs, signal);
-  const latest = readMeta(meta.id) ?? meta;
-  if (outcome && !("pending" in outcome && isTerminalStatus(latest.status))) return formatLaunch(latest, outcome);
-  return formatLaunch(latest);
+  return (await launchWatchOutcome(pi, params, cwd, callbackOrigin, getActiveSession, waitMs, signal, runtime)).text;
 }
 
 /** Origins whose session identity could not be read (the host threw). */

@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -37,7 +37,7 @@ import { registerTools } from "./tools.js";
 
 type AnyTool = {
   name: string;
-  execute: (...args: unknown[]) => Promise<{ content: Array<{ type: string; text: string }>; details?: unknown }>;
+  execute: (...args: unknown[]) => Promise<{ content: Array<{ type: string; text: string }>; details?: unknown; isError?: boolean }>;
 };
 
 interface Harness {
@@ -1529,6 +1529,162 @@ describe("parent tool integration", () => {
       params: { command: "echo hi", shell: true, callback: false },
       ctx: createCtx(root),
     })).rejects.toThrow(/disables shell commands/);
+  });
+
+  it("returns isError: true and leaves no running operation when sandbox blocks durable or legacy launches", async () => {
+    const root = workspace("sandbox-blocked-tool-error");
+    const harness = createHarness();
+    const storePath = join(root, "operation-coordinator.sqlite");
+    const supervisorDirectory = join(root, "supervisor");
+    let beforeParentCalls = 0;
+    const host = createObservedWaitHost(harness.pi, {
+      storePath,
+      supervisorDirectory,
+      pollMs: 0,
+      beforeParentOperation: () => { beforeParentCalls += 1; },
+    });
+    host.start(createCtx(root));
+    cleanups.push(() => host.close());
+    registerTools(harness.pi);
+    sandboxPublisher(harness.events).announce({
+      state: "failed",
+      reason: "test sandbox backend failed",
+    });
+    const ctx = createCtx(root);
+    const spawnRes = await harness.tools.get("bg_task_spawn")!.execute("call-1", { command: "echo hi", callback: false }, undefined, undefined, ctx);
+    const watchRes = await harness.tools.get("bg_task_watch")!.execute("call-2", {
+      command: "echo hi",
+      callback: false,
+      success_when: { type: "exit_code", equals: 0 },
+    }, undefined, undefined, ctx);
+    const actionSpawnRes = await harness.tools.get("bg_task")!.execute("call-3", { action: "spawn", command: "echo hi", callback: false }, undefined, undefined, ctx);
+    const actionWatchRes = await harness.tools.get("bg_task")!.execute("call-4", {
+      action: "watch",
+      command: "echo hi",
+      callback: false,
+      success_when: { type: "exit_code", equals: 0 },
+    }, undefined, undefined, ctx);
+    const batchAllBlockedRes = await harness.tools.get("bg_task_spawn_batch")!.execute("call-5", {
+      jobs: [{ command: "echo hi", callback: false }],
+    }, undefined, undefined, ctx);
+
+    for (const res of [spawnRes, watchRes, actionSpawnRes, actionWatchRes, batchAllBlockedRes]) {
+      expect(res.isError).toBe(true);
+      expect(res.content[0]?.text).toContain("blocked rather than launched unconfined");
+    }
+    expect(beforeParentCalls).toBe(0);
+    const store = openStore({ path: storePath });
+    try {
+      expect(store.listOperations({ phase: "running" })).toEqual([]);
+      expect(store.listOperations({})).toEqual([]);
+    } finally {
+      store.close();
+    }
+    expect(existsSync(join(supervisorDirectory, "tasks"))).toBe(false);
+
+    // Also verify the legacy (no durable host) route returns isError: true.
+    host.close();
+    const legacyHarness = createHarness();
+    registerTools(legacyHarness.pi);
+    sandboxPublisher(legacyHarness.events).announce({
+      state: "failed",
+      reason: "test sandbox backend failed",
+    });
+    const legacySpawn = await legacyHarness.tools.get("bg_task_spawn")!.execute("l-1", { command: "echo hi", callback: false }, undefined, undefined, ctx);
+    const legacyWatch = await legacyHarness.tools.get("bg_task_watch")!.execute("l-2", {
+      command: "echo hi",
+      callback: false,
+      success_when: { type: "exit_code", equals: 0 },
+    }, undefined, undefined, ctx);
+    const legacyActionSpawn = await legacyHarness.tools.get("bg_task")!.execute("l-3", { action: "spawn", command: "echo hi", callback: false }, undefined, undefined, ctx);
+    const legacyActionWatch = await legacyHarness.tools.get("bg_task")!.execute("l-4", {
+      action: "watch",
+      command: "echo hi",
+      callback: false,
+      success_when: { type: "exit_code", equals: 0 },
+    }, undefined, undefined, ctx);
+    for (const res of [legacySpawn, legacyWatch, legacyActionSpawn, legacyActionWatch]) {
+      expect(res.isError).toBe(true);
+      expect(res.content[0]?.text).toContain("blocked rather than launched unconfined");
+    }
+  });
+
+  it("does not register a running operation or result-supervision grant when confineCommandSpec blocks a launch", async () => {
+    const root = workspace("confine-blocked-no-orphan");
+    const realRoot = realpathSync(root);
+    const harness = createHarness();
+    const storePath = join(root, "operation-coordinator.sqlite");
+    const supervisorDirectory = join(root, "supervisor");
+    const portsKey = Symbol.for("pi-better-server:result-supervision-ports-v1");
+    const ports = (globalThis as Record<symbol, Map<string, { status: () => Promise<unknown> }>>)[portsKey]
+      ?? new Map<string, { status: () => Promise<unknown> }>();
+    (globalThis as Record<symbol, unknown>)[portsKey] = ports;
+    let grantRequests = 0;
+    ports.set(realRoot, {
+      status: async () => {
+        grantRequests += 1;
+        return { hostId: "server:test", epoch: "test" };
+      },
+    });
+    cleanups.push(() => { ports.delete(realRoot); });
+    let beforeParentCalls = 0;
+    const host = createObservedWaitHost(harness.pi, {
+      storePath,
+      supervisorDirectory,
+      pollMs: 0,
+      serverOwnedResults: true,
+      beforeParentOperation: () => { beforeParentCalls += 1; },
+    });
+    host.start(createCtx(root));
+    cleanups.push(() => host.close());
+    registerTools(harness.pi);
+    // `state: "enabled"` passes `resolveForegroundSandboxPlan` and
+    // `assertBackgroundExecutionAllowed`; the invalid NUL denyWrite forces
+    // `confineCommandSpec` itself to fail and throw ForegroundSandboxBlockedError.
+    sandboxPublisher(harness.events).announce({
+      state: "enabled",
+      writableRoot: root,
+      denyWrite: ["\0invalid-deny-write"],
+      reason: "enabled for confinement failure test",
+    });
+
+    const ctx = createCtx(root);
+    const spawnRes = await harness.tools.get("bg_task_spawn")!.execute("c-1", { command: "echo hi", callback: false }, undefined, undefined, ctx);
+    expect(spawnRes.isError).toBe(true);
+    expect(spawnRes.content[0]?.text).toContain("Background tasks sandbox is failed; this local background task was blocked rather than launched unconfined.");
+
+    const watchRes = await harness.tools.get("bg_task_watch")!.execute("c-2", {
+      command: "echo hi",
+      callback: false,
+      success_when: { type: "exit_code", equals: 0 },
+    }, undefined, undefined, ctx);
+    expect(watchRes.isError).toBe(true);
+    expect(watchRes.content[0]?.text).toContain("blocked rather than launched unconfined");
+
+    // Also verify worker launches do not leave an orphan running row.
+    await expect(host.service.launchForWorker({
+      runId: "run-confine-blocked",
+      conversationId: "worker-session-1",
+      workspace: root,
+      authorityReference: "worker-auth-1",
+    }, {
+      kind: "process",
+      params: { command: "echo hi", callback: false },
+      policy: null,
+    })).rejects.toThrow(/blocked rather than launched unconfined/);
+
+    expect(beforeParentCalls).toBe(0);
+    // Only the initial preflight check in launchParent/launchForWorker ran; handoffResults never ran.
+    expect(grantRequests).toBe(0);
+    const store = openStore({ path: storePath });
+    try {
+      expect(store.listOperations({ phase: "running" })).toEqual([]);
+      expect(store.listOperations({})).toEqual([]);
+      expect(store.resultSupervisions(true)).toEqual([]);
+    } finally {
+      store.close();
+    }
+    expect(existsSync(join(supervisorDirectory, "tasks")) && readdirSync(join(supervisorDirectory, "tasks")).length > 0).toBe(false);
   });
 });
 
