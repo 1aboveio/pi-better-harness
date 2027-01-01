@@ -32,6 +32,6 @@ export interface ManagedLaunchPort {
     spawned(id: string, pid: number): void;
     spawnRefused?(id: string): void;
     published?(meta: RunMeta): void;
-    /** Private fixture/owner observation, never a serialized execution capability. */
+    /** Receives the armed exit completion after the synchronous spawned hook. */
     observeExit?(id: string, completion: Promise<void>): void;
 }

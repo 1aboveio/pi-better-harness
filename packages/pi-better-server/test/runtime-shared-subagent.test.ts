@@ -419,7 +419,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const contended = "terminal-under-contention";
   const contendedDigest = createHash("sha256").update(contended).digest("hex");
   writeFileSync(join(directory, `control-${contendedDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
-  if (!installedRoot) await until("saturation probe retry ticket expired", () => journal.admissionStatus().queuedOwners === 0 ? true : undefined);
+  await until("saturation probe retry ticket expired", () => journal.admissionStatus().queuedOwners === 0 ? true : undefined);
   const contendedReceipt = await owner.call(launch(contended));
   const contendedId = contendedReceipt.details?.runId;
   assert.ok(contendedId, JSON.stringify(contendedReceipt));

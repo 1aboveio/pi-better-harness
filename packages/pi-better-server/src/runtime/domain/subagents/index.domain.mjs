@@ -3384,8 +3384,12 @@ function installSubagents(pi, managed, generationFd) {
                 if (current?.status === "running")
                     enforceTiming(pi, current, Date.now());
             }, HEALTH_TICK_MS);
-            managed?.observeExit?.(id, exitCompletion);
-            managed?.spawned(id, spawned.pid);
+            try {
+                managed?.spawned(id, spawned.pid);
+            }
+            finally {
+                managed?.observeExit?.(id, exitCompletion);
+            }
             writeMeta(meta);
             managed?.published?.(meta);
             committed = true;

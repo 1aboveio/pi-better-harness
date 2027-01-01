@@ -4022,8 +4022,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 const current = readMeta(runId);
                 if (current?.status === "running") enforceTiming(pi, current, Date.now());
             }, HEALTH_TICK_MS);
-            managed?.observeExit?.(id, exitCompletion);
-            managed?.spawned(id, spawned.pid);
+            // The adapter acknowledges a registered child, even when durable
+            // spawn publication fails. The actual exit handler is already armed.
+            try { managed?.spawned(id, spawned.pid); }
+            finally { managed?.observeExit?.(id, exitCompletion); }
             writeMeta(meta);
             managed?.published?.(meta);
             committed = true;
