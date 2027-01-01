@@ -1,4 +1,6 @@
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
+import type { CancellationIdentity, CancellationReceipt } from "../protocol.ts";
+import type { CancellationUnconfirmedError } from "./session.ts";
 
 /**
  * Private compatibility boundary for native Pi TUIs, validated by host capabilities.
@@ -7,7 +9,7 @@ import { InteractiveMode } from "@earendil-works/pi-coding-agent";
  *
  * RemoteSession must supply native synchronous read state and native session
  * methods, plus bindExtensions with remote command/UI routing. Escape uses a
- * single run-scoped dequeue and abort. Never retry an unconfirmed cancellation.
+ * single run-scoped dequeue and abort. Reconnect only reads the receipt.
  * Its executeBash must execute remotely; its dispose must detach, not kill the
  * hosted session. Local extensions must honor Pi's session_shutdown contract.
  * Arbitrary extension-owned timers cannot be sandboxed by an in-process bridge.
@@ -18,7 +20,7 @@ export interface Pi12Bridge {
    * Idempotent cleanup restores local mounts; attach also ends the scope itself.
    */
   beginBrowse(): () => void;
-  attach(remoteSession: unknown): Promise<void>;
+  attach(remoteSession: unknown, cancellationScope?: string): Promise<void>;
   disconnect(): Promise<void>;
   readonly mode?: unknown;
 }
@@ -138,6 +140,9 @@ export function getPi12Bridge(sessionManager: object): Pi12Bridge | undefined {
 class Controller implements Pi12Bridge {
   private readonly host: Native;
   private remote: Native | undefined;
+  private cancellationScope: string | undefined;
+  private readonly pendingCancellations = new Map<string, Map<string, CancellationIdentity>>();
+  private readonly cancellationReads = new Set<CancellationIdentity>();
   private local: { manager: Native; cwd: string; agentDir: string } | undefined;
   private changing = false;
   private guarded = false;
@@ -283,6 +288,7 @@ class Controller implements Pi12Bridge {
         this.mode.updateEditorBorderColor();
         this.mode.updateTerminalTitle();
         this.mode.ui.requestRender();
+        void this.recoverCancellations();
         return;
       }
       if (event.type === "agent_start" && snapshotTools) {
@@ -307,7 +313,9 @@ class Controller implements Pi12Bridge {
     this.replace(this.mode, "restoreQueuedMessagesToEditor", async (options?: Native) => {
       if (this.changing || !this.remote) return 0;
       const remote = this.remote;
+      const scope = this.cancellationScope;
       const pending = new Set(this.mode.compactionQueuedMessages);
+      const draft = this.mode.editor.getText();
       try {
         const queue = await remote.clearQueue({ abort: options?.abort === true });
         if (this.remote !== remote || this.changing) return 0;
@@ -317,14 +325,18 @@ class Controller implements Pi12Bridge {
           all.push(message.text);
           return false;
         });
-        if (all.length) {
-          const current = options?.currentText ?? this.mode.editor.getText();
-          this.mode.editor.setText([all.join("\n\n"), current].filter((text: string) => text.trim()).join("\n\n"));
-        }
-        this.mode.updatePendingMessagesDisplay();
+        this.restoreQueueText(all, draft === this.mode.editor.getText() ? options?.currentText : undefined);
         return all.length;
       } catch (error) {
-        this.mode.showError(`Remote ${options?.abort ? "cancellation" : "dequeue"} not confirmed: ${String(error)}`);
+        if (scope && error instanceof Error && error.name === "CancellationUnconfirmedError" && "operation" in error) {
+          const { operation } = error as CancellationUnconfirmedError;
+          let entries = this.pendingCancellations.get(scope);
+          if (!entries) this.pendingCancellations.set(scope, entries = new Map());
+          entries.set(operation.operationId, operation);
+        }
+        if (this.remote === remote && !this.changing) {
+          this.mode.showError(`Remote ${options?.abort ? "cancellation" : "dequeue"} not confirmed: ${String(error)}`);
+        }
         return 0;
       }
     });
@@ -356,6 +368,38 @@ class Controller implements Pi12Bridge {
         this.mode.showStatus(`Session name set: ${this.remote!.sessionManager.getSessionName() ?? name}`);
       });
     });
+  }
+
+  private restoreQueueText(messages: string[], text = this.mode.editor.getText()): void {
+    if (messages.length) {
+      this.mode.editor.setText([messages.join("\n\n"), text].filter(value => value.trim()).join("\n\n"));
+    }
+    this.mode.updatePendingMessagesDisplay();
+  }
+
+  private async recoverCancellations(): Promise<void> {
+    const remote = this.remote;
+    const scope = this.cancellationScope;
+    const entries = scope && this.pendingCancellations.get(scope);
+    if (this.changing || !remote || !scope || !entries) return;
+    for (const operation of entries.values()) {
+      if (this.cancellationReads.has(operation)) continue;
+      this.cancellationReads.add(operation);
+      try {
+        const receipt: CancellationReceipt = await remote.readCancellation(operation);
+        if (remote !== this.remote || this.changing) return;
+        if (receipt.status === "pending_verification") {
+          this.mode.showError(`Cancellation result pending verification (operation ${operation.operationId})`);
+          continue;
+        }
+        entries.delete(operation.operationId);
+        if (receipt.status === "rejected") this.mode.showError(receipt.error);
+        else if (receipt.queue) this.restoreQueueText([...receipt.queue.steering, ...receipt.queue.followUp]);
+      } catch (error) {
+        if (remote === this.remote && !this.changing) this.mode.showError(`Could not read cancellation ${operation.operationId}: ${String(error)}`);
+      } finally { this.cancellationReads.delete(operation); }
+    }
+    if (!entries.size) this.pendingCancellations.delete(scope);
   }
 
   private wrapSubmit(): void {
@@ -424,7 +468,7 @@ class Controller implements Pi12Bridge {
     });
   }
 
-  async attach(remoteSession: unknown): Promise<void> {
+  async attach(remoteSession: unknown, cancellationScope?: string): Promise<void> {
     if (this.changing) throw failure("a session replacement is already in progress.");
     if (this.remote === remoteSession) return;
     if (this.remote || this.local) throw failure("disconnect the current remote session before attaching another.");
@@ -469,6 +513,7 @@ class Controller implements Pi12Bridge {
       // borrowing these settings does not borrow its agent or tool executor.
       remote.settingsManager = local.settingsManager;
       this.remote = remote;
+      this.cancellationScope = cancellationScope;
       this.host.apply({ session: this.remoteView(remote), services: this.host.services, diagnostics: [], modelFallbackMessage: undefined });
       this.state.managers.set(remote.sessionManager, this);
       await this.host.finishSessionReplacement();
@@ -487,6 +532,7 @@ class Controller implements Pi12Bridge {
     } finally {
       this.changing = false;
     }
+    void this.recoverCancellations();
   }
 
   private retire(local: Native): void {
@@ -523,6 +569,7 @@ class Controller implements Pi12Bridge {
     });
     this.host.apply(result);
     this.remote = undefined;
+    this.cancellationScope = undefined;
     // Native binding must run without the remote wrappers so local extension
     // shortcuts and command actions belong to the newly created runtime.
     this.unguard();
