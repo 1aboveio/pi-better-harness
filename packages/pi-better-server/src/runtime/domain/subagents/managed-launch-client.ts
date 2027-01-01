@@ -4,13 +4,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { currentSandboxPermissions } from "./permission-policy.ts";
+import { currentSandboxPermissions, watchSandboxPermissions } from "./permission-policy.ts";
 import { ownerBindingFromContext, getWorkerOperationService, resolveProductionSchemas, DEFAULT_WORKER_BRIDGE_TOOLS } from "./worker-waits.ts";
 import { processStartToken } from "./registry.ts";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.ts";
 import { classifyRuntimeConnectionError, openSharedCatalog, waitForCatalogSetup } from "./shared-catalog.ts";
-import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.ts";
 import { canonicalJson } from "./operation-bridge-types.ts";
 import { activeChildProviders } from "./config.ts";
 import { captureLaunchContext } from "./launch-context.ts";
@@ -83,14 +82,11 @@ export async function submitManagedLaunch(pi: ExtensionAPI, ctx: ExtensionContex
         const staging = `${path}.tmp`;
         writeFileSync(staging, serialized, { flag: "wx", mode: 0o600 });
         renameSync(staging, path);
-        let checking = false;
-        unsubscribe = pi.events.on(SANDBOX_POLICY_CHANNEL, () => {
-            if (checking) return;
-            checking = true;
+        const policyDigest = canonicalJson(payload.permissions);
+        unsubscribe = watchSandboxPermissions(pi, (published, invalid) => {
             try {
-                if (canonicalJson(currentSandboxPermissions(pi) ?? {}) !== canonicalJson(payload.permissions)) revoke();
+                if (invalid || canonicalJson(published ?? {}) !== policyDigest) revoke();
             } catch { revoke(); }
-            finally { checking = false; }
         });
         signal?.throwIfAborted();
         dispatched = true;

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from './managed-authority.js';
 import { readAdmissionStartToken, readProcessStartTokenFresh } from './process-identity.js';
-import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from './sandbox.js';
+import { currentForegroundSandboxPolicy, watchForegroundSandboxPolicy } from './sandbox.js';
 import { backgroundListNeedsHistory, backgroundObservation, subscribeBackgroundObservation } from './work-observation.js';
 import { supervisorConsultTool, supervisorOutcome } from './ci-observation.js';
 import type { RuntimeFailure } from './shared-runtime-mode.ts';
@@ -119,15 +119,15 @@ export async function requestBackgroundTool(pi: ExtensionAPI, ctx: ExtensionCont
         const staged = `${path}.tmp`;
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         renameSync(staged, path);
-        let checking = false;
-        off = pi.events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, () => { if (checking)
-            return; checking = true; try {
-            if (backgroundDigest(currentForegroundSandboxPolicy(pi) ?? null) !== backgroundDigest(policy ?? null))
-                rmSync(path, { force: true });
-        }
-        finally {
-            checking = false;
-        } });
+        const policyDigest = backgroundDigest(policy ?? null);
+        off = watchForegroundSandboxPolicy(pi, (published, invalid) => {
+            try {
+                if (invalid || backgroundDigest(published ?? null) !== policyDigest) rmSync(path, { force: true });
+            } catch {
+                // Close only this request if revocation cannot be persisted.
+                client.close();
+            }
+        });
         signal?.throwIfAborted();
         const result = await client.request('runtime_background_tool', {
             authority: { id, secret }, ...(projectedList && { projection: 'background-list-v1' }),

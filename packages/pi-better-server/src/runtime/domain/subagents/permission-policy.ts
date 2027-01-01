@@ -65,7 +65,9 @@ type EventBus = {
     on(channel: string, handler: (data: unknown) => void): unknown;
     emit(channel: string, data: unknown): void;
 };
-const mirrors = new WeakMap<EventBus, { policy?: PermissionSnapshot; error?: Error }>();
+type PolicyListener = (policy: PermissionSnapshot | undefined, invalid: boolean) => void;
+type PolicyMirror = { policy?: PermissionSnapshot; error?: Error; listeners: Set<PolicyListener> };
+const mirrors = new WeakMap<EventBus, PolicyMirror>();
 
 function busOf(pi: unknown): EventBus | undefined {
     const bus = (pi as { events?: unknown } | undefined)?.events;
@@ -122,17 +124,30 @@ function readPolicy(data: unknown): PermissionSnapshot | undefined {
 export function observeSandboxPermissions(pi: unknown): void {
     const bus = busOf(pi);
     if (!bus || mirrors.has(bus)) return;
-    const mirror: { policy?: PermissionSnapshot; error?: Error } = {};
+    const mirror: PolicyMirror = { listeners: new Set() };
     mirrors.set(bus, mirror);
     bus.on(SANDBOX_POLICY_CHANNEL, (data) => {
         try {
             const next = readPolicy(data);
-            if (next) { mirror.policy = next; mirror.error = undefined; }
+            if (!next) return;
+            mirror.policy = next;
+            mirror.error = undefined;
         } catch (error) {
             mirror.error = error as Error;
         }
+        // Deliver the parsed publication, never pull a new publication from its handler.
+        for (const listener of [...mirror.listeners]) listener(mirror.policy, mirror.error !== undefined);
     });
     bus.emit(SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
+}
+
+/** Subscribe after capturing the current policy. Never emits or initializes a mirror. */
+export function watchSandboxPermissions(pi: unknown, listener: PolicyListener): () => void {
+    const bus = busOf(pi);
+    const mirror = bus ? mirrors.get(bus) : undefined;
+    if (!mirror) return () => {};
+    mirror.listeners.add(listener);
+    return () => { mirror.listeners.delete(listener); };
 }
 
 export function currentSandboxPermissions(pi: unknown): PermissionSnapshot | undefined {

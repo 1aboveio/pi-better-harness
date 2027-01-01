@@ -5,13 +5,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { currentSandboxPermissions } from "./permission-policy.domain.mjs";
+import { currentSandboxPermissions, watchSandboxPermissions } from "./permission-policy.domain.mjs";
 import { ownerBindingFromContext, getWorkerOperationService, resolveProductionSchemas, DEFAULT_WORKER_BRIDGE_TOOLS } from "./worker-waits.domain.mjs";
 import { processStartToken } from "./registry.domain.mjs";
 import { socketPathFor, connectWorkClient } from "./shared-work-client.mjs";
 import { catalogHostAuthority } from "./catalog-host-admission.domain.mjs";
 import { classifyRuntimeConnectionError, openSharedCatalog, waitForCatalogSetup } from "./shared-catalog.domain.mjs";
-import { SANDBOX_POLICY_CHANNEL } from "./permission-policy.domain.mjs";
 import { canonicalJson } from "./operation-bridge-types.domain.mjs";
 import { activeChildProviders } from "./config.domain.mjs";
 import { captureLaunchContext } from "./launch-context.domain.mjs";
@@ -87,20 +86,14 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
         const staging = `${path}.tmp`;
         writeFileSync(staging, serialized, { flag: "wx", mode: 0o600 });
         renameSync(staging, path);
-        let checking = false;
-        unsubscribe = pi.events.on(SANDBOX_POLICY_CHANNEL, () => {
-            if (checking)
-                return;
-            checking = true;
+        const policyDigest = canonicalJson(payload.permissions);
+        unsubscribe = watchSandboxPermissions(pi, (published, invalid) => {
             try {
-                if (canonicalJson(currentSandboxPermissions(pi) ?? {}) !== canonicalJson(payload.permissions))
+                if (invalid || canonicalJson(published ?? {}) !== policyDigest)
                     revoke();
             }
             catch {
                 revoke();
-            }
-            finally {
-                checking = false;
             }
         });
         signal?.throwIfAborted();

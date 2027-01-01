@@ -52,6 +52,14 @@ export interface SessionSummary {
 export const PROTOCOL_VERSION = 1;
 export const WORKSPACE_BUNDLE_V2 = "workspace-bundle-v2";
 
+/** Scoped mutation only. Never downgrade to the old session-wide abort/clear_queue commands. */
+export interface CancelRunCommand {
+  id?: string;
+  type: "cancel_run";
+  expectedRunId: string;
+  action: "abort" | "dequeue" | "abort_and_dequeue" | "abort_retry" | "abort_compaction" | "abort_bash";
+}
+
 export interface HelloCommand {
   id?: string;
   type: "hello";

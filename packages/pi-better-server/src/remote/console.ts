@@ -55,9 +55,15 @@ export const command: Subcommand = {
 
     const dialogs = new Map<string, PendingDialog>();
     const render = createRenderer();
+    let runId: string | undefined;
+    let cursor = 0;
     client.onEvent((message) => {
       if (message.sessionId !== sessionId) return;
-      const event = message.event as { type?: string; method?: string; id?: string; message?: string } | undefined;
+      const event = message.event as { type?: string; method?: string; id?: string; message?: string; runId?: string } | undefined;
+      if (typeof message.seq === "number" && message.seq > cursor) {
+        cursor = message.seq;
+        if (typeof event?.runId === "string") runId = event.runId;
+      }
       if (event?.type === "extension_ui_request") {
         if (event.method === "select" || event.method === "confirm" || event.method === "input" || event.method === "editor") {
           const dialog = event as unknown as PendingDialog;
@@ -76,6 +82,8 @@ export const command: Subcommand = {
     // Events and the lease snapshot arrive in order on one socket, so after both calls `dialogs` is complete.
     const state = await client.call({ type: "get_state", sessionId });
     const lastSeq = (state.data as { lastSeq: number }).lastSeq;
+    cursor = lastSeq;
+    runId = state.data.runId;
     await client.call({ type: "subscribe", sessionId, sinceSeq: Math.max(0, lastSeq - REPLAY_TAIL) });
     const acquired = await client.request({ type: "acquire_control", sessionId, ...(values.companion ? { companion: true } : {}) });
     if (!acquired.success) throw new Error(`${acquired.error ?? "could not take control"}; this session already has a controller`);
@@ -93,6 +101,8 @@ export const command: Subcommand = {
     });
     let chain = Promise.resolve();
     input.on("line", (line) => {
+      // Capture before waiting on earlier input, not when the command gets dispatched.
+      const expectedRunId = runId;
       chain = chain.then(async () => {
         try {
           const text = line.trim();
@@ -108,7 +118,8 @@ export const command: Subcommand = {
           if (!text) return;
           if (text === "/help") return void context.stdout(HELP);
           if (text === "/abort") {
-            await client.call({ type: "abort", sessionId });
+            if (!expectedRunId) throw new Error("Update the remote server to enable run-scoped cancellation");
+            await client.call({ type: "cancel_run", action: "abort", sessionId, expectedRunId });
             return;
           }
           if (text === "/cancel") return;

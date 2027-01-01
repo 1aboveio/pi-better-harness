@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { submitManagedLaunch } from '../managed-launch-client.ts';
+import { SANDBOX_POLICY_CHANNEL } from '../permission-policy.ts';
 import { connectCatalogClient } from '../shared-catalog.ts';
 
 test('Catalog ensures a stopped runtime but never retries rejected hello', async t => {
@@ -89,12 +90,12 @@ async function holdManagedLaunch(t, heldType) {
     server.listen(join(root, 'pi-server.sock'));
     await once(server, 'listening');
     const controller = new AbortController();
-    const pi = { events: { on: () => () => {}, emit() {} } };
+    const pi = { events: new EventEmitter() };
     const ctx = { cwd: root, isProjectTrusted: () => true,
         sessionManager: { getBranch: () => [], getSessionId: () => 'parent' } };
     const launch = submitManagedLaunch(pi, ctx, 'batch-key', 'subagent_spawn_batch', { jobs: [{ prompt: 'one' }, { prompt: 'two' }] }, controller.signal);
     const pending = await Promise.race([held.promise, launch.then(() => assert.fail('Launch returned before the held request'))]);
-    return { ...pending, controller, launch, requests, directory: join(root, 'subagent-launch-admission') };
+    return { ...pending, controller, launch, requests, events: pi.events, directory: join(root, 'subagent-launch-admission') };
 }
 
 for (const heldType of ['hello', 'runtime_register_catalog']) {
@@ -111,7 +112,7 @@ for (const heldType of ['hello', 'runtime_register_catalog']) {
 for (const reason of ['abort', 'timeout', 'disconnect']) {
     test(`a post-dispatch ${reason} leaves the batch receipt unknown`, { timeout: 10000 }, async t => {
         if (reason === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] });
-        const { request, socket, controller, launch, requests, directory } = await holdManagedLaunch(t, 'runtime_launch_subagent');
+        const { request, socket, controller, launch, requests, directory, events } = await holdManagedLaunch(t, 'runtime_launch_subagent');
         const grant = join(directory, request.authority.id + '.json');
         assert.ok(existsSync(grant), 'the server received a usable grant');
         if (reason === 'abort') {
@@ -130,6 +131,10 @@ for (const reason of ['abort', 'timeout', 'disconnect']) {
         assert.match(receipt.content[0].text, /subagent_list/);
         assert.equal(existsSync(grant), false);
         assert.equal(requests.filter(type => type === 'runtime_launch_subagent').length, 1);
+        // The old launch must no longer react to publications that revoke pending grants.
+        writeFileSync(grant, 'replacement', { flag: 'wx' });
+        events.emit(SANDBOX_POLICY_CHANNEL, { state: 'enabled', background: { state: 'enabled' } });
+        assert.ok(existsSync(grant), 'a settled launch must not revoke the replacement file');
     });
 }
 
