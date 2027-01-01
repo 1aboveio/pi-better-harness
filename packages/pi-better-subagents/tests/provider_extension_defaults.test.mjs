@@ -103,3 +103,30 @@ describe("built-in provider extensions", () => {
         assert.deepEqual(resolveFromShippedConfig().specs, []);
     });
 });
+
+describe("user default extensions", () => {
+    it("loads an installed default with builtins-only tools and reports a missing default", (t) => {
+        const installed = "pi-subagent-test-installed-default";
+        const missing = "npm:pi-subagent-test-missing-default";
+        const { agentDir } = openEnvironment(t, {
+            providerPackage: installed,
+            settings: { defaultExtensions: [` npm:${installed} `, "  ", missing] },
+        });
+        const resolution = resolveExtensions({ tools: "read,bash", config: loadConfig() });
+        assert.equal(resolution.mode, "isolated");
+        assert.deepEqual(resolution.specs, [`npm:${installed}`, missing]);
+        assert.deepEqual(resolution.reasons[`npm:${installed}`], ["default"]);
+        assert.deepEqual(resolution.reasons[missing], ["default"]);
+        assert.deepEqual(extensionArgs(resolution, resolveExtensionPath), {
+            args: ["--no-extensions", "--extension", join(agentDir, "npm", "node_modules", installed)],
+            missing: [missing],
+        });
+    });
+
+    it("rejects invalid saved defaults at isolated resolution and retains other settings", (t) => {
+        openEnvironment(t, { settings: { defaultExtensions: ["npm:extra", 7], maxConcurrent: 2 } });
+        assert.equal(loadConfig().maxConcurrent, 2);
+        assert.throws(resolveFromShippedConfig, /defaultExtensions must be a string, an array of strings, or null/);
+        assert.equal(resolveExtensions({ clean: true, config: loadConfig() }).mode, "clean");
+    });
+});

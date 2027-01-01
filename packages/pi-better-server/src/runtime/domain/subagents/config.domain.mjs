@@ -6,11 +6,12 @@ import { homedir } from "node:os";
 import { toolPackage, supportsChildProvider } from "./shared-task-tools.domain.mjs";
 import { SELF_SPEC } from "./extensions.domain.mjs";
 import { installedPackage, packageRoot } from "./child-dependencies.mjs";
+import { extensionDependencyPath } from "./extension-paths.mjs";
 import { isDelegationMode } from "./delegation.domain.mjs";
 import { normalizeSkillExposure } from "./skills.domain.mjs";
 import { validatedTimingMinutes } from "./timing.domain.mjs";
 import { harnessSettingsPath, readHarnessSetting, updateHarnessSetting } from "./shared-harness-settings.domain.mjs";
-import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.domain.mjs";
+import { legacySubagentSettings, readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settings.domain.mjs";
 import { legacySubagentsModePath, resolveRuntimeMode } from "./shared-runtime-mode.domain.mjs";
 export { EXECUTION_MODES, isExecutionMode } from "./shared-runtime-mode.domain.mjs";
 export const DEFAULT_MAX_CONCURRENT = 6;
@@ -55,7 +56,7 @@ function parseConfig(parsed) {
 }
 function savedConfig() {
     const user = readHarnessSetting("subagents", configSeams(), configPathForTests ? undefined : {
-        path: legacySubagentsModePath(piAgentDir()), parse: parseConfig,
+        path: legacySubagentsModePath(piAgentDir()), parse: legacySubagentSettings,
     });
     return user === undefined ? {} : parseConfig(user);
 }
@@ -67,7 +68,11 @@ function bundledConfig() {
     if (!path)
         return {};
     try {
-        return readConfig(path);
+        const config = readConfig(path);
+        if (!Array.isArray(config.defaultExtensions) || config.defaultExtensions.length !== 0) {
+            delete config.defaultExtensions;
+        }
+        return config;
     }
     catch {
         return {};
@@ -239,6 +244,6 @@ export function resolveExtensionPath(spec, declaringRoot) {
             ? join(piAgentDir(), "npm", "node_modules", spec.slice(4))
             : installedPackage(spec.slice(4), [declaringRoot, join(piAgentDir(), "npm"), selfDir(),
                 join(piAgentDir(), "npm", "node_modules", "pi-better-harness")]))
-        : declaringRoot && !spec.startsWith("/") ? join(declaringRoot, spec) : spec;
+        : extensionDependencyPath(spec, declaringRoot);
     return path && existsSync(path) ? path : undefined;
 }

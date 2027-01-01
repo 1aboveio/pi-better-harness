@@ -77,6 +77,7 @@ export async function submitManagedLaunch(pi, ctx, key, tool, params, signal, ex
             owner, pid: process.pid, start: processStartToken(process.pid), projectTrusted: ctx.isProjectTrusted(),
             background: { available: !embedded && (getWorkerOperationService(pi)?.assignmentContinuation === 1 || nativeBackgroundCapability(pi)), tools: [...resolveProductionSchemas(pi, DEFAULT_WORKER_BRIDGE_TOOLS).schemas.keys()] },
             activeProviders: activeChildProviders(pi), permissions: currentSandboxPermissions(pi) ?? {}, settings, model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+            modelVirtual: ctx.model?.api === "pi-virtual",
             catalogAuthority, key, tool, params, foregroundModelView,
             ...(embedded && { branchIds: branch.map(entry => entry.id), ...(ordinary && { ordinary }) }) };
         const serialized = JSON.stringify(payload);

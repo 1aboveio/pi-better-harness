@@ -383,7 +383,7 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: packages/pi-better-subagents
         run: |
-          node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs tests/direct-owner.test.mjs
+          node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs tests/direct-owner.test.mjs tests/default-extension-policy.test.mjs tests/extension-paths.test.mjs ../pi-better-server/test/windows-extension-source.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --import tsx --import ./tests/isolate-registry.mjs --test --test-name-pattern="required task confinement|launcher spawn errors|standalone client reports the missing runtime artifact|installed native bootstrap loads" tests/task_runtime.test.mjs tests/child-runtime.test.mjs tests/native-bootstrap-installed.test.mjs
 
@@ -1563,10 +1563,16 @@ jobs:
         if: env.AFFECTED == 'true'
         run: npm run test:sandbox -w packages/pi-better-background-tasks
 
-      - name: Verify scoped Supervisor worker tools with Bubblewrap available
+      - name: Verify extension sources and scoped worker tools with Bubblewrap
         if: env.AFFECTED == 'true'
         working-directory: packages/pi-better-server
-        run: node --import tsx --import ../../scripts/isolate-registry.mjs --test test/runtime-subagent-supervisor-tools.test.ts
+        run: |
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test \
+            ../pi-better-subagents/tests/linux-private-group.test.mjs \
+            ../pi-better-subagents/tests/default-extension-policy.test.mjs \
+            ../pi-better-subagents/tests/extension-paths.test.mjs \
+            test/runtime-subagent-supervisor-tools.test.ts
+          node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-name-pattern='embedded child launches' test/foreground-catalog-launch.test.ts
 
       # The whole-session demonstration gates itself on a real backend, and the
       # only job that runs the root suite is `ci`, which has none — so without

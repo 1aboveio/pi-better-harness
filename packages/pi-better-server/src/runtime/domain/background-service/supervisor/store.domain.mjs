@@ -431,6 +431,9 @@ export function readStopRequest(directory, taskId) {
 }
 export function writeStopRequest(directory, request) {
     const existing = readStopRequest(directory, request.taskId);
+    if (existing?.token === request.token && existing.requestedAt <= request.requestedAt
+        && (existing.reason !== undefined || request.reason === undefined))
+        return existing;
     const effective = existing && existing.requestedAt <= request.requestedAt
         ? { ...request, requestedAt: existing.requestedAt, reason: existing.reason ?? request.reason }
         : request;

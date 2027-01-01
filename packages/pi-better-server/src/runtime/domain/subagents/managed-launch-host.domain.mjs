@@ -22,7 +22,7 @@ import { createOwnerCapacityGates } from "./capacity.mjs";
 import { readConversationLease, releaseUnspawnedConversationLease } from "./continuation.domain.mjs";
 import { Worker } from "node:worker_threads";
 import { processExists } from "./spawn.domain.mjs";
-import { CATALOG_MODEL_GRANT_VERSION, LAUNCH_GRANT_MAX_BYTES, newCatalogLaunch, readForegroundModels, withForegroundModels } from "./foreground-model-view.domain.mjs";
+import { CATALOG_MODEL_GRANT_VERSION, LAUNCH_GRANT_MAX_BYTES, newCatalogLaunch, parseQualifiedModel, readForegroundModels, withForegroundModels } from "./foreground-model-view.domain.mjs";
 import { sharedSubagentOwnerKey } from "./shared-operation-coordinator/src/shared-subagent-launch.domain.mjs";
 import { loadLaunchSnapshot } from "./catalog-runtime.domain.mjs";
 import { stopRun } from "./stop.domain.mjs";
@@ -602,7 +602,9 @@ export class ManagedSubagentHost {
                         launchAuthority: host.current.supervisorScope
                             ? { ...host.current.launchAuthority, initiator: { kind: "runtime", root: host.root }, consumer: supervisionConsumer,
                                 budget: host.current.supervisorBudget }
-                            : host.current.launchAuthority ?? { owner: host.current.owner, pid: host.current.pid, start: host.current.start, settings: host.current.settings, model: host.current.model, projectTrusted: host.current.projectTrusted, background: host.current.background, activeProviders: host.current.activeProviders, permissions: host.current.permissions } });
+                            : host.current.launchAuthority ?? { owner: host.current.owner, pid: host.current.pid, start: host.current.start, settings: host.current.settings,
+                                model: host.current.model, modelVirtual: host.current.modelVirtual, projectTrusted: host.current.projectTrusted,
+                                background: host.current.background, activeProviders: host.current.activeProviders, permissions: host.current.permissions } });
                     return { PI_MANAGED_SUBAGENT: JSON.stringify({ path: host.path, owner: host.current.ownerKey,
                             key: host.current.key, epoch: host.epoch, id: input.id, token: attempt.token,
                             ...(host.shared && { shared: 1, generationLease: host.shared.generationLease !== undefined }) }) };
@@ -650,9 +652,11 @@ export class ManagedSubagentHost {
     executionContext(record) {
         const ctx = this.session.extensionRunner.createContext();
         const branch = [...record.settings, ...(record.owner.goalId ? [{ type: "custom", customType: "pi-better-goal", data: { kind: "set", goal: { goalId: record.owner.goalId } } }] : []), { id: record.owner.branchId }];
-        const model = record.model?.split("/");
-        return { ...ctx, cwd: record.owner.workspace, hasUI: false, isProjectTrusted: () => record.projectTrusted,
-            model: model ? ctx.modelRegistry.find(model[0], model.slice(1).join("/")) : undefined,
+        const selected = parseQualifiedModel(record.model);
+        const model = selected && (record.modelVirtual === true
+            ? { ...selected, api: "pi-virtual" }
+            : ctx.modelRegistry.find(selected.provider, selected.id) ?? selected);
+        return { ...ctx, cwd: record.owner.workspace, model, hasUI: false, isProjectTrusted: () => record.projectTrusted,
             sessionManager: { getSessionId: () => record.owner.sessionId, getBranch: () => branch, getLeafId: () => record.owner.branchId,
                 getSessionFile: () => undefined, getEntries: () => branch } };
     }

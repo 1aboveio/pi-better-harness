@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { BUILTIN_PROVIDER_EXTENSIONS, providerOf } from './extensions.mjs';
+import { insideExtensionRoot } from './extension-paths.mjs';
 
 export function packageRoot(path) {
   let dir = statSync(path).isDirectory() ? path : dirname(path);
@@ -67,7 +68,7 @@ export function configSnapshot(directories) {
 }
 
 export async function resolveChildClosure({ resolution, model, virtual = false, config = {}, resolvePath,
-  load = loadContract, configPaths = [] }) {
+  load = loadContract, configPaths = [], defaultPolicy }) {
   const result = { ...resolution, specs: [], reasons: { ...resolution.reasons }, paths: {}, declarations: [],
     providers: [], modelGroups: [], fingerprints: configPaths.map(path => ({ path, hash: fingerprint(path) })) };
   function requiredPath(spec, from) {
@@ -83,9 +84,11 @@ export async function resolveChildClosure({ resolution, model, virtual = false, 
   const providerMap = { ...BUILTIN_PROVIDER_EXTENSIONS, ...(config.providerExtensions ?? {}) };
   const active = [], done = new Set(), entrypoints = new Set();
   let ownsVirtual = false;
-  const visit = async (spec, from) => {
-    const path = requiredPath(spec, from);
-    const root = packageRoot(path);
+  const visit = async (spec, from, policy) => {
+    // Check the declaring package and every dependency before importing any of its contracts.
+    const checked = policy?.resolve(spec, from);
+    const path = checked ? checked.path : requiredPath(spec, from);
+    const root = checked ? checked.root : packageRoot(path);
     const identity = root ?? realpathSync(path);
     if (active.includes(identity)) throw new Error(`Child dependency cycle: ${[...active, identity].join(' -> ')}`);
     // Different tool entrypoints can share a package and its dependency manifest.
@@ -98,15 +101,16 @@ export async function resolveChildClosure({ resolution, model, virtual = false, 
     if (done.has(identity)) return;
     active.push(identity);
     if (root) {
-      const manifestPath = join(root, 'package.json');
+      const manifestPath = policy ? policy.packageFile(root, 'package.json') : join(root, 'package.json');
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
       result.fingerprints.push({ path: manifestPath, hash: fingerprint(manifestPath) });
       const declaration = manifest.pi ?? {};
-      for (const dependency of strings(declaration.childDependencies ?? [], 'pi.childDependencies')) await visit(dependency, root);
+      for (const dependency of strings(declaration.childDependencies ?? [], 'pi.childDependencies')) await visit(dependency, root, policy);
       if (declaration.childRequirements !== undefined) {
-        if (typeof declaration.childRequirements !== 'string' || isAbsolute(declaration.childRequirements)) throw new Error(`Invalid childRequirements path in ${root}`);
-        const entry = resolve(root, declaration.childRequirements);
-        if (!entry.startsWith(root + '/')) throw new Error(`childRequirements escapes ${root}`);
+        if (typeof declaration.childRequirements !== 'string' || isAbsolute(declaration.childRequirements)
+            || (process.platform === 'win32' && declaration.childRequirements.includes(':'))) throw new Error(`Invalid childRequirements path in ${root}`);
+        const entry = policy ? policy.packageFile(root, declaration.childRequirements) : resolve(root, declaration.childRequirements);
+        if (!policy && (entry === root || !insideExtensionRoot(root, entry))) throw new Error(`childRequirements escapes ${root}`);
         const fn = await load(entry);
         if (typeof fn !== 'function') throw new Error(`childRequirements in ${root} has no default function.`);
         const requirements = await fn({ model });
@@ -119,14 +123,18 @@ export async function resolveChildClosure({ resolution, model, virtual = false, 
           result.modelGroups.push(...requirements.modelGroups);
           for (const provider of requirements.providers) {
             const mapped = providerMap[provider];
-            for (const supplier of typeof mapped === 'string' ? [mapped] : mapped ?? []) await visit(supplier, root);
+            for (const supplier of typeof mapped === 'string' ? [mapped] : mapped ?? []) await visit(supplier, root, policy);
           }
         }
       }
     }
     active.pop(); done.add(identity);
   };
-  for (const spec of resolution.specs) await visit(spec);
+  for (const spec of resolution.specs) {
+    const isDefault = resolution.reasons[spec]?.includes('default');
+    if (isDefault && !defaultPolicy) throw new Error('defaultExtensions: missing launch source policy');
+    await visit(spec, undefined, isDefault ? defaultPolicy : undefined);
+  }
   if (virtual && !ownsVirtual) throw new Error(`Virtual model ${model} has no mapped supplier with a childRequirements contract for this selection.`);
   result.providers = [...new Set(result.providers)];
   return result;
@@ -135,6 +143,7 @@ export async function resolveChildClosure({ resolution, model, virtual = false, 
 /** Both passes start with declared roots; expanded specs retain their declaring context only inside a traversal. */
 export async function resolveChildLaunch(options, trustedPaths = []) {
   const resolution = await resolveChildClosure(options);
+  if (!trustedPaths.length) return { resolution, fullResolution: resolution };
   const fullResolution = await resolveChildClosure({ ...options, resolution: {
     ...options.resolution, specs: [...options.resolution.specs, ...new Set(trustedPaths)],
   } });
