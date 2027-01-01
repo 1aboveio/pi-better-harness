@@ -118,27 +118,34 @@ test("a killed in-flight input stays unknown and cannot start a new turn", { tim
   const client = await connect(t, first.socketPath);
   const sessionId = await create(client, env);
   const submission = { type: "steer", sessionId, message: "held message", messageId: "in-flight" };
+  const receiptRequest = { type: "get_hosted_input_receipt", sessionId, messageId: submission.messageId };
   client.sendRaw(encodeLine({ ...submission, id: "lost" }));
   await waitFor("input handler crossed SDK boundary", gate(env, "before-pi-admits").started);
-  assert.equal(readClaims(env, sessionId)[0]!.response, null);
+  // The gate can become visible before the daemon commits its handoff receipt.
+  // Query through the daemon before the separate SQLite connection reads the claim.
+  const held = await client.request(receiptRequest);
+  assert.equal(held.success, true, held.error);
+  assert.equal(held.data.received.status, "confirmed");
+  assert.equal(held.data.handedToPi.status, "confirmed");
+  assert.deepEqual(held.data.history, { status: "unknown" });
+  assert.deepEqual(held.data.modelRequest, { status: "unknown" });
+  const claims = readClaims(env, sessionId);
+  assert.deepEqual(claims.map(({ id, response }) => ({ id, response })), [{ id: submission.messageId, response: null }]);
   const exited = once(first.child, "exit");
   first.child.kill("SIGKILL");
   await exited;
   const second = await spawnDaemon(env);
   t.after(() => second.child.kill("SIGKILL"));
   const reopened = await connect(t, second.socketPath);
+  const receipt = await reopened.request(receiptRequest);
+  assert.equal(receipt.success, true, receipt.error);
+  assert.deepEqual(receipt.data, held.data);
   const replay = await reopened.request(submission);
   assert.equal(replay.success, false);
   assert.match(replay.error, /Pi outcome is unknown/);
   assert.deepEqual(inputs(env), [submission.message]);
   assert.deepEqual(llmCalls(env), []);
-  assert.equal(readClaims(env, sessionId).length, 1);
-  const receipt = await reopened.request({ type: "get_hosted_input_receipt", sessionId, messageId: submission.messageId });
-  assert.equal(receipt.success, true, receipt.error);
-  assert.equal(receipt.data.received.status, "confirmed");
-  assert.equal(receipt.data.handedToPi.status, "confirmed");
-  assert.deepEqual(receipt.data.history, { status: "unknown" });
-  assert.deepEqual(receipt.data.modelRequest, { status: "unknown" });
+  assert.deepEqual(readClaims(env, sessionId), claims);
 });
 
 async function fixture(t: TestContext, vars: Record<string, string> = {}) {
