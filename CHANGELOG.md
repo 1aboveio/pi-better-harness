@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [pi-better-harness@0.87.1] - 2027-01-01
+
+- In fullscreen mode, select or copy a Session recap suggestion below the editor. Click **[ Send ]** to send it once while keeping your draft. Repeated clicks leave the next suggestion unsent.
+- In either mode, press Tab in an empty editor to edit a visible suggestion before sending it. Optional suggestion review waits until the preview is visible.
+
 ## [pi-better-harness@0.87.0] - 2026-12-28
 
 - Start, pause or resume work from the Goal bar. Choose Ask me or Autopilot for each Goal. Approvals stay with you in either mode.
