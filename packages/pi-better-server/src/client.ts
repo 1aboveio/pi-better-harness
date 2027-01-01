@@ -1,7 +1,7 @@
 import type { Socket } from "node:net";
 import { connectRuntimeSocket as connect } from "./runtime/windows-native.ts";
 import { SERVER_EXTENSION_VERSIONS } from "./version.ts";
-import { encodeLine, HOSTED_INPUT_CAPABILITY, isHostedInputType, LineDecoder, PROTOCOL_VERSION, type HelloData } from "./protocol.ts";
+import { encodeLine, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, isHostedInputType, LineDecoder, PROTOCOL_VERSION, type HelloData, type HostedInputReceipt } from "./protocol.ts";
 
 /** The daemon refused the `hello`; the message is the daemon's own explanation. */
 export class HandshakeError extends Error {
@@ -118,6 +118,13 @@ export class DaemonClient {
     const response = await this.request(command);
     if (!response.success) throw new Error(response.error ?? `${String(command.type)} failed`);
     return response;
+  }
+
+  async getHostedInputReceipt(sessionId: string, messageId: string): Promise<HostedInputReceipt> {
+    if (!this.server?.capabilities?.includes(HOSTED_INPUT_RECEIPT_CAPABILITY)) {
+      throw new Error("The connected server does not support hosted input receipts");
+    }
+    return (await this.call({ type: "get_hosted_input_receipt", sessionId, messageId })).data;
   }
 
   /** Every pushed `{type:"event"}` line, for sessions this connection created or `subscribe`d to (each carries `seq`). */

@@ -175,6 +175,27 @@ be delivered again. A success response retains Pi's original disposition and
 does not attest that a model or tool ran. Older clients can omit `messageId`
 and receive the same RPC response shape, without the ability to retry by ID.
 
+On a native daemon advertising `hosted-input-receipt-v1`, send
+`get_hosted_input_receipt { sessionId, messageId }` to inspect the original
+submission, including after a restart on the same owner. The query uses the
+original session's access checks and works for closed sessions without reopening
+them. `DaemonClient.getHostedInputReceipt(sessionId, messageId)` checks support
+before sending the query.
+
+The receipt reports four independent facts:
+
+- `received` confirms a durable input record exists.
+- `handedToPi` records when the daemon invoked Pi. Pi may still handle or refuse the input.
+- `history` identifies the transcript entry that Pi appended.
+- `modelRequest` identifies the first confirmed SDK provider request and the
+  message's zero-based index in its input transcript. Its `requestId` is local
+  to the daemon. Transport retries, tool execution, and task completion are
+  separate outcomes.
+
+Each stage without evidence reports `status: "unknown"`. In particular, a
+request whose identity was lost during an extension context or payload rewrite
+may remain unknown. An unknown receipt stage supplies no basis for a resend.
+
 ## Handshake
 
 A client may open with `hello { protocolVersion, piVersion?, extensionVersions?, capabilities? }`.

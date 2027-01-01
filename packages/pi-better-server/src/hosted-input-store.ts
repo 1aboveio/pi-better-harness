@@ -2,16 +2,22 @@ import { closeSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { RpcResponse } from "@earendil-works/pi-coding-agent";
+import type { HostedInputReceipt } from "./protocol.ts";
 
 interface InputRow {
   payload: string;
   response: string | null;
 }
 
+type ReceiptStages = Pick<HostedInputReceipt, "handedToPi" | "history" | "modelRequest">;
+export type HostedInputStage = keyof ReceiptStages;
+export type HostedInputEvidence<S extends HostedInputStage> = Extract<ReceiptStages[S], { status: "confirmed" }>;
+
 /** One ledger per daemon directory, independent of the bounded session event log. */
 export class HostedInputStore {
   private readonly path: string;
-  private connection?: { db: DatabaseSync; lookup: StatementSync; insert: StatementSync; complete: StatementSync };
+  private connection?: { db: DatabaseSync; lookup: StatementSync; insert: StatementSync; complete: StatementSync;
+    receipt: StatementSync; recordEvidence: StatementSync };
   private closed = false;
 
   constructor(path: string) { this.path = path; }
@@ -33,12 +39,25 @@ export class HostedInputStore {
           response TEXT,
           PRIMARY KEY (session_id, message_id)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS hosted_input_evidence (
+          session_id TEXT NOT NULL,
+          message_id TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          evidence TEXT NOT NULL,
+          PRIMARY KEY (session_id, message_id, stage),
+          FOREIGN KEY (session_id, message_id) REFERENCES hosted_inputs (session_id, message_id)
+        ) WITHOUT ROWID;
       `);
       return this.connection = {
         db,
         lookup: db.prepare("SELECT payload, response FROM hosted_inputs WHERE session_id = ? AND message_id = ?"),
         insert: db.prepare("INSERT INTO hosted_inputs (session_id, message_id, target, payload) VALUES (?, ?, ?, ?)"),
         complete: db.prepare("UPDATE hosted_inputs SET response = ? WHERE session_id = ? AND message_id = ?"),
+        receipt: db.prepare(`SELECT stage, evidence FROM hosted_inputs AS input
+          LEFT JOIN hosted_input_evidence USING (session_id, message_id)
+          WHERE input.session_id = ? AND input.message_id = ?`),
+        recordEvidence: db.prepare(`INSERT INTO hosted_input_evidence (session_id, message_id, stage, evidence)
+          VALUES (?, ?, ?, ?) ON CONFLICT (session_id, message_id, stage) DO NOTHING`),
       };
     } catch (error) {
       db.close();
@@ -58,6 +77,23 @@ export class HostedInputStore {
   complete(sessionId: string, messageId: string, { id: _rpcId, ...response }: RpcResponse): void {
     const { changes } = this.open().complete.run(JSON.stringify(response), sessionId, messageId);
     if (changes !== 1) throw new Error("Hosted input claim is missing");
+  }
+
+  receipt(sessionId: string, messageId: string): HostedInputReceipt | undefined {
+    const rows = this.open().receipt.all(sessionId, messageId);
+    if (rows.length === 0) return undefined;
+    const receipt: HostedInputReceipt = { messageId, received: { status: "confirmed" },
+      handedToPi: { status: "unknown" }, history: { status: "unknown" }, modelRequest: { status: "unknown" } };
+    for (const { stage, evidence } of rows) {
+      if (stage === "handedToPi" || stage === "history" || stage === "modelRequest") {
+        Object.assign(receipt, { [stage]: JSON.parse(String(evidence)) });
+      }
+    }
+    return receipt;
+  }
+
+  recordEvidence<S extends HostedInputStage>(sessionId: string, messageId: string, stage: S, evidence: HostedInputEvidence<S>): void {
+    this.open().recordEvidence.run(sessionId, messageId, stage, JSON.stringify(evidence));
   }
 
   close(): void {
