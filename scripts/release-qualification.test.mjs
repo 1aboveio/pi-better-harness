@@ -47,6 +47,7 @@ function githubFixture(candidateSha = merge, number = 17) {
     created_at: '2027-01-01T16:01:00Z',
     head_repository: { id: 38 }, pull_requests: [], // GitHub omits links on deleted branches and some forks.
   };
+  const actionsRuns = [run];
   const statuses = [];
   const associated = [structuredClone(pr)];
   const commits = `commits/${head}`;
@@ -57,15 +58,16 @@ function githubFixture(candidateSha = merge, number = 17) {
     'rules/branches/main': rules,
     [`${commits}/check-runs?per_page=100&filter=all`]: [{ check_runs: checks }],
     [`${commits}/statuses?per_page=100`]: statuses,
-    'actions/runs?check_suite_id=29&per_page=100': [{ workflow_runs: [run] }],
   };
   function api(endpoint) {
     assert.ok(endpoint.startsWith(`repos/${repo}/`), endpoint);
     const path = endpoint.slice(`repos/${repo}/`.length);
+    const suite = /^actions\/runs\?check_suite_id=(\d+)&per_page=100$/.exec(path);
+    if (suite) return [{ workflow_runs: actionsRuns.filter(run => run.check_suite_id === Number(suite[1])) }];
     assert.ok(Object.hasOwn(responses, path), `Unexpected GitHub request: ${endpoint}`);
     return responses[path];
   }
-  return { api, pr, checks, statuses, rules, comparison, run, associated };
+  return { api, pr, checks, statuses, rules, comparison, run, actionsRuns, associated };
 }
 
 test('rejects missing or invalid dispatch context before querying GitHub', () => {
@@ -89,9 +91,9 @@ const rejections = [
   ['missing required Windows result', ({ checks }) => checks.pop(), /Missing required check windows-verify/],
   ['wrong GitHub App', ({ checks }) => { checks[0].app.id = 42; }, /Missing required check ci/],
   ['wrong check SHA', ({ checks }) => { checks[0].head_sha = another; }, /Required check ci .* did not pass/],
-  ['check from a dispatch', ({ run }) => { run.event = 'workflow_dispatch'; }, /outside the original PR #17 run/],
-  ['check from another PR', ({ run }) => { run.pull_requests = [{ number: 18 }]; }, /outside the original PR #17 run/],
-  ['unlinked run that predates the PR', ({ run }) => { run.created_at = '2027-01-01T15:59:00Z'; }, /outside the original PR #17 run/],
+  ['check from a dispatch', ({ run }) => { run.event = 'workflow_dispatch'; }, /Missing required check ci/],
+  ['check from another PR', ({ run }) => { run.pull_requests = [{ number: 18 }]; }, /Missing required check ci/],
+  ['unlinked run that predates the PR', ({ run }) => { run.created_at = '2027-01-01T15:59:00Z'; }, /Missing required check ci/],
   ['commit status without the pinned check app identity', ({ statuses }) => {
     statuses.push({ id: 41, context: 'ci', state: 'success', created_at: '2027-01-01T16:07:00Z' });
   }, /Unverified required status ci/],
@@ -119,6 +121,40 @@ test('selects the result that passed before merge even if the PR check is rerun 
   const request = verifyQualificationRequest(qualificationContext(environment(merge)), fixture.api);
   assert.equal(request.origin.pullRequest, 17);
   assert.deepEqual(request.requiredChecks.map(check => check.checkRunId), [90, 91]);
+});
+
+for (const [trigger, env] of [
+  ['push', environment(merge)],
+  ['workflow_dispatch', environment(another, '101', merge)],
+]) {
+  test(`${trigger} selects the original PR's effective result despite a newer CI dispatch`, () => {
+    const fixture = githubFixture();
+    const [original] = fixture.checks;
+    fixture.checks.push({ ...original, id: 99, check_suite: { id: 30 } });
+    fixture.actionsRuns.push({ ...fixture.run, check_suite_id: 30, event: 'workflow_dispatch' });
+    const select = () => verifyQualificationRequest(qualificationContext(env), fixture.api);
+
+    const request = select();
+    assert.equal(request.candidateSha, merge);
+    assert.equal(request.origin.pullRequest, 17);
+    assert.deepEqual(request.requiredChecks.map(check => check.checkRunId), [90, 91]);
+
+    // A real PR failure supersedes the earlier success even with a passing dispatch.
+    fixture.checks.push({ ...original, id: 95, conclusion: 'failure' });
+    assert.throws(select, /Required check ci .* did not pass before merge/);
+
+    // With neither PR result present, the dispatch cannot supply the missing check.
+    fixture.checks.pop();
+    fixture.checks.shift();
+    assert.throws(select, /Missing required check ci/);
+  });
+}
+
+test('rejects a newer required check with unresolved suite provenance', () => {
+  const fixture = githubFixture();
+  fixture.checks.push({ ...fixture.checks[0], id: 99, check_suite: { id: 30 } });
+  assert.throws(() => verifyQualificationRequest(qualificationContext(environment(merge)), fixture.api),
+    /Cannot verify Actions check suite 30/);
 });
 
 test('automatic A finishes, C replaces pending B, and dispatch from C reports only B', t => {

@@ -36,13 +36,15 @@ export function qualificationContext(env) {
 
 // A required result must have been available at merge time. A check that had
 // already started can supersede a previous success even if it finished later.
-function requiredEvidence(rule, checks, statuses, pr, verifyActionsRun) {
+function requiredEvidence(rule, checks, statuses, pr, isOriginalActionsRun) {
   const { context, integration_id: appId } = rule;
   const merged = Date.parse(pr.merged_at);
   const matching = checks.filter(check => check.name === context &&
     (appId == null || check.app?.id === appId) &&
     (check.started_at == null || Date.parse(check.started_at) <= merged));
-  const latestCheck = matching.reduce((latest, check) => (!latest || check.id > latest.id ? check : latest), null);
+  // A newer result from a separate workflow run does not supersede a PR result.
+  const latestCheck = matching.sort((left, right) => right.id - left.id)
+    .find(check => check.app?.slug !== 'github-actions' || isOriginalActionsRun(check));
   // Commit statuses expose a user, not the integration ID required by a rule.
   const latestStatus = statuses.find(status => status.context === context && Date.parse(status.created_at) <= merged);
   requireEvidence(latestCheck || latestStatus, `Missing required check ${context} on PR #${pr.number} head ${pr.head.sha}`);
@@ -53,7 +55,6 @@ function requiredEvidence(rule, checks, statuses, pr, verifyActionsRun) {
     requireEvidence(latestCheck.head_sha === pr.head.sha && latestCheck.status === 'completed' &&
       latestCheck.conclusion === 'success' && Date.parse(latestCheck.completed_at) <= merged,
       `Required check ${context} on PR #${pr.number} did not pass before merge`);
-    if (latestCheck.app?.slug === 'github-actions') verifyActionsRun(latestCheck);
   }
   return {
     context, integrationId: appId ?? null,
@@ -88,28 +89,35 @@ export function verifyQualificationRequest(context, api) {
   const checks = api(`${commit}/check-runs?per_page=100&filter=all`, true).flatMap(page => page.check_runs);
   // The statuses endpoint lists newest first, including status history.
   const statuses = api(`${commit}/statuses?per_page=100`, true);
-  const verifiedSuites = new Set();
-  const verifyActionsRun = check => {
+  const originalSuites = new Map();
+  const isOriginalActionsRun = check => {
     const suiteId = check.check_suite?.id;
     requireEvidence(Number.isSafeInteger(suiteId), `Missing Actions check suite for ${check.name}`);
-    if (verifiedSuites.has(suiteId)) return;
+    if (originalSuites.has(suiteId)) return originalSuites.get(suiteId);
     const runs = api(`${base}/actions/runs?check_suite_id=${suiteId}&per_page=100`, true).flatMap(page => page.workflow_runs);
     const [run] = runs;
+    const unresolved = `Cannot verify Actions check suite ${suiteId} for ${check.name} on PR #${pr.number}`;
+    requireEvidence(runs.length === 1 && run?.check_suite_id === suiteId && typeof run.event === 'string', unresolved);
+    if (run.event === 'pull_request') {
+      requireEvidence(shaPattern.test(run.head_sha) && typeof run.head_branch === 'string' &&
+        Number.isSafeInteger(pr.head.repo?.id) && Number.isSafeInteger(run.head_repository?.id) &&
+        Number.isFinite(Date.parse(run.created_at)) && Array.isArray(run.pull_requests) &&
+        run.pull_requests.every(pull => Number.isSafeInteger(pull?.number)), unresolved);
+    }
     // GitHub may omit PR links after the branch is deleted or for a fork.
     // In that case the run still carries the exact source repository, ref and head.
-    requireEvidence(runs.length === 1 && run.check_suite_id === suiteId && run.event === 'pull_request' &&
-      run.head_sha === pr.head.sha && run.head_branch === pr.head.ref &&
-      Number.isSafeInteger(pr.head.repo?.id) && run.head_repository?.id === pr.head.repo.id &&
+    const belongsToPR = run.event === 'pull_request' && run.head_sha === pr.head.sha &&
+      run.head_branch === pr.head.ref && run.head_repository.id === pr.head.repo.id &&
       Date.parse(run.created_at) >= Date.parse(pr.created_at) && Date.parse(run.created_at) <= Date.parse(pr.merged_at) &&
-      Array.isArray(run.pull_requests) && (run.pull_requests.length === 0 || run.pull_requests.some(pull => pull.number === pr.number)),
-      `Required check ${check.name} is outside the original PR #${pr.number} run`);
-    verifiedSuites.add(suiteId);
+      (run.pull_requests.length === 0 || run.pull_requests.some(pull => pull.number === pr.number));
+    originalSuites.set(suiteId, belongsToPR);
+    return belongsToPR;
   };
 
   return {
     ...context,
     origin: { pullRequest: pr.number, headSha: pr.head.sha, mergedAt: pr.merged_at },
-    requiredChecks: required.map(rule => requiredEvidence(rule, checks, statuses, pr, verifyActionsRun)),
+    requiredChecks: required.map(rule => requiredEvidence(rule, checks, statuses, pr, isOriginalActionsRun)),
   };
 }
 
