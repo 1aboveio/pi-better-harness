@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import ts from "typescript";
+import { CancellationUnconfirmedError } from "../src/remote-client/session.ts";
+import { waitFor } from "./helpers.ts";
 
 // Substitute only Pi's third-party host. Run the bridge unchanged, including its
 // startup capture, validation, lifecycle ordering, and rollback implementation.
@@ -482,13 +484,50 @@ test("an Esc reply cannot take a newer local queue or overwrite a draft typed wh
     return { steering: ["remote input"], followUp: [] };
   };
   f.mode.compactionQueuedMessages = [{ text: "earlier local input" }];
-  const restoring = f.mode.restoreQueuedMessagesToEditor({ abort: true });
+  const restoring = f.mode.restoreQueuedMessagesToEditor({ abort: true, currentText: "draft at keypress" });
   f.mode.compactionQueuedMessages.push({ text: "newer local input" });
   f.mode.editor.setText("current draft");
   release();
   assert.equal(await restoring, 2);
   assert.equal(f.mode.editor.getText(), "remote input\n\nearlier local input\n\ncurrent draft");
   assert.deepEqual(f.mode.compactionQueuedMessages, [{ text: "newer local input" }]);
+  await f.controller.disconnect();
+});
+
+test("reattachment reads the original Esc receipt once and preserves B's draft and local queue", async () => {
+  const f = await captured();
+  const original = { operationId: "a-operation", action: "abort_and_dequeue", expectedRunId: "A" } as const;
+  let effectRequests = 0;
+  f.remote.clearQueue = async () => {
+    effectRequests++;
+    throw new CancellationUnconfirmedError(original, new Error("connection closed"));
+  };
+  await f.controller.attach(f.remote, "original-scope");
+  assert.equal(await f.mode.restoreQueuedMessagesToEditor({ abort: true }), 0);
+  await f.controller.disconnect();
+
+  const reads: unknown[] = [];
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.remote.readCancellation = async (operation: unknown) => {
+    reads.push(operation);
+    await blocked;
+    return { ...original, sessionId: "a-session", status: "terminated", queue: { steering: ["A steering"], followUp: ["A follow-up"] } };
+  };
+  await f.controller.attach(f.remote, "unrelated-scope");
+  assert.deepEqual(reads, []);
+  await f.controller.disconnect();
+  await f.controller.attach(f.remote, "original-scope");
+  f.mode.compactionQueuedMessages = [{ text: "B local queue" }];
+  f.mode.editor.setText("B draft");
+  assert.deepEqual(reads, [original]);
+  release();
+  await waitFor("A is restored alongside B's draft", () => f.mode.editor.getText() === "A steering\n\nA follow-up\n\nB draft");
+  assert.deepEqual(f.mode.compactionQueuedMessages, [{ text: "B local queue" }]);
+  assert.equal(effectRequests, 1);
+  await f.remote.emit({ type: "remote_snapshot" });
+  assert.deepEqual(reads, [original]);
+  assert.equal(f.mode.editor.getText(), "A steering\n\nA follow-up\n\nB draft");
   await f.controller.disconnect();
 });
 
