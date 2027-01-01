@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { arch, cpus, freemem, release, totalmem } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspectDaemonOwner, ownerIdentityVerified } from "../../packages/pi-better-server/src/daemon-owner.ts";
 import { launchPi, until, workerReady } from "./installed-kv-host.mjs";
+import { peerPhases, snapshotCounters } from "./installed-kv-phases.mjs";
 import { installedKvBackends, installedKvContext, installedKvDeadlines, installedKvManifest, installedKvProviders } from "./installed-kv-manifest.mjs";
 import { startEngine } from "./kv-engine.mjs";
 import { validateTrial } from "./kv-measurement.mjs";
@@ -207,29 +208,7 @@ const idlePeerState = peer => ({ session: peer.proof.session, transcript: sha256
   modelStarts: peer.events.filter(({ data }) => data.type === "agent_start").length,
   deliveries: peer.events.filter(({ data }) => data.type === "message_start" && data.message?.customType === "background-completion-batch").length });
 
-function counters(phase) {
-  return Object.fromEntries(readdirSync(env.PI_KV_COUNTER_DIR).filter(name => name.endsWith(".json"))
-    .map(name => { const row = parse(join(env.PI_KV_COUNTER_DIR, name)); return [name, phase ? row[phase] : row]; }));
-}
-
-function counterDelta(before, after) {
-  return Object.fromEntries(["reads", "bulkReads", "directoryScans", "processStarts"].map(key => [key,
-    Object.entries(after).reduce((sum, [id, value]) => sum + value[key] - (before[id]?.[key] ?? 0), 0)]));
-}
-
-function completionReads(before, after, host, peers) {
-  const peerPids = new Set(peers.map(peer => peer.pid));
-  const reads = { owner: {}, peer: {}, other: {} };
-  for (const [id, record] of Object.entries(after)) {
-    const pid = Number(id.split("-")[0]);
-    const counts = reads[pid === host.pid ? "owner" : peerPids.has(pid) ? "peer" : "other"];
-    for (const [source, total] of Object.entries(record.readSources)) {
-      const increment = total - (before[id]?.readSources[source] ?? 0);
-      if (increment) counts[source] = (counts[source] ?? 0) + increment;
-    }
-  }
-  return reads;
-}
+const counters = () => snapshotCounters(env.PI_KV_COUNTER_DIR);
 
 async function background(host, peers = []) {
   const peerState = () => peers.map(idlePeerState);
@@ -257,10 +236,7 @@ const timer = setInterval(() => { if (fs.existsSync(gate) || Date.now() >= until
   const wakeOffset = host.events.length;
   const wake = await conversation(host, async () => { writeFileSync(gate, ""); return {}; }, ["background-wake"]);
   const deliveries = verifyWake(host, { request: wake, before: beforeWake, offset: wakeOffset, id, status: "succeeded" });
-  const beforeRelease = peerCount ? counters("beforeRelease") : undefined;
   const afterWake = peerCount ? counters() : undefined;
-  const completion = peerCount ? counters("completion") : undefined;
-  const maintenance = peerCount ? counters("maintenance") : undefined;
   const resultOffset = host.events.length;
   queueTool("bg_task_log", { id });
   await prompt(host, "Read the exact check result.", "background-result", "background-result-read");
@@ -272,11 +248,7 @@ const timer = setInterval(() => { if (fs.existsSync(gate) || Date.now() >= until
     assert.deepEqual(peerState(), peersBefore, "peer activity after callback settlement");
     assert.ok(Object.keys(afterSetup).length >= peerCount + 1, "missing installed peer instrumentation");
     report.isolation = { peers: peerCount, peersBefore, peersAfter,
-      setup: counterDelta({}, afterSetup), admission: counterDelta(afterSetup, activeStart),
-      periodic: { wallMs: idleMs, ...counterDelta(activeStart, beforeRelease), readsByRoleAndSource: completionReads(activeStart, beforeRelease, host, peers) },
-      completion: { ...counterDelta({}, completion), readsByRoleAndSource: completionReads({}, completion, host, peers) },
-      concurrentMaintenance: { ...counterDelta({}, maintenance), readsByRoleAndSource: completionReads({}, maintenance, host, peers) },
-      inspection: counterDelta(afterWake, counters()),
+      ...peerPhases({ afterSetup, activeStart, afterWake, afterInspection: counters(), host, peers, idleMs }),
       unrelatedModelRequests: 0, unrelatedTranscriptWrites: 0, ownerDeliveries: deliveries };
   }
 }
