@@ -58,9 +58,17 @@ node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mj
 
 Run the [shared black-box contract](../../../packages/pi-better-server/test/support/hosted-contract.md)
 on both isolated candidate archives and compare the complete normalized results.
-Use the same workload revision in both. This checks fault cases and target-only
-operation counts separately from the timing windows. Run the `goal` lane and its
-two existing controls independently on each side, retaining the raw reports.
+Use the same workload revision and absolute install path in both. Pi includes
+absolute SDK documentation paths in the scripted provider context. Keep the two
+installed archives separate and move each into the same unused owned replay
+directory for its run, then return it to its original location after the test
+process exits. Keep `PI_HOSTED_CONTRACT_WORKSPACES` fixed and use a fresh
+`PI_HOSTED_CONTRACT_EVIDENCE` output per side. Do not normalize away SDK paths.
+This checks fault cases separately from the timing windows. Run the existing
+target-only operation-count tests from `hosted-input`, `hosted-input-reconnect`,
+`hosted-queue-recovery`, `remote-client-session`, and `background-notification-reads`
+on each target. Run the `goal` lane and its two existing controls independently
+on each side, retaining the raw reports.
 The Goal lane checks the actual prefix per session and real cache use per turn.
 Its Background task IDs vary across trials, so the ordinary lane supplies the
 byte-comparable request series used by the timing summary.
