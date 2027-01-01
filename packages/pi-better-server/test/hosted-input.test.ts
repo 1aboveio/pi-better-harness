@@ -148,11 +148,13 @@ test("a killed in-flight input stays unknown and cannot start a new turn", { tim
   assert.deepEqual(readClaims(env, sessionId), claims);
 });
 
-async function fixture(t: TestContext, vars: Record<string, string> = {}) {
+async function fixture(t: TestContext, vars: Record<string, string> = {}, { periodicMaintenance = true } = {}) {
   const env = makeEnv();
   const originalEnv = { ...process.env };
   Object.assign(process.env, env.vars, { PI_FAKE_INPUT_LEDGER: "1" }, vars);
   const daemon = await startDaemon({ serverDir: env.serverDir });
+  // The work-count cases measure RPCs, while the daemon timer sweeps all sessions.
+  if (!periodicMaintenance) t.mock.method(daemon, "sweepIdle", async () => {});
   t.after(async () => {
     try { await daemon.stop(); }
     finally {
@@ -265,7 +267,7 @@ test("a provider request after an uncorrelated context projection leaves model e
 });
 
 test("recording and reading evidence touches only the target with one or sixteen unrelated subscribed sessions", { timeout: 30_000 }, async t => {
-  const { client, daemon, env, sessionId } = await fixture(t);
+  const { client, daemon, env, sessionId } = await fixture(t, {}, { periodicMaintenance: false });
   const get = daemon.registry.get.bind(daemon.registry);
   const unrelated: string[] = [];
   for (const size of [1, 16]) {
@@ -513,7 +515,7 @@ test("the native remote adapter accepts a caller-supplied ID for an explicit ret
 });
 
 test("a repeat visits only its addressed session with one or sixteen unrelated sessions", { timeout: 30_000 }, async t => {
-  const { client, daemon, env, sessionId } = await fixture(t);
+  const { client, daemon, env, sessionId } = await fixture(t, {}, { periodicMaintenance: false });
   const request = { type: "prompt", sessionId, message: "swallow repeated", messageId: "repeat" };
   assert.equal((await client.request(request)).data.disposition, "handled");
   await waitFor("original command settled", () => !daemon.registry.get(sessionId)?.turnActive);
