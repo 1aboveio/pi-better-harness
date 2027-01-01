@@ -153,7 +153,7 @@ test("a crash after dequeue and abort initiation leaves an indeterminate receipt
   t.diagnostic("SIGKILL after zero queued inputs and an observed abort signal, with the tool held and final SQLite receipt absent; restart reports pending verification");
 });
 
-test("the line console can read its original abort receipt on a new connection", { timeout: 30_000 }, async t => {
+test("the line console reads A's abort receipt on reconnect while B's question stays pending", { timeout: 30_000 }, async t => {
   const env = makeEnv();
   const server = await start(t, env);
   const client = await server.connect();
@@ -179,17 +179,39 @@ test("the line console can read its original abort receipt on a new connection",
     };
   }
   const first = await consolePeer();
+  assert.match(first.output(), /\/abort-result <operation-id> <run-id> reads its receipt/);
   first.send("/abort");
   const lookup = await waitFor("console prints its receipt lookup", () => first.output().match(/Cancellation receipt lookup: (\/abort-result [^\n]+)/)?.[1]);
   assert.equal(lookup.split(" ").at(-1), runId);
   await waitFor("console observes termination", () => first.output().includes("Cancellation terminated"));
   await first.close();
-  const next = await turn(client, env, sessionId, "console-B");
   const second = await consolePeer();
+  await call(client, { type: "prompt", sessionId, message: "ask B question" });
+  await waitFor("B's question is displayed", () => second.output().includes("? B question"));
+  const { data: before } = await call(client, { type: "get_state", sessionId });
+  assert.notEqual(before.runId, runId);
+  assert.equal(before.needsInput.length, 1);
   second.send(lookup);
   await waitFor("the next console reads A's termination", () => second.output().includes("Cancellation terminated"));
-  assert.equal((await call(client, { type: "get_state", sessionId })).data.runId, next);
-  assert.equal(gate(env, "console-B").finished(), false);
+  second.send(`${lookup} extra`);
+  await waitFor("malformed lookup gets its usage error", () => second.output().includes("error: Usage: /abort-result <operation-id> <run-id>"));
+  second.send(`/abort-result ${lookup.split(" ")[1]} ${before.runId}`);
+  await waitFor("mismatched lookup gets its RPC error", () => second.output().includes("error: Hosted cancellation operation ID already used for a different request"));
+
+  const { data: pending } = await call(client, { type: "get_state", sessionId });
+  assert.equal(pending.runId, before.runId);
+  assert.equal(pending.isStreaming, true);
+  assert.deepEqual(pending.needsInput, before.needsInput);
+  const answer = "the operator's answer";
+  second.send(answer);
+  const history = await waitFor("B receives the ordinary operator answer", async () => {
+    const { data } = await call(client, { type: "get_messages", sessionId });
+    const messages = JSON.stringify(data.messages);
+    return messages.includes(`answer:${answer}`) ? messages : undefined;
+  });
+  assert.doesNotMatch(history, /\/abort-result/);
+  assert.doesNotMatch(JSON.stringify(llmCalls(env)), /\/abort-result/);
+  assert.deepEqual((await call(client, { type: "get_state", sessionId })).data.needsInput, []);
   await second.close();
-  gate(env, "console-B").release();
+  t.diagnostic("A's receipt and lookup errors left B's original dialog pending until the ordinary answer; no lookup entered B's history or provider requests");
 });

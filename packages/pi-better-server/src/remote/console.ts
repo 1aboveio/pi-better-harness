@@ -107,8 +107,9 @@ export const command: Subcommand = {
       chain = chain.then(async () => {
         try {
           const text = line.trim();
+          const retryOnly = /^\/abort-result(?:\s|$)/.test(text);
           const first = dialogs.values().next().value as PendingDialog | undefined;
-          if (first) {
+          if (first && !retryOnly) {
             const answer = parseDialogAnswer(first, line);
             if (typeof answer === "string") return void context.stdout(`${answer}\n`);
             const response = await client.request({ type: "extension_ui_response", sessionId, requestId: first.id, ...answer });
@@ -118,9 +119,8 @@ export const command: Subcommand = {
           }
           if (!text) return;
           if (text === "/help") return void context.stdout(HELP);
-          if (text === "/abort" || /^\/abort-result(?:\s|$)/.test(text)) {
+          if (text === "/abort" || retryOnly) {
             if (!client.server?.capabilities?.includes(HOSTED_CANCELLATION_CAPABILITY)) throw new Error("Update the remote server to enable hosted cancellation receipts");
-            const retryOnly = text !== "/abort";
             const [, id, run, extra] = text.split(/\s+/);
             const operationId = retryOnly ? id : randomUUID();
             const target = retryOnly ? run : expectedRunId;
