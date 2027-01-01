@@ -64,6 +64,7 @@ def measure(command, cwd, output, limits):
     sampled_io = {}
     reaped_cpu = 0
     reaped_io = 0
+    missing_final_io = []
     starts = 0
     log_bytes = 0
     protocol_result = None
@@ -118,8 +119,13 @@ def measure(command, cwd, output, limits):
             # Read before wait4 transfers those counters to the watchdog itself.
             io = process_io(pid)
             if io is None:
+                # Procfs can deny the final read after an ordinary exit. Use
+                # the last live sample for that exact process when available.
                 identity = process_table().get(pid)
-                io = sampled_io.get((pid, identity[1]), 0) if identity else 0
+                io = sampled_io.get((pid, identity[1])) if identity else None
+                if io is None:
+                    missing_final_io.append(pid)
+                    io = 0
             reaped_io += io
             _, status, usage = os.wait4(pid, 0)
             reaped_cpu += (usage.ru_utime + usage.ru_stime) * 1000
@@ -162,6 +168,8 @@ def measure(command, cwd, output, limits):
         for key in ('heartbeatMs', 'wallMs', 'cpuMs', 'memoryBytes', 'processStarts', 'fileDescriptors', 'ioBytes'):
             if resources[key] > limits[key]:
                 raise RuntimeError(f'{key}: observed {resources[key]:.0f}, limit {limits[key]}')
+        if missing_final_io:
+            raise RuntimeError(f'ioBytes: final counters unavailable for reaped processes {missing_final_io}')
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, terminate)

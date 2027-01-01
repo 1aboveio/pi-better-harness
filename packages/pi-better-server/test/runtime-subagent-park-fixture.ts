@@ -120,7 +120,8 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
       trace?.mark("initial-daemon-hello");
       try { initialInstance = (await probe.ready).instanceId; } finally { probe.close(); }
       trace?.mark("initial-daemon-stop");
-      const stopped = once(daemon, "exit"); daemon.send("stop"); await stopped;
+      const stopped = once(daemon, "exit"); daemon.send("stop");
+      assert.deepEqual(await stopped, [0, null], "the source daemon must stop before the SDK launches its installed successor");
     }
     const parentLoader = scenario === "cancel"
       ? ["--experimental-transform-types", "--import", new URL("./support/source-ts-loader.mjs", import.meta.url).href]
@@ -196,7 +197,9 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
     trace?.mark("authoritative-park-file");
     while (!existsSync(join(root, "pi-better-subagents/runs", first.details.runId, "park.json"))) {
       const meta = metaFor(first.details.runId);
-      if (Date.now() >= parkedDeadline || !["running", "orphaned"].includes(meta.status) || daemon.exitCode !== null || daemon.signalCode !== null) {
+      // In this scenario the SDK launched the worker through the installed successor.
+      const servingFixtureDaemonExited = scenario !== "unavailable" && (daemon.exitCode !== null || daemon.signalCode !== null);
+      if (Date.now() >= parkedDeadline || !["running", "orphaned"].includes(meta.status) || servingFixtureDaemonExited) {
         assert.fail(`Worker did not park (status=${meta.status}): ${workerLog(first.details.runId)}\n${errors}`);
       }
       await delay(50);

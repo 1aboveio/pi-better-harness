@@ -116,9 +116,23 @@ print('@runtime {"type":"result","data":{"measurements":{"finished":true}}}')`);
   assert.equal(waited.failure, undefined, JSON.stringify(waited));
   assert.deepEqual(waited.remainingPids, []);
 
-  const cutoff = run("cutoff", `${read(32 * mib)}
-print('@runtime {"type":"result","data":{"measurements":{"finished":true}}}')`);
-  assert.match(cutoff.failure?.error, /^ioBytes: observed .*limit/);
+  // Hold the real over-budget process alive until the watchdog samples it.
+  const cutoff = run("cutoff", `import signal
+with open('/dev/zero', 'rb') as f: assert len(f.read(${32 * mib})) == ${32 * mib}
+signal.pause()`);
+  assert.ok(cutoff.failure, JSON.stringify(cutoff));
+  assert.match(cutoff.failure.error, /^ioBytes: observed .*limit/);
   assert.ok(cutoff.resources.ioBytes >= 32 * mib);
   assert.deepEqual(cutoff.remainingPids, []);
+
+  if (process.getuid() !== 0) {
+    // An unprivileged watchdog cannot read proc I/O for a non-dumpable child.
+    const opaque = run("unreadable-final", `import ctypes
+assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+${read(32 * mib)}
+print('@runtime {"type":"result","data":{"measurements":{"finished":true}}}')`);
+    assert.ok(opaque.failure, JSON.stringify(opaque));
+    assert.match(opaque.failure.error, /^ioBytes: final counters unavailable/);
+    assert.deepEqual(opaque.remainingPids, []);
+  }
 });
