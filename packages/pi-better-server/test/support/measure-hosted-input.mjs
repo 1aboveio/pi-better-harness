@@ -4,12 +4,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { arch, cpus, release, totalmem } from 'node:os';
+import { arch, cpus, hostname, release, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DaemonClient } from '../../src/client.ts';
 import { sourceProvenance } from '../../scripts/source-provenance.mjs';
 import { waitFor } from '../helpers.ts';
+import { hostedNativeTarget } from './hosted-native-target.mjs';
 
 const workspace = fileURLToPath(new URL('../../../..', import.meta.url));
 const [enginePath, modelPath, scale = '1', mode, goalControl, ...extra] = process.argv.slice(2);
@@ -30,14 +31,22 @@ const modelRef = { provider, modelId };
 const phases = goalWorkload ? ['cold', 'ordinary', 'goal-start', 'background-wake', 'paused', 'resumed', 'reconnected']
   : ['cold', 'ordinary', 'restarted'];
 const goalExtension = new URL('./hosted-prefix-goal.mjs', import.meta.url);
+const targetPath = process.env.PI_HOSTED_NATIVE_TARGET;
+const targetRevision = process.env.PI_HOSTED_NATIVE_REVISION;
+assert.equal(Boolean(targetPath), Boolean(targetRevision), 'Set both PI_HOSTED_NATIVE_TARGET and PI_HOSTED_NATIVE_REVISION');
+const target = targetPath ? hostedNativeTarget(workspace, targetPath, targetRevision) : undefined;
+const runtimeRoot = target?.root ?? workspace;
 const rows = [], turns = [];
 const report = {
-  workload: goalWorkload ? 'hosted-goal-prefix/1' : 'hosted-input/1', host: 'source-daemon', executor: 'native',
+  workload: goalWorkload ? 'hosted-goal-prefix/1' : 'hosted-input/1',
+  host: target ? 'source-archive-daemon' : 'source-daemon', executor: 'native', target,
+  trial: { id: randomUUID(), startedAt: Date.now(), runner: sha(hostname()) },
   unrelatedSessions: Number(scale), cacheEnabled: control !== 'no-cache', control: control ?? null, phases,
   measurement: 'incomplete',
   tooling: { driverSha256: sha(readFileSync(new URL(import.meta.url))),
+    nodeSha256: sha(readFileSync(process.execPath)),
     ...(goalWorkload && { extensionSha256: sha(readFileSync(goalExtension)) }),
-    sdk: JSON.parse(readFileSync(join(workspace, 'node_modules/@earendil-works/pi-coding-agent/package.json'))).version },
+    sdk: target?.sdk ?? JSON.parse(readFileSync(join(workspace, 'node_modules/@earendil-works/pi-coding-agent/package.json'))).version },
   source: sourceProvenance(workspace), lockSha256: sha(readFileSync(join(workspace, 'package-lock.json'))),
   machine: { platform: process.platform, arch: arch(), release: release(), node: process.version,
     cpu: cpus()[0]?.model, cpus: cpus().length, memoryBytes: totalmem() },
@@ -221,13 +230,18 @@ async function run() {
   writeFileSync(join(agent, 'SYSTEM.md'), 'This is a synthetic native hosted-session fixture. Reply briefly.\n');
   if (goalWorkload) {
     mkdirSync(join(agent, 'extensions'));
-    writeFileSync(join(agent, 'extensions', 'hosted-prefix.ts'), `export { default } from ${JSON.stringify(fileURLToPath(goalExtension))};\n`);
+    writeFileSync(join(agent, 'extensions', 'hosted-prefix.ts'), `
+      import fixture from ${JSON.stringify(fileURLToPath(goalExtension))};
+      import background from ${JSON.stringify(join(runtimeRoot, 'packages/pi-better-background-tasks/src/index.ts'))};
+      import goal from ${JSON.stringify(join(runtimeRoot, 'packages/pi-better-goal/src/index.ts'))};
+      export default pi => fixture(pi, background, goal);
+    `);
   }
 
   let daemon;
   const startDaemon = async () => {
     const at = performance.now();
-    daemon = start('daemon', process.execPath, [fileURLToPath(new URL('./owned-daemon.ts', import.meta.url))],
+    daemon = start('daemon', process.execPath, [target?.daemon ?? fileURLToPath(new URL('./owned-daemon.ts', import.meta.url))],
       { ...environment, PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: serverDir, PI_BETTER_SERVER_ENABLE_REMOTE: '1' }, /\[owned-daemon\] listening on/);
     await within(daemon.ready, 'daemon startup', 15_000);
     (report.daemonStartupMs ??= []).push(performance.now() - at);
@@ -292,6 +306,12 @@ async function run() {
       observation.assistantSha256 = sha(text(assistant.content));
       assert.equal(sha(generated), observation.assistantSha256, 'client output differs from hosted history');
       assert.equal(rows[index].generatedSha256, observation.assistantSha256, 'provider output differs from hosted history');
+      if (command && observation.receipt.data?.disposition === 'started') {
+        const evidence = await within(owner.getHostedInputReceipt(sessionId, command.messageId), 'hosted input evidence');
+        assert.equal(evidence.messageId, command.messageId);
+        for (const field of ['received', 'handedToPi', 'history', 'modelRequest']) assert.equal(evidence[field].status, 'confirmed', field);
+        observation.inputEvidence = evidence;
+      }
       observation.historyRoles = history.map(message => message.role);
       for (const field of ['input', 'cacheRead', 'cacheWrite', 'output']) assert.ok(Number.isSafeInteger(assistant.usage[field]), `missing persisted ${field}`);
       observation.usage = { input: assistant.usage.input, cacheRead: assistant.usage.cacheRead,
@@ -450,5 +470,6 @@ try {
   clearTimeout(timer);
   process.off('SIGINT', stopOnSignal);
   process.off('SIGTERM', stopOnSignal);
+  report.trial.endedAt = Date.now();
   console.log(JSON.stringify(report, null, 2));
 }

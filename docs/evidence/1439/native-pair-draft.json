@@ -1,0 +1,19 @@
+{
+  "pairs": 40,
+  "metrics": {
+    "replyMs": {"ceiling": 100, "tolerance": 5},
+    "clientFirstTokenMs": {"ceiling": 2000, "tolerance": 100},
+    "settledMs": {"ceiling": 2000, "tolerance": 100},
+    "prefillMs": {"ceiling": 1500, "tolerance": 100},
+    "daemonCpuMs": {"ceiling": 1000, "tolerance": 50},
+    "engineCpuMs": {"ceiling": 5000, "tolerance": 300},
+    "daemonRssKiB": {"ceiling": 524288, "tolerance": 32768},
+    "engineRssKiB": {"ceiling": 524288, "tolerance": 32768},
+    "reuseLossPoints": {"ceiling": 5, "tolerance": 0.5},
+    "restartAndAttachMs": {"ceiling": 15000, "tolerance": 350},
+    "cold.clientFirstTokenMs": {"ceiling": 20000, "tolerance": 500},
+    "cold.settledMs": {"ceiling": 20000, "tolerance": 500},
+    "cold.prefillMs": {"ceiling": 20000, "tolerance": 500},
+    "cold.engineCpuMs": {"ceiling": 80000, "tolerance": 2000}
+  }
+}

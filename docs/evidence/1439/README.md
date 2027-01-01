@@ -101,6 +101,9 @@ reaps its children and removes the private directory on either outcome.
 
 ## Later A/B comparison
 
+Use the [native reinstall and paired calibration procedure](native-pairs.md)
+to prepare both targets and collect paired evidence with one driver revision.
+
 Run the same workload revision, locked dependencies for each checkout, pinned
 engine build and model, and runner when comparing the native versions. Keep
 each raw report and the exact revision, including engine fingerprint and hashes.

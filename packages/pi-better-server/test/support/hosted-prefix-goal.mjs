@@ -1,11 +1,9 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import background from '../../../pi-better-background-tasks/src/index.ts';
-import goal from '../../../pi-better-goal/src/index.ts';
 
 // Use the same registered Background tool as the hosted resource fixture.
 // The tiny language model only generates text. The command makes launch deterministic.
-export default function hostedPrefixGoal(pi) {
+export default function hostedPrefixGoal(pi, background, goal) {
   let spawn;
   background({ ...pi, registerTool(tool) {
     if (tool.name === 'bg_task_spawn') spawn = tool;
