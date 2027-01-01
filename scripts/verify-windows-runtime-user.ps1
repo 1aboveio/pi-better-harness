@@ -404,7 +404,13 @@ try {
                 Write-Host "Windows Embedded foregrounds (first reply/lifetime ms): $($times -join ', ')"
             }
         } catch { Write-Host 'Embedded timing unavailable.' }
-        if ($acceptanceFailed -or $cleanupErrors.Count) {
+        if (($acceptanceFailed -or $cleanupErrors.Count) -and $HarnessCheck -eq 'direct') {
+            try {
+                $diagnostic = [WindowsCorporateCapture]::ReadProductDiagnostic($timeline)
+                if ($diagnostic) { Write-Host "Windows installed Direct diagnostic (ordinary): $diagnostic" }
+                else { Write-Host 'Windows installed Direct diagnostic unavailable.' }
+            } catch { Write-Host 'Windows installed Direct diagnostic unavailable.' }
+        } elseif ($acceptanceFailed -or $cleanupErrors.Count) {
             try {
                 $diagnostics = @([WindowsCorporateCapture]::ReadEmbeddedDiagnostics($timeline))
                 if (!$diagnostics.Count) { Write-Host 'Windows Embedded diagnostic unavailable.' }

@@ -1,5 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-subagents/shared-operation-coordinator/src/shared-subagent-launch.ts. Do not edit directly.
 import { createHash, randomBytes } from "node:crypto";
+import { chargeSubagentDelegation } from "./subagent-delegation.domain.mjs";
+import { admitSharedSubagent, installSharedSubagentAdmission, SHARED_SUBAGENT_ADMISSION, sharedSubagentAdmissionStatus } from "./shared-subagent-admission.domain.mjs";
 import { installSharedSubagentChanges, SHARED_SUBAGENT_CHANGE_PAGE, SHARED_SUBAGENT_NOTIFICATION_PAGE } from "./shared-subagent-changes.domain.mjs";
 export const SHARED_EXECUTION_CAPACITY = 32;
 const INSPECTION_MS = 1000;
@@ -14,6 +16,8 @@ export function installSharedSubagentJournal(context) {
             ('table', 'shared_subagent_notifications_v1', 'shared_subagent_notifications_v1'),
             ('table', 'shared_subagent_slots_v1', 'shared_subagent_slots_v1'),
             ('table', 'shared_subagent_inspection_v1', 'shared_subagent_inspection_v1'),
+            ('table', 'shared_subagent_launch_rate_v1', 'shared_subagent_launch_rate_v1'),
+            ('table', 'shared_subagent_launch_queue_v1', 'shared_subagent_launch_queue_v1'),
             ('index', 'shared_subagent_attempt_intent_v1', 'shared_subagent_attempts_v1'),
             ('index', 'shared_subagent_attempt_page_v1', 'shared_subagent_attempts_v1'),
             ('index', 'shared_subagent_goal_result_v1', 'shared_subagent_attempts_v1'),
@@ -66,6 +70,7 @@ export function installSharedSubagentJournal(context) {
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), token TEXT NOT NULL, until_ms INTEGER NOT NULL);
         `);
         installSharedSubagentChanges(context);
+        installSharedSubagentAdmission(context);
     });
 }
 export class SharedSubagentLaunchJournal {
@@ -129,17 +134,50 @@ export class SharedSubagentLaunchJournal {
         return this.transaction(() => {
             if (this.assertWriter(owner, key, writer).result !== null)
                 throw new Error("Subagent request already returned");
-            if (this.db.prepare("SELECT 1 FROM shared_background_active LIMIT 1 OFFSET ?").get(SHARED_EXECUTION_CAPACITY - count))
+            if (!this.slotsFree(count))
                 return false;
-            const insert = this.db.prepare("INSERT INTO shared_subagent_slots_v1(slot,owner,key) VALUES (?,?,?)");
-            const occupy = this.db.prepare("INSERT INTO shared_background_active(request_key) VALUES (?)");
-            for (let index = 0; index < count; index++) {
-                const slot = `shared-subagent-v1:${randomBytes(24).toString("hex")}`;
-                insert.run(slot, owner, key);
-                occupy.run(slot);
-            }
+            this.occupy(owner, key, count);
             return true;
         });
+    }
+    reserveBounded(owner, key, writer, count) {
+        if (!Number.isSafeInteger(count) || count < 1 || count > SHARED_SUBAGENT_ADMISSION.burst) {
+            return { admitted: false, reason: "launch-rate", retryAfterMs: 0 };
+        }
+        return this.transaction(() => {
+            if (this.assertWriter(owner, key, writer).result !== null)
+                throw new Error("Subagent request already returned");
+            const parent = JSON.stringify([writer.pid, writer.start]);
+            const result = admitSharedSubagent(this.context, parent, count, this.slotsFree(count));
+            if (result.admitted)
+                this.occupy(owner, key, count);
+            return result;
+        });
+    }
+    admissionStatus() {
+        this.alive();
+        return sharedSubagentAdmissionStatus(this.context);
+    }
+    chargeDelegation(owner, key, writer, delegation, id, continuation) {
+        return this.transaction(() => {
+            if (this.assertWriter(owner, key, writer).result !== null
+                || !this.db.prepare("SELECT 1 FROM shared_subagent_slots_v1 WHERE owner=? AND key=? AND id IS NULL LIMIT 1").get(owner, key)) {
+                throw new Error("Subagent delegation charge requires an outstanding reservation");
+            }
+            return chargeSubagentDelegation(this.context, delegation, id, continuation);
+        });
+    }
+    slotsFree(count) {
+        return !this.db.prepare("SELECT 1 FROM shared_background_active LIMIT 1 OFFSET ?").get(SHARED_EXECUTION_CAPACITY - count);
+    }
+    occupy(owner, key, count) {
+        const insert = this.db.prepare("INSERT INTO shared_subagent_slots_v1(slot,owner,key) VALUES (?,?,?)");
+        const occupy = this.db.prepare("INSERT INTO shared_background_active(request_key) VALUES (?)");
+        for (let index = 0; index < count; index++) {
+            const slot = `shared-subagent-v1:${randomBytes(24).toString("hex")}`;
+            insert.run(slot, owner, key);
+            occupy.run(slot);
+        }
     }
     free(slot) {
         this.db.prepare("DELETE FROM shared_subagent_slots_v1 WHERE slot=?").run(slot);
@@ -211,6 +249,15 @@ export class SharedSubagentLaunchJournal {
             this.assertWriter(owner, key, writer);
             this.db.prepare("UPDATE shared_subagent_intents_v1 SET result=? WHERE owner=? AND key=? AND result IS NULL").run(JSON.stringify(result), owner, key);
             this.release(owner, key, writer);
+        });
+    }
+    refuseSpawn(id, writer) {
+        return this.transaction(() => {
+            const row = this.lookup(id);
+            if (!row || !sameSharedSubagentWriter(row.writer, writer) || row.attempt.state !== "prepared"
+                || row.attempt.writerPid !== undefined || row.attempt.bootstrapped)
+                return false;
+            return this.settle(id, writer, "not_launched");
         });
     }
     settle(id, writer, outcome, notificationLabel, goalId) {
@@ -439,6 +486,8 @@ export class SharedSubagentLaunchJournal {
             this.free(slot.slot);
             return;
         }
+        if (child?.bootstrapped && pid === undefined)
+            return;
         if (!this.settle(row.id, slot.writer, "outcome_unknown"))
             return;
         const origin = child?.launchAuthority?.owner;

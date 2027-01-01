@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { StoreContext } from "./sqlite.ts";
 import { assertManagedLaunchRecoveryRecords, RECORD_STATES } from "./compatibility.ts";
 import { StoreError } from "./errors.ts";
+import { chargeSubagentDelegation, remainingSubagentStarts, type SubagentDelegation } from "./subagent-delegation.ts";
 
 export interface LaunchAttempt {
     id: string;
@@ -16,6 +17,7 @@ export interface LaunchAttempt {
     policyDigest?: string;
     capacityOwner: { pid: number; start: string };
     launchAuthority?: unknown;
+    delegation?: SubagentDelegation;
     recipe: unknown;
     permissions: unknown;
     token: string;
@@ -89,6 +91,16 @@ export class SubagentLaunchJournal {
     }
     current(epoch: number) {
         if (this.db.prepare("SELECT epoch FROM subagent_management WHERE singleton=1").get()?.epoch !== epoch) throw new Error("stale-runtime-epoch");
+    }
+    chargeDelegation(epoch: number, delegation: SubagentDelegation, id: string, continuation: boolean) {
+        return this.transaction(() => {
+            this.current(epoch);
+            return chargeSubagentDelegation(this.context, delegation, id, continuation);
+        });
+    }
+    remainingDelegationStarts(root: string) {
+        this.alive();
+        return remainingSubagentStarts(this.context, root);
     }
     read(owner: string, key: string): LaunchIntent | undefined {
         const row = this.db.prepare("SELECT * FROM subagent_launch_intents WHERE owner=? AND request_key=?").get(owner, key);

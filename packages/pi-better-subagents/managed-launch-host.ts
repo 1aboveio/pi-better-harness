@@ -18,7 +18,7 @@ import { openLaunchJournal, launchDigest } from "./managed-launch-journal.mjs";
 import { baseDir, nextRunId, processStartToken, listMetas, notifyRunRemoved, writeMeta, listActiveMetasForParent, effectiveStatus, readMeta, readParkRecord, runDir, updateParkRecord, isRunStorageBusy, type RunMeta } from "./registry.ts";
 import { recoverLaunchMetadata } from "./managed-launch-recovery.ts";
 import { assertSubagentHandoff } from "./managed-launch-ownership.ts";
-import { createOwnerCapacityGates } from "./capacity.mjs";
+import { createLaunchRate, createOwnerCapacityGates } from "./capacity.mjs";
 import { readConversationLease, releaseUnspawnedConversationLease } from "./continuation.ts";
 import { Worker } from "node:worker_threads";
 import { processExists } from "./spawn.ts";
@@ -26,7 +26,8 @@ import type { ManagedLaunchPort } from "./managed-launch-port.ts";
 import { CATALOG_MODEL_GRANT_VERSION, LAUNCH_GRANT_MAX_BYTES, newCatalogLaunch, parseQualifiedModel, readForegroundModels, withForegroundModels } from "./foreground-model-view.ts";
 import type { SharedSubagentLaunchJournal, SharedSubagentOwner } from "./shared-operation-coordinator/src/shared-subagent-launch.ts";
 import type { LaunchAttempt } from "./shared-operation-coordinator/src/subagent-launch.ts";
-import { sharedSubagentOwnerKey } from "./shared-operation-coordinator/src/shared-subagent-launch.ts";
+import { SUBAGENT_DELEGATION_LIMITS, type SubagentDelegation } from "./shared-operation-coordinator/src/subagent-delegation.ts";
+import { sameSharedSubagentWriter, sharedSubagentOwnerKey } from "./shared-operation-coordinator/src/shared-subagent-launch.ts";
 import { loadLaunchSnapshot } from "./catalog-runtime.ts";
 import type { SupervisorEvidenceScope } from "./supervisor-evidence.ts";
 import { stopRun } from "./stop.ts";
@@ -74,12 +75,16 @@ export class ManagedSubagentHost {
     private closeJournal: () => void;
     private epoch: number;
     private pending = 0;
+    private launchRate = createLaunchRate();
+    private managedRequests = new Map<string, number>();
     private registryCleanup?: Promise<void>;
     private requestSequence = 0;
     private requestRecords = new Map<number, any>();
     private foldRecord?: { kind: string; ids: readonly string[]; lastProgressAt: number; nextDeadline: number; recovery: string };
     private acceptedRequestLive = false;
-    private continuationWindow = { started: 0, admitted: 0 };
+    private nextContinuationAt = 0;
+    private continuationQueued = false;
+    private continuationWindow = { started: 0, checked: 0 };
     private continuationFailures = new Map<string, { failures: number; retryAt: number; reason: string }>();
     private workerHost?: { start(ctx?: unknown): void; close(): void; advancingWaits?(): any[]; service: { continuationReady: boolean } };
     private path: string;
@@ -87,6 +92,8 @@ export class ManagedSubagentHost {
     private sharedExits = new Set<string>();
     private sharedClosed = false;
     private known = new Map<string, any>();
+    private delegationWriters = new Map<number, RunMeta>();
+    private activeDelegations = new Map<string, Set<RunMeta>>();
     private healthClose?: () => void;
     private healthChanged?: (id: string) => void;
     private lifecycleMetrics = { passes: 0, entities: 0, deadlineLatenessMs: 0 };
@@ -240,10 +247,42 @@ export class ManagedSubagentHost {
         const cap = normalizeConcurrencyCap(loadConfig().maxConcurrent);
         return running + count <= cap && (!supervisor || supervision + count <= Math.max(1, cap - 1));
     }
+    private addDelegationWriter(meta: RunMeta) {
+        if (!meta.recipe?.allowNested && !meta.delegation) return;
+        const root = meta.delegation?.root ?? meta.rootRunId ?? meta.id;
+        const writers = this.activeDelegations.get(root) ?? new Set<RunMeta>();
+        writers.add(meta);
+        this.activeDelegations.set(root, writers);
+        this.delegationWriters.set(meta.pid, meta);
+    }
+    private removeDelegationWriter(meta: RunMeta) {
+        if (this.delegationWriters.get(meta.pid) === meta) this.delegationWriters.delete(meta.pid);
+        const root = meta.delegation?.root ?? meta.rootRunId ?? meta.id;
+        const writers = this.activeDelegations.get(root);
+        writers?.delete(meta);
+        if (!writers?.size) this.activeDelegations.delete(root);
+    }
+    private delegationCapacity(root: string) {
+        const writers = this.activeDelegations.get(root);
+        if (!writers) return SUBAGENT_DELEGATION_LIMITS.active;
+        for (const meta of writers) {
+            // A verified different identity or a missing PID proves this exact
+            // writer went away. An inaccessible start identity alone does not.
+            try { process.kill(meta.pid, 0); }
+            catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ESRCH") this.removeDelegationWriter(meta);
+                continue;
+            }
+            const start = processStartToken(meta.pid);
+            if (start && meta.pidStartTime && start !== meta.pidStartTime) this.removeDelegationWriter(meta);
+        }
+        return SUBAGENT_DELEGATION_LIMITS.active - writers.size;
+    }
     get cleaningRegistry() { return this.registryCleanup !== undefined; }
     get busy() { return this.pending > 0 || Boolean(this.failureResponse || this.failureWorkerExit) || this.cleaningRegistry; }
     status() {
         return { owner: "server", instanceId: this.instance, runtimeEpoch: this.epoch,
+            ...(this.shared && { admission: this.shared.journal.admissionStatus() }),
             lifecycle: { ...this.lifecycleMetrics, activeDeadlines: this.healthDue.size },
             inFlight: this.pending, failureFold: { worker: Boolean(this.failureWorker), inFlight: Boolean(this.failureResponse) }, continuationReady: this.workerHost?.service.continuationReady ?? false, continuationUnavailable: [...this.continuationFailures].map(([key, value]) => ({ key, ...value })), unresolvedAttempts: this.journal.unresolvedAttempts().filter((attempt: any) => !readMeta(attempt.id)).length };
     }
@@ -262,6 +301,9 @@ export class ManagedSubagentHost {
                 spawned: (session: string, key: string, _epoch: number, id: string, pid: number) => journal.spawned(session, key, owner, id, pid, sharedProcessStartToken(pid)),
                 finish: (session: string, key: string, _epoch: number, result: unknown) => journal.finish(session, key, owner, result),
                 attempt: (id: string) => journal.lookup(id)?.attempt,
+                chargeDelegation: (_epoch: number, delegation: SubagentDelegation, id: string, continuation: boolean) =>
+                    journal.chargeDelegation(this.current.ownerKey, this.current.key, owner, delegation, id, continuation),
+                remainingDelegationStarts: () => { throw new Error("Nested delegation is unavailable on the shared host"); },
                 unresolvedAttempts: () => [], lifecycleReasons: () => [], current: () => shared.verify(),
             };
             this.closeJournal = bindRuntimeOutcomeStore(root, sharedStore as Parameters<typeof bindRuntimeOutcomeStore>[1]);
@@ -383,6 +425,7 @@ export class ManagedSubagentHost {
         for (const meta of listMetas({ includeArchived: false })) if (meta.management?.root === this.root) {
             this.known.set(meta.id, meta);
             this.writerProofs.set(meta.id, { verified: false, checkedAt: Date.now(), unknownSince: Date.now() });
+            if (["running", "orphaned"].includes(meta.status) && meta.pid > 0) this.addDelegationWriter(meta);
         }
         if (listMetas({ includeArchived: false }).some(meta => meta.management?.root === this.root)) await this.initialize();
     }
@@ -468,20 +511,48 @@ export class ManagedSubagentHost {
                     const shared = host.shared;
                     if (!shared) {
                         const supervisor = Boolean(host.current.supervisorScope);
+                        const parent = host.current.delegatingWorker as SubagentDelegation | undefined;
+                        let refusal: string | undefined;
                         return {
                             get pending() { return gate.pending; },
-                            tryReserve: (count, cap) => host.managedCapacityAvailable(gate.pending + count, supervisor) && gate.tryReserve(count, cap),
+                            get refusal() { return refusal; },
+                            tryReserve(count, cap) {
+                                refusal = undefined;
+                                const needed = gate.pending + count;
+                                if (parent && needed > host.delegationCapacity(parent.root)) {
+                                    refusal = "Subagent tree concurrent capacity reached. Retry after a worker exits.";
+                                } else if (parent && needed > host.journal.remainingDelegationStarts(parent.root)) {
+                                    refusal = `Subagent delegation total start limit (${SUBAGENT_DELEGATION_LIMITS.starts}) reached.`;
+                                }
+                                if (refusal || !host.managedCapacityAvailable(needed, supervisor) || !gate.tryReserve(count, cap)) return false;
+                                if (host.current.continuation) host.nextContinuationAt = Date.now() + 125;
+                                else if (!supervisor) {
+                                    refusal = host.launchRate(count, JSON.stringify([host.current.pid, host.current.start]));
+                                    if (refusal) { gate.release(count); return false; }
+                                }
+                                return true;
+                            },
                             commit: gate.commit,
                             release: gate.release,
                         };
                     }
                     const { ownerKey, key } = host.current;
+                    let refusal: string | undefined;
                     return {
                         get pending() { return gate.pending; },
+                        get refusal() { return refusal; },
                         tryReserve(count, cap) {
+                            refusal = undefined;
                             if (!gate.tryReserve(count, cap)) return false;
                             let reserved = false;
-                            try { return reserved = shared.journal.reserve(ownerKey, key, shared.owner, count); }
+                            try {
+                                const result = shared.journal.reserveBounded(ownerKey, key, shared.owner, count);
+                                if (!result.admitted) {
+                                    refusal = `Subagent capacity unavailable (${result.reason}). ${result.retryAfterMs
+                                        ? `Retry with a new launch request after ${result.retryAfterMs} ms.` : "Reduce the batch size."}`;
+                                }
+                                return reserved = result.admitted;
+                            }
                             finally { if (!reserved) gate.release(count); }
                         },
                         commit: count => gate.commit(count),
@@ -489,6 +560,18 @@ export class ManagedSubagentHost {
                     };
                 },
                 attempt: () => host.shared ? `sa_${Date.now().toString(36)}_${randomBytes(12).toString("hex")}` : nextRunId(),
+                chargeDelegation(id, prior, rootRunId) {
+                    const parent = host.current.delegatingWorker as SubagentDelegation | undefined;
+                    const delegation = prior
+                        ? prior.delegation ?? { root: rootRunId ?? prior.id, depth: 1 }
+                        : parent ? { root: parent.root, depth: parent.depth + 1 } : { root: id, depth: 1 };
+                    if (parent && parent.root !== delegation.root) throw new Error("Cannot continue a conversation from another delegation tree.");
+                    if (!host.shared && host.delegationCapacity(delegation.root) < 1) throw new Error("Subagent tree concurrent capacity reached. Retry after a worker exits.");
+                    if (!host.journal.chargeDelegation(host.epoch, delegation, id, Boolean(prior))) {
+                        throw new Error("Subagent start already reserved. Reconcile the original attempt.");
+                    }
+                    return delegation;
+                },
                 workerCommand: args => ({ file: process.execPath, fileArgs: [fileURLToPath(new URL("./managed-worker.mjs", import.meta.url)), ...args] }),
                 snapshot: async configuration => {
                     if (host.shared || host.current.supervisorScope) return loadLaunchSnapshot(configuration);
@@ -517,6 +600,7 @@ export class ManagedSubagentHost {
                     const preflightDigest = launchDigest(JSON.parse(readFileSync(input.preflightPath, "utf8")));
                     const policyDigest = input.policyPath ? launchDigest(JSON.parse(readFileSync(input.policyPath, "utf8"))) : undefined;
                     const attempt = host.journal.prepare(host.current.ownerKey, host.current.key, host.epoch, { ...input, preflightDigest, policyDigest,
+                        delegation: input.recoveryMeta.delegation,
                         ...(host.shared && { sdkMain: host.sharedSdkMain }),
                         capacityOwner: { pid: host.current.pid, start: host.current.start },
                         launchAuthority: host.current.supervisorScope
@@ -530,7 +614,12 @@ export class ManagedSubagentHost {
                         ...(host.shared && { shared: 1, generationLease: host.shared.generationLease !== undefined }) }) };
                 },
                 spawned: (id, pid) => { host.journal.spawned(host.current.ownerKey, host.current.key, host.epoch, id, pid, processStartToken(pid)); setImmediate(() => host.healthChanged?.(id)); },
-                published: meta => { if (!host.shared) host.known.set(meta.id, meta); },
+                published: meta => {
+                    if (!host.shared) {
+                        host.known.set(meta.id, meta);
+                        host.addDelegationWriter(meta);
+                    }
+                },
                 ...(host.shared && { observeExit(id: string, exit: Promise<void>) {
                     // Exit completion can reject after a terminal run file is
                     // written, for example if assignment publication is busy.
@@ -539,6 +628,18 @@ export class ManagedSubagentHost {
                         host.sharedExits.add(id);
                         host.publishSharedExit(id, true);
                     });
+                }, spawnRefused(id: string) {
+                    const shared = host.shared!;
+                    shared.verify();
+                    shared.journal.refuseSpawn(id, shared.owner);
+                } }),
+                ...(!host.shared && { observeExit(id: string, exit: Promise<void>) {
+                    const clear = () => {
+                        const meta = host.known.get(id) as RunMeta | undefined;
+                        const writer = meta && host.delegationWriters.get(meta.pid);
+                        if (writer?.id === id) host.removeDelegationWriter(writer);
+                    };
+                    void exit.then(clear, clear);
                 } }),
             };
             const cwd = this.root;
@@ -581,12 +682,18 @@ export class ManagedSubagentHost {
     }
     private dispatchContinuation(park: any, run: () => Promise<"resumed" | "held" | "skipped">) {
         const now = Date.now();
-        if (now - this.continuationWindow.started >= 1000) this.continuationWindow = { started: now, admitted: 0 };
-        if (this.continuationWindow.admitted >= 32) return Promise.resolve("skipped" as const);
+        if (this.pending >= 16 || this.continuationQueued || (now < this.nextContinuationAt && this.nextContinuationAt <= now + 125)) {
+            return Promise.resolve("skipped" as const);
+        }
         const retryKey = `${park.waitId}:${park.generation}`;
         const failure = this.continuationFailures.get(retryKey);
-        if (failure && Date.now() < failure.retryAt) return Promise.resolve("skipped" as const);
-        this.continuationWindow.admitted++;
+        if (failure && now < failure.retryAt) return Promise.resolve("skipped" as const);
+        if (now < this.continuationWindow.started || now - this.continuationWindow.started >= 1000) {
+            this.continuationWindow = { started: now, checked: 0 };
+        }
+        if (this.continuationWindow.checked >= 32) return Promise.resolve("skipped" as const);
+        this.continuationWindow.checked++;
+        this.continuationQueued = true;
         this.pending++;
         const requestId = ++this.requestSequence;
         this.requestRecords.set(requestId, { kind: 'continuation-request', id: requestId, waitId: park.waitId, runId: park.runId,
@@ -596,6 +703,8 @@ export class ManagedSubagentHost {
         const result = this.tail.catch(() => undefined).then(async () => {
             const saved = this.journal.attempt(park.runId)?.launchAuthority;
             if (!saved) throw new Error("Captured continuation launch authority unavailable");
+            const prior = readMeta(park.runId);
+            if (prior?.delegation && this.delegationCapacity(prior.delegation.root) < 1) return "skipped" as const;
             const permissions = intersectContinuationPermissions(saved.permissions, this.readPermissions?.());
             const key = `continuation:${park.waitId}:${park.generation}`;
             this.current = { ...saved, key, baseKey: key, priorRunId: park.runId, continuation: true, launchAuthority: saved,
@@ -617,7 +726,7 @@ export class ManagedSubagentHost {
             // result would leave this exact generation ready despite refusal.
             if (!dispatched) throw error;
             return "skipped" as const;
-        }).finally(() => { this.requestRecords.delete(requestId); this.acceptedRequestLive = false; this.pending--; });
+        }).finally(() => { this.requestRecords.delete(requestId); this.acceptedRequestLive = false; this.continuationQueued = false; this.pending--; });
         this.tail = result;
         return result;
     }
@@ -630,12 +739,37 @@ export class ManagedSubagentHost {
         })) }, content: [{ type: "text", text: `Original launch ${status}; no replacement attempt was dispatched.` }] };
     }
     handle(command: Record<string, unknown>, onAccepted?: (id: string) => void, admitting = () => true) {
-        if (Object.keys(command).some(key => !["id", "type", "authority"].includes(key))) return Promise.reject(new Error("unsupported launch field"));
-        return this.dispatch(() => {
+        const fields = this.shared ? ["id", "type", "authority", "requestClass"] : ["id", "type", "authority"];
+        if (Object.keys(command).some(key => !fields.includes(key))) return Promise.reject(new Error("unsupported launch field"));
+        if (this.shared) {
+            return Promise.resolve().then(() => {
+                const record = this.grant(command.authority);
+                this.shared!.verify();
+                const launch = record.tool.startsWith("subagent_spawn");
+                if (command.requestClass !== undefined && command.requestClass !== (launch ? "launch" : "control")) {
+                    throw new Error("not_accepted: Subagent request class does not match the launch grant");
+                }
+                if (!launch) return this.sharedControl(record);
+                return this.dispatch(() => {
+                    if (!admitting()) throw new Error("not_accepted: Embedded admissions are fenced");
+                    const current = this.grant(command.authority);
+                    if (!current.tool.startsWith("subagent_spawn")) throw new Error("not_accepted: Subagent launch grant changed");
+                    return current;
+                }, command.authority, onAccepted);
+            });
+        }
+        return Promise.resolve().then(() => {
             const record = this.grant(command.authority);
-            if (record.tool.startsWith("subagent_spawn") && !admitting()) throw new Error("not_accepted: Embedded admissions are fenced");
-            return record;
-        }, command.authority, onAccepted);
+            const parent = JSON.stringify([record.pid, record.start]);
+            const count = this.managedRequests.get(parent) ?? 0;
+            if (count >= 4) throw new Error("not_accepted: This parent's Subagent launch queue is full. Retry after 250 ms.");
+            this.managedRequests.set(parent, count + 1);
+            return this.dispatch(() => this.grant(command.authority), command.authority, onAccepted).finally(() => {
+                const remaining = this.managedRequests.get(parent)! - 1;
+                if (remaining) this.managedRequests.set(parent, remaining);
+                else this.managedRequests.delete(parent);
+            });
+        });
     }
 
     /** Trusted in-process entry point. Only the runtime can supply evidence grants. */
@@ -759,6 +893,9 @@ export class ManagedSubagentHost {
     }
 
     private dispatch(admit: () => any, authority?: unknown, onAccepted?: (id: string) => void, supervisorScope?: SupervisorEvidenceScope) {
+        if (this.pending >= (this.shared ? 4 : supervisorScope ? 15 : 14)) {
+            return Promise.reject(new Error("not_accepted: Subagent launch queue is full. Retry after 250 ms."));
+        }
         this.pending++;
         const requestId = ++this.requestSequence;
         this.requestRecords.set(requestId, { kind: 'launch-request', id: requestId, phase: 'queued-unaccepted',
@@ -773,7 +910,6 @@ export class ManagedSubagentHost {
             }
             const modelView = needsModelView ? readForegroundModels(foregroundModelView) : undefined;
             this.shared?.verify();
-            if (this.shared && !record.tool.startsWith("subagent_spawn")) return this.sharedControl(record);
             if (this.shared) {
                 const params = record.params;
                 const jobs = record.tool === "subagent_spawn_batch" ? params?.jobs?.map((job: object) => ({ ...params.shared, ...job })) : [params];
@@ -805,7 +941,11 @@ export class ManagedSubagentHost {
                 return this.recoveredResult(intent);
             }
             try {
-                this.current = { ...record, ownerKey, authority, supervisorScope, grantDigest: authority ? launchDigest(granted) : undefined };
+                const worker = this.delegationWriters.get(record.pid);
+                const delegatingWorker = !supervisorScope && worker && worker.pidStartTime === record.start
+                    ? worker.delegation ?? { root: worker.rootRunId ?? worker.id, depth: 1 } : undefined;
+                if (delegatingWorker && !worker?.recipe?.allowNested) throw new Error("Nested delegation was not admitted for this worker.");
+                this.current = { ...record, ownerKey, authority, supervisorScope, delegatingWorker, grantDigest: authority ? launchDigest(granted) : undefined };
                 this.acceptedRequestLive = true;
                 await this.initialize();
                 this.api.events.emit("pi-better-sandbox:policy", { state: "enabled", ...record.permissions });
@@ -947,6 +1087,10 @@ export class ManagedSubagentHost {
                 if (shared.journal.settle(id, shared.owner, meta.status, label, goalId) && (label !== undefined || goalId)) {
                     shared.wakeRecipient?.(origin);
                 }
+            } else if (row && sameSharedSubagentWriter(row.writer, shared.owner)) {
+                // This path is reached only from the actual child's exit handle.
+                // Incomplete publication gives us no trustworthy work result.
+                shared.journal.settle(id, shared.owner, "outcome_unknown");
             }
         } catch (error) {
             if ((error as { code?: string }).code === "store-busy") {

@@ -34,7 +34,7 @@ import { currentSandboxPermissions } from "./permission-policy.ts";
 import { assertWaitToolDependencies, createToolDescriptor, OPERATION_BRIDGE_ENV_KEYS, OPERATIONS_ENABLED_ENV } from "./operation-bridge-types.ts";
 import { requestResumeAdmission } from "./worker-waits.ts";
 import { Worker } from "node:worker_threads";
-import { existsSync, writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { existsSync, writeFileSync, mkdirSync, realpathSync, renameSync, statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
@@ -167,13 +167,16 @@ import {
     validateBatchPlan,
 } from "./batch.mjs";
 import {
+    createLaunchRate,
     formatCapacityRejectMessage,
     getSharedCapacityGate,
+    withLaunchRate,
 } from "./capacity.mjs";
 import { buildHealthCallbackDelivery } from "./completion.ts";
 import { cancelCallbackBatch, getCallbackBatcher, packCallbackBatch, setCallbackBatchContext } from "./shared-callback-batcher.ts";
 let managementPort: import("./managed-launch-port.ts").ManagedLaunchPort | undefined;
 let directNavigatorOwner: DirectOwner | undefined;
+const directLaunchRate = createLaunchRate();
 const ownedByThisParent = (meta: Partial<RunMeta>) => managementPort ? managementPort.owns(meta) : ownedByFrontend(meta as RunMeta);
 const supervisedMetas = () => managementPort ? managementPort.supervised() : listMetasForParent(process.pid);
 import { completionCallbackFields, failureAttentionFields, healthCallbackFields } from "./callback-fields.ts";
@@ -2592,7 +2595,8 @@ function discoveredSkillsFromContext(ctx: { getSystemPromptOptions?: () => { ski
 
 function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-port.ts").ManagedLaunchPort, generationFd?: number) {
     managementPort = managed;
-    const hosted = !managed && isHostedRuntime(pi.events);
+    const worker = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-better-subagents.managed-worker.v1")] === true;
+    const hosted = !managed && (worker || isHostedRuntime(pi.events));
     const profile = managed || hosted ? undefined : foregroundProfile(PiCodingAgent.getAgentDir(), "subagents", {
         client: new URL("./runtime-client/src/runtime/client.mjs", import.meta.url), verifyState: verifyManagedFallbackState,
     });
@@ -2774,7 +2778,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     const countRunning = () => directStorage.getStore() || directSelected() ? foreground.runningCount :
         listActiveMetasForParent(managed?.owner.pid ?? process.pid).filter((meta) =>
             (!managed || meta.spawnPidStartTime === managed.owner.start) && effectiveStatus(meta) === "running").length;
-    const capacityGate = () => managed ? managed.capacity(countRunning) : getSharedCapacityGate(countRunning);
+    const capacityGate = () => {
+        if (managed) return managed.capacity(countRunning);
+        const gate = getSharedCapacityGate(countRunning);
+        return directStorage.getStore() ? withLaunchRate(gate, directLaunchRate) : gate;
+    };
     // Supervised worker operations: the Background observed-waits service owns
     // durable records, this extension owns the trusted transport its children
     // talk to. Both are absent in a standalone Subagents install, which is why
@@ -3234,6 +3242,8 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         const direct = directStorage.getStore() ? foreground : undefined;
         const supervisorScope = managed?.supervisorScope;
         if (direct && (resume || p.session_id || p.allow_nested)) throw new Error("Conversation continuation and nested delegation require Managed execution.");
+        const id = internal?.assignedRunId ?? managed?.attempt() ?? nextRunId();
+        const delegation = managed?.chargeDelegation?.(id, resume?.prior, resume?.rootRunId);
         const { resolveChildClosure, resolveChildLaunch, configSnapshot } = await import("./child-dependencies.mjs");
         const { resolveSubagentWorkspace, linkedWorktreeGitDir } = await import("./git-workspace.ts");
         const { workspaceChoice, restoreWorkspace, discardWorkspace, markWorkspaceWriter } = await import("./isolated-workspace.ts");
@@ -3322,9 +3332,6 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         // .git/ inside the writable root for Git-mutating sandboxed subagents.
         const sandboxEnabled = permissionPlan.sandboxEnabled;
 
-        // An auto-resume carries the attempt id the coordinator already published;
-        // a fresh or manual launch allocates a new one.
-        const id = internal?.assignedRunId ?? managed?.attempt() ?? nextRunId();
         // Attempt identity (`id`) and conversation identity (`sessionId`) are
         // separate. A continuation keeps the native session; only the attempt is new.
         const sessionId = resume ? resume.conversation.sessionId : id;
@@ -3378,6 +3385,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
         let evidence: Awaited<ReturnType<typeof import("./supervisor-evidence.ts")["openSupervisorEvidence"]>> | undefined;
         let launchScratch: string | undefined;
         let committed = false;
+        let prepared = false;
         let createdWorkspace = false;
         try {
             if (!resume) mkdirSync(childSessionDir, { recursive: true });
@@ -3906,6 +3914,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 timing.ceilingAt = Math.min(timing.lifetimeAt, resume.prior.timing?.ceilingAt ?? Infinity, timing.ceilingAt!);
             }
             const meta: RunMeta = {
+                ...(delegation && { delegation }),
                 ...(supervision && { purpose: "supervision" }),
                 assignment,
                 outcomeSupport: { version: 1, available: Boolean(assignment), ...(!assignment ? { reason: direct
@@ -3968,6 +3977,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             if (isolated) markWorkspaceWriter(isolated,id);
             const managedEnv = managed?.beforeSpawn({ id, sessionId, lease: lease!.token, leasePath: lease!.path,
                 preflightPath, policyPath: taskRuntime?.policyPath, permissions: permissionPlan, recipe, recoveryMeta: meta });
+            prepared = managedEnv !== undefined;
             if (direct && JSON.stringify(resolveSubagentPermissions(pi, p.sandbox)) !== JSON.stringify(permissionPlan)) {
                 throw new Error("Subagent permissions changed during launch. Retry under the current profile.");
             }
@@ -3981,7 +3991,6 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     ...(workerBridge?.env ?? {}),
                     ...(managedEnv ?? {}),
                 } }));
-            managed?.spawned(id, spawned.pid);
             internal?.onSpawned?.();
             // Record process identity (pgid, start-time token) so health
             // reconciliation can tell a supervised child from a recycled pid
@@ -4025,7 +4034,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 const current = readMeta(runId);
                 if (current?.status === "running") enforceTiming(pi, current, Date.now());
             }, HEALTH_TICK_MS);
-            managed?.observeExit?.(id, exitCompletion);
+            // The adapter acknowledges a registered child, even when durable
+            // spawn publication fails. The actual exit handler is already armed.
+            try { managed?.spawned(id, spawned.pid); }
+            finally { managed?.observeExit?.(id, exitCompletion); }
             writeMeta(meta);
             managed?.published?.(meta);
             committed = true;
@@ -4070,6 +4082,10 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             // must not keep running unsupervised; its log goes with the
             // attempt, because a record without metadata can never be read.
             if (!committed) {
+                if (prepared && !spawned) {
+                    try { managed?.spawnRefused?.(id); }
+                    catch (cleanupError) { console.error(`Cannot record pre-spawn refusal for ${id}:`, cleanupError); }
+                }
                 evidence?.close();
                 const { abortUncommittedLaunch } = await import("./launch-abort.ts");
                 await abortUncommittedLaunch(id, {
@@ -4402,7 +4418,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
             // batch cannot oversubscribe after this check and before writeMeta.
             const gate = capacityGate();
             if (!gate.tryReserve(1, maxConcurrent)) {
-                throw new Error(`Max concurrent subagents (${maxConcurrent}) reached. Stop or let some finish first.`);
+                throw new Error(gate.refusal ?? `Max concurrent subagents (${maxConcurrent}) reached. Stop or let some finish first.`);
             }
 
             let reserved = 1;
@@ -4465,7 +4481,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     if (extra > 0 && !gate.tryReserve(extra, activeConcurrencyCap())) {
                         gate.release(1);
                         reserved = 0;
-                        throw new Error(`Choosing split needs ${catalog.jobs.length} subagent slots, but only one was free. Nothing was launched.`);
+                        throw new Error(gate.refusal ?? `Choosing split needs ${catalog.jobs.length} subagent slots, but only one was free. Nothing was launched.`);
                     }
                     reserved += extra;
                     const launched: { name?: string; id: string; modelNote?: string }[] = [];
@@ -4498,7 +4514,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                     }],
                     details: { status: "launched" as const, launched: true, runId: id, sessionId: meta.sessionId },
                 };
-            } catch (err) {
+        } catch (err) {
                 if (reserved === 1) gate.release(1);
                 else if (reserved > 0) gate.release(reserved);
                 throw err;
@@ -4652,7 +4668,7 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 });
                 if (!gate.tryReserve(p.jobs.length, maxConcurrent)) {
                     // Race: capacity changed between plan and reserve.
-                    throw new Error(formatCapacityRejectMessage({
+                    throw new Error(gate.refusal ?? formatCapacityRejectMessage({
                         jobCount: p.jobs.length,
                         runningCount: countRunning(),
                         pendingCount: gate.pending,
@@ -4759,7 +4775,9 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 reservedRemaining = 0;
             }
 
-            return batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
+            const result = batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
+            if (skipped.length && gate.refusal) result.content[0]!.text += `\n${gate.refusal}`;
+            return result;
         },
     });
 
@@ -4843,6 +4861,20 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 throw new Error("Unknown Direct run in this foreground session.");
             }
             try {
+                const park = typeof target === "string" ? parkedWaitForRun(target) : null;
+                if (park) {
+                    const context = ctx as ExtensionContext | undefined;
+                    const origin = verifiedOriginFromContext(context);
+                    const recipient = park.meta.assignment?.recipient;
+                    const workspace = recipient?.workspace ?? park.record.ownerWorkspace ?? park.meta.callbackOrigin?.cwd;
+                    const sessionId = recipient?.sessionId ?? park.record.ownerSessionId ?? park.meta.callbackOrigin?.sessionId;
+                    const branchId = recipient?.branchId ?? park.record.ownerBranchId;
+                    if (!context || !origin || !sessionId || origin.sessionId !== sessionId
+                        || !workspace || realpathSync(origin.cwd) !== realpathSync(workspace)
+                        || (branchId && !branchContains(context, branchId))) {
+                        throw new Error("The exact parked assignment owner is required.");
+                    }
+                }
                 if (typeof target === "string" && await cancelParkedForUi?.(target, "cancelled by subagent_stop; the automatic resume is cancelled")) {
                     renderWidget();
                     syncHealthTicker();

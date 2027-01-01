@@ -1,4 +1,4 @@
-import { existsSync, watch, writeFileSync } from "node:fs";
+import { existsSync, renameSync, watch, writeFileSync } from "node:fs";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createServer } from "node:http";
@@ -125,10 +125,37 @@ export default function offline(pi: ExtensionAPI) {
     baseUrl: "https://example.invalid", apiKey: "offline-fixture", api: "openai-completions",
     models: [{ id: "gpt-4.1", name: "Offline launch fixture", input: ["text"], reasoning: false,
       contextWindow: 128000, maxTokens: 2048, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-    streamSimple(model) {
+    streamSimple(model, context) {
       turn++;
       const stream = createAssistantMessageEventStream();
       const gate = process.env.LAUNCH_RELEASE!, entered = process.env.LAUNCH_ENTERED!;
+      const nested = context.messages.filter(message => message.role === "user").at(-1);
+      const prompt = typeof nested?.content === "string" ? nested.content : nested?.content.map(part => part.type === "text" ? part.text : "").join("");
+      const level = /^delegation-level-([1-4])$/.exec(prompt ?? "")?.[1];
+      if (level && process.env.LAUNCH_NESTED_EVIDENCE) {
+        const directory = process.env.LAUNCH_NESTED_EVIDENCE;
+        if (turn === 1) writeFileSync(join(directory, `nested-${level}-writer.json`), JSON.stringify({ pid: process.pid }));
+        const result = context.messages.filter(message => message.role === "toolResult" && message.toolName === "subagent_spawn").at(-1);
+        if (result) {
+          const file = join(directory, `nested-${level}-tool-result.json`);
+          writeFileSync(`${file}.tmp`, JSON.stringify(result));
+          renameSync(`${file}.tmp`, file);
+        }
+        const content = result ? [{ type: "text", text: "Nested fixture finished." }]
+          : [{ type: "toolCall", id: `nested-${level}`, name: "subagent_spawn", arguments: {
+            prompt: `delegation-level-${Number(level) + 1}`, model: "openai/gpt-4.1", callback: false,
+            tools: "read", skills: [], isolation: false, sandbox: false, allow_nested: true,
+          } }];
+        const reason = result ? "stop" : "toolUse";
+        const message = { role: "assistant", content, api: model.api, provider: model.provider, model: model.id,
+          stopReason: reason, timestamp: Date.now(), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
+            totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } as const;
+        queueMicrotask(() => {
+          stream.push({ type: "done", reason, message: message as any });
+          stream.end();
+        });
+        return stream;
+      }
       if (turn === 1) {
         const proof = JSON.stringify({ pid: process.pid, model: model.id });
         writeFileSync(entered, proof);

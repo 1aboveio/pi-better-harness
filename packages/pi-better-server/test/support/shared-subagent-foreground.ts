@@ -8,6 +8,8 @@ import type { startSharedEmbeddedBackground } from "../../src/runtime/embedded.t
 import { foregroundProfile } from "../../../pi-better-subagents/shared-runtime-profile.ts";
 // @ts-expect-error Generated canonical Background admission identity implementation.
 import { readAdmissionStartToken } from "../../src/runtime/domain/background-service/process-identity.domain.mjs";
+// @ts-expect-error Generated canonical Subagent admission identity implementation.
+import { processStartToken } from "../../src/runtime/domain/subagents/process-identity.mjs";
 
 export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
@@ -36,13 +38,16 @@ export default function (pi: ExtensionAPI) {
         ? join(getAgentDir(), "npm/node_modules/pi-better-harness") : undefined;
       const generationApi = harness && await import(pathToFileURL(join(harness, "extensions/runtime-generation/generation.ts")).href);
       const generation = generationApi && generationApi.retainInstalledGeneration(getAgentDir(), harness);
+      const legacySource = process.env.SHARED_SUBAGENT_SOURCE_TREE;
       const { startSharedEmbeddedBackground, stageSharedEmbeddedBackground } = await import(generation
         ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-server/src/runtime/embedded.ts")).href
-        : "../../src/runtime/embedded.ts");
+        : legacySource ? pathToFileURL(join(legacySource, "packages/pi-better-server/src/runtime/embedded.ts")).href
+          : "../../src/runtime/embedded.ts");
       phase("embeddedModule");
       const launchClient = generation
         ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-subagents/managed-launch-client.ts")).href
-        : "../../../pi-better-subagents/managed-launch-client.ts";
+        : legacySource ? pathToFileURL(join(legacySource, "packages/pi-better-subagents/managed-launch-client.ts")).href
+          : "../../../pi-better-subagents/managed-launch-client.ts";
       const options = { sharedSubagents: true,
         ordinarySubagents: process.env.SHARED_SUBAGENT_ORDINARY === "1", generationLease: generation?.leaseFd };
       host = await startSharedEmbeddedBackground(getAgentDir(), options);
@@ -66,6 +71,7 @@ export default function (pi: ExtensionAPI) {
         finally { rmSync(path, { force: true }); }
       };
       publish("ready", JSON.stringify({ pid: host!.pid, root: host!.root, instance: host!.instanceId,
+        backgroundStart: readAdmissionStartToken(process.pid),
         piPackageDir: getPackageDir(), piVersion: VERSION,
         sharedSubagentAuthority: hello.capabilities?.includes("runtime-shared-subagent-v1"), sharedSubagentRefusal: host?.sharedSubagentRefusal,
         version: host!.serverVersion, identity: host!.serverIdentity, sessionId: ctx.sessionManager.getSessionId(), branchId: ctx.sessionManager.getLeafId(), startupMs: phases }));
@@ -107,7 +113,52 @@ export default function (pi: ExtensionAPI) {
               await client.subscribe({ background: true, cwd: ctx.cwd, sessionId: `unrelated-${index}` });
             }
             result = { ...await host!.client.request("runtime_subagent_metrics"), ...(measuredPid !== undefined && { presenceChecks }) };
-          } else if (request.tool === "subagent-state") result = host!.capabilityActivity().subagents;
+          } else if (request.tool === "launch-adapter-pressure") {
+            const route = profile.embeddedRoute("subagent", { admission: true });
+            if (!route) throw new Error("Pressure fixture needs a serving Embedded route");
+            const client = route.connect();
+            const senders = [route.connect(), route.connect()];
+            try {
+              const ready = await client.ready;
+              await Promise.all(senders.map(sender => sender.ready));
+              const grants = join(route.root, "subagent-launch-admission");
+              mkdirSync(grants, { mode: 0o700, recursive: true });
+              const start = processStartToken(process.pid);
+              const branchIds = ctx.sessionManager.getBranch().map(entry => entry.id);
+              const ownedFiles: string[] = [];
+              const issue = (tool: string, params: object, requestClass: "launch" | "control") => {
+                const id = randomUUID(), secret = randomBytes(32).toString("hex"), path = join(grants, `${id}.json`);
+                writeFileSync(path, JSON.stringify({ version: 1, id, secretHash: createHash("sha256").update(secret).digest("hex"),
+                  instanceId: ready.instanceId, owner: { workspace, sessionId, branchId: ctx.sessionManager.getLeafId() },
+                  branchIds, pid: process.pid, start, key: id, tool, params }), { mode: 0o600, flag: "wx" });
+                ownedFiles.push(path);
+                return { authority: { id, secret }, ...(ready.capabilities?.includes("runtime-subagent-request-class-v1") && { requestClass }) };
+              };
+              try {
+                const burst = async (tool: string) => {
+                  const state = route.capabilityActivity?.()?.subagents?.state;
+                  const launches = Array.from({ length: 64 }, () => issue("subagent_spawn", { allow_nested: true }, "launch"));
+                  const control = issue(tool, { id: request.params.id }, "control");
+                  let checks = 0;
+                  process.kill = (pid, signal) => {
+                    if (pid === process.pid && signal === 0) checks++;
+                    return originalKill(pid, signal);
+                  };
+                  const pending = launches.map((grant, i) => senders[i % senders.length]!.request("runtime_launch_subagent", grant).catch(error => String(error)));
+                  const response = await client.request("runtime_launch_subagent", control);
+                  const checksAtControl = checks;
+                  const replies = await Promise.all(pending);
+                  return { state, response, checksAtControl, queueRefusals: replies.filter(reply => String(reply).includes("queue is full")).length };
+                };
+                const cold = await burst("subagent_result");
+                const warm = await burst("subagent_stop");
+                result = { cold, warm, metrics: await client.request("runtime_subagent_metrics") };
+              } finally {
+                process.kill = originalKill;
+                for (const path of ownedFiles) rmSync(path, { force: true });
+              }
+            } finally { client.close(); senders.forEach(sender => sender.close()); }
+          } else if (request.tool === "subagent-state") result = profile.embeddedRoute("subagent", { admission: true })?.capabilityActivity?.()?.subagents;
           else if (request.tool === "attach") {
             detachRecipient?.();
             detachRecipient = profile.attachEmbeddedSubagentRecipient({
