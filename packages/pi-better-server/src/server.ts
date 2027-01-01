@@ -12,7 +12,7 @@ import { ConnectionControl } from "./control.ts";
 import { checkHello, SERVER_VERSION } from "./handshake.ts";
 import { defaultServerDir, ensureServerDir, socketPathFor } from "./paths.ts";
 import { MoveService } from "./move/service.ts";
-import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, isHostedInputType, LineDecoder, MOVE_COMMANDS, type CancelRunCommand, type HostedInputCommand, type MoveCommand, type ServerMessage } from "./protocol.ts";
+import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, isHostedInputType, LineDecoder, MOVE_COMMANDS, type CancelRunCommand, type HostedInputCommand, type MoveCommand, type RetiredPresentationSnapshot, type ServerMessage } from "./protocol.ts";
 import { SessionRegistry, type SessionRegistryOptions } from "./registry.ts";
 import { NativeClientHost, NATIVE_HOST_COMMANDS } from "./remote-client/host.ts";
 import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, sameOwner, validateDaemonOwnerIdentity } from "./daemon-owner.ts";
@@ -20,7 +20,7 @@ import { readOwnBuild, readStagedRuntime } from "./startup/artifact.ts";
 import { canonicalStateDir, commitActivationStop, compatibleUpgrade, hasActivationReservations, readActivationJournal } from "./startup/activation.ts";
 import { admitDaemonStartup, checkStartupAdmission, startupIntentFromEnv } from "./startup/admission.ts";
 import type { IdleSessionsLease, UpgradeRequest } from "./startup/managed-types.ts";
-import { HostedSession } from "./hosted-session.ts";
+import { HostedSession, RetiredSnapshotError } from "./hosted-session.ts";
 import { readLifecycleConfig, type LifecycleConfig } from "./lifecycle-config.ts";
 import { runtimeRoot, verifyWindowsRuntimeState } from "./runtime/root.ts";
 import { startTaskExpiry } from "./runtime/task-expiry.ts";
@@ -767,6 +767,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             return;
           }
           const hosted = registry.get(sessionId);
+          const presentationRefresh = type === "client_snapshot" && command.presentationRefresh === true && command.includeHostedInputs !== true;
           observingHostedSession = hosted !== undefined && !hosted.isDisposed &&
             ["client_snapshot", "subscribe", "acquire_control", "get_available_thinking_levels", "get_available_models"].includes(type);
           if (hosted && !hosted.isDisposed && CONTROL_COMMANDS.has(type)) {
@@ -774,6 +775,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           }
           if (!hosted) {
             const reason = registry.resumeError(sessionId);
+            if (presentationRefresh && !reason && registry.entry(sessionId)) {
+              return reply({ sessionId, data: { snapshotStatus: "retired", replacementReady: false } satisfies RetiredPresentationSnapshot });
+            }
             send(failure(id, type, reason ? `Session ${sessionId} failed to resume: ${reason}` : `Session not open: ${sessionId}`, sessionId));
             return;
           }
@@ -808,13 +812,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           if (type === "client_snapshot") {
             if (socket.destroyed) return;
             const ownership = registry.ownership.peek(sessionId);
-            const data = await new Promise<unknown>((resolve, reject) => {
-              const closed = () => reject(new Error('Read caller disconnected'));
-              socket.once('close', closed);
-              void hosted.clientSnapshot(command.includeHostedInputs === true).then(resolve, reject).finally(() => socket.off('close', closed));
-            });
-            if (registry.get(sessionId) !== hosted || hosted.isDisposed || registry.ownership.peek(sessionId) !== ownership) {
+            let data: Record<string, unknown> | undefined;
+            try {
+              data = await new Promise<Record<string, unknown>>((resolve, reject) => {
+                const closed = () => reject(new Error('Read caller disconnected'));
+                socket.once('close', closed);
+                void hosted.clientSnapshot(command.includeHostedInputs === true).then(resolve, reject).finally(() => socket.off('close', closed));
+              });
+            } catch (error) {
+              if (!(error instanceof RetiredSnapshotError)) throw error;
+            }
+            if (!registry.entry(sessionId) || registry.ownership.peek(sessionId) !== ownership) {
               throw new Error("Session snapshot access was revoked");
+            }
+            const current = registry.get(sessionId);
+            if (!data || current !== hosted || hosted.isDisposed) {
+              if (!presentationRefresh) throw new RetiredSnapshotError();
+              return reply({ sessionId, data: { snapshotStatus: "retired", replacementReady: Boolean(current && !current.isDisposed) } satisfies RetiredPresentationSnapshot });
             }
             return reply({ sessionId, data });
           }

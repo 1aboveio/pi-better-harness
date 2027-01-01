@@ -64,6 +64,9 @@ export type HostedInputSnapshot = { status: "unavailable" } | {
   queuedMessageIds: string[];
 };
 
+/** A presentation refresh that could not sample its retired runtime. Contains no snapshot data. */
+export type RetiredPresentationSnapshot = { snapshotStatus: "retired"; replacementReady: boolean };
+
 export function receivedHostedInput(messageId: string): HostedInputReceipt {
   return { messageId, received: { status: "confirmed" }, handedToPi: { status: "unknown" },
     history: { status: "unknown" }, modelRequest: { status: "unknown" } };
@@ -214,7 +217,7 @@ export type ClientCommand = HelloCommand | DaemonCommand | ControlCommand | Sess
   | { id?: string; type: "runtime_restart"; instanceId: string }
   | { id?: string; type: "runtime_upgrade_status" }
   | { id?: string; type: "client_reload"; sessionId: string }
-  | { id?: string; type: "client_snapshot"; sessionId: string; includeHostedInputs?: boolean };
+  | { id?: string; type: "client_snapshot"; sessionId: string; includeHostedInputs?: boolean; presentationRefresh?: boolean };
 
 export type DaemonResponse =
   | { id?: string; type: "response"; command: "runtime_cancellation_status" | "runtime_cancel_task" | "runtime_query_cancellation"; success: true; data: unknown }

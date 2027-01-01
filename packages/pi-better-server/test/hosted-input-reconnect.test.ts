@@ -448,19 +448,21 @@ test("read loss is unavailable and a fence denies in-flight snapshots, receipts 
   const snapshotReady = new Promise<void>(resolve => { ready = resolve; });
   const letReplyProceed = new Promise<void>(resolve => { proceed = resolve; });
   const snapshot = hosted.clientSnapshot.bind(hosted);
+  let snapshotsCaptured = 0;
   t.mock.method(hosted, "clientSnapshot", async (includeHostedInputs: boolean) => {
     const result = await snapshot(includeHostedInputs);
     assert.ok(JSON.stringify(result).includes(image.data));
-    ready();
+    if (++snapshotsCaptured === 2) ready();
     await letReplyProceed;
     return result;
   });
   const inFlight = a.request({ type: "client_snapshot", sessionId, includeHostedInputs: true });
+  const presentation = a.request({ type: "client_snapshot", sessionId, presentationRefresh: true });
   await snapshotReady;
   try { await owner.call({ type: "move_fence", sessionId, moveId: "reconnect-revocation" }); }
   finally { proceed(); }
   for (const response of await Promise.all([
-    inFlight, a.request({ type: "get_hosted_input_receipt", sessionId, messageId: "private" }),
+    inFlight, presentation, a.request({ type: "get_hosted_input_receipt", sessionId, messageId: "private" }),
     a.request({ type: "client_snapshot", sessionId }), a.request({ type: "subscribe", sessionId, sinceSeq: 0 }),
     a.request({ type: "get_messages", sessionId }),
   ])) {

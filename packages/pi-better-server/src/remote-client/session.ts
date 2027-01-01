@@ -3,7 +3,7 @@ import { posix, win32 } from "node:path";
 import { buildContextEntries, buildSessionContext, SettingsManager, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import type { DaemonClient } from "../client.ts";
 import { hasHostedInputDeliveryEvidence, HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, HOSTED_INPUT_SNAPSHOT_CAPABILITY, receivedHostedInput,
-  type CancellationIdentity, type CancellationReceipt, type HostedInputIdentity, type HostedInputReceipt, type HostedInputSnapshot, type HostedInputType, type RetrievedQueue } from "../protocol.ts";
+  type CancellationIdentity, type CancellationReceipt, type HostedInputIdentity, type HostedInputReceipt, type HostedInputSnapshot, type HostedInputType, type RetiredPresentationSnapshot, type RetrievedQueue } from "../protocol.ts";
 import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
 
@@ -1096,10 +1096,17 @@ export class RemoteClientSession {
     }
     this.presentationRefresh = (async () => {
       const previous = this.cache.snapshot;
-      const snapshot = await this.request("client_snapshot") as ClientSnapshot;
+      const snapshot = await this.request("client_snapshot", { presentationRefresh: true }) as ClientSnapshot | RetiredPresentationSnapshot;
+      if (this.detached || this.failed || this.reconciling || this.cache.snapshot !== previous) return;
+      if (snapshot && "snapshotStatus" in snapshot) {
+        if (snapshot.snapshotStatus !== "retired" || typeof snapshot.replacementReady !== "boolean") throw new Error("Invalid presentation snapshot response");
+        // A live replacement is ready for a fresh snapshot. During a close, the
+        // next generation event can trigger reconciliation after re-subscription.
+        if (snapshot.replacementReady) await this.reconcile();
+        return;
+      }
       validateSnapshot(snapshot);
       if (snapshot.sessionId !== this.sessionId) throw new Error("client_snapshot returned a different session");
-      if (this.detached || this.failed || this.reconciling || this.cache.snapshot !== previous) return;
       if (snapshot.generation !== this.generation) { await this.reconcile(); return; }
       // Keep the live message/lifecycle cursor: this request may cover later events
       // still in transit. Only replace presentation data omitted by native events.

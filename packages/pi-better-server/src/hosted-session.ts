@@ -18,6 +18,11 @@ type InputTarget = { ownershipEpoch: number; generation: string; runId: string; 
   cwd: string; sessionFile: string | null; leafId: string | null };
 type PromptOptions = { images?: RpcCommandImages; streamingBehavior?: "steer" | "followUp" };
 
+/** A read lost its runtime. The daemon still needs to check session ownership. */
+export class RetiredSnapshotError extends Error {
+  constructor() { super("Session runtime changed during snapshot"); }
+}
+
 function ok(id: string | undefined, command: string, data?: unknown): RpcResponse {
   return { ...(id !== undefined ? { id } : {}), type: "response", command, success: true, ...(data !== undefined ? { data } : {}) } as RpcResponse;
 }
@@ -190,7 +195,7 @@ export class HostedSession {
 
   /** A single JS-turn snapshot plus cursor; the native client subscribes after this cursor. */
   async clientSnapshot(includeHostedInputs = false): Promise<Record<string, unknown>> {
-    if (this.disposed) throw new Error("Session runtime is closed; explicitly reopen the session");
+    if (this.disposed) throw new RetiredSnapshotError();
     this.operations++;
     const record = ++this.operationCounter;
     this.operationRecords.set(record, { source: 'client-snapshot', lastProgressAt: Date.now() });
@@ -219,7 +224,8 @@ export class HostedSession {
   private async readClientSnapshot(includeHostedInputs: boolean): Promise<Record<string, unknown>> {
     const session = this.session;
     const models = await session.modelRuntime.getAvailable();
-    if (this.disposed || this.inputs?.canRead() === false) throw new Error("Session snapshot access was revoked");
+    if (this.inputs?.canRead() === false) throw new Error("Session snapshot access was revoked");
+    if (this.disposed) throw new RetiredSnapshotError();
     const manager = session.sessionManager;
     const commands = session.extensionRunner.getRegisteredCommands().map((entry) => ({ name: entry.invocationName, description: entry.description }));
     const snapshot = {
