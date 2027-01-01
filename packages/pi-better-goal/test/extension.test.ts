@@ -14,7 +14,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 
-import extension, { goalArgumentCompletions, toolContext } from "./extension-fixture.js";
+import extension, { goalArgumentCompletions, loadGoalExtension, toolContext } from "./extension-fixture.js";
 import { continuationStateEntry, createContinuationState, createGoalSnapshot, currentGoalSnapshot, goalSetEntry, type ContinuationState } from "../src/goal-state.js";
 import { goalPreferencesPath } from "../src/preferences.js";
 import type { PermissionHold } from "../src/permission-hold.js";
@@ -553,6 +553,120 @@ test("declared goal continuation rechecks background activity before waking", as
 
   assert.equal(messages.length, 0, "new background activity during the grace period cancels the wake");
 });
+
+test("a zero retry limit holds on the first check without reporting a repeated outcome", async (t) => {
+  const { default: factory } = await loadGoalExtension({
+    PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES: "0",
+    PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS: "50",
+  });
+  const h = createContinuationHarness(undefined, { factory });
+  t.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  await h.commands.get("goal")?.handler("check the first result", h.ctx);
+  await h.handlers.get("agent_start")?.({}, h.ctx);
+  await h.declareNextAction();
+  await h.handlers.get("agent_end")?.({ messages: [{ role: "toolResult", toolName: "read", content: [{ type: "text", text: "new result" }] }] }, h.ctx);
+  await h.handlers.get("agent_settled")?.({}, h.ctx);
+  const held = latestContinuationState(h.entries);
+  assert.equal(held?.blocked, true);
+  assert.equal(held?.noProgressRetries, 0);
+  assert.equal(h.messages.length, 1);
+  assert.match(held?.wake?.reason ?? "", /retry limit is (?:set to )?0/i);
+  const { systemPrompt } = await invokeBeforeAgentStart(h.handlers, h.ctx);
+  assert.match(systemPrompt, /retry limit is (?:set to )?0/i);
+  assert.doesNotMatch(systemPrompt, /held for no progress/);
+});
+
+test("legacy holds keep the evidence summary in /goal alongside both counters", async (t) => {
+  const h = createContinuationHarness(undefined, { hasUI: true });
+  const goal = createGoalSnapshot("check the build");
+  h.entries.push(
+    { type: "custom", customType: "pi-better-goal", data: goalSetEntry(goal, "command") },
+    { type: "custom", customType: "pi-better-goal", data: continuationStateEntry({
+      ...createContinuationState(goal.goalId), blocked: true, noProgressRetries: 10, lastEvidenceSummary: "bash, read",
+    }) },
+  );
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  t.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
+  await h.commands.get("goal")?.handler("", h.ctx);
+  const text = h.notifications.at(-1)?.message ?? "";
+  assert.match(text, /bash, read/);
+  assert.match(text, /10\/10 identical retries/);
+  assert.match(text, /0\/10 sends/);
+});
+
+test("fresh background results spend the automatic send allowance without consuming identical retries", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const { default: factory } = await loadGoalExtension({
+    PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES: "3",
+    PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS: "50",
+  });
+  const h = createContinuationHarness(undefined, { factory });
+  const work = fixtureBackgroundWork(h);
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  await h.commands.get("goal")?.handler("inspect each result", h.ctx);
+  for (let result = 1; result <= 51; result++) {
+    work.start();
+    await h.handlers.get("agent_start")?.({}, h.ctx);
+    work.finish();
+    await h.handlers.get("agent_end")?.({ messages: [] }, h.ctx);
+    await h.handlers.get("agent_settled")?.({}, h.ctx);
+    t.mock.timers.tick(60_000);
+    await flushPromises();
+    const state = latestContinuationState(h.entries);
+    assert.equal(state?.noProgressRetries, 0);
+    assert.equal(state?.wake?.sends, Math.min(result, 50), `result ${result}`);
+    assert.equal(h.messages.length, 1 + Math.min(result, 50), "kickoff is not an automatic send");
+  }
+  const held = latestContinuationState(h.entries);
+  assert.equal(held?.blocked, true);
+  assert.equal(held?.wake?.reason, "Automatic continuation limit reached");
+  const status = await h.tools.get("get_goal")!.execute("inspect", {}, undefined, undefined, toolContext(h.ctx));
+  const text = (status.content[0] as { text: string }).text;
+  assert.match(text, /50\/50 sends/);
+  assert.match(text, /0\/3 identical retries/);
+  await h.handlers.get("session_shutdown")?.({}, h.ctx);
+
+  const restored = createContinuationHarness(undefined, { factory });
+  t.after(() => restored.handlers.get("session_shutdown")?.({}, restored.ctx));
+  restored.entries.push(...structuredClone(h.entries));
+  await restored.handlers.get("session_start")?.({ reason: "reload" }, restored.ctx);
+  assert.deepEqual(latestContinuationState(restored.entries), held);
+  assert.equal(restored.messages.length, 0);
+  await restored.commands.get("goal")?.handler("resume", restored.ctx);
+  assert.equal(restored.messages.length, 1);
+  assert.equal(latestContinuationState(restored.entries)?.blocked, false);
+  assert.equal(latestContinuationState(restored.entries)?.wake?.sends ?? 0, 0);
+});
+
+for (const [retries, sends, expectedReason] of [
+  [3, 50, "Stopped after 3 identical retries"],
+  [10, 3, "Automatic continuation limit reached"],
+] as const) {
+  test(`identical outcomes report the binding limit with ${retries} retries and ${sends} sends`, async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+    const { default: factory } = await loadGoalExtension({
+      PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES: String(retries),
+      PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS: String(sends),
+    });
+    const h = createContinuationHarness(undefined, { factory });
+    t.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
+    const nextStep = todoContinuationSteps(h.events, 4);
+    await h.handlers.get("session_start")?.({}, h.ctx);
+    await h.commands.get("goal")?.handler("check the build", h.ctx);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await settleNetworkFailure(h, nextStep);
+      t.mock.timers.tick(240_000);
+      await flushPromises();
+    }
+    const held = latestContinuationState(h.entries);
+    assert.equal(h.messages.length, 4);
+    assert.equal(held?.blocked, true);
+    assert.equal(held?.wake?.sends, 3);
+    assert.equal(held?.noProgressRetries, 3);
+    assert.equal(held?.wake?.reason, expectedReason);
+  });
+}
 
 test("identical autonomous outcomes hold continuation across conversation until explicit resume", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
@@ -1656,10 +1770,7 @@ for (const flag of ["PI_BETTER_GOAL_DISABLE_WAKE", "PI_BETTER_EXTENSION_DISABLE_
   test(`${flag} leaves an idle standalone Goal one manual turn per click`, async t => {
     t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
     isolatePreferences(t);
-    const original = process.env[flag];
-    process.env[flag] = "1";
-    t.after(() => { if (original === undefined) delete process.env[flag]; else process.env[flag] = original; });
-    const fresh = await import(`${new URL("../src/index.ts", import.meta.url).href}?manual-${flag}`);
+    const fresh = await loadGoalExtension({ [flag]: "1" });
     const h = createContinuationHarness(undefined, { factory: fresh.default, hasUI: true, mode: "tui" });
     const sessionId = "manual";
     Object.assign(h.ctx.sessionManager, { getSessionId: () => sessionId });
@@ -1695,37 +1806,27 @@ test("wake-disabled observation preserves an exhausted hold without automatic ha
   assert.equal(held?.noProgressRetries, 10);
   await first.handlers.get("session_shutdown")?.({}, first.ctx);
 
-  const overrides = {
+  const fresh = await loadGoalExtension({
     PI_BETTER_GOAL_DISABLE_WAKE: "1",
     PI_BETTER_GOAL_IDLE_CONTINUATION_DELAY_MS: "0",
-  };
-  const previous = new Map(Object.keys(overrides).map((key) => [key, process.env[key]]));
-  try {
-    Object.assign(process.env, overrides);
-    const fresh = await import(`${new URL("../src/index.ts", import.meta.url).href}?wake-disabled`);
-    const h = createContinuationHarness(undefined, { factory: fresh.default, hasUI: true, mode: "tui" });
-    const work = fixtureBackgroundWork(h);
-    h.entries.push(...structuredClone(first.entries));
-    await h.handlers.get("session_start")?.({}, h.ctx);
-    await h.commands.get("goal")?.handler("settings auto-continue on", h.ctx);
-    assert.equal(panelRequest(h.events, { action: "state" }).autoContinue, false, "the environment overrides the saved preference");
-    assert.deepEqual(latestContinuationState(h.entries), held);
-    work.start();
-    await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
-    work.finish();
-    await h.handlers.get("agent_settled")?.({}, h.ctx);
-    assert.deepEqual(latestContinuationState(h.entries), held);
-    const before = h.messages.length;
-    t.mock.timers.tick(10_000);
-    await flushPromises();
-    assert.equal(h.messages.length, before);
-    await h.handlers.get("session_shutdown")?.({}, h.ctx);
-  } finally {
-    for (const [key, value] of previous) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
+  });
+  const h = createContinuationHarness(undefined, { factory: fresh.default, hasUI: true, mode: "tui" });
+  t.after(() => h.handlers.get("session_shutdown")?.({}, h.ctx));
+  const work = fixtureBackgroundWork(h);
+  h.entries.push(...structuredClone(first.entries));
+  await h.handlers.get("session_start")?.({}, h.ctx);
+  await h.commands.get("goal")?.handler("settings auto-continue on", h.ctx);
+  assert.equal(panelRequest(h.events, { action: "state" }).autoContinue, false, "the environment overrides the saved preference");
+  assert.deepEqual(latestContinuationState(h.entries), held);
+  work.start();
+  await invokeBeforeAgentStart(h.handlers, h.ctx, "base");
+  work.finish();
+  await h.handlers.get("agent_settled")?.({}, h.ctx);
+  assert.deepEqual(latestContinuationState(h.entries), held);
+  const before = h.messages.length;
+  t.mock.timers.tick(10_000);
+  await flushPromises();
+  assert.equal(h.messages.length, before);
 });
 
 test("in-flight wake audits cannot survive pause, Escape, resume, replacement, completion, interactive input, foreground start, session replacement, settings disable or shutdown", async (t) => {
