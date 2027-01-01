@@ -194,7 +194,7 @@ function editorFixture() {
   return { editor, tui, ui, ctx, widget: () => widget, offer: text => previewSuggestion(ctx, text) };
 }
 
-function fullscreenFixture(t) {
+function fullscreenFixture(t, { copyOnSelect = true, host = tui => tui } = {}) {
   let input, current;
   const noop = () => {};
   const terminal = {
@@ -203,12 +203,14 @@ function fullscreenFixture(t) {
   };
   const copies = [];
   const tui = new TuiAltScreen(terminal, false, undefined, {
+    copyOnSelect,
     copySelection: async text => { copies.push(text); return true; },
   });
+  const extensionTui = host(tui);
   const { editor, ctx } = editorFixture();
   ctx.ui.setWidget = (_, factory) => {
     if (current) { current.dispose(); tui.removeChild(current); }
-    current = factory?.(tui);
+    current = factory?.(extensionTui);
     if (current) tui.addChild(current);
   };
   tui.addChild(editor);
@@ -216,19 +218,85 @@ function fullscreenFixture(t) {
   tui.start();
   t.after(() => { current?.dispose(); tui.stop(); });
   const sent = [];
-  const offer = question => previewSuggestion(ctx, question, undefined, () => sent.push(question));
+  const offer = (question, review) => previewSuggestion(ctx, question, review, () => sent.push(question));
   const screen = () => { tui.renderNow(); return tui.getScreenLines().map(stripTerminalSequences); };
   const locate = text => {
     const lines = screen();
     const y = lines.findIndex(line => line.includes(text));
     assert.ok(y >= 0, `Missing ${text} in ${lines.join("\n")}`);
-    return { x: lines[y].indexOf(text) + 1, y: y + 1 };
+    return { x: visibleWidth(lines[y].slice(0, lines[y].indexOf(text))) + 1, y: y + 1 };
   };
-  const click = ({ x, y }) => {
-    input(`\x1b[<0;${x};${y}M`);
-    input(`\x1b[<0;${x};${y}m`);
-  };
-  return { copies, sent, offer, screen, locate, click };
+  const press = ({ x, y }) => input(`\x1b[<0;${x};${y}M`);
+  const drag = ({ x, y }) => input(`\x1b[<32;${x};${y}M`);
+  const release = ({ x, y }) => input(`\x1b[<0;${x};${y}m`);
+  const click = point => { press(point); release(point); };
+  return { copies, sent, offer, screen, locate, press, drag, release, click, input, copy: () => tui.copyActiveSelectionToClipboard() };
+}
+
+test("a pending hint waits for a drag to start and recovers when the terminal cancels the press", async t => {
+  const f = fullscreenFixture(t);
+  const pending = Promise.withResolvers();
+  const question = "Check deployment?";
+  f.offer(question, () => pending.promise);
+  const word = f.locate("deployment");
+  f.press(word);
+  pending.resolve(true);
+  await tick();
+  assert.equal(f.screen()[word.y - 1].trim(), `${question}  [ Send ]`);
+  f.input("\x1b[O"); // Focus out cancels the drag without sending a release to the editor.
+  f.input("\x1b[I");
+  assert.equal(f.screen()[word.y - 1].trim(), `Recommended · ${question}  [ Send ]`);
+  assert.deepEqual(f.copies, []);
+  assert.deepEqual(f.sent, []);
+});
+
+for (const [adopt, hint] of [[true, "Recommended"], [false, "Review first"]]) {
+  for (const gesture of ["double-click", "triple-click", "drag"]) {
+    for (const copyOnSelect of [false, true]) {
+      const timing = copyOnSelect ? "before release" : "before manual copy";
+      test(`${gesture} keeps the original text when ${hint} arrives ${timing}`, async t => {
+        const f = fullscreenFixture(t, { copyOnSelect });
+        const pending = Promise.withResolvers();
+        const question = "Check deployment?";
+        let reviews = 0;
+        f.offer(question, () => { reviews++; return pending.promise; });
+        const word = f.locate("deployment");
+        await tick();
+        assert.equal(reviews, 1);
+        const middle = { x: word.x + 4, y: word.y };
+        const end = gesture === "drag" ? { x: word.x + 9, y: word.y } : middle;
+        if (gesture === "drag") {
+          f.press(word);
+          f.drag(end);
+        } else {
+          f.click(middle);
+          if (gesture === "triple-click") f.click(middle);
+          f.press(middle);
+        }
+        if (!copyOnSelect) f.release(end);
+        f.screen();
+        pending.resolve(adopt);
+        await tick();
+        const during = f.screen();
+        if (copyOnSelect) f.release(end);
+        else {
+          assert.deepEqual(f.copies, []);
+          assert.equal(await f.copy(), true);
+        }
+        const selected = gesture === "triple-click" ? question : "deployment";
+        // The second click in a triple-click already copied the word in auto mode.
+        assert.deepEqual(f.copies, copyOnSelect && gesture === "triple-click" ? ["deployment", selected] : [selected]);
+        assert.equal(during[word.y - 1].trim(), `${question}  [ Send ]`);
+        assert.equal(f.screen()[word.y - 1].trim(), `${question}  [ Send ]`);
+        assert.deepEqual(f.sent, []);
+        f.click({ x: 75, y: word.y });
+        assert.equal(f.screen()[word.y - 1].trim(), `${hint} · ${question}  [ Send ]`);
+        assert.equal(reviews, 1);
+        f.click(f.locate("Send"));
+        assert.deepEqual(f.sent, [question]);
+      });
+    }
+  }
 }
 
 test("triple-click copies just the suggestion through Pi's native selection path", t => {
@@ -240,6 +308,143 @@ test("triple-click copies just the suggestion through Pi's native selection path
   f.click(word);
   f.click(word);
   assert.deepEqual(f.copies, ["quoting", question]);
+  assert.deepEqual(f.sent, []);
+});
+
+test("triple-click preserves the suggestion for manual copy when auto-copy is off", async t => {
+  const f = fullscreenFixture(t, { copyOnSelect: false });
+  const question = "检查 deployment 吗？";
+  f.offer(question);
+  const word = f.locate("deployment");
+  f.click(word);
+  f.click(word);
+  f.click(word);
+  assert.deepEqual(f.copies, []);
+  await f.copy();
+  assert.deepEqual(f.copies, [question]);
+  assert.deepEqual(f.sent, []);
+});
+
+for (const copyOnSelect of [true, false]) test(`triple-click keeps inherited selection coordinates (auto-copy ${copyOnSelect})`, async t => {
+  const f = fullscreenFixture(t, {
+    copyOnSelect,
+    host: tui => new Proxy(tui, {
+      get(target, key) {
+        const value = target[key];
+        if (value && (key === "selectionAnchor" || key === "selectionFocus")) {
+          return Object.create(value, { row: { get: () => value.row } });
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  });
+  const question = "检查 deployment 吗？";
+  f.offer(question);
+  const word = f.locate("deployment");
+  f.click(word);
+  f.click(word);
+  f.click(word);
+  if (!copyOnSelect) {
+    assert.deepEqual(f.copies, []);
+    assert.equal(await f.copy(), true);
+  }
+  assert.deepEqual(f.copies, copyOnSelect ? ["deployment", question] : [question]);
+  assert.deepEqual(f.sent, []);
+});
+
+for (const failure of ["throw", "throw after write", "reject", "return false"]) {
+  test(`clipboard ${failure} keeps the selected suggestion without retrying the whole line`, async t => {
+    let attempts = 0;
+    const f = fullscreenFixture(t, {
+      host: tui => new Proxy(tui, {
+        get(target, key) {
+          if (key === "copyActiveSelectionToClipboard") return () => {
+            attempts++;
+            if (failure === "throw after write") void target.copyActiveSelectionToClipboard();
+            if (failure === "reject") return Promise.reject(new Error("clipboard unavailable"));
+            if (failure === "return false") return Promise.resolve(false);
+            throw new Error("clipboard unavailable");
+          };
+          const value = target[key];
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
+    });
+    const question = "Check deployment?";
+    f.offer(question);
+    const word = f.locate("deployment");
+    f.click(word);
+    f.click(word);
+    f.click(word);
+    await tick();
+    assert.equal(attempts, 1);
+    const expected = failure === "throw after write" ? ["deployment", question] : ["deployment"];
+    assert.deepEqual(f.copies, expected);
+    assert.equal(await f.copy(), true);
+    assert.deepEqual(f.copies, [...expected, question]);
+    assert.deepEqual(f.sent, []);
+    f.click(f.locate("Send"));
+    assert.deepEqual(f.sent, [question]);
+  });
+}
+
+// Only the extension sees the incompatible interface. Pi still owns mouse
+// dispatch, the native selection and clipboard delivery.
+for (const [scenario, overrides, set, copyOnSelect = true] of [
+  ["missing selection field", { selectionGranularity: undefined }],
+  ["changed point format", { selectionAnchor: { row: 1 }, selectionFocus: { row: 1 } }],
+  ["changed clipboard method", { copyActiveSelectionToClipboard: true }],
+  ["clipboard method getter throws", { get copyActiveSelectionToClipboard() { throw new Error("unavailable"); } }],
+  ["unknown copy preference", { getCopyOnSelect: () => "off" }],
+  ["unavailable selection getter", { get selectionAnchor() { throw new Error("unavailable"); } }],
+  ["read-only focus", {}, (target, key, value) => key !== "selectionFocus" && Reflect.set(target, key, value)],
+  ["read-only press state", {}, (target, key, value) => key !== "selectionPressActive" && Reflect.set(target, key, value)],
+  ["ignored anchor write with manual copy", {}, (target, key, value) => key === "selectionAnchor" || Reflect.set(target, key, value), false],
+  ["row lost while narrowing selection", {}, (target, key, value) => {
+    if (key === "selectionAnchor" && value.col !== 0) return Reflect.set(target, key, { col: value.col });
+    return Reflect.set(target, key, value);
+  }],
+]) test(`incompatible Pi host falls back to native line selection: ${scenario}`, async t => {
+  const f = fullscreenFixture(t, {
+    copyOnSelect,
+    host: tui => new Proxy(tui, {
+      get(target, key) {
+        if (Object.hasOwn(overrides, key)) return overrides[key];
+        const value = target[key];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+      set,
+    }),
+  });
+  const question = "Check deployment?";
+  f.offer(question);
+  const nativeLine = f.screen().find(line => line.includes(question)).trimEnd();
+  assert.ok(nativeLine.endsWith("[ Send ]"));
+  const word = f.locate("deployment");
+  f.click(word);
+  f.click(word);
+  f.click(word);
+  if (!copyOnSelect) {
+    assert.deepEqual(f.copies, []);
+    await f.copy();
+  }
+  assert.deepEqual(f.copies, copyOnSelect ? ["deployment", nativeLine] : [nativeLine]);
+  assert.deepEqual(f.sent, []);
+  f.click(f.locate("Send"));
+  assert.deepEqual(f.sent, [question]);
+});
+
+test("clipped suggestions retain native word and line selection without Send", t => {
+  const f = fullscreenFixture(t);
+  f.offer("Check " + "deployment ".repeat(22) + "?");
+  const visible = f.screen().find(line => line.includes("deployment")).trim();
+  assert.ok(visible.endsWith("…"));
+  const firstLetter = f.locate("deployment");
+  f.click(firstLetter);
+  f.click(firstLetter);
+  assert.deepEqual(f.copies, ["deployment"]);
+  f.click(firstLetter);
+  assert.deepEqual(f.copies, ["deployment", visible]);
   assert.deepEqual(f.sent, []);
 });
 
@@ -273,9 +478,11 @@ test("a mounted suggestion follows live TUI mode changes and preserves the edito
     for (const mode of [initial, initial === "regular" ? "fullscreen" : "regular", initial]) {
       tui.mode = mode;
       preview.invalidate();
-      assert.equal(editor.render(80).some(line => line.includes(question)), mode === "regular");
-      const rows = preview.render(80);
-      assert.equal(rows.some(line => line.includes("[ Send ]")), mode === "fullscreen");
+      const rows = editor.render(80);
+      const cursor = rows.find(line => line.includes(CURSOR_MARKER));
+      assert.ok(cursor.includes("\x1b[2m" + question));
+      assert.equal(cursor.includes("[ Send ]"), mode === "fullscreen");
+      assert.deepEqual(preview.render(80), []);
       editor.setText("draft");
       assert.equal(editor.getText(), "draft");
       assert.ok(!editor.render(80).some(line => line.includes(question)));
@@ -288,66 +495,83 @@ test("a mounted suggestion follows live TUI mode changes and preserves the edito
   }
 });
 
-test("fullscreen sends only from the separate button, once per offer, without touching the draft", t => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("fullscreen only sends from the visible inline button in an empty editor", () => {
   const { editor, tui, ctx, widget } = editorFixture();
   tui.mode = "fullscreen";
   const question = "检查一下 CSV quoting 的测试？";
   const sent = [];
-  const offer = () => previewSuggestion(ctx, question, undefined, () => sent.push(question));
+  const original = editor.handleMouse;
   editor.setText("draft");
-  offer();
-  const first = widget();
-  const [line, control] = first.render(60);
-  assert.equal(line, question);
-  assert.ok(control.endsWith("[ Send ]"));
-  assert.equal(visibleWidth(control), 60);
-  const mouse = (component, type, x, extra) => component.handleMouse({type, x, y: 1, width: 60, button: "left", ...extra});
-  for (const type of ["press", "release", "click", "drag", "wheel"]) {
-    assert.equal(mouse(first, type, 2, { y: 0 }), undefined);
-  }
-  assert.equal(mouse(first, "press", 55, {shift: true}), undefined);
-  mouse(first, "click", 55);
-  mouse(first, "press", 55);
-  first.invalidate();
-  first.render(60);
-  mouse(first, "click", 55);
-  mouse(first, "press", 55);
+  previewSuggestion(ctx, question, undefined, () => sent.push(question));
+  const render = () => editor.render(60).map(stripTerminalSequences);
+  assert.ok(!render().some(line => line.includes(question) || line.includes("[ Send ]")));
+  editor.setText("");
+  const rows = render();
+  assert.equal(rows.length, 3);
+  assert.equal(rows[1].trim(), question + "  [ Send ]");
+  const start = visibleWidth(rows[1].split("[")[0]);
+  const mouse = (type, x = start, extra) => editor.handleMouse({ type, x, y: 1, width: 60, button: "left", ...extra });
+  const click = x => { mouse("press", x); mouse("release", x); mouse("click", x); };
+  click(start - 1);
+  click(start + 8);
+  mouse("press", start, { shift: true });
+  mouse("click");
+  mouse("press");
+  widget().invalidate();
+  render();
+  mouse("click");
+  mouse("press");
   tui.hasOverlay = () => true;
-  mouse(first, "click", 55);
+  mouse("click");
   tui.hasOverlay = () => false;
   ctx.hasPendingMessages = () => true;
-  mouse(first, "press", 55);
-  mouse(first, "click", 55);
+  click(start);
   ctx.hasPendingMessages = () => false;
-  assert.deepEqual(sent, []);
-  const click = component => { mouse(component, "press", 55); mouse(component, "release", 55); mouse(component, "click", 55); };
-  click(first);
-  assert.equal(widget(), undefined);
-  offer();
-  assert.ok(!widget().render(60).some(row => row.includes("[ Send ]")));
-  click(first);
-  click(widget());
-  assert.deepEqual(sent, [question]);
-  t.mock.timers.tick(501);
-  assert.ok(widget().render(60).at(-1).endsWith("[ Send ]"));
-  click(widget());
-  assert.deepEqual(sent, [question, question]);
+  mouse("press");
+  editor.setText("draft");
+  mouse("click");
   assert.equal(editor.getText(), "draft");
+  editor.setText("");
+  render();
+  mouse("press");
+  editor.render(40);
+  render();
+  mouse("click");
+  assert.deepEqual(sent, []);
+  mouse("press");
+  render();
+  mouse("click");
+  assert.deepEqual(sent, [question]);
+  assert.equal(widget(), undefined);
+  assert.equal(editor.handleMouse, original);
+});
+
+test("Send fits exactly after two spaces or wraps to the left inside the editor", t => {
+  const f = fullscreenFixture(t);
+  const question = "查".repeat(34) + "?";
+  f.offer(question);
+  assert.ok(f.screen().some(line => line.trim() === question + "  [ Send ]"));
+  f.offer(question + "!");
+  const lines = f.screen();
+  const row = lines.findIndex(line => line.includes(question + "!"));
+  assert.equal(lines[row + 1].trimEnd(), "[ Send ]");
+  assert.ok(lines[row + 2].includes("────"));
+  f.click(f.locate("Send"));
+  assert.deepEqual(f.sent, [question + "!"]);
 });
 
 test("fullscreen keeps an incomplete preview off the send path and Tab still fills the full question", () => {
-  const { editor, tui, ctx, widget } = editorFixture();
+  const { editor, tui, ctx } = editorFixture();
   tui.mode = "fullscreen";
   const question = "检查部署和数据库迁移的结果吗？".repeat(4);
   previewSuggestion(ctx, question, undefined, () => assert.fail("clipped question was submitted"));
-  const preview = widget();
-  const wrapped = preview.render(66);
-  assert.ok(wrapped.length > 1 && wrapped.at(-1).endsWith("[ Send ]"));
+  const wrapped = editor.render(66).map(stripTerminalSequences);
+  assert.ok(wrapped.length > 3 && wrapped.at(-2).endsWith("[ Send ]"));
+  assert.equal(wrapped.slice(1, -1).map(line => line.trim()).join("").replace(/\s*\[ Send \]$/, ""), question);
   for (const width of [2, 12, 26]) {
-    const lines = preview.render(width);
+    const lines = editor.render(width);
     assert.ok(lines.every(line => visibleWidth(line) <= width && !line.includes("[ Send ]")));
-    for (const type of ["press", "click"]) preview.handleMouse({ type, button: "left", x: width - 3, y: 0, width });
+    for (const type of ["press", "click"]) editor.handleMouse({ type, button: "left", x: width - 3, y: 1, width });
   }
   editor.handleInput("\t");
   assert.equal(editor.getText(), question);
@@ -387,11 +611,15 @@ test("recap reviews a suggestion only once it is visible, including when a draft
   tui.mode = "fullscreen";
   editor.setText("Keep my draft");
   await offer();
-  assert.ok(widget().render(80).includes(suggestion));
+  assert.ok(!editor.render(80).some(line => line.includes(suggestion)));
+  await tick();
+  assert.deepEqual(models(), ["physical", "gpt-6-luna", "physical"]);
+  assert.equal(editor.getText(), "Keep my draft");
+  editor.setText("");
+  for (let i = 0; i < 60; i++) editor.render(80);
   await tick();
   assert.deepEqual(models(), ["physical", "gpt-6-luna", "physical", "gpt-6-luna"]);
-  assert.ok(widget().render(80).at(-1).includes("Recommended"));
-  assert.equal(editor.getText(), "Keep my draft");
+  assert.ok(editor.render(80).map(stripTerminalSequences).some(line => line.includes(`Recommended · ${suggestion}  [ Send ]`)));
 });
 
 test("the answering model generates suggestions and the optional reviewer only annotates the preview", async t => {
