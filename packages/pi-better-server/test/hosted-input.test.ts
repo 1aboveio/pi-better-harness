@@ -12,7 +12,7 @@ import { Client, gate, llmCalls, makeEnv, spawnDaemon, waitFor, type Env } from 
 
 const image = {
   type: "image", mimeType: "image/png",
-  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==",
+  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
 };
 
 function lines(env: Env, suffix: string): string[] {
