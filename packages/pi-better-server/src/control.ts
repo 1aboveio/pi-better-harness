@@ -43,7 +43,13 @@ export class ConnectionControl {
     if (type === "subscribe") {
       const since = command.sinceSeq;
       if (since !== undefined && (typeof since !== "number" || !Number.isInteger(since) || since < 0)) return refuse("sinceSeq must be a non-negative integer");
-      const { summary, events } = this.subscribe(sessionId, hosted, since as number | undefined);
+      const generation = command.generation;
+      if (generation !== undefined && (typeof generation !== "string" || !generation)) return refuse("generation must be a non-empty string");
+      const changed = generation !== undefined && generation !== hosted.generation;
+      const { summary, events } = this.subscribe(sessionId, hosted, changed ? undefined : since as number | undefined);
+      if (changed || (generation !== undefined && summary.truncated)) {
+        return reply({ ...summary, replayed: 0, truncated: true });
+      }
       reply(summary);
       for (const logged of events) this.send({ type: "event", sessionId, generation: hosted.generation, seq: logged.seq, event: logged.event });
       return;

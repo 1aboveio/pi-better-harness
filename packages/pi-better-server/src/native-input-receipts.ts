@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { HostedInputEvidence, HostedInputStage, HostedInputStore } from "./hosted-input-store.ts";
+import type { HostedInputReceipt } from "./protocol.ts";
 
 type Agent = AgentSession["agent"];
 type Message = Parameters<Agent["steer"]>[0];
@@ -18,11 +19,14 @@ export class NativeInputReceipts {
   private readonly store: HostedInputStore;
   private readonly sessionId: string;
   private readonly log: (message: string) => void;
+  private readonly changed: (messageId: string, evidence: Partial<HostedInputReceipt>) => void;
 
-  constructor(session: AgentSession, store: HostedInputStore, sessionId: string, log: (message: string) => void) {
+  constructor(session: AgentSession, store: HostedInputStore, sessionId: string, log: (message: string) => void,
+    changed: (messageId: string, evidence: Partial<HostedInputReceipt>) => void, queued: (messageId: string) => void) {
     this.store = store;
     this.sessionId = sessionId;
     this.log = log;
+    this.changed = changed;
     const { agent, sessionManager } = session;
     const prompt = session.prompt.bind(session);
     session.prompt = (text, options) => this.inInput(options, () => prompt(text, options));
@@ -32,7 +36,10 @@ export class NativeInputReceipts {
       const enqueue = agent[method].bind(agent);
       agent[method] = message => {
         this.link([message]);
-        return enqueue(message);
+        enqueue(message);
+        // Pi emits queue_update before the enqueue on the supported SDKs.
+        const messageId = this.messageIds.get(message);
+        if (messageId !== undefined) queued(messageId);
       };
     }
     const run = agent.prompt.bind(agent);
@@ -129,6 +136,13 @@ export class NativeInputReceipts {
     if (event.type === "agent_settled") this.pendingRequest.clear();
   }
 
+  queuedMessageIds(agent: Agent): string[] {
+    return agent.peekQueuedMessages().flatMap(message => {
+      const id = this.messageIds.get(message);
+      return id === undefined ? [] : [id];
+    });
+  }
+
   private inInput<T>(options: object | undefined, invoke: () => T): T {
     // Pi passes the same options when it defers prompt() until after agent_settled.
     // Extension-originated calls have their own options and cannot inherit this ticket.
@@ -145,7 +159,12 @@ export class NativeInputReceipts {
   }
 
   private record<S extends HostedInputStage>(messageId: string, stage: S, evidence: HostedInputEvidence<S>): void {
-    try { this.store.recordEvidence(this.sessionId, messageId, stage, evidence); }
-    catch (error) { this.log(`session ${this.sessionId}: hosted input ${stage} evidence could not be stored: ${String(error)}`); }
+    try {
+      if (!this.store.recordEvidence(this.sessionId, messageId, stage, evidence)) return;
+    } catch (error) {
+      this.log(`session ${this.sessionId}: hosted input ${stage} evidence could not be stored: ${String(error)}`);
+      return;
+    }
+    this.changed(messageId, { [stage]: evidence });
   }
 }
