@@ -727,22 +727,31 @@ describe("harness timing: orphaned runs and memory", () => {
 describe("harness timing: stuck wake", () => {
     it("wakes the parent once for a child with no progress, and never for a progressing child", async () => {
         await withFakeClock(async () => {
-            const h = await makeHarness();
+            // The runtime can still write both runs after their children exit. Keep delivery local to this case.
+            const h = await makeHarness({ sessionId: "timing-idle-and-busy" });
             try {
-                const idle = await spawnRun(h, { name: "idle", deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.002 });
-                const busy = await spawnRun(h, { name: "busy", deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.002 });
+                const options = { deadline_minutes: 0, max_minutes: 0, stuck_minutes: 0.002, removeAfterRuntime: true };
+                const idle = await spawnRun(h, { ...options, name: "idle" });
+                const busy = await spawnRun(h, { ...options, name: "busy" });
+                // Keep the latest edit 70 ms old at each health check, even if the host stalls.
+                const editIntervalMs = 70;
+                let at = Date.now();
                 for (let i = 0; i < 4; i++) {
-                    appendEvents(busy.id, editEvents(`edit-${i}`));
-                    await sleep(70);
-                    appendEvents(busy.id, editEvents(`edit-${i}b`));
-                    await tick();
+                    appendEvents(busy.id, editEvents(`edit-${i}`, at));
+                    at += editIntervalMs;
+                    appendEvents(busy.id, editEvents(`edit-${i}b`, at));
+                    at += editIntervalMs;
+                    await tick(at);
                 }
                 await waitFor(() => wakes(h, "stuck").length >= 1);
                 const stuck = wakes(h, "stuck");
-                assert.equal(stuck.length, 1, "one wake");
+                assert.equal(stuck.length, 1, `expected one stuck wake, got ${JSON.stringify(stuck.map(({ message }) => message.details?.urgentEventId))}`);
                 assert.match(stuck[0].message.content, new RegExp(idle.id));
                 assert.match(stuck[0].message.content, /no progress/);
                 assert.equal(stuck.filter((w) => w.message.content.includes(busy.id)).length, 0, "a progressing child never wakes the parent");
+                const busyTiming = readMeta(busy.id).timing;
+                assert.equal(busyTiming.pendingWakes?.length ?? 0, 0, "no busy wake awaiting delivery");
+                assert.equal(busyTiming.stuckWakeSentAt, undefined, "no busy wake acknowledged");
                 assert.equal(readMeta(idle.id).status, "running", "stuck never stops a run");
                 const list = await waitFor(async () => {
                     const text = (await h.tools.get("subagent_list").execute("x", { status: ["running"], max_bytes: 4096 }, undefined, undefined, h.ctx)).content[0].text;
