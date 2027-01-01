@@ -148,14 +148,19 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
     const startup = readFileSync(log, "utf8");
     assert.match(startup, /offloaded 0\/\d+ layers to GPU/);
     assert.match(startup, /CPU KV buffer size/);
-    return { close, identity: { ...identity, setupMs: performance.now() - started,
+    const tokenize = async prompt => {
+      const { tokens } = await request("/tokenize", { content: prompt, add_special: true, parse_special: false });
+      assert.ok(Array.isArray(tokens) && tokens.length > 0, "empty tokenizer response");
+      return tokens;
+    };
+    return { close, tokenize, identity: { ...identity, setupMs: performance.now() - started,
       ...(deadlines && { pid: child.pid, deadlines, threadsBatch }) },
     async reset() {
       const erased = await request("/slots/0?action=erase", {});
       assert.equal(erased.id_slot, 0, "wrong slot erased");
     },
     async observe(prompt, expectedTokens, onTokenized) {
-      const { tokens } = await request("/tokenize", { content: prompt, add_special: true, parse_special: false });
+      const tokens = await tokenize(prompt);
       onTokenized?.(tokens.length);
       assert.ok(tokens.length > 0 && tokens.length + 1 < context, "tokenized input exceeds context or is empty");
       if (expectedTokens) assert.ok(tokens.length >= expectedTokens.minCold && tokens.length <= expectedTokens.maxCold,

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -11,6 +12,17 @@ export async function until(label, lookup, timeout = 15_000) {
     await delay(20);
   }
   throw new Error(`${label}: timed out after ${timeout} ms`);
+}
+
+export function workerReady({ entered, defaultMarker }) {
+  if (!existsSync(entered) || !existsSync(defaultMarker)) return;
+  const raw = readFileSync(entered, "utf8");
+  const marker = readFileSync(defaultMarker, "utf8");
+  if (!raw || !marker) return;
+  const entry = JSON.parse(raw);
+  assert.ok(Number.isSafeInteger(entry.pid) && entry.pid > 0, "invalid worker PID");
+  assert.equal(String(entry.pid), marker, "worker and default extension PID mismatch");
+  return entry;
 }
 
 export function launchPi({ pi, args, cwd, env, sessionFile, stderr }) {

@@ -57,7 +57,7 @@ jobs:
           set -eu
           root="$RUNNER_TEMP/kv"
           export TMPDIR="$root/tmp" npm_config_cache="$root/cache"
-          cases='long automatic oneShot subagent'
+          cases='long omitCompaction automatic oneShot subagent'
           if [ "$CASE_MODE" = daemon ]; then cases="$cases reconnect"; fi
           failed=0
           if [ "$CASE_MODE" = direct ] && [ "$CASE_PROVIDER" = openai-completions ]; then

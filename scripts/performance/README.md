@@ -179,9 +179,15 @@ interaction timings are separate from engine measurements. Slot 0 is local to
 each fresh llama-server process and remains open across the foreground
 restart. Each measured run checks a short erased-slot control and then resets
 the slot before the installed cold turn. The short control and local CPU
-probes are reported separately from required long turns.
+probes are reported separately from required long turns. The measured trial
+sizes the inventory with the pinned tokenizer on a disposable installed
+session's provider framing. It checks the actual cold input again in a fresh
+session before prefill. Use `long tokenize` to check all input lengths without
+prefill. Its `tokenized-only` report carries no cache measurements.
 
 `automatic structure` and `oneShot structure` verify installed workflows.
+`omitCompaction structure` skips the compact RPC and requires the same
+transition check as the long case to reject the retained old history.
 `subagent structure` verifies one real worker, the exact owner wake and
 result, and a quiet peer. `reconnect structure` runs in `daemon` mode. It
 opens a new client socket, recovers the original hosted input receipt and
@@ -191,7 +197,10 @@ identical Background completion each. Run those cases on the same machine
 with the same prepared inputs. The report records work in distinct setup,
 admission, idle, completion and result-inspection windows. Counter names
 describe observed read operations, bulk SQLite queries, directory scans and
-process-start calls. The idle and completion windows also group reads by
+process-start calls. The probe publishes each operation immediately and uses
+the worker release file as the boundary. Recurring interval callbacks and
+their asynchronous descendants during completion are reported separately
+as `concurrentMaintenance`. The idle and completion windows group reads by
 process role and source type. The existing `background-notification-reads.test.ts`
 checks source-level notification budgets for the same peer counts. Resource
 sampling measures observed descendants and sums RSS, so shared pages may be

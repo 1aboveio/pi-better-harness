@@ -9,7 +9,7 @@ import { json } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspectDaemonOwner, ownerIdentityVerified } from "../../packages/pi-better-server/src/daemon-owner.ts";
-import { launchPi, until } from "./installed-kv-host.mjs";
+import { launchPi, until, workerReady } from "./installed-kv-host.mjs";
 import { installedKvBackends, installedKvContext, installedKvDeadlines, installedKvManifest, installedKvProviders } from "./installed-kv-manifest.mjs";
 import { startEngine } from "./kv-engine.mjs";
 import { validateTrial } from "./kv-measurement.mjs";
@@ -18,10 +18,10 @@ import { reply } from "./kv-session.mjs";
 
 const [input, output, mode, api, scenario = "long", measurement = "measured"] = process.argv.slice(2);
 assert.ok(input && output && Object.hasOwn(installedKvBackends, mode) && installedKvProviders.includes(api) &&
-  ["restart", "long", "peers1", "peers16", "automatic", "oneShot", "subagent", "reconnect"].includes(scenario) &&
+  ["restart", "long", "peers1", "peers16", "automatic", "oneShot", "subagent", "reconnect", "omitCompaction"].includes(scenario) &&
   (scenario !== "reconnect" || mode === "daemon") &&
-  (measurement === "structure" || measurement === "measured" && ["restart", "long"].includes(scenario)),
-"Usage: node run-installed-kv.mjs PREPARED NEW_OUTPUT embedded|direct|daemon PROVIDER [long|restart|peers1|peers16|automatic|oneShot|subagent|reconnect] [measured|structure]");
+  (measurement === "structure" || ["measured", "tokenize"].includes(measurement) && ["restart", "long"].includes(scenario)),
+"Usage: node run-installed-kv.mjs PREPARED NEW_OUTPUT embedded|direct|daemon PROVIDER [long|restart|peers1|peers16|automatic|oneShot|subagent|reconnect|omitCompaction] [measured|structure|tokenize]");
 const peerCount = { peers1: 1, peers16: 16 }[scenario] ?? 0;
 const expected = installedKvManifest(mode, api, scenario);
 const cache = process.env.PI_KV_CACHE;
@@ -85,6 +85,7 @@ const worker = { directory: join(agent, "kv-worker"), entered: join(cwd, "subage
   release: join(cwd, "subagent-release"), defaultMarker: join(cwd, "subagent-default") };
 if (peerCount) {
   env.PI_KV_COUNTER_DIR = join(work, "counters");
+  env.PI_KV_RELEASE_GATE = join(work, "release-worker");
   mkdirSync(env.PI_KV_COUNTER_DIR);
   env.NODE_OPTIONS = `--import=${new URL("./installed-kv-counters.mjs", import.meta.url).href}`;
 }
@@ -143,6 +144,14 @@ async function record(request, host, timing) {
   previous = request;
   save();
   if (!engine) return;
+  if (measurement === "tokenize") {
+    const total = (await engine.tokenize(enginePrompt(request))).length;
+    report.structuralTurns.at(-1).tokenizedTotal = total;
+    save();
+    assert.ok(total + 1 < installedKvContext, "tokenized input exceeds context");
+    if (planned.eligibility === "cold") assert.ok(total >= expected.minCold && total <= expected.maxCold, "cold input outside manifest");
+    return;
+  }
   const observed = await engine.observe(enginePrompt(request), planned.eligibility === "cold" ? expected : undefined, total => {
     report.structuralTurns.at(-1).tokenizedTotal = total;
     save();
@@ -198,9 +207,9 @@ const idlePeerState = peer => ({ session: peer.proof.session, transcript: sha256
   modelStarts: peer.events.filter(({ data }) => data.type === "agent_start").length,
   deliveries: peer.events.filter(({ data }) => data.type === "message_start" && data.message?.customType === "background-completion-batch").length });
 
-function counters() {
+function counters(phase) {
   return Object.fromEntries(readdirSync(env.PI_KV_COUNTER_DIR).filter(name => name.endsWith(".json"))
-    .map(name => [name, parse(join(env.PI_KV_COUNTER_DIR, name))]));
+    .map(name => { const row = parse(join(env.PI_KV_COUNTER_DIR, name)); return [name, phase ? row[phase] : row]; }));
 }
 
 function counterDelta(before, after) {
@@ -244,13 +253,14 @@ const timer = setInterval(() => { if (fs.existsSync(gate) || Date.now() >= until
   const activeStart = peerCount ? counters() : undefined;
   const idleMs = 1_000;
   if (peerCount) await delay(idleMs);
-  const beforeRelease = peerCount ? counters() : undefined;
   const beforeWake = previous;
   const wakeOffset = host.events.length;
   const wake = await conversation(host, async () => { writeFileSync(gate, ""); return {}; }, ["background-wake"]);
   const deliveries = verifyWake(host, { request: wake, before: beforeWake, offset: wakeOffset, id, status: "succeeded" });
-  if (peerCount) await delay(75);
+  const beforeRelease = peerCount ? counters("beforeRelease") : undefined;
   const afterWake = peerCount ? counters() : undefined;
+  const completion = peerCount ? counters("completion") : undefined;
+  const maintenance = peerCount ? counters("maintenance") : undefined;
   const resultOffset = host.events.length;
   queueTool("bg_task_log", { id });
   await prompt(host, "Read the exact check result.", "background-result", "background-result-read");
@@ -259,14 +269,13 @@ const timer = setInterval(() => { if (fs.existsSync(gate) || Date.now() >= until
   assert.deepEqual(peersAfter, peersBefore, "completion triggered an unrelated peer model turn, delivery or transcript write");
   report.background = { pid: Number(readFileSync(ready, "utf8")), task: sha256(id), deliveries, correctResult: true };
   if (peerCount) {
-    // Allow the final installed-process counters to flush after the wake.
-    await delay(75);
     assert.deepEqual(peerState(), peersBefore, "peer activity after callback settlement");
     assert.ok(Object.keys(afterSetup).length >= peerCount + 1, "missing installed peer instrumentation");
     report.isolation = { peers: peerCount, peersBefore, peersAfter,
       setup: counterDelta({}, afterSetup), admission: counterDelta(afterSetup, activeStart),
       periodic: { wallMs: idleMs, ...counterDelta(activeStart, beforeRelease), readsByRoleAndSource: completionReads(activeStart, beforeRelease, host, peers) },
-      completion: { ...counterDelta(beforeRelease, afterWake), readsByRoleAndSource: completionReads(beforeRelease, afterWake, host, peers) },
+      completion: { ...counterDelta({}, completion), readsByRoleAndSource: completionReads({}, completion, host, peers) },
+      concurrentMaintenance: { ...counterDelta({}, maintenance), readsByRoleAndSource: completionReads({}, maintenance, host, peers) },
       inspection: counterDelta(afterWake, counters()),
       unrelatedModelRequests: 0, unrelatedTranscriptWrites: 0, ownerDeliveries: deliveries };
   }
@@ -284,11 +293,7 @@ async function subagent(host, peer) {
   const id = launch.details?.runId;
   assert.ok(launch.details?.launched && id, "Subagent admission did not produce a run ID");
   assert.equal(launch.details.executionMode, installedKvBackends[mode]);
-  const proof = await until("Subagent provider and default extension bootstrap", () => {
-    if (!existsSync(worker.entered) || !existsSync(worker.defaultMarker)) return;
-    const entry = parse(worker.entered);
-    return String(entry.pid) === readFileSync(worker.defaultMarker, "utf8") && entry;
-  }, 25_000);
+  const proof = await until("Subagent provider and default extension bootstrap", () => workerReady(worker), 25_000);
   assert.equal(proof.model, "gpt-4.1");
   assert.notEqual(proof.pid, host.pid);
   const offset = host.events.length;
@@ -303,6 +308,24 @@ async function subagent(host, peer) {
   assert.deepEqual(idlePeerState(peer), peerBefore, "Subagent completion affected the peer");
   report.subagent = { workerPid: proof.pid, model: proof.model, task: sha256(id), deliveries, correctResult: true,
     unrelatedModelRequests: 0, unrelatedTranscriptWrites: 0 };
+}
+
+const sentinel = "INSTALLED_153K_SENTINEL";
+const summary = "Installed KV compacted summary.";
+function verifyCompaction(host, before, compacted) {
+  const entries = readFileSync(host.state.sessionFile, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  assert.ok(entries.some(row => row.type === "compaction" && row.summary === summary) &&
+    contains(compacted, summary) && !contains(compacted, sentinel), "missing persisted compaction or the removed history was resent");
+  assertPrefix(before, compacted, "first post-compaction request", { newHistory: true });
+}
+
+async function omittedCompaction(host) {
+  const before = await prompt(host, `${sentinel} ${"Inventory item ".repeat(100)}`, "initial");
+  assert.ok(contains(before, sentinel), "omission control did not contain the old history");
+  const after = await prompt(host, "Read the compacted summary.", "omitted-compaction");
+  assert.ok(contains(after, sentinel), "omission control lost its original history");
+  assert.throws(() => verifyCompaction(host, before, after), /missing persisted compaction or the removed history was resent/);
+  report.controls.push({ id: "missing-compaction", rejected: true });
 }
 
 async function longTail(host) {
@@ -320,15 +343,13 @@ async function longTail(host) {
   assert.ok(contains(paused, "is paused"), "Goal pause guidance missing");
   await prompt(host, "/goal resume", "resumed");
   const startCompaction = requests.length;
-  const summary = "Installed KV compacted summary.";
+  const before = previous;
   outputs.push({ text: summary });
   await host.rpc("compact");
   assert.equal(requests.length, startCompaction + 1, "expected one auxiliary compaction request");
   report.auxiliary.push({ kind: "compaction", digests: requestDigests(requests.at(-1)) });
   const compacted = await prompt(host, "Read the compacted summary.", "compacted");
-  const entries = readFileSync(host.state.sessionFile, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
-  assert.ok(entries.some(row => row.type === "compaction" && row.summary === summary) &&
-    contains(compacted, summary) && !contains(compacted, "INSTALLED_153K_SENTINEL"), "missing persisted compaction or the removed history was resent");
+  verifyCompaction(host, before, compacted);
   await prompt(host, "Review what was retained.", "compaction-follow-up");
   await prompt(host, "Check it again.", "compaction-follow-up-two");
 }
@@ -466,6 +487,35 @@ async function reconnect(host) {
   }
 }
 
+// Size against the actual installed provider framing in a disposable session.
+// Only the final, independently captured request may enter the inference slot.
+async function sizeInventory(host) {
+  const unit = "The cat sat on the mat. ";
+  const payload = repeats => `${sentinel} ${unit.repeat(repeats)}`;
+  if (!engine) return payload(6_500);
+  step = "size-input";
+  const counts = [1, 101];
+  const probe = payload(counts[0]);
+  const offset = host.events.length;
+  await host.rpc("prompt", { message: probe });
+  await host.find("sizing session settled", event => event.type === "agent_settled", offset);
+  assert.equal(requests.length, 1, "unexpected sizing request count");
+  const original = requests.pop();
+  const framed = enginePrompt(original);
+  assert.equal(framed.split(probe).length, 2, "expected one inventory in the serialized request");
+  const count = async repeats => (await engine.tokenize(framed.replace(probe, payload(repeats)))).length;
+  const base = await count(counts[0]);
+  const slope = (await count(counts[1]) - base) / (counts[1] - counts[0]);
+  assert.ok(slope > 0, "invalid inventory token slope");
+  const repeats = Math.round((153_000 - base) / slope) + counts[0];
+  assert.ok(repeats > 0 && repeats < 20_000, "inventory outside bounded sizing range");
+  const predicted = await count(repeats);
+  assert.ok(predicted >= expected.minCold && predicted <= expected.maxCold, "sizing probe outside cold range");
+  report.sizing = { base, tokensPerRepeat: slope, repeats, predicted, probeSession: host.proof.session };
+  await host.close();
+  return payload(repeats);
+}
+
 try {
   step = "install-candidate";
   save();
@@ -509,10 +559,12 @@ try {
   let host = await startPi();
   assert.equal(requests.length, 0, "startup sent a model request");
   const peers = await warmPeers(scenario === "subagent" ? 1 : peerCount);
-  if (measurement === "measured") {
+  if (measurement !== "structure") {
     step = "engine-startup";
     engine = await startEngine({ cache: resolve(cache), work, context: installedKvContext, deadlines: installedKvDeadlines });
     report.engine = engine.identity;
+  }
+  if (measurement === "measured") {
     step = "erased-slot-control";
     const short = { headers: {}, body: { model: "local", [api === "openai-responses" ? "input" : "messages"]:
       [{ role: "user", content: "Check the fixture." }] } };
@@ -531,10 +583,18 @@ try {
     await engine.reset();
     save();
   }
-  if (scenario === "reconnect") {
+  if (scenario === "omitCompaction") {
+    await omittedCompaction(host);
+  } else if (scenario === "reconnect") {
     await reconnect(host);
   } else if (scenario === "restart" || scenario === "long") {
-    await prompt(host, `INSTALLED_153K_SENTINEL ${"The cat sat on the mat. ".repeat(6_913)}`, "initial");
+    const inventory = await sizeInventory(host);
+    if (engine) {
+      host = await startPi();
+      assert.notEqual(host.proof.session, report.sizing.probeSession, "sizing history leaked into the measured session");
+      assert.equal(requests.length, 0, "unexpected request before cold input");
+    }
+    await prompt(host, inventory, "initial");
     step = "restart";
     const before = host, restartStart = performance.now();
     await before.close();
@@ -551,8 +611,8 @@ try {
     else await workflow(host, initial);
   }
   assert.equal(planIndex, expected.turns.length, "fixture omitted a planned request");
-  if (engine) validateTrial(expected, engine.identity, report.turns);
-  report.status = measurement === "measured" ? "passed" : "structure-passed";
+  if (measurement === "measured") validateTrial(expected, engine.identity, report.turns);
+  report.status = measurement === "measured" ? "passed" : measurement === "tokenize" ? "tokenized-only" : "structure-passed";
 } catch (error) {
   report.firstFailure = { step, error: publicFailure(error) };
   console.error(`${step}: ${error.message}`);

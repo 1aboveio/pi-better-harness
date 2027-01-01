@@ -1,5 +1,6 @@
 // Installed-process instrumentation for the matched peer trials.
 import { createRequire, syncBuiltinESMExports } from "node:module";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { basename, join } from "node:path";
 import { threadId } from "node:worker_threads";
 
@@ -9,7 +10,24 @@ if (root) {
   const fs = require("node:fs");
   const children = require("node:child_process");
   const sqlite = require("node:sqlite");
-  const counters = { reads: 0, bulkReads: 0, directoryScans: 0, processStarts: 0, readSources: {} };
+  const empty = () => ({ reads: 0, bulkReads: 0, directoryScans: 0, processStarts: 0, readSources: {} });
+  const counters = { ...empty(), completion: empty(), maintenance: empty(), beforeRelease: empty() };
+  const periodic = new AsyncLocalStorage();
+  const schedule = globalThis.setInterval;
+  globalThis.setInterval = function (callback, delay, ...args) {
+    if (typeof callback !== "function") return schedule(callback, delay, ...args);
+    return schedule(function (...values) { return periodic.run(true, () => callback.apply(this, values)); }, delay, ...args);
+  };
+  require("node:timers").setInterval = globalThis.setInterval;
+  const gate = process.env.PI_KV_RELEASE_GATE;
+  const phase = () => !gate || !fs.existsSync(gate) ? counters.beforeRelease : periodic.getStore() ? counters.maintenance : counters.completion;
+  function increment(field, source) {
+    for (const bucket of [counters, phase()]) {
+      bucket[field]++;
+      if (source) bucket.readSources[source] = (bucket.readSources[source] ?? 0) + 1;
+    }
+    sample();
+  }
   const file = join(root, `${process.pid}-${threadId}.json`);
   const sample = () => {
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(counters));
@@ -18,7 +36,6 @@ if (root) {
   const state = path => typeof path === "string" && path.startsWith(`${process.env.PI_CODING_AGENT_DIR}/`) &&
     /(?:background|operation-coordinator|runtime-data)/.test(path);
   function attribute(path, kind) {
-    counters.reads++;
     const relative = path.slice(process.env.PI_CODING_AGENT_DIR.length + 1);
     const group = relative.startsWith("npm/") ? "installed-package" : "runtime-state";
     const file = basename(path);
@@ -28,7 +45,7 @@ if (root) {
     const frame = new Error().stack.split("\n").slice(3).find(line => /\/node_modules\/pi-better-[^/]+\//.test(line));
     const module = frame?.match(/\/([^/():]+\.[cm]?[jt]s):\d+:\d+/)?.[1] ?? "other";
     const key = `${group}/${fileKind}/${module}`;
-    counters.readSources[key] = (counters.readSources[key] ?? 0) + 1;
+    increment("reads", key);
   }
   for (const [methods, field] of [[['readFile', 'readFileSync'], 'reads'], [['readdir', 'readdirSync', 'opendir', 'opendirSync'], 'directoryScans']]) {
     for (const method of methods) {
@@ -36,7 +53,7 @@ if (root) {
       fs[method] = function (path, ...args) {
         if (state(path)) {
           if (field === "reads") attribute(path, "file-read");
-          else counters[field]++;
+          else increment(field);
         }
         return original.call(this, path, ...args);
       };
@@ -51,7 +68,7 @@ if (root) {
           const query = statement[method].bind(statement);
           statement[method] = (...args) => {
             attribute(this.statePath, `sqlite-${method}`);
-            if (method !== "get") counters.bulkReads++;
+            if (method !== "get") increment("bulkReads");
             return query(...args);
           };
         }
@@ -62,12 +79,11 @@ if (root) {
   for (const method of ["spawn", "spawnSync", "execFile", "execFileSync", "fork"]) {
     const original = children[method];
     children[method] = function (...args) {
-      counters.processStarts++;
+      increment("processStarts");
       return original.apply(this, args);
     };
   }
   syncBuiltinESMExports();
   sample();
-  setInterval(sample, 50).unref();
   process.on("exit", sample);
 }

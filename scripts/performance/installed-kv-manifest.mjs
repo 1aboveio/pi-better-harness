@@ -22,10 +22,11 @@ const subagentTurns = freezeTurns([
   ["initial", "cold"], ["subagent-launch"], ["subagent-launched"], ["subagent-wake"], ["subagent-result"], ["subagent-result-read"],
 ]);
 const reconnectTurns = freezeTurns([["initial", "cold"], ["after-reconnect"]]);
+const omissionTurns = freezeTurns([["initial", "cold"], ["omitted-compaction"]]);
 
 export function installedKvManifest(mode, provider, scenario) {
   const turns = { long: longTurns, peers1: completionTurns, peers16: completionTurns, automatic: workflowTurns, oneShot: workflowTurns,
-    subagent: subagentTurns, reconnect: reconnectTurns }[scenario]
+    subagent: subagentTurns, reconnect: reconnectTurns, omitCompaction: omissionTurns }[scenario]
     ?? freezeTurns(restartTurns);
   return Object.freeze({ trial: `installed-kv-v1/${mode}/${provider}/${scenario}`, slot: 0, minCold: 148_000, maxCold: 158_000, turns });
 }
