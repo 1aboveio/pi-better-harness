@@ -36,6 +36,7 @@ export default function (pi: ExtensionAPI) {
   // `hold <gate>` holds the starting prompt open on that gate, then handles the input so no turn runs.
   pi.on("input", async (event) => {
     if (logFile()) appendFileSync(`${logFile()}.inputs`, `${JSON.stringify({ text: event.text, source: event.source })}\n`);
+    if (event.text === process.env.PI_FAKE_HELD_INPUT) await holdGate("before-pi-admits");
     if (event.text.startsWith("hold ")) {
       await holdGate(event.text.slice(5).trim());
       return { action: "handled" as const };
@@ -68,12 +69,15 @@ export default function (pi: ExtensionAPI) {
     baseUrl: "http://127.0.0.1:1",
     apiKey: "fake-key",
     api: "fake-api" as never,
-    models: [{ id: "fake-1", name: "Fake 1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 4096 }],
+    models: [{ id: "fake-1", name: "Fake 1", reasoning: false, input: process.env.PI_FAKE_INPUT_LEDGER === "1" ? ["text", "image"] : ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 4096 }],
     streamSimple(model, context) {
       const stream = createAssistantMessageEventStream();
       const messages = context.messages as Array<{ role: string; content?: unknown; toolName?: string }>;
       if (logFile()) {
         appendFileSync(logFile(), `${JSON.stringify({ at: Date.now(), messages: messages.map((m) => ({ role: m.role, text: textOf(m) })) })}\n`);
+        if (process.env.PI_FAKE_INPUT_LEDGER === "1") {
+          appendFileSync(`${logFile()}.requests`, `${JSON.stringify(messages)}\n`);
+        }
       }
       // Pi appends hidden Goal updates as user messages. Look for the fixture
       // command only in this input batch, never across a tool result or reply.
@@ -141,6 +145,7 @@ export default function (pi: ExtensionAPI) {
     description: "Block until the test releases the named gate",
     parameters: Type.Object({ name: Type.String() }),
     async execute(_id, params, signal) {
+      if (process.env.PI_FAKE_INPUT_LEDGER === "1") appendFileSync(`${logFile()}.tools`, `${params.name}\n`);
       writeFileSync(join(gateDir(), `${params.name}.started`), String(Date.now()));
       const release = join(gateDir(), `${params.name}.release`);
       const deadline = Date.now() + 20_000;
