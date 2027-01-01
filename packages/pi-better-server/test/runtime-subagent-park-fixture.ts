@@ -339,6 +339,11 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
     attempts.push(park.resumedBy);
     const resumed = await terminal(park.resumedBy);
     assert.equal(resumed.status, "completed");
+    const original = metaFor(first.details.runId);
+    assert.deepEqual(resumed.delegation, { root: first.details.runId, depth: 1 });
+    assert.deepEqual(resumed.delegation, original.delegation);
+    assert.equal(resumed.timing.lifetimeAt, original.timing.lifetimeAt ?? original.startedAt + 24 * 60 * 60 * 1000);
+    assert.ok(resumed.timing.ceilingAt <= original.timing.ceilingAt);
     if (scenario === "bootstrap") assert.equal(resumed.pid, JSON.parse(readFileSync(join(cwd, "resume-release.entered"), "utf8")).pid, "the exact bootstrapped writer reconnects");
     assert.equal(resumed.sessionId, metaFor(first.details.runId).sessionId);
     assert.equal(resumed.spawnPid, metaFor(first.details.runId).spawnPid);

@@ -217,11 +217,11 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
     attachRecipient: observation.attach,
     lookup: (id: string) => journal.lookup(id),
     hasOwnedWork: () => commands !== 0 || journal.ownedSlots(owner).length !== 0,
-    async handle(command: Record<string, unknown>, admitting: () => boolean) {
+    async handle(command: Record<string, unknown>, admitting: () => boolean, enter: (launch: boolean) => (() => void) | undefined) {
       commands++;
       try {
         const { host, inScope } = await openAdapter();
-        const result = await inScope(() => host.handle(command, undefined, admitting));
+        const result = await inScope(() => host.handle(command, undefined, admitting, enter));
         // A Goal can check for work before the next maintenance pass.
         // Observation failure must never turn an accepted launch into a retry.
         try { observation.refresh(); } catch { /* retry on the next tick */ }
@@ -229,7 +229,7 @@ export function prepareSharedSubagentLaunch(shared: SharedBackground, store: any
       } finally { commands--; }
     },
     status: () => failure === undefined ? { state: adapter ? "active" : "prepared" } : { state: "failed", reason: String(failure) },
-    metrics: () => ({ ...counters }),
+    metrics: () => ({ ...counters, admission: journal.admissionStatus() }),
     async close() {
       closed = true;
       clearTimeout(localTimer);

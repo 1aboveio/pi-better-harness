@@ -38,6 +38,18 @@ The harness records the effective timing policy when it admits an attempt. Chang
 
 When a limit stops a run, the parent can retrieve the stop reason, the available work and which checks remain unverified through the ordinary delivery path. A timeout supplies no evidence that the interrupted check passed or failed.
 
+### Launch admission by host
+
+`maxConcurrent` controls active and pending work per parent process and defaults to six. Lowering it applies to future admissions. Managed retains its existing Supervisor headroom. Direct retains process-local admission and its existing restrictions on nested delegation and durable continuation.
+
+Compatible shared Embedded foregrounds use the coordinator for the canonical Pi agent directory. Their Subagent reservations occupy the same 32 execution slots as Background reservations. Embedded admits up to 32 Subagent starts in a burst, then refills at 12 starts per second. Reservations spend that allowance even if preparation or spawn fails. A whole-batch reservation spends its admitted count. An exact request replay reads the existing receipt without reserving again. These rate limits apply to Subagent writers running the bounded admission code. Earlier compatible writers still share slot accounting during generation coexistence.
+
+A refused foreground can hold one FIFO retry ticket for its PID and start identity across branches and compatible generations. The queue holds up to 32 owners. Tickets expire after five seconds, occupy no execution slots, and are picked up by a new launch request after the reported backoff. The local Embedded host accepts up to four outstanding launch requests. The Managed host accepts up to sixteen. Shared list, result, and stop operations bypass the launch queue and retain control capacity.
+
+Managed delegation tracks one root across authorized nested descendants and saved or automatic continuations. Limits are three levels, six simultaneous writers, 48 starts and 12 continuation starts per tree. Embedded still refuses nested delegation and durable workflow parking. Its supported saved-session continuations retain the original root and share its start and continuation limits. A durable Managed park retains its root, owner and absolute deadline. Once the original writer exits, its slot is free. Resumptions reserve capacity again and start no more than one admission every 125 ms in the Managed host. The existing wait claim and launch receipt fence replays of the dependency and its continuation.
+
+`runtime_subagent_metrics` exposes Embedded `admission.chargedStarts` and `admission.queuedOwners` alongside the configured limits. The two-foreground fixture verifies retry ordering, cancellation and return to zero reservations with the same coordinator used by Background. Admission work reads one rate row, the bounded retry queue, and slot availability. It does not walk owner histories. The existing inspection and recipient paths remain scoped to the affected work and recipient.
+
 ## Result and delivery
 
 The parent uses the run ID with `subagent_result`. The result identifies the outcome and any stop reason, gives the requested answer or retrievable references to the outputs, and reports the evidence, verification status and remaining work relevant to the assignment. For example, a read-only review can deliver findings with source references. A timed-out file conversion can deliver the completed files and identify which inputs remain. An interrupted check stays unverified. Partial work remains inspectable even when the attempt is ineligible for continuation.

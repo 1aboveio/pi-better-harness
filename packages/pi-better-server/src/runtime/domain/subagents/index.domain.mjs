@@ -2724,6 +2724,8 @@ function installSubagents(pi, managed, generationFd) {
         const supervisorScope = managed?.supervisorScope;
         if (direct && (resume || p.session_id || p.allow_nested))
             throw new Error("Conversation continuation and nested delegation require Managed execution.");
+        const id = internal?.assignedRunId ?? managed?.attempt() ?? nextRunId();
+        const delegation = managed?.chargeDelegation?.(id, resume?.prior, resume?.rootRunId);
         const { resolveChildClosure, resolveChildLaunch, configSnapshot } = await import("./child-dependencies.mjs");
         const { resolveSubagentWorkspace, linkedWorktreeGitDir } = await import("./git-workspace.domain.mjs");
         const { workspaceChoice, restoreWorkspace, discardWorkspace, markWorkspaceWriter } = await import("./isolated-workspace.domain.mjs");
@@ -2796,7 +2798,6 @@ function installSubagents(pi, managed, generationFd) {
         if (!supervision)
             activeCallbackOrigin = callbackOriginFromContext(ctx);
         const sandboxEnabled = permissionPlan.sandboxEnabled;
-        const id = internal?.assignedRunId ?? managed?.attempt() ?? nextRunId();
         const sessionId = resume ? resume.conversation.sessionId : id;
         const rootRunId = resume ? resume.rootRunId : id;
         const childSessionDir = resume
@@ -2839,6 +2840,7 @@ function installSubagents(pi, managed, generationFd) {
         let evidence;
         let launchScratch;
         let committed = false;
+        let prepared = false;
         let createdWorkspace = false;
         try {
             if (!resume)
@@ -3273,6 +3275,7 @@ function installSubagents(pi, managed, generationFd) {
                 timing.ceilingAt = Math.min(timing.lifetimeAt, resume.prior.timing?.ceilingAt ?? Infinity, timing.ceilingAt);
             }
             const meta = {
+                ...(delegation && { delegation }),
                 ...(supervision && { purpose: "supervision" }),
                 assignment,
                 outcomeSupport: { version: 1, available: Boolean(assignment), ...(!assignment ? { reason: direct
@@ -3330,6 +3333,7 @@ function installSubagents(pi, managed, generationFd) {
                 markWorkspaceWriter(isolated, id);
             const managedEnv = managed?.beforeSpawn({ id, sessionId, lease: lease.token, leasePath: lease.path,
                 preflightPath, policyPath: taskRuntime?.policyPath, permissions: permissionPlan, recipe, recoveryMeta: meta });
+            prepared = managedEnv !== undefined;
             if (direct && JSON.stringify(resolveSubagentPermissions(pi, p.sandbox)) !== JSON.stringify(permissionPlan)) {
                 throw new Error("Subagent permissions changed during launch. Retry under the current profile.");
             }
@@ -3343,7 +3347,6 @@ function installSubagents(pi, managed, generationFd) {
                     ...(workerBridge?.env ?? {}),
                     ...(managedEnv ?? {}),
                 } }));
-            managed?.spawned(id, spawned.pid);
             internal?.onSpawned?.();
             const identity = captureProcessIdentity(spawned.pid, spawnIdentityProbe);
             Object.assign(meta, { pid: spawned.pid, ...identity });
@@ -3375,6 +3378,7 @@ function installSubagents(pi, managed, generationFd) {
                     enforceTiming(pi, current, Date.now());
             }, HEALTH_TICK_MS);
             managed?.observeExit?.(id, exitCompletion);
+            managed?.spawned(id, spawned.pid);
             writeMeta(meta);
             managed?.published?.(meta);
             committed = true;
@@ -3404,6 +3408,14 @@ function installSubagents(pi, managed, generationFd) {
         }
         catch (error) {
             if (!committed) {
+                if (prepared && !spawned) {
+                    try {
+                        managed?.spawnRefused?.(id);
+                    }
+                    catch (cleanupError) {
+                        console.error(`Cannot record pre-spawn refusal for ${id}:`, cleanupError);
+                    }
+                }
                 evidence?.close();
                 const { abortUncommittedLaunch } = await import("./launch-abort.domain.mjs");
                 await abortUncommittedLaunch(id, {
@@ -3656,7 +3668,7 @@ function installSubagents(pi, managed, generationFd) {
             const maxConcurrent = activeConcurrencyCap();
             const gate = capacityGate();
             if (!gate.tryReserve(1, maxConcurrent)) {
-                throw new Error(`Max concurrent subagents (${maxConcurrent}) reached. Stop or let some finish first.`);
+                throw new Error(gate.refusal ?? `Max concurrent subagents (${maxConcurrent}) reached. Stop or let some finish first.`);
             }
             let reserved = 1;
             try {
@@ -3711,7 +3723,7 @@ function installSubagents(pi, managed, generationFd) {
                     if (extra > 0 && !gate.tryReserve(extra, activeConcurrencyCap())) {
                         gate.release(1);
                         reserved = 0;
-                        throw new Error(`Choosing split needs ${catalog.jobs.length} subagent slots, but only one was free. Nothing was launched.`);
+                        throw new Error(gate.refusal ?? `Choosing split needs ${catalog.jobs.length} subagent slots, but only one was free. Nothing was launched.`);
                     }
                     reserved += extra;
                     const launched = [];
@@ -3876,7 +3888,7 @@ function installSubagents(pi, managed, generationFd) {
                     onCapacity: p.onCapacity,
                 });
                 if (!gate.tryReserve(p.jobs.length, maxConcurrent)) {
-                    throw new Error(formatCapacityRejectMessage({
+                    throw new Error(gate.refusal ?? formatCapacityRejectMessage({
                         jobCount: p.jobs.length,
                         runningCount: countRunning(),
                         pendingCount: gate.pending,
@@ -3969,7 +3981,10 @@ function installSubagents(pi, managed, generationFd) {
                 gate.release(reservedRemaining);
                 reservedRemaining = 0;
             }
-            return batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
+            const result = batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
+            if (skipped.length && gate.refusal)
+                result.content[0].text += `\n${gate.refusal}`;
+            return result;
         },
     });
     const toolSession = {

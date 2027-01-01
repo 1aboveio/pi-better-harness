@@ -348,8 +348,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   const contended = "terminal-under-contention";
   const contendedDigest = createHash("sha256").update(contended).digest("hex");
   writeFileSync(join(directory, `control-${contendedDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
-  const contendedId = (await owner.call(launch(contended))).details?.runId;
-  assert.ok(contendedId);
+  if (!installedRoot) await until("saturation probe retry ticket expired", () => journal.admissionStatus().queuedOwners === 0 ? true : undefined);
+  const contendedReceipt = await owner.call(launch(contended));
+  const contendedId = contendedReceipt.details?.runId;
+  assert.ok(contendedId, JSON.stringify(contendedReceipt));
   if (replacement) {
     const child = journal.lookup(contendedId)!;
     assert.equal(child.writer.instance, replacement);
@@ -389,6 +391,60 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   assert.equal(count(), 0);
   saveReport("contended-terminal-verified", { contendedTerminal: { id: contendedId, ownerPid: contendedAttempt.capacityOwner.pid, outcome: "completed", remainingReservations: 0 } });
 
+  let pressureAttempts = 0;
+  if (!installedRoot) {
+    const prompt = "stop-during-launch-pressure";
+    const pressureDigest = createHash("sha256").update(prompt).digest("hex");
+    writeFileSync(join(directory, `control-${pressureDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
+    const pressureId = (await observer.call(launch(prompt))).details?.runId;
+    assert.ok(pressureId);
+    await until("pressure worker bootstrapped", () => requests.includes(prompt) ? true : undefined);
+    workerPids.add(JSON.parse(String(operation(pressureId)?.data)).writerPid);
+    const bad = { ...launch("bad").params, isolation: false, git_clone_workspace: true };
+    const batch = { tool: "subagent_spawn_batch", key: "burst", params: { shared: bad, onCapacity: "launch-available",
+      jobs: Array.from({ length: 160 }, (_, index) => ({ prompt: `failed-start-${index}` })) } };
+    const before = journal.admissionStatus();
+    const started = Date.now();
+    const burst = observer.call(batch);
+    void burst.catch(() => undefined);
+    await until("burst began charging slots", () => journal.admissionStatus().chargedStarts > before.chargedStarts ? true : undefined);
+    const peerLaunch = owner.call(launch("peer-during-burst"));
+    const stopped = owner.call(control("subagent_stop", pressureId));
+    const [failures, peer, cancellation] = await Promise.all([burst, peerLaunch, stopped]);
+    assert.equal(cancellation.status, "requested", JSON.stringify(cancellation));
+    assert.ok(failures.details.failed.length > 0 && failures.details.skipped.length > 0, JSON.stringify(failures.details));
+    assert.ok(failures.details.failed.every(({ reason }: { reason: string }) => /Choose either live checkout/.test(reason)));
+    assert.equal(failures.details.launched.length, 0);
+    assert.match(failures.content[0].text, /capacity unavailable.*Retry/s);
+    const after = journal.admissionStatus();
+    assert.equal(after.chargedStarts - before.chargedStarts, failures.details.failed.length + Number(Boolean(peer.details?.runId)));
+    assert.ok(after.chargedStarts - before.chargedStarts <= 32 + Math.ceil((Date.now() - started) * 12 / 1000));
+    assert.ok(after.queuedOwners <= 2);
+    assert.deepEqual(await observer.call(batch), failures);
+    assert.equal(journal.admissionStatus().chargedStarts, after.chargedStarts);
+    const peerId = peer.details?.runId ?? await until("second parent progresses while first keeps requesting", async () => {
+      const key = String(Date.now());
+      const [rival, result] = await Promise.all([
+        observer.call({ ...launch(`rival-${key}`), params: bad }),
+        owner.call(launch(`peer-${key}`, "peer-during-burst")),
+      ]);
+      assert.match(rival.error, /Choose either live checkout|capacity unavailable/);
+      if (result.details?.runId) return result.details.runId;
+      assert.match(result.error, /capacity unavailable/);
+    });
+    await until("peer exited and pressure cancellation settled", () => operation(peerId)?.outcome === "completed"
+      && operation(pressureId)?.outcome === "killed" && count() === 0 ? true : undefined);
+    pressureAttempts = 2;
+    const bounded = { failedStarts: failures.details.failed.length, skipped: failures.details.skipped.length,
+      chargedBefore: before.chargedStarts, chargedAfter: after.chargedStarts, queuedOwners: after.queuedOwners,
+      peerId, pressureId, remainingReservations: count() };
+    t.diagnostic(JSON.stringify({ bounded }));
+    saveReport("launch-pressure-verified", { bounded });
+    // Drain retry tickets before the independent crash scenario, even when a
+    // refused peer request left behind its unused turn.
+    await until("pressure queue expired", () => journal.admissionStatus().queuedOwners === 0 ? true : undefined);
+  }
+
   const ownerExit = "owner-exit";
   const ownerExitDigest = createHash("sha256").update(ownerExit).digest("hex");
   writeFileSync(join(directory, `control-${ownerExitDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
@@ -416,7 +472,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     { id: exitedId, status: "outcome_unknown", outcome: "outcome_unknown", verified: false });
   assert.equal(requests.filter(prompt => prompt === held).length, 1);
   assert.equal(requests.filter(prompt => prompt === ownerExit).length, 1);
-  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 3);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM shared_subagent_attempts_v1").get()?.count, 3 + pressureAttempts);
   assert.equal(existsSync(join(agent, "operation-coordinator.sqlite")), false);
   const metrics = async (sessions: number) => observer.call({ tool: "metrics", sessions });
   await until("idle launch adapter released", async () =>
@@ -442,7 +498,7 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
     updated.process.stdin!.end();
     assert.deepEqual(await updated.exit, { code: 0, signal: null });
   }
-  t.diagnostic(JSON.stringify({ foregroundPids: [a.pid, b.pid], id, ownerExitAttempt: exitedId, attempts: 3, modelTurns: requests.length }));
+  t.diagnostic(JSON.stringify({ foregroundPids: [a.pid, b.pid], id, ownerExitAttempt: exitedId, attempts: 3 + pressureAttempts, modelTurns: requests.length }));
   saveReport("complete", { status: "passed", ownerExit: { id: exitedId, outcome: "outcome_unknown", executions: 1 }, maintenanceReads });
   passed = true;
 });

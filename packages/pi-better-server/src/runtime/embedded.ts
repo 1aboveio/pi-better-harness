@@ -388,9 +388,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     const request = Promise.resolve().then(async () => {
       if (stopping) throw new Error("Embedded runtime is stopping");
       if (subagents && type === "runtime_launch_subagent") {
-        const release = lease.budget.enter("control");
-        if (!release) throw new Error("runtime-overloaded: control source capacity");
-        try { return await subagents.handle(command, admitting); } finally { release(); }
+        return subagents.handle(command, admitting, launch => lease.budget.enter("control", launch ? 4 : 0));
       }
       if (type === "runtime_background_tool") {
         const observe = async (scope: Record<string, unknown>) => (await openReads()).snapshot(scope);

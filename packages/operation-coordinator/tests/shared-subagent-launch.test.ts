@@ -9,6 +9,79 @@ import { cleanupHarnesses, createHarness } from "./support.ts";
 
 afterEach(cleanupHarnesses);
 
+test("delegation charges survive coordinator reopen and bound starts and continuations independently", () => {
+    const fixture = createHarness();
+    const first = fixture.store.subagentLaunchJournal();
+    const epoch = first.epoch("manager");
+    const delegation = { root: "root", depth: 1 };
+    assert.equal(first.chargeDelegation(epoch, delegation, "root", false), true);
+    assert.throws(() => first.chargeDelegation(epoch, { ...delegation, depth: 4 }, "too-deep", false), /depth limit/);
+    for (let i = 0; i < 12; i++) assert.equal(first.chargeDelegation(epoch, { ...delegation, depth: 2 }, `resume-${i}`, true), true);
+    const reopened = openStore({ path: fixture.path });
+    try {
+        const second = reopened.subagentLaunchJournal();
+        assert.equal(second.chargeDelegation(epoch, delegation, "resume-0", true), false);
+        assert.throws(() => second.chargeDelegation(epoch, delegation, "one-resume-too-many", true), /continuation limit/);
+        for (let i = 0; i < 35; i++) assert.equal(second.chargeDelegation(epoch, { ...delegation, depth: 3 }, `nested-${i}`, false), true);
+        assert.throws(() => second.chargeDelegation(epoch, delegation, "one-start-too-many", false), /total start limit/);
+        const successor = second.epoch("successor");
+        assert.throws(() => first.chargeDelegation(epoch, delegation, "stale", false), /stale-runtime-epoch/);
+        assert.throws(() => second.chargeDelegation(successor, delegation, "overflow", false), /total start limit/);
+    } finally { reopened.close(); }
+});
+
+test("bounded shared reservations charge failed starts, serve queued parents, and leave controls responsive", {
+    skip: process.platform !== "darwin" && process.platform !== "linux",
+}, t => {
+    const root = join(realpathSync(dirname(createHarness().path)), SHARED_BACKGROUND_DIRECTORY);
+    mkdirSync(root, { mode: 0o700 });
+    let now = 10_000;
+    const path = join(root, SHARED_BACKGROUND_DATABASE);
+    const stores = [openStore({ path, sharedBackground: true, now: () => now }), openStore({ path, sharedBackground: true, now: () => now })];
+    t.after(() => stores.forEach(store => store.close()));
+    const [first, peer] = stores.map(store => store.sharedSubagentLaunchJournal());
+    const a = { instance: "A", pid: 100, start: "a" }, b = { instance: "B", pid: 101, start: "b" };
+    const background = stores[1].backgroundRequests();
+    background.accept("bg", "existing", "digest", b, { capacity: 32 });
+    const accept = (owner: string, key: string, writer = a, journal = first) => journal.accept(owner, key, "digest", writer);
+    accept("scope-a", "bad-starts");
+    assert.equal(first.reserveBounded("scope-a", "bad-starts", a, 31).admitted, true);
+    accept("scope-b", "wait", b, peer);
+    assert.deepEqual(peer.reserveBounded("scope-b", "wait", b, 1), { admitted: false, reason: "execution-slots", retryAfterMs: 250 });
+    const attempt = first.prepare("scope-a", "bad-starts", a, { id: "sa_failed", sessionId: "child", lease: "lease", leasePath: "/lease",
+        preflightPath: "/preflight", preflightDigest: "digest", capacityOwner: a, recipe: {}, permissions: {} });
+    assert.equal(peer.stop(attempt.id, "scope-a").status, "requested");
+    assert.equal(first.refuseSpawn(attempt.id, b), false);
+    assert.equal(first.refuseSpawn(attempt.id, a), true);
+    assert.equal(peer.lookup(attempt.id)?.outcome, "not_launched");
+    first.finish("scope-a", "bad-starts", a, { failed: 31 });
+    assert.equal(accept("scope-a", "bad-starts", b, peer).prior, true);
+    assert.throws(() => first.reserveBounded("scope-a", "bad-starts", a, 1), /already returned/);
+    assert.equal(peer.admissionStatus().chargedStarts, 31);
+
+    accept("another-branch-a", "new-key", { ...a, instance: "A-next" });
+    const tryAgain = () => first.reserveBounded("another-branch-a", "new-key", { ...a, instance: "A-next" }, 1);
+    assert.equal(tryAgain().admitted, false, "a new generation and branch cannot overtake B");
+    assert.equal(peer.reserveBounded("scope-b", "wait", b, 1).admitted, true);
+    assert.deepEqual(tryAgain(), { admitted: false, reason: "launch-rate", retryAfterMs: 250 });
+    for (let i = 0; i < 40; i++) {
+        const writer = { instance: `extra-${i}`, pid: 200 + i, start: "extra" };
+        accept(`extra-${i}`, "wait", writer);
+        first.reserveBounded(`extra-${i}`, "wait", writer, 1);
+    }
+    assert.equal(peer.admissionStatus().queuedOwners, 32);
+    assert.equal(first.admissionStatus().chargedStarts, 32);
+    now += 5001;
+    assert.equal(peer.admissionStatus().queuedOwners, 0);
+    assert.equal(tryAgain().admitted, true);
+    first.finish("another-branch-a", "new-key", { ...a, instance: "A-next" }, {});
+    peer.finish("scope-b", "wait", b, {});
+    background.finish("bg", "existing", {}, b);
+    assert.deepEqual(first.ownedSlots(a), []);
+    assert.deepEqual(peer.ownedSlots(b), []);
+    assert.equal(first.admissionStatus().chargedStarts, 33);
+});
+
 test("shared Subagent admission retains exact slots through contention and ambiguous owner exit", {
     skip: process.platform !== "darwin" && process.platform !== "linux",
 }, t => {
