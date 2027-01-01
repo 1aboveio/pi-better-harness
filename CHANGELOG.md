@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+- In Goal, set `PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS` to allow longer runs without raising the no-progress retry limit. Thanks to [@mousse121](https://github.com/mousse121) for proposing this improvement and sharing real-world usage data in [#1422](https://github.com/1aboveio/pi-better-harness/issues/1422).
+
 ## [pi-better-harness@0.87.1] - 2027-01-01
 
 - In fullscreen mode, select or copy a Session recap suggestion below the editor. Click **[ Send ]** to send it once while keeping your draft. Repeated clicks leave the next suggestion unsent.
