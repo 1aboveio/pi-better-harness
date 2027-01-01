@@ -43,7 +43,7 @@ export interface WorkflowRun extends Definition {
 }
 export type BranchEntry = { type: string; customType?: string; data?: unknown };
 export const DYNAMIC_ENTRY = "pi-better-harness:dynamic-workflow";
-export type DynamicState = { version: 1; pending: true } | { version: 1; run: WorkflowRun } | { version: 1; clear: true };
+export type DynamicState = { version: 1; pending: true } | { version: 1; run: WorkflowRun; oneShot?: true } | { version: 1; clear: true };
 export function readDynamic(entries: readonly BranchEntry[], goalId?: string): DynamicState | undefined {
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]!;

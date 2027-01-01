@@ -173,7 +173,14 @@ export default function offline(pi: ExtensionAPI) {
       };
       if (existsSync(gate)) queueMicrotask(finish);
       else {
-        const watcher = watch(process.env.LAUNCH_WORKSPACE!, () => { if (existsSync(gate)) { watcher.close(); finish(); } });
+        const release = () => {
+          if (!existsSync(gate)) return;
+          watcher.close();
+          finish();
+        };
+        const watcher = watch(process.env.LAUNCH_WORKSPACE!, release);
+        // The parent may release between the first check and the subscription.
+        release();
       }
       return stream;
     },

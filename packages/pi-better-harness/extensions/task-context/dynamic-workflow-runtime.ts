@@ -15,6 +15,9 @@ type Mode = typeof modes[number];
 const switchGoal = "To switch from an unfinished Goal, ask the user to enter /goal <objective>.";
 const planning = "Analyze the user's current intent. Use dynamic_workflow action define with the actual objective, observable criteria and task-specific steps. Express real dependencies and parallel branches. Give diagram nodes distinct one- or two-word names using diagramLabel or a shared stage. Where delegation is permitted, inspect suitable entries with agents_catalog before selecting their canonical ids. Use stages and review/revision only where the task needs them. If an unfinished Goal exists, plan for it only while it is active. Use its exact current objective from get_goal and its goalId. " + switchGoal;
 const execution = "Read get_todo to resume the accepted workflow. Work each ready step, then submit its required output using the current runId and revision. For a catalog item, call subagent_spawn with workflow:{runId,step}, its selected role or agent, inheriting catalog settings. Inspect subagent_result after its callback. For review or revision, submit the current artifactVersion and findings or output. Finish with evidence for each objective criterion.";
+const workflowGuidance = "When starting an authorized workflow: " + planning + "\nWhile a workflow is active, do not redefine it. " + execution;
+const automaticGuidance = "Handle simple single-action requests directly. For tasks with dependencies, role handoffs, parallel work or repeated review, consider a dynamic workflow. " + workflowGuidance;
+const oneShotGuidance = "Start a new workflow only when explicitly requested via /harness-settings dynamic-workflow. " + workflowGuidance;
 
 function goalWorkBlocker(goal: GoalSnapshot | null): string | undefined {
   if (goal?.status === "paused") return "The current Goal is paused. Use /goal resume to continue it or /goal <objective> to switch Goals.";
@@ -63,7 +66,10 @@ export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: Extension
     state = next;
     changed();
   };
-  const persist = (next: WorkflowRun) => save({ version: 1, run: next });
+  const persist = (next: WorkflowRun) => {
+    const oneShot = mode === "off" || (state && "run" in state && state.oneShot);
+    save({ version: 1, run: next, ...(oneShot ? { oneShot: true } : {}) });
+  };
   const clear = () => save({ version: 1, clear: true });
   const setting = {
     id: "dynamic-workflow", label: "Automatic dynamic workflows (Beta)", values: [...modes], get: () => mode,
@@ -78,13 +84,10 @@ export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: Extension
     mode = saved === "adaptive" || saved === "on" ? "on" : "off";
   };
   const active = () => { const current = run(); return !!current && !current.evidence; };
-  const available = () => mode !== "off" || pending() || active();
-  const guidance = () => {
-    if (active()) return execution;
-    if (pending()) return planning;
-    if (mode === "on") return "Handle simple single-action requests directly. For tasks with dependencies, role handoffs, parallel work or repeated review, consider a dynamic workflow. " + planning;
-    return undefined;
-  };
+  // Keep the serialized loadout and section after a one-shot finish. The
+  // command's pending entry still controls whether a new definition may start.
+  const available = () => mode === "on" || pending() || active() || (state && "run" in state && state.oneShot === true);
+  const guidance = () => available() ? (mode === "on" ? automaticGuidance : oneShotGuidance) : undefined;
   pi.registerCommand("dynamic-workflow", {
     description: "Plan one workflow for the current task, or continue its active run",
     handler: async (args, ctx) => {
@@ -102,12 +105,13 @@ export function registerDynamicWorkflow(pi: ExtensionAPI, owner: (ctx: Extension
       }
       if (!resume && !pending()) save({ version: 1, pending: true });
       const scope = goal?.status === "active"
-        ? `Use workflow instructions only for the current Goal ${JSON.stringify(currentObjective(goal))} (goalId ${goal.goalId}). ${switchGoal}`
+        ? `Use workflow instructions only for the current Goal ${JSON.stringify(currentObjective(goal))} (goalId ${goal.goalId}).`
         : undefined;
-      pi.sendMessage({ customType: DYNAMIC_ENTRY + ":requested", display: true,
-        content: [resume ? "Continue the current dynamic workflow." : "Plan a dynamic workflow for the current task.",
-          scope, args.trim()].filter(Boolean).join("\n") },
-        { triggerTurn: true, deliverAs: "followUp" });
+      // Run the normal prompt preparation hooks before the first tool call.
+      // A custom-message wake skips those hooks and can lose prompt sections on tool continuation.
+      const request = [resume ? "Continue the current dynamic workflow." : "Plan a dynamic workflow for the current task.",
+        scope, args.trim()].filter(Boolean).join("\n");
+      pi.sendUserMessage(request, { deliverAs: "followUp" });
     },
   });
   pi.registerTool({
