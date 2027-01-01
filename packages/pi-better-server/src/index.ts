@@ -28,6 +28,7 @@ export {
   type HostedInputReceiptRequest,
   type HostedInputReceipt,
   type HostedInputSnapshot,
+  type HostedExecutorId,
   type SessionResponse,
   type SessionStatus,
   type SessionSummary,

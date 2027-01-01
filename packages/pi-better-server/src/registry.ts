@@ -11,13 +11,15 @@ import { HostedInputStore } from "./hosted-input-store.ts";
 import { checkProviderAuth } from "./move/auth.ts";
 import { OwnershipStore } from "./core/ownership.ts";
 import { indexPathFor, ownershipPathFor } from "./paths.ts";
-import { isHostedMessageId, type DaemonCommand, type SessionStatus, type SessionSummary } from "./protocol.ts";
+import { isHostedMessageId, type DaemonCommand, type HostedExecutorId, type SessionStatus, type SessionSummary } from "./protocol.ts";
+import { assertHostedExecutorAvailable } from "./hosted-executor-selection.ts";
 
 export interface IndexEntry {
   sessionId: string;
   cwd: string;
   sessionFile: string;
   status: SessionStatus;
+  executor?: HostedExecutorId;
   name?: string;
   /** Last model in use; covers a session that crashed before its first message reached disk. */
   model?: { provider: string; modelId: string };
@@ -182,11 +184,13 @@ export class SessionRegistry {
   }
 
   private async createNow(request: CreateSessionRequest): Promise<SessionSummary> {
+    assertHostedExecutorAvailable(request.executor);
     const sessionId = randomUUID();
     const cwd = request.cwd ?? process.cwd();
     const manager = SessionManager.create(cwd, undefined, { id: sessionId });
     const now = new Date(this.now()).toISOString();
-    const entry: IndexEntry = { sessionId, cwd, sessionFile: manager.getSessionFile() ?? "", status: "running", createdAt: now, updatedAt: now, lastActivityAt: now };
+    const entry: IndexEntry = { sessionId, cwd, sessionFile: manager.getSessionFile() ?? "", status: "running",
+      ...(request.executor !== undefined ? { executor: request.executor } : {}), createdAt: now, updatedAt: now, lastActivityAt: now };
     this.entries.set(sessionId, entry);
     return this.serialize(sessionId, async () => {
       try {
@@ -221,6 +225,7 @@ export class SessionRegistry {
       if (!entry) throw new Error(`Unknown session: ${sessionId}`);
       const blocked = this.ownership.blockedReason(sessionId);
       if (blocked) throw new Error(blocked);
+      assertHostedExecutorAvailable(entry.executor);
       if (typeof name !== "string" || !name.trim()) throw new Error("name must be a non-empty string");
       const trimmed = name.trim();
       const hosted = this.live.get(sessionId);
@@ -275,6 +280,7 @@ export class SessionRegistry {
     const releasing = this.releasing.get(sessionId);
     if (releasing) await releasing;
     if (!this.live.has(sessionId)) {
+      if (entry.status === "closed") assertHostedExecutorAvailable(entry.executor);
       entry.status = "running";
       await this.host(entry);
       this.resumeErrors.delete(sessionId);
@@ -415,6 +421,7 @@ export class SessionRegistry {
   }
 
   private async start(entry: IndexEntry, manager?: SessionManager, useDefaultModel = false): Promise<HostedSession> {
+    assertHostedExecutorAvailable(entry.executor);
     const sessionManager = manager ?? this.reopen(entry);
     this.maintenance.registerManager(sessionManager);
     const activity = new SessionActivity(this.log, () => this.maintenance.enterTool(sessionManager), () => this.maintenance.enterSessionOperation(), this.options.workClient);
@@ -577,6 +584,7 @@ export class SessionRegistry {
       cwd: entry.cwd,
       sessionFile: entry.sessionFile,
       status: entry.status,
+      ...(entry.executor !== undefined ? { executor: entry.executor } : {}),
       ...(name ? { name } : {}),
       ...(model ? { model: `${model.provider}/${model.id}` } : {}),
       ...(branch ? { branch } : {}),
