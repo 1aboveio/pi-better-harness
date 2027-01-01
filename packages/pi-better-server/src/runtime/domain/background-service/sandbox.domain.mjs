@@ -176,7 +176,7 @@ export function observeForegroundSandboxPolicy(pi) {
     const events = eventBusOf(pi);
     if (!events || mirrors.has(events))
         return;
-    const mirror = { policy: undefined };
+    const mirror = { policy: undefined, listeners: new Set() };
     mirrors.set(events, mirror);
     events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, (data) => {
         try {
@@ -201,8 +201,18 @@ export function observeForegroundSandboxPolicy(pi) {
             mirror.error = error;
             mirror.processAccess = "off";
         }
+        for (const listener of [...mirror.listeners])
+            listener(mirror.policy, mirror.error !== undefined);
     });
     events.emit(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
+}
+export function watchForegroundSandboxPolicy(pi, listener) {
+    const events = eventBusOf(pi);
+    const mirror = events ? mirrors.get(events) : undefined;
+    if (!mirror)
+        return () => { };
+    mirror.listeners.add(listener);
+    return () => { mirror.listeners.delete(listener); };
 }
 export function currentForegroundSandboxPolicy(pi) {
     observeForegroundSandboxPolicy(pi);

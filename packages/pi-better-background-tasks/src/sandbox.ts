@@ -264,7 +264,8 @@ const VALID_STATES = new Set<string>(["inactive", "enabled", "disabled", "unavai
  * sessions inside one process (and separate tests) cannot read each other's
  * policy.
  */
-type PolicyMirror = { policy: ForegroundSandboxPolicy | undefined; error?: Error; processAccess?: "off" | "read"; mainConfined?: boolean };
+type PolicyListener = (policy: ForegroundSandboxPolicy | undefined, invalid: boolean) => void;
+type PolicyMirror = { listeners: Set<PolicyListener>; policy: ForegroundSandboxPolicy | undefined; error?: Error; processAccess?: "off" | "read"; mainConfined?: boolean };
 const mirrors = new WeakMap<PolicyEventBus, PolicyMirror>();
 
 function eventBusOf(pi: unknown): PolicyEventBus | undefined {
@@ -338,7 +339,7 @@ export function observeForegroundSandboxPolicy(pi: unknown): void {
   const events = eventBusOf(pi);
   if (!events || mirrors.has(events)) return;
 
-  const mirror: PolicyMirror = { policy: undefined };
+  const mirror: PolicyMirror = { policy: undefined, listeners: new Set() };
   mirrors.set(events, mirror);
   events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, (data) => {
     try {
@@ -360,8 +361,19 @@ export function observeForegroundSandboxPolicy(pi: unknown): void {
       mirror.error = error as Error;
       mirror.processAccess = "off";
     }
+    // Deliver the parsed publication, never pull a new publication from its handler.
+    for (const listener of [...mirror.listeners]) listener(mirror.policy, mirror.error !== undefined);
   });
   events.emit(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
+}
+
+/** Subscribe after capturing the current policy. Never emits or initializes a mirror. */
+export function watchForegroundSandboxPolicy(pi: unknown, listener: PolicyListener): () => void {
+  const events = eventBusOf(pi);
+  const mirror = events ? mirrors.get(events) : undefined;
+  if (!mirror) return () => {};
+  mirror.listeners.add(listener);
+  return () => { mirror.listeners.delete(listener); };
 }
 
 /**
