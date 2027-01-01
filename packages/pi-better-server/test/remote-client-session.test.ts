@@ -454,12 +454,13 @@ for (const trigger of ["explicit", "event"] as const) {
   });
 }
 
-async function hosted(t: TestContext, configure?: (env: ReturnType<typeof makeEnv>) => void) {
+async function hosted(t: TestContext, configure?: (env: ReturnType<typeof makeEnv>) => void, { periodicMaintenance = true } = {}) {
   const previous = { ...process.env };
   const env = makeEnv();
   configure?.(env);
   Object.assign(process.env, env.vars);
   const daemon = await startDaemon({ serverDir: env.serverDir });
+  if (!periodicMaintenance) t.mock.method(daemon, "sweepIdle", async () => {});
   const clients: DaemonClient[] = [];
   const sessions: RemoteClientSession[] = [];
   t.after(async () => {
@@ -735,7 +736,7 @@ test("real daemon: asynchronous queue restoration clears only the remote queued 
 });
 
 test("cancel, retry and authorization touch only the addressed queue with one or sixteen unrelated sessions", { timeout: 30_000 }, async t => {
-  const f = await hosted(t);
+  const f = await hosted(t, undefined, { periodicMaintenance: false });
   const session = await f.attach();
   await session.prompt("tool queue-count");
   const held = gate(f.env, "queue-count");

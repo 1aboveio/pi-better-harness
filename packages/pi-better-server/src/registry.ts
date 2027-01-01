@@ -11,7 +11,7 @@ import { HostedInputStore } from "./hosted-input-store.ts";
 import { checkProviderAuth } from "./move/auth.ts";
 import { OwnershipStore } from "./core/ownership.ts";
 import { indexPathFor, ownershipPathFor } from "./paths.ts";
-import type { DaemonCommand, SessionStatus, SessionSummary } from "./protocol.ts";
+import { isHostedMessageId, type DaemonCommand, type SessionStatus, type SessionSummary } from "./protocol.ts";
 
 export interface IndexEntry {
   sessionId: string;
@@ -149,6 +149,15 @@ export class SessionRegistry {
 
   get(sessionId: string): HostedSession | undefined {
     return this.live.get(sessionId);
+  }
+
+  getHostedInputReceipt(sessionId: string, messageId: unknown) {
+    if (!isHostedMessageId(messageId)) throw new Error("Invalid hosted input identity");
+    const blocked = this.ownership.blockedReason(sessionId);
+    if (blocked) throw new Error(blocked);
+    const receipt = this.entries.has(sessionId) ? this.inputs.receipt(sessionId, messageId) : undefined;
+    if (!receipt) throw new Error("No hosted input with that message ID in this session");
+    return receipt;
   }
 
   resumeError(sessionId: string): string | undefined {
@@ -444,7 +453,7 @@ export class SessionRegistry {
         if (this.live.get(entry.sessionId) !== runtime || runtime.isDisposed) return;
         if (kind === "work") this.workChanged(entry.sessionId);
         else this.touch(entry.sessionId, kind !== "metadata");
-      }, activity, { store: this.inputs, sessionId: entry.sessionId, ownershipEpoch: () => this.ownership.get(entry.sessionId).epoch });
+      }, activity, { store: this.inputs, sessionId: entry.sessionId, ownershipEpoch: () => this.ownership.get(entry.sessionId).epoch, log: this.log });
       hosted = runtime;
       await runtime.bindUi();
       this.live.set(entry.sessionId, runtime);

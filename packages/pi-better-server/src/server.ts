@@ -753,6 +753,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             send(failure(id, type, "sessionId is required"));
             return;
           }
+          if (type === "get_hosted_input_receipt") {
+            return reply({ sessionId, data: registry.getHostedInputReceipt(sessionId, command.messageId) });
+          }
           const blocked = registry.ownership.blockedReason(sessionId);
           if (blocked) {
             send(failure(id, type, blocked, sessionId));
@@ -818,7 +821,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           inFlight--;
           requests.delete(request);
           // A passive console poll (including its handshake) cannot change session ownership.
-          if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello") {
+          if (type !== "console_frame" && type !== "console_inventory" && type !== "console_supervisor_reviews" && type !== "hello" && type !== "get_hosted_input_receipt") {
             const activeTarget = addressedHostedSessionId && registry.get(addressedHostedSessionId) && !registry.ownership.blockedReason(addressedHostedSessionId);
             if (activeTarget || registry.activeCount > 0) { zeroSince = undefined; hostedUsed = true; }
             else zeroSince ??= now();
