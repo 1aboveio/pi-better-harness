@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-sandbox/shared-sandbox-core.ts. Do not edit directly.
 import { spawn, spawnSync } from "node:child_process";
 import { platform as osPlatform } from "node:os";
-import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync, } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync, } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 export function canWrite(mode) {
     return mode === "write" || mode === "read-write";
@@ -211,14 +211,75 @@ export function canonicalizePath(path, seams = {}) {
         return absolute;
     return join(canonicalizePath(parent, seams), basename(absolute));
 }
+function resolveLinkedWorktreeGitHooks(canonical, seams) {
+    if (basename(canonical) !== "hooks" || basename(dirname(canonical)) !== ".git")
+        return undefined;
+    const gitFile = dirname(canonical);
+    let isFile = false;
+    try {
+        isFile = lstatSync(gitFile).isFile();
+    }
+    catch {
+        return undefined;
+    }
+    if (!isFile)
+        return undefined;
+    let rawGitDir;
+    try {
+        const firstLine = readFileSync(gitFile, "utf8").split(/\r?\n/, 1)[0]?.trim() ?? "";
+        const match = /^gitdir:[ \t]+(.+)$/.exec(firstLine);
+        rawGitDir = match?.[1]?.trim();
+    }
+    catch {
+        return undefined;
+    }
+    if (!rawGitDir)
+        return undefined;
+    const exists = seams.pathExists ?? existsSync;
+    const gitDir = canonicalizePath(resolve(dirname(gitFile), rawGitDir), seams);
+    const paths = [gitFile];
+    const gitDirHooks = join(gitDir, "hooks");
+    if (exists(gitDirHooks))
+        paths.push(canonicalizePath(gitDirHooks, seams));
+    let rawCommonDir;
+    try {
+        const commonDirFile = join(gitDir, "commondir");
+        if (exists(commonDirFile))
+            rawCommonDir = readFileSync(commonDirFile, "utf8").trim();
+    }
+    catch {
+    }
+    if (rawCommonDir) {
+        const commonDir = canonicalizePath(resolve(gitDir, rawCommonDir), seams);
+        const commonDirHooks = join(commonDir, "hooks");
+        if (exists(commonDirHooks))
+            paths.push(canonicalizePath(commonDirHooks, seams));
+    }
+    return paths;
+}
 function compile(policy, seams, strictRoot) {
     const writableRoot = strictRoot
         ? (seams.canonicalize ?? realpathSync.native)(policy.writableRoot)
         : canonicalizePath(policy.writableRoot, seams);
     const lexicalDeny = isBroadWritePermissions(policy.permissions);
     const denyWrite = [
-        ...new Set((policy.denyWrite ?? []).flatMap((entry) => lexicalDeny
-            ? [resolve(entry), ...symlinkHops(entry), canonicalizePath(entry, seams)] : [canonicalizePath(entry, seams)])),
+        ...new Set((policy.denyWrite ?? []).flatMap((entry) => {
+            const canonical = canonicalizePath(entry, seams);
+            const linked = resolveLinkedWorktreeGitHooks(canonical, seams);
+            if (linked) {
+                if (!lexicalDeny)
+                    return linked;
+                const lexicalGitFile = dirname(resolve(entry));
+                return [
+                    lexicalGitFile,
+                    ...symlinkHops(lexicalGitFile),
+                    ...linked.flatMap((path) => [resolve(path), ...symlinkHops(path), path]),
+                ];
+            }
+            return lexicalDeny
+                ? [resolve(entry), ...symlinkHops(entry), canonical]
+                : [canonical];
+        })),
     ].sort();
     const broadMode = isBroadWritePermissions(policy.permissions);
     const compatibilityWrite = broadMode ? [] : compatibilityPaths(policy, seams);

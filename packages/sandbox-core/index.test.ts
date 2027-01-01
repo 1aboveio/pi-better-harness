@@ -592,4 +592,167 @@ describe("sandbox-core write policy compilation and containment", () => {
             rmSync(base, { recursive: true, force: true });
         }
     });
+
+    // @covers sandbox.command-wrapper
+    // @covers sandbox.write-containment
+    // @level unit
+    it("protects the gitfile and resolved hooks instead of materializing .git/hooks inside a linked worktree", async () => {
+        const base = realpathSync(mkdtempSync(join(tmpdir(), "sbxcore-linked-wt-")));
+        const mainGit = join(base, "main", ".git");
+        const commonHooks = join(mainGit, "hooks");
+        const worktreeGitDir = join(mainGit, "worktrees", "wt");
+        const worktree = join(base, "wt");
+        mkdirSync(commonHooks, { recursive: true });
+        mkdirSync(worktreeGitDir, { recursive: true });
+        mkdirSync(worktree, { recursive: true });
+        const gitFile = join(worktree, ".git");
+        writeFileSync(gitFile, "gitdir: ../main/.git/worktrees/wt\n");
+        writeFileSync(join(worktreeGitDir, "commondir"), "../..\n");
+        try {
+            const linux = { platform: () => "linux", lookupExecutable: () => "/test/bwrap" };
+            const denyHooks = join(worktree, ".git/hooks");
+
+            const compiled = compileWritePolicy({ writableRoot: worktree, home: base, denyWrite: [denyHooks] }, linux);
+            assert.deepEqual(compiled.denyWrite, [commonHooks, gitFile].sort());
+            assert.equal(evaluateWriteAccess(gitFile, compiled, linux).allowed, false);
+            assert.equal(evaluateWriteAccess(join(commonHooks, "pre-commit"), compiled, linux).allowed, false);
+
+            // Legacy Linux policy succeeds and binds both gitfile and commondir/hooks read-only.
+            const legacy = buildSandboxCommand({
+                profilePath: join(base, "unused.sb"),
+                policy: { writableRoot: worktree, home: base, denyWrite: [denyHooks] },
+                execPath: "/usr/bin/true",
+                execArgs: [],
+            }, linux);
+            assert.equal(legacy.fileArgs.includes(denyHooks), false);
+            assert.ok(legacy.fileArgs.join(" ").includes(`--ro-bind ${gitFile} ${gitFile}`));
+            assert.ok(legacy.fileArgs.join(" ").includes(`--ro-bind ${commonHooks} ${commonHooks}`));
+            assert.equal(existsSync(join(worktreeGitDir, "hooks")), false, "absent gitdir/hooks must not be materialized");
+
+            // Permission Linux policy succeeds and keeps gitfile read-only.
+            const perm = buildSandboxCommand({
+                profilePath: join(base, "unused.sb"),
+                policy: {
+                    writableRoot: worktree,
+                    home: base,
+                    denyWrite: [denyHooks],
+                    permissions: {
+                        projectFiles: "read-write",
+                        outsideProject: "read",
+                        storedCredentials: "read",
+                        commands: true,
+                        network: true,
+                    },
+                },
+                execPath: "/usr/bin/true",
+                execArgs: [],
+            }, linux);
+            assert.equal(perm.fileArgs.includes(denyHooks), false);
+            assert.ok(perm.fileArgs.join(" ").includes(`--ro-bind ${gitFile} ${gitFile}`));
+
+            // Broad-write Linux policy does not attempt to materialize the lexical .git/hooks path.
+            const broad = buildSandboxCommand({
+                profilePath: join(base, "broad.sb"),
+                policy: {
+                    writableRoot: worktree,
+                    home: join(base, "home"),
+                    denyWrite: [denyHooks],
+                    permissions: {
+                        projectFiles: "read-write",
+                        outsideProject: "write",
+                        storedCredentials: "read",
+                        commands: true,
+                        network: true,
+                    },
+                },
+                execPath: "/usr/bin/true",
+                execArgs: [],
+            }, {
+                ...linux,
+                maskSources: () => ({ directory: join(base, "mask-dir"), file: join(base, "mask-file") }),
+            });
+            assert.equal(broad.fileArgs.includes(denyHooks), false);
+            assert.ok(broad.fileArgs.join(" ").includes(`--ro-bind ${gitFile} ${gitFile}`));
+            assert.ok(broad.fileArgs.join(" ").includes(`--ro-bind ${commonHooks} ${commonHooks}`));
+
+            // macOS profile also denies the gitfile and commondir/hooks.
+            await withPlatform("darwin", () => {
+                const profilePath = join(base, "macos.sb");
+                buildSandboxCommand({
+                    profilePath,
+                    policy: { writableRoot: worktree, home: base, denyWrite: [denyHooks] },
+                    execPath: "/usr/bin/true",
+                    execArgs: [],
+                });
+                const profile = readFileSync(profilePath, "utf8");
+                assert.ok(profile.includes(`(deny file-write* (subpath "${gitFile}"))`));
+                assert.ok(profile.includes(`(deny file-write* (subpath "${commonHooks}"))`));
+                assert.equal(profile.includes(denyHooks), false);
+            });
+
+            // When gitdir itself contains hooks (e.g., submodule or per-worktree hooks), protect it too.
+            const gitDirHooks = join(worktreeGitDir, "hooks");
+            mkdirSync(gitDirHooks, { recursive: true });
+            const withOwnHooks = compileWritePolicy({ writableRoot: worktree, home: base, denyWrite: [denyHooks] }, linux);
+            assert.deepEqual(withOwnHooks.denyWrite, [commonHooks, gitDirHooks, gitFile].sort());
+
+            // When neither gitdir nor commondir contains hooks, still protect the gitfile without failing.
+            rmSync(commonHooks, { recursive: true, force: true });
+            rmSync(gitDirHooks, { recursive: true, force: true });
+            const withoutHooks = compileWritePolicy({ writableRoot: worktree, home: base, denyWrite: [denyHooks] }, linux);
+            assert.deepEqual(withoutHooks.denyWrite, [gitFile]);
+            const withoutHooksCmd = buildSandboxCommand({
+                profilePath: join(base, "unused.sb"),
+                policy: { writableRoot: worktree, home: base, denyWrite: [denyHooks] },
+                execPath: "/usr/bin/true",
+                execArgs: [],
+            }, linux);
+            assert.ok(withoutHooksCmd.fileArgs.join(" ").includes(`--ro-bind ${gitFile} ${gitFile}`));
+            assert.equal(existsSync(commonHooks), false);
+            assert.equal(existsSync(gitDirHooks), false);
+
+            // Absolute gitdir pointer without commondir (e.g., submodule layout).
+            const subGitDir = join(base, "sub-gitdir");
+            const subHooks = join(subGitDir, "hooks");
+            mkdirSync(subHooks, { recursive: true });
+            writeFileSync(gitFile, `gitdir: ${subGitDir}\n`);
+            const submodule = compileWritePolicy({ writableRoot: worktree, home: base, denyWrite: [denyHooks] }, linux);
+            assert.deepEqual(submodule.denyWrite, [subHooks, gitFile].sort());
+        } finally {
+            rmSync(base, { recursive: true, force: true });
+        }
+    });
+
+    // @covers sandbox.command-wrapper
+    // @level unit
+    it("keeps normal .git directories and non-gitfile .git files unchanged", async () => {
+        const base = realpathSync(mkdtempSync(join(tmpdir(), "sbxcore-normal-git-")));
+        const normalRepo = join(base, "normal");
+        const normalHooks = join(normalRepo, ".git", "hooks");
+        const badGitFileRepo = join(base, "bad");
+        mkdirSync(normalHooks, { recursive: true });
+        mkdirSync(badGitFileRepo, { recursive: true });
+        writeFileSync(join(badGitFileRepo, ".git"), "not a gitdir pointer\n");
+        const linux = { platform: () => "linux", lookupExecutable: () => "/test/bwrap" };
+        try {
+            const compiled = compileWritePolicy({ writableRoot: normalRepo, home: base, denyWrite: [normalHooks] }, linux);
+            assert.deepEqual(compiled.denyWrite, [normalHooks]);
+            const cmd = buildSandboxCommand({
+                profilePath: join(base, "unused.sb"),
+                policy: { writableRoot: normalRepo, home: base, denyWrite: [normalHooks] },
+                execPath: "/usr/bin/true",
+                execArgs: [],
+            }, linux);
+            assert.ok(cmd.fileArgs.join(" ").includes(`--ro-bind ${normalHooks} ${normalHooks}`));
+
+            assert.throws(() => buildSandboxCommand({
+                profilePath: join(base, "unused.sb"),
+                policy: { writableRoot: badGitFileRepo, home: base, denyWrite: [join(badGitFileRepo, ".git/hooks")] },
+                execPath: "/usr/bin/true",
+                execArgs: [],
+            }, linux), /Cannot protect denied path/);
+        } finally {
+            rmSync(base, { recursive: true, force: true });
+        }
+    });
 });

@@ -29,6 +29,7 @@ import {
     mkdirSync,
     openSync,
     readdirSync,
+    readFileSync,
     readlinkSync,
     realpathSync,
     statSync,
@@ -475,6 +476,61 @@ export function canonicalizePath(path: string, seams: SandboxSeams = {}): string
     return join(canonicalizePath(parent, seams), basename(absolute));
 }
 
+/**
+ * When `canonical` is `<dir>/.git/hooks` and `<dir>/.git` is a regular gitfile
+ * (`gitdir: <path>`, as in a linked git worktree or submodule), return the paths
+ * to protect instead of `<dir>/.git/hooks` (which cannot exist or be
+ * materialized inside a regular file):
+ *   - `<dir>/.git` itself, preventing redirection of the `gitdir:` pointer,
+ *   - `<gitdir>/hooks` when it exists, and
+ *   - `<commondir>/hooks` when `<gitdir>/commondir` points to a directory with
+ *     `hooks`.
+ *
+ * Returns `undefined` for normal `.git` directories, non-git directories, and
+ * any other path so existing behavior is preserved verbatim.
+ */
+function resolveLinkedWorktreeGitHooks(canonical: string, seams: SandboxSeams): string[] | undefined {
+    if (basename(canonical) !== "hooks" || basename(dirname(canonical)) !== ".git") return undefined;
+    const gitFile = dirname(canonical);
+    let isFile = false;
+    try {
+        isFile = lstatSync(gitFile).isFile();
+    } catch {
+        return undefined;
+    }
+    if (!isFile) return undefined;
+
+    let rawGitDir: string | undefined;
+    try {
+        const firstLine = readFileSync(gitFile, "utf8").split(/\r?\n/, 1)[0]?.trim() ?? "";
+        const match = /^gitdir:[ \t]+(.+)$/.exec(firstLine);
+        rawGitDir = match?.[1]?.trim();
+    } catch {
+        return undefined;
+    }
+    if (!rawGitDir) return undefined;
+
+    const exists = seams.pathExists ?? existsSync;
+    const gitDir = canonicalizePath(resolve(dirname(gitFile), rawGitDir), seams);
+    const paths = [gitFile];
+    const gitDirHooks = join(gitDir, "hooks");
+    if (exists(gitDirHooks)) paths.push(canonicalizePath(gitDirHooks, seams));
+
+    let rawCommonDir: string | undefined;
+    try {
+        const commonDirFile = join(gitDir, "commondir");
+        if (exists(commonDirFile)) rawCommonDir = readFileSync(commonDirFile, "utf8").trim();
+    } catch {
+        // Missing or unreadable commondir: keep the gitfile and any gitdir/hooks.
+    }
+    if (rawCommonDir) {
+        const commonDir = canonicalizePath(resolve(gitDir, rawCommonDir), seams);
+        const commonDirHooks = join(commonDir, "hooks");
+        if (exists(commonDirHooks)) paths.push(canonicalizePath(commonDirHooks, seams));
+    }
+    return paths;
+}
+
 function compile(
     policy: SandboxWritePolicy,
     seams: SandboxSeams,
@@ -491,8 +547,22 @@ function compile(
     // otherwise let a task replace a symlinked control path.
     const lexicalDeny = isBroadWritePermissions(policy.permissions);
     const denyWrite = [
-        ...new Set((policy.denyWrite ?? []).flatMap((entry) => lexicalDeny
-            ? [resolve(entry), ...symlinkHops(entry), canonicalizePath(entry, seams)] : [canonicalizePath(entry, seams)])),
+        ...new Set((policy.denyWrite ?? []).flatMap((entry) => {
+            const canonical = canonicalizePath(entry, seams);
+            const linked = resolveLinkedWorktreeGitHooks(canonical, seams);
+            if (linked) {
+                if (!lexicalDeny) return linked;
+                const lexicalGitFile = dirname(resolve(entry));
+                return [
+                    lexicalGitFile,
+                    ...symlinkHops(lexicalGitFile),
+                    ...linked.flatMap((path) => [resolve(path), ...symlinkHops(path), path]),
+                ];
+            }
+            return lexicalDeny
+                ? [resolve(entry), ...symlinkHops(entry), canonical]
+                : [canonical];
+        })),
     ].sort();
 
     const broadMode = isBroadWritePermissions(policy.permissions);
