@@ -169,9 +169,11 @@ refused, so reconnecting to a new owner or finding a later run cannot admit
 the original request as new work. `expectedRunId` from `get_state` can pin a
 new submission to a particular target. Include it unchanged on retry.
 
-The daemon commits a record before handing the input to Pi. An unknown Pi
-outcome after interruption means the ID is held for verification and cannot
-be delivered again. A success response retains Pi's original disposition and
+The daemon commits acceptance and the start of the SDK attempt separately.
+On reopen it can continue a confirmed unsent input only with the original
+idle target, session writer and current execution permissions. Active Pi runs
+cannot be restored by the native SDK. An interrupted attempt is never replayed.
+A success response retains Pi's original disposition and
 does not attest that a model or tool ran. Older clients can omit `messageId`
 and receive the same RPC response shape, without the ability to retry by ID.
 
@@ -195,6 +197,11 @@ The receipt reports four independent facts:
 Each stage without evidence reports `status: "unknown"`. In particular, a
 request whose identity was lost during an extension context or payload rewrite
 may remain unknown. An unknown receipt stage supplies no basis for a resend.
+When present, `recovery.status` reports `pending` for confirmed unsent work,
+`pending_verification` for a possibly dispatched input awaiting evidence, or
+`withdrawn` or `invalidated` with the reason the input will not be dispatched.
+Matching SDK evidence can update the original receipt. Records from older
+daemons without an explicit unsent marker cannot be recovered for dispatch.
 
 For cancellation on a native daemon advertising `hosted-cancel-receipt-v1`,
 send `cancel_run { sessionId, expectedRunId, action, operationId }`. Retain those

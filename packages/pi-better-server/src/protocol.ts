@@ -46,6 +46,8 @@ export interface HostedInputReceipt {
   handedToPi: Evidence<{ at: string }>;
   history: Evidence<{ entryId: string }>;
   modelRequest: Evidence<{ requestId: string; messageIndex: number }>;
+  /** Present when recovery needs to report a pending or retired delivery. */
+  recovery?: { status: "pending" | "pending_verification" } | { status: "withdrawn" | "invalidated"; reason: string };
 }
 
 export function isHostedMessageId(value: unknown): value is string {
