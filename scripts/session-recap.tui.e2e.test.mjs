@@ -29,8 +29,10 @@ for (const tuiMode of ["regular", "fullscreen"]) test(
     const affinity = [];
     const prompt = "RECAP-STYLE-CANARY";
     const panel = "RECAP-OUTPUT-CANARY";
-    const questions = ["Check deployment status?", "Inspect the deployment logs?", "Verify the rollout?"];
+    const questions = ["能检查一下拆分配置需要修改哪些代码和测试吗？", "Inspect the deployment logs?", "Verify the rollout?"];
     const [suggestion, followUp, finalSuggestion] = questions;
+    const edited = (fullscreen ? finalSuggestion : suggestion) + " Please.";
+    const afterEdit = "Check the report?";
     let question = suggestion;
     const server = createServer(async (req, res) => {
       let raw = "";
@@ -47,7 +49,7 @@ for (const tuiMode of ["regular", "fullscreen"]) test(
       if (!isRecap) {
         const content = body.messages.at(-1).content;
         const text = typeof content === "string" ? content : content[0].text;
-        question = text === suggestion ? followUp : text === followUp ? finalSuggestion : suggestion;
+        question = text === edited ? afterEdit : text === suggestion ? followUp : text === followUp ? finalSuggestion : suggestion;
       }
       const text = isRecap ? JSON.stringify({ recap: panel, next: "Verify the staged install.", suggestion: question }) : "Confirmed foreground answer.";
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -102,15 +104,12 @@ for (const tuiMode of ["regular", "fullscreen"]) test(
     const screen = () => tmux("capture-pane", "-p", "-t", "recap");
     const key = (k) => tmux("send-keys", "-t", "recap", k);
     const send = (value) => tmux("send-keys", "-t", "recap", "-l", value);
-    const actionRow = (pane, question) => pane.split("\n").findIndex((line, i, rows) =>
-      rows[i - 1] === question && line.endsWith("[ Send ]"));
+    const actionRow = (pane, question) => pane.split("\n").findIndex(line => line.trim() === question + "  [ Send ]");
     const clickSend = (pane, question) => {
       const rows = pane.split("\n");
       const row = actionRow(pane, question);
-      const draftRow = rows.findIndex(line => line.includes("My draft"));
-      assert.ok(row > draftRow && rows.slice(draftRow + 1, row).some(line => line.includes("────")),
-        "the action sits below the editor");
-      assert.equal(visibleWidth(rows[row]), 120, "Send is right-aligned in the pane");
+      assert.ok(rows[row - 1].includes("────") && rows[row + 1].includes("────"),
+        "the suggestion and Send share the empty editor row");
       const x = visibleWidth(rows[row].slice(0, rows[row].indexOf("Send"))) + 1;
       send(`\x1b[<0;${x};${row + 1}M\x1b[<0;${x};${row + 1}m`.repeat(3));
     };
@@ -179,7 +178,7 @@ for (const tuiMode of ["regular", "fullscreen"]) test(
       "-x",
       "120",
       "-y",
-      "38",
+      "60",
       ...args,
       "--session-dir",
       join(dir, "enabled-sessions"),
@@ -213,7 +212,7 @@ for (const tuiMode of ["regular", "fullscreen"]) test(
     assert.equal(first.split(suggestion).length, 2, "the suggestion appears only once");
     assert.doesNotMatch(first, /Suggestion:/);
     send("My draft");
-    await wait(p => p.includes("My draft") && (fullscreen ? actionRow(p, suggestion) >= 0 : !p.includes(suggestion)));
+    await wait(p => p.includes("My draft") && !p.includes(suggestion) && !p.includes("[ Send ]"));
     key("C-u");
     await wait(p => !p.includes("My draft") && p.includes(suggestion));
     assert.equal(requests.length, 2, "clearing a draft restores the preview without a new request");
@@ -241,11 +240,10 @@ for (const tuiMode of ["regular", "fullscreen"]) test(
     assert.deepEqual(requests[2].messages.slice(0, requests[0].messages.length), requests[0].messages);
     assert.deepEqual(requests[0].tools, requests[2].tools);
     if (fullscreen) {
-      send("My draft");
       for (const [question, next, count] of [[suggestion, followUp, 6], [followUp, finalSuggestion, 8]]) {
-        const pane = await wait(p => p.includes("My draft") && actionRow(p, question) >= 0);
+        const pane = await wait(p => actionRow(p, question) >= 0);
         clickSend(pane, question);
-        const reply = await wait(p => requests.length >= count && actionRow(p, next) >= 0);
+        await wait(p => requests.length >= count && actionRow(p, next) >= 0);
         assert.equal(requests.length, count, "one foreground request and one recap per burst of clicks");
         const foreground = requests[count - 2];
         const message = foreground.messages.at(-1);
@@ -253,16 +251,22 @@ for (const tuiMode of ["regular", "fullscreen"]) test(
         assert.deepEqual(message.content, typeof message.content === "string" ? question : [{ type: "text", text: question }]);
         assert.ok(!JSON.stringify(foreground).includes("My draft"));
         assert.ok(JSON.stringify(requests[count - 1].messages).includes(prompt));
-        assert.ok(reply.includes("My draft"), "the draft survives the reply and fresh suggestion");
       }
-      key("C-u");
-      await wait(p => !p.includes("My draft"));
     }
+    const beforeEdit = requests.length;
+    key("Tab");
+    send(" Please.");
+    await wait(p => p.includes(edited) && !p.includes("[ Send ]"));
+    assert.equal(requests.length, beforeEdit);
+    key("Enter");
+    await wait(p => requests.length === beforeEdit + 2 && p.includes(afterEdit));
+    const submitted = requests[beforeEdit].messages.at(-1).content;
+    assert.deepEqual(submitted, typeof submitted === "string" ? edited : [{ type: "text", text: edited }]);
     const beforeReload = requests.length;
     send("/reload");
     key("Enter");
     await wait(p => p.includes("Reloaded") && p.split(panel).length === beforeReload / 2 + 1 &&
-      !p.includes(fullscreen ? finalSuggestion : suggestion));
+      !p.includes("[ Send ]") && !p.includes(afterEdit));
     assert.equal(requests.length, beforeReload);
     tmux("new-session", "-d", "-s", "keep-alive");
     tmux("kill-session", "-t", "recap");
