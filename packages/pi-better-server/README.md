@@ -232,10 +232,13 @@ Subscribe with the snapshot's `generation` and `sinceSeq: lastSeq`. When the
 generation changed or the requested replay was truncated, this form of
 `subscribe` reports `truncated: true` and skips partial replay. Refresh the
 snapshot and subscribe again from its cursor. Apply `hosted_input_receipt`
-evidence patches by `messageId` and sequence, and follow `hosted_input_queued`
-and `queue_update.queuedMessageIds` for live queue membership. Recovery never
-resubmits the original command. `unsubscribe { sessionId }` ends that stream on
-the current connection.
+evidence patches and `hosted_input_recovery` changes by `messageId` and
+sequence. A `null` recovery change clears `pending_verification` after the
+submission reply is recorded. Confirmed history or model evidence also
+resolves `pending_verification`. Follow `hosted_input_queued` and
+`queue_update.queuedMessageIds` for live queue membership. Recovery never
+resubmits the original command. `unsubscribe { sessionId }` ends that stream
+on the current connection.
 
 The native attachment reconciles this view automatically when taking a snapshot.
 `RemoteClientSession.getHostedInputStatus(messageId)` reads the reconciled view

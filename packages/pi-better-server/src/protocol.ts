@@ -41,6 +41,9 @@ export interface HostedInputReceiptRequest {
 }
 
 type Evidence<T extends object> = { status: "unknown" } | ({ status: "confirmed" } & T);
+export type HostedInputRecovery = { status: "pending" | "pending_verification" } |
+  { status: "withdrawn" | "invalidated"; reason: string };
+
 export interface HostedInputReceipt {
   messageId: string;
   received: { status: "confirmed" };
@@ -48,7 +51,11 @@ export interface HostedInputReceipt {
   history: Evidence<{ entryId: string }>;
   modelRequest: Evidence<{ requestId: string; messageIndex: number }>;
   /** Present when recovery needs to report a pending or retired delivery. */
-  recovery?: { status: "pending" | "pending_verification" } | { status: "withdrawn" | "invalidated"; reason: string };
+  recovery?: HostedInputRecovery;
+}
+
+export function hasHostedInputDeliveryEvidence(receipt: HostedInputReceipt): boolean {
+  return receipt.history.status === "confirmed" || receipt.modelRequest.status === "confirmed";
 }
 
 export type HostedInputSnapshot = { status: "unavailable" } | {

@@ -2,7 +2,7 @@ import { closeSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { RpcResponse } from "@earendil-works/pi-coding-agent";
-import { receivedHostedInput, type CancellationReceipt, type HostedInputReceipt } from "./protocol.ts";
+import { hasHostedInputDeliveryEvidence, receivedHostedInput, type CancellationReceipt, type HostedInputReceipt, type HostedInputRecovery } from "./protocol.ts";
 
 interface InputRow {
   payload: string;
@@ -23,9 +23,12 @@ type ReceiptStages = Pick<HostedInputReceipt, "handedToPi" | "history" | "modelR
 export type HostedInputStage = keyof ReceiptStages;
 export type HostedInputEvidence<S extends HostedInputStage> = Extract<ReceiptStages[S], { status: "confirmed" }>;
 
+const withdrawnRecovery = { status: "withdrawn", reason: "Hosted input was withdrawn" } as const;
+
 /** One ledger per daemon directory, independent of the bounded session event log. */
 export class HostedInputStore {
   private readonly path: string;
+  private readonly recoveryChanged?: (sessionId: string, messageId: string, recovery: HostedInputRecovery | null) => void;
   private connection?: { db: DatabaseSync; lookup: StatementSync; insert: StatementSync; complete: StatementSync;
     receipt: StatementSync; sessionReceipts: StatementSync; recordEvidence: StatementSync;
     accept: StatementSync; attempt: StatementSync;
@@ -33,7 +36,10 @@ export class HostedInputStore {
     lookupCancellation: StatementSync; claimCancellation: StatementSync; completeCancellation: StatementSync };
   private closed = false;
 
-  constructor(path: string) { this.path = path; }
+  constructor(path: string, recoveryChanged?: (sessionId: string, messageId: string, recovery: HostedInputRecovery | null) => void) {
+    this.path = path;
+    this.recoveryChanged = recoveryChanged;
+  }
 
   private open() {
     if (this.closed) throw new Error("Hosted input store is closed");
@@ -98,14 +104,14 @@ export class HostedInputStore {
           WHERE dispatch.session_id = ? AND state = 'pending' ORDER BY dispatch.sequence`),
         invalidate: db.prepare(`UPDATE hosted_input_dispatch SET state = 'invalidated', reason = ?
           WHERE session_id = ? AND message_id = ? AND state = 'pending'`),
-        withdrawOne: db.prepare(`UPDATE hosted_input_dispatch SET state = 'withdrawn', reason = 'Hosted input was withdrawn'
+        withdrawOne: db.prepare(`UPDATE hosted_input_dispatch SET state = 'withdrawn', reason = ?
           WHERE session_id = ? AND message_id = ? AND state = 'pending'`),
-        withdraw: db.prepare(`UPDATE hosted_input_dispatch SET state = 'withdrawn', reason = 'Hosted input was withdrawn'
+        withdraw: db.prepare(`UPDATE hosted_input_dispatch SET state = 'withdrawn', reason = ?
           WHERE session_id = ? AND state = 'pending' AND (? IS NULL OR message_id IN (
             SELECT input.message_id FROM hosted_input_dispatch AS dispatch JOIN hosted_inputs AS input USING (session_id, message_id)
             WHERE dispatch.session_id = ? AND dispatch.state = 'pending'
               AND json_extract(input.target, '$.generation') = ? AND json_extract(input.target, '$.runId') = ?
-          ))`),
+          )) RETURNING message_id`),
         complete: db.prepare("UPDATE hosted_inputs SET response = ? WHERE session_id = ? AND message_id = ?"),
         receipt: db.prepare(`${receiptRows} AND input.message_id = ?`),
         sessionReceipts: db.prepare(receiptRows),
@@ -141,7 +147,9 @@ export class HostedInputStore {
 
   /** Commit before any SDK invocation. A crashed attempt is never replayed. */
   beginAttempt(sessionId: string, messageId: string): boolean {
-    return this.open().attempt.run(sessionId, messageId).changes === 1;
+    if (this.open().attempt.run(sessionId, messageId).changes !== 1) return false;
+    this.recoveryChanged?.(sessionId, messageId, { status: "pending_verification" });
+    return true;
   }
 
   pending(sessionId: string): PendingHostedInput[] {
@@ -149,20 +157,28 @@ export class HostedInputStore {
   }
 
   invalidate(sessionId: string, messageId: string, reason: string): void {
-    this.open().invalidate.run(reason, sessionId, messageId);
+    if (this.open().invalidate.run(reason, sessionId, messageId).changes === 1) {
+      this.recoveryChanged?.(sessionId, messageId, { status: "invalidated", reason });
+    }
   }
 
   withdrawPending(sessionId: string, target?: { generation: string; runId: string }): void {
-    this.open().withdraw.run(sessionId, target?.generation ?? null, sessionId, target?.generation ?? null, target?.runId ?? null);
+    // Drain RETURNING so the update has committed before publishing any of its IDs.
+    const rows = this.open().withdraw.all(withdrawnRecovery.reason, sessionId, target?.generation ?? null, sessionId,
+      target?.generation ?? null, target?.runId ?? null);
+    for (const { message_id } of rows) this.recoveryChanged?.(sessionId, String(message_id), withdrawnRecovery);
   }
 
   withdrawOne(sessionId: string, messageId: string): void {
-    this.open().withdrawOne.run(sessionId, messageId);
+    if (this.open().withdrawOne.run(withdrawnRecovery.reason, sessionId, messageId).changes === 1) {
+      this.recoveryChanged?.(sessionId, messageId, withdrawnRecovery);
+    }
   }
 
   complete(sessionId: string, messageId: string, { id: _rpcId, ...response }: RpcResponse): void {
     const { changes } = this.open().complete.run(JSON.stringify(response), sessionId, messageId);
     if (changes !== 1) throw new Error("Hosted input claim is missing");
+    this.recoveryChanged?.(sessionId, messageId, null);
   }
 
   receipt(sessionId: string, messageId: string): HostedInputReceipt | undefined {
@@ -191,7 +207,7 @@ export class HostedInputStore {
       }
     }
     for (const receipt of unacknowledged) {
-      if (receipt.history.status === "unknown" && receipt.modelRequest.status === "unknown") {
+      if (!hasHostedInputDeliveryEvidence(receipt)) {
         receipt.recovery = { status: "pending_verification" };
       }
     }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { buildContextEntries, buildSessionContext, SettingsManager, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import type { DaemonClient } from "../client.ts";
-import { HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, HOSTED_INPUT_SNAPSHOT_CAPABILITY, receivedHostedInput,
+import { hasHostedInputDeliveryEvidence, HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, HOSTED_INPUT_SNAPSHOT_CAPABILITY, receivedHostedInput,
   type CancellationIdentity, type CancellationReceipt, type HostedInputIdentity, type HostedInputReceipt, type HostedInputSnapshot, type HostedInputType, type RetrievedQueue } from "../protocol.ts";
 import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
@@ -268,7 +268,17 @@ export class RemoteSessionCache {
       case "hosted_input_receipt":
         if (this.inputReceipts) {
           const receipt = this.inputReceipts.get(event.messageId) ?? receivedHostedInput(event.messageId);
-          this.inputReceipts.set(event.messageId, { ...receipt, ...event.evidence });
+          const updated: HostedInputReceipt = { ...receipt, ...event.evidence };
+          if (updated.recovery?.status === "pending_verification" && hasHostedInputDeliveryEvidence(updated)) delete updated.recovery;
+          this.inputReceipts.set(event.messageId, updated);
+        }
+        break;
+      case "hosted_input_recovery":
+        if (this.inputReceipts) {
+          const receipt = this.inputReceipts.get(event.messageId) ?? receivedHostedInput(event.messageId);
+          if (event.recovery !== null) receipt.recovery = event.recovery;
+          else if (receipt.recovery?.status === "pending_verification") delete receipt.recovery;
+          this.inputReceipts.set(event.messageId, receipt);
         }
         break;
       case "hosted_input_queued":

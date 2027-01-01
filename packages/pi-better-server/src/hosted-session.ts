@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { EventLog, LoggedEvent, Replay } from "./event-log.ts";
 import type { HostedInputStore, PendingHostedInput } from "./hosted-input-store.ts";
-import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type HostedInputSnapshot, type CancelRunCommand, type CancellationReceipt, type RetrievedQueue, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
+import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type HostedInputRecovery, type HostedInputSnapshot, type CancelRunCommand, type CancellationReceipt, type RetrievedQueue, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
 import { assertHostedAdmission, fenceHostedSession, reloadHostedSession, hostedCacheReasons } from "./maintenance.ts";
 import { NativeInputReceipts } from "./native-input-receipts.ts";
 import type { SessionActivity } from "./session-activity.ts";
@@ -321,6 +321,10 @@ export class HostedSession {
 
   /** Activation notices share the normal sequence and replay log, including after commitStop. */
   publishRuntimeEvent(event: unknown): void { this.publish(event); }
+
+  publishHostedInputRecovery(messageId: string, recovery: HostedInputRecovery | null): void {
+    this.publish({ type: "hosted_input_recovery", messageId, recovery }, false);
+  }
 
   private publish(event: unknown, flushImmediately = true): void {
     this.progressAt = Date.now();
@@ -723,7 +727,7 @@ export class HostedSession {
       const { id: _original, ...result } = response;
       return { ...result, ...(id !== undefined ? { id } : {}) };
     }
-    this.publish({ type: "hosted_input_receipt", messageId, evidence: {} }, false);
+    this.publish({ type: "hosted_input_receipt", messageId, evidence: { recovery: { status: "pending" } } }, false);
     return this.dispatchInput(command, messageId, scope);
   }
 

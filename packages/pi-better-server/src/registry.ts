@@ -85,7 +85,9 @@ export class SessionRegistry {
     if (!Number.isFinite(this.sessionIdleMs) || this.sessionIdleMs < 0) throw new Error("sessionIdleMs must be a non-negative finite number");
     this.log = options.log ?? (() => undefined);
     this.ownership = new OwnershipStore(ownershipPathFor(options.serverDir));
-    this.inputs = new HostedInputStore(join(options.serverDir, "hosted-inputs.sqlite"));
+    this.inputs = new HostedInputStore(join(options.serverDir, "hosted-inputs.sqlite"), (sessionId, messageId, recovery) => {
+      this.live.get(sessionId)?.publishHostedInputRecovery(messageId, recovery);
+    });
     this.load();
   }
 

@@ -87,6 +87,142 @@ function ledger(env: ReturnType<typeof makeEnv>, change: (db: DatabaseSync) => v
   try { change(db); } finally { db.close(); }
 }
 
+function holdDispatch(t: TestContext, ...messageIds: string[]) {
+  const begin = HostedInputStore.prototype.beginAttempt;
+  return t.mock.method(HostedInputStore.prototype, "beginAttempt", function (this: HostedInputStore, sessionId: string, messageId: string) {
+    if (messageIds.includes(messageId)) throw new Error("injected intent write failure");
+    return begin.call(this, sessionId, messageId);
+  });
+}
+
+function holdInput(t: TestContext, env: ReturnType<typeof makeEnv>, text: string) {
+  const prior = process.env.PI_FAKE_HELD_INPUT;
+  process.env.PI_FAKE_HELD_INPUT = text;
+  const preflight = gate(env, "before-pi-admits");
+  t.after(() => {
+    preflight.release();
+    if (prior === undefined) delete process.env.PI_FAKE_HELD_INPUT;
+    else process.env.PI_FAKE_HELD_INPUT = prior;
+  });
+  return preflight;
+}
+
+for (const action of ["dequeue", "abort_and_dequeue"] as const) {
+  test(`${action} publishes committed withdrawal once to the attached session`, { timeout: 15_000 }, async t => {
+    const { env, daemon, owner, wire, create, sessionId } = await fixture(t);
+    const unrelated = await wire();
+    const otherId = await create(unrelated);
+    const otherUpdates: Frame[] = [];
+    unrelated.onEvent(event => otherUpdates.push(event));
+    const victim = { type: "prompt", sessionId, messageId: "victim", message: "tool must stay withdrawn" };
+    const earlier = { type: "follow_up", sessionId, messageId: "earlier", message: "earlier recovery waits" };
+    const blocked = holdDispatch(t, earlier.messageId, victim.messageId);
+    const operationId = action === "abort_and_dequeue" ? victim.messageId : undefined;
+    let preflight: ReturnType<typeof gate> | undefined;
+    if (operationId) {
+      assert.match((await owner.request(earlier)).error ?? "", /dispatch could not be recorded/);
+      preflight = holdInput(t, env, earlier.message);
+    }
+    assert.match((await owner.request(victim)).error ?? "", /dispatch could not be recorded/);
+    if (preflight) {
+      blocked.mock.restore();
+      await daemon.registry.release(sessionId);
+      await owner.call({ type: "open_session", sessionId });
+      await waitFor("earlier recovery holds Pi preflight", preflight.started);
+    }
+    const transport = await wire();
+    const remote = await RemoteClientSession.connect(transport, sessionId);
+    t.after(() => remote.dispose());
+    const pending = remote.getHostedInputStatus(victim.messageId);
+    assert.equal(pending.status, "available");
+    assert.equal(pending.receipt.recovery?.status, "pending");
+    assert.equal(pending.queued, false);
+    const updates: Frame[] = [];
+    remote.subscribe(event => { if (event.type === "hosted_input_recovery" && event.messageId === victim.messageId) updates.push(event); });
+    const snapshotReads = t.mock.method(HostedInputStore.prototype, "sessionReceipts");
+    const receiptReads = t.mock.method(HostedInputStore.prototype, "receipt");
+    const { data: { runId } } = await owner.call({ type: "get_state", sessionId });
+    const cancel = { type: "cancel_run", sessionId, operationId, expectedRunId: runId, action };
+    const result = await owner.call(cancel);
+    if (operationId) {
+      assert.deepEqual((await owner.call({ ...cancel, retryOnly: true })).data, result.data);
+      assert.deepEqual((await owner.call(cancel)).data, result.data);
+    } else await owner.call(cancel);
+    const withdrawn = await owner.getHostedInputReceipt(sessionId, victim.messageId);
+    assert.deepEqual(withdrawn.recovery, { status: "withdrawn", reason: "Hosted input was withdrawn" });
+    const { data: { lastSeq } } = await owner.call({ type: "get_state", sessionId });
+    await waitFor("same attachment applies through cancellation cursor", () => remote.lastSeq >= lastSeq);
+    assert.deepEqual(remote.getHostedInputStatus(victim.messageId), { status: "available", receipt: withdrawn, queued: false });
+    assert.deepEqual(updates.map(event => event.recovery), [withdrawn.recovery]);
+    await unrelated.call({ type: "get_state", sessionId: otherId });
+    assert.deepEqual(otherUpdates, []);
+    assert.equal(snapshotReads.mock.callCount(), 0);
+    assert.deepEqual(receiptReads.mock.calls.map(call => call.arguments), [[sessionId, victim.messageId]]);
+    assert.deepEqual(llmCalls(env), []);
+    preflight?.release();
+    t.diagnostic(`${action}: one live withdrawal, zero unrelated callbacks, zero model calls`);
+  });
+}
+
+test("an attached recovery follows the attempt, late history and invalidation in order", { timeout: 15_000 }, async t => {
+  const { env, daemon, owner, wire, sessionId } = await fixture(t);
+  await owner.call({ type: "prompt", sessionId, message: "establish transcript before recovery" });
+  await daemon.registry.get(sessionId)!.session.waitForIdle();
+  const earlier = { type: "follow_up", sessionId, messageId: "earlier", message: "earlier recovery blocks preflight" };
+  const delivered = { type: "prompt", sessionId, messageId: "delivered", message: "tool late-evidence" };
+  const stale = { type: "prompt", sessionId, messageId: "stale", message: "tool invalidated" };
+  const blocked = holdDispatch(t, earlier.messageId, delivered.messageId, stale.messageId);
+  for (const input of [earlier, delivered, stale]) {
+    assert.match((await owner.request(input)).error ?? "", /dispatch could not be recorded/);
+  }
+  blocked.mock.restore();
+  const complete = HostedInputStore.prototype.complete;
+  t.mock.method(HostedInputStore.prototype, "complete", function (this: HostedInputStore, ...args: Parameters<typeof complete>) {
+    if (args[1] === delivered.messageId) throw new Error("injected reply write failure");
+    return complete.apply(this, args);
+  });
+  const preflight = holdInput(t, env, earlier.message);
+  const tool = gate(env, "late-evidence");
+  t.after(tool.release);
+  await daemon.registry.release(sessionId);
+  await owner.call({ type: "open_session", sessionId });
+  await waitFor("earlier recovery holds dispatcher", preflight.started);
+  const remote = await RemoteClientSession.connect(await wire(), sessionId);
+  t.after(() => remote.dispose());
+  function recoveryStatus(messageId: string) {
+    const state = remote.getHostedInputStatus(messageId);
+    assert.equal(state.status, "available");
+    return state.receipt.recovery?.status;
+  }
+  assert.equal(recoveryStatus(delivered.messageId), "pending");
+  assert.equal(recoveryStatus(stale.messageId), "pending");
+  const observed: (string | undefined)[] = [];
+  remote.subscribe(event => {
+    if (event.messageId === delivered.messageId && (event.type === "hosted_input_recovery" || event.evidence?.history)) {
+      observed.push(recoveryStatus(delivered.messageId));
+    }
+  });
+  preflight.release();
+  await waitFor("recovered prompt reached its tool", tool.started, 5_000);
+  await waitFor("invalidation committed", async () =>
+    (await owner.getHostedInputReceipt(sessionId, stale.messageId)).recovery?.status === "invalidated", 5_000);
+  const { data: { lastSeq } } = await owner.call({ type: "get_state", sessionId });
+  await waitFor("same attachment applies through recovery cursor", () => remote.lastSeq >= lastSeq, 2_000);
+  assert.deepEqual(observed, ["pending_verification", undefined]);
+  const attempted = await owner.getHostedInputReceipt(sessionId, delivered.messageId);
+  assert.equal(attempted.history.status, "confirmed");
+  assert.equal(attempted.recovery, undefined);
+  const invalidated = await owner.getHostedInputReceipt(sessionId, stale.messageId);
+  assert.deepEqual(invalidated.recovery, { status: "invalidated", reason: "Hosted input original run target is no longer available" });
+  assert.deepEqual(remote.getHostedInputStatus(stale.messageId), { status: "available", receipt: invalidated, queued: false });
+  assert.equal(recoveryStatus(earlier.messageId), undefined);
+  tool.release();
+  await remote.waitForIdle();
+  assert.equal(llmCalls(env).filter(call => call.messages.at(-1)?.text === delivered.message).length, 1);
+  assert.doesNotMatch(JSON.stringify(llmCalls(env)), /tool invalidated/);
+  t.diagnostic("attached receipt went pending -> pending_verification -> confirmed history despite a failed reply write; stale input invalidated without dispatch");
+});
+
 test("reconnect recovers pruned per-ID receipts and a dropped cancellation reply while the next turn runs", { timeout: 25_000 }, async t => {
   const { env, daemon, owner, wire, raw, sessionId } = await fixture(t);
   const old = await wire();
@@ -366,7 +502,11 @@ test("receipt recovery and fan-out visit only the target with one or sixteen unr
     ];
     const before = unrelatedEvents.length;
     const updates: Frame[] = [];
-    observer.subscribe(event => { if (event.type === "hosted_input_receipt") updates.push(event); });
+    const recoveryUpdates: Frame[] = [];
+    observer.subscribe(event => {
+      if (event.type === "hosted_input_receipt") updates.push(event);
+      if (event.type === "hosted_input_recovery") recoveryUpdates.push(event);
+    });
     const messageId = `scoped-${size}`;
     const barrier = gate(env, messageId);
     t.after(barrier.release);
@@ -382,8 +522,10 @@ test("receipt recovery and fan-out visit only the target with one or sixteen unr
       assert.deepEqual(counters.map(method => method.mock.calls.map(call => call.arguments[0])),
         [1, 1, 3, 7].map(n => Array(n).fill(sessionId)));
       assert.deepEqual(updates.map(event => event.messageId), Array(4).fill(messageId));
+      assert.deepEqual(recoveryUpdates.map(event => [event.messageId, event.recovery]),
+        [[messageId, { status: "pending_verification" }], [messageId, null]]);
       assert.equal(unrelatedEvents.length, before);
-      t.diagnostic(`${size} unrelated subscriptions: 1 indexed snapshot read, 1 receipt lookup, 3 evidence writes, 7 target ownership checks, 4 receipt updates, 0 unrelated callbacks`);
+      t.diagnostic(`${size} unrelated subscriptions: 1 indexed snapshot read, 1 receipt lookup, 3 evidence writes, 7 target ownership checks, 4 receipt updates, 2 recovery changes, 0 unrelated callbacks`);
     } finally {
       for (const counter of counters) counter.mock.restore();
       barrier.release();
