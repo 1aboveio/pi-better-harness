@@ -1412,12 +1412,11 @@ function taskContextExtension(pi: ExtensionAPI): void {
     const guide = workflow ? undefined : guidance;
     const sections = supportsPromptSections(event.systemPromptOptions) ? (event.systemPromptOptions as PromptSectionTarget).sections : undefined;
     if (guide && sections) sections.dynamic_workflow = guide;
-    const prompt = guide && !sections ? { systemPrompt: event.systemPrompt + "\n\n" + guide } : undefined;
     const goal = outcome ? formatOutcome(outcome) : "";
     const todo = openPlan && !workflow
       ? `${formatPlan(openPlan)}\nUse update_todo as each step finishes. Mark work in_progress when it starts. Clear or replace this Todo if it no longer applies.`
       : "";
-    if (!goal && !todo) return prompt;
+    if (!goal && !todo) return;
 
     // Pi applies context edits after compaction. Older hosts only expose the retained entries.
     const entries = typeof ctx.sessionManager.buildSessionProjection === "function"
@@ -1447,8 +1446,8 @@ function taskContextExtension(pi: ExtensionAPI): void {
     }
     const goalUpdate = goal !== previousGoal ? goal : "";
     const todoUpdate = todo !== previousTodo ? todo : "";
-    if (!goalUpdate && !todoUpdate) return prompt;
-    return { ...prompt, message: {
+    if (!goalUpdate && !todoUpdate) return;
+    return { message: {
       customType: goalUpdate ? OUTCOME_UPDATE : TODO_UPDATE,
       display: false,
       content: [goalUpdate, todoUpdate].filter(Boolean).join("\n"),

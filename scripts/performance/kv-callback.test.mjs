@@ -1,16 +1,52 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { waitFor } from "../../packages/pi-better-server/test/helpers.ts";
+import offline from "../../packages/pi-better-server/test/support/subagent-offline-model.ts";
 import { openKvSession, providers } from "./kv-session.mjs";
 import { startBackground } from "./kv-background.mjs";
 import { assertPrefix, requestParts } from "./kv-prefix.mjs";
 
 const workerModel = fileURLToPath(new URL("../../packages/pi-better-server/test/support/subagent-offline-model.ts", import.meta.url));
 const bin = fileURLToPath(new URL("../../node_modules/.bin/", import.meta.url));
+
+test("worker sees a release written immediately before its watcher is installed", async t => {
+  const root = mkdtempSync(join(tmpdir(), "kv-release-"));
+  const gate = join(root, "release");
+  const env = { LAUNCH_WORKSPACE: root, LAUNCH_ENTERED: join(root, "entered"), LAUNCH_RELEASE: gate };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const watch = fs.watch;
+  let watcher;
+  const watchCall = t.mock.method(fs, "watch", (...args) => {
+    writeFileSync(gate, "");
+    watcher = watch(...args);
+    return watcher;
+  });
+  syncBuiltinESMExports();
+  try {
+    let provider;
+    offline({ registerProvider: (_name, config) => { provider = config; } });
+    let result;
+    void provider.streamSimple(provider.models[0]).result().then(message => { result = message; });
+    assert.equal(watchCall.mock.callCount(), 1, "release must race with watcher registration");
+    const message = await waitFor("worker to observe the release at watcher registration", () => result, 500);
+    assert.equal(message.content[0].name, "report_assignment_result");
+  } finally {
+    watcher?.close();
+    watchCall.mock.restore();
+    syncBuiltinESMExports();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function workerConfig(env) {
   return ({ root, agentDir, cwd }) => {

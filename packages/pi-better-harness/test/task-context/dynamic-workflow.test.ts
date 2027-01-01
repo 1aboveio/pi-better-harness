@@ -259,7 +259,11 @@ test("the command scopes instructions to the current Goal and continues its boun
   await h.start("Do the interviews in parallel");
   assert.ok(h.messages.at(-1).includes(goal.objective));
   assert.match(h.messages.at(-1), /Do the interviews in parallel/);
-  assert.match(h.messages.at(-1), /\/goal <objective>/);
+  assert.doesNotMatch(h.messages.at(-1), /\/goal <objective>/);
+  const options = { sections: {} as Record<string, string> };
+  const result = h.hooks.get("before_agent_start")({ systemPrompt: "Base", systemPromptOptions: options }, h.ctx);
+  assert.match(options.sections.dynamic_workflow!, /\/goal <objective>/);
+  assert.equal(result?.systemPrompt, undefined);
 
   const accepted = await h.run({ action: "define", definition: report });
   assert.equal(accepted.goalId, goal.goalId);

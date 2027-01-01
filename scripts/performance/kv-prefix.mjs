@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 
 const affinityHeaders = ["session_id", "session-id", "x-session-id", "x-session-affinity", "x-client-request-id"];
 const systemRoles = new Set(["system", "developer"]);
+const safeFields = new Set([
+  "model", "instructions", "tools", "tool_choice", "parallel_tool_calls", "prompt_cache_key", "prompt_cache_retention",
+  "reasoning", "reasoning_effort", "temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens",
+  "role", "content", "text", "type", "function", "name", "parameters", "properties", "tool_calls", "arguments",
+]);
 const json = value => JSON.stringify(value);
 export const sha256 = value => createHash("sha256").update(value).digest("hex");
 
@@ -20,7 +25,7 @@ export function toolNames(capture) {
 }
 
 function difference(before, after, path, append = false) {
-  if (Object.is(before, after)) return;
+  if (before === after) return;
   if (Array.isArray(before) && Array.isArray(after)) {
     for (let i = 0; i < Math.min(before.length, after.length); i++) {
       const changed = difference(before[i], after[i], `${path}[${i}]`);
@@ -30,13 +35,19 @@ function difference(before, after, path, append = false) {
     return;
   }
   if (before && after && typeof before === "object" && typeof after === "object" && !Array.isArray(before) && !Array.isArray(after)) {
-    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
-      // Schema-defined keys are safe to report. Nested tool argument/property names may be data.
-      const child = path === "body" || path === "headers" || ["role", "content", "text", "type", "function", "name"].includes(key)
-        ? `${path}.${key}` : path;
-      const changed = difference(before[key], after[key], child);
+    const keys = Object.keys(before);
+    const nextKeys = Object.keys(after);
+    for (let i = 0; i < Math.min(keys.length, nextKeys.length); i++) {
+      const key = keys[i];
+      // The engine consumes JSON in wire order. Report the object on an order change,
+      // and stop at the container when its keys or values can be user-supplied.
+      if (key !== nextKeys[i]) return path;
+      const safe = path === "headers" ? affinityHeaders.includes(key) : !path.endsWith(".properties") && safeFields.has(key);
+      const changed = safe ? difference(before[key], after[key], `${path}.${key}`)
+        : json(before[key]) === json(after[key]) ? undefined : path;
       if (changed) return changed;
     }
+    if (keys.length !== nextKeys.length) return path;
     return;
   }
   return path;

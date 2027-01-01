@@ -1,7 +1,38 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { openKvSession, providers } from "./kv-session.mjs";
-import { assertPrefix, requestParts, toolNames } from "./kv-prefix.mjs";
+import { assertPrefix, enginePrompt, requestParts, toolNames } from "./kv-prefix.mjs";
+
+function assertSerializedConditioning(before, appended) {
+  assert.ok(enginePrompt(appended).startsWith(enginePrompt(before)), "ordinary history should append to the replayed input");
+  assertPrefix(before, appended, "ordinary append");
+
+  const reordered = structuredClone(appended);
+  const index = toolNames(reordered).indexOf("update_todo");
+  const tool = reordered.body.tools[index];
+  const schema = (tool.function ?? tool).parameters;
+  assert.ok(Object.keys(schema.properties).length > 1, "expected a tool schema with ordered properties");
+  schema.properties = Object.fromEntries(Object.entries(schema.properties).reverse());
+  assert.equal(enginePrompt(reordered).startsWith(enginePrompt(before)), false);
+  assert.throws(() => assertPrefix(before, reordered, "reordered tool schema"), {
+    message: `reordered tool schema: cached prefix changed at body.tools[${index}]${tool.function ? ".function" : ""}.parameters.properties`,
+  });
+
+  const reorderedSettings = structuredClone(appended);
+  reorderedSettings.body = Object.fromEntries(Object.entries(reorderedSettings.body).reverse());
+  assert.equal(enginePrompt(reorderedSettings).startsWith(enginePrompt(before)), false);
+  assert.throws(() => assertPrefix(before, reorderedSettings, "reordered settings"), { message: "reordered settings: cached prefix changed at body" });
+
+  const { key } = requestParts(before);
+  const rewritten = structuredClone(appended);
+  const userIndex = rewritten.body[key].findIndex(item => item.role === "user");
+  const { content, ...item } = rewritten.body[key][userIndex];
+  rewritten.body[key][userIndex] = { ...item, private_field_value: content };
+  assert.throws(() => assertPrefix(before, rewritten, "rewritten history"), {
+    message: `rewritten history: cached prefix changed at body.${key}[${userIndex}]`,
+  });
+}
 
 for (const api of providers) {
   for (const automatic of [false, true]) test(`${api}: ${automatic ? "automatic" : "one-shot"} workflow`, { timeout: 30_000 }, async t => {
@@ -9,6 +40,7 @@ for (const api of providers) {
     const { session, capture, queueTool } = fixture;
     const [initial] = await capture("initial", () => session.prompt("Hello."));
     assert.equal(toolNames(initial).includes("dynamic_workflow"), automatic, "initial workflow tool eligibility");
+    assert.equal(Boolean(getCurrentSystemMessage(session.messages)?.sections?.dynamic_workflow), automatic, "initial workflow section eligibility");
     const definition = { objective: "Run the checks", criteria: ["Checks passed"],
       steps: [{ id: "build", title: "Build package", output: "Build log" }] };
     const run = () => {
@@ -18,7 +50,19 @@ for (const api of providers) {
     };
 
     queueTool("dynamic_workflow", { action: "define", definition });
-    const define = await capture("define", () => session.prompt(automatic ? "Plan and execute a workflow." : "/harness-settings dynamic-workflow"), 2);
+    const define = await capture("define", () => session.prompt(automatic ? "Plan and execute a workflow." : `/harness-settings dynamic-workflow ${definition.objective}`), 2);
+    const section = getCurrentSystemMessage(session.messages)?.sections?.dynamic_workflow;
+    assert.ok(section?.includes("dynamic_workflow action define") && section.includes("submit its required output"),
+      "before_agent_start must publish workflow planning and execution in sections.dynamic_workflow");
+    const { history } = requestParts(define[0]);
+    assert.ok(history.some(item => ["system", "developer"].includes(item.role) &&
+      JSON.stringify(item.content).includes("<dynamic_workflow>")), "provider system instructions must include the named section");
+    if (!automatic) {
+      const objective = `Plan a dynamic workflow for the current task.\n${definition.objective}`;
+      const { content } = history.findLast(item => item.role === "user");
+      const text = typeof content === "string" ? content : content.map(part => part.text).join("\n");
+      assert.equal(text, objective, "one-shot user input contains only the task request");
+    }
     const accepted = run();
     assert.equal(accepted.objective, definition.objective);
     queueTool("dynamic_workflow", { action: "submit", step: "build", runId: accepted.id, revision: accepted.revision, result: "Built" });
@@ -35,6 +79,7 @@ for (const api of providers) {
     }
     const requests = [...(automatic ? [initial] : []), ...define, ...submit, ...finish, ...ordinary];
     for (let i = 1; i < requests.length; i++) assertPrefix(requests[i - 1], requests[i], `workflow request ${i + 1}`);
+    if (automatic) assertSerializedConditioning(initial, define[0]);
     if (!automatic) {
       await assert.rejects(() => fixture.call("dynamic_workflow", { action: "define", definition }), /Automatic workflows are off/);
     }
