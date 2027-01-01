@@ -65,6 +65,7 @@ export async function openKvSession(t, api, { settings = {}, configure, tools } 
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   let session;
+  let closeRuntime;
   t.after(async () => {
     try {
       for (const close of beforeClose) await close();
@@ -74,10 +75,13 @@ export async function openKvSession(t, api, { settings = {}, configure, tools } 
       session?.dispose();
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      try { await closeRuntime?.(); }
+      finally {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+        rmSync(root, { recursive: true, force: true });
       }
-      rmSync(root, { recursive: true, force: true });
     }
   });
   server.listen(0, "127.0.0.1");
@@ -89,7 +93,7 @@ export async function openKvSession(t, api, { settings = {}, configure, tools } 
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piBetterHarness: {
     runtime: { executionMode: "direct" }, goal: { version: 1, autoContinue: false }, ...settings,
   } }));
-  await configure?.({ root, agentDir, cwd });
+  closeRuntime = await configure?.({ root, agentDir, cwd });
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), refreshOnCreate: false,
     modelsPath, modelsStorePath: join(agentDir, "models-store.json") });
   const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, cacheWarming: { enabled: false },

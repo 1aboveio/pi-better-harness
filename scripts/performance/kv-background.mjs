@@ -3,7 +3,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { waitFor } from "../../packages/pi-better-server/test/helpers.ts";
 
-export async function startBackground(fixture, name, callback) {
+export async function startBackground(fixture, name, callback, backend = "direct") {
   const started = join(fixture.root, `${name}.started`);
   const release = join(fixture.root, `${name}.release`);
   const script = `const fs = require('node:fs'); const [start, release] = process.argv.slice(1);
@@ -15,7 +15,7 @@ const timer = setInterval(() => { if (fs.existsSync(release)) {
     argv: [process.execPath, "-e", script, started, release] });
   const id = result.details?.id;
   assert.ok(id, `Background spawn failed: ${result.content[0]?.text}`);
-  assert.equal(result.details.executionMode, "direct");
+  assert.equal(result.details.executionMode, backend, "Background admission must use the selected backend");
   fixture.beforeClose.push(() => {
     if (!existsSync(release) && existsSync(fixture.root)) writeFileSync(release, "");
   });
