@@ -342,6 +342,9 @@ test("read loss is unavailable and a fence denies in-flight snapshots, receipts 
 });
 
 test("receipt recovery and fan-out visit only the target with one or sixteen unrelated subscriptions", { timeout: 25_000 }, async t => {
+  // Idle maintenance scans all sessions independently of reconnect. Keep its
+  // interval clock paused while measuring the live socket and receipt paths.
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const { env, daemon, owner, wire, create, sessionId } = await fixture(t);
   const unrelated: DaemonClient[] = [];
   const unrelatedEvents: Frame[] = [];
