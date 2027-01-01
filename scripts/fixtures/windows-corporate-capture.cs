@@ -76,7 +76,7 @@ public sealed class WindowsCorporateCapture {
             Regex.IsMatch(fields[4], @"\A(?:-|[0-9]{1,10})\z") && Regex.IsMatch(fields[5], @"\A(?:-|[0-9]{1,20})\z") &&
             fields[6] != "-" && ExecutableField(fields[6]) && ExecutableField(fields[7]);
     }
-    static readonly Regex Operation = new Regex(@"\A(?:npm-(?:candidate|reinstall|upgrade-old|upgrade-new|standalone)|doctor|installed-package-checks|managed-(?:fresh|fallback|cache-switch|cache-populated|approved-cache-empty|approved-cache-populated|startup-(?:subagents|background)|identity-(?:subagents|background))|fresh-(?:prepare|model|fixture-copy|public-tools|receipt|windows-console|windows-refusal)|tool-(?:subagent_spawn|subagent_result|subagent_stop|bg_task_spawn|bg_task_log|write|bash)|assert-(?:spawn|result|long-spawn|worker-model|stop|background|background-log|sandbox-refusal)|reinstall-offline|upgrade-offline|direct-background|auto-(?:harness|standalone)|ordinary-cleanup)\z", RegexOptions.CultureInvariant);
+    static readonly Regex Operation = new Regex(@"\A(?:npm-(?:candidate|reinstall|upgrade-old|upgrade-new|standalone)|candidate-(?:packs|attestation)|doctor|installed-package-checks|managed-(?:fresh|fallback|cache-switch|cache-populated|approved-cache-empty|approved-cache-populated|startup-(?:subagents|background)|identity-(?:subagents|background))|fresh-(?:prepare|model|fixture-copy|public-tools|receipt|windows-console|windows-refusal)|tool-(?:subagent_spawn|subagent_result|subagent_stop|bg_task_spawn|bg_task_log|write|bash)|assert-(?:spawn|result|long-spawn|worker-model|stop|background|background-log|sandbox-refusal)|reinstall-offline|upgrade-offline|direct-(?:background|smoke)|startup-profile-(?:direct|auto|mixed)|auto-(?:harness|standalone)|ordinary-cleanup)\z", RegexOptions.CultureInvariant);
     static readonly Regex Stack = new Regex(@"\b(?:windows-public-tools\.mjs|verify-windows-product\.mjs|status-cli\.mjs|client\.domain\.mjs|stage-local\.domain\.mjs|subagent-console\.ps1):\d{1,6}(?::\d{1,6})?\b", RegexOptions.CultureInvariant);
     static readonly Regex Value = new Regex(@"\A(?:true|false|undefined|null|-?\d{1,9}|completed|tool-result|matching-agent-directory|same-managed-instance|nonempty-instance-id|completed-result|launch-id|stopped-or-cancelled|console-hidden|sandbox-refusal)\z", RegexOptions.CultureInvariant);
     static readonly Regex Exception = new Regex(@"\A(?:Error|AssertionError|TypeError|SyntaxError|RangeError|TimeoutError|AbortError|SystemError)\z", RegexOptions.CultureInvariant);
@@ -130,6 +130,22 @@ public sealed class WindowsCorporateCapture {
             row.Append('\t').Append(JoinMatches(parts[14]));
         }
         return row.ToString();
+    }
+
+    // Publish only stage labels and phases from the protected projection.
+    public static string ReadProductDiagnostic(string path) {
+        if (!File.Exists(path)) return null;
+        string last = null;
+        foreach (string row in File.ReadLines(path)) {
+            if (!row.StartsWith("ordinary-untrusted\t", StringComparison.Ordinal)) continue;
+            string[] fields = row.Split(new[] { '\t' }, 7);
+            if (fields.Length != 7 || fields[2] != "product" || !Operation.IsMatch(fields[4])) continue;
+            string operation = fields[4], phase = fields[5];
+            if (phase == "first-failure") return "stage=" + operation + " phase=" + phase;
+            if (operation != "ordinary-cleanup" && (phase == "start" || phase == "end"))
+                last = "stage=" + operation + " phase=" + phase;
+        }
+        return last;
     }
 
     readonly Stream input;

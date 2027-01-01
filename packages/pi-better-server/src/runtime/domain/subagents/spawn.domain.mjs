@@ -54,7 +54,13 @@ export function spawnDetached(args) {
         });
     }
     finally {
-        closeSync(outFd);
+        try {
+            closeSync(outFd);
+        }
+        catch (error) {
+            if (proc?.pid)
+                console.error("Cannot close Subagent log descriptor", error);
+        }
     }
     const exit = new Promise((resolve) => {
         let workerExit = null;

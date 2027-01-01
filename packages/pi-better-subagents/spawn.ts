@@ -80,7 +80,10 @@ export function spawnDetached(args: {
             env: { ...process.env, ...(args.env ?? {}) },
         });
     } finally {
-        closeSync(outFd);
+        // Once spawn returns a PID, transfer the child handle to the caller
+        // even if closing our copy of its inherited log descriptor fails.
+        try { closeSync(outFd); }
+        catch (error) { if (proc?.pid) console.error("Cannot close Subagent log descriptor", error); }
     }
 
     // Build the exit promise and attach the 'error' listener BEFORE any throw,

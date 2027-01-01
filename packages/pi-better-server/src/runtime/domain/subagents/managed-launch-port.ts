@@ -23,13 +23,15 @@ export interface ManagedLaunchPort {
     supervised(): RunMeta[];
     owns(meta: Partial<RunMeta>): boolean;
     assertCurrent(): void;
-    capacity(countRunning: () => number): { readonly pending: number; tryReserve(count: number, cap: number): boolean; commit(count?: number): void; release(count?: number): void };
+    capacity(countRunning: () => number): { readonly pending: number; readonly refusal?: string; tryReserve(count: number, cap: number): boolean; commit(count?: number): void; release(count?: number): void };
     snapshot(host: CatalogHost): Promise<CatalogSnapshot>;
     attempt(): string;
+    chargeDelegation?(id: string, prior?: RunMeta, rootRunId?: string): RunMeta["delegation"];
     workerCommand(args: string[]): { file: string; fileArgs: string[] };
     beforeSpawn(input: { id: string; sessionId: string; lease: string; leasePath: string; preflightPath: string; policyPath?: string; permissions: unknown; recoveryMeta: RunMeta; recipe: NonNullable<RunMeta["recipe"]> }): Record<string, string>;
     spawned(id: string, pid: number): void;
+    spawnRefused?(id: string): void;
     published?(meta: RunMeta): void;
-    /** Private fixture/owner observation, never a serialized execution capability. */
+    /** Receives the armed exit completion after the synchronous spawned hook. */
     observeExit?(id: string, completion: Promise<void>): void;
 }

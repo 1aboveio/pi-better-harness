@@ -44,6 +44,36 @@ try {
     }
     'Verified assertion, bounds, redaction, in-flight operation, cleanup failure and unavailable capture.'
     $private = New-Item -ItemType Directory -Path (Join-Path $directory 'protected')
+    $direct = Join-Path $private.FullName 'embedded-timeline-live.tsv'
+    $directTrace = @"
+import { corporateTimeline } from '$module';
+const record = corporateTimeline('product', true);
+record('direct-smoke', () => {});
+try {
+  record('startup-profile-mixed', () => { throw Error('PRIVATE_PATH'); });
+} catch { process.exitCode = 1; }
+try {
+  record('ordinary-cleanup', () => { throw Error('CLEANUP_SECRET'); });
+} catch { process.exitCode = 1; }
+"@
+    $directRows = & node --input-type=module -e $directTrace
+    if ($LASTEXITCODE -ne 1) { throw 'Expected the injected installed Direct check to fail.' }
+    $invalid = "PI_CORPORATE`tproduct`t12`tPRIVATE_PATH`tstart`t0`n"
+    $rawDirect = $invalid + ($directRows -join "`n") + "`n"
+    $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($rawDirect)), $direct)
+    if (!$capture.Finish(3000) -or
+        [WindowsCorporateCapture]::ReadProductDiagnostic($direct) -cne 'stage=startup-profile-mixed phase=first-failure' -or
+        [IO.File]::ReadAllText($direct) -match 'PRIVATE_PATH|CLEANUP_SECRET') {
+        throw 'Installed Direct diagnostics must identify the first failing stage and redact ordinary output.'
+    }
+    Remove-Item -LiteralPath $direct
+    $incomplete = "PI_CORPORATE`tproduct`t1`tdirect-smoke`tstart`t0`nPI_CORPORATE`tproduct`t2`tordinary-cleanup`tend`t12`n"
+    $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($incomplete)), $direct)
+    if (!$capture.Finish(3000) -or [WindowsCorporateCapture]::ReadProductDiagnostic($direct) -cne 'stage=direct-smoke phase=start') {
+        throw 'An interrupted installed Direct check must retain its stage through cleanup.'
+    }
+    Remove-Item -LiteralPath $direct
+    'Verified installed Direct first failure, interrupted stage and redaction through the protected collector.'
     $ordinary = New-Item -ItemType Directory -Path (Join-Path $directory 'ordinary')
     $expected = 'C:\fixture\node.exe'
     $actual = 'D:\' + ('long-path\' * 1000) + 'node.exe'

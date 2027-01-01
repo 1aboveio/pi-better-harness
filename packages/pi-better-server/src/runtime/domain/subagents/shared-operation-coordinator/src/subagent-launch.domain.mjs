@@ -2,6 +2,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { assertManagedLaunchRecoveryRecords, RECORD_STATES } from "./compatibility.domain.mjs";
 import { StoreError } from "./errors.domain.mjs";
+import { chargeSubagentDelegation, remainingSubagentStarts } from "./subagent-delegation.domain.mjs";
 function decodeAttempts(raw) {
     let attempts;
     try {
@@ -58,6 +59,16 @@ export class SubagentLaunchJournal {
     current(epoch) {
         if (this.db.prepare("SELECT epoch FROM subagent_management WHERE singleton=1").get()?.epoch !== epoch)
             throw new Error("stale-runtime-epoch");
+    }
+    chargeDelegation(epoch, delegation, id, continuation) {
+        return this.transaction(() => {
+            this.current(epoch);
+            return chargeSubagentDelegation(this.context, delegation, id, continuation);
+        });
+    }
+    remainingDelegationStarts(root) {
+        this.alive();
+        return remainingSubagentStarts(this.context, root);
     }
     read(owner, key) {
         const row = this.db.prepare("SELECT * FROM subagent_launch_intents WHERE owner=? AND request_key=?").get(owner, key);

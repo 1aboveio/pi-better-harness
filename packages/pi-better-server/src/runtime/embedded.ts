@@ -353,7 +353,7 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     observation?.register(subagents.inspectionSource(() => observationCoverage("subagents", instance)));
   }
   const localCapabilities = shared ? capabilities.concat("runtime-shared-background-v1", BACKGROUND_LIST_PROJECTION_CAPABILITY) : capabilities;
-  if (subagents) localCapabilities.push("runtime-shared-subagent-v1", "runtime-subagent-foreground-model-view-v1");
+  if (subagents) localCapabilities.push("runtime-shared-subagent-v1", "runtime-subagent-foreground-model-view-v1", "runtime-subagent-request-class-v1");
   if (subagents && ordinarySubagents) localCapabilities.push("runtime-shared-subagent-tools-v1");
   const clients = new Set<ReturnType<typeof createLocalWorkClient>>();
   const coordination = shared && lease.store.coordinationStatus();
@@ -385,13 +385,11 @@ function startEmbedded(root: string, instance: string, log: (message: string) =>
     if (phase === "staged") throw new Error("not_accepted: Embedded candidate is staged");
     const servingAtDispatch = phase === "serving";
     if (type === "runtime_background_tool" && requests.size >= 64) throw new Error("runtime-overloaded: Background request capacity");
-    const request = Promise.resolve().then(async () => {
+    if (stopping) throw new Error("Embedded runtime is stopping");
+    const request = subagents && type === "runtime_launch_subagent"
+      ? subagents.handle(command, admitting, control => lease.budget.enter("control", control ? 0 : 4))
+      : Promise.resolve().then(async () => {
       if (stopping) throw new Error("Embedded runtime is stopping");
-      if (subagents && type === "runtime_launch_subagent") {
-        const release = lease.budget.enter("control");
-        if (!release) throw new Error("runtime-overloaded: control source capacity");
-        try { return await subagents.handle(command, admitting); } finally { release(); }
-      }
       if (type === "runtime_background_tool") {
         const observe = async (scope: Record<string, unknown>) => (await openReads()).snapshot(scope);
         const sharedRead = shared && sharedBackgroundRead(shared, lease.store, command, scope => observe({ ...scope }),
