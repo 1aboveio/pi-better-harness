@@ -2,8 +2,11 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 
 type SessionManager = ExtensionContext["sessionManager"];
 
-/** A display-only projection of Pi's append-only session branch. */
-export function createDisplayBranch<T>(project: (entries: readonly SessionEntry[], previous?: T) => T) {
+// Existing Harness consumers import the display projection by this name.
+export { createBranchProjection as createDisplayBranch };
+
+/** A session-local projection of Pi's append-only branch. */
+export function createBranchProjection<T>(project: (entries: readonly SessionEntry[], previous: T | undefined, manager: SessionManager) => T) {
   let cached: { manager: SessionManager; sessionId: string; leaf: SessionEntry | null; value: T } | undefined;
 
   return {
@@ -14,7 +17,7 @@ export function createDisplayBranch<T>(project: (entries: readonly SessionEntry[
       const leaf = leafId === null ? null : leafId === undefined ? undefined : manager.getEntry?.(leafId);
       if (!sessionId || typeof manager.getEntry !== "function" || leaf === undefined || (leaf && leaf.id !== leafId)) {
         cached = undefined;
-        return project(manager.getBranch());
+        return project(manager.getBranch(), undefined, manager);
       }
 
       if (cached?.manager === manager && cached.sessionId === sessionId) {
@@ -34,7 +37,7 @@ export function createDisplayBranch<T>(project: (entries: readonly SessionEntry[
           }
         }
         if (tail.length && entry === cached.leaf) {
-          const value = project(tail.reverse(), cached.value);
+          const value = project(tail.reverse(), cached.value, manager);
           cached = { manager, sessionId, leaf, value };
           return value;
         }
@@ -42,7 +45,7 @@ export function createDisplayBranch<T>(project: (entries: readonly SessionEntry[
 
       cached = undefined;
       const entries = manager.getBranch();
-      const value = project(entries);
+      const value = project(entries, undefined, manager);
       if ((entries.at(-1) ?? null) === leaf) cached = { manager, sessionId, leaf, value };
       return value;
     },

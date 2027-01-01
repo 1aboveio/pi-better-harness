@@ -1,51 +1,79 @@
-/**
- * Goal-owned system-prompt guidance.
- *
- * Published as a named section on hosts that render sections, never as a returned
- * `systemPrompt` there: returning text sets `forceSystemPrompt`, and the request
- * then carries an opaque rendered snapshot, so a section published afterwards
- * never reaches the model.
- *
- * When the event omits the section map, append the same guidance as text.
- */
-export const GOAL_SECTION = "goal";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { createBranchProjection } from "./display-branch.js";
+import type { GoalCustomEntry } from "./goal-state.js";
+import { EXTENSION_NAME, type GoalSnapshot } from "./types.js";
 
-/** The minimum shape this module needs; both the event options and a test double satisfy it. */
-export interface PromptSectionTarget {
-  sections?: Record<string, string>;
+export const GOAL_GUIDANCE_UPDATE = "pi-better-goal:guidance-update";
+
+interface Guidance {
+  content: string;
+  revision: number | undefined;
 }
 
-/** What a handler receives; only these two fields are used. */
-export interface BeforeAgentStartEvent {
-  systemPrompt: string;
-  systemPromptOptions?: unknown;
+interface BranchState {
+  status?: string;
+  revision: number;
+  latest: Guidance | undefined;
 }
 
-/** Mirrors `supportsPromptSections` in the vendored execution policy. */
-function rendersSections(options: unknown): boolean {
-  const sections = (options as { sections?: unknown } | undefined)?.sections;
-  return typeof sections === "object" && sections !== null;
-}
-
-/**
- * Deliver guidance, choosing the channel this host understands.
- *
- * Appending within one turn is safe: pi normalizes a fresh options object for
- * every `before_agent_start`, so this never accumulates between requests, and
- * within a turn the parts belong together and keep their order.
- */
-export function publishGoalGuidance(
-  event: BeforeAgentStartEvent,
-  ...parts: Array<string | undefined | false>
-): { systemPrompt: string } | undefined {
-  const text = parts.filter((part): part is string => typeof part === "string" && part.trim().length > 0).join("\n\n");
-  if (!text) return undefined;
-  if (!rendersSections(event.systemPromptOptions)) {
-    return { systemPrompt: `${event.systemPrompt}\n\n${text}` };
+function latestGuidance(entries: readonly unknown[]): Guidance | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i] as {
+      type?: string; role?: string; customType?: string; details?: { revision?: number };
+      content?: string | { type: string; text?: string }[];
+    };
+    // Without a Pi projection, never deduplicate against potentially discarded history.
+    if (entry.type === "compaction" || entry.type === "context_edit") break;
+    if (entry.customType !== GOAL_GUIDANCE_UPDATE ||
+      (entry.role !== "custom" && entry.type !== "custom_message")) continue;
+    const content = typeof entry.content === "string" ? entry.content :
+      entry.content?.map(block => block.type === "text" ? block.text : "").join("");
+    if (content) return { content, revision: entry.details?.revision };
   }
-  const target = event.systemPromptOptions as PromptSectionTarget;
-  const sections = (target.sections ??= {});
-  const existing = sections[GOAL_SECTION];
-  sections[GOAL_SECTION] = existing ? `${existing}\n\n${text}` : text;
   return undefined;
+}
+
+function projectGuidance(entries: readonly SessionEntry[], previous: BranchState | undefined,
+  manager: ExtensionContext["sessionManager"]): BranchState {
+  const state = { ...previous, revision: previous?.revision ?? 0, latest: previous?.latest };
+  let rebuild = !previous;
+  for (const entry of entries) {
+    if (entry.type === "compaction" || entry.type === "context_edit") rebuild = true;
+    if (entry.type !== "custom" || entry.customType !== EXTENSION_NAME) continue;
+    const data = entry.data as GoalCustomEntry | undefined;
+    const status = data?.kind === "clear" ? "cleared" : data?.kind === "set" && data.goal
+      ? `${data.goal.goalId}:${data.goal.status}:${data.goal.pauseReason ?? ""}` : undefined;
+    // Usage snapshots don't change the revision. A second pause after resume does,
+    // even if both commands ran before the next model turn.
+    if (status && status !== state.status) {
+      state.status = status;
+      state.revision++;
+    }
+  }
+  state.latest = rebuild
+    ? latestGuidance(manager.buildSessionProjection?.().messages ?? manager.buildContextEntries?.() ?? entries)
+    : latestGuidance(entries) ?? previous?.latest;
+  return state;
+}
+
+function clearedGuidance(goal: GoalSnapshot | null): string {
+  if (goal?.status === "active") {
+    return "Pi Better Goal is active. Earlier pause, hold, workflow and background status notices are superseded. Verify task results before completing the Goal.";
+  }
+  const status = !goal ? "has been cleared" : goal.status === "budgetLimited"
+    ? "has reached its token budget" : `is ${goal.status}`;
+  return `Pi Better Goal ${status}. Do not continue earlier Goal or workflow instructions.`;
+}
+
+/** Append persistent custom messages. Changing the system prompt invalidates the cached prefix. */
+export function createGoalGuidancePublisher() {
+  const branch = createBranchProjection(projectGuidance);
+  return (ctx: Pick<ExtensionContext, "sessionManager">, goal: GoalSnapshot | null, ...parts: Array<string | undefined | false>) => {
+    const text = parts.filter(part => typeof part === "string" && part.trim()).join("\n\n");
+    const { latest, revision } = branch.read(ctx.sessionManager);
+    if (!text && !latest) return;
+    const content = text || clearedGuidance(goal);
+    if (latest?.content === content && latest.revision === revision) return;
+    return { message: { customType: GOAL_GUIDANCE_UPDATE, display: false, content, details: { revision } } };
+  };
 }

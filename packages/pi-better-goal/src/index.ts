@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { commandAvailable, commandInvocation, resolveGoalCommand } from "./command-binding.js";
 import { goalPreferencesPath, readGoalPreferences, writeGoalPreference, type GoalPreferences } from "./preferences.js";
 import { createGoalSettingsPage } from "./settings-page.js";
-import { createDisplayBranch } from "./display-branch.js";
+import { createBranchProjection } from "./display-branch.js";
 import { OPERATION_RESUME_ADMISSION, operationOwnerMatches, type OperationResumeRequest } from "./operation-admission.js";
 
 import {
@@ -34,7 +34,7 @@ import {
 } from "./goal-state.js";
 import { continuationEvidence, type ContinuationEvidence } from "./continuation.js";
 import { currentPermissionHold, logicalPermissionBlockerKey, MAX_PERMISSION_BLOCKERS, MAX_PERMISSION_RECORDS, permissionGapRecord, permissionHoldRecord, reportedPermissionBlockers, reportedPermissionGap, type PermissionHold } from "./permission-hold.js";
-import { publishGoalGuidance } from "./prompt.js";
+import { createGoalGuidancePublisher } from "./prompt.js";
 import { observeGoalStall } from "./stall.js";
 import {
   flattenObjectiveForRail,
@@ -95,7 +95,12 @@ const MAX_NO_PROGRESS_RETRIES = parseRetryLimit(
  * steering after the whole tool batch, and callback batches are follow-ups
  * that wait for the entire run), so the goal harvests them explicitly.
  */
-/** Model-callable resume, active only while an escape-paused goal waits. */
+/**
+ * Model-callable resume, statically registered in a fixed tool position so
+ * pausing/resuming a goal never rewrites `sections.tools`. Runtime guards in
+ * `execute` refuse calls unless conversational resume is enabled and the goal
+ * is eligible to resume.
+ */
 export const GOAL_RESUME_TOOL = "goal_resume";
 
 /** When the agent may call `goal_resume`; shared by the tool description and the paused prompt. */
@@ -409,7 +414,8 @@ function installGoal(pi: ExtensionAPI): void {
   const pendingQuestions = new Map<string, { turn: number; session: number; items: Map<string, BackgroundWorkItem> }>();
 
   const getGoal = (ctx: ExtensionContext): GoalSnapshot | null => currentGoalSnapshot(ctx);
-  const displayBranch = createDisplayBranch<GoalSnapshot | null>(reconstructDisplayGoal);
+  const displayBranch = createBranchProjection<GoalSnapshot | null>(reconstructDisplayGoal);
+  const publishGoalGuidance = createGoalGuidancePublisher();
   const getWorkflow = (ctx: ExtensionContext) => currentWorkflowOwner(ctx.sessionManager.getBranch());
   const registeredSkillPath = (name: string): string | undefined =>
     pi.getCommands?.().find((item) => item.name === `skill:${name}` && item.source === "skill")?.sourceInfo.path;
@@ -493,7 +499,6 @@ function installGoal(pi: ExtensionAPI): void {
     backgroundDrainTracker = null;
     clearIdleContinuation();
     syncPollingState();
-    syncResumeTool(goal);
     updateSessionIdle(goal);
     // Force a full redraw when the dock height changes (absent ↔ visible clock).
     refreshGoalWidget?.(!wasVisible || !isGoalClockVisible(goal));
@@ -522,7 +527,6 @@ function installGoal(pi: ExtensionAPI): void {
     backgroundDrainTracker = null;
     clearIdleContinuation();
     syncPollingState();
-    syncResumeTool(null);
     updateSessionIdle(null);
     refreshGoalWidget?.(wasVisible);
   };
@@ -1011,24 +1015,6 @@ function installGoal(pi: ExtensionAPI): void {
     if (idleContinuation?.due) void tryIdleContinuation(snapshot);
     return snapshot;
   };
-
-  /**
-   * `goal_resume` is in the model's tool list only while an escape-paused goal
-   * waits. Pi activates newly registered tools by default, so this also removes
-   * it at session start. Only this one tool is toggled; other extensions' tool
-   * choices are left as they are.
-   */
-  function syncResumeTool(goal: GoalSnapshot | null): void {
-    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
-    try {
-      const active = pi.getActiveTools();
-      const wanted = agentResumable(goal, preferences.conversationalResume);
-      if (active.includes(GOAL_RESUME_TOOL) === wanted) return;
-      pi.setActiveTools(wanted ? [...active, GOAL_RESUME_TOOL] : active.filter((name) => name !== GOAL_RESUME_TOOL));
-    } catch {
-      // Tool activation is unavailable before Pi binds the session; the tool also refuses on its own.
-    }
-  }
 
   const collectIfPossible = (): void => {
     const ctx = currentCtx;
@@ -1528,7 +1514,6 @@ function installGoal(pi: ExtensionAPI): void {
     preferences = writeGoalPreference(key, enabled);
     operationAdmissionRevision += 1;
     if (previous.autoContinue !== preferences.autoContinue) clearIdleContinuation();
-    syncResumeTool(getGoal(ctx));
     if (!previous.autoContinue && preferences.autoContinue) {
       const snapshot = await publishSnapshot(ctx);
       const goal = getGoal(ctx);
@@ -1952,7 +1937,6 @@ function installGoal(pi: ExtensionAPI): void {
       notifyGoal(ctx, "Goal paused: invoke its skill directly before resuming.", "error");
     }
     pi.events.emit(EVENT_READY, { version: EXTENSION_VERSION });
-    syncResumeTool(getGoal(ctx));
     installGoalWidget(ctx);
     if (ctx.mode === "tui" && ctx.hasUI && typeof ctx.ui.onTerminalInput === "function") {
       const session = sessionGeneration;
@@ -2039,7 +2023,7 @@ function installGoal(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("before_agent_start", async (event, ctx) => {
+  pi.on("before_agent_start", async (_event, ctx) => {
     currentCtx = ctx;
     const goal = currentGoalSnapshot(ctx);
     const owner = getWorkflow(ctx);
@@ -2048,10 +2032,11 @@ function installGoal(pi: ExtensionAPI): void {
     const harnessPresent = requestTaskContext(pi, "inspect", goal).enabled !== undefined;
     const snapshot = await publishSnapshot(ctx);
     if (!snapshot) return;
+
     const pausedInstruction = goal?.status === "paused"
       ? pausedGoalPrompt(goal, preferences.conversationalResume, !harnessPresent) : "";
     if (!isPokeable(goal) && !owner) {
-      return publishGoalGuidance(event, pausedInstruction);
+      return publishGoalGuidance(ctx, goal, pausedInstruction);
     }
 
     const questionInstruction = snapshot.backgroundRunning
@@ -2065,17 +2050,18 @@ function installGoal(pi: ExtensionAPI): void {
       if (!workflowAvailable(owner)) {
         if (isPokeable(goal)) setGoal(goalWithStatus(goal, "paused"), ctx, "runtime");
         recordWorkflow(null);
-        return publishGoalGuidance(event, `Workflow ${owner.name} is no longer a registered, valid skill. Stop work and ask the user to reinvoke the skill.`);
+        return publishGoalGuidance(ctx, goal, `Workflow ${owner.name} is no longer a registered, valid skill. Stop work and ask the user to reinvoke the skill.`);
       }
       let instructions: string;
       try {
         instructions = readFileSync(owner.path, "utf8");
       } catch {
         if (isPokeable(goal)) setGoal(goalWithStatus(goal, "paused"), ctx, "runtime");
-        return publishGoalGuidance(event, `Workflow ${owner.name} is unavailable. Stop work and ask the user to restore or reinvoke the skill.`);
+        return publishGoalGuidance(ctx, goal, `Workflow ${owner.name} is unavailable. Stop work and ask the user to restore or reinvoke the skill.`);
       }
       return publishGoalGuidance(
-        event,
+        ctx,
+        goal,
         pausedInstruction &&
           `${pausedInstruction}\n` + "While the goal is paused, this overrides the workflow instructions below: do not advance the workflow until the goal is resumed.\n\n",
         `Active workflow: ${owner.name} (${owner.path}). Its task plan owns planning and the parent is a coordinator, not a product-code implementer. Follow the workflow instructions below, including on resumed turns:\n\n${instructions}`,
@@ -2097,14 +2083,17 @@ function installGoal(pi: ExtensionAPI): void {
       // Harness owns the outcome text. Retain only the Goal-specific guidance
       // that the Outcome & Todo prompt cannot replace.
       return publishGoalGuidance(
-        event,
+        ctx,
+        goal,
+        !heldInstruction && backgroundInstruction && "Pi Better Goal is active. This replaces earlier pause, hold and background notices.",
         heldInstruction,
         backgroundInstruction.trim(),
         questionInstruction.trim(),
       );
     }
     return publishGoalGuidance(
-      event,
+      ctx,
+      goal,
       `Pi Better Goal active objective: ${goal.objective}. ${heldInstruction || "Keep working through clear low-risk next steps, and mark complete only after an evidence-backed completion audit."}${backgroundInstruction}${questionInstruction}`,
     );
   });
