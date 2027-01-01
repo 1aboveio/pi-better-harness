@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { insideExtensionRoot as inside, isLocalExtensionPath } from "./extension-paths.mjs";
 import { createPrivateGroupCheck } from "./linux-private-group.ts";
@@ -17,8 +17,12 @@ type Options = {
     permissions: Parameters<typeof writableRuntimeAlias>[2];
 };
 
+// On Windows the JS resolver can retain 8.3 names. Compare every boundary
+// with the same long spelling returned by the verified source handle.
+const boundaryPath = process.platform === "win32" ? realpathSync.native : realpathSync;
+
 function projectRoot(path: string) {
-    const cwd = realpathSync(path);
+    const cwd = boundaryPath(path);
     for (let dir = cwd; dirname(dir) !== dir; dir = dirname(dir)) {
         if (existsSync(join(dir, ".git"))) return dir;
     }
@@ -36,27 +40,26 @@ export function createDefaultExtensionPolicy(options: Options) {
     if (!isLocalExtensionPath(settings)) refuse(settings, "use an absolute local Pi agent directory");
     const windows = process.platform === "win32";
     function verifyWindowsSource(path: string) {
-        try { assertWindowsExtensionSource(path); }
+        try { return assertWindowsExtensionSource(path); }
         catch (error) { refuse(path, error instanceof Error ? error.message : "cannot verify Windows source"); }
     }
-    if (windows) verifyWindowsSource(dirname(settings));
-    const agent = realpathSync(dirname(settings));
+    const agent = windows ? verifyWindowsSource(dirname(settings)) : realpathSync(dirname(settings));
     const foreground = projectRoot(workspace);
+    const home = windows ? boundaryPath(userInfo().homedir) : homedir();
     const projects = new Set([foreground, cwd === workspace ? foreground : projectRoot(cwd)]);
     if (source) projects.add(projectRoot(source));
-    if (sandboxRoot) projects.add(realpathSync(sandboxRoot));
+    if (sandboxRoot) projects.add(boundaryPath(sandboxRoot));
     const temporary = (windows ? [tmpdir()] : [tmpdir(), "/tmp", "/var/tmp"])
-        .filter(path => isLocalExtensionPath(path) && existsSync(path)).map(path => realpathSync(path));
+        .filter(path => isLocalExtensionPath(path) && existsSync(path)).map(path => boundaryPath(path));
     const modules = join(agent, "npm", "node_modules");
     let privateGroup: ReturnType<typeof createPrivateGroupCheck> | undefined;
 
     function checked(path: string, boundary?: string) {
-        if (windows) verifyWindowsSource(path);
-        if (!existsSync(path)) refuse(path, "missing file or package");
-        const actual = realpathSync(path);
+        if (!windows && !existsSync(path)) refuse(path, "missing file or package");
+        const actual = windows ? verifyWindowsSource(path) : realpathSync(path);
         if (boundary && !inside(boundary, actual)) refuse(path, "outside its declared package");
         for (const project of projects) {
-            if (project === homedir() && inside(agent, actual)) continue;
+            if (project === home && inside(agent, actual)) continue;
             if (inside(project, actual) && (path === settings || confined || !options.projectTrusted || project !== foreground)) {
                 refuse(path, "project code is not authorized for this launch");
             }

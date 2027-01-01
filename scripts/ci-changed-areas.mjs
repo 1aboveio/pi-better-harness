@@ -129,6 +129,7 @@ const AREA_PATTERNS = {
     "packages/pi-better-server/src/cli.ts",
     "packages/pi-better-server/test/windows-runtime-directory.test.ts",
     "packages/pi-better-server/test/windows-extension-source.test.ts",
+    "packages/pi-better-server/test/support/windows-fixture-acl.ts",
     "packages/pi-better-server/test/startup-install.test.ts",
     "packages/pi-better-server/test/node-options.test.ts",
     "packages/pi-better-server/src/client.ts",

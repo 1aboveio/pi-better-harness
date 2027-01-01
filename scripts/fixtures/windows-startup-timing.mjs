@@ -19,8 +19,8 @@ const sources = {
     crlf: "36bbd99c18f813bf4cd54397f2e5c5abf143138744fa3babc9d0e2225bae3482",
   },
   "runtime/windows-directory.ts": {
-    lf: "d72ac8411b06667d68dcea81dde0ad8dec6292043d20d44b73c0d0f2ed882cb0",
-    crlf: "8879fa8d10b030f6a12d9929eeeb9bef3e48b1065ed4d7bf49aa2b086077e606",
+    lf: "bb9d2c540b2b9dc4290b912d588785fcd7d2db479c17365402b3d8b3234b8833",
+    crlf: "a92c3d8ad2a3eb7226f5de6143af7d3004b6838175869d8bfaaec41c2803ab6f",
   },
 };
 export function startupTimingRecord(event, fields) {

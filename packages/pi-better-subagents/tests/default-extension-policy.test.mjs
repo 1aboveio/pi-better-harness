@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveChildLaunch } from '../child-dependencies.mjs';
@@ -46,9 +46,10 @@ test('user defaults resolve exact files and package-local dependencies before SD
     writeFileSync(join(nested, 'package.json'), JSON.stringify({ name: 'nested', pi: { extensions: ['./index.js'] } }));
     writeFileSync(join(nested, 'index.js'), 'export default () => {};');
     const { fullResolution: plan } = await f.launch([f.file, 'npm:@test/queue']);
-    assert.deepEqual(plan.paths, { [f.file]: f.file, 'npm:@test/queue': f.pkg,
-        './extra.mjs': join(f.pkg, 'extra.mjs'), 'npm:nested': nested });
-    assert.equal(plan.declarations[0].entry, join(f.pkg, 'requirements.mjs'));
+    const pkg = realpathSync.native(f.pkg);
+    assert.deepEqual(plan.paths, { [f.file]: realpathSync.native(f.file), 'npm:@test/queue': pkg,
+        './extra.mjs': join(pkg, 'extra.mjs'), 'npm:nested': realpathSync.native(nested) });
+    assert.equal(plan.declarations[0].entry, join(pkg, 'requirements.mjs'));
 });
 
 test('default extensions reject relative, temporary, missing and project-owned sources', async t => {
@@ -102,6 +103,38 @@ test('Windows rejects drive-relative and network defaults before file lookup', {
     const link = join(f.agent, 'redirect');
     symlinkSync(f.pkg, link, 'junction');
     await assert.rejects(f.launch(join(link, 'index.mjs')), /defaultExtensions:.*reparse/i);
+});
+
+test('Windows 8.3 aliases cannot bypass project, temporary or package boundaries', { skip: process.platform !== 'win32' }, async t => {
+    const f = fixture(t);
+    const { windowsApi } = await import('../shared-windows-native.mjs');
+    const getShort = windowsApi().kernel.func('uint32_t GetShortPathNameW(str16 path, void *buffer, uint32_t size)');
+    const buffer = Buffer.alloc(32768 * 2);
+    const alias = path => {
+        const length = getShort(path, buffer, buffer.length / 2);
+        assert.ok(length && length < buffer.length / 2);
+        return buffer.toString('utf16le', 0, length * 2);
+    };
+    const settings = alias(f.settings), file = alias(f.file);
+    if (file.toLowerCase() === realpathSync.native(f.file).toLowerCase()) return t.skip('No NTFS 8.3 alias on this volume');
+    const options = { settings, projectTrusted: false };
+    assert.equal((await f.launch(file, options)).fullResolution.paths[file], realpathSync.native(f.file));
+    const home = userInfo().homedir, previous = process.env.USERPROFILE;
+    try {
+        process.env.USERPROFILE = alias(home).toUpperCase();
+        const fromHome = await f.launch(file, { ...options, workspace: home, cwd: home });
+        assert.equal(fromHome.fullResolution.paths[file], realpathSync.native(f.file));
+    } finally {
+        if (previous === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = previous;
+    }
+    await assert.rejects(f.launch(alias(f.outside), options), /project code/);
+    const temporary = join(f.base, 'temporary extension.mjs');
+    writeFileSync(temporary, 'export default () => {};');
+    await assert.rejects(f.launch(alias(temporary), options), /temporary runtime source/);
+    f.manifest({ childDependencies: [file] });
+    await assert.rejects(f.launch('npm:@test/queue', options), /outside its declared package/);
+    assert.equal(existsSync(f.marker), false);
 });
 
 test('declared dependencies cannot select files outside the authorized package', async t => {
