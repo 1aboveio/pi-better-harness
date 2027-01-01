@@ -147,9 +147,13 @@ export default function (pi: ExtensionAPI) {
     async execute(_id, params, signal) {
       if (process.env.PI_FAKE_INPUT_LEDGER === "1") appendFileSync(`${logFile()}.tools`, `${params.name}\n`);
       writeFileSync(join(gateDir(), `${params.name}.started`), String(Date.now()));
+      const holdOnAbort = process.env.PI_FAKE_HOLD_GATE_ON_ABORT === params.name;
+      if (holdOnAbort) signal?.addEventListener("abort", () => {
+        writeFileSync(join(gateDir(), `${params.name}.aborted`), "1");
+      }, { once: true });
       const release = join(gateDir(), `${params.name}.release`);
       const deadline = Date.now() + 20_000;
-      while (!existsSync(release) && !signal?.aborted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+      while (!existsSync(release) && (holdOnAbort || !signal?.aborted) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
       writeFileSync(join(gateDir(), `${params.name}.finished`), String(Date.now()));
       return { content: [{ type: "text", text: `gate:${params.name}` }], details: {} };
     },
