@@ -486,6 +486,55 @@ is eligible to appear there.
 The publish workflow creates the package-scoped Git tag and GitHub release after
 npm verification succeeds.
 
+### Post-merge qualification dry run
+
+`release-qualification.yml` runs separately from green marking and publishing.
+Each protected `main` push submits its exact merge SHA. GitHub keeps one
+automatic run active and one pending. A newer pending request replaces the
+previous pending request, and the active run can finish. If A is active when
+B and C arrive in order, B can be replaced without ever producing a report.
+
+To exercise a missed SHA, use **Release qualification dry run** in GitHub
+Actions, select the protected `main` branch, and enter the full merge SHA as
+`candidate_sha`. GitHub requires repository write access to dispatch. This
+run has its own concurrency group. If `main` is at C and you enter B, the
+workflow code comes from C and the candidate checkout comes from B. The
+selector requires one original PR merged at B into this repository's `main`,
+B's membership in current main history, and successful results from the active
+main ruleset on that PR's head before merge. It checks pinned app IDs and the
+originating PR run for GitHub Actions checks.
+
+Find the result in `qualification-synthetic-<candidate-sha>-<run-id>-<attempt>`
+for up to seven days. It records both revisions, the PR and check IDs, and
+the run and attempt. Every report has `evidenceKind: synthetic` and
+`releaseAuthorization: false`. The green marker and publisher use their
+existing release rules. For a rerun, use **Re-run all jobs** so selection and
+workload both bind to the new attempt. A job-only rerun that receives a request
+from a previous attempt fails. To repeat an automatic request that was replaced,
+dispatch its full SHA from protected `main`.
+
+Replay offline from the repository root with Node and Git:
+
+```sh
+node --test scripts/release-qualification.test.mjs
+actionlint .github/workflows/release-qualification.yml
+```
+
+The replay models GitHub's pending slot and uses the actual selection code
+with offline API fixtures. It exercises the workload command against real Git
+checkouts for A, B and C, including B selected from C and a failed C checkout.
+
+The installed suite can attach after the `select` job using its `candidate_sha`
+and JSON `request` outputs. Keep the trusted workflow checkout and candidate
+checkout separate and verify both revisions before installation. Carry the
+request's candidate, PR, check, workflow, run and attempt identity into the
+versioned suite report alongside the real policy revision, manifest, measured
+cases, and candidate and dependency digests. The dry run records its synthetic
+manifest and request digests and the Git tree ID. Production marking and
+publication switch together after the installed suite and report validation
+are available. The release gate must obtain the authorized workflow run and
+attempt from GitHub and verify the report against that identity. [ADR 0042](adr/0042-post-merge-runtime-qualification.md)
+
 ### Publishing a package for the first time
 
 `publish.yml` authenticates with npm trusted publishing (OIDC) and holds no npm
