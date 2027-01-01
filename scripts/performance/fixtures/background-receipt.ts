@@ -22,6 +22,7 @@ test("the same Background completion is reoffered after accepted delivery loses 
     LAUNCH_WORKSPACE: cwd, BACKGROUND_ONLY: "1", BACKGROUND_SESSION_FILE: sessionFile };
   const server = new URL("../../../packages/pi-better-server/test/support/work-daemon.ts", import.meta.url);
   const frontend = new URL("../../../packages/pi-better-server/scripts/measure-full-runtime/frontend.ts", import.meta.url);
+  const sourceLoader = new URL("../../../packages/pi-better-server/test/support/source-ts-loader.mjs", import.meta.url);
   const probe = new URL("./background-receipt-probe.mjs", import.meta.url);
   const children: Array<{ child: ReturnType<typeof fork>; exit: Promise<any[]> }> = [];
   t.after(async () => {
@@ -34,7 +35,8 @@ test("the same Background completion is reoffered after accepted delivery loses 
     rmSync(root, { recursive: true, force: true });
   });
   async function start(target: URL, evidence?: string, loseReceipt = false) {
-    const child = fork(target, [], { execArgv: ["--import", "tsx", ...(evidence ? ["--import", probe.href] : [])],
+    const execArgv = ["--experimental-transform-types", ...(evidence ? ["--import", sourceLoader.href, "--import", probe.href] : [])];
+    const child = fork(target, [], { execArgv,
       env: { ...env, ...(evidence && { LIFECYCLE_RECEIPT_EVIDENCE: evidence, LIFECYCLE_LOSE_RECEIPT: loseReceipt ? "1" : "0" }) },
       stdio: ["ignore", "ignore", "inherit", "ipc"] });
     const exit = once(child, "exit");

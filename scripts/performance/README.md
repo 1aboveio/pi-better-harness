@@ -123,9 +123,16 @@ Installed qualification can add package, artifact and baseline identities.
 The external Linux watchdog samples the isolated tree every 50 ms and adopts
 orphaned descendants for cleanup. RSS sums resident pages for sampled processes.
 CPU uses sampled process time and reaped process usage. I/O uses kernel `rchar`
-and `wchar`, including cached operations. The process count combines sampled
-identities and observed Node spawn attempts. Short-lived native grandchildren can
-escape sampling. Operation counts enforce the tighter amplification budgets.
+and `wchar`, including cached operations. A parent's counters include the
+children it has waited for. Samples combine the current tree's counters with
+the final counters of processes reaped by the watchdog. The process count
+combines sampled identities and observed Node spawn attempts. Short-lived native
+grandchildren can escape process-count sampling. Operation counts enforce the
+tighter amplification budgets.
+
+The legacy publication, Embedded receipt, receipt replay and Subagent
+cancellation workloads use Node's built-in TypeScript loader to bound module-open
+concurrency. The watchdog measures their entire startup, test execution and exit.
 
 For the two-minute target, compare the common job's path from `changes` to `ci`
 with the longest existing required path on the same candidate. Include setup,

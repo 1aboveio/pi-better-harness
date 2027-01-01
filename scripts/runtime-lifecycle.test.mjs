@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,4 +92,33 @@ test("required aggregate accepts a proven skip or a successful job with validate
   const missing = spawnSync(process.execPath, [script, "validate", join(fixture(t), "absent.json")], { encoding: "utf8" });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /ENOENT.*absent\.json/);
+});
+
+test("Linux watchdog counts waited child I/O once and enforces final counters", { skip: process.platform !== "linux" }, t => {
+  const root = fixture(t);
+  const watchdog = fileURLToPath(new URL("./performance/runtime-watchdog.py", import.meta.url));
+  const mib = 1024 * 1024;
+  const limits = { wallMs: 4000, heartbeatMs: 3000, cpuMs: 3000, memoryBytes: 128 * mib,
+    fileDescriptors: 64, processStarts: 4, ioBytes: 24 * mib };
+  const read = bytes => `with open('/dev/zero', 'rb') as f: f.read(${bytes})`;
+  const run = (name, workload) => {
+    const output = join(root, name);
+    mkdirSync(output);
+    execFileSync("python3", [watchdog, output, root, JSON.stringify(limits), "python3", "-c", workload], { timeout: 8000 });
+    return JSON.parse(readFileSync(join(output, "measurement.json"), "utf8"));
+  };
+  const child = `${read(16 * mib)}\nimport time; time.sleep(0.25)`;
+  const waited = run("waited", `import subprocess, sys, time
+subprocess.run([sys.executable, '-c', ${JSON.stringify(child)}], check=True)
+time.sleep(0.15)
+print('@runtime {"type":"result","data":{"measurements":{"finished":true}}}')`);
+  assert.ok(waited.resources.ioBytes >= 16 * mib, "the child payload must be charged to the workload");
+  assert.equal(waited.failure, undefined, JSON.stringify(waited));
+  assert.deepEqual(waited.remainingPids, []);
+
+  const cutoff = run("cutoff", `${read(32 * mib)}
+print('@runtime {"type":"result","data":{"measurements":{"finished":true}}}')`);
+  assert.match(cutoff.failure?.error, /^ioBytes: observed .*limit/);
+  assert.ok(cutoff.resources.ioBytes >= 32 * mib);
+  assert.deepEqual(cutoff.remainingPids, []);
 });

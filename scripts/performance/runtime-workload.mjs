@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { run } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bootstrapHeartbeat } from "../../packages/pi-better-server/test/support/bootstrap-heartbeat.mjs";
+import { runtimeTestCases, runtimeTestPattern } from "./runtime-test-cases.mjs";
 
 const [id, fault = "none", seed = ""] = process.argv.slice(2);
 const send = (type, data) => process.stdout.write(`@runtime ${JSON.stringify({ type, data })}\n`);
@@ -22,31 +23,12 @@ ChildProcess.prototype.spawn = function (...args) {
   return originalSpawn.apply(this, args);
 };
 
-const serverTests = "../../packages/pi-better-server/test/";
-const cases = {
-  "background-legacy": [serverTests + "background-notification-reads.test.ts", [1, 16].flatMap(count => [false, true].map(legacy =>
-    `publishing with ${count} unrelated sessions (legacy tasks: ${legacy})`))],
-  "receipt-recovery": [serverTests + "runtime-embedded-background-observation.test.ts", [
-    "Embedded takeover imports late exact Background evidence once and preserves owner delivery",
-  ]],
-  "expiry-backoff": [serverTests + "runtime-expiry-budget.test.ts", [
-    "fenced expiry advances past eight unreadable launches and backs off",
-    "a failed stop does not suppress the next one and a replacement host finishes both",
-  ]],
-  "subagent-park-resume": ["./fixtures/subagent-lifecycle.ts", ["managed worker continuation recovery: parent"]],
-  "subagent-cancel": ["./fixtures/subagent-cancel.ts", ["managed worker continuation recovery: cancel"]],
-  "receipt-replay": ["./fixtures/background-receipt.ts", ["the same Background completion is reoffered after accepted delivery loses its receipt"]],
-  "runtime-cancel": [serverTests + "runtime-cancellation.test.ts", [
-    "registered stop tool cancels through authorized socket and another connection recovers the exact receipt",
-    "real Pi SDK loads the Background extension and executes the socket cancellation tool",
-  ]],
-};
-
 async function runNamedTests(file, names) {
   const outstanding = new Set(names);
   const passed = [];
   const failures = [];
-  const pattern = new RegExp(`^(?:${names.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})$`);
+  trace("load-tests", { file });
+  const pattern = new RegExp(runtimeTestPattern(names));
   const stream = run({ files: [fileURLToPath(new URL(file, import.meta.url))], isolation: "none", testNamePatterns: [pattern] });
   for await (const event of stream) {
     const { type, data } = event;
@@ -99,7 +81,7 @@ try {
     measurements = await backgroundPublication(join(tmpdir(), "publication"), id === "background-1" ? 1 : 16,
       id === "background-1" ? 0 : 1000, trace, fault, seed ? Number(seed) : undefined);
   } else if (id === "policy-grants") measurements = await runPolicy();
-  else if (cases[id]) measurements = await runNamedTests(...cases[id]);
+  else if (Object.hasOwn(runtimeTestCases, id)) measurements = await runNamedTests(...runtimeTestCases[id]);
   else throw new Error(`Unknown runtime workload: ${id}`);
   send("result", { measurements });
 } catch (error) {

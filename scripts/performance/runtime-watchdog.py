@@ -25,13 +25,24 @@ def process_table():
 
 
 def descendants():
-    family = {os.getpid()}
+    owner = os.getpid()
+    family = {owner}
     table = process_table()
+    ordered = {}
     while True:
-        found = {pid for pid, (parent, _, _) in table.items() if parent in family}
-        if found <= family:
-            return {pid: table[pid] for pid in family - {os.getpid()}}
+        found = {pid: row for pid, row in table.items() if pid not in family and row[0] in family}
+        if not found:
+            return ordered
+        ordered.update(found)
         family.update(found)
+
+
+def process_io(pid):
+    try:
+        stats = dict(line.split(': ') for line in (Path('/proc') / str(pid) / 'io').read_text().splitlines())
+        return int(stats['rchar']) + int(stats['wchar'])
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return None
 
 
 def measure(command, cwd, output, limits):
@@ -49,8 +60,10 @@ def measure(command, cwd, output, limits):
     sample_at = started
     exited_at = None
     pending = b''
-    seen = {}
+    cpu_ticks = {}
+    sampled_io = {}
     reaped_cpu = 0
+    reaped_io = 0
     starts = 0
     log_bytes = 0
     protocol_result = None
@@ -92,37 +105,55 @@ def measure(command, cwd, output, limits):
                         result.setdefault('failure', protocol_result['failure'])
 
     def reap():
-        nonlocal reaped_cpu
+        nonlocal reaped_cpu, reaped_io
         while True:
             try:
-                pid, status, usage = os.wait4(-1, os.WNOHANG)
+                exited = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except ChildProcessError:
                 return
-            if pid == 0:
+            if not exited:
                 return
+            pid = exited.si_pid
+            # The zombie's counters include children already waited for by it.
+            # Read before wait4 transfers those counters to the watchdog itself.
+            io = process_io(pid)
+            if io is None:
+                identity = process_table().get(pid)
+                io = sampled_io.get((pid, identity[1]), 0) if identity else 0
+            reaped_io += io
+            _, status, usage = os.wait4(pid, 0)
             reaped_cpu += (usage.ru_utime + usage.ru_stime) * 1000
             if pid == proc.pid:
                 proc.returncode = os.waitstatus_to_exitcode(status)
 
     def sample():
         rss = fds = 0
+        fd_counts = []
         family = descendants()
+        io_bytes = reaped_io
+        # Linux folds a waited child's I/O into its parent. Count only current
+        # tree members plus processes reaped by this watchdog, and sample parents
+        # first so a child reaped mid-sample is not counted at both levels.
         for pid, (_, identity, ticks) in family.items():
-            previous = seen.get((pid, identity), (0, 0))
-            io = previous[1]
+            io = process_io(pid)
+            if io is not None:
+                sampled_io[pid, identity] = io
+                io_bytes += io
             root = Path('/proc') / str(pid)
             try:
                 rss += int((root / 'statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE')
-                fds += len(list((root / 'fd').iterdir()))
-                counts = dict(line.split(': ') for line in (root / 'io').read_text().splitlines())
-                io = int(counts['rchar']) + int(counts['wchar'])
+                count = len(list((root / 'fd').iterdir()))
+                fds += count
+                fd_counts.append({'pid': pid, 'count': count})
             except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError):
                 pass
-            seen[pid, identity] = (ticks, io)
+            cpu_ticks[pid, identity] = ticks
         now = time.monotonic()
-        cpu = sum(ticks for ticks, _ in seen.values()) * 1000 / os.sysconf('SC_CLK_TCK')
+        if fds > resources['fileDescriptors']:
+            result['descriptorPeak'] = fd_counts
+        cpu = sum(cpu_ticks.values()) * 1000 / os.sysconf('SC_CLK_TCK')
         for key, value in dict(cpuMs=max(cpu, reaped_cpu), memoryBytes=rss, fileDescriptors=fds,
-                               ioBytes=sum(io for _, io in seen.values()), processStarts=max(len(seen), 1 + starts),
+                               ioBytes=io_bytes, processStarts=max(len(cpu_ticks), 1 + starts),
                                wallMs=(now - started) * 1000, heartbeatMs=(now - last_heartbeat) * 1000).items():
             resources[key] = max(resources[key], value)
         return family

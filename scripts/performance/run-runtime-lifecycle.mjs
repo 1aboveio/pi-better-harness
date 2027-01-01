@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 import { checkRuntimeInventory } from "./runtime-inventory.mjs";
 import { readManifest, reportVersion, validateRuntimeReport } from "./runtime-report.mjs";
+import { runtimeWorkloadNodeArgs } from "./runtime-test-cases.mjs";
 
 const [output, ...args] = process.argv.slice(2);
 const [caseFlag, caseId, faultFlag, fault = "none"] = args;
@@ -37,7 +38,7 @@ try {
     let observation;
     try {
       const child = spawn("python3", [watchdog, dir, root, JSON.stringify(limits), process.execPath,
-        "--import", "tsx", "--import", isolate, work, id, fault, String(seed ?? "")], {
+        ...runtimeWorkloadNodeArgs(id), "--import", isolate, work, id, fault, String(seed ?? "")], {
         cwd: root, stdio: "inherit",
         env: { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, PI_OFFLINE: "1",
           PI_TEST_PRIVATE_RUNTIME_NODE: process.execPath },

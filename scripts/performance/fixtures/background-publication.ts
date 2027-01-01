@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { openStore } from "../../../packages/operation-coordinator/index.ts";
+import { openDatabase } from "../../../packages/operation-coordinator/src/sqlite.ts";
 import { WorkQueries } from "../../../packages/pi-better-server/src/runtime/queries.ts";
 import { WorkReadModel, type WorkSnapshot } from "../../../packages/pi-better-server/src/runtime/read-model.ts";
 import { WorkClient } from "../../../packages/pi-better-server/src/runtime/work-client.mjs";
@@ -38,7 +39,8 @@ async function replaySnapshots(root: string, initial: WorkSnapshot, terminal: Fr
 export async function backgroundPublication(root: string, unrelated: number, history: number, trace: RuntimeTrace, fault: Fault = "none", seed = 1427) {
   mkdirSync(root, { recursive: true });
   let now = Date.now() - 100_000;
-  const store = openStore({ path: join(root, "operation-coordinator.sqlite"), now: () => now });
+  const path = join(root, "operation-coordinator.sqlite");
+  const store = openStore({ path, now: () => now });
   const model = new WorkReadModel(root, "lifecycle", { baseDir: join(root, "raw"), durableDir: join(root, "archive"),
     supervisorDirectory: join(root, "supervisor"), intervalMs: 60_000 });
   const owner = (sessionId: string) => ({ kind: "parent-session", workspace: root, sessionId });
@@ -69,9 +71,21 @@ export async function backgroundPublication(root: string, unrelated: number, his
   const subscribe = ({ query, scope }: ReturnType<typeof attach>) => query.handle({ type: "runtime_subscribe", scope }) as WorkSnapshot;
   try {
     trace("warm", { unrelated, history, seed });
-    for (let i = 0; i < history; i++) {
-      const session = `other-${i % unrelated}`;
-      finish(register(i + 100, session), session);
+    if (history) {
+      // Seed settled records without manufacturing launch and delivery traffic
+      // for each old task. The live operation still uses its normal commits.
+      const db = openDatabase(path, { busyTimeoutMs: 5000 });
+      try {
+        const seeded = db.prepare(`WITH RECURSIVE history(n, id, session) AS (
+          SELECT 0, printf('bgs_%020x', 100), 'other-0' UNION ALL
+          SELECT n + 1, printf('bgs_%020x', n + 101), 'other-' || ((n + 1) % ?) FROM history WHERE n + 1 < ?
+        ) INSERT INTO operations(operation_id, task_id, launch_token, owner_kind, owner_workspace, owner_session_id,
+          observer_kind, observer_version, phase, health, terminal_revision, terminal_outcome, terminal_event_id,
+          created_at, updated_at, terminal_at)
+        SELECT id, id, id, 'parent-session', ?, session, 'local-supervisor', '1', 'terminal', 'active', 1, 'succeeded',
+          'done:' || id, ?, ?, ? FROM history`).run(unrelated, history, root, now, now, now);
+        assert.equal(Number(seeded.changes), history);
+      } finally { db.close(); }
     }
     for (let i = 0; i < unrelated; i++) register(history + 100 + i, `other-${i}`);
     now = Date.now();

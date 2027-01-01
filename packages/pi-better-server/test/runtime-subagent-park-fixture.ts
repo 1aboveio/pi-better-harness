@@ -74,7 +74,8 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
     ...(scenario === "writer" ? { CONTINUATION_WRITER_GATE: join(cwd, "writer-release") } : {}),
     ...(["claim", "spawn", "result", "published", "lease"].includes(scenario) ? { CONTINUATION_CRASH_POINT: scenario, CONTINUATION_CRASH_MARKER: join(cwd, "crashed") } : {}) };
   const execPath = process.env.PI_TEST_PRIVATE_RUNTIME_NODE ?? process.execPath;
-  let daemon = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  const daemonLoader = scenario === "cancel" ? ["--experimental-transform-types"] : ["--import", "tsx"];
+  let daemon = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execPath, execArgv: daemonLoader, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
   let errors = ""; daemon.stderr!.on("data", data => { errors += data; });
   let parent: ReturnType<typeof fork> | undefined;
   let sibling: ReturnType<typeof fork> | undefined;
@@ -121,7 +122,10 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
       trace?.mark("initial-daemon-stop");
       const stopped = once(daemon, "exit"); daemon.send("stop"); await stopped;
     }
-    parent = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    const parentLoader = scenario === "cancel"
+      ? ["--experimental-transform-types", "--import", new URL("./support/source-ts-loader.mjs", import.meta.url).href]
+      : ["--import", "tsx"];
+    parent = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: parentLoader, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     parent.stderr!.on("data", data => { errors += data; });
     trace?.mark("sdk-parent-ready");
     const [ready] = await Promise.race([once(parent, "message"), once(parent, "exit").then(() => { throw new Error(errors); })]);
