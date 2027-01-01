@@ -21,7 +21,6 @@ vi.mock('./shared-runtime-profile.ts', async importOriginal => ({
 }));
 vi.mock('./shared-runtime-fallback-state.ts', () => ({ verifyExistingManagedOwner: mocks.verifyOwner }));
 vi.mock('./shared-work-client.mjs', () => ({ socketPathFor: () => 'inert', connectWorkClient: mocks.connect }));
-vi.mock('./sandbox.js', () => ({ FOREGROUND_SANDBOX_POLICY_CHANNEL: 'policy', currentForegroundSandboxPolicy: () => undefined }));
 vi.mock('node:fs', async importOriginal => {
     const fs = await importOriginal<typeof import('node:fs')>();
     return { ...fs, renameSync: (from: string, to: string) => { mocks.publishGrant(to); fs.renameSync(from, to); } };
