@@ -39,7 +39,9 @@ export function admitSharedSubagent(context, parent, count, free) {
             db.prepare("DELETE FROM shared_subagent_launch_queue_v1 WHERE parent=?").run(parent);
         return { admitted: true };
     }
-    if (!db.prepare("SELECT 1 FROM shared_subagent_launch_queue_v1 WHERE parent=?").get(parent)) {
+    // A retry renews the inactivity deadline without assigning a new FIFO position.
+    const renewed = db.prepare("UPDATE shared_subagent_launch_queue_v1 SET expires_ms=? WHERE parent=?").run(now + ticketMs, parent);
+    if (!renewed.changes) {
         if (db.prepare("SELECT 1 FROM shared_subagent_launch_queue_v1 LIMIT 1 OFFSET ?").get(queueLimit - 1)) {
             return { admitted: false, reason: "queue-full", retryAfterMs: retryMs };
         }

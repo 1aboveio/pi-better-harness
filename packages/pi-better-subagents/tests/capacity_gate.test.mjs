@@ -25,6 +25,44 @@ describe("capacity gate — shared admission accounting", () => {
         assert.ok(a > 0 && b > 0, JSON.stringify({ a, b }));
         assert.ok(a + b <= 720, "fairness must retain the 12 starts/s aggregate rate");
     });
+
+    for (const parents of [12, 32]) {
+        it(`serves all ${parents} continuously retrying Managed parents with six-start batches`, () => {
+            let time = 0;
+            const reserve = createLaunchRate(() => time);
+            assert.equal(reserve(32, "warm"), undefined);
+            const starts = Array(parents).fill(0);
+            const next = Array(parents).fill(0);
+            for (; time < 60_000; time += 250) {
+                for (let i = 0; i < parents; i++) {
+                    if (time < next[i]) continue;
+                    const refusal = reserve(6, `parent-${i}`);
+                    if (!refusal) starts[i] += 6;
+                    const backoff = refusal ? Number(/Retry after (\d+) ms/.exec(refusal)?.[1]) : 250;
+                    assert.ok(backoff >= 250, refusal);
+                    next[i] = time + backoff;
+                }
+            }
+            assert.ok(starts.every(count => count > 0), `Managed starts per parent: ${JSON.stringify(starts)}`);
+            assert.ok(starts.reduce((sum, count) => sum + count, 0) <= 720, "aggregate refill is at most 12 starts/s");
+        });
+    }
+
+    it("clears inactive Managed tickets behind an active head without losing its turn", () => {
+        let time = 0;
+        const reserve = createLaunchRate(() => time);
+        assert.equal(reserve(32, "warm"), undefined);
+        assert.ok(reserve(6, "head"));
+        for (let i = 0; i < 31; i++) assert.ok(reserve(6, `inactive-${i}`));
+        time = 250;
+        assert.ok(reserve(6, "head"));
+        time = 5000;
+        assert.ok(reserve(1, "new"), "the active head still has the next turn");
+        assert.equal(reserve(6, "head"), undefined);
+        assert.ok(reserve(1, "late"), "expired tickets left room for the new parent to queue");
+        assert.equal(reserve(1, "new"), undefined);
+    });
+
     it("process-local launch budgets charge failed starts without changing pending slots", () => {
         let now = 0;
         const owner = createCapacityGate(() => 0);

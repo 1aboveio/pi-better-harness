@@ -108,8 +108,7 @@ export function createLaunchRate(now = () => performance.now()) {
         sampled = time;
         const needed = count * 1000;
         for (const [owner, expires] of waiting) {
-            if (expires > time) break;
-            waiting.delete(owner);
+            if (expires <= time) waiting.delete(owner);
         }
         const first = waiting.keys().next().value;
         if ((first === undefined || first === parent) && balance >= needed) {
@@ -117,7 +116,8 @@ export function createLaunchRate(now = () => performance.now()) {
             waiting.delete(parent);
             return;
         }
-        if (parent !== undefined && waiting.size < 32 && !waiting.has(parent)) waiting.set(parent, time + 5000);
+        // Updating an existing Map entry renews its inactivity deadline in place.
+        if (parent !== undefined && (waiting.has(parent) || waiting.size < 32)) waiting.set(parent, time + 5000);
         const backoff = Math.max(250, Math.ceil((needed - balance) / startsPerSecond));
         return `Subagent launch rate capacity reached. Retry after ${backoff} ms.`;
     };
