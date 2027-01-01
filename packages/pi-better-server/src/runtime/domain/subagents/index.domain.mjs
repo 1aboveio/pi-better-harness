@@ -21,7 +21,7 @@ import { currentSandboxPermissions } from "./permission-policy.domain.mjs";
 import { assertWaitToolDependencies, createToolDescriptor, OPERATION_BRIDGE_ENV_KEYS, OPERATIONS_ENABLED_ENV } from "./operation-bridge-types.domain.mjs";
 import { requestResumeAdmission } from "./worker-waits.domain.mjs";
 import { Worker } from "node:worker_threads";
-import { existsSync, writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { existsSync, writeFileSync, mkdirSync, realpathSync, renameSync, statSync } from "node:fs";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
@@ -60,11 +60,12 @@ import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, isRunStorageBusy, listMetas, listActiveMetasForParent, shutdownChildIds, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
 import { captureProcessIdentity, extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, isAbandonedByParent, needsMonitoring, observeRunHealth, realProcessProbe, reconcileRun, resetChildEventLogCursor, } from "./health.domain.mjs";
 import { assignBatchJobNames, batchLaunchOutputSchema, batchLaunchResult, mergeJobOptions, nextBatchId, normalizeSessionSelector, planBatchLaunches, validateBatchPlan, } from "./batch.mjs";
-import { formatCapacityRejectMessage, getSharedCapacityGate, } from "./capacity.mjs";
+import { createLaunchRate, formatCapacityRejectMessage, getSharedCapacityGate, withLaunchRate, } from "./capacity.mjs";
 import { buildHealthCallbackDelivery } from "./completion.domain.mjs";
 import { cancelCallbackBatch, getCallbackBatcher, packCallbackBatch, setCallbackBatchContext } from "./shared-callback-batcher.domain.mjs";
 let managementPort;
 let directNavigatorOwner;
+const directLaunchRate = createLaunchRate();
 const ownedByThisParent = (meta) => managementPort ? managementPort.owns(meta) : ownedByFrontend(meta);
 const supervisedMetas = () => managementPort ? managementPort.supervised() : listMetasForParent(process.pid);
 import { completionCallbackFields, failureAttentionFields, healthCallbackFields } from "./callback-fields.domain.mjs";
@@ -2317,7 +2318,12 @@ function installSubagents(pi, managed, generationFd) {
     const activeDelegationMode = () => delegationOverride ?? normalizeDelegationMode(loadConfig().delegationMode);
     const countRunning = () => directStorage.getStore() || directSelected() ? foreground.runningCount :
         listActiveMetasForParent(managed?.owner.pid ?? process.pid).filter((meta) => (!managed || meta.spawnPidStartTime === managed.owner.start) && effectiveStatus(meta) === "running").length;
-    const capacityGate = () => managed ? managed.capacity(countRunning) : getSharedCapacityGate(countRunning);
+    const capacityGate = () => {
+        if (managed)
+            return managed.capacity(countRunning);
+        const gate = getSharedCapacityGate(countRunning);
+        return directStorage.getStore() ? withLaunchRate(gate, directLaunchRate) : gate;
+    };
     const workerOperations = createWorkerOperationsHost({
         pi,
         managedRoot: managed?.identity.root,
@@ -4067,6 +4073,20 @@ function installSubagents(pi, managed, generationFd) {
                 throw new Error("Unknown Direct run in this foreground session.");
             }
             try {
+                const park = typeof target === "string" ? parkedWaitForRun(target) : null;
+                if (park) {
+                    const context = ctx;
+                    const origin = verifiedOriginFromContext(context);
+                    const recipient = park.meta.assignment?.recipient;
+                    const workspace = recipient?.workspace ?? park.record.ownerWorkspace ?? park.meta.callbackOrigin?.cwd;
+                    const sessionId = recipient?.sessionId ?? park.record.ownerSessionId ?? park.meta.callbackOrigin?.sessionId;
+                    const branchId = recipient?.branchId ?? park.record.ownerBranchId;
+                    if (!context || !origin || !sessionId || origin.sessionId !== sessionId
+                        || !workspace || realpathSync(origin.cwd) !== realpathSync(workspace)
+                        || (branchId && !branchContains(context, branchId))) {
+                        throw new Error("The exact parked assignment owner is required.");
+                    }
+                }
                 if (typeof target === "string" && await cancelParkedForUi?.(target, "cancelled by subagent_stop; the automatic resume is cancelled")) {
                     renderWidget();
                     syncHealthTicker();

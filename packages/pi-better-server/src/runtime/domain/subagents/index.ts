@@ -34,7 +34,7 @@ import { currentSandboxPermissions } from "./permission-policy.ts";
 import { assertWaitToolDependencies, createToolDescriptor, OPERATION_BRIDGE_ENV_KEYS, OPERATIONS_ENABLED_ENV } from "./operation-bridge-types.ts";
 import { requestResumeAdmission } from "./worker-waits.ts";
 import { Worker } from "node:worker_threads";
-import { existsSync, writeFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { existsSync, writeFileSync, mkdirSync, realpathSync, renameSync, statSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import * as PiTui from "@earendil-works/pi-tui";
@@ -166,13 +166,16 @@ import {
     validateBatchPlan,
 } from "./batch.mjs";
 import {
+    createLaunchRate,
     formatCapacityRejectMessage,
     getSharedCapacityGate,
+    withLaunchRate,
 } from "./capacity.mjs";
 import { buildHealthCallbackDelivery } from "./completion.ts";
 import { cancelCallbackBatch, getCallbackBatcher, packCallbackBatch, setCallbackBatchContext } from "./shared-callback-batcher.ts";
 let managementPort: import("./managed-launch-port.ts").ManagedLaunchPort | undefined;
 let directNavigatorOwner: DirectOwner | undefined;
+const directLaunchRate = createLaunchRate();
 const ownedByThisParent = (meta: Partial<RunMeta>) => managementPort ? managementPort.owns(meta) : ownedByFrontend(meta as RunMeta);
 const supervisedMetas = () => managementPort ? managementPort.supervised() : listMetasForParent(process.pid);
 import { completionCallbackFields, failureAttentionFields, healthCallbackFields } from "./callback-fields.ts";
@@ -2774,7 +2777,11 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
     const countRunning = () => directStorage.getStore() || directSelected() ? foreground.runningCount :
         listActiveMetasForParent(managed?.owner.pid ?? process.pid).filter((meta) =>
             (!managed || meta.spawnPidStartTime === managed.owner.start) && effectiveStatus(meta) === "running").length;
-    const capacityGate = () => managed ? managed.capacity(countRunning) : getSharedCapacityGate(countRunning);
+    const capacityGate = () => {
+        if (managed) return managed.capacity(countRunning);
+        const gate = getSharedCapacityGate(countRunning);
+        return directStorage.getStore() ? withLaunchRate(gate, directLaunchRate) : gate;
+    };
     // Supervised worker operations: the Background observed-waits service owns
     // durable records, this extension owns the trusted transport its children
     // talk to. Both are absent in a standalone Subagents install, which is why
@@ -4840,6 +4847,20 @@ function installSubagents(pi: ExtensionAPI, managed?: import("./managed-launch-p
                 throw new Error("Unknown Direct run in this foreground session.");
             }
             try {
+                const park = typeof target === "string" ? parkedWaitForRun(target) : null;
+                if (park) {
+                    const context = ctx as ExtensionContext | undefined;
+                    const origin = verifiedOriginFromContext(context);
+                    const recipient = park.meta.assignment?.recipient;
+                    const workspace = recipient?.workspace ?? park.record.ownerWorkspace ?? park.meta.callbackOrigin?.cwd;
+                    const sessionId = recipient?.sessionId ?? park.record.ownerSessionId ?? park.meta.callbackOrigin?.sessionId;
+                    const branchId = recipient?.branchId ?? park.record.ownerBranchId;
+                    if (!context || !origin || !sessionId || origin.sessionId !== sessionId
+                        || !workspace || realpathSync(origin.cwd) !== realpathSync(workspace)
+                        || (branchId && !branchContains(context, branchId))) {
+                        throw new Error("The exact parked assignment owner is required.");
+                    }
+                }
                 if (typeof target === "string" && await cancelParkedForUi?.(target, "cancelled by subagent_stop; the automatic resume is cancelled")) {
                     renderWidget();
                     syncHealthTicker();

@@ -17,7 +17,7 @@ import { onlyStatusProbeRemains } from "./support/runtime-status.ts";
 import { parkPhaseTrace } from "./support/park-phase-trace.ts";
 const { launchFixtureRequest } = await import(String("./support/launch-phase-probe.mjs"));
 
-type RecoveryScenario = "standalone" | "unavailable" | "parent" | "park" | "writer" | "claim" | "spawn" | "result" | "bootstrap" | "published" | "lease" | "tools";
+type RecoveryScenario = "standalone" | "unavailable" | "parent" | "park" | "writer" | "claim" | "spawn" | "result" | "bootstrap" | "published" | "lease" | "tools" | "pressure";
 
 function createFixtureRoot(): string {
   const base = resolve("../../.work/761");
@@ -60,6 +60,7 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
   const transport = realpathSync(mkdtempSync("/tmp/p761-"));
   const agent = join(root, "agent"), cwd = join(root, "workspace"); mkdirSync(join(agent, "agents/roles"), { recursive: true }); mkdirSync(cwd);
   const entered = join(cwd, "entered.json"), release = join(cwd, "release");
+  const resumeGate = join(cwd, "resume-pressure"), capacityGate = join(cwd, "capacity-pressure"), dependencyStarts = join(cwd, "dependency-starts");
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { subagents: { providerExtensions: { openai: new URL("./support/subagent-park-model.ts", import.meta.url).pathname }, defaultTools: "read", maxConcurrent: 1 } } }));
   writeFileSync(join(agent, "agents/roles/fixture.md"), "---\nschema: pi-agent/v1\nkind: role\nid: role.fixture\nname: Fixture\ndefaults:\n  model: openai/gpt-4.1\n---\nFrozen launch instructions.\n");
@@ -69,6 +70,8 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
     ...(scenario === "tools" ? { LAUNCH_POLICY: JSON.stringify({ state: "disabled", permissions: toolPolicy.main, subagentPermissions: toolPolicy.subagents, subagentTools: toolPolicy.subagentTools }) } : {}), PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: transport, TMPDIR: root,
     LAUNCH_BACKGROUND: scenario === "standalone" ? "0" : "1", LAUNCH_WORKSPACE: cwd, LAUNCH_ENTERED: entered, LAUNCH_RELEASE: release,
     ...(scenario === "bootstrap" ? { CONTINUATION_BOOTSTRAP_GATE: join(cwd, "resume-release") } : {}),
+    ...(scenario === "pressure" ? { CONTINUATION_BOOTSTRAP_GATE: resumeGate, CONTINUATION_CAPACITY_GATE: capacityGate,
+      CONTINUATION_DEPENDENCY_STARTS: dependencyStarts } : {}),
     ...(scenario === "writer" ? { CONTINUATION_WRITER_GATE: join(cwd, "writer-release") } : {}),
     ...(["claim", "spawn", "result", "published", "lease"].includes(scenario) ? { CONTINUATION_CRASH_POINT: scenario, CONTINUATION_CRASH_MARKER: join(cwd, "crashed") } : {}) };
   const execPath = process.env.PI_TEST_PRIVATE_RUNTIME_NODE ?? process.execPath;
@@ -124,6 +127,103 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
       assert.equal(message.error, undefined, `${message.stack ?? message.error}\n${errors}`); return message.result;
     };
     const params = { prompt: "Execute fixture", role: "fixture", model: "openai/gpt-4.1", callback: false, tools: "read,bg_task_spawn,bg_task_status,bg_task_log,wait_for_operations,acknowledge_operation_result", skills: [] };
+    if (scenario === "pressure") {
+      assert.equal(ready.sessionId.length > 0, true);
+      sibling = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+      sibling.stderr!.on("data", data => { errors += data; });
+      const [other] = await Promise.race([once(sibling, "message"), once(sibling, "exit").then(() => { throw new Error(errors); })]);
+      assert.notEqual(ready.sessionId, other.sessionId);
+      const until = async <T>(label: string, find: () => T | undefined): Promise<T> => {
+        const deadline = Date.now() + 12000;
+        for (;;) {
+          const value = find();
+          if (value !== undefined) return value;
+          assert.ok(Date.now() < deadline, `${label}: ${root}\n${errors.slice(-3000)}`);
+          await delay(25);
+        }
+      };
+      const stop = (child: typeof parent, id: string) => launchFixtureRequest(child!, { tool: "subagent_stop", key: `stop-${id}`, params: { id } });
+      const db = new DatabaseSync(join(agent, "operation-coordinator.sqlite"), { readOnly: true, timeout: 2000 });
+      const wait = db.prepare("SELECT * FROM waits WHERE wait_id=? AND generation=?");
+      const claims = db.prepare("SELECT state,attempt_id,claimed_at FROM resume_claims WHERE wait_id=? AND generation=?");
+      const outcome = db.prepare("SELECT record_json FROM assignment_outcomes WHERE assignment_id=?");
+      const start = async (child: typeof parent, key: string, prompt = key) => {
+        const receipt = await launch({ ...params, prompt, max_minutes: 2 }, key, child);
+        const id = receipt.details.runId as string;
+        assert.ok(id, JSON.stringify(receipt));
+        attempts.push(id);
+        return id;
+      };
+      const park = async (child: typeof parent, key: string) => {
+        const id = await start(child, key);
+        const path = join(root, "pi-better-subagents/runs", id, "park.json");
+        const record = await until(`park ${key}`, () => {
+          if (!existsSync(path)) return;
+          const row = JSON.parse(readFileSync(path, "utf8"));
+          if (wait.get(row.waitId, row.generation)?.phase === "waiting" && metaFor(id).status === "completed") return row;
+        });
+        return { id, record, original: metaFor(id) };
+      };
+      try {
+        const [a, b] = await Promise.all([park(parent, "first-owner"), park(sibling, "second-owner")]);
+        const cancelled = await park(parent, "cancelled-owner");
+        const [blockA, blockB] = await Promise.all([
+          start(parent, "block-a", "Hold a capacity slot for A"), start(sibling, "block-b", "Hold a capacity slot for B"),
+        ]);
+        writeFileSync(release, "release all dependencies");
+        const scope = ({ record }: typeof a) => [record.waitId, record.generation] as const;
+        for (const item of [a, b, cancelled]) {
+          await until("wait becomes ready while both parents are full", () => wait.get(...scope(item))?.phase === "ready" ? true : undefined);
+          assert.deepEqual(claims.all(...scope(item)), [], "capacity deferral cannot create a durable launch claim");
+        }
+        const refused = await stop(sibling, cancelled.id);
+        assert.match(JSON.stringify(refused), /exact parked.*owner/);
+        assert.equal(wait.get(...scope(cancelled))!.phase, "ready");
+        assert.match(JSON.stringify(await stop(parent, cancelled.id)), /Durably cancelled/);
+        assert.equal(wait.get(...scope(cancelled))!.dispatch_disarmed, 1);
+        assert.equal(JSON.parse(String(outcome.get(cancelled.id)!.record_json)).outcome, "cancelled");
+        assert.equal((await stop(sibling, blockB)).error, undefined);
+        const resumed = async (item: typeof a) => until("confirmed resumed writer", () => {
+          const [row] = claims.all(...scope(item));
+          if (typeof row?.attempt_id !== "string") return;
+          const path = join(root, "pi-better-subagents/runs", row.attempt_id, "meta.json");
+          if (!existsSync(path)) return;
+          const meta = metaFor(row.attempt_id);
+          return existsSync(`${resumeGate}.entered.${meta.pid}`) ? meta : undefined;
+        });
+        const resumedB = await resumed(b);
+        attempts.push(resumedB.id);
+        assert.equal(metaFor(blockA).status, "running");
+        assert.deepEqual(claims.all(...scope(a)), [], "the blocked owner stays queued while its peer resumes");
+        assert.equal((await stop(parent, blockA)).error, undefined);
+        const resumedA = await resumed(a);
+        attempts.push(resumedA.id);
+        assert.equal(metaFor(resumedB.id).status, "running", "the two distinct owners resume concurrently");
+        for (const [item, next, owner] of [[a, resumedA, ready], [b, resumedB, other]] as const) {
+          assert.deepEqual(next.delegation, { root: item.id, depth: 1 });
+          assert.equal(next.sessionId, item.original.sessionId);
+          assert.equal(next.callbackOrigin.sessionId, owner.sessionId);
+          assert.equal(next.spawnPid, item.original.spawnPid);
+          assert.equal(next.timing.ceilingAt, item.original.timing.ceilingAt);
+          assert.deepEqual(JSON.parse(String(db.prepare("SELECT value FROM coordinator_state WHERE key=?").get(`subagent-delegation-v1:${item.id}`)!.value)),
+            { ids: [item.id, next.id], continued: 1 });
+        }
+        writeFileSync(resumeGate, "release both resumed writers");
+        for (const [item, next] of [[a, resumedA], [b, resumedB]] as const) {
+          assert.equal((await terminal(next.id)).status, "completed");
+          assert.deepEqual(claims.all(...scope(item)).map(row => row.attempt_id), [next.id]);
+        }
+        assert.equal(wait.get(...scope(cancelled))!.dispatch_disarmed, 1);
+        assert.deepEqual(claims.all(...scope(cancelled)), []);
+        assert.deepEqual(db.prepare("SELECT terminal_outcome FROM operations ORDER BY operation_id").all().map(row => row.terminal_outcome),
+          ["succeeded", "succeeded", "succeeded"]);
+        assert.equal(new Set(readFileSync(dependencyStarts, "utf8").trim().split("\n")).size, 3);
+        assert.equal(readFileSync(dependencyStarts, "utf8").trim().split("\n").length, 3);
+        t.diagnostic(JSON.stringify({ owners: [ready.sessionId, other.sessionId], resumed: [resumedA.id, resumedB.id], cancelled: cancelled.id,
+          blockedClaims: 0, continuationCharges: 2, dependencyStarts: 3, evidence: root }));
+      } finally { db.close(); }
+      return;
+    }
     trace?.mark("authoritative-launch-receipt");
     const first = await launch(params);
     if (scenario === "standalone") { assert.equal(first.denied, true); return; }
@@ -371,6 +471,10 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
   } finally {
     trace?.mark("cleanup");
     writeFileSync(release, "release");
+    if (scenario === "pressure") {
+      writeFileSync(capacityGate, "release");
+      writeFileSync(resumeGate, "release");
+    }
     if (parent?.exitCode === null) { const exit = once(parent, "exit"); parent.send({ stop: true }); await exit; }
     if (sibling?.exitCode === null) { const exit = once(sibling, "exit"); sibling.send({ stop: true }); await exit; }
     if (daemon.exitCode === null) { const exit = once(daemon, "exit"); daemon.send("stop"); await exit; }

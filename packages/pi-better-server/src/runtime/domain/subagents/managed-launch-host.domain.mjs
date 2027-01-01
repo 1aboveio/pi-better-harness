@@ -18,7 +18,7 @@ import { openLaunchJournal, launchDigest } from "./managed-launch-journal.mjs";
 import { baseDir, nextRunId, processStartToken, listMetas, notifyRunRemoved, writeMeta, listActiveMetasForParent, effectiveStatus, readMeta, readParkRecord, runDir, updateParkRecord, isRunStorageBusy } from "./registry.domain.mjs";
 import { recoverLaunchMetadata } from "./managed-launch-recovery.domain.mjs";
 import { assertSubagentHandoff } from "./managed-launch-ownership.domain.mjs";
-import { createOwnerCapacityGates } from "./capacity.mjs";
+import { createLaunchRate, createOwnerCapacityGates } from "./capacity.mjs";
 import { readConversationLease, releaseUnspawnedConversationLease } from "./continuation.domain.mjs";
 import { Worker } from "node:worker_threads";
 import { processExists } from "./spawn.domain.mjs";
@@ -63,6 +63,8 @@ export class ManagedSubagentHost {
     closeJournal;
     epoch;
     pending = 0;
+    launchRate = createLaunchRate();
+    managedRequests = new Map();
     registryCleanup;
     requestSequence = 0;
     requestRecords = new Map();
@@ -70,6 +72,7 @@ export class ManagedSubagentHost {
     acceptedRequestLive = false;
     nextContinuationAt = 0;
     continuationQueued = false;
+    continuationWindow = { started: 0, checked: 0 };
     continuationFailures = new Map();
     workerHost;
     path;
@@ -589,7 +592,18 @@ export class ManagedSubagentHost {
                                 else if (parent && needed > host.journal.remainingDelegationStarts(parent.root)) {
                                     refusal = `Subagent delegation total start limit (${SUBAGENT_DELEGATION_LIMITS.starts}) reached.`;
                                 }
-                                return !refusal && host.managedCapacityAvailable(needed, supervisor) && gate.tryReserve(count, cap);
+                                if (refusal || !host.managedCapacityAvailable(needed, supervisor) || !gate.tryReserve(count, cap))
+                                    return false;
+                                if (host.current.continuation)
+                                    host.nextContinuationAt = Date.now() + 125;
+                                else if (!supervisor) {
+                                    refusal = host.launchRate(count);
+                                    if (refusal) {
+                                        gate.release(count);
+                                        return false;
+                                    }
+                                }
+                                return true;
                             },
                             commit: gate.commit,
                             release: gate.release,
@@ -762,8 +776,14 @@ export class ManagedSubagentHost {
         }
         const retryKey = `${park.waitId}:${park.generation}`;
         const failure = this.continuationFailures.get(retryKey);
-        if (failure && Date.now() < failure.retryAt)
+        if (failure && now < failure.retryAt)
             return Promise.resolve("skipped");
+        if (now < this.continuationWindow.started || now - this.continuationWindow.started >= 1000) {
+            this.continuationWindow = { started: now, checked: 0 };
+        }
+        if (this.continuationWindow.checked >= 32)
+            return Promise.resolve("skipped");
+        this.continuationWindow.checked++;
         this.continuationQueued = true;
         this.pending++;
         const requestId = ++this.requestSequence;
@@ -772,7 +792,6 @@ export class ManagedSubagentHost {
             recovery: 'captured-continuation-serialized-by-current-launch-journal-owner' });
         let dispatched = false;
         const result = this.tail.catch(() => undefined).then(async () => {
-            this.nextContinuationAt = Date.now() + 125;
             const saved = this.journal.attempt(park.runId)?.launchAuthority;
             if (!saved)
                 throw new Error("Captured continuation launch authority unavailable");
@@ -838,12 +857,21 @@ export class ManagedSubagentHost {
                 }
             });
         }
-        return this.dispatch(() => {
+        return Promise.resolve().then(() => {
             const record = this.grant(command.authority);
-            if (record.tool.startsWith("subagent_spawn") && !admitting())
-                throw new Error("not_accepted: Embedded admissions are fenced");
-            return record;
-        }, command.authority, onAccepted);
+            const parent = JSON.stringify([record.pid, record.start]);
+            const count = this.managedRequests.get(parent) ?? 0;
+            if (count >= 4)
+                throw new Error("not_accepted: This parent's Subagent launch queue is full. Retry after 250 ms.");
+            this.managedRequests.set(parent, count + 1);
+            return this.dispatch(() => this.grant(command.authority), command.authority, onAccepted).finally(() => {
+                const remaining = this.managedRequests.get(parent) - 1;
+                if (remaining)
+                    this.managedRequests.set(parent, remaining);
+                else
+                    this.managedRequests.delete(parent);
+            });
+        });
     }
     async launchSupervision(input) {
         const { subject: { workspace, sessionId, branchId, sessionFile, sources }, requestId, prompt, maxMinutes = 1, sandbox } = input;
@@ -958,7 +986,7 @@ export class ManagedSubagentHost {
         return stopRun(id);
     }
     dispatch(admit, authority, onAccepted, supervisorScope) {
-        if (this.pending >= (this.shared ? 4 : 16)) {
+        if (this.pending >= (this.shared ? 4 : supervisorScope ? 15 : 14)) {
             return Promise.reject(new Error("not_accepted: Subagent launch queue is full. Retry after 250 ms."));
         }
         this.pending++;

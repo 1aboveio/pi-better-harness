@@ -36,13 +36,16 @@ export default function (pi: ExtensionAPI) {
         ? join(getAgentDir(), "npm/node_modules/pi-better-harness") : undefined;
       const generationApi = harness && await import(pathToFileURL(join(harness, "extensions/runtime-generation/generation.ts")).href);
       const generation = generationApi && generationApi.retainInstalledGeneration(getAgentDir(), harness);
+      const legacySource = process.env.SHARED_SUBAGENT_SOURCE_TREE;
       const { startSharedEmbeddedBackground, stageSharedEmbeddedBackground } = await import(generation
         ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-server/src/runtime/embedded.ts")).href
-        : "../../src/runtime/embedded.ts");
+        : legacySource ? pathToFileURL(join(legacySource, "packages/pi-better-server/src/runtime/embedded.ts")).href
+          : "../../src/runtime/embedded.ts");
       phase("embeddedModule");
       const launchClient = generation
         ? pathToFileURL(generationApi.resolveRetainedDependency(generation.root, "pi-better-subagents/managed-launch-client.ts")).href
-        : "../../../pi-better-subagents/managed-launch-client.ts";
+        : legacySource ? pathToFileURL(join(legacySource, "packages/pi-better-subagents/managed-launch-client.ts")).href
+          : "../../../pi-better-subagents/managed-launch-client.ts";
       const options = { sharedSubagents: true,
         ordinarySubagents: process.env.SHARED_SUBAGENT_ORDINARY === "1", generationLease: generation?.leaseFd };
       host = await startSharedEmbeddedBackground(getAgentDir(), options);
@@ -66,6 +69,7 @@ export default function (pi: ExtensionAPI) {
         finally { rmSync(path, { force: true }); }
       };
       publish("ready", JSON.stringify({ pid: host!.pid, root: host!.root, instance: host!.instanceId,
+        backgroundStart: readAdmissionStartToken(process.pid),
         piPackageDir: getPackageDir(), piVersion: VERSION,
         sharedSubagentAuthority: hello.capabilities?.includes("runtime-shared-subagent-v1"), sharedSubagentRefusal: host?.sharedSubagentRefusal,
         version: host!.serverVersion, identity: host!.serverIdentity, sessionId: ctx.sessionManager.getSessionId(), branchId: ctx.sessionManager.getLeafId(), startupMs: phases }));

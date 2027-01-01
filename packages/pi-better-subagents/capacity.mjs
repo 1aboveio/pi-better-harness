@@ -92,6 +92,45 @@ export function createCapacityGate(countRunning) {
     };
 }
 
+/** Process-local peers do not share the Embedded journal or its retry queue. */
+export function createLaunchRate(now = () => performance.now()) {
+    const burst = 32;
+    const startsPerSecond = 12;
+    let sampled = now();
+    let balance = burst * 1000;
+    return count => {
+        if (count <= 0) return;
+        if (count > burst) return `Subagent launch rate capacity is ${burst} starts per batch. Reduce the batch size.`;
+        const time = Math.max(sampled, now());
+        balance = Math.min(burst * 1000, balance + (time - sampled) * startsPerSecond);
+        sampled = time;
+        const needed = count * 1000;
+        if (balance < needed) {
+            const backoff = Math.max(250, Math.ceil((needed - balance) / startsPerSecond));
+            return `Subagent launch rate capacity reached. Retry after ${backoff} ms.`;
+        }
+        balance -= needed;
+    };
+}
+
+export function withLaunchRate(gate, charge) {
+    let refusal;
+    return {
+        get pending() { return gate.pending; },
+        get refusal() { return refusal; },
+        tryReserve(count, cap) {
+            refusal = undefined;
+            if (!gate.tryReserve(count, cap)) return false;
+            refusal = charge(count);
+            if (!refusal) return true;
+            gate.release(count);
+            return false;
+        },
+        commit: gate.commit,
+        release: gate.release,
+    };
+}
+
 /** Singleton used by the extension so single and batch tools share one ledger. */
 let sharedGate;
 

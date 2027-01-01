@@ -5,11 +5,34 @@ import assert from "node:assert/strict";
 import {
     availableSlots,
     createCapacityGate,
+    createLaunchRate,
+    withLaunchRate,
     formatCapacityRejectMessage,
 } from "../capacity.mjs";
 import { planBatchLaunches } from "../batch.mjs";
 
 describe("capacity gate — shared admission accounting", () => {
+    it("process-local launch budgets charge failed starts without changing pending slots", () => {
+        let now = 0;
+        const owner = createCapacityGate(() => 0);
+        const charge = createLaunchRate(() => now);
+        const gate = withLaunchRate(owner, charge);
+        assert.equal(gate.tryReserve(33, 40), false);
+        assert.equal(gate.pending, 0);
+        assert.equal(gate.tryReserve(33, 6), false, "a capacity refusal cannot spend rate allowance");
+        for (let i = 0; i < 32; i++) {
+            assert.equal(withLaunchRate(owner, charge).tryReserve(1, 6), true);
+            gate.release(1);
+        }
+        assert.equal(gate.tryReserve(1, 6), false);
+        assert.match(gate.refusal, /Retry after 250 ms/);
+        assert.equal(gate.pending, 0);
+        now = 250;
+        assert.equal(gate.tryReserve(4, 6), false, "reject mode cannot take an initial subset");
+        assert.equal(gate.tryReserve(3, 6), true);
+        gate.release(3);
+        assert.equal(gate.tryReserve(1, 6), false, "releasing unspawned capacity must not refund the attempt budget");
+    });
     it("availableSlots subtracts both running and pending reservations", () => {
         assert.equal(availableSlots({ runningCount: 1, pendingCount: 1, maxConcurrent: 4 }), 2);
         assert.equal(availableSlots({ runningCount: 4, pendingCount: 0, maxConcurrent: 4 }), 0);
