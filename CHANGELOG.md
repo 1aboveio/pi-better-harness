@@ -8,6 +8,28 @@ All notable changes to this project are documented in this file. The format is b
 
 - In Goal, set `PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS` to allow longer runs without raising the no-progress retry limit. Thanks to [@mousse121](https://github.com/mousse121) for proposing this improvement and sharing real-world usage data in [#1422](https://github.com/1aboveio/pi-better-harness/issues/1422).
 
+## [pi-better-harness@0.87.2] - 2027-01-01
+
+- Fix a loop that could freeze Pi and exhaust memory when resuming a session or checking several background tasks at once (#1412, #1423). This release includes Server 0.23.1, Background Tasks 0.28.2 and Subagents 0.52.1.
+- A delayed Escape in a remote session can no longer cancel a newer run or clear its queued messages (#1431).
+- Thanks to @fashionapex ([#1419](https://github.com/1aboveio/pi-better-harness/pull/1419)) for tracing the resume crash and proposing that callbacks use the published policy directly, and @nussdk ([#1421](https://github.com/1aboveio/pi-better-harness/pull/1421)) for identifying the concurrent broadcast loop and contributing the shared-listener approach and 15-request regression test.
+
+## [pi-better-server@0.23.1] - 2027-01-01
+
+- The bundled Background and Subagent clients now check pending grants against each published sandbox policy without requesting another broadcast (#1423).
+- Remote cancellation targets the run visible when you pressed Escape. A late request leaves a newer run and its queue intact (#1431).
+- Thanks to @fashionapex ([#1419](https://github.com/1aboveio/pi-better-harness/pull/1419)) for tracing the resume crash and proposing direct use of the published policy, and @nussdk ([#1421](https://github.com/1aboveio/pi-better-harness/pull/1421)) for the shared-listener approach and 15-request regression test.
+
+## [pi-better-background-tasks@0.28.2] - 2027-01-01
+
+- Fix runaway sandbox policy broadcasts during session recovery and concurrent task requests. Pending grants still respond to policy changes, and completed or timed-out requests stop listening (#1412, #1423).
+- Thanks to @fashionapex ([#1419](https://github.com/1aboveio/pi-better-harness/pull/1419)) for tracing the resume crash and proposing direct use of the published policy, and @nussdk ([#1421](https://github.com/1aboveio/pi-better-harness/pull/1421)) for the shared-listener approach and 15-request regression test.
+
+## [pi-better-subagents@0.52.1] - 2027-01-01
+
+- Pending launches now share one sandbox policy listener per event bus. Each launch stops watching when it settles, including after cancellation, timeout or disconnect (#1423).
+- Thanks to @fashionapex ([#1419](https://github.com/1aboveio/pi-better-harness/pull/1419)) for tracing the resume crash and proposing direct use of the published policy, and @nussdk ([#1421](https://github.com/1aboveio/pi-better-harness/pull/1421)) for the shared-listener approach and 15-request regression test.
+
 ## [pi-better-harness@0.87.1] - 2027-01-01
 
 - In fullscreen mode, select or copy a Session recap suggestion below the editor. Click **[ Send ]** to send it once while keeping your draft. Repeated clicks leave the next suggestion unsent.
