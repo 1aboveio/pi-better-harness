@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { arch, cpus, release, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -12,9 +12,12 @@ import { sourceProvenance } from '../../scripts/source-provenance.mjs';
 import { waitFor } from '../helpers.ts';
 
 const workspace = fileURLToPath(new URL('../../../..', import.meta.url));
-const [enginePath, modelPath, scale = '1', control] = process.argv.slice(2);
-assert.ok(enginePath && modelPath && ['1', '16'].includes(scale) && [undefined, 'no-cache'].includes(control),
-  'Usage: node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs LLAMA_SERVER STORIES260K_GGUF [1|16] [no-cache]');
+const [enginePath, modelPath, scale = '1', mode, goalControl, ...extra] = process.argv.slice(2);
+const goalWorkload = mode === 'goal';
+const control = goalWorkload ? goalControl : mode;
+assert.ok(enginePath && modelPath && ['1', '16'].includes(scale) && [undefined, 'no-cache', 'prefix-drift'].includes(control) &&
+  (goalWorkload || goalControl === undefined) && extra.length === 0,
+  'Usage: node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs LLAMA_SERVER STORIES260K_GGUF [1|16] [goal] [no-cache|prefix-drift]');
 assert.ok(['darwin', 'linux'].includes(process.platform), 'This fixture uses Unix sockets and ps');
 const sha = data => createHash('sha256').update(data).digest('hex');
 const digest = value => sha(JSON.stringify(value));
@@ -24,9 +27,17 @@ assert.equal(modelSha, '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426
 
 const context = 32768, modelId = 'hosted-fixture', provider = 'hosted-local';
 const modelRef = { provider, modelId };
+const phases = goalWorkload ? ['cold', 'ordinary', 'goal-start', 'background-wake', 'paused', 'resumed', 'reconnected']
+  : ['cold', 'ordinary', 'restarted'];
+const goalExtension = new URL('./hosted-prefix-goal.mjs', import.meta.url);
 const rows = [], turns = [];
 const report = {
-  workload: 'hosted-input/1', host: 'source-daemon', executor: 'native', unrelatedSessions: Number(scale), cacheEnabled: !control,
+  workload: goalWorkload ? 'hosted-goal-prefix/1' : 'hosted-input/1', host: 'source-daemon', executor: 'native',
+  unrelatedSessions: Number(scale), cacheEnabled: control !== 'no-cache', control: control ?? null, phases,
+  measurement: 'incomplete',
+  tooling: { driverSha256: sha(readFileSync(new URL(import.meta.url))),
+    ...(goalWorkload && { extensionSha256: sha(readFileSync(goalExtension)) }),
+    sdk: JSON.parse(readFileSync(join(workspace, 'node_modules/@earendil-works/pi-coding-agent/package.json'))).version },
   source: sourceProvenance(workspace), lockSha256: sha(readFileSync(join(workspace, 'package-lock.json'))),
   machine: { platform: process.platform, arch: arch(), release: release(), node: process.version,
     cpu: cpus()[0]?.model, cpus: cpus().length, memoryBytes: totalmem() },
@@ -72,7 +83,7 @@ function start(kind, executable, args, env, readyPattern) {
     });
     exited.then(value => fail(new Error(`${kind} exited during startup ${JSON.stringify(value)}\n${tail}`)));
   });
-  const entry = { child, exited, ready };
+  const entry = { kind, child, exited, ready, stderr: () => tail };
   children.push(entry);
   report.starts[kind]++;
   return entry;
@@ -101,7 +112,7 @@ const close = listener => new Promise((done, fail) => {
 });
 const text = content => typeof content === 'string' ? content : content?.filter(part => part.type === 'text').map(part => part.text).join('');
 const fixtureText = ' The small ship went to the island. Then the team ran the tests and read the logs.\n';
-const messages = [fixtureText.repeat(500), 'Hosted fixture ordinary steer.', 'Hosted fixture prompt after restart.'];
+const messages = [fixtureText.repeat(goalWorkload ? 410 : 500), 'Hosted fixture ordinary steer.', 'Hosted fixture prompt after restart.'];
 
 async function run() {
   mkdirSync(agent);
@@ -113,7 +124,7 @@ async function run() {
   const engineArgs = ['--alias', modelId, '--ctx-size', String(context), '--override-kv', `llama.context_length=int:${context}`,
     '--parallel', '1', '--n-gpu-layers', '0', '--device', 'none', '--threads', '4', '--threads-batch', '4', '--threads-http', '2',
     '--cache-ram', '0', '--no-context-shift', '--chat-template', 'chatml', '--temp', '0', '--seed', '1', '--no-webui',
-    control ? '--no-cache-prompt' : '--cache-prompt'];
+    control === 'no-cache' ? '--no-cache-prompt' : '--cache-prompt'];
   report.inference.args = engineArgs;
   const runner = start('engine', engine, ['--model', model, '--host', '127.0.0.1', '--port', String(enginePort), ...engineArgs],
     { ...environment, LLAMA_API_KEY: engineKey }, /listening on http:\/\/127\.0\.0\.1:/);
@@ -132,7 +143,7 @@ async function run() {
       res.writeHead(404).end();
       return;
     }
-    const started = performance.now(), row = { ordinal: rows.length + 1 };
+    const started = performance.now(), row = { ordinal: rows.length + 1, phase: phases[rows.length], cold: rows.length === 0 };
     rows.push(row);
     try {
       const chunks = [];
@@ -142,6 +153,23 @@ async function run() {
       row.tools = tools.map(tool => ({ name: tool.function.name, sha256: digest(tool) }));
       row.prefix = input.map(message => ({ role: message.role, sha256: digest(message) }));
       row.userInputs = input.filter(message => message.role === 'user').map(message => sha(text(message.content)));
+      if (goalWorkload) {
+        const newMessages = input.slice(rows[row.ordinal - 2]?.prefix?.length ?? 0);
+        row.goalGuidance = newMessages.flatMap(message => {
+          const content = text(message.content);
+          if (content?.startsWith('Pi Better Goal is paused')) return ['paused'];
+          if (content?.startsWith('Pi Better Goal is active.') || content?.startsWith('Pi Better Goal active objective:')) return ['active'];
+          return [];
+        });
+      }
+      if (control === 'prefix-drift' && row.ordinal === 2) {
+        // Rewrite the tail of the long, already cached user message, after >95% of the input.
+        const earlier = input.find(message => message.role === 'user');
+        row.originalPrefix = row.prefix;
+        if (typeof earlier.content === 'string') earlier.content += ' Drift.';
+        else earlier.content[0].text += ' Drift.';
+        row.prefix = input.map(message => ({ role: message.role, sha256: digest(message) }));
+      }
       const response = await engineFetch(req.url, { method: 'POST',
         body: JSON.stringify({ ...settings, messages: input, tools, timings_per_token: true }) });
       assert.equal(response.status, 200, `inference HTTP ${response.status}`);
@@ -155,6 +183,7 @@ async function run() {
           if (!line.startsWith('data: ')) continue;
           if (line === 'data: [DONE]') { done = true; continue; }
           const event = JSON.parse(line.slice(6));
+          assert.notEqual(event.truncated, true, 'inference reported a truncated prompt');
           const delta = event.choices?.[0]?.delta?.content;
           if (delta) {
             row.providerFirstTokenMs ??= performance.now() - started;
@@ -190,6 +219,10 @@ async function run() {
   writeFileSync(join(agent, 'settings.json'), JSON.stringify({ defaultProvider: provider, defaultModel: modelId,
     compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: { enabled: false } }));
   writeFileSync(join(agent, 'SYSTEM.md'), 'This is a synthetic native hosted-session fixture. Reply briefly.\n');
+  if (goalWorkload) {
+    mkdirSync(join(agent, 'extensions'));
+    writeFileSync(join(agent, 'extensions', 'hosted-prefix.ts'), `export { default } from ${JSON.stringify(fileURLToPath(goalExtension))};\n`);
+  }
 
   let daemon;
   const startDaemon = async () => {
@@ -225,9 +258,10 @@ async function run() {
   peerEvents.length = 0;
   assert.equal(rows.length, 0, 'peer setup issued an inference request');
 
-  const turn = async (index, type) => {
-    const command = { type, sessionId, messageId: `hosted-fixture-${index}`, message: messages[index] };
-    const observation = { messageId: command.messageId, type, before: resources(), events: {} };
+  const measureTurn = async (phase, trigger) => {
+    const index = rows.length;
+    assert.equal(phase, phases[index], 'unexpected workload phase');
+    const observation = { phase, before: resources(), events: {} };
     turns.push(observation);
     const at = performance.now();
     let generated = '';
@@ -242,18 +276,17 @@ async function run() {
       if (event.type === 'agent_settled') observation.settledMs = performance.now() - at;
     });
     try {
-      const reply = await rpc(owner, command);
-      observation.replyMs = performance.now() - at;
-      observation.receipt = { success: reply.success, data: reply.data ?? null };
-      assert.equal(reply.data?.disposition, 'started', 'fresh hosted input did not start a turn');
+      const command = await trigger(observation, at);
       await within(waitFor('owner agent_settled', () => observation.settledMs !== undefined), 'turn completion');
       observation.after = resources();
       const history = await getHistory(owner, sessionId);
       const assistant = history.at(-1);
       assert.ok(rows[index] && !rows[index].error, rows[index]?.error ?? 'no provider request');
       assert.equal(rows.length, index + 1, 'exactly one provider request per submitted turn');
-      assert.deepEqual(rows[index].userInputs, messages.slice(0, index + 1).map(sha), 'provider received each synthetic input once and in order');
-      assert.deepEqual(history.filter(message => message.role === 'user').map(message => sha(text(message.content))), rows[index].userInputs);
+      if (!goalWorkload) {
+        assert.deepEqual(rows[index].userInputs, messages.slice(0, index + 1).map(sha), 'provider received each synthetic input once and in order');
+        assert.deepEqual(history.filter(message => message.role === 'user').map(message => sha(text(message.content))), rows[index].userInputs);
+      }
       assert.equal(assistant.role, 'assistant');
       assert.ok(text(assistant.content) && Number.isFinite(observation.clientFirstTokenMs), 'no generated text reached the client');
       observation.assistantSha256 = sha(text(assistant.content));
@@ -266,9 +299,27 @@ async function run() {
       return { command, receipt: observation.receipt, history };
     } finally { unsubscribe(); }
   };
+  const prompt = (phase, message, type = 'prompt', disposition = 'started') => measureTurn(phase, async (observation, at) => {
+    const command = { type, sessionId, messageId: `hosted-fixture-${phases.indexOf(phase)}`, message };
+    Object.assign(observation, { type, messageId: command.messageId });
+    const reply = await rpc(owner, command);
+    observation.replyMs = performance.now() - at;
+    observation.receipt = { success: reply.success, data: reply.data ?? null };
+    assert.equal(reply.data?.disposition, disposition, `${phase} input disposition`);
+    return command;
+  });
+  const entries = async () => (await rpc(owner, { type: 'get_entries', sessionId })).data.entries;
+  const verifyGoalState = async (phase, expected) => {
+    const latest = (await entries()).findLast(entry => entry.customType === 'pi-better-goal' && entry.data?.kind === 'set');
+    const status = latest?.data.goal.status;
+    (report.goalStates ??= {})[phase] = status;
+    assert.equal(status, expected, `${phase} Goal status`);
+  };
+  const slash = async message => (await rpc(owner, { type: 'prompt', sessionId, message })).data?.disposition;
+  if (goalWorkload) assert.equal(await slash('/goal settings auto-continue off'), 'handled');
 
-  await turn(0, 'prompt');
-  const ordinary = await turn(1, 'steer');
+  await prompt('cold', messages[0]);
+  const ordinary = await prompt('ordinary', messages[1], 'steer');
   report.peerEvents = peerEvents;
   report.peerMessageCounts = await Promise.all(peers.map(async ({ client, id }) => (await getHistory(client, id)).length));
   assert.deepEqual(peerEvents, [], 'unrelated hosted subscribers received events');
@@ -287,37 +338,93 @@ async function run() {
   await rpc(owner, { type: 'subscribe', sessionId });
   await retry();
 
-  owner.close();
-  for (const { client } of peers) client.close();
-  const restart = performance.now();
-  assert.deepEqual(await stop(daemon), { code: 0, signal: null }, 'first daemon did not shut down gracefully');
-  await startDaemon();
-  owner = await connect();
-  await rpc(owner, { type: 'open_session', sessionId });
-  await rpc(owner, { type: 'subscribe', sessionId });
-  report.restartAndAttachMs = performance.now() - restart;
-  await retry();
-  await turn(2, 'prompt');
+  if (goalWorkload) {
+    await prompt('goal-start', '/goal Inspect the offline Background result', 'prompt', 'handled');
+    await verifyGoalState('goal-start', 'active');
+    assert.equal(await slash('/hosted_prefix_background'), 'handled');
+    const admissionPath = join(cwd, 'background-admission.json');
+    await waitFor('Background tool returned admission', () => existsSync(admissionPath), 8_000);
+    const admission = JSON.parse(readFileSync(admissionPath));
+    report.background = { admission: admission.details, error: admission.error, content: admission.content };
+    assert.ok(admission.details?.id && !admission.isError, 'Background launch did not admit a real job');
+    assert.equal(admission.details.executionMode, 'managed', 'expected hosted Background execution through the daemon');
+    await waitFor('Background job executed', () => existsSync(join(cwd, 'background-started')), 8_000);
+    const beforeCompletion = rows.length;
+    await measureTurn('background-wake', async () => writeFileSync(join(cwd, 'background-release'), '1'));
+    const completions = (await entries()).filter(entry => entry.customType === 'background-completion-batch' && entry.type === 'custom_message');
+    assert.equal(completions.length, 1, 'one persisted Background completion wake');
+    assert.ok(text(completions[0].content)?.includes(admission.details.id), 'wake identifies the admitted task');
+    assert.ok(rows[beforeCompletion].userInputs.includes(sha(text(completions[0].content))), 'provider did not receive the actual Background completion');
+    report.background = { taskId: admission.details.id, executionMode: admission.details.executionMode,
+      wakeSha256: sha(text(completions[0].content)), completionCount: completions.length };
 
+    assert.equal(await slash('/goal pause'), 'handled');
+    await verifyGoalState('pause-command', 'paused');
+    await prompt('paused', 'Hosted fixture question while the Goal is paused.');
+    await verifyGoalState('paused', 'paused');
+    assert.ok(rows.at(-1).goalGuidance.includes('paused'), 'new paused guidance missing from the actual request');
+    await prompt('resumed', '/goal resume', 'prompt', 'handled');
+    await verifyGoalState('resumed', 'active');
+    owner.close();
+    owner = await connect();
+    await rpc(owner, { type: 'subscribe', sessionId });
+    await prompt('reconnected', 'Hosted fixture question after reconnect.');
+    await verifyGoalState('reconnected', 'active');
+    assert.ok(rows.at(-1).goalGuidance.includes('active'), 'new active guidance missing after resume');
+    assert.deepEqual(peerEvents, [], 'Goal or Background work notified an unrelated hosted session');
+    assert.deepEqual(await Promise.all(peers.map(async ({ client, id }) => (await getHistory(client, id)).length)),
+      peers.map(() => 0), 'Goal or Background work changed a peer transcript');
+  } else {
+    owner.close();
+    for (const { client } of peers) client.close();
+    const restart = performance.now();
+    assert.deepEqual(await stop(daemon), { code: 0, signal: null }, 'first daemon did not shut down gracefully');
+    await startDaemon();
+    owner = await connect();
+    await rpc(owner, { type: 'open_session', sessionId });
+    await rpc(owner, { type: 'subscribe', sessionId });
+    report.restartAndAttachMs = performance.now() - restart;
+    await retry();
+    await prompt('restarted', messages[2]);
+  }
+
+  assert.equal(rows.length, phases.length, 'unexpected additional provider request');
   for (const [i, row] of rows.entries()) {
     const { usage } = row;
     assert.ok(report.inference.fingerprint, 'missing inference engine fingerprint');
-    assert.ok(Number.isFinite(row.providerFirstTokenMs) && Number.isFinite(usage.prefillMs), 'missing inference timing');
+    assert.ok(Number.isFinite(row.providerFirstTokenMs) && Number.isFinite(usage.prefillMs) && usage.prefillMs >= 0, 'missing inference timing');
     assert.ok(Number.isSafeInteger(usage.cached) && usage.cached >= 0 && Number.isSafeInteger(usage.evaluated) && usage.evaluated > 0);
     assert.equal(usage.cached + usage.evaluated, usage.total);
-    assert.ok(usage.total >= 19_000 && usage.total <= 22_000 && usage.total + usage.output < context, 'fixture input outside declared token window');
+    assert.ok(usage.total >= 19_000 && usage.total <= 22_000 && usage.total + usage.output < context, `${row.phase} input outside declared token window (actual ${usage.total})`);
     assert.equal(usage.output, 1);
     assert.equal(turns[i].usage.cacheRead, usage.cached);
     assert.equal(turns[i].usage.input + turns[i].usage.cacheWrite, usage.evaluated);
-    if (i === 0) assert.equal(usage.cached, 0, 'fresh slot was not cold');
-    else {
+    if (i === 0) {
+      row.checks = { coldCacheEmpty: usage.cached === 0 };
+    } else {
       const previous = rows[i - 1];
-      assert.deepEqual(row.prefix.slice(0, previous.prefix.length), previous.prefix, `request ${row.ordinal} rewrote the provider prefix`);
-      assert.equal(row.settingsSha256, previous.settingsSha256, 'request settings changed');
-      assert.deepEqual(row.tools, previous.tools, 'ordered tool definitions changed');
-      assert.ok(usage.reuse > 0.95, `request ${row.ordinal} reused ${usage.cached}/${usage.total} input tokens (requires >95%)`);
+      row.checks = {
+        prefixStable: row.prefix.length > previous.prefix.length &&
+          digest(row.prefix.slice(0, previous.prefix.length)) === digest(previous.prefix),
+        settingsStable: row.settingsSha256 === previous.settingsSha256,
+        toolsStable: digest(row.tools) === digest(previous.tools),
+        aboveReuseTarget: usage.reuse > 0.95,
+      };
     }
   }
+  report.measurement = 'fail';
+  assert.ok(rows[0].checks.coldCacheEmpty, 'fresh slot was not cold');
+  for (const row of rows.slice(1)) {
+    const { checks, usage } = row;
+    if (control === 'prefix-drift' && row.ordinal === 2) {
+      assert.ok(checks.aboveReuseTarget, 'prefix drift control did not retain high reuse');
+    }
+    assert.ok(checks.prefixStable, `${row.phase} rewrote the provider prefix`);
+    assert.ok(checks.settingsStable, `${row.phase} request settings changed`);
+    assert.ok(checks.toolsStable, `${row.phase} ordered tool definitions changed`);
+    assert.ok(checks.aboveReuseTarget, `${row.phase} reused ${usage.cached}/${usage.total} input tokens (requires >95%)`);
+  }
+  report.measurement = 'pass';
 }
 
 try {
@@ -337,7 +444,7 @@ try {
   await Promise.all(listeners.filter(listener => listener.listening).map(listener => cleanup(() => close(listener))));
   await Promise.all(children.map(entry => cleanup(async () => {
     const result = await stop(entry);
-    assert.deepEqual(result, { code: 0, signal: null }, `child ${entry.child.pid} cleanup`);
+    assert.deepEqual(result, { code: 0, signal: null }, `${entry.kind} cleanup (${entry.child.pid})\n${entry.stderr()}`);
   })));
   await cleanup(() => rmSync(root, { recursive: true }));
   clearTimeout(timer);

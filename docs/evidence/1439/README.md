@@ -56,6 +56,49 @@ registry lookups and writer checks, and the existing
 `background-notification-reads.test.ts` covers reconciliation and fan-out for
 Background completions separately.
 
+## Hosted Goal and Background workload
+
+With the same locally available engine, model and locked dependencies, run:
+
+```sh
+node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs \
+  "$LLAMA_SERVER" "$STORIES_GGUF" 1 goal > "$REPORT_DIR/goal-prefix.json"
+node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs \
+  "$LLAMA_SERVER" "$STORIES_GGUF" 1 goal prefix-drift > "$REPORT_DIR/goal-prefix-drift.json"
+node --import tsx packages/pi-better-server/test/support/measure-hosted-input.mjs \
+  "$LLAMA_SERVER" "$STORIES_GGUF" 1 goal no-cache > "$REPORT_DIR/goal-no-cache.json"
+```
+
+The Goal lane starts cold with a fixed long prompt, then measures ordinary
+steering, Goal creation, a managed Background completion wake, a question
+while paused, `/goal resume`, and a question after reconnect. It loads the real
+Goal and Background extensions. A test command invokes the registered
+Background spawn tool to run a bounded local process. The native Background
+delivery path appends the completion and triggers its turn with no client
+prompt. The fixture turns off Goal automatic continuation to isolate that
+Background callback. Goal alone handles its pause and resume commands.
+
+The relay captures the actual provider-bound message, tool and settings
+digests in order. Only the first request is cold. The model uses a single CPU
+slot for the trial. Each warm request must append to the previous prefix and
+read more than 95% of its input tokens from cache. The report records per-turn
+checks and engine prefill timings and verifies the callback content digest
+against the persisted completion. It also checks that the paused prompt
+appends paused guidance and the post-resume reconnect appends active guidance.
+
+`prefix-drift` deliberately edits the end of the existing long user message in
+the second request at the loopback relay. Its report must show high real reuse
+and a failed prefix check on that request. `no-cache` must show zero real reuse
+and an unchanged prefix on all warm requests. Both controls must fail their
+corresponding assertions. The ordinary run forwards unmodified messages.
+
+Inspect `measurement` separately from `outcome` and `cleanupErrors`. On the
+tested native tree, after all Goal/Background request checks finish, daemon
+shutdown can exit 1 with a stale extension context in Goal's provider refresh.
+The report retains this as a cleanup failure. The command still reaps its
+children and removes the private directory. An installed qualification run
+requires a clean runtime shutdown as well as the request measurements.
+
 ## Later A/B comparison
 
 Run the same workload revision, locked dependencies for each checkout, pinned
@@ -68,6 +111,7 @@ comparison, integrate and verify #1434 through #1438 first, then calibrate
 repetitions and freeze tolerances and the reinstallable native A before changing
 the executor. Alternate independent A and B runs on the same runner under
 [ADR 0042](../../adr/0042-post-merge-runtime-qualification.md). The fixture covers
-ordinary turns, reconnect and a graceful restart. The integrated contract cases,
-Goal background wake and pause/resume, compaction and extended-context lanes
-still require separate evidence under [ADR 0043](../../adr/0043-hosted-session-executors.md).
+ordinary turns, reconnect and a graceful restart, and the separate Goal lane
+covers a native Background wake and Goal pause/resume. The full installed
+matrix, compaction and extended-context lanes still require separate evidence
+under [ADR 0043](../../adr/0043-hosted-session-executors.md).
