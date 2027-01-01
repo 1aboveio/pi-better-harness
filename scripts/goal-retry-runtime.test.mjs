@@ -18,10 +18,12 @@ const aiUrl = process.env.PI_CODEMODE_TEST_SDK_DIR
 const ai = await import(aiUrl);
 const previousEnv = Object.fromEntries([
   "PI_BETTER_GOAL_IDLE_CONTINUATION_DELAY_MS", "PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES",
+  "PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS",
   "PI_BETTER_GOAL_DISABLE_WAKE", "PI_BETTER_EXTENSION_DISABLE_WAKE",
 ].map((key) => [key, process.env[key]]));
 process.env.PI_BETTER_GOAL_IDLE_CONTINUATION_DELAY_MS = "60000";
 process.env.PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES = "1";
+process.env.PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS = "50";
 delete process.env.PI_BETTER_GOAL_DISABLE_WAKE;
 delete process.env.PI_BETTER_EXTENSION_DISABLE_WAKE;
 const { default: goalExtension } = await import("../packages/pi-better-goal/src/index.ts");
