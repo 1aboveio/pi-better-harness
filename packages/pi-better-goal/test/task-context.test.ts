@@ -293,7 +293,9 @@ test("a send limit hold does not tell the agent that progress stopped", async (t
   );
   await harness.start();
   t.after(() => harness.shutdown());
-  const prompt = (await harness.prompt())?.systemPrompt ?? "";
+  const update = await harness.prompt();
+  assert.equal(update.systemPrompt, "base prompt");
+  const prompt = update.message?.content ?? "";
   assert.match(prompt, /automatic continuation limit/i);
   assert.doesNotMatch(prompt, /no progress/);
   assert.match(prompt, /Only \/goal resume reopens this hold/);

@@ -574,9 +574,10 @@ test("a zero retry limit holds on the first check without reporting a repeated o
   assert.equal(held?.noProgressRetries, 0);
   assert.equal(h.messages.length, 1);
   assert.match(held?.wake?.reason ?? "", /retry limit is (?:set to )?0/i);
-  const { systemPrompt } = await invokeBeforeAgentStart(h.handlers, h.ctx);
-  assert.match(systemPrompt, /retry limit is (?:set to )?0/i);
-  assert.doesNotMatch(systemPrompt, /held for no progress/);
+  const update = await invokeBeforeAgentStart(h.handlers, h.ctx);
+  assert.equal(update.systemPrompt, "base");
+  assert.match(update.message?.content ?? "", /retry limit is (?:set to )?0/i);
+  assert.doesNotMatch(update.message?.content ?? "", /held for no progress/);
 });
 
 test("legacy holds keep the evidence summary in /goal alongside both counters", async (t) => {
