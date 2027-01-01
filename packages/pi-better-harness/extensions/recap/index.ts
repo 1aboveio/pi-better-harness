@@ -206,7 +206,7 @@ function recapExtension(pi: ExtensionAPI): void {
               if (suggestion && !interrupted) {
                 const review = prefs.reviewSuggestions && currentGoal?.status !== "paused"
                   ? (signal: AbortSignal) => reviewSuggestion(ctx, answer, suggestion, signal) : undefined;
-                dismissPreview = previewSuggestion(ctx, suggestion, review);
+                dismissPreview = previewSuggestion(ctx, suggestion, review, () => pi.sendUserMessage(suggestion));
               }
               return;
             }

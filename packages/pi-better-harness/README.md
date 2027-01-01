@@ -375,9 +375,11 @@ The first request with a newly compacted prefix can be cold. Later turns reuse t
 
 Enable **Session recap** in `/harness-settings` to show a summary below the corresponding answer. The default is Off. Saved recaps scroll with the conversation and reappear on their original branch.
 
-`↳ Recap:` summarizes the outcome. `Next:` shows a step you already agreed on. The same request can suggest a question in the empty input, such as checking deployment status after a merge or the latest pipeline run after deploying a data service.
+`↳ Recap:` summarizes the outcome. `Next:` shows a step you already agreed on. The same request can suggest a question, such as checking deployment status after a merge or the latest pipeline run after deploying a data service.
 
-The suggestion appears only as a dim preview in the editor. Typing hides the preview. Clear your draft to see it again. Press **Tab** to fill in the full suggestion, edit it as needed, then press **Enter** to send. Saved recaps omit the preview.
+In fullscreen mode, the suggestion appears below the editor. Select or copy its text, or click **[ Send ]** on the next line to send it to Pi as a user message and keep your draft. Each suggestion can be sent once. After a click sends a message, the next suggestion shows **[ Wait ]** until the button has gone half a second without another click. The button stays hidden when the full suggestion does not fit.
+
+In regular mode, the suggestion appears as dim text inside the empty editor. In either mode, when a suggestion is visible and the editor is empty, press **Tab** to insert the full question, edit it as needed, then press **Enter** to send. Saved recaps omit the suggestion.
 
 Recap waits for the foreground turn and queued messages to settle and for the session’s background workers to drain. If a Goal exists, it must be paused or complete. A later pause or worker completion can produce the recap without another turn. Work that resumes during generation cancels the pending summary.
 

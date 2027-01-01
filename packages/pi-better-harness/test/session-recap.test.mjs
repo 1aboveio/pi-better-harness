@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CustomEditor, SessionManager } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TuiAltScreen, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
 import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import recapExtension from "../extensions/recap/index.ts";
 import { previewSuggestion } from "../extensions/recap/preview.ts";
@@ -186,13 +186,213 @@ function editorFixture() {
   editor.focused = true;
   editor.onEscape = () => {};
   const ui = {
-    theme: { fg: (color, text) => color === "dim" ? `\x1b[2m${text}\x1b[22m` : text },
+    theme: { fg: (color, text) => color === "dim" ? `\x1b[2m${text}\x1b[22m` : text, inverse: text => text },
     getEditorText: () => editor.getText(),
     setWidget(_key, factory) { widget?.dispose?.(); widget = factory?.(tui); },
   };
   const ctx = { ui, isIdle: () => true, hasPendingMessages: () => false };
-  return { editor, tui, ui, offer: text => previewSuggestion(ctx, text) };
+  return { editor, tui, ui, ctx, widget: () => widget, offer: text => previewSuggestion(ctx, text) };
 }
+
+function fullscreenFixture(t) {
+  let input, current;
+  const noop = () => {};
+  const terminal = {
+    columns: 80, rows: 14, start(handler) { input = handler; }, stop: noop, write: noop,
+    hideCursor: noop, showCursor: noop, moveBy: noop, clearLine: noop, clearFromCursor: noop, clearScreen: noop,
+  };
+  const copies = [];
+  const tui = new TuiAltScreen(terminal, false, undefined, {
+    copySelection: async text => { copies.push(text); return true; },
+  });
+  const { editor, ctx } = editorFixture();
+  ctx.ui.setWidget = (_, factory) => {
+    if (current) { current.dispose(); tui.removeChild(current); }
+    current = factory?.(tui);
+    if (current) tui.addChild(current);
+  };
+  tui.addChild(editor);
+  tui.setFocus(editor);
+  tui.start();
+  t.after(() => { current?.dispose(); tui.stop(); });
+  const sent = [];
+  const offer = question => previewSuggestion(ctx, question, undefined, () => sent.push(question));
+  const screen = () => { tui.renderNow(); return tui.getScreenLines().map(stripTerminalSequences); };
+  const locate = text => {
+    const lines = screen();
+    const y = lines.findIndex(line => line.includes(text));
+    assert.ok(y >= 0, `Missing ${text} in ${lines.join("\n")}`);
+    return { x: lines[y].indexOf(text) + 1, y: y + 1 };
+  };
+  const click = ({ x, y }) => {
+    input(`\x1b[<0;${x};${y}M`);
+    input(`\x1b[<0;${x};${y}m`);
+  };
+  return { copies, sent, offer, screen, locate, click };
+}
+
+test("triple-click copies just the suggestion through Pi's native selection path", t => {
+  const f = fullscreenFixture(t);
+  const question = "Fix quoting & retry";
+  f.offer(question);
+  const word = f.locate("quoting");
+  f.click(word);
+  f.click(word);
+  f.click(word);
+  assert.deepEqual(f.copies, ["quoting", question]);
+  assert.deepEqual(f.sent, []);
+});
+
+test("a burst across fast replies cannot submit the replacement suggestion", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fullscreenFixture(t);
+  f.offer("Fix quoting & retry");
+  const button = f.locate("Send");
+  f.click(button);
+  assert.deepEqual(f.sent, ["Fix quoting & retry"]);
+  f.offer("Show the test case?");
+  f.screen();
+  for (const elapsed of [350, 301]) {
+    t.mock.timers.tick(elapsed);
+    f.screen();
+    f.click(button);
+  }
+  assert.deepEqual(f.sent, ["Fix quoting & retry"]);
+  t.mock.timers.tick(501);
+  f.click(f.locate("Send"));
+  assert.deepEqual(f.sent, ["Fix quoting & retry", "Show the test case?"]);
+});
+
+test("a mounted suggestion follows live TUI mode changes and preserves the editor", () => {
+  for (const initial of ["regular", "fullscreen"]) {
+    const { editor, tui, ctx, widget } = editorFixture();
+    tui.mode = initial;
+    const question = "Check the deployment?";
+    previewSuggestion(ctx, question, undefined, () => assert.fail("stale click"));
+    const preview = widget();
+    for (const mode of [initial, initial === "regular" ? "fullscreen" : "regular", initial]) {
+      tui.mode = mode;
+      preview.invalidate();
+      assert.equal(editor.render(80).some(line => line.includes(question)), mode === "regular");
+      const rows = preview.render(80);
+      assert.equal(rows.some(line => line.includes("[ Send ]")), mode === "fullscreen");
+      editor.setText("draft");
+      assert.equal(editor.getText(), "draft");
+      assert.ok(!editor.render(80).some(line => line.includes(question)));
+      editor.setText("");
+    }
+    editor.render(80);
+    preview.render(80);
+    editor.handleInput("\t");
+    assert.equal(editor.getText(), question);
+  }
+});
+
+test("fullscreen sends only from the separate button, once per offer, without touching the draft", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { editor, tui, ctx, widget } = editorFixture();
+  tui.mode = "fullscreen";
+  const question = "检查一下 CSV quoting 的测试？";
+  const sent = [];
+  const offer = () => previewSuggestion(ctx, question, undefined, () => sent.push(question));
+  editor.setText("draft");
+  offer();
+  const first = widget();
+  const [line, control] = first.render(60);
+  assert.equal(line, question);
+  assert.ok(control.endsWith("[ Send ]"));
+  assert.equal(visibleWidth(control), 60);
+  const mouse = (component, type, x, extra) => component.handleMouse({type, x, y: 1, width: 60, button: "left", ...extra});
+  for (const type of ["press", "release", "click", "drag", "wheel"]) {
+    assert.equal(mouse(first, type, 2, { y: 0 }), undefined);
+  }
+  assert.equal(mouse(first, "press", 55, {shift: true}), undefined);
+  mouse(first, "click", 55);
+  mouse(first, "press", 55);
+  first.invalidate();
+  first.render(60);
+  mouse(first, "click", 55);
+  mouse(first, "press", 55);
+  tui.hasOverlay = () => true;
+  mouse(first, "click", 55);
+  tui.hasOverlay = () => false;
+  ctx.hasPendingMessages = () => true;
+  mouse(first, "press", 55);
+  mouse(first, "click", 55);
+  ctx.hasPendingMessages = () => false;
+  assert.deepEqual(sent, []);
+  const click = component => { mouse(component, "press", 55); mouse(component, "release", 55); mouse(component, "click", 55); };
+  click(first);
+  assert.equal(widget(), undefined);
+  offer();
+  assert.ok(!widget().render(60).some(row => row.includes("[ Send ]")));
+  click(first);
+  click(widget());
+  assert.deepEqual(sent, [question]);
+  t.mock.timers.tick(501);
+  assert.ok(widget().render(60).at(-1).endsWith("[ Send ]"));
+  click(widget());
+  assert.deepEqual(sent, [question, question]);
+  assert.equal(editor.getText(), "draft");
+});
+
+test("fullscreen keeps an incomplete preview off the send path and Tab still fills the full question", () => {
+  const { editor, tui, ctx, widget } = editorFixture();
+  tui.mode = "fullscreen";
+  const question = "检查部署和数据库迁移的结果吗？".repeat(4);
+  previewSuggestion(ctx, question, undefined, () => assert.fail("clipped question was submitted"));
+  const preview = widget();
+  const wrapped = preview.render(66);
+  assert.ok(wrapped.length > 1 && wrapped.at(-1).endsWith("[ Send ]"));
+  for (const width of [2, 12, 26]) {
+    const lines = preview.render(width);
+    assert.ok(lines.every(line => visibleWidth(line) <= width && !line.includes("[ Send ]")));
+    for (const type of ["press", "click"]) preview.handleMouse({ type, button: "left", x: width - 3, y: 0, width });
+  }
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), question);
+});
+
+test("recap reviews a suggestion only once it is visible, including when a draft predates the recap", async t => {
+  const f = fixture(t);
+  const { editor, ui, tui, widget } = editorFixture();
+  Object.assign(f.ctx.ui, ui);
+  f.ctx.isProjectTrusted = () => false;
+  f.ctx.modelRegistry.getAvailable = () => [{ provider: "openai", id: "gpt-6-luna", reasoning: true }];
+  f.switchTo("On");
+  f.settings.get("review-suggestions").change("On", f.ctx);
+  const suggestion = "Check deployment?";
+  const offer = async () => {
+    f.answer("Verify deployment.");
+    f.respond(Promise.resolve(fauxAssistantMessage(JSON.stringify({ ...reply, suggestion }))));
+    f.fire("agent_settled");
+    f.respond(Promise.resolve(fauxAssistantMessage(JSON.stringify({ adopt: true, reason: "Check the rollout." }))));
+    await tick();
+  };
+  const models = () => f.requests.map(request => request.model.id);
+  tui.mode = "regular";
+  editor.setText("Keep my draft");
+  await offer();
+  for (let i = 0; i < 60; i++) {
+    assert.ok(!editor.render(80).some(line => line.includes(suggestion)));
+    assert.deepEqual(widget().render(80), []);
+  }
+  await tick();
+  assert.deepEqual(models(), ["physical"], "a hidden suggestion must not make a reviewer request");
+  editor.setText("");
+  for (let i = 0; i < 60; i++) editor.render(80);
+  await tick();
+  assert.deepEqual(models(), ["physical", "gpt-6-luna"]);
+  assert.ok(editor.render(80).some(line => line.includes(`Recommended · ${suggestion}`)));
+  tui.mode = "fullscreen";
+  editor.setText("Keep my draft");
+  await offer();
+  assert.ok(widget().render(80).includes(suggestion));
+  await tick();
+  assert.deepEqual(models(), ["physical", "gpt-6-luna", "physical", "gpt-6-luna"]);
+  assert.ok(widget().render(80).at(-1).includes("Recommended"));
+  assert.equal(editor.getText(), "Keep my draft");
+});
 
 test("the answering model generates suggestions and the optional reviewer only annotates the preview", async t => {
   const f = fixture(t);
@@ -209,6 +409,8 @@ test("the answering model generates suggestions and the optional reviewer only a
     f.respond(Promise.resolve(fauxAssistantMessage(JSON.stringify({ ...reply, suggestion }))));
     f.fire("agent_settled");
     f.respond(Promise.resolve(fauxAssistantMessage(JSON.stringify({ adopt, reason: "Review the scope." }))));
+    await tick();
+    editor.render(80);
     await tick();
   };
   await offer();
@@ -237,12 +439,89 @@ test("the answering model generates suggestions and the optional reviewer only a
   assert.ok(editor.render(80).some(line => line.includes(suggestion)));
 });
 
+test("autocomplete keeps Tab while open and releases the deferred preview when closed", async () => {
+  const { editor, ctx, tui } = editorFixture();
+  tui.mode = "regular";
+  const keys = [];
+  let calls = 0;
+  editor.handleInput = data => keys.push(data);
+  editor.setText("/help");
+  editor.isShowingAutocomplete = () => true;
+  previewSuggestion(ctx, "Check deployment?", async () => { calls++; return true; }, () => {});
+  editor.render(80);
+  editor.handleInput("\t");
+  assert.deepEqual(keys, ["\t"]);
+  editor.setText("");
+  editor.render(80);
+  await tick();
+  assert.equal(calls, 0);
+  editor.isShowingAutocomplete = () => false;
+  assert.ok(editor.render(80).some(line => line.includes("Check deployment?")));
+  await tick();
+  assert.equal(calls, 1);
+  editor.render(80);
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), "Check deployment?");
+});
+
+test("a session switch aborts an in-flight review and drops its late answer", async t => {
+  const f = fixture(t);
+  const { editor, ui, tui } = editorFixture();
+  tui.mode = "regular";
+  Object.assign(f.ctx.ui, ui);
+  f.ctx.isProjectTrusted = () => false;
+  f.ctx.modelRegistry.getAvailable = () => [{ provider: "openai", id: "gpt-6-luna", reasoning: true }];
+  f.switchTo("On");
+  f.settings.get("review-suggestions").change("On", f.ctx);
+  const pending = Promise.withResolvers();
+  f.answer("Verify deployment.");
+  f.respond(Promise.resolve(fauxAssistantMessage(JSON.stringify({ ...reply, suggestion: "Check deployment?" }))));
+  f.fire("agent_settled");
+  f.respond(pending.promise);
+  await tick();
+  editor.render(80);
+  await tick();
+  const review = f.requests.at(-1);
+  assert.equal(review.model.id, "gpt-6-luna");
+  assert.equal(review.options.signal.aborted, false);
+  f.fire("session_shutdown", { reason: "switch" });
+  assert.equal(review.options.signal.aborted, true);
+  f.ctx.sessionManager = SessionManager.inMemory();
+  f.fire("session_start", { reason: "switch" });
+  editor.setText("New session draft");
+  const renders = t.mock.method(tui, "requestRender");
+  pending.resolve(fauxAssistantMessage(JSON.stringify({ adopt: true, reason: "Late approval" })));
+  await tick();
+  assert.equal(editor.getText(), "New session draft");
+  assert.equal(renders.mock.callCount(), 0);
+  editor.setText("");
+  assert.ok(!editor.render(80).some(line => line.includes("Check deployment?")));
+});
+
+test("a draft or dismissal before the queued review runs prevents the request", async () => {
+  const { editor, ctx, tui } = editorFixture();
+  tui.mode = "regular";
+  let calls = 0;
+  const dismiss = previewSuggestion(ctx, "Check deployment?", async () => { calls++; return true; }, () => {});
+  editor.render(80);
+  editor.setText("Keep my draft");
+  await tick();
+  assert.equal(calls, 0);
+  editor.setText("");
+  editor.render(80);
+  dismiss();
+  await tick();
+  assert.equal(calls, 0);
+});
+
 test("a late review cannot replace a draft or alter the suggestion inserted by Tab", async () => {
   const { editor, ui } = editorFixture();
   const pending = Promise.withResolvers();
   let signal;
   const ctx = { ui, isIdle: () => true, hasPendingMessages: () => false };
   previewSuggestion(ctx, "Check deployment?", s => { signal = s; return pending.promise; });
+  editor.render(80);
+  await tick();
   editor.setText("My draft");
   assert.ok(signal.aborted);
   pending.resolve(false);
