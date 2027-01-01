@@ -75,17 +75,17 @@ function createPolicyBus(root: string, asynchronous: boolean) {
 }
 
 it.each([
-    { asynchronous: false, outcome: 'success' },
-    { asynchronous: true, outcome: 'success' },
-    { asynchronous: false, outcome: 'timeout' },
-    { asynchronous: true, outcome: 'timeout' },
-])('shares one policy listener and detaches 15 grants after $outcome (async=$asynchronous)', async ({ asynchronous, outcome }) => {
+    { count: 1, asynchronous: false, outcome: 'success' },
+    { count: 16, asynchronous: false, outcome: 'success' },
+    { count: 16, asynchronous: true, outcome: 'success' },
+    { count: 16, asynchronous: false, outcome: 'timeout' },
+    { count: 16, asynchronous: true, outcome: 'timeout' },
+])('shares one policy listener and detaches $count grants after $outcome (async=$asynchronous)', async ({ count, asynchronous, outcome }) => {
     const serverDir = join(mocks.root, 'server');
     mkdirSync(serverDir, { recursive: true, mode: 0o700 });
     const sock = socketPathFor(serverDir);
     const instanceId = '8617a6c9-c6aa-449b-8fce-9dc0b6e9c86c';
     const deferred: Array<() => void> = [];
-    const count = 15;
     const grantPaths: string[] = [];
 
     const server = createServer(socket => {
@@ -184,8 +184,9 @@ it.each([
         } else {
             policy.resetPublishes();
             policy.changePolicy('enabled');
+            policy.changePolicy('disabled');
             await new Promise(resolve => setImmediate(resolve));
-            expect(policy.publishes).toBe(1);
+            expect(policy.publishes).toBe(2);
             for (const path of grantPaths) expect(existsSync(path)).toBe(false);
             for (const resolve of deferred) resolve();
             await Promise.all(requests);

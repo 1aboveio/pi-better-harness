@@ -315,6 +315,14 @@ export function readChangedFiles(env = process.env) {
   }
 }
 
+export function selectRuntimeLifecycle(changed) {
+  // Require affirmative evidence from the exact PR tree. Unknown paths, an
+  // empty diff, and documentation fixtures all exercise the common suite.
+  const paths = changed?.filter(file => file !== "");
+  const prose = /^(?:README\.md|CONTRIBUTING\.md|docs\/(?!tests\/)[\w./-]+\.md)$/;
+  return paths?.length && paths.every(file => prose.test(file) && !EXPLICIT_CODE.has(file)) ? "docs-only" : "run";
+}
+
 function main() {
   const changed = readChangedFiles();
   const areas = changed === null ? allAreas(true) : selectAreas(changed);
@@ -327,7 +335,9 @@ function main() {
     }
   }
   const outputPath = process.env.GITHUB_OUTPUT;
-  const lines = AREA_NAMES.map((name) => `${name}=${areas[name]}`).join("\n");
+  const lifecycle = process.env.GITHUB_EVENT_NAME === "pull_request" && process.env.CI_PR_BASE_SHA && process.env.CI_PR_HEAD_SHA
+    ? selectRuntimeLifecycle(changed) : "run";
+  const lines = [...AREA_NAMES.map((name) => `${name}=${areas[name]}`), `runtime_lifecycle=${lifecycle}`].join("\n");
   if (outputPath) {
     appendFileSync(outputPath, `${lines}\n`);
   } else {

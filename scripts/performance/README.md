@@ -70,3 +70,61 @@ The [#1162 checkpoint](../../docs/evidence/1162/README.md) records the first
 actual packaged Pi startup and idle samples for Embedded, Daemon and Direct.
 It links the runnable fixture, exact commands, raw counters and outstanding
 comparisons. Run this fixture locally with private state.
+
+## Common PR runtime lifecycle
+
+`runtime-lifecycle` runs on Ubuntu for code PRs and manual CI runs. The existing
+`ci` check accepts a skip only for a nonempty prose diff between verified PR
+trees. A run must succeed and validate the complete report against the checked-out
+revision. CI retains the report, per-case measurements and workload logs.
+
+Replay on Linux with Node 24 and Python 3 after `npm ci`. Use a fresh evidence
+directory for each invocation.
+
+```sh
+node scripts/performance/runtime-inventory.mjs
+node scripts/performance/run-runtime-lifecycle.mjs "$evidence"
+node scripts/performance/runtime-report.mjs validate "$evidence/report.json" \
+  scripts/performance/runtime-pr-cases.json "$(git rev-parse HEAD)"
+node --test scripts/runtime-lifecycle.test.mjs scripts/ci-changed-areas.test.mjs
+```
+
+Use `--case <id>` to replay one case. Append `--fault drop`, `--fault duplicate`,
+`--fault leak` or `--fault stall` to `--case background-1` for a negative control.
+Each command exits unsuccessfully. The publication assertions distinguish zero
+deliveries, two deliveries and a retained subscription. The stall trips the
+heartbeat limit and records which descendants were reaped. The inventory test
+adds a disposable extension and worker and checks that both are named in the
+failure.
+
+| Case | Boundary and budget |
+| --- | --- |
+| `background-1`, `background-16` | One completion through SQLite and the real subscription encoder. Vary unrelated sessions from 1 to 16 and old records from 0 to 1,000. Require one task lookup, one owner snapshot and zero unrelated notifications. Replay seeded attach/dispose and reordered frames. |
+| `background-legacy` | Existing terminal-publication tests count legacy maintenance separately and require zero legacy index checks in their publication window. |
+| `policy-grants` | Hold 1 and 16 admissions at the transport boundary. Require one publication for a snapshot request. Restrict and restore policy, then verify old grants are revoked and callbacks are disposed. |
+| `receipt-recovery`, `expiry-backoff` | Recover an exact Background result and persist the owner receipt. Advance virtual time for expiry and bounded retries. |
+| `subagent-park-resume`, `runtime-cancel` | Use the scripted provider and real Pi worker to spawn, park and resume. Run authorized cancellation through the runtime socket. |
+
+The inventory reads workspace manifests and discovers worker entry files and
+direct worker URL registrations. `runtime-pr-cases.json` assigns each exact entry
+to a case or exemption with a rationale for review. Generated runtime-client
+copies follow the canonical inventory.
+
+`runtime-report.mjs` exports `readManifest` and `validateRuntimeReport` for
+installed workload and release consumers. Version 1 reports identify the
+`candidate`, `suite` and `manifestVersion`. Each expected case ID occurs exactly
+once with `status: "passed"`, `trace`, `measurements`, `resources`, `limits` and
+its configured `seed`. Each consumer supplies its own manifest and candidate.
+Installed qualification can add package, artifact and baseline identities.
+
+The external Linux watchdog samples the isolated tree every 50 ms and adopts
+orphaned descendants for cleanup. RSS sums resident pages for sampled processes.
+CPU uses sampled process time and reaped process usage. I/O uses kernel `rchar`
+and `wchar`, including cached operations. The process count combines sampled
+identities and observed Node spawn attempts. Short-lived native grandchildren can
+escape sampling. Operation counts enforce the tighter amplification budgets.
+
+For the two-minute target, compare the common job's path from `changes` to `ci`
+with the longest existing required path on the same candidate. Include setup,
+locked install and artifact upload. Workload wall time is in the report. The
+hosted critical-path comparison requires Actions step timing.

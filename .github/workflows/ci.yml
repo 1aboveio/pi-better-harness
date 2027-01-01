@@ -89,6 +89,7 @@ jobs:
       extensions: ${{ steps.areas.outputs.extensions }}
       resources: ${{ steps.areas.outputs.resources }}
       ssh: ${{ steps.areas.outputs.ssh }}
+      runtime_lifecycle: ${{ steps.areas.outputs.runtime_lifecycle }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -102,6 +103,47 @@ jobs:
           CI_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node scripts/ci-changed-areas.mjs
+
+  runtime-lifecycle:
+    needs: changes
+    if: needs.changes.outputs.runtime_lifecycle != 'docs-only'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+          cache: npm
+      - name: Check runtime entry point coverage
+        run: |
+          evidence="$RUNNER_TEMP/runtime-lifecycle"
+          mkdir -p "$evidence"
+          node scripts/performance/runtime-inventory.mjs 2>&1 | tee "$evidence/inventory.log"
+        shell: bash
+      - name: Install locked dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund --update-notifier=false
+        timeout-minutes: 3
+      - name: Run common runtime lifecycle and resource checks
+        timeout-minutes: 2
+        run: node scripts/performance/run-runtime-lifecycle.mjs "$RUNNER_TEMP/runtime-lifecycle"
+      - name: Verify complete measurements for this candidate
+        id: verify
+        run: |
+          node scripts/performance/runtime-report.mjs validate "$RUNNER_TEMP/runtime-lifecycle/report.json" \
+            scripts/performance/runtime-pr-cases.json "$GITHUB_SHA"
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+      - name: Upload runtime lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-lifecycle
+          path: ${{ runner.temp }}/runtime-lifecycle
+          if-no-files-found: error
   # On macOS, the combined lanes below own these measurements when sandbox
   # checks are also selected. Resource-only changes keep their own jobs.
   shared-read-resources:
@@ -1051,7 +1093,7 @@ jobs:
   ci:
     name: ci
     if: always() && !inputs.windows_corporate
-    needs: [changes, workspace-ci, server-tests, ssh-master]
+    needs: [changes, workspace-ci, server-tests, ssh-master, runtime-lifecycle]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -1091,6 +1133,20 @@ jobs:
           check server-tests "$SERVER_RESULT" "$SERVER_AREA"
           check ssh-master "$SSH_RESULT" "$SSH_AREA"
           exit "$fail"
+      - uses: actions/checkout@v4
+        if: always()
+        with:
+          persist-credentials: false
+          sparse-checkout: /scripts/performance/runtime-report.mjs
+          sparse-checkout-cone-mode: false
+      - name: Require common runtime lifecycle evidence
+        if: always()
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUNTIME_SELECTION: ${{ needs.changes.outputs.runtime_lifecycle }}
+          RUNTIME_RESULT: ${{ needs.runtime-lifecycle.result }}
+          RUNTIME_VERIFIED: ${{ needs.runtime-lifecycle.outputs.verified }}
+        run: node scripts/performance/runtime-report.mjs require-job
 
   # Use five macOS runners when both areas are selected. Keep suites on each
   # runner sequential, including when an earlier suite failed.
