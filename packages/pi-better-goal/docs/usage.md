@@ -55,7 +55,7 @@ Model-callable tools:
 
 - `get_goal`
 - `update_goal`
-- `goal_resume` (only while a goal is paused by `escape` and conversational resume is enabled)
+- `goal_resume` stays registered across Goal state changes. It can resume a goal only when conversational resume is enabled and the goal was paused by `escape` or handed back by its workflow.
 - `get_background_activity`
 
 ## Pause With Escape
@@ -92,8 +92,8 @@ such as `/compact` while streaming or switching sessions, pauses the same way.
 
 To resume an `escape` pause, say so plainly ("go", "continue", "ok do it",
 "approved, proceed"), or answer a decision the agent explicitly asked you for.
-With conversational resume enabled, while the goal is paused the agent has a `goal_resume` tool and is told to
-call it only for such a clear go-ahead, never for questions, "why...", "what
+With conversational resume enabled, the agent is told to call `goal_resume`
+only for such a clear go-ahead, never for questions, "why...", "what
 about...", "let me think", or discussion. `goal_resume` resumes exactly as
 `/goal resume` does. You can always resume yourself with `/goal resume`.
 
@@ -127,13 +127,11 @@ Use `on` to enable any control again.
   non-held progress ledgers. Turning it on while an active goal is idle schedules a
   continuation after its normal grace/backoff period, unless it is held for
   no progress or background work is running. It does not resume a paused goal.
-- `conversational-resume` controls the model's `goal_resume` after an Escape
-  pause. Turning it off removes the tool from the active tool list, refuses
-  stale/direct calls, and removes the conversational resume invitation from
-  the prompt. The agent can still answer ordinary conversation,
-  but a message such as "go" cannot resume the goal. Turning it on offers the
-  tool again for an Escape-paused goal; it does not resume it by itself and
-  never makes an explicit `/goal pause` agent-resumable.
+- `conversational-resume` controls whether the agent can resume a goal after
+  Escape or a workflow handback. Turning it off keeps the tool list unchanged.
+  `goal_resume` refuses calls and the pause notice stops inviting the agent to
+  resume. You can still ask questions, but saying "go" cannot resume the goal.
+  Turning it on does not resume work or let the agent undo `/goal pause`.
 - `pause-on-escape` controls whether an observed editor Escape pauses the active
   goal. Off preserves native streaming interruption without pausing the goal,
   including that Escape's abort signal and aborted final assistant message.
@@ -334,7 +332,7 @@ operation and scope, with no extra confirmation dialog. It does not grant model
 permissions, erase blockers, establish success, switch execution to the
 foreground, copy credentials, or change authentication. Changed worker settings
 require a fresh worker using the same logical operation identity. `goal_resume`
-remains interrupt-only and cannot release a permission hold. Automatic wakes
+cannot release a permission hold. Automatic wakes
 remain disabled for that goal during the released retry. An unchanged denial
 re-holds immediately; settling the released turn without a new report also
 returns to the hold rather than inferring recovery from unrelated success or
