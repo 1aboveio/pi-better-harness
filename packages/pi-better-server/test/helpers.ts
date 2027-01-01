@@ -24,16 +24,17 @@ export interface Env {
 }
 
 /** A private agent dir with the scripted-provider extension, plus gate/log dirs. Short path: unix sockets cap at ~104 bytes. */
-export function makeEnv(): Env {
+export function makeEnv(workspace?: string): Env {
   // A short base path, not the isolated TMPDIR: a unix socket path is capped near 104 bytes.
   const root = realpathSync(mkdtempSync(join(process.env.PI_SERVER_TEST_BASE ?? (existsSync("/tmp") ? "/tmp" : tmpdir()), "pbs-")));
   roots.push(root);
   const agentDir = join(root, "agent");
   const serverDir = join(root, "srv");
   const gateDir = join(root, "gate");
-  const cwd = join(root, "work");
+  const cwd = workspace ?? join(root, "work");
   mkdirSync(gateDir);
-  mkdirSync(cwd);
+  mkdirSync(cwd, { mode: 0o700 });
+  if (workspace) roots.push(cwd);
   cpSync(join(here, "fixtures", "agent"), agentDir, { recursive: true });
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "fake", defaultModel: "fake-1" }));
   // Never let a developer's real provider keys leak into a test session.

@@ -7,8 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DaemonClient, HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY } from "../src/index.ts";
-import { encodeLine, type HostedInputReceiptRequest } from "../src/protocol.ts";
+import { encodeLine, type CancellationReceipt, type HostedInputReceiptRequest } from "../src/protocol.ts";
 import { Client, gate, llmCalls, makeEnv, spawnDaemon, waitFor, type Env } from "./helpers.ts";
+import { hostedContract } from "./support/hosted-contract.ts";
 
 async function start(t: TestContext, env: Env) {
   const daemon = await spawnDaemon(env);
@@ -52,8 +53,7 @@ function persisted(env: Env, sessionId: string, operationId: string) {
   } finally { db.close(); }
 }
 
-test("a dropped combined reply can be recovered after B starts and again after a daemon crash", { timeout: 45_000 }, async t => {
-  const env = makeEnv();
+hostedContract("lost-cancellation", "a dropped combined reply can be recovered after B starts and again after a daemon crash", { timeout: 45_000 }, async (t, env, record) => {
   env.vars.PI_FAKE_INPUT_LEDGER = "1";
   const server = await start(t, env);
   const owner = await server.connect();
@@ -123,6 +123,8 @@ test("a dropped combined reply can be recovered after B starts and again after a
   assert.deepEqual(state.steering, ["B steering"]);
   assert.deepEqual(state.followUp, ["B follow-up"]);
   assert.equal(gate(env, "B").finished(), false);
+  record("B active", { cancellations: [receipt, rejected], receipts: [...withdrawn, queuedB],
+    outcomes: { steering: state.steering, followUp: state.followUp, isolated: isolated.error } });
   gate(env, "B").release();
   await waitFor("B's follow-up reached the provider", () => llmCalls(env).some(call => call.messages.at(-1)?.text === "B follow-up"));
   await waitFor("B finished", async () => !(await call(owner, { type: "get_state", sessionId })).data.isStreaming);
@@ -156,11 +158,13 @@ test("a dropped combined reply can be recovered after B starts and again after a
   assert.doesNotMatch(JSON.stringify(data.messages), /withdrawn-steer|withdrawn-follow/);
   assert.doesNotMatch(JSON.stringify(llmCalls(env)), /withdrawn-steer|withdrawn-follow/);
   assert.equal(readFileSync(env.logFile + ".tools", "utf8"), "A\nB\n");
+  assert.equal(data.messages.at(-1)?.content?.[0]?.text, "echo:B follow-up");
+  record("after restart", { entries: (await call(after, { type: "get_entries", sessionId })).data.entries,
+    receipts: [...withdrawn, deliveredB], cancellations: [receipt, rejected] });
   t.diagnostic("A's withdrawn messages kept unknown history and model evidence; B's follow-up matched its history and provider request; restart retained both kinds of receipt; tool calls A=1 B=1 withdrawn=0");
 });
 
-test("a crash after dequeue and abort initiation leaves an indeterminate receipt and cannot touch the next run", { timeout: 45_000 }, async t => {
-  const env = makeEnv();
+hostedContract("crash-during-cancellation", "a crash after dequeue and abort initiation leaves an indeterminate receipt and cannot touch the next run", { timeout: 45_000 }, async (t, env, record) => {
   env.vars.PI_FAKE_HOLD_GATE_ON_ABORT = "crashed";
   const server = await start(t, env);
   const client = await server.connect();
@@ -174,14 +178,19 @@ test("a crash after dequeue and abort initiation leaves an indeterminate receipt
   assert.equal((await call(client, { type: "get_state", sessionId })).data.pendingMessageCount, 0);
   assert.equal(gate(env, "crashed").finished(), false);
   assert.equal(persisted(env, sessionId, original.operationId), null);
+  record("aborting before receipt", { outcomes: { pendingMessageCount: 0, toolStillHeld: true } });
   await server.crash();
 
   const after = await (await start(t, env)).connect();
   const next = await turn(after, env, sessionId, "after-crash");
   await call(after, { type: "steer", sessionId, message: "next turn only" });
+  const expected = { sessionId, operationId: original.operationId, action: "abort_and_dequeue", expectedRunId,
+    status: "pending_verification" } satisfies CancellationReceipt;
+  const cancellations: CancellationReceipt[] = [];
   for (const request of [original, { ...original, retryOnly: true }]) {
     const { data } = await call(after, request);
-    assert.deepEqual(data, { sessionId, operationId: original.operationId, action: original.action, expectedRunId, status: "pending_verification" });
+    assert.deepEqual(data, expected);
+    cancellations.push(data);
   }
   await call(after, withdrawn);
   const { state } = (await call(after, { type: "client_snapshot", sessionId })).data;
@@ -191,6 +200,12 @@ test("a crash after dequeue and abort initiation leaves an indeterminate receipt
   gate(env, "after-crash").release();
   await waitFor("next turn steering reached the provider", () => llmCalls(env).some(call => call.messages.at(-1)?.text === "next turn only"));
   assert.doesNotMatch(JSON.stringify(llmCalls(env)), /crash-withdrawn/);
+  const { entries } = await waitFor("next turn's final answer is persisted", async () => {
+    const { data } = await call(after, { type: "get_entries", sessionId });
+    return data.entries.at(-1)?.message?.content?.[0]?.text === "echo:next turn only" ? data : undefined;
+  });
+  assert.equal(readFileSync(env.logFile + ".tools", "utf8"), "crashed\nafter-crash\n");
+  record("after restart", { entries, cancellations, outcomes: { steering: state.steering } });
   t.diagnostic("SIGKILL after zero queued inputs and an observed abort signal, with the tool held and final SQLite receipt absent; restart reports pending verification");
 });
 

@@ -12,6 +12,7 @@ import { HostedInputStore } from "../src/hosted-input-store.ts";
 import { ownershipPathFor } from "../src/paths.ts";
 import { type HostedInputReceipt, type HostedInputRequest } from "../src/protocol.ts";
 import { Client, gate, llmCalls, makeEnv, waitFor, type Env } from "./helpers.ts";
+import { hostedContract } from "./support/hosted-contract.ts";
 
 async function boot(t: TestContext, env: Env, fault = "none") {
   const child = fork(fileURLToPath(new URL("./support/hosted-queue-recovery-daemon.ts", import.meta.url)), [fault], {
@@ -99,8 +100,8 @@ async function observedReceipt(client: DaemonClient, { sessionId, messageId }: H
 }
 
 for (const fault of ["accepted", "clean-stop"] as const) {
-  test(`${fault}: accepted idle steer runs once after reopen and its completed receipt survives another kill`, { timeout: 30_000 }, async t => {
-    const env = makeEnv();
+  hostedContract(fault === "accepted" ? "crash-before-handoff" : "shutdown-before-handoff",
+    `${fault}: accepted idle steer runs once after reopen and its completed receipt survives another kill`, { timeout: 30_000 }, async (t, env, record) => {
     const first = await boot(t, env, fault);
     const sessionId = await create(first.client, env);
     const handed = { type: "follow_up", sessionId, messageId: "already-handed", message: "tool already-handed" } as const;
@@ -123,6 +124,7 @@ for (const fault of ["accepted", "clean-stop"] as const) {
     assert.deepEqual({ ...readState(env, sessionId, input.messageId) }, pending);
     assert.deepEqual(llmCalls(env), []);
     assert.deepEqual(toolCalls(env), []);
+    record("before handoff", { outcomes: { lostReply: true, providerRequests: llmCalls(env).length, toolEffects: toolCalls(env) } });
 
     const second = await boot(t, env);
     await waitFor("recovered tool crossing the real tool boundary", gate(env, "recovered").started);
@@ -133,14 +135,19 @@ for (const fault of ["accepted", "clean-stop"] as const) {
     const user = (await history(second.client, sessionId)).find((entry: any) => entry.message.role === "user");
     assert.equal(receipt.history.status === "confirmed" && receipt.history.entryId, user.id);
     assert.equal(user.message.content[0].text, input.message);
-    await waitFor("tool result in history", async () => (await history(second.client, sessionId)).some((entry: any) => entry.message.role === "toolResult"));
+    await waitFor("tool result and final answer in history", async () => (await history(second.client, sessionId)).some((entry: any) =>
+      entry.message.role === "assistant" && entry.message.content[0]?.text === "tool-done:gate:recovered"));
+    assert.ok((await history(second.client, sessionId)).some((entry: any) =>
+      entry.message.role === "toolResult" && entry.message.content[0]?.text === "gate:recovered"));
     const settled = await second.client.call({ ...input, retryOnly: true });
+    const receipts = [receipt];
     if (fault === "clean-stop") {
       const prior = await second.client.getHostedInputReceipt(sessionId, handed.messageId);
       assert.equal(prior.handedToPi.status, "confirmed");
       assert.equal(prior.history.status, "unknown");
       assert.equal(prior.modelRequest.status, "unknown");
       assert.equal((await second.client.call({ ...handed, retryOnly: true })).data.disposition, "queued");
+      receipts.push(prior);
     }
     await second.stop("SIGKILL");
     const third = await boot(t, env);
@@ -149,12 +156,13 @@ for (const fault of ["accepted", "clean-stop"] as const) {
     assert.deepEqual(toolCalls(env), ["recovered"]);
     assert.equal(llmCalls(env).filter(call => call.messages.at(-1)?.text === input.message).length, 1);
     assert.equal((await history(third.client, sessionId)).filter((entry: any) => entry.message.role === "user").length, 1);
+    record("after repeat restart", { entries: (await third.client.call({ type: "get_entries", sessionId })).data.entries,
+      receipts, outcomes: { retry: settled.data } });
     t.diagnostic(`${fault}: durable pending with zero model/tool calls, then one correlated user entry, initial provider request and tool call across two reopens`);
   });
 }
 
-test("a kill after real tool consumption with receipt writes unavailable preserves uncertainty and never replays", { timeout: 30_000 }, async t => {
-  const env = makeEnv();
+hostedContract("crash-after-handoff", "a kill after real tool consumption with receipt writes unavailable preserves uncertainty and never replays", { timeout: 30_000 }, async (t, env, record) => {
   const first = await boot(t, env, "no-receipt");
   const sessionId = await create(first.client, env);
   const input = { type: "prompt", sessionId, messageId: "checkpoint", message: "tool ambiguous" } as const;
@@ -169,6 +177,7 @@ test("a kill after real tool consumption with receipt writes unavailable preserv
   assert.equal(receipt.modelRequest.status, "unknown");
   assert.deepEqual(toolCalls(env), ["ambiguous"]);
   assert.equal(llmCalls(env).length, 1);
+  record("before crash", { receipts: [receipt], outcomes: { reply: reply.error, toolEffects: toolCalls(env) } });
   await first.stop("SIGKILL");
   for (let restart = 0; restart < 2; restart++) {
     const reopened = await boot(t, env);
@@ -179,13 +188,14 @@ test("a kill after real tool consumption with receipt writes unavailable preserv
     assert.equal((await history(reopened.client, sessionId)).filter((entry: any) => entry.message.role === "user").length, 1);
     assert.deepEqual(toolCalls(env), ["ambiguous"]);
     assert.equal(llmCalls(env).length, 1);
+    record(`restart ${restart + 1}`, { entries: (await reopened.client.call({ type: "get_entries", sessionId })).data.entries,
+      receipts: [await reopened.client.getHostedInputReceipt(sessionId, input.messageId)], outcomes: { retry: retry.error } });
     await reopened.stop();
   }
   t.diagnostic("receipt writes suppressed after actual consumption: original query remained pending_verification across two restarts, 1 user entry, 1 model call and 1 tool call");
 });
 
-test("matching late SDK evidence resolves the original uncertain receipt", { timeout: 30_000 }, async t => {
-  const env = makeEnv();
+hostedContract("late-evidence", "matching late evidence resolves the original uncertain receipt", { timeout: 30_000 }, async (t, env, record) => {
   env.vars.PI_FAKE_HELD_INPUT = "delayed evidence";
   const { client } = await boot(t, env, "late-evidence");
   const sessionId = await create(client, env);
@@ -193,7 +203,9 @@ test("matching late SDK evidence resolves the original uncertain receipt", { tim
   const submitted = client.request(input);
   const held = gate(env, "before-pi-admits");
   await waitFor("held Pi preflight", held.started);
-  assert.equal((await client.getHostedInputReceipt(sessionId, input.messageId)).recovery?.status, "pending_verification");
+  const pending = await client.getHostedInputReceipt(sessionId, input.messageId);
+  assert.equal(pending.recovery?.status, "pending_verification");
+  record("held input", { receipts: [pending] });
   held.release();
   assert.equal((await submitted).success, false);
   const receipt = await observedReceipt(client, input);
@@ -202,6 +214,9 @@ test("matching late SDK evidence resolves the original uncertain receipt", { tim
   assert.equal(receipt.handedToPi.status, "unknown");
   assert.equal(receipt.recovery, undefined);
   assert.equal(llmCalls(env).length, 1);
+  await waitFor("late-evidence answer", async () => (await history(client, sessionId)).some((entry: any) =>
+    entry.message.role === "assistant" && entry.message.content[0]?.text === `echo:${input.message}`));
+  record("after provider request", { entries: (await client.call({ type: "get_entries", sessionId })).data.entries, receipts: [receipt] });
 });
 
 test("recovery honors acceptance order and rejects withdrawn, stale active-run, changed-writer, and legacy rows", { timeout: 40_000 }, async t => {

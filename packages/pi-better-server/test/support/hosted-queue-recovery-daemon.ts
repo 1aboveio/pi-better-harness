@@ -1,7 +1,7 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HostedInputStore } from "../../src/hosted-input-store.ts";
-import { startDaemon } from "../../src/server.ts";
+import { startHostedContractServer } from "./hosted-contract-server.ts";
 
 const fault = process.argv[2];
 const claim = HostedInputStore.prototype.claim;
@@ -51,7 +51,8 @@ HostedInputStore.prototype.complete = function (sessionId, messageId, response) 
   return complete.call(this, sessionId, messageId, response);
 };
 
-const daemon = await startDaemon({ serverDir: process.env.PI_SERVER_DIR, log: message => process.stderr.write(`${message}\n`) });
+const daemon = await startHostedContractServer({ serverDir: process.env.PI_SERVER_DIR, log: message => process.stderr.write(`${message}\n`) },
+  process.env.PI_HOSTED_CONTRACT_CASE);
 process.send?.(daemon.socketPath);
 process.on("message", message => { if (message === "stop") void daemon.stop(); });
 await daemon.closed;

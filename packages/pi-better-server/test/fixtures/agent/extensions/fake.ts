@@ -24,11 +24,12 @@ function textOf(message: { content?: unknown }): string {
 
 /** Block until the test releases the named gate (a gate tool call does the same inside a turn). */
 async function holdGate(name: string): Promise<void> {
-  writeFileSync(join(gateDir(), `${name}.started`), String(Date.now()));
-  const release = join(gateDir(), `${name}.release`);
+  const dir = gateDir();
+  writeFileSync(join(dir, `${name}.started`), String(Date.now()));
+  const release = join(dir, `${name}.release`);
   const deadline = Date.now() + 20_000;
   while (!existsSync(release) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
-  writeFileSync(join(gateDir(), `${name}.finished`), String(Date.now()));
+  writeFileSync(join(dir, `${name}.finished`), String(Date.now()));
 }
 
 export default function (pi: ExtensionAPI) {
