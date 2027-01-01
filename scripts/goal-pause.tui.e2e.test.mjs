@@ -70,6 +70,11 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
   waitForScreen((screen) => !screen.includes("Goal execution settings"));
   assert.equal(modelCalls().length, 0, "settings changes must not start a model turn");
 
+  // Pi 1.0 initializes the system prompt on the first regular input. A custom
+  // continuation sent before that point has no prompt to compare against.
+  sendLiteral("start cache test");
+  sendKey("Enter");
+  waitForFile(join(fixtures, "warm-settled"));
   sendLiteral("/goal ship the pause widget");
   sendKey("Enter");
   waitForScreen((screen) => screen.includes("goal active") && screen.includes("working through step"), 15_000);
@@ -77,8 +82,16 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
   const paused = waitForScreen((screen) => screen.includes("goal paused"));
   assert.doesNotMatch(paused, /goal paused ·|goal held:|waiting: no progress/,
     "the paused widget remains visible without Goal footer text");
-  assert.equal(modelCalls().length, 1, "only the first continuation reached the model");
-  assert.equal(modelCalls()[0].tools.includes("goal_resume"), false, "a running goal hides goal_resume");
+  const initial = modelCalls();
+  assert.equal(initial.length, 2, "only one continuation followed the initial chat");
+  const [warm, running] = initial;
+  assert.ok(warm.system.length > 0);
+  assert.equal(running.system, warm.system);
+  assert.deepEqual(running.tools, warm.tools);
+  assert.ok(running.tools.includes("goal_resume"), "goal_resume stays statically registered while running");
+  const active = /(?:Goal: |active objective: )ship the pause widget/;
+  const pausedGuidance = /^Pi Better Goal is paused/;
+  assert.match(running.guidance, active);
 
   // Pi queues a prompt submitted while the aborted turn is still streaming and
   // drains it as a continuation of that run, which never re-runs
@@ -89,18 +102,27 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
   sendKey("Enter");
   waitForScreen((screen) => screen.includes("Because the widget needs it."));
   assertScreenStays((screen) => screen.includes("goal paused"), 2_000);
-  const afterQuestion = modelCalls();
+  const afterQuestion = modelCalls().slice(1);
   assert.equal(afterQuestion.length, 2, "the question is answered and the goal loop does not restart");
   assert.equal(afterQuestion[1].kind, "question");
-  assert.ok(afterQuestion[1].tools.includes("goal_resume"), "a paused goal offers goal_resume");
-  assert.match(afterQuestion[1].system, /Call goal_resume only when/);
+  assert.match(afterQuestion[1].guidance, pausedGuidance);
+  assert.match(afterQuestion[1].guidance, /Call goal_resume only when/);
 
   sendLiteral("go");
   sendKey("Enter");
   waitForScreen((screen) => screen.includes("goal complete") && screen.includes("Goal finished."), 15_000);
   waitForFile(join(fixtures, "complete-settled"));
-  const kinds = modelCalls().map((call) => call.kind);
-  assert.deepEqual(kinds, ["slow-continuation", "question", "go", "after-resume", "continuation", "after-complete"]);
+  const calls = modelCalls().slice(1);
+  assert.deepEqual(calls.map((call) => call.kind),
+    ["slow-continuation", "question", "go", "after-resume", "continuation", "after-complete"]);
+  const [, question, go, resumed, continuation] = calls;
+  assert.match(go.guidance, pausedGuidance);
+  // Pi 1.0 sends the continuation directly. Newer hosts also run before_agent_start.
+  assert.match(continuation.guidance, active);
+  for (const call of [question, go, resumed, continuation]) {
+    assert.deepEqual(call.tools, running.tools, `${call.kind}: active tools changed`);
+    assert.equal(call.system, running.system, `${call.kind}: system prompt changed`);
+  }
 
   sendLiteral("/goal idle pause fixture");
   sendKey("Enter");
@@ -243,14 +265,30 @@ function textOf(message) {
 }
 
 function respond(context) {
-  // Pi records tool-list changes as system messages, including after goal_resume.
-  // Read the latest conversational message and resolve tools from the full transcript.
-  const last = context.messages.findLast((message) => message.role !== "system");
-  const tools = (context.tools ?? ai.getCurrentTools?.(context.messages) ?? []).map((tool) => tool.name);
-  const system = context.systemPrompt ?? ai.getCurrentSystemPrompt?.(context.messages) ?? "";
+  // Pi 1.0 projects custom guidance as user messages alongside the conversation.
+  let last;
+  let guidance = "";
+  for (const message of context.messages) {
+    if (message.role === "system") continue;
+    if (message.role === "user") {
+      const text = textOf(message);
+      if (text.startsWith("Pi Better Goal")) {
+        guidance = text;
+        continue;
+      }
+      if (text.startsWith("Active workflow: ")) continue;
+      if (text.startsWith("Continue working toward the active thread goal")) guidance = text;
+    }
+    last = message;
+  }
+  const tools = (context.tools ?? ai.getCurrentTools(context.messages)).map((tool) => tool.name);
+  const system = context.systemPrompt ?? ai.getCurrentSystemPrompt(context.messages);
   let kind;
   let reply;
-  if (last?.role === "toolResult" && last.toolName === "goal_resume") {
+  if (textOf(last).trim() === "start cache test") {
+    kind = "warm";
+    reply = fauxAssistantMessage("Ready.");
+  } else if (last?.role === "toolResult" && last.toolName === "goal_resume") {
     if (last.isError || !textOf(last).includes("Goal resumed.")) throw new Error("goal_resume did not resume the goal: " + textOf(last));
     kind = "after-resume";
     reply = fauxAssistantMessage("Resuming the goal.");
@@ -282,7 +320,7 @@ function respond(context) {
     kind = "question";
     reply = fauxAssistantMessage("Because the widget needs it.");
   }
-  appendFileSync(LOG, JSON.stringify({ kind, tools, system }) + "\\n");
+  appendFileSync(LOG, JSON.stringify({ kind, tools, system, guidance }) + "\\n");
   lastKind = kind;
   return reply;
 }
@@ -305,6 +343,7 @@ export default function (pi) {
     }
   });
   pi.on("agent_settled", () => {
+    if (lastKind === "warm") writeFileSync(${JSON.stringify(join(fixtures, "warm-settled"))}, "settled");
     if (lastKind === "after-complete") writeFileSync(${JSON.stringify(join(fixtures, "complete-settled"))}, "settled");
     if (lastKind === "idle-continuation") writeFileSync(${JSON.stringify(join(fixtures, "idle-settled"))}, "settled");
     if (lastKind === "off-slow-continuation") writeFileSync(${JSON.stringify(join(fixtures, "off-stream-settled"))}, "settled");

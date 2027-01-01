@@ -75,7 +75,17 @@ export default function (pi: ExtensionAPI) {
       if (logFile()) {
         appendFileSync(logFile(), `${JSON.stringify({ at: Date.now(), messages: messages.map((m) => ({ role: m.role, text: textOf(m) })) })}\n`);
       }
-      const last = messages[messages.length - 1];
+      // Pi appends hidden Goal updates as user messages. Look for the fixture
+      // command only in this input batch, never across a tool result or reply.
+      let last = messages.at(-1);
+      if (process.env.PI_FAKE_BACKGROUND_TOOLS === "1") {
+        for (let i = messages.length - 1; i >= 0 && messages[i]?.role === "user"; i--) {
+          if (textOf(messages[i]!).startsWith("background fixture ")) {
+            last = messages[i];
+            break;
+          }
+        }
+      }
       const text = last ? textOf(last) : "";
       let content: Array<{ type: "text"; text: string } | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }>;
       let stopReason: "stop" | "toolUse" = "stop";
