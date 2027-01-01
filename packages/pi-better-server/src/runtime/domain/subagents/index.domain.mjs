@@ -40,7 +40,7 @@ import { completeOwnedExit } from "./owned-exit.domain.mjs";
 import { selectSessionByName } from "./session-selection.domain.mjs";
 import { isWithinWorkspace } from "./workspace-scope.domain.mjs";
 import { BUILTIN_TOOLS } from "./extensions.domain.mjs";
-import { ORDINARY_TOOL_PROVIDERS, activeChildProviders, ordinaryChildConfig, addEditablePatch, loadConfig, writeDelegationMode, writeSubagentSettings, isConcurrencyCap, normalizeConcurrencyCap, normalizeTools, resolveExtensionPath, configPath, selfDir, SAFE_DEFAULT_TOOLS, SAFE_CLEAN_TOOLS } from "./config.domain.mjs";
+import { ORDINARY_TOOL_PROVIDERS, activeChildProviders, ordinaryChildConfig, addEditablePatch, loadConfig, writeDelegationMode, writeSubagentSettings, isConcurrencyCap, normalizeConcurrencyCap, normalizeLaunchMode, normalizeTools, resolveExtensionPath, configPath, selfDir, SAFE_DEFAULT_TOOLS, SAFE_CLEAN_TOOLS } from "./config.domain.mjs";
 import { settingsHeight } from "./shared-harness-menu.domain.mjs";
 import { createSubagentSettingsPage } from "./settings-page.domain.mjs";
 import { deliverSubagentPrompt, effectiveSubagentSettings, subagentPromptSettings, subagentSettingsTool } from "./effective-settings.domain.mjs";
@@ -57,7 +57,7 @@ import { TASK_BUILTINS } from "./shared-task-sandbox.domain.mjs";
 import { describeTaskTools, planTaskTools, selectEffectiveTaskTools } from "./subagent-tools.domain.mjs";
 import { announceExecutionAdapter, describeSubagentProcessPolicy, effectiveWorkerProcessAccess, observeSandboxPermissions, resolveCommandSettings, resolveSubagentPermissions, } from "./permission-policy.domain.mjs";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, isRunStorageBusy, listMetas, listActiveMetasForParent, shutdownChildIds, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
+import { baseDir, taskWorkspaceDir, sessionsDir, runDir, recordTaskRuntimeProvenance, recordLaunchAttempt, clearLaunchAttempt, logPathFor, promptPathFor, nextRunId, writeMeta, readMeta, isRunStorageBusy, listMetas, listActiveMetasForParent, shutdownChildIds, listMetasForOrigin, listMetasForParent, onMetaChanged, effectiveStatus, isFinalResultStatus, ownedByThisParent as ownedByFrontend, navigatorVisibleRuns, dismissRun, } from "./registry.domain.mjs";
 import { captureProcessIdentity, extractChildEventFactsFromLog, loadHealthThresholdsFromConfig, isAbandonedByParent, needsMonitoring, observeRunHealth, realProcessProbe, reconcileRun, resetChildEventLogCursor, } from "./health.domain.mjs";
 import { assignBatchJobNames, batchLaunchOutputSchema, batchLaunchResult, mergeJobOptions, nextBatchId, normalizeSessionSelector, planBatchLaunches, validateBatchPlan, } from "./batch.mjs";
 import { formatCapacityRejectMessage, getSharedCapacityGate, } from "./capacity.mjs";
@@ -72,6 +72,8 @@ import { collectRunFailures, failurePath, markFailureAttentionDelivered, pending
 import { failureAttentionHandled, observeFailures } from "./shared-failure-observations.domain.mjs";
 import { subagentListTool, subagentOutputTool, subagentResultTool, subagentStopTool, } from "./tools.domain.mjs";
 import { stopRun } from "./stop.domain.mjs";
+import { assembleOrphanedResult, assembleSubagentResult } from "./output-payload.domain.mjs";
+import { waitForSubagentResult } from "./serial-wait.domain.mjs";
 import { WIDGET_CLEAR, fmtElapsed, fmtSpend, fmtTokens, shortModel, isSpendCacheFresh, resolveHealthLogExtraction, withinRefreshFloor, } from "./widget.domain.mjs";
 import { executeNavigatorClose, pendingNavigatorPark, buildNavigatorDetail, } from "./navigator.domain.mjs";
 import { enforceRegistrySizeCapOnce, runDailyCleanupOnce } from "./cleanup.domain.mjs";
@@ -2237,6 +2239,16 @@ function installSubagents(pi, managed, generationFd) {
         return { value: skillsOverride.mode === "none" ? [] : [...skillsOverride.paths] };
     };
     const activeConcurrencyCap = () => capOverride ?? normalizeConcurrencyCap(loadConfig().maxConcurrent);
+    const activeLaunchMode = () => normalizeLaunchMode(loadConfig().launchMode);
+    const waitSerialRun = (id, signal) => waitForSubagentResult(id, {
+        readMeta,
+        effectiveStatus,
+        isFinalResultStatus,
+        assembleResult: (runId, meta, observed) => assembleSubagentResult(runId, meta, { maxBytes: 8192 }, "", `serial:${runId}`, observed),
+        assembleOrphaned: (runId, meta) => assembleOrphanedResult(runId, meta, "", { maxBytes: 8192 }, `serial:${runId}`),
+        stopRun: (runId) => { stopRun(runId); },
+        signal,
+    });
     const timingSettingsFor = (cfg = loadConfig()) => ({ ...cfg, ...timingOverride });
     const launchTimingParams = (params = {}) => ({
         ...params,
@@ -3602,6 +3614,7 @@ function installSubagents(pi, managed, generationFd) {
         promptGuidelines: [
             "When delegation is permitted by the active mode, use subagent_spawn for assigned work that can run independently. It returns at once with a run id; report the id and continue.",
             "After subagent_spawn, do NOT call subagent_output or subagent_result in a loop to wait for the result, and do NOT sleep. The run completes on its own and reports back on the next turn.",
+            "When piBetterHarness.subagents.launchMode is 'serial', subagent_spawn waits for the child run to finish and returns its final result inline (no follow-up callback).",
             "Call subagent_result after a completion or attention callback, or when the user explicitly asks for the result. Use subagent_output only when the user explicitly asks how a run is progressing; never use either tool to poll.",
             ...SUBAGENT_ORCHESTRATION_GUIDELINES,
             "The tools param is both the tool allowlist AND what determines which extensions load in the child (e.g. tools='read,bash,web_fetch' loads only the web-tools package). Ask for the tools the task needs and nothing more; clean:true gives a built-ins-only child. When the task already names its SKILL.md by path, pass skills with those absolute paths (or [] for none) so the child does not advertise the whole skills catalog. Without an agent or role, pick a model with the model param (e.g. 'xai/grok-4.5@high'); providerless model patterns are resolved by Pi, while provider/model is deterministic and loads mapped provider extensions.",
@@ -3641,7 +3654,7 @@ function installSubagents(pi, managed, generationFd) {
             allow_nested: Type.Optional(Type.Boolean({ description: "Allow the child to spawn its own subagents (default: false). Loads this extension in the child and allowlists its tools." })),
             ...timingSchemaFields(),
         }),
-        async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        async execute(_toolCallId, params, signal, _onUpdate, ctx) {
             const p = { ...params };
             p.session_id = requestedSessionId(p, ctx.cwd);
             if (p.prompt.trim() === "")
@@ -3653,6 +3666,7 @@ function installSubagents(pi, managed, generationFd) {
             const blankSelector = blankCatalogSelector(p);
             if (blankSelector)
                 throw new Error(blankSelector);
+            const serial = activeLaunchMode() === "serial";
             const maxConcurrent = activeConcurrencyCap();
             const gate = capacityGate();
             if (!gate.tryReserve(1, maxConcurrent)) {
@@ -3667,7 +3681,7 @@ function installSubagents(pi, managed, generationFd) {
                         prompt: p.prompt,
                         model: p.model,
                         thinking: p.thinking,
-                        callback: p.callback,
+                        callback: serial ? false : p.callback,
                         isolation: p.isolation,
                         recover_in_clone: p.recover_in_clone,
                         deadline_minutes: p.deadline_minutes,
@@ -3679,6 +3693,27 @@ function installSubagents(pi, managed, generationFd) {
                     const { id, spawned, runtime, warn, sandboxDir, modelNote } = await spawnSubagentRun(ctx, continuation, undefined, plan);
                     gate.commit(1);
                     reserved = 0;
+                    if (serial) {
+                        const waited = await waitSerialRun(id, signal);
+                        return {
+                            content: [{ type: "text", text: `Subagent completed (serial): ${plan.recipe.name ? `${plan.recipe.name} ` : ""}id=${id} from ${plan.prior.id}.\n` +
+                                        `Conversation: session ${plan.conversation.sessionId} — pass session_id=${plan.conversation.sessionId} for the next follow-up.\n` +
+                                        (modelNote ? `${modelNote[0].toUpperCase()}${modelNote.slice(1)}.\n` : "") +
+                                        (sandboxDir ? `Sandboxed: project root ${sandboxDir}; current launch permissions apply.\n` : "") +
+                                        `${waited.text}\nLog: ${logPathFor(id)}`,
+                                }],
+                            details: {
+                                status: waited.status,
+                                completed: true,
+                                launched: true,
+                                launchMode: "serial",
+                                priorId: plan.prior.id,
+                                runId: id,
+                                sessionId: plan.conversation.sessionId,
+                                rootRunId: plan.rootRunId,
+                            },
+                        };
+                    }
                     return {
                         content: [{ type: "text", text: `Subagent continued: ${plan.recipe.name ? `${plan.recipe.name} ` : ""}id=${id} (pid ${spawned.pid}) from ${plan.prior.id}${plan.prior.status === "killed" ? " (interrupted attempt)" : ""}.\n` +
                                     `Conversation: session ${plan.conversation.sessionId} — pass session_id=${plan.conversation.sessionId} for the next follow-up.\n` +
@@ -3707,6 +3742,37 @@ function installSubagents(pi, managed, generationFd) {
                     return catalogResult(catalog);
                 }
                 if (catalog.jobs.length > 1) {
+                    if (serial) {
+                        const completed = [];
+                        for (let i = 0; i < catalog.jobs.length; i++) {
+                            if (i > 0) {
+                                if (signal?.aborted)
+                                    break;
+                                if (!gate.tryReserve(1, activeConcurrencyCap())) {
+                                    throw new Error(`Max concurrent subagents (${activeConcurrencyCap()}) reached before split job ${i + 1}.`);
+                                }
+                                reserved = 1;
+                            }
+                            const job = { ...catalog.jobs[i], callback: false };
+                            const { id, modelNote } = await spawnSubagentRun(ctx, job);
+                            gate.commit(1);
+                            reserved = 0;
+                            const result = await waitSerialRun(id, signal);
+                            completed.push({ name: job.name, id, modelNote, result });
+                            if (result.status === "cancelled")
+                                break;
+                        }
+                        return {
+                            content: [{ type: "text", text: completed.map((item) => `Subagent completed (serial): ${item.name ? `${item.name} ` : ""}id=${item.id} (session ${item.id}).${item.modelNote ? ` ${item.modelNote}.` : ""}\n${item.result.text}\nLog: ${logPathFor(item.id)}`).join("\n\n") }],
+                            details: {
+                                status: "completed",
+                                completed: true,
+                                launched: true,
+                                launchMode: "serial",
+                                runIds: completed.map((item) => item.id),
+                            },
+                        };
+                    }
                     const extra = catalog.jobs.length - 1;
                     if (extra > 0 && !gate.tryReserve(extra, activeConcurrencyCap())) {
                         gate.release(1);
@@ -3727,9 +3793,30 @@ function installSubagents(pi, managed, generationFd) {
                     };
                 }
                 Object.assign(p, catalog.jobs[0]);
+                if (serial)
+                    p.callback = false;
                 const { id, meta, spawned, runtime, warn, sandboxDir, modelNote } = await spawnSubagentRun(ctx, p);
                 gate.commit(1);
                 reserved = 0;
+                if (serial) {
+                    const waited = await waitSerialRun(id, signal);
+                    return {
+                        content: [{ type: "text", text: `Subagent completed (serial): ${p.name ? `${p.name} ` : ""}id=${id}.\n` +
+                                    `Session: ${meta.sessionId} — pass it as session_id to continue this conversation.\n` +
+                                    (modelNote ? `${modelNote[0].toUpperCase()}${modelNote.slice(1)}.\n` : "") +
+                                    (sandboxDir ? `Sandboxed: project root ${sandboxDir}; launch permissions apply.\n` : "") +
+                                    `${waited.text}\nLog: ${logPathFor(id)}`,
+                            }],
+                        details: {
+                            status: waited.status,
+                            completed: true,
+                            launched: true,
+                            launchMode: "serial",
+                            runId: id,
+                            sessionId: meta.sessionId,
+                        },
+                    };
+                }
                 return {
                     content: [{ type: "text", text: `Subagent launched: ${p.name ? `${p.name} ` : ""}id=${id} (pid ${spawned.pid}).\n` +
                                 `Session: ${meta.sessionId} — pass it as session_id to continue this conversation.\n` +
@@ -3828,9 +3915,10 @@ function installSubagents(pi, managed, generationFd) {
             }),
             onCapacity: Type.Optional(Type.String({ description: 'Capacity behavior: "reject" (default) or "launch-available".' })),
         }),
-        async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        async execute(_toolCallId, params, signal, _onUpdate, ctx) {
             const p = params;
             const cfg = loadConfig();
+            const serial = activeLaunchMode() === "serial";
             const launchAvailable = p.onCapacity === "launch-available";
             const gate = capacityGate();
             if (p.shared?.session_name !== undefined)
@@ -3866,7 +3954,7 @@ function installSubagents(pi, managed, generationFd) {
                 p.jobs = clarified.jobs;
                 validateBatchPlan({ shared: undefined, jobs: p.jobs, onCapacity: p.onCapacity, config: cfg });
             }
-            if (!launchAvailable) {
+            if (!launchAvailable && !serial) {
                 const maxConcurrent = activeConcurrencyCap();
                 planBatchLaunches({
                     jobs: p.jobs,
@@ -3887,9 +3975,10 @@ function installSubagents(pi, managed, generationFd) {
             const names = assignBatchJobNames(p.jobs);
             const batchId = nextBatchId();
             const launched = [];
+            const serialResults = [];
             const failed = [];
             const skipped = [];
-            let reservedRemaining = launchAvailable ? 0 : p.jobs.length;
+            let reservedRemaining = (launchAvailable || serial) ? 0 : p.jobs.length;
             for (let i = 0; i < p.jobs.length; i++) {
                 const job = p.jobs[i];
                 let name = names[i];
@@ -3898,8 +3987,24 @@ function installSubagents(pi, managed, generationFd) {
                 const launch = !isContinuation
                     ? { ...merged, name }
                     : { ...merged, name, model: job.model, thinking: job.thinking };
-                if (launchAvailable) {
+                if (serial)
+                    launch.callback = false;
+                if (serial && signal?.aborted) {
+                    for (let j = i; j < p.jobs.length; j++) {
+                        skipped.push({ job: j + 1, name: names[j] });
+                    }
+                    break;
+                }
+                if (launchAvailable || serial) {
                     if (!gate.tryReserve(1, activeConcurrencyCap())) {
+                        if (!launchAvailable) {
+                            throw new Error(formatCapacityRejectMessage({
+                                jobCount: 1,
+                                runningCount: countRunning(),
+                                pendingCount: gate.pending,
+                                maxConcurrent: activeConcurrencyCap(),
+                            }));
+                        }
                         for (let j = i; j < p.jobs.length; j++) {
                             skipped.push({ job: j + 1, name: names[j] });
                         }
@@ -3933,17 +4038,27 @@ function installSubagents(pi, managed, generationFd) {
                     }
                     const { id, meta, modelNote } = await spawnSubagentRun(ctx, { ...launch, name }, { batchId, batchName: p.batchName }, plan);
                     gate.commit(1);
-                    if (!launchAvailable)
+                    if (!launchAvailable && !serial)
                         reservedRemaining -= 1;
                     launched.push({
                         job: i + 1, name, id, sessionId: meta.sessionId,
                         ...(plan ? { continuedFrom: plan.prior.id } : {}),
                         ...(modelNote ? { modelNote } : {}),
                     });
+                    if (serial) {
+                        const waited = await waitSerialRun(id, signal);
+                        serialResults.push({ job: i + 1, name, id, text: waited.text, status: waited.status });
+                        if (waited.status === "cancelled") {
+                            for (let j = i + 1; j < p.jobs.length; j++) {
+                                skipped.push({ job: j + 1, name: names[j] });
+                            }
+                            break;
+                        }
+                    }
                 }
                 catch (err) {
                     gate.release(1);
-                    if (!launchAvailable)
+                    if (!launchAvailable && !serial)
                         reservedRemaining -= 1;
                     const reason = err instanceof Error ? err.message : String(err);
                     failed.push({ job: i + 1, name, reason });
@@ -3969,7 +4084,16 @@ function installSubagents(pi, managed, generationFd) {
                 gate.release(reservedRemaining);
                 reservedRemaining = 0;
             }
-            return batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
+            const receipt = batchLaunchResult({ batchId, batchName: p.batchName, launched, skipped, failed });
+            if (!serial)
+                return receipt;
+            const summary = serialResults.map((r) => `Job ${r.job} (${r.name}, id=${r.id}, status=${r.status}):\n${r.text}\nLog: ${logPathFor(r.id)}`).join("\n\n");
+            const combined = [receipt.content[0]?.text, summary].filter(Boolean).join("\n\n");
+            return {
+                ...receipt,
+                content: [{ type: "text", text: combined }],
+                details: { ...receipt.details, launchMode: "serial" },
+            };
         },
     });
     const toolSession = {

@@ -25,10 +25,31 @@ import { readRuntimeModes, writeRuntimeMode } from "./shared-runtime-mode-settin
 import { legacySubagentsModePath, resolveRuntimeMode, type ExecutionMode, type ExecutionOverride, type ResolvedRuntimeMode } from "./shared-runtime-mode.ts";
 export { EXECUTION_MODES, isExecutionMode, type ExecutionMode } from "./shared-runtime-mode.ts";
 
+/**
+ * How `subagent_spawn` and `subagent_spawn_batch` execute launched runs.
+ * - `"async"` (default): return immediately and report completion via callback.
+ * - `"serial"`: wait for each run to finish and return its final result inline
+ *   (suppressing duplicate callbacks). Useful on single-slot local backends
+ *   where subagents isolate context rather than running in parallel.
+ */
+export const LAUNCH_MODES = ["async", "serial"] as const;
+export type LaunchMode = typeof LAUNCH_MODES[number];
+export const DEFAULT_LAUNCH_MODE: LaunchMode = "async";
+
+export function isLaunchMode(value: unknown): value is LaunchMode {
+    return value === "async" || value === "serial";
+}
+
+export function normalizeLaunchMode(value: unknown): LaunchMode {
+    return isLaunchMode(value) ? value : DEFAULT_LAUNCH_MODE;
+}
+
 export interface SubagentConfig extends TimingSettings {
     executionMode?: ExecutionOverride;
     /** Foreground delegation policy; /subagents mode overrides this for the current session. */
     delegationMode?: DelegationMode | null;
+    /** Launch behavior: "async" (default) returns immediately; "serial" waits inline per run. */
+    launchMode?: LaunchMode | null;
     gitWorkspace?: "clone" | "worktree";
     defaultModel?: string | null;
     defaultTools?: string | null;
@@ -224,6 +245,7 @@ export function writeSubagentSettings(
     settings: {
         delegationMode: DelegationMode;
         maxConcurrent: number;
+        launchMode?: LaunchMode;
         gitWorkspace?: "clone" | "worktree";
         maxMinutes?: number;
         /** Omit to preserve the saved value; `null` explicitly records discovery. */
@@ -238,12 +260,16 @@ export function writeSubagentSettings(
     if (!isDelegationMode(settings.delegationMode)) throw new Error("Invalid delegation mode.");
     if (!isConcurrencyCap(settings.maxConcurrent)) throw new Error("Concurrent subagents must be a positive whole number.");
     const next: {
-        delegationMode: DelegationMode; maxConcurrent: number; maxMinutes?: number; defaultSkills?: string[] | null;
+        delegationMode: DelegationMode; maxConcurrent: number; launchMode?: LaunchMode; maxMinutes?: number; defaultSkills?: string[] | null;
         toolWaitMinutes?: number; stuckMinutes?: number; gitWorkspace?: "clone" | "worktree";
     } = {
         delegationMode: settings.delegationMode,
         maxConcurrent: settings.maxConcurrent,
     };
+    if (settings.launchMode !== undefined) {
+        if (!isLaunchMode(settings.launchMode)) throw new Error("Invalid launch mode.");
+        next.launchMode = settings.launchMode;
+    }
     if (settings.gitWorkspace !== undefined) {
         if (settings.gitWorkspace !== "clone" && settings.gitWorkspace !== "worktree") throw new Error("Unknown Git workspace mode.");
         next.gitWorkspace = settings.gitWorkspace;

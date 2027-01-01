@@ -98,6 +98,13 @@ Sandboxing starts Off for fresh settings, including standalone subagents without
 
 Linux confinement requires a usable `bubblewrap` backend and Pi SDK 1.0.0 or newer. `/harness-settings sandbox` controls the independent Subagents profile, which each launch freezes. Pi handles its own startup, authentication, and provider connection; task tools obey the selected file, command, and network permissions. Outside project defaults to Write: tasks write across home and temp but can remove files outside the workspace only in temp, hidden home directories, and worktree folders (Linux keeps ordinary home folders read-only instead). Confined children admit `read`, `write`, `edit`, and policy-permitted `bash` or guarded `run_application`, the guarded `apply_patch` (Codex patches that follow the file rules), and the selected extension tools with verified providers (defaults include `web_fetch` and `web_search`), which run outside the file rules. Other requested tools are reported as unavailable, with the reason. For direct applications without shell scripts, set Subagents → Sandbox On, Run applications On, Shell scripts Off, and Command time limit to 10 min in `/harness-settings sandbox`, then press Ctrl+S. This is an explicit choice, not the default. New launches capture the policy; running children keep theirs. See [usage notes](https://github.com/1aboveio/pi-better-harness/blob/main/packages/pi-better-subagents/docs/usage.md#write-sandbox) for the runtime boundary and supported configurations.
 
+## Launch Mode (`async` vs `serial`)
+
+Set `piBetterHarness.subagents.launchMode` in `~/.pi/agent/settings.json` to control how `subagent_spawn` and `subagent_spawn_batch` execute launched runs:
+
+- **`"async"` (default):** launches return immediately with a run id and report completion via a follow-up callback.
+- **`"serial"`:** waits for each launched subagent to reach a terminal state and returns its final result inline (suppressing duplicate completion callbacks). `subagent_spawn_batch` and split catalog launches run one job at a time (reserving one slot per job, so batches work even with `maxConcurrent: 1`). Aborting the parent turn stops the waited child run cleanly. Use `"serial"` on single-slot local backends where subagents isolate context rather than running concurrently.
+
 ## Delegation Modes
 
 The user config sets `delegationMode` to `manual`, `adaptive` (default), or
