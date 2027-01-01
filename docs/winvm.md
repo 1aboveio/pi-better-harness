@@ -80,6 +80,41 @@ npm run winvm -- down
 
 TAT combines stdout and stderr. `exec` defaults to 300 seconds and accepts 1 through 1800 seconds, capped at the remaining session lifetime. A remote nonzero exit reaches the caller. TAT timeout, missing exit status or dropped output also fails the command. Redirect verbose output to a file and pull it separately. The CLI displays the exact remote exit value if the local shell cannot represent it.
 
+### Verify Windows 8.3 paths in a four-hour session
+
+Use the existing test scope and scoped credentials. If you use `tccli sts AssumeRole`, keep the temporary credentials in memory and pass them through the local environment described above. Renew them before later commands if they expire during the session. Start a new session for the full four hours.
+
+```sh
+npm run winvm -- up --ttl 4h
+# After reviewing the quote, set APPROVED_COST to the operator's ceiling in the billing currency.
+npm run winvm -- up --ttl 4h --approve-cost "${APPROVED_COST:?Set the approved ceiling}"
+npm run winvm -- status
+```
+
+Before syncing, confirm that `ready` is `true`, `timer.action` is `TerminateInstances`, `timer.status` is `UNDO` and `timer.at` matches `expires` in UTC. Run this subset of `windows-native` through TAT as the limited `PiWinTest` user. No desktop sign-in is needed.
+
+`winvm exec` normally uses a long `TEMP` path. The command below sets `TEMP` and `TMP` to the NTFS short path for one test process so it matches runners that supply an 8.3 profile name. To compare before and after a fix, pull the first logs before syncing the edit and repeat the checks on the same VM. Record both source hashes and the Node and Windows versions.
+
+```sh
+npm run winvm -- sync
+npm run winvm -- exec 'whoami; node --version; (Get-CimInstance Win32_OperatingSystem).Caption'
+npm run winvm -- exec --timeout 900 'cmd.exe /d /c "npm.cmd ci --prefer-offline --no-audit --no-fund > install.log 2>&1"; exit $LASTEXITCODE'
+npm run winvm -- exec 'cmd.exe /d /c "node --import tsx --test packages/pi-better-server/test/windows-runtime-directory.test.ts > runtime.log 2>&1"; exit $LASTEXITCODE'
+npm run winvm -- pull runtime.log
+npm run winvm -- exec '
+  $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:TEMP).ShortPath
+  if ($short -eq $env:TEMP) { throw "No 8.3 profile alias" }
+  $env:TEMP = $env:TMP = $short
+  Set-Location packages/pi-better-subagents
+  cmd.exe /d /c "node --import tsx --import ./tests/isolate-registry.mjs --test tests/permission-policy.test.mjs tests/direct-owner.test.mjs tests/default-extension-policy.test.mjs tests/extension-paths.test.mjs ../pi-better-server/test/windows-extension-source.test.ts > ..\..\extensions.log 2>&1"
+  exit $LASTEXITCODE'
+npm run winvm -- pull extensions.log
+```
+
+Pull the logs even after a test failure, before the next sync or teardown. For installation failures, run `npm run winvm -- pull install.log`. In `extensions.log`, check that both `Windows 8.3` tests ran and passed. If the profile has no alias, or either test is missing or marked `# SKIP`, record 8.3 coverage as unverified. Unrelated platform skips are expected.
+
+When finished, verify cleanup with `npm run winvm -- down` followed by `npm run winvm -- status`. Expect `No local session.`
+
 ## Accept a Windows release candidate
 
 Use the same VM for the packaged runtime and the installed public tools. Start the session using the quote, budget and TTL above. From the candidate checkout, prepare the Harness tarball and its six pinned first-party dependencies, or use those artifacts from the release build. `sync --packs` adds these exact files to the verified source snapshot under `runtime-packs/`.

@@ -5,6 +5,7 @@
 export {
     BUILTIN_TOOLS,
     SELF_SPEC,
+    defaultExtensionSpecs,
     providerOf,
     toolList,
     resolveExtensions,

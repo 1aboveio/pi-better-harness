@@ -18,6 +18,7 @@ const destinations = [
   ["pi-better-background-tasks", join(root, "packages/pi-better-background-tasks/runtime-client")],
   ["runtime-artifacts", join(localServer, "runtime-artifacts")],
   ["generated", join(localServer, "src/runtime")],
+  ["shared-windows-directory.ts", join(root, "packages/pi-better-subagents/shared-windows-directory.ts")],
   ...["pi-better-subagents", "pi-better-background-tasks/src"].flatMap(dir =>
     ["shared-work-client.mjs", "shared-windows-native.mjs", "shared-windows-native.d.mts"]
       .map(name => [name, join(root, "packages", dir, name)])),

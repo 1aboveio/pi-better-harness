@@ -102,6 +102,32 @@ export function writeEmbeddedDiagnostic(layer, stage, kind, error) {
 export const fixtureDeadlineMs = stage => ({ "worker-readiness": 240_000, "active-update": 535_000,
   ownership: 600_000, cancellation: 660_000, "result-delivery": 660_000, full: 1_080_000 })[fixtureStage(stage)];
 
+export function assertEmbeddedCancellationReply(reply, { id, request_id }, operationId) {
+  assert.equal(reply.isError, false, "Background stop tool failed");
+  const [content] = reply.result.content;
+  assert.equal(content?.type, "text", "Background stop must return cancellation text");
+  const [request, status] = content.text.split(/\r?\n/, 2);
+  assert.equal(request, `Cancellation request: ${request_id}`, "Background stop must acknowledge the exact request");
+  assert.equal(status, `${id} process: cancelled (terminal)`, "Background stop must report the original task as cancelled and terminal");
+  const { executionMode, backgroundOwnership } = reply.result.details ?? {};
+  assert.equal(executionMode, "embedded", "Background stop must use the Embedded route");
+  assert.equal(backgroundOwnership?.id, id, "Protected Background response must identify the original task");
+  assert.equal(backgroundOwnership?.operationId, operationId, "Protected Background response must identify the original operation");
+  // The native grant scopes the caller's request ID to its owner and task.
+  const { kind, sessionId, workspace } = backgroundOwnership.owner;
+  const identity = JSON.stringify([{ kind, sessionId, workspace }, request_id, id]);
+  return `native-stop:${createHash("sha256").update(identity).digest("hex")}`;
+}
+
+export function assertEmbeddedCancellationReceipt(database, operationId, requestKey) {
+  const rows = database.prepare("SELECT request_key, result_json FROM task_cancellation_requests WHERE operation_id = ?").all(operationId);
+  assert.equal(rows.length, 1, "Expected one cancellation request for the original Background operation");
+  assert.equal(rows[0].request_key, requestKey, "Expected the original cancellation key");
+  const result = JSON.parse(rows[0].result_json);
+  assert.equal(result?.status, "cancelled", "Cancellation request must record a cancelled result");
+  assert.equal(result?.terminal, true, "Cancellation request must record a terminal result");
+}
+
 export async function sampleActiveRpc(scenario, rpc) {
   if (scenario !== "full") return undefined;
   const timings = [];

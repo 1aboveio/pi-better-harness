@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
-import { assertOwnedProcessesGone, attestInstalledPackages, embeddedFailureKind, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun, windowsProcessSampler, writeEmbeddedDiagnostic } from "./support/installed-embedded-stages.mjs";
+import { assertEmbeddedCancellationReceipt, assertEmbeddedCancellationReply, assertOwnedProcessesGone, attestInstalledPackages, embeddedFailureKind, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun, windowsProcessSampler, writeEmbeddedDiagnostic } from "./support/installed-embedded-stages.mjs";
 
 const [pi, root, mode] = process.argv.slice(2);
 const live = mode === "live-embedded";
@@ -1982,32 +1982,40 @@ async function runAcceptance() {
   assert.equal(observed.isError, false, JSON.stringify(observed));
   assert.match(observed.result.content[0].text, /running/);
   checkpoint("stop-original-background");
-  const stopped = await b.tool("bg_task_stop", { id });
-  assert.equal(stopped.isError, false, JSON.stringify(stopped));
-  assert.match(stopped.result.content[0].text, /stop|cancel/i);
+  const operationId = original.result.details.operationId;
+  if (windows) assert.ok(operationId, "Original Background operation ID is missing");
+  const stopParams = windows ? { id, request_id: `fixture-stop:${operationId}` } : { id };
+  const stopped = await b.tool("bg_task_stop", stopParams);
+  const cancellationKey = windows && assertEmbeddedCancellationReply(stopped, stopParams, operationId);
+  if (!windows) {
+    assert.equal(stopped.isError, false, JSON.stringify(stopped));
+    assert.match(stopped.result.content[0].text, /stop|cancel/i);
+  }
   assert.equal(readFileSync(marker, "utf8"), "started\n");
   report.b.stopped = id;
   const entries = file => readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse);
-  const callbackId = `background-terminal:${original.result.details.operationId}`;
+  const callbackId = `background-terminal:${operationId}`;
   const callbacks = () => entries(session).filter(entry =>
     entry.customType === "background-completion-batch" && entry.details?.completionEventIds?.includes(callbackId));
   if (windows) {
     checkpoint("verify-background-cancellation");
-    const stopId = `background-terminal:${original.result.details.operationId}`;
-    const repeated = await b.tool("bg_task_stop", { id });
-    assert.match(repeated.result.content[0].text, /stop|cancel|not running|terminal/i);
-    const callbacks = await until("Background cancellation callback did not reach the owner", () => {
-      const receipts = readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse).filter(entry => entry.details?.completionEventIds?.includes(stopId));
-      return receipts.length && receipts;
-    });
-    assert.equal(callbacks.length, 1);
+    const repeated = await b.tool("bg_task_stop", stopParams);
+    assert.equal(assertEmbeddedCancellationReply(repeated, stopParams, operationId), cancellationKey);
     const terminal = await b.tool("bg_task_status", { id, verbose: true });
-    assert.match(terminal.result.content[0].text, /cancelled|stopped|killed/i);
+    assert.equal(terminal.isError, false, "Background terminal status tool failed");
+    const task = JSON.parse(terminal.result.content[0].text);
+    assert.equal(task.id, id, "Terminal status must identify the original Background task");
+    assert.equal(task.operationId, operationId, "Terminal status must identify the original Background operation");
+    assert.equal(task.status, "cancelled");
+    assert.equal(task.terminal, true);
     const receipts = new DatabaseSync(coordinatorPath, { readOnly: true });
-    try {
-      const rows = receipts.prepare("SELECT result_json FROM task_cancellation_requests").all();
-      assert.equal(rows.filter(row => row.result_json && JSON.parse(row.result_json).status === "cancelled").length, 1);
-    } finally { receipts.close(); }
+    try { assertEmbeddedCancellationReceipt(receipts, operationId, cancellationKey); }
+    finally { receipts.close(); }
+    const cancellationCallbacks = await until("Background cancellation callback did not reach the owner", () => {
+      const matches = callbacks();
+      return matches.length && matches;
+    });
+    assert.equal(cancellationCallbacks.length, 1, "Expected one callback for the original Background operation");
     checkpoint("launch-final-owned-work");
     const pendingMarker = join(root, "final-background.executions");
     const pending = await launch(b, pendingMarker, true);
@@ -2059,7 +2067,7 @@ async function runAcceptance() {
     assert.equal(readFileSync(pendingMarker, "utf8"), "started\n");
     await close(resumed);
     report.windowsExit = { guardedWorkerPid: pid, ownedWorkerExited: true, releasedGenerationsReclaimed: true,
-      backgroundCallback: callbacks[0].id, repeatedStop: repeated.result.content[0].text,
+      backgroundCallback: cancellationCallbacks[0].id, repeatedStop: repeated.result.content[0].text,
       survivingBackgroundTask: pending.result.details.id, afterExit: inventoryEvidence(afterExit), afterCleanup: inventoryEvidence(ended) };
   } else if (ordinaryOnly) {
     checkpoint("close-last-foregrounds");

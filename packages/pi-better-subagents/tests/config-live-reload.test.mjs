@@ -3,7 +3,9 @@ import { test } from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { activeChildProviders, ordinaryChildConfig, loadConfig, setConfigForTests, setConfigPathForTests, writeDelegationMode } from "../config.ts";
+import { activeChildProviders, ordinaryChildConfig, loadConfig, setConfigForTests, setConfigPathForTests, writeDelegationMode, writeExecutionMode } from "../config.ts";
+import { resolveExtensions } from "../extensions.mjs";
+import { writeRuntimeMode } from "../../harness-settings/runtime-mode-settings.ts";
 
 function fixture(t) {
     const root = mkdtempSync(join(tmpdir(), "saved-config-live-"));
@@ -76,17 +78,43 @@ test("missing and invalid saved config keep fallback semantics and recover after
     assert.deepEqual(loadConfig(), fallback);
 });
 
+test("only global settings can supply defaults, with an empty bundled list allowed", (t) => {
+    const { root, bundled, save } = fixture(t);
+    const cwd = process.cwd();
+    const project = join(root, "project");
+    mkdirSync(join(project, ".pi"), { recursive: true });
+    writeFileSync(join(project, ".pi", "settings.json"), JSON.stringify({
+        piBetterHarness: { subagents: { defaultExtensions: "npm:project", maxConcurrent: 9 } },
+    }));
+    try {
+        process.chdir(project);
+        for (const value of ["npm:bundled", ["npm:bundled"], null, false]) {
+            writeFileSync(bundled, JSON.stringify({ defaultExtensions: value, maxConcurrent: 4 }));
+            assert.deepEqual(loadConfig(), { maxConcurrent: 4 });
+        }
+        writeFileSync(bundled, JSON.stringify({ defaultExtensions: [], maxConcurrent: 4 }));
+        assert.deepEqual(loadConfig().defaultExtensions, []);
+        save({ defaultExtensions: "npm:user" });
+        assert.deepEqual(resolveExtensions({ config: loadConfig() }).specs, ["npm:user"]);
+        save({ defaultExtensions: null });
+        assert.equal(loadConfig().defaultExtensions, null);
+        assert.deepEqual(resolveExtensions({ config: loadConfig() }).specs, []);
+    } finally {
+        process.chdir(cwd);
+    }
+});
+
 test("explicit test overrides remain pinned until cleared and saves preserve sibling settings", (t) => {
     const { path, save } = fixture(t);
-    save({ maxConcurrent: 6, defaultModel: "local/test", healthQuietMs: 123 });
+    save({ maxConcurrent: 6, defaultModel: "local/test", healthQuietMs: 123, defaultExtensions: "npm:user" });
     setConfigForTests({ maxConcurrent: 9 });
-    save({ maxConcurrent: 1, defaultModel: "local/test", healthQuietMs: 123 });
+    save({ maxConcurrent: 1, defaultModel: "local/test", healthQuietMs: 123, defaultExtensions: "npm:user" });
     assert.deepEqual(loadConfig(), { maxConcurrent: 9 });
     setConfigForTests(undefined);
     assert.equal(loadConfig().maxConcurrent, 1);
     writeDelegationMode("manual");
     assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {
-        theme: "light", piBetterHarness: { subagents: { maxConcurrent: 1, defaultModel: "local/test", healthQuietMs: 123, delegationMode: "manual" }, goal: { enabled: true } },
+        theme: "light", piBetterHarness: { subagents: { maxConcurrent: 1, defaultModel: "local/test", healthQuietMs: 123, defaultExtensions: "npm:user", delegationMode: "manual" }, goal: { enabled: true } },
     });
     save({ maxConcurrent: 2 });
     assert.equal(loadConfig().maxConcurrent, 2);
@@ -106,10 +134,33 @@ test("migration and later global edits are visible without manually clearing the
     mkdirSync(join(root, "extensions"));
     const baseline = loadConfig().maxConcurrent;
     assert.equal(baseline, 6);
-    writeFileSync(join(root, "extensions/pi-better-subagents-config.json"), '{"maxConcurrent":6,"defaultTools":"read"}');
-    assert.equal(loadConfig().maxConcurrent, 6);
+    writeFileSync(join(root, "extensions/pi-better-subagents-config.json"), '{"maxConcurrent":6,"defaultTools":"read","defaultExtensions":"npm:legacy"}');
+    assert.deepEqual(loadConfig().defaultExtensions, []);
+    assert.equal(loadConfig().defaultTools, "read");
     const path = join(root, "settings.json");
-    assert.equal(JSON.parse(readFileSync(path, "utf8")).piBetterHarness.subagents.maxConcurrent, 6);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).piBetterHarness.subagents, { maxConcurrent: 6, defaultTools: "read" });
     writeFileSync(path, '{"piBetterHarness":{"subagents":{"maxConcurrent":1}}}');
     assert.equal(loadConfig().maxConcurrent, 1);
 });
+
+for (const [label, writeMode] of [
+    ["Subagents", () => writeExecutionMode("direct")],
+    ["canonical runtime settings", root => writeRuntimeMode("subagents", "direct", { agentDir: () => root })],
+]) {
+    test(`${label} mode save migrates other legacy keys and excludes extension defaults`, (t) => {
+        const { root, path, save } = fixture(t);
+        mkdirSync(join(root, "extensions"));
+        writeFileSync(join(root, "extensions/pi-better-subagents-config.json"), JSON.stringify({
+            executionMode: "managed", maxConcurrent: 7, defaultExtensions: ["npm:legacy"], defaultTools: "read",
+        }));
+        writeMode(root);
+        assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).piBetterHarness.subagents, {
+            executionMode: "direct", maxConcurrent: 7, defaultTools: "read",
+        });
+        save({ executionMode: "managed", defaultExtensions: "npm:user" });
+        writeMode(root);
+        assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).piBetterHarness.subagents, {
+            executionMode: "direct", defaultExtensions: "npm:user",
+        });
+    });
+}

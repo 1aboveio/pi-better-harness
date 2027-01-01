@@ -28,6 +28,13 @@ export async function stageRuntimeDomain(work) {
     }).outputText],
   ]);
   for (const [name, content] of shared) writeFileSync(join(work, name), content);
+  const directorySource = readFileSync(join(root, "packages/pi-better-server/src/runtime/windows-directory.ts"), "utf8");
+  const subagentShared = new Map(shared);
+  const windowsDirectory = '// Generated from packages/pi-better-server/src/runtime/windows-directory.ts. Do not edit directly.\n'
+    + directorySource.replace('"./windows-native.ts"', '"./shared-windows-native.mjs"');
+  writeFileSync(join(work, "shared-windows-directory.ts"), windowsDirectory);
+  // The Server already emits the same verifier for its coordinator.
+  subagentShared.set("shared-windows-directory.ts", 'export { assertWindowsExtensionSource } from "../coordinator/src/windows-shared-state.mjs";\n');
   const runtime = join(root, "packages/pi-better-server/src/runtime");
   const generated = join(dirname(work), "domain-build");
   rmSync(generated, { recursive: true, force: true, maxRetries: 5 });
@@ -57,7 +64,7 @@ export async function stageRuntimeDomain(work) {
   ]);
   function copyLaunchDomain(source, destination, { copyTypeScript = true } = {}) {
     mkdirSync(destination, { recursive: true });
-    const overlay = destination === subagents || destination === backgroundService ? shared : undefined;
+    const overlay = destination === subagents ? subagentShared : destination === backgroundService ? shared : undefined;
     const entries = readdirSync(source, { withFileTypes: true }).filter(entry => !overlay?.has(entry.name));
     if (overlay) for (const name of overlay.keys()) entries.push({ name, isDirectory: () => false });
     for (const entry of entries) {
@@ -144,7 +151,7 @@ export async function stageRuntimeDomain(work) {
   mkdirSync(join(target, "coordinator/src"), { recursive: true });
   for (const name of ["index.ts", ...readdirSync(join(root, "packages/operation-coordinator/src")).filter(name => name.endsWith(".ts")).map(name => `src/${name}`)]) {
     const source = name === "src/windows-shared-state.ts"
-      ? readFileSync(join(root, "packages/pi-better-server/src/runtime/windows-directory.ts"), "utf8")
+      ? directorySource
           .replace('"./windows-native.ts"', '"../../background/shared-windows-native.mjs"')
       : readFileSync(join(root, "packages/operation-coordinator", name), "utf8");
     writeFileSync(join(target, "coordinator", name.replace(/\.ts$/, ".mjs")), "// Generated canonical coordinator. Do not edit directly.\n" + ts.transpileModule(source.replaceAll(/(from\s+["'][^"']+)\.ts(["'])/g, "$1.mjs$2"), {

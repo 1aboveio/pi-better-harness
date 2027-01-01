@@ -729,8 +729,9 @@ inherited extension discovery are currently unavailable under confinement.
 The mapping behavior below applies to unconfined children and to admitted
 runtime dependencies:
 
-The `tools` allowlist does double duty: it is both what the child may call **and**
-which extension *code* is loaded into it. A child launches as
+The `tools` allowlist selects the tools a child can call and the extensions
+that supply them. Provider packages and user-selected runtime hooks can load
+independently of this list. An isolated child launches as
 
 ```
 pi -p --mode json --no-extensions -e <package backing a requested tool> ...
@@ -741,7 +742,7 @@ The default editable worker gets the Harness `apply_patch` adapter. An explicit
 can use an ordinary provider override. The default web tools load their
 configured package. Both execution modes use the selected tools without an additional permission checkbox.
 
-Two maps in `config.json` drive it, with a built-in default for provider auth:
+Two settings map tools and providers to extensions.
 
 - `toolExtensions` — tool name → package(s) providing it. Built-ins (`read`,
   `bash`, `edit`, `write`) need no entry.
@@ -758,7 +759,8 @@ A required tool with no possible provider fails admission. If an extension
 could supply the name, the worker checks the active registration during
 startup. Both failures identify the missing tool.
 
-`clean:true` is the narrowest case of the same mechanism: no extensions at all.
+`clean:true` skips tool, provider and default extension mappings. Harness still
+installs its required worker controls.
 For unconfined children, `allow_nested:true` loads this package into the child;
 without it, nested spawning is unavailable. Confined children disable nesting
 regardless of this flag until a verified adapter exists.
@@ -766,6 +768,51 @@ regardless of this flag until a verified adapter exists.
 `inheritExtensions: true` in `config.json` restores the old load-everything
 behavior. It is **operator-only** — no spawn parameter can reach it, so the child
 model cannot widen its own runtime. It also re-exposes the failure below.
+
+### Default runtime extensions
+
+For middleware such as a request queue, add `defaultExtensions` under
+`piBetterHarness.subagents` in your personal `<agent-dir>/settings.json`.
+For example, with `pi-llm-queue` already installed in the user profile:
+
+```json
+{
+  "piBetterHarness": {
+    "subagents": { "defaultExtensions": ["npm:pi-llm-queue"] }
+  }
+}
+```
+
+Use one string, an array, or `null` to clear the list. The default is `[]`.
+Project settings, role definitions, legacy settings migration and spawn arguments
+cannot add defaults. New isolated workers load these extensions, including
+workers with the Subagents sandbox enabled. Clean launches, Supervisor
+investigations and `inheritExtensions` skip this list. Inherited discovery can
+still load the same package independently. Saved sessions keep their original
+list and recheck its sources on continuation. Start a new session to use a
+changed list.
+
+Use `npm:<name>` for an installed package under `<agent-dir>/npm/node_modules`,
+or the absolute path to an extension file or package. Packages must list their
+entry files explicitly in `pi.extensions`. Use a file path for a single hook.
+Package-relative dependencies and requirement files must stay inside their
+declaring package. Missing or untrusted sources block launch. Outside the Pi
+profile, temporary paths are refused. Project code requires a trusted foreground
+project and is always refused for sandboxed workers.
+
+On Linux, a group-writable file must belong to the current user and their
+private primary group. Harness checks that local account records list no
+other members and that the group and user have the same name. When the
+account source is ambiguous, remove group write access with `chmod g-w`.
+World-writable files are always refused. On Windows, use a full path on a
+local drive, such as `C:\\Users\\me\\hooks\\queue.js` in JSON. Shared network
+paths and junctions are unsupported. Other users may read the extension but
+must not be able to modify it. Windows does not support task confinement.
+
+Choose only code you trust. The launch host can run `pi.childRequirements`
+before the worker starts. Pi runs extension hooks as trusted runtime code.
+Loading a default extension does not add its tools to the sandbox policy.
+Select any tools separately and keep their provider mappings in place.
 
 ### Why: a subagent that loads everything can die mid-turn reporting success
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,6 +14,92 @@ import { openStore, SHARED_BACKGROUND_DATABASE } from "../../operation-coordinat
 import { stageSharedEmbeddedBackground, startSharedEmbeddedBackground } from "../src/runtime/embedded.ts";
 import { SHARED_OBSERVATION_CAPABILITY, type ObservationWriter } from "../src/runtime/shared-observation.ts";
 import { requestHandoffBackground } from "./support/embedded-handoff-grant.ts";
+
+for (const fault of ["locked-replacement", "after-stop-file", "receipt-rollback"]) {
+  test(`Embedded cancellation keeps one exact receipt across ${fault}`, {
+    skip: !["darwin", "linux"].includes(process.platform), timeout: 20000,
+  }, async t => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "embedded-stop-")));
+    const agent = join(directory, "agent");
+    mkdirSync(agent, { mode: 0o700 });
+    const env = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_SUBAGENT_DURABLE_DIR: process.env.PI_SUBAGENT_DURABLE_DIR };
+    process.env.PI_CODING_AGENT_DIR = agent;
+    delete process.env.PI_SUBAGENT_DURABLE_DIR;
+    t.after(() => {
+      for (const [key, value] of Object.entries(env)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      rmSync(directory, { recursive: true, force: true });
+    });
+    let published = 0;
+    const host = await startSharedEmbeddedBackground(agent, { onStage(stage) {
+      if (stage !== "after-stop-file") return;
+      published++;
+      if (fault === "after-stop-file") throw new Error("interrupted after durable stop");
+    } });
+    const db = new DatabaseSync(join(host.root, SHARED_BACKGROUND_DATABASE));
+    const request = requestHandoffBackground(directory);
+    try {
+      const { id, operationId } = (await request(host, "bg_task_spawn", { shell: false, callback: true,
+        argv: [process.execPath, "-e", "console.log('ready');setInterval(()=>{},1000)"], timeout_seconds: 15,
+      }, "749d1a800ac365c2b920433e293545df74e81598323c4fcb31cc8c9681e168f8")).details;
+      const until = async (description: string, check: () => Promise<boolean>) => {
+        const deadline = performance.now() + 6000;
+        do { if (await check()) return; await delay(25); } while (performance.now() < deadline);
+        assert.fail(description);
+      };
+      await until("runner started", async () => (await request(host, "__background_log", { id, lines: 2 })).stdout === "ready");
+      const taskDir = join(host.root, "supervisor", "tasks", id);
+      const stopPath = join(taskDir, "stop.json");
+      const rename = fs.renameSync;
+      let writes = 0;
+      t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+        if (to === stopPath && ++writes > 1) throw Object.assign(new Error("stop file locked"), { code: "EPERM" });
+        return rename(from, to);
+      });
+      syncBuiltinESMExports();
+      if (fault === "receipt-rollback") db.exec(`CREATE TRIGGER reject_cancel BEFORE UPDATE OF result_json ON task_cancellation_requests
+        WHEN json_extract(NEW.result_json,'$.status')='cancelled' BEGIN SELECT RAISE(ABORT,'injected receipt rollback'); END`);
+      const stop = async () => (await request(host, "bg_task", { id, action: "stop", request_id: "original-stop" },
+        "55d174475db6a833691f0e0d55de87970a760c167ceb5cc5b8be9ff9a5338e77")).content[0].text;
+      const first = await stop();
+      if (fault === "locked-replacement") assert.match(first, /^Cancellation request: original-stop/);
+      else assert.match(first, /outcome_unknown/);
+      const callbacks = async () => (await request(host, "__background_poll", {})).deliveries.filter(
+        (item: { receiptId: string }) => item.receiptId === `background-terminal:${operationId}`);
+      await until("one cancellation callback", async () => {
+        const offered = await callbacks();
+        if (!offered.length) return false;
+        assert.equal(offered.length, 1);
+        assert.deepEqual(await request(host, "__background_receipt", { token: offered[0].token, delivered: true }), { receipted: true });
+        return true;
+      });
+      const rows = () => db.prepare("SELECT result_json FROM task_cancellation_requests WHERE operation_id=?").all(operationId)
+        .map(row => JSON.parse(String(row.result_json)));
+      const confirmed = [{ status: "cancelled", terminal: true }];
+      if (fault === "receipt-rollback") {
+        db.exec("DROP TRIGGER reject_cancel");
+        for (const path of [stopPath, join(taskDir, "result.json")]) {
+          const original = readFileSync(path, "utf8");
+          writeFileSync(path, JSON.stringify({ ...JSON.parse(original), token: "different-launch" }));
+          try {
+            assert.match(await stop(), /outcome_unknown/);
+            assert.deepEqual(rows(), [{ status: "outcome_unknown", terminal: false }]);
+          } finally { writeFileSync(path, original); }
+        }
+      } else assert.deepEqual(rows(), confirmed, "result supervision repairs a late result without another stop");
+      assert.match(await stop(), /^Cancellation request: original-stop/);
+      assert.deepEqual(rows(), confirmed);
+      assert.equal(writes, 1);
+      assert.equal(published, 1);
+      assert.deepEqual(await callbacks(), [], "replaying the stop must not reissue the delivered callback");
+      const op = db.prepare("SELECT terminal_revision,terminal_outcome FROM operations WHERE operation_id=?").get(operationId);
+      assert.equal(op?.terminal_revision, 1);
+      assert.equal(op?.terminal_outcome, "cancelled");
+    } finally {
+      t.mock.restoreAll(); syncBuiltinESMExports();
+      db.close(); await host.stop();
+    }
+  });
+}
 
 test("Embedded replacement admits new work and restores scoped reads while the old owner can still cancel", {
   skip: !["darwin", "linux"].includes(process.platform), timeout: 30000,

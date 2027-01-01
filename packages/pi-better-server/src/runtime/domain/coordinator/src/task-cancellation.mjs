@@ -56,7 +56,7 @@ export function acceptAuthorizedTaskCancellation(ctx, input) {
         const epoch = cancelEpoch(ctx, admission.request.operationId);
         if (epoch !== admission.cancelEpoch || revision(operation, epoch) !== admission.revision)
             throw new StoreError("operation-conflict", "not_accepted: stale-revision or cancellation epoch");
-        if (input.sharedOwner && run(ctx, "INSERT OR IGNORE INTO coordinator_state (key,value) VALUES (?,?)", sharedStopKey(admission.request.operationId), JSON.stringify(input.sharedOwner)) !== 1) {
+        if (input.sharedOwner && run(ctx, "INSERT OR IGNORE INTO coordinator_state (key,value) VALUES (?,?)", sharedStopKey(admission.request.operationId), JSON.stringify({ ...input.sharedOwner, requestKey: admission.request.idempotencyKey })) !== 1) {
             throw new StoreError("request-conflict", "not_accepted: shared Background already has a cancellation intent for this operation; query its original request");
         }
         const intent = acceptTaskCancellation(ctx, admission.request);
@@ -115,6 +115,33 @@ export function finishTaskCancellationIntent(ctx, input) {
         const result = { status: requireText("status", input.status, 64), terminal: input.terminal === true };
         run(ctx, "UPDATE task_cancellation_requests SET result_json = ? WHERE owner_key = ? AND request_key = ?", JSON.stringify(result), ownerKey(intent.owner), intent.idempotencyKey);
         return { ...intent, result };
+    });
+}
+/** Repair only the original shared receipt. Never publish an outcome or acquire stop authority here. */
+export function confirmSharedCancellation(ctx, proof) {
+    return ctx.transaction(() => {
+        const operation = getOperation(ctx, proof.operationId);
+        if (!operation || operation.taskId !== proof.taskId || operation.launchToken !== proof.launchToken
+            || operation.terminalOutcome !== "cancelled" || operation.terminalEventId !== proof.eventId)
+            return;
+        const claim = sharedCancellationOwner(ctx, proof.operationId);
+        // Older writers stored only the fence. An authenticated retry supplies their exact key.
+        const key = claim?.requestKey ?? proof.requestKey;
+        if (!claim || !key || (proof.requestKey !== undefined && proof.requestKey !== key))
+            return;
+        const intent = getTaskCancellation(ctx, { owner: operation.owner, idempotencyKey: key });
+        if (!intent || intent.operationId !== operation.operationId || intent.taskId !== operation.taskId
+            || intent.expectedLaunchToken !== operation.launchToken || intent.idempotencyKey !== key
+            || !sameOwner(intent.owner, operation.owner) || intent.expectedTerminalRevision + 1 !== operation.terminalRevision)
+            return;
+        // A host that died after publishing stop.json never wrote even an unknown result.
+        if (intent.result?.terminal)
+            return intent;
+        const result = { status: "cancelled", terminal: true };
+        const changed = run(ctx, `UPDATE task_cancellation_requests SET state = 'stop-requested', result_json = ?
+            WHERE owner_key = ? AND request_key = ? AND operation_id = ?`, JSON.stringify(result), ownerKey(operation.owner), key, operation.operationId);
+        if (changed === 1)
+            return { ...intent, state: "stop-requested", result };
     });
 }
 export function unknownTaskCancellation(ctx, input) {

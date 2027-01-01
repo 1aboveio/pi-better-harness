@@ -130,6 +130,18 @@ test("the Server host-compatibility shard is selected by each catalog launch pat
   ]) assert.equal(selectAreas([path]).server, true, path);
 });
 
+test("extension source checks select the relevant native runners", () => {
+  for (const path of ["default-extension-policy.ts", "extension-paths.mjs", "tests/default-extension-policy.test.mjs", "tests/extension-paths.test.mjs"]) {
+    const areas = selectAreas([`packages/pi-better-subagents/${path}`]);
+    assert.ok(areas.sandbox && areas.windows, path);
+  }
+  for (const path of ["packages/pi-better-subagents/linux-private-group.ts", "packages/pi-better-server/test/foreground-catalog-launch.test.ts",
+    "packages/pi-better-server/test/support/foreground-catalog-sdk.mjs"]) assert.equal(selectAreas([path]).sandbox, true, path);
+  for (const path of ["packages/pi-better-server/src/runtime/windows-directory.ts", "packages/pi-better-server/test/windows-extension-source.test.ts"]) {
+    assert.equal(selectAreas([path]).windows, true, path);
+  }
+});
+
 test("Windows checks follow their packages, shared sources and generation scripts", () => {
   for (const path of [
     "packages/ssh-core/src/index.ts",
@@ -154,6 +166,7 @@ test("Windows checks follow their packages, shared sources and generation script
     "packages/pi-better-server/src/startup/stage-local.ts",
     "packages/pi-better-server/src/startup/managed-types.ts",
     "packages/pi-better-server/test/windows-runtime-directory.test.ts",
+    "packages/pi-better-server/test/support/windows-fixture-acl.ts",
     "packages/pi-better-server/test/startup-install.test.ts",
     "packages/pi-better-server/test/node-options.test.ts",
     "packages/harness-settings/runtime-mode.ts",
