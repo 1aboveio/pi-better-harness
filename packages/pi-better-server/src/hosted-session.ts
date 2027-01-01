@@ -67,6 +67,7 @@ export class HostedSession {
   private readonly activity: SessionActivity | undefined;
   private disposed = false;
   private runtimeReleased = false;
+  private disposal?: Promise<void>;
   private operations = 0;
   private readonly commandsInFlight = new Set<CommandWork>();
   private operationCounter = 0;
@@ -386,18 +387,28 @@ export class HostedSession {
   }
 
   /** Stop the running turn (if any) and release the session. The session file stays on disk. */
-  async dispose(options: { abort: boolean }): Promise<void> {
+  dispose(options: { abort: boolean }): Promise<void> {
+    return this.disposal ??= this.disposeRuntime(options.abort);
+  }
+
+  private async disposeRuntime(abort: boolean): Promise<void> {
     this.fence();
-    this.activity?.dispose();
     // Abort synchronously before releasing dialogs, so cancellation cannot resume a model/tool continuation.
-    const aborted = options.abort ? this.session.abort().catch(() => undefined) : Promise.resolve();
+    const aborted = abort ? this.session.abort().catch(() => undefined) : Promise.resolve();
     this.ui.cancelAll();
     await aborted;
-    this.unsubscribe();
-    this.log.flush();
-    this.listeners.clear();
-    this.runtimeReleased = true;
-    this.session.dispose();
+    try {
+      // The SDK's low-level dispose invalidates the context without notifying extensions.
+      const runner = this.session.extensionRunner;
+      if (runner.hasHandlers("session_shutdown")) await runner.emit({ type: "session_shutdown", reason: "quit" });
+    } finally {
+      this.activity?.dispose();
+      this.unsubscribe();
+      this.log.flush();
+      this.listeners.clear();
+      this.runtimeReleased = true;
+      this.session.dispose();
+    }
   }
 
   /** Match Pi's RPC input source for extension input handlers. */

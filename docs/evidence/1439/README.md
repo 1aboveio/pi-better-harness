@@ -92,12 +92,12 @@ and a failed prefix check on that request. `no-cache` must show zero real reuse
 and an unchanged prefix on all warm requests. Both controls must fail their
 corresponding assertions. The ordinary run forwards unmodified messages.
 
-Inspect `measurement` separately from `outcome` and `cleanupErrors`. On the
-tested native tree, after all Goal/Background request checks finish, daemon
-shutdown can exit 1 with a stale extension context in Goal's provider refresh.
-The report retains this as a cleanup failure. The command still reaps its
-children and removes the private directory. An installed qualification run
-requires a clean runtime shutdown as well as the request measurements.
+Inspect `measurement` separately from `outcome` and `cleanupErrors`. Earlier
+native runs passed the request checks and failed daemon shutdown with a stale
+extension context in Goal's provider refresh. Hosted disposal now awaits
+extension shutdown before invalidating that context. A successful run requires
+clean runtime shutdown as well as passing request measurements. The command
+reaps its children and removes the private directory on either outcome.
 
 ## Later A/B comparison
 

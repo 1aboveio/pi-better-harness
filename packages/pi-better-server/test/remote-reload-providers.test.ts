@@ -60,7 +60,7 @@ function providerExtension(env: ReturnType<typeof makeEnv>, version: string, act
   return path;
 }
 
-async function setup(t: TestContext, options?: (env: ReturnType<typeof makeEnv>) => Promise<DaemonOptions["sessionOptions"]>) {
+async function setup(t: TestContext, options?: (env: ReturnType<typeof makeEnv>) => Promise<DaemonOptions["sessionOptions"]> | undefined) {
   const previous = { ...process.env };
   const env = makeEnv();
   Object.assign(process.env, env.vars);
@@ -85,6 +85,65 @@ async function setup(t: TestContext, options?: (env: ReturnType<typeof makeEnv>)
   };
   return { env, oldPath, daemon, client, sessionId, hosted, trace, reload, command };
 }
+
+test("hosted extension lifetimes end before disposal across reload, reopen and daemon shutdown", { timeout: 15_000 }, async t => {
+  type Binding = {
+    refresh(): Promise<string | undefined>;
+    release(): void;
+    notify(): string | undefined;
+    shutdowns: string[];
+  };
+  const bindings: Binding[] = [];
+  const key = Symbol.for("test.hosted-extension-lifetime");
+  const shared = globalThis as unknown as Record<symbol, Binding[]>;
+  shared[key] = bindings;
+  t.after(() => { delete shared[key]; });
+  const f = await setup(t, env => {
+    writeFileSync(join(env.agentDir, "extensions", "lifetime.ts"), `export default function(pi) {
+      pi.on("session_start", (_event, ctx) => {
+        let release;
+        const pending = new Promise(resolve => { release = resolve; });
+        let observe = () => ctx.sessionManager.getSessionId();
+        const shutdowns = [];
+        globalThis[Symbol.for("test.hosted-extension-lifetime")].push({
+          refresh: () => pending.then(() => observe?.()),
+          release,
+          notify: () => observe?.(),
+          shutdowns,
+        });
+        pi.on("session_shutdown", async (event, retiring) => {
+          await new Promise(resolve => setImmediate(resolve));
+          shutdowns.push(event.reason + ":" + retiring.sessionManager.getSessionId());
+          observe = undefined;
+        });
+      });
+    }`);
+    return undefined;
+  });
+
+  for (const [index, reason, retire] of [
+    [0, "reload", () => f.reload()],
+    [1, "quit", () => f.client.call({ type: "close_session", sessionId: f.sessionId })],
+    [2, "quit", () => f.daemon.stop()],
+  ] as const) {
+    const binding = bindings[index]!;
+    assert.ok(binding, `extension session_start ran for ${reason} cycle ${index}`);
+    assert.equal(binding.notify(), f.sessionId, "current binding still observes its session");
+    const refresh = Promise.allSettled([binding.refresh()]);
+    await retire();
+    binding.release();
+    const [result] = await refresh;
+    await t.test(`${reason} ${index}: pending refresh is retired`, () => {
+      if (result!.status === "rejected") throw result!.reason;
+      assert.equal(result!.value, undefined);
+    });
+    await t.test(`${reason} ${index}: retained callback is retired`, () => assert.equal(binding.notify(), undefined));
+    await t.test(`${reason} ${index}: one shutdown with a live context`, () => {
+      assert.deepEqual(binding.shutdowns, [`${reason}:${f.sessionId}`]);
+    });
+    if (index === 1) await f.client.call({ type: "open_session", sessionId: f.sessionId });
+  }
+});
 
 test("removing a ready-registered provider leaves the real SDK session idle and reloadable", { timeout: 30_000 }, async t => {
   const f = await setup(t);
