@@ -1,0 +1,79 @@
+name: Release qualification dry run
+run-name: Qualification dry run for ${{ inputs.candidate_sha || github.sha }}
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full merge SHA on main (dispatch from main)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'push' && 'release-qualification-main' || format('release-qualification-manual-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  select:
+    name: Verify merged qualification request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    outputs:
+      request: ${{ steps.select.outputs.request }}
+      candidate_sha: ${{ steps.select.outputs.candidate_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Verify the selected SHA and its original PR checks
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: node scripts/release-qualification.mjs select
+
+  synthetic:
+    name: Run synthetic qualification workload
+    needs: select
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: qualification-code
+          persist-credentials: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.select.outputs.candidate_sha }}
+          path: qualification-candidate
+          persist-credentials: false
+
+      - name: Check both checkouts and record synthetic evidence
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          QUALIFICATION_REQUEST: ${{ needs.select.outputs.request }}
+        run: |
+          node qualification-code/scripts/release-qualification.mjs synthetic \
+            qualification-code qualification-candidate "$RUNNER_TEMP/qualification-synthetic.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qualification-synthetic-${{ needs.select.outputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qualification-synthetic.json
+          if-no-files-found: error
+          retention-days: 7
