@@ -287,6 +287,13 @@ host; otherwise the usual remote server-directory discovery applies.
 After a handoff, that original history stays read-only; resume a returned transcript
 using the path printed by `/harness-settings remote pull`. Disconnecting releases the connection
 without aborting the remote session or its work.
+
+Escape retrieves queued input and cancels the observed run in one request. If the run
+has changed, the server leaves the new run and its queue alone. Remote cancellation
+and dequeue require a client and server that support `cancel-run-v1`. Update both
+ends if either rejects the operation. If the connection drops before confirmation,
+reconnect and check the session before trying again.
+
 A lost connection disables remote commands; use `/harness-settings remote disconnect` to return
 locally, then connect again. There is no automatic server setup: provision the
 remote daemon, workspace and provider credentials separately.

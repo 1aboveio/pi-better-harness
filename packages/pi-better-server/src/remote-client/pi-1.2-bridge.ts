@@ -6,8 +6,8 @@ import { InteractiveMode } from "@earendil-works/pi-coding-agent";
  * or local AgentSession is created for a remote connection.
  *
  * RemoteSession must supply native synchronous read state and native session
- * methods, plus bindExtensions with remote command/UI routing. Queue clearing
- * may be asynchronous; if unsupported, abort still works but dequeue reports it.
+ * methods, plus bindExtensions with remote command/UI routing. Escape uses a
+ * single run-scoped dequeue and abort. Never retry an unconfirmed cancellation.
  * Its executeBash must execute remotely; its dispose must detach, not kill the
  * hosted session. Local extensions must honor Pi's session_shutdown contract.
  * Arbitrary extension-owned timers cannot be sandboxed by an in-process bridge.
@@ -307,26 +307,26 @@ class Controller implements Pi12Bridge {
     this.replace(this.mode, "restoreQueuedMessagesToEditor", async (options?: Native) => {
       if (this.changing || !this.remote) return 0;
       const remote = this.remote;
-      let restored = 0;
+      const pending = new Set(this.mode.compactionQueuedMessages);
       try {
-        const queue = await remote.clearQueue();
-        const all = [...queue.steering, ...queue.followUp, ...this.mode.compactionQueuedMessages.map((message: Native) => message.text)];
-        this.mode.compactionQueuedMessages = [];
-        restored = all.length;
-        if (restored) {
+        const queue = await remote.clearQueue({ abort: options?.abort === true });
+        if (this.remote !== remote || this.changing) return 0;
+        const all = [...queue.steering, ...queue.followUp];
+        this.mode.compactionQueuedMessages = this.mode.compactionQueuedMessages.filter((message: Native) => {
+          if (!pending.has(message)) return true;
+          all.push(message.text);
+          return false;
+        });
+        if (all.length) {
           const current = options?.currentText ?? this.mode.editor.getText();
           this.mode.editor.setText([all.join("\n\n"), current].filter((text: string) => text.trim()).join("\n\n"));
         }
         this.mode.updatePendingMessagesDisplay();
+        return all.length;
       } catch (error) {
-        this.mode.showError(`Remote queue could not be restored: ${String(error)}`);
-      } finally {
-        if (options?.abort) {
-          try { await remote.abort(); }
-          catch (error) { this.mode.showError(`Remote abort failed: ${String(error)}`); }
-        }
+        this.mode.showError(`Remote ${options?.abort ? "cancellation" : "dequeue"} not confirmed: ${String(error)}`);
+        return 0;
       }
-      return restored;
     });
     this.replace(this.mode, "handleDequeue", async () => {
       await this.mode.restoreQueuedMessagesToEditor();

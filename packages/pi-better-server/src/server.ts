@@ -12,7 +12,7 @@ import { ConnectionControl } from "./control.ts";
 import { checkHello, SERVER_VERSION } from "./handshake.ts";
 import { defaultServerDir, ensureServerDir, socketPathFor } from "./paths.ts";
 import { MoveService } from "./move/service.ts";
-import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, LineDecoder, MOVE_COMMANDS, type MoveCommand, type ServerMessage } from "./protocol.ts";
+import { CONTROL_COMMANDS, DAEMON_COMMANDS, encodeLine, failure, LineDecoder, MOVE_COMMANDS, type CancelRunCommand, type MoveCommand, type ServerMessage } from "./protocol.ts";
 import { SessionRegistry, type SessionRegistryOptions } from "./registry.ts";
 import { NativeClientHost, NATIVE_HOST_COMMANDS } from "./remote-client/host.ts";
 import { claimDaemonOwner, inspectDaemonOwner, ownerIdentityVerified, sameOwner, validateDaemonOwnerIdentity } from "./daemon-owner.ts";
@@ -801,13 +801,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
             });
             return reply({ sessionId, data });
           }
-          if (type === "clear_queue") return reply({ sessionId, data: hosted.session.clearQueue() });
-          if (type === "abort_compaction") {
-            hosted.session.abortCompaction();
-            return reply({ sessionId });
-          }
           const { sessionId: _addressed, ...rpc } = command;
-          const response = await hosted.handle(rpc as RpcCommand);
+          const response = await hosted.handle(rpc as RpcCommand | CancelRunCommand);
           send({ ...response, sessionId } as ServerMessage);
         } catch (error) {
           evidenceFailed = true;

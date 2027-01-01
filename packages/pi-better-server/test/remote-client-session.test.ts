@@ -611,6 +611,94 @@ test("real daemon: prompt acceptance does not wait for tool completion, events r
   assert.throws(() => session.recordBashResult(), /daemon owns persistence/);
 });
 
+test("retry and compaction Escape target the operation shown at keypress, never an unscoped fallback", async t => {
+  const f = await wire(t);
+  const session = await RemoteClientSession.connect(f.client, "session-a");
+  t.after(() => session.dispose());
+  await assert.rejects(session.clearQueue({ abort: true }), /Update the remote server/);
+  const retry = untilEvent(session, "auto_retry_start");
+  f.send({ sessionId: "session-a", seq: 11, event: { type: "auto_retry_start", attempt: 1, runId: "retry" } });
+  await retry;
+  await session.abortRetry();
+  const compact = untilEvent(session, "compaction_start");
+  f.send({ sessionId: "session-a", seq: 12, event: { type: "compaction_start", runId: "compact" } });
+  await compact;
+  await session.abortCompaction();
+  assert.deepEqual(f.calls.filter(c => /abort|cancel_run|clear_queue/.test(c.type))
+    .map(c => [c.type, c.action, c.expectedRunId]), [
+      ["cancel_run", "abort_retry", "retry"],
+      ["cancel_run", "abort_compaction", "compact"],
+    ]);
+});
+
+test("late Esc, dequeue and abort for A cannot touch B or its queued inputs", { timeout: 30_000 }, async t => {
+  const f = await hosted(t);
+  const session = await f.attach();
+  await session.prompt("tool first");
+  await waitFor("first tool started", gate(f.env, "first").started);
+  const { runId } = (await f.owner.call({ type: "get_state", sessionId: f.sessionId })).data;
+  assert.ok(runId);
+  const firstDone = untilEvent(session, terminalEvent);
+  gate(f.env, "first").release();
+  await firstDone;
+  await session.prompt("tool second");
+  await waitFor("second tool started", gate(f.env, "second").started);
+  await session.steer("B steering");
+  await session.followUp("B follow-up");
+  const call = (type: string, fields = {}) => f.owner.call({ type, sessionId: f.sessionId, ...fields });
+  for (const action of ["abort_and_dequeue", "dequeue", "abort", "abort_retry", "abort_compaction", "abort_bash"]) {
+    await assert.rejects(call("cancel_run", { expectedRunId: runId, action }), /run changed/);
+  }
+  for (const type of ["abort", "clear_queue", "abort_retry", "abort_compaction", "abort_bash"]) {
+    await assert.rejects(call(type), /unscoped/i);
+  }
+  await assert.rejects(call("cancel_run", { action: "abort" }), /expectedRunId/);
+  const { state } = (await call("client_snapshot")).data;
+  assert.notEqual(state.runId, runId);
+  assert.equal(state.isStreaming, true);
+  assert.deepEqual(state.steering, ["B steering"]);
+  assert.deepEqual(state.followUp, ["B follow-up"]);
+  const answered = untilEvent(session, "message_end", event =>
+    event.message.role === "assistant" && event.message.content.some((b: any) => b.text === "echo:B follow-up"));
+  gate(f.env, "second").release();
+  await answered;
+  await session.waitForIdle();
+  assert.ok(session.messages.some(m => m.role === "user" && (typeof m.content === "string"
+    ? m.content === "B steering" : m.content.some((b: any) => b.text === "B steering"))));
+});
+
+test("Esc from a mid-run snapshot returns A's messages without clearing B's cache on a late reply", { timeout: 30_000 }, async t => {
+  const f = await hosted(t);
+  await f.owner.call({ type: "prompt", message: "tool original", sessionId: f.sessionId });
+  await waitFor("original tool started", gate(f.env, "original").started);
+  const client = await f.client();
+  const session = await f.attach(client);
+  await session.steer("original steering");
+  await session.followUp("original follow-up");
+  const call = client.call.bind(client);
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  client.call = async command => {
+    const response = await call(command);
+    if (command.type === "cancel_run") await delayed;
+    return response;
+  };
+  const done = untilEvent(session, terminalEvent);
+  const restoring = session.clearQueue({ abort: true });
+  await done;
+  assert.ok(gate(f.env, "original").finished());
+  await session.prompt("tool next");
+  await waitFor("next tool started", gate(f.env, "next").started);
+  await session.steer("next steering");
+  await waitFor("new queue", () => session.pendingMessageCount === 1);
+  release();
+  assert.deepEqual(await restoring, { steering: ["original steering"], followUp: ["original follow-up"] });
+  assert.deepEqual(session.getSteeringMessages(), ["next steering"]);
+  assert.equal(session.isStreaming, true);
+  gate(f.env, "next").release();
+  await session.waitForIdle();
+});
+
 test("real daemon: asynchronous queue restoration clears only the remote queued messages", { timeout: 30_000 }, async t => {
   const f = await hosted(t);
   const session = await f.attach();
