@@ -450,10 +450,12 @@ test("attach tears down local work, gates native commands, and routes bash with 
   await assert.rejects(f.local.executeBash("must not run"), /outgoing local executor is disposed/);
   await f.mode.cycleThinkingLevel();
   assert.equal(f.remote.thinkingLevel, "high");
-  f.remote.clearQueue = async () => { throw new Error("clear_queue unsupported"); };
+  let requested: unknown;
+  f.remote.clearQueue = async (options?: unknown) => { requested = options; throw new Error("connection closed"); };
   await f.mode.restoreQueuedMessagesToEditor({ abort: true });
-  assert.equal(f.events.includes("abort-remote"), true);
-  assert.equal(f.events.some(value => value.includes("clear_queue unsupported")), true);
+  assert.deepEqual(requested, { abort: true });
+  assert.equal(f.events.includes("abort-remote"), false);
+  assert.equal(f.events.some(value => value.includes("cancellation not confirmed")), true);
   const abortCount = f.events.filter(value => value === "abort-remote").length;
   await f.controller.disconnect();
   assert.equal(f.mode.handleClearCommand, newCommand);
@@ -468,6 +470,26 @@ test("attach tears down local work, gates native commands, and routes bash with 
   const count = f.events.length;
   await f.controller.disconnect();
   assert.equal(f.events.length, count);
+});
+
+test("an Esc reply cannot take a newer local queue or overwrite a draft typed while waiting", async () => {
+  const f = await captured();
+  await f.controller.attach(f.remote);
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.remote.clearQueue = async () => {
+    await blocked;
+    return { steering: ["remote input"], followUp: [] };
+  };
+  f.mode.compactionQueuedMessages = [{ text: "earlier local input" }];
+  const restoring = f.mode.restoreQueuedMessagesToEditor({ abort: true });
+  f.mode.compactionQueuedMessages.push({ text: "newer local input" });
+  f.mode.editor.setText("current draft");
+  release();
+  assert.equal(await restoring, 2);
+  assert.equal(f.mode.editor.getText(), "remote input\n\nearlier local input\n\ncurrent draft");
+  assert.deepEqual(f.mode.compactionQueuedMessages, [{ text: "newer local input" }]);
+  await f.controller.disconnect();
 });
 
 test("remote built-ins fail closed for whitespace, arguments, case variants, and direct UI calls", async () => {

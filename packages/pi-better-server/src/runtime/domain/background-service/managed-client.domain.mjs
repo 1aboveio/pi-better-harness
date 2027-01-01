@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { backgroundDigest, backgroundParametersDigest, canonicalSupervisorSessionFile } from "./managed-authority.domain.mjs";
 import { readAdmissionStartToken, readProcessStartTokenFresh } from "./process-identity.domain.mjs";
-import { currentForegroundSandboxPolicy, FOREGROUND_SANDBOX_POLICY_CHANNEL } from "./sandbox.domain.mjs";
+import { currentForegroundSandboxPolicy, watchForegroundSandboxPolicy } from "./sandbox.domain.mjs";
 import { backgroundListNeedsHistory, backgroundObservation, subscribeBackgroundObservation } from "./work-observation.domain.mjs";
 import { supervisorConsultTool, supervisorOutcome } from "./ci-observation.domain.mjs";
 import { isHostedRuntime, observedProfile, supervisorFeatureEnabled, verifyRuntimeOwner, waitForProfile } from "./shared-runtime-profile.domain.mjs";
@@ -117,17 +117,14 @@ export async function requestBackgroundTool(pi, ctx, key, tool, params, paramete
         const staged = `${path}.tmp`;
         writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
         renameSync(staged, path);
-        let checking = false;
-        off = pi.events.on(FOREGROUND_SANDBOX_POLICY_CHANNEL, () => {
-            if (checking)
-                return;
-            checking = true;
+        const policyDigest = backgroundDigest(policy ?? null);
+        off = watchForegroundSandboxPolicy(pi, (published, invalid) => {
             try {
-                if (backgroundDigest(currentForegroundSandboxPolicy(pi) ?? null) !== backgroundDigest(policy ?? null))
+                if (invalid || backgroundDigest(published ?? null) !== policyDigest)
                     rmSync(path, { force: true });
             }
-            finally {
-                checking = false;
+            catch {
+                client.close();
             }
         });
         signal?.throwIfAborted();

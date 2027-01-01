@@ -8,6 +8,7 @@
 | Which tools a task loads, which provider supplies them, and whether an operation is allowed | [Harness 0027 · Sandbox](0027-sandbox-tools-and-permissions.md) |
 | Who owns a Background task, what counts as progress, and when a stall, wait or completion produces an event | [Harness 0028 · Background tasks](0028-background-task-policy.md) |
 | When a frontend connects, how the shared server recovers work, and how a notification reaches its session after a disconnect | [Harness 0029 · Server and notifications](0029-notification-delivery.md) |
+| How hosted sessions recover user input and why native AgentSession comes before the optional Pi Durable executor | [Harness 0043 · Hosted session executors](0043-hosted-session-executors.md) |
 | How an opted-in session gets a read-only investigation, a durable follow-up and human-approved steering | [Harness 0037 · Investigative Supervisor](0037-investigative-supervisor.md) |
 | When the foreground continues, waits, pauses or completes, and how Todo and acceptance evidence affect that decision | [Harness 0030 · Goal and Todo](0030-goal-and-todo-lifecycle.md) |
 | How Recap summarizes a settled run and preserves foreground context and cache identity | [Harness 0031 · Session recaps](0031-isolated-session-recaps.md) |
@@ -29,6 +30,7 @@ When a worker parks on a Background task, the Background policy determines when 
 | Goal and Todo storage | [Harness 0018 · Outcome, Todo and the Goal bridge](0018-harness-outcome-todo.md) defines record ownership, branch restoration and the durable work ledger. |
 | Assignment coordination | [Harness 0020 · Observed waits](0020-observed-waits-retain-an-owner.md) defines wait ownership, fenced resumption, repair and the terminal transaction. [0022 · Assignment progress](0022-assignment-progress-projection.md) defines completion evidence and how consumers read the outcome. |
 | Runtime performance | [Harness 0032 · Plugin and runtime performance design](0032-runtime-performance-design.md) defines who owns repeated work, when to refresh shared data and how to bound recovery. |
+| Release qualification | [Harness 0042 · Qualifying a merged commit for release](0042-post-merge-runtime-qualification.md) defines the stability checks for a green SHA, Subagent resource limits and final package verification. |
 | Server implementation | [Harness 0023 · Unified server runtime](0023-unified-server-runtime.md) covers process ownership, build compatibility and recovery. |
 | Embedded runtime | [Harness 0036 · Process-local runtime hosts](0036-process-local-runtime-hosts.md) covers generation retention, Doctor checks and the planned handoff between Embedded hosts. |
 | Worker supervision | [Subagents 0002 · Process-group health](../../packages/pi-better-subagents/docs/adr/0002-process-group-only-subagent-health.md) defines the evidence for orphaned and lost processes. [Subagents 0004 · Run timing](../../packages/pi-better-subagents/docs/adr/0004-harness-owned-run-timing.md) defines deadlines, hard timeouts and alerts. |

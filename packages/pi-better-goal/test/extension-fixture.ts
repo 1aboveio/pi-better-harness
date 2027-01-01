@@ -15,18 +15,31 @@ const wakeSettings = [
   "PI_BETTER_EXTENSION_DISABLE_WAKE",
   "PI_BETTER_GOAL_IDLE_CONTINUATION_DELAY_MS",
   "PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES",
-];
-const previous = wakeSettings.map((key) => [key, process.env[key]] as const);
-let loaded: typeof import("../src/index.js");
-try {
-  for (const key of wakeSettings) delete process.env[key];
-  loaded = await import("../src/index.js");
-} finally {
-  for (const [key, value] of previous) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+  "PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS",
+] as const;
+
+type WakeSettings = Partial<Record<typeof wakeSettings[number], string>>;
+
+export async function loadGoalExtension(settings: WakeSettings = {}): Promise<typeof import("../src/index.js")> {
+  const previous = wakeSettings.map((key) => [key, process.env[key]] as const);
+  try {
+    for (const key of wakeSettings) {
+      if (settings[key] === undefined) delete process.env[key];
+      else process.env[key] = settings[key];
+    }
+    // Give each configuration its own module cache entry.
+    const url = new URL("../src/index.ts", import.meta.url);
+    url.search = new URLSearchParams(settings).toString();
+    return await import(url.href);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 }
+
+const loaded = await loadGoalExtension();
 export default loaded.default;
 export const goalArgumentCompletions = loaded.goalArgumentCompletions;
 

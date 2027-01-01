@@ -71,21 +71,31 @@ export function observeSandboxPermissions(pi) {
     const bus = busOf(pi);
     if (!bus || mirrors.has(bus))
         return;
-    const mirror = {};
+    const mirror = { listeners: new Set() };
     mirrors.set(bus, mirror);
     bus.on(SANDBOX_POLICY_CHANNEL, (data) => {
         try {
             const next = readPolicy(data);
-            if (next) {
-                mirror.policy = next;
-                mirror.error = undefined;
-            }
+            if (!next)
+                return;
+            mirror.policy = next;
+            mirror.error = undefined;
         }
         catch (error) {
             mirror.error = error;
         }
+        for (const listener of [...mirror.listeners])
+            listener(mirror.policy, mirror.error !== undefined);
     });
     bus.emit(SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
+}
+export function watchSandboxPermissions(pi, listener) {
+    const bus = busOf(pi);
+    const mirror = bus ? mirrors.get(bus) : undefined;
+    if (!mirror)
+        return () => { };
+    mirror.listeners.add(listener);
+    return () => { mirror.listeners.delete(listener); };
 }
 export function currentSandboxPermissions(pi) {
     observeSandboxPermissions(pi);
