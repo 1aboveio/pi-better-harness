@@ -270,14 +270,25 @@ The bound applies to automatic Goal continuations, not other extensions'
 callback delivery: a held Goal may still receive and inspect background results,
 but those turns do not reopen its autonomous loop.
 
-Configure the number of identical retries after the initial outcome with:
+Set the two limits independently before starting Pi. For example, allow up to
+50 automatic sends while stopping after three consecutive identical retries.
 
 ```sh
-PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES=10
+export PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES=3
+export PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS=50
 ```
 
-Set it to `0` to hold after the first repeated identical outcome. Invalid or
-negative values fall back to the default.
+Both settings accept integers from 0 through 9,007,199,254,740,991 (JavaScript's
+largest safe integer). An unset, blank or invalid retry limit defaults to 10.
+An unset, blank or invalid send limit inherits the effective retry limit.
+Setting either limit to 0 holds automatic continuation at the first check,
+even after a new result. Goal kickoff and `/goal resume` remain available.
+
+Each automatic send counts, including a wake after background work finishes.
+New results can reset the retry count without restoring any sends. Before a
+hold, a verified workflow step that was originally open can renew the send
+allowance once when it succeeds. Use `/goal` to check both counts and see
+which limit stopped automatic continuation.
 
 Configure the base delay with `PI_BETTER_GOAL_IDLE_CONTINUATION_DELAY_MS`.
 Calculated delays saturate at Node's timer limit, 2,147,483,647 ms, so a large
