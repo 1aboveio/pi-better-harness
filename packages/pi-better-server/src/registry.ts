@@ -47,6 +47,7 @@ export interface SessionRegistryOptions {
   log?: (message: string) => void;
   /** Bounds for each session's replay ring and on-disk event log. */
   eventLog?: EventLogOptions;
+  canDispatchInput?: () => boolean;
 }
 
 /**
@@ -285,6 +286,7 @@ export class SessionRegistry {
   private async closeNow(sessionId: string): Promise<void> {
     const entry = this.entries.get(sessionId);
     if (!entry) throw new Error(`Unknown session: ${sessionId}`);
+    this.inputs.withdrawPending(sessionId);
     await this.releaseLive(sessionId, true);
     entry.status = "closed";
     entry.activityBusy = false;
@@ -453,7 +455,10 @@ export class SessionRegistry {
         if (this.live.get(entry.sessionId) !== runtime || runtime.isDisposed) return;
         if (kind === "work") this.workChanged(entry.sessionId);
         else this.touch(entry.sessionId, kind !== "metadata");
-      }, activity, { store: this.inputs, sessionId: entry.sessionId, ownershipEpoch: () => this.ownership.get(entry.sessionId).epoch, log: this.log });
+      }, activity, { store: this.inputs, sessionId: entry.sessionId, writerEpoch: () => {
+        const owner = this.ownership.get(entry.sessionId);
+        return owner.state === "owned" ? owner.epoch : undefined;
+      }, canDispatch: () => !this.stopping && (this.options.canDispatchInput?.() ?? true), log: this.log });
       hosted = runtime;
       await runtime.bindUi();
       this.live.set(entry.sessionId, runtime);
@@ -462,6 +467,7 @@ export class SessionRegistry {
       entry.activityBusy = runtime.executionActive;
       entry.sessionFile = session.sessionFile ?? entry.sessionFile;
       this.persist();
+      if (!manager) runtime.recoverInputs();
       return runtime;
     } catch (error) {
       this.maintenance.revokeManager(sessionManager);

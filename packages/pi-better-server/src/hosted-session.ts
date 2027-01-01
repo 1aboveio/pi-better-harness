@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { VERSION as PI_VERSION, type AgentSession, type AgentSessionEvent, type RpcCommand, type RpcResponse, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { EventLog, LoggedEvent, Replay } from "./event-log.ts";
-import type { HostedInputStore } from "./hosted-input-store.ts";
+import type { HostedInputStore, PendingHostedInput } from "./hosted-input-store.ts";
 import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type CancelRunCommand, type CancellationReceipt, type RetrievedQueue, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
 import { assertHostedAdmission, fenceHostedSession, reloadHostedSession, hostedCacheReasons } from "./maintenance.ts";
 import { NativeInputReceipts } from "./native-input-receipts.ts";
@@ -11,7 +12,10 @@ import { UiBridge, type PendingDialog } from "./ui-bridge.ts";
 
 type Listener = (logged: LoggedEvent) => void;
 type CommandWork = { kind: string; dialogs: number; id: number; startedAt: number };
-type InputScope = { store: HostedInputStore; sessionId: string; ownershipEpoch: () => number; log: (message: string) => void };
+type InputScope = { store: HostedInputStore; sessionId: string; writerEpoch: () => number | undefined;
+  canDispatch: () => boolean; log: (message: string) => void };
+type InputTarget = { ownershipEpoch: number; generation: string; runId: string; turnActive: boolean;
+  cwd: string; sessionFile: string | null; leafId: string | null };
 type PromptOptions = { images?: RpcCommandImages; streamingBehavior?: "steer" | "followUp" };
 
 function ok(id: string | undefined, command: string, data?: unknown): RpcResponse {
@@ -103,6 +107,7 @@ export class HostedSession {
   private readonly inputs?: InputScope;
   private readonly inputReceipts?: NativeInputReceipts;
   private readonly inputReplies = new Map<string, Promise<RpcResponse>>();
+  private recoveringInputs?: { idleRunId: string; pending: PendingHostedInput[] };
 
   constructor(session: AgentSession, log: EventLog, onActivity: (kind?: "work" | "metadata") => void, activity?: SessionActivity,
     inputs?: InputScope) {
@@ -576,11 +581,12 @@ export class HostedSession {
 
   private async applyCancellation(command: CancelRunCommand): Promise<{ status: "accepted" | "terminated"; queue?: RetrievedQueue }> {
     const { session } = this;
-    const { action } = command;
+    const { action, expectedRunId } = command;
     if (action === "abort_bash") session.abortBash();
     else if (action === "abort_retry") session.abortRetry();
     else if (action === "abort_compaction") session.abortCompaction();
     else {
+      if (action !== "abort") this.withdrawPendingInputs(expectedRunId);
       const queue = action === "abort" ? undefined : session.clearQueue();
       // Dequeue and initiation are synchronous. Check the target again after
       // clearQueue emits its update, before calling into Pi's abort path.
@@ -593,7 +599,71 @@ export class HostedSession {
     return { status: "accepted" };
   }
 
-  private async submitInput(command: HostedInputCommand, { store, sessionId, ownershipEpoch }: InputScope): Promise<RpcResponse> {
+  private inputTarget(ownershipEpoch: number): InputTarget {
+    const manager = this.session.sessionManager;
+    const file = manager.getSessionFile();
+    // Before Pi's first write, reopening recreates the empty manager with a new filename.
+    const sessionFile = file && manager.isPersisted() && existsSync(file) ? file : null;
+    return { ownershipEpoch, generation: this.generation, runId: this.runId,
+      turnActive: this.turnActive || this.runStarted || this.session.isCompacting,
+      cwd: manager.getCwd(), sessionFile, leafId: sessionFile ? manager.getLeafId() : null };
+  }
+
+  /** Run once when the original session is hosted. Pi's active run cannot be resumed. */
+  recoverInputs(): void {
+    const scope = this.inputs;
+    if (!scope || !scope.canDispatch()) return;
+    const pending = scope.store.pending(scope.sessionId);
+    if (pending.length === 0) return;
+    const idleRunId = this.runId;
+    this.recoveringInputs = { idleRunId, pending };
+    void this.recoverPendingInputs(scope, pending, idleRunId).catch(error => {
+      scope.log(`session ${scope.sessionId}: hosted input recovery stopped: ${String(error)}`);
+    }).finally(() => { this.recoveringInputs = undefined; });
+  }
+
+  private recoveryRefusal(scope: InputScope, original: InputTarget, idleRunId: string, superseded: number): string | undefined {
+    const epoch = scope.writerEpoch();
+    if (epoch === undefined || original.ownershipEpoch !== epoch) return "Hosted input writer changed";
+    const current = this.inputTarget(epoch);
+    if (this.session.sessionManager.getSessionId() !== scope.sessionId || original.cwd !== current.cwd || original.sessionFile !== current.sessionFile ||
+        original.leafId !== current.leafId || original.turnActive || current.turnActive || current.runId !== idleRunId || superseded) {
+      return "Hosted input original run target is no longer available";
+    }
+  }
+
+  private async recoverPendingInputs(scope: InputScope, pending: PendingHostedInput[], idleRunId: string): Promise<void> {
+    for (const { messageId, target, payload, superseded } of pending) {
+      if (this.disposed || !scope.canDispatch()) return;
+      const original = JSON.parse(target) as InputTarget;
+      const reason = this.recoveryRefusal(scope, original, idleRunId, superseded);
+      if (reason) {
+        scope.store.invalidate(scope.sessionId, messageId, reason);
+        continue;
+      }
+      assertHostedAdmission(this.session);
+      const command = JSON.parse(payload) as HostedInputCommand;
+      const reply = this.dispatchInput(command, messageId, scope);
+      if (!this.inputReplies.has(messageId)) return;
+      await reply;
+    }
+  }
+
+  private withdrawPendingInputs(runId: string): void {
+    const scope = this.inputs;
+    if (!scope) return;
+    scope.store.withdrawPending(scope.sessionId, { generation: this.generation, runId });
+    const recovering = this.recoveringInputs;
+    if (recovering?.idleRunId !== runId) return;
+    // Dequeue also covers the original idle targets currently being restored into this idle queue.
+    for (const { messageId, target, superseded } of recovering.pending) {
+      const original = JSON.parse(target) as InputTarget;
+      if (!this.recoveryRefusal(scope, original, runId, superseded)) scope.store.withdrawOne(scope.sessionId, messageId);
+    }
+  }
+
+  private async submitInput(command: HostedInputCommand, scope: InputScope): Promise<RpcResponse> {
+    const { store, sessionId } = scope;
     const { id, type, expectedRunId, retryOnly, message, images } = command;
     const messageId = command.messageId === undefined ? randomUUID() : command.messageId;
     const streamingBehavior = type === "prompt" ? command.streamingBehavior : undefined;
@@ -609,7 +679,6 @@ export class HostedSession {
       return reject("Invalid hosted input payload");
     }
     const payload = JSON.stringify({ type, message, images: images?.map(({ type, data, mimeType }) => ({ type, data, mimeType })), streamingBehavior, expectedRunId });
-    const uncertain = () => reject("Hosted input was accepted, but its Pi outcome is unknown. This message ID will not be delivered again.");
     let existing;
     try {
       // All socket dispatches share this owner. Keep the lookup, target selection and
@@ -617,10 +686,11 @@ export class HostedSession {
       existing = store.lookup(sessionId, messageId);
       if (!existing) {
         if (retryOnly) return reject("No hosted input with that message ID in this session");
+        if (this.recoveringInputs) return reject("Hosted input recovery in progress; retry after recovery finishes");
+        const epoch = scope.writerEpoch();
+        if (epoch === undefined || !scope.canDispatch()) return reject("Hosted input writer is unavailable");
         if (expectedRunId !== undefined && !this.matchesRunTarget(expectedRunId)) return reject("Remote run changed; hosted input skipped");
-        const target = JSON.stringify({ ownershipEpoch: ownershipEpoch(), generation: this.generation, runId: this.runId,
-          leafId: this.session.sessionManager.getLeafId(), turnActive: this.turnActive });
-        store.claim(sessionId, messageId, target, payload);
+        store.claim(sessionId, messageId, JSON.stringify(this.inputTarget(epoch)), payload);
       }
     } catch {
       return reject("Hosted input storage unavailable; no input was handed to Pi by this request");
@@ -629,13 +699,29 @@ export class HostedSession {
       if (existing.payload !== payload) return reject("Hosted input message ID already used for a different request");
       const pending = this.inputReplies.get(messageId);
       const response = pending ? await pending : existing.response ? JSON.parse(existing.response) as RpcResponse : undefined;
-      if (!response) return uncertain();
+      if (!response) return existing.reason ? reject(existing.reason)
+        : existing.state === "pending" ? reject("Hosted input was accepted and is pending dispatch") : this.uncertainInput(command);
       const { id: _original, ...result } = response;
       return { ...result, ...(id !== undefined ? { id } : {}) };
     }
+    return this.dispatchInput(command, messageId, scope);
+  }
+
+  private uncertainInput(command: HostedInputCommand): RpcResponse {
+    return fail(command.id, command.type, "Hosted input was accepted, but its Pi outcome is unknown. This message ID will not be delivered again.");
+  }
+
+  private dispatchInput(command: HostedInputCommand, messageId: string, { store, sessionId, canDispatch }: InputScope): Promise<RpcResponse> {
+    const pending = (error: string) => Promise.resolve(fail(command.id, command.type, error));
+    if (this.disposed || !canDispatch()) return pending("Hosted input was accepted and is pending dispatch");
+    try {
+      if (!store.beginAttempt(sessionId, messageId)) return pending("Hosted input is no longer pending dispatch");
+    } catch {
+      return pending("Hosted input was accepted, but its dispatch could not be recorded; inspect the original receipt");
+    }
     const reply = this.execute(command, messageId).then(response => {
       try { store.complete(sessionId, messageId, response); }
-      catch { return uncertain(); }
+      catch { return this.uncertainInput(command); }
       return response;
     }).finally(() => this.inputReplies.delete(messageId));
     this.inputReplies.set(messageId, reply);

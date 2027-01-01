@@ -212,7 +212,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
       }
       return workModel;
     };
-    registry = new SessionRegistry({ serverDir, sessionOptions: options.sessionOptions, eventLog: options.eventLog, log, sessionIdleMs: config.sessionIdleMs, now, workClient: () => createLocalWorkClient(work(), realpathSync(getAgentDir())) });
+    let draining = false;
+    registry = new SessionRegistry({ serverDir, sessionOptions: options.sessionOptions, eventLog: options.eventLog, log, sessionIdleMs: config.sessionIdleMs, now, canDispatchInput: () => !draining, workClient: () => createLocalWorkClient(work(), realpathSync(getAgentDir())) });
     await registry.resumeAll();
     const nativeHost = new NativeClientHost(registry);
     // Structural port permits independent integration with the shared maintenance owner.
@@ -319,7 +320,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
     }));
     options.rpcEvidence?.bind(() => ({ lanes: controlStore.budget.metrics().lanes,
       read: workModel?.metrics().executor, observation: workModel?.observation().status }));
-    let draining = false;
     let idleStopping = false;
     let idleEvidence: unknown;
     const runtimeClients = new Map<Socket, string>();
