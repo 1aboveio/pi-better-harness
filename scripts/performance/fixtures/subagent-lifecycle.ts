@@ -1,3 +1,3 @@
-import { testContinuationRecovery } from "../../../packages/pi-better-server/test/runtime-subagent-park-fixture.ts";
+import { temporarySubagentFixture, testContinuationRecovery } from "../../../packages/pi-better-server/test/runtime-subagent-park-fixture.ts";
 
-testContinuationRecovery("parent");
+testContinuationRecovery("parent", temporarySubagentFixture);

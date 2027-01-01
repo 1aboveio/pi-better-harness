@@ -51,7 +51,10 @@ export default function offline(pi: ExtensionAPI) {
       const resumed = context.messages.some((m: any) => m.role === "toolResult" && m.toolName === "wait_for_operations");
       const bootstrapGate = process.env.CONTINUATION_BOOTSTRAP_GATE;
       const writerGate = process.env.CONTINUATION_WRITER_GATE;
-      if (!resumed && turn === 2 && writerGate && !existsSync(writerGate)) {
+      if (process.env.CONTINUATION_CANCEL === "1") {
+        // Leave the first streaming request in flight until the normal stop tool cancels it.
+        if (turn !== 1) throw new Error("Cancelled fixture unexpectedly requested another model turn");
+      } else if (!resumed && turn === 2 && writerGate && !existsSync(writerGate)) {
         writeFileSync(`${writerGate}.entered`, JSON.stringify({ pid: process.pid }));
         const watcher = watch(process.env.LAUNCH_WORKSPACE!, () => {
           if (existsSync(writerGate)) { watcher.close(); finish(); }

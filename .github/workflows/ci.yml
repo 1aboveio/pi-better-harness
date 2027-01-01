@@ -106,7 +106,7 @@ jobs:
 
   runtime-lifecycle:
     needs: changes
-    if: needs.changes.outputs.runtime_lifecycle != 'docs-only'
+    if: ${{ !cancelled() && !inputs.windows_corporate && (needs.changes.result != 'success' || needs.changes.outputs.runtime_lifecycle != 'docs-only') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

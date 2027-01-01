@@ -75,7 +75,8 @@ comparisons. Run this fixture locally with private state.
 
 `runtime-lifecycle` runs on Ubuntu for code PRs and manual CI runs. The existing
 `ci` check accepts a skip only for a nonempty prose diff between verified PR
-trees. A run must succeed and validate the complete report against the checked-out
+trees. Selector failure still runs the common job and fails the aggregate.
+A run must succeed and validate the complete report against the checked-out
 revision. CI retains the report, per-case measurements and workload logs.
 
 Replay on Linux with Node 24 and Python 3 after `npm ci`. Use a fresh evidence
@@ -103,7 +104,9 @@ failure.
 | `background-legacy` | Existing terminal-publication tests count legacy maintenance separately and require zero legacy index checks in their publication window. |
 | `policy-grants` | Hold 1 and 16 admissions at the transport boundary. Require one publication for a snapshot request. Restrict and restore policy, then verify old grants are revoked and callbacks are disposed. |
 | `receipt-recovery`, `expiry-backoff` | Recover an exact Background result and persist the owner receipt. Advance virtual time for expiry and bounded retries. |
-| `subagent-park-resume`, `runtime-cancel` | Use the scripted provider and real Pi worker to spawn, park and resume. Run authorized cancellation through the runtime socket. |
+| `receipt-replay` | Terminate the native owner after Pi persists the completion and before its receipt RPC reaches the Daemon. Reopen the same session, observe the same event ID, and require one transcript entry, terminal revision and execution. |
+| `subagent-park-resume`, `subagent-cancel` | Use the scripted provider with a real Managed Pi worker. Park and resume the saved conversation, or call `subagent_stop` while the original worker is still live. |
+| `runtime-cancel` | Exercise authorized Background cancellation through the runtime socket. |
 
 The inventory reads workspace manifests and discovers worker entry files and
 direct worker URL registrations. `runtime-pr-cases.json` assigns each exact entry

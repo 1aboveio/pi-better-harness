@@ -36,8 +36,7 @@ try {
     const scratch = mkdtempSync(join(tmpdir(), "pi-pr-"));
     let observation;
     try {
-      const cwd = id === "subagent-park-resume" ? join(root, "packages/pi-better-server") : root;
-      const child = spawn("python3", [watchdog, dir, cwd, JSON.stringify(limits), process.execPath,
+      const child = spawn("python3", [watchdog, dir, root, JSON.stringify(limits), process.execPath,
         "--import", "tsx", "--import", isolate, work, id, fault, String(seed ?? "")], {
         cwd: root, stdio: "inherit",
         env: { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, PI_OFFLINE: "1",

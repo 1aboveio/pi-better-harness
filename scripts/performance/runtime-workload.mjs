@@ -34,6 +34,8 @@ const cases = {
     "a failed stop does not suppress the next one and a replacement host finishes both",
   ]],
   "subagent-park-resume": ["./fixtures/subagent-lifecycle.ts", ["managed worker continuation recovery: parent"]],
+  "subagent-cancel": ["./fixtures/subagent-cancel.ts", ["managed worker continuation recovery: cancel"]],
+  "receipt-replay": ["./fixtures/background-receipt.ts", ["the same Background completion is reoffered after accepted delivery loses its receipt"]],
   "runtime-cancel": [serverTests + "runtime-cancellation.test.ts", [
     "registered stop tool cancels through authorized socket and another connection recovers the exact receipt",
     "real Pi SDK loads the Background extension and executes the socket cancellation tool",
