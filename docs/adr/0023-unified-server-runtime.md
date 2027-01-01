@@ -10,6 +10,8 @@
 
 由每个 canonical Pi agent 目录的单个 `pi-better-server` 统一承担 Subagents 与 Background Tasks 的共享状态索引、投影、机械监督和恢复调度，并保留按需会话托管。普通本地 Pi 通过轻量客户端接入，不因此创建 HostedSession。共享 coordinator 保留领域事实；现有任务 runner、writer lease、权限和执行 token 保留各自职责。
 
+托管会话按 [ADR 0043](0043-hosted-session-executors.md) 先在原生 `AgentSession` 上实现消息确认和恢复，再通过适配层接入可选的 Pi Durable。执行器选择不改变本机 Server 的进程归属，也不改变普通前台会话的启动方式。
+
 server 内的 Catalog 管理模块统一读取、校验、解析和持久修改 Role 与 Named Agent 定义。Markdown 定义和 catalog `settings.json` 继续保存在个人或可信项目目录；内置定义随固定构建发布且只读，不把它们迁入运行状态数据库。项目、信任上下文与会话分支设置参与解析作用域，不能只按 agent ID 缓存。Pi 的 `/agents` 与 CLI 负责交互；会话临时设置仍属于原会话分支。每次 launch 冻结实际使用的 catalog snapshot 和 LaunchRecipe，定义修改不改变已执行或正在执行的 attempt，也不增加工具、sandbox 或其他权限。
 
 选择复用 server，是因为它已有本地 socket、单实例所有权、会话与活动管理、固定构建及安全升级。另加 runtime daemon 会重复这些职责；仅扩展前台选主则仍把全局工作耦合到某个用户会话的生命周期。
