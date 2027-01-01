@@ -102,12 +102,16 @@ export class NativeHostedExecutor implements HostedExecutor {
 
   private startPrompt(message: string, options: ExecutionInputOptions, messageId: string | undefined,
     onLateError: (error: string) => void): Promise<unknown> {
-    if (this.turnActive && !options.streamingBehavior) {
+    const { streamingBehavior } = options;
+    if (streamingBehavior !== undefined && streamingBehavior !== "steer" && streamingBehavior !== "followUp") {
+      return Promise.reject(new Error("Invalid streamingBehavior. Specify 'steer' or 'followUp'."));
+    }
+    if (this.turnActive && streamingBehavior === undefined) {
       return Promise.reject(new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."));
     }
-    if (this.turnActive && options.streamingBehavior && !this.isStreaming) {
+    if (this.turnActive && streamingBehavior !== undefined && !this.isStreaming) {
       // Queue for the starting turn instead of letting Pi start another run during preflight.
-      return this.queueInput(options.streamingBehavior, message, options.images, messageId);
+      return this.queueInput(streamingBehavior, message, options.images, messageId);
     }
     this.promptsInFlight++;
     return new Promise((resolve, reject) => {
@@ -124,7 +128,7 @@ export class NativeHostedExecutor implements HostedExecutor {
       };
       const sdkOptions = {
         images: options.images,
-        streamingBehavior: options.streamingBehavior,
+        streamingBehavior,
         source: "rpc" as const,
         // Pi 0.82 uses a boolean; Pi 1.x reports the disposition on success.
         preflightResult: (outcome: unknown) => {

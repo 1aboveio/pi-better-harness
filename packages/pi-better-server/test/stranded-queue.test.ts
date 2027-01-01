@@ -47,6 +47,42 @@ function host(session: unknown) {
   return { hosted, events };
 }
 
+it("direct hosted preflight accepts only the two queue operations", async () => {
+  const { session, calls } = stub({ messages: [] });
+  let releasePreflight!: () => void;
+  const preflight = new Promise<void>(resolve => { releasePreflight = resolve; });
+  const { hosted } = host({
+    ...session,
+    pendingMessageCount: 0,
+    prompt: async (...args: Parameters<typeof session.prompt>) => {
+      await preflight;
+      await session.prompt(...args);
+    },
+    steer: async (text: string) => { calls.push(`steer:${text}`); return "steered"; },
+    followUp: async (text: string) => { calls.push(`followUp:${text}`); return "followUp"; },
+    otherOperation: async () => { calls.push("otherOperation"); },
+  });
+  const starting = hosted.handle({ type: "prompt", message: "start" });
+  try {
+    assert.equal(hosted.turnActive, true);
+    assert.equal(hosted.isStreaming, false);
+    const steer = await hosted.handle({ type: "prompt", message: "steer next", streamingBehavior: "steer" });
+    const followUp = await hosted.handle({ type: "prompt", message: "follow up", streamingBehavior: "followUp" });
+    assert.ok(steer.success && steer.command === "prompt");
+    assert.ok(followUp.success && followUp.command === "prompt");
+    assert.deepEqual(steer.data, { disposition: "steered" });
+    assert.deepEqual(followUp.data, { disposition: "followUp" });
+
+    const invalid = await hosted.handle({ type: "prompt", message: "invalid", streamingBehavior: "otherOperation" } as never);
+    assert.deepEqual([...calls], ["steer:steer next", "followUp:follow up"]);
+    assert.ok(!invalid.success);
+    assert.match(invalid.error, /Invalid streamingBehavior/);
+  } finally {
+    releasePreflight();
+    await starting;
+  }
+});
+
 describe("queued messages when the starting prompt ends without a run", () => {
   it("an error before the turn starts still runs the queued message", async () => {
     const { session, calls } = stub({ messages: [], promptRejects: true });
