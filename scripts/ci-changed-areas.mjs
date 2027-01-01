@@ -40,7 +40,7 @@ const SHARED = [
 
 /** Paths whose change exercises a lane. Glob `**` spans directories. */
 const AREA_PATTERNS = {
-  workspace: ["packages/**", "scripts/**", "bin/**"],
+  workspace: ["packages/**", "scripts/**", "bin/**", ".pi/prompts/**", ".pi/extensions/**"],
   ssh: [
     "packages/pi-better-ssh/**",
     "packages/ssh-core/**",
@@ -241,11 +241,17 @@ const EXPLICIT_CODE = new Set(
     .filter((pattern) => !pattern.includes("*")),
 );
 
+function isPromptInput(file) {
+  return /(?:^|\/)(?:prompts|prompt-templates)\//.test(file) ||
+    file.startsWith("packages/pi-better-harness/extensions/harness-instructions/modules/") ||
+    file.startsWith("packages/pi-better-harness/lib/codex-models/");
+}
+
 function isCode(file) {
   // The catalog loads these Markdown files as agent definitions.
   if (file.startsWith("packages/pi-better-subagents/roles/")) return true;
-  if (file.startsWith("packages/pi-better-harness/lib/codex-models/")) return true;
-  if (file.startsWith("packages/pi-better-ui/skills/") || file.startsWith("packages/pi-better-ui/prompts/") || file.startsWith("packages/pi-better-ui/test/fixtures/domain/")) return true;
+  if (isPromptInput(file) || file.startsWith(".pi/extensions/")) return true;
+  if (file.startsWith("packages/pi-better-ui/skills/") || file.startsWith("packages/pi-better-ui/test/fixtures/domain/")) return true;
   return EXPLICIT_CODE.has(file) || !NOT_CODE.some((pattern) => pattern.test(file));
 }
 
@@ -295,8 +301,8 @@ export function selectAreas(changedFiles) {
   return areas;
 }
 
-/** Changed paths between the pull request base and HEAD, or null when unknown. */
-export function readChangedFiles(env = process.env) {
+/** Changed paths and modes between the pull request base and HEAD, or null when unknown. */
+function readChanges(env = process.env) {
   const base = env.GITHUB_BASE_REF || env.CI_BASE_REF;
   if (!base) {
     return null;
@@ -308,27 +314,37 @@ export function readChangedFiles(env = process.env) {
       if (parents !== `${env.CI_PR_BASE_SHA} ${env.CI_PR_HEAD_SHA}`) return null;
       range = "HEAD^1..HEAD";
     }
-    const output = execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", range], {
+    const output = execFileSync("git", ["diff", "--no-renames", "--raw", "-z", range], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    return output.split("\0");
+    const records = output.split("\0");
+    if (records.pop() !== "" || records.length % 2) throw new Error("Incomplete Git diff");
+    const changes = [];
+    for (let i = 0; i < records.length; i += 2) {
+      const modes = /^:(\d{6}) (\d{6}) [a-f0-9]+ [a-f0-9]+ [ADMT]$/.exec(records[i]);
+      if (!modes || !records[i + 1]) throw new Error("Unrecognized Git diff entry");
+      changes.push({ path: records[i + 1], oldMode: modes[1], newMode: modes[2] });
+    }
+    return changes;
   } catch (error) {
     console.error(`Could not diff against origin/${base}: ${error.message}`);
     return null;
   }
 }
 
-export function selectRuntimeLifecycle(changed) {
+function selectRuntimeLifecycle(changes) {
   // Require affirmative evidence from the exact PR tree. Unknown paths, an
   // empty diff, and documentation fixtures all exercise the common suite.
-  const paths = changed?.filter(file => file !== "");
   const prose = /^(?:README\.md|CONTRIBUTING\.md|docs\/(?!tests\/)[\w./-]+\.md)$/;
-  return paths?.length && paths.every(file => prose.test(file) && !EXPLICIT_CODE.has(file)) ? "docs-only" : "run";
+  const plainFile = /^(?:000000|100644)$/;
+  return changes?.length && changes.every(({ path, oldMode, newMode }) =>
+    plainFile.test(oldMode) && plainFile.test(newMode) && prose.test(path) && !isCode(path)) ? "docs-only" : "run";
 }
 
 function main() {
-  const changed = readChangedFiles();
+  const changes = readChanges();
+  const changed = changes?.map(change => change.path) ?? null;
   const areas = changed === null ? allAreas(true) : selectAreas(changed);
   if (changed === null) {
     console.log("No usable base ref: every area is in scope.");
@@ -340,7 +356,7 @@ function main() {
   }
   const outputPath = process.env.GITHUB_OUTPUT;
   const lifecycle = process.env.GITHUB_EVENT_NAME === "pull_request" && process.env.CI_PR_BASE_SHA && process.env.CI_PR_HEAD_SHA
-    ? selectRuntimeLifecycle(changed) : "run";
+    ? selectRuntimeLifecycle(changes) : "run";
   const lines = [...AREA_NAMES.map((name) => `${name}=${areas[name]}`), `runtime_lifecycle=${lifecycle}`].join("\n");
   if (outputPath) {
     appendFileSync(outputPath, `${lines}\n`);

@@ -78,6 +78,9 @@ comparisons. Run this fixture locally with private state.
 trees. Selector failure still runs the common job and fails the aggregate.
 A run must succeed and validate the complete report against the checked-out
 revision. CI retains the report, per-case measurements and workload logs.
+Prompt templates and Harness instruction modules are runtime inputs even when
+they use Markdown. The selector checks both sides of a rename and allows the
+prose exception only for regular, non-executable Markdown in a prose location.
 
 Replay on Linux with Node 24 and Python 3 after `npm ci`. Use a fresh evidence
 directory for each invocation.
@@ -119,6 +122,14 @@ installed workload and release consumers. Version 1 reports identify the
 once with `status: "passed"`, `trace`, `measurements`, `resources`, `limits` and
 its configured `seed`. Each consumer supplies its own manifest and candidate.
 Installed qualification can add package, artifact and baseline identities.
+
+The real offline KV fixture from #1454 will join this job when its replay
+command and report contract land. Register its required case in the manifest
+and run the fixture through the Linux watchdog. Validate its versioned identity
+and measured per-turn evidence before emitting a passing case. A missing,
+partial or unsuccessful fixture report must fail the aggregate. Keep setup
+timing separate and measure the combined job on the hosted runner before
+accepting the new workload.
 
 The external Linux watchdog samples the isolated tree every 50 ms and adopts
 orphaned descendants for cleanup. RSS sums resident pages for sampled processes.

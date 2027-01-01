@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,6 +52,21 @@ test("only an exact, nonempty PR prose diff selects the lifecycle skip", t => {
   assert.match(select(head), /^runtime_lifecycle=docs-only$/m);
   assert.match(select(base), /^runtime_lifecycle=run$/m);
   assert.match(select(head, "workflow_dispatch"), /^runtime_lifecycle=run$/m);
+  const selectorEnv = { ...process.env, GITHUB_OUTPUT: "", GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "main",
+    CI_PR_BASE_SHA: base, CI_PR_HEAD_SHA: head };
+  const unknown = spawnSync(process.execPath, [script], { cwd: fixture(t), encoding: "utf8", env: selectorEnv });
+  assert.equal(unknown.status, 0, unknown.stderr);
+  assert.match(unknown.stdout, /^runtime_lifecycle=run$/m);
+  assert.match(unknown.stdout, /^workspace=true$/m);
+  const failed = spawnSync(process.execPath, [script], { cwd: root, encoding: "utf8", env: { ...selectorEnv, GITHUB_OUTPUT: root } });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /EISDIR|EPERM|EACCES/);
+  const gate = fileURLToPath(new URL("./performance/runtime-report.mjs", import.meta.url));
+  const rejected = spawnSync(process.execPath, [gate, "require-job"], { cwd: root, encoding: "utf8", env: {
+    ...process.env, CHANGES_RESULT: "failure", RUNTIME_SELECTION: "docs-only", RUNTIME_RESULT: "skipped", RUNTIME_VERIFIED: "",
+  } });
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /Runtime lifecycle selector: failure/);
   git("switch", "-q", "pr");
   git("mv", "README.md", "new-runtime.mjs");
   git("commit", "-qm", "rename across boundary");
@@ -62,6 +77,31 @@ test("only an exact, nonempty PR prose diff selects the lifecycle skip", t => {
   assert.match(execFileSync(process.execPath, [script], { cwd: root, encoding: "utf8", env: {
     ...process.env, GITHUB_OUTPUT: "", GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "main", CI_PR_BASE_SHA: firstParent, CI_PR_HEAD_SHA: code,
   } }), /^runtime_lifecycle=run$/m);
+
+  function selectNewChange(path, text, executable = false) {
+    const parent = git("rev-parse", "HEAD");
+    git("switch", "-q", "-C", "pr");
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), text);
+    if (executable) chmodSync(join(root, path), 0o755);
+    git("add", "--", path);
+    if (executable) git("update-index", "--chmod=+x", "--", path);
+    git("commit", "-qm", `change ${path}`);
+    const candidate = git("rev-parse", "HEAD");
+    git("switch", "-q", "main");
+    git("merge", "--quiet", "--no-ff", "pr");
+    return execFileSync(process.execPath, [script], { cwd: root, encoding: "utf8", env: {
+      ...selectorEnv, CI_PR_BASE_SHA: parent, CI_PR_HEAD_SHA: candidate,
+    } });
+  }
+  assert.match(selectNewChange("docs/guides/ordinary.md", "# Ordinary guide\n"), /^runtime_lifecycle=docs-only$/m);
+  for (const path of ["docs/prompts/example.md", ".pi/prompts/review.md",
+    "packages/pi-better-harness/extensions/harness-instructions/modules/engineering.md"]) {
+    const result = selectNewChange(path, "Review $1.\n");
+    assert.match(result, /^runtime_lifecycle=run$/m, path);
+    assert.match(result, /^workspace=true$/m, path);
+  }
+  assert.match(selectNewChange("docs/guides/executable.md", "#!/bin/sh\nexit 0\n", true), /^runtime_lifecycle=run$/m);
 });
 
 test("measured results must match the required case IDs exactly once", () => {
