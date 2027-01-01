@@ -2,7 +2,7 @@ import { closeSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { RpcResponse } from "@earendil-works/pi-coding-agent";
-import type { HostedInputReceipt } from "./protocol.ts";
+import type { CancellationReceipt, HostedInputReceipt } from "./protocol.ts";
 
 interface InputRow {
   payload: string;
@@ -17,7 +17,8 @@ export type HostedInputEvidence<S extends HostedInputStage> = Extract<ReceiptSta
 export class HostedInputStore {
   private readonly path: string;
   private connection?: { db: DatabaseSync; lookup: StatementSync; insert: StatementSync; complete: StatementSync;
-    receipt: StatementSync; recordEvidence: StatementSync };
+    receipt: StatementSync; recordEvidence: StatementSync;
+    lookupCancellation: StatementSync; claimCancellation: StatementSync; completeCancellation: StatementSync };
   private closed = false;
 
   constructor(path: string) { this.path = path; }
@@ -47,6 +48,14 @@ export class HostedInputStore {
           PRIMARY KEY (session_id, message_id, stage),
           FOREIGN KEY (session_id, message_id) REFERENCES hosted_inputs (session_id, message_id)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS hosted_cancellations (
+          session_id TEXT NOT NULL,
+          operation_id TEXT NOT NULL,
+          action TEXT NOT NULL,
+          expected_run_id TEXT NOT NULL,
+          receipt TEXT,
+          PRIMARY KEY (session_id, operation_id)
+        ) WITHOUT ROWID;
       `);
       return this.connection = {
         db,
@@ -58,6 +67,9 @@ export class HostedInputStore {
           WHERE input.session_id = ? AND input.message_id = ?`),
         recordEvidence: db.prepare(`INSERT INTO hosted_input_evidence (session_id, message_id, stage, evidence)
           VALUES (?, ?, ?, ?) ON CONFLICT (session_id, message_id, stage) DO NOTHING`),
+        lookupCancellation: db.prepare("SELECT action, expected_run_id AS expectedRunId, receipt FROM hosted_cancellations WHERE session_id = ? AND operation_id = ?"),
+        claimCancellation: db.prepare("INSERT INTO hosted_cancellations (session_id, operation_id, action, expected_run_id) VALUES (?, ?, ?, ?)"),
+        completeCancellation: db.prepare("UPDATE hosted_cancellations SET receipt = ? WHERE session_id = ? AND operation_id = ? AND receipt IS NULL"),
       };
     } catch (error) {
       db.close();
@@ -100,5 +112,19 @@ export class HostedInputStore {
     this.closed = true;
     this.connection?.db.close();
     this.connection = undefined;
+  }
+
+  lookupCancellation(sessionId: string, operationId: string) {
+    return this.open().lookupCancellation.get(sessionId, operationId) as
+      { action: string; expectedRunId: string; receipt: string | null } | undefined;
+  }
+
+  claimCancellation({ sessionId, operationId, action, expectedRunId }: CancellationReceipt): void {
+    this.open().claimCancellation.run(sessionId, operationId, action, expectedRunId);
+  }
+
+  completeCancellation(receipt: CancellationReceipt): void {
+    const { changes } = this.open().completeCancellation.run(JSON.stringify(receipt), receipt.sessionId, receipt.operationId);
+    if (changes !== 1) throw new Error("Hosted cancellation claim is missing or already completed");
   }
 }

@@ -1,7 +1,7 @@
 import type { Socket } from "node:net";
 import { connectRuntimeSocket as connect } from "./runtime/windows-native.ts";
 import { SERVER_EXTENSION_VERSIONS } from "./version.ts";
-import { encodeLine, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, isHostedInputType, LineDecoder, PROTOCOL_VERSION, type HelloData, type HostedInputReceipt } from "./protocol.ts";
+import { encodeLine, HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, isHostedInputType, LineDecoder, PROTOCOL_VERSION, type HelloData, type HostedInputReceipt } from "./protocol.ts";
 
 /** The daemon refused the `hello`; the message is the daemon's own explanation. */
 export class HandshakeError extends Error {
@@ -102,6 +102,10 @@ export class DaemonClient {
   /** Send one command and wait for its response. A `success:false` response resolves; it is not thrown. */
   request(command: Record<string, unknown>): Promise<Message> {
     if (this.closed) return Promise.reject(new Error("connection closed"));
+    if (command.type === "cancel_run" && (command.operationId !== undefined || command.retryOnly !== undefined) &&
+        !this.server?.capabilities?.includes(HOSTED_CANCELLATION_CAPABILITY)) {
+      return Promise.reject(new Error("Update the remote server to enable hosted cancellation receipts"));
+    }
     if (typeof command.type === "string" && isHostedInputType(command.type) && (command.retryOnly || command.expectedRunId !== undefined) &&
         !this.server?.capabilities?.includes(HOSTED_INPUT_CAPABILITY)) {
       return Promise.reject(new Error("The connected server does not support guarded hosted input submissions"));

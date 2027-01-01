@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
-import type { DialogAnswer, PendingDialog } from "../protocol.ts";
+import { randomUUID } from "node:crypto";
+import { HOSTED_CANCELLATION_CAPABILITY, type CancellationReceipt, type DialogAnswer, type PendingDialog } from "../protocol.ts";
 import type { Subcommand } from "./context.ts";
 import { resolveSession } from "./sessions.ts";
 import { deliverMessage } from "./steer.ts";
@@ -8,7 +9,7 @@ import { createRenderer } from "./tail.ts";
 /** How many of the newest retained events a freshly started console replays so the pane opens with context. */
 const REPLAY_TAIL = 200;
 
-const HELP = "Type a message to steer or prompt the session. /abort stops the current turn, /cancel dismisses a question, /help shows this.\n";
+const HELP = "Type a message to steer or prompt the session. /abort stops the current turn, /abort-result <operation-id> <run-id> reads its receipt, /cancel dismisses a question, /help shows this.\n";
 
 /** Turn what a person typed into the answer the dialog expects; a string is an explanation of what was wrong. */
 export function parseDialogAnswer(dialog: PendingDialog, line: string): DialogAnswer | string {
@@ -106,8 +107,9 @@ export const command: Subcommand = {
       chain = chain.then(async () => {
         try {
           const text = line.trim();
+          const retryOnly = /^\/abort-result(?:\s|$)/.test(text);
           const first = dialogs.values().next().value as PendingDialog | undefined;
-          if (first) {
+          if (first && !retryOnly) {
             const answer = parseDialogAnswer(first, line);
             if (typeof answer === "string") return void context.stdout(`${answer}\n`);
             const response = await client.request({ type: "extension_ui_response", sessionId, requestId: first.id, ...answer });
@@ -117,9 +119,15 @@ export const command: Subcommand = {
           }
           if (!text) return;
           if (text === "/help") return void context.stdout(HELP);
-          if (text === "/abort") {
-            if (!expectedRunId) throw new Error("Update the remote server to enable run-scoped cancellation");
-            await client.call({ type: "cancel_run", action: "abort", sessionId, expectedRunId });
+          if (text === "/abort" || retryOnly) {
+            if (!client.server?.capabilities?.includes(HOSTED_CANCELLATION_CAPABILITY)) throw new Error("Update the remote server to enable hosted cancellation receipts");
+            const [, id, run, extra] = text.split(/\s+/);
+            const operationId = retryOnly ? id : randomUUID();
+            const target = retryOnly ? run : expectedRunId;
+            if (!operationId || !target || extra) throw new Error(retryOnly ? "Usage: /abort-result <operation-id> <run-id>" : "No run-scoped cancellation target is available");
+            if (!retryOnly) context.stdout(`Cancellation receipt lookup: /abort-result ${operationId} ${target}\n`);
+            const receipt: CancellationReceipt = (await client.call({ type: "cancel_run", action: "abort", sessionId, expectedRunId: target, operationId, retryOnly })).data;
+            context.stdout(`Cancellation ${receipt.status.replaceAll("_", " ")}${receipt.status === "rejected" ? `: ${receipt.error}` : ""}\n`);
             return;
           }
           if (text === "/cancel") return;

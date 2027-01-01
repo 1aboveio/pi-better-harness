@@ -3,7 +3,7 @@ import { VERSION as PI_VERSION, type AgentSession, type AgentSessionEvent, type 
 import { randomUUID } from "node:crypto";
 import type { EventLog, LoggedEvent, Replay } from "./event-log.ts";
 import type { HostedInputStore } from "./hosted-input-store.ts";
-import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type CancelRunCommand, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
+import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type CancelRunCommand, type CancellationReceipt, type RetrievedQueue, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
 import { assertHostedAdmission, fenceHostedSession, reloadHostedSession, hostedCacheReasons } from "./maintenance.ts";
 import { NativeInputReceipts } from "./native-input-receipts.ts";
 import type { SessionActivity } from "./session-activity.ts";
@@ -514,8 +514,8 @@ export class HostedSession {
           !["abort", "dequeue", "abort_and_dequeue", "abort_retry", "abort_compaction", "abort_bash"].includes(action)) {
         return fail(command.id, command.type, "cancel_run requires expectedRunId and a valid action");
       }
-      const stale = action === "abort_bash" ? expectedRunId !== this.bashId : !this.matchesRunTarget(expectedRunId);
-      if (stale) return fail(command.id, command.type, "Remote run changed; cancellation skipped");
+      if (command.operationId !== undefined || command.retryOnly !== undefined) return this.cancelWithReceipt(command);
+      if (this.staleCancellation(command)) return fail(command.id, command.type, "Remote run changed; cancellation skipped");
     }
     try { if (!command.type.startsWith("get_")) assertHostedAdmission(this.session, command.type === "set_session_name"); }
     catch (error) { return fail(command.id, command.type, String(error)); }
@@ -527,6 +527,70 @@ export class HostedSession {
       }
     }
     return this.execute(command);
+  }
+
+  private staleCancellation({ action, expectedRunId }: CancelRunCommand): boolean {
+    return action === "abort_bash" ? expectedRunId !== this.bashId : !this.matchesRunTarget(expectedRunId);
+  }
+
+  private async cancelWithReceipt(command: CancelRunCommand): Promise<RpcResponse> {
+    const { id, type, operationId, expectedRunId, action, retryOnly } = command;
+    const reject = (error: string) => fail(id, type, error);
+    if (typeof operationId !== "string" || !/^[\x21-\x7e]{1,200}$/.test(operationId) ||
+        (retryOnly !== undefined && typeof retryOnly !== "boolean")) return reject("Invalid hosted cancellation identity");
+    if (!this.inputs) return reject("Hosted cancellation storage unavailable");
+    const { store, sessionId } = this.inputs;
+    const identity = { sessionId, operationId, expectedRunId, action };
+    const pending: CancellationReceipt = { ...identity, status: "pending_verification" };
+    try {
+      const prior = store.lookupCancellation(sessionId, operationId);
+      if (prior) {
+        if (prior.expectedRunId !== expectedRunId || prior.action !== action) return reject("Hosted cancellation operation ID already used for a different request");
+        return ok(id, type, prior.receipt ? JSON.parse(prior.receipt) : pending);
+      }
+      if (retryOnly) return reject("No hosted cancellation with that operation ID in this session");
+      // A committed claim fences every retry, including if the process exits between dequeue and abort.
+      store.claimCancellation(pending);
+    } catch (error) {
+      return reject(`Hosted cancellation storage unavailable: ${String(error)}`);
+    }
+    let result: CancellationReceipt;
+    try {
+      const refusal = this.cancellationRefusal(command);
+      result = refusal !== undefined ? { ...identity, status: "rejected", error: refusal } :
+        await this.withCommandWork(command, async (): Promise<CancellationReceipt> => {
+          const changed = this.cancellationRefusal(command);
+          if (changed !== undefined) return { ...identity, status: "rejected", error: changed };
+          return { ...identity, ...await this.applyCancellation(command) };
+        });
+      store.completeCancellation(result);
+    } catch { return ok(id, type, pending); }
+    return ok(id, type, result);
+  }
+
+  private cancellationRefusal(command: CancelRunCommand): string | undefined {
+    try { assertHostedAdmission(this.session); }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+    if (this.staleCancellation(command)) return "Remote run changed; cancellation skipped";
+  }
+
+  private async applyCancellation(command: CancelRunCommand): Promise<{ status: "accepted" | "terminated"; queue?: RetrievedQueue }> {
+    const { session } = this;
+    const { action } = command;
+    if (action === "abort_bash") session.abortBash();
+    else if (action === "abort_retry") session.abortRetry();
+    else if (action === "abort_compaction") session.abortCompaction();
+    else {
+      const queue = action === "abort" ? undefined : session.clearQueue();
+      // Dequeue and initiation are synchronous. Check the target again after
+      // clearQueue emits its update, before calling into Pi's abort path.
+      if (action !== "dequeue" && !this.staleCancellation(command) && (this.runStarted || session.isCompacting)) {
+        await session.abort();
+        return { status: "terminated", queue };
+      }
+      return { status: "accepted", queue };
+    }
+    return { status: "accepted" };
   }
 
   private async submitInput(command: HostedInputCommand, { store, sessionId, ownershipEpoch }: InputScope): Promise<RpcResponse> {
@@ -578,7 +642,11 @@ export class HostedSession {
     return reply;
   }
 
-  private async execute(command: RpcCommand | CancelRunCommand, messageId?: string): Promise<RpcResponse> {
+  private execute(command: RpcCommand | CancelRunCommand, messageId?: string): Promise<RpcResponse> {
+    return this.withCommandWork(command, () => this.dispatch(command, messageId));
+  }
+
+  private async withCommandWork<T>(command: RpcCommand | CancelRunCommand, run: () => Promise<T>): Promise<T> {
     const passive = command.type.startsWith("get_") || command.type === "set_session_name";
     this.operations++;
     const work: CommandWork = { kind: command.type, dialogs: 0, id: ++this.operationCounter, startedAt: Date.now() };
@@ -589,7 +657,7 @@ export class HostedSession {
       this.onActivity();
       this.onActivity("work");
     }
-    try { return await this.workContext.run(work, () => this.dispatch(command, messageId)); }
+    try { return await this.workContext.run(work, run); }
     finally {
       this.operations--;
       this.operationRecords.delete(work.id);
@@ -620,17 +688,9 @@ export class HostedSession {
         case "follow_up":
           return ok(id, "follow_up", dispositionData(await this.queueInput("followUp", command.message, command.images, messageId)));
         case "cancel_run": {
-          // No await between admission, dequeue and initiating cancellation.
-          const { action } = command;
-          if (action === "abort_bash") session.abortBash();
-          else if (action === "abort_retry") session.abortRetry();
-          else if (action === "abort_compaction") session.abortCompaction();
-          else {
-            const queue = action === "abort" ? undefined : session.clearQueue();
-            if (action !== "dequeue" && (this.runStarted || session.isCompacting)) await session.abort();
-            return ok(id, command.type, queue);
-          }
-          return ok(id, command.type);
+          const refusal = this.cancellationRefusal(command);
+          if (refusal !== undefined) return fail(id, command.type, refusal);
+          return ok(id, command.type, (await this.applyCancellation(command)).queue);
         }
         case "get_state": {
           const state = this.rpcState();

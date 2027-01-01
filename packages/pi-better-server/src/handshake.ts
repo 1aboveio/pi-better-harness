@@ -1,7 +1,7 @@
 import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import { readOwnBuild } from "./startup/artifact.ts";
 import type { ServerBuild } from "./startup/managed-types.ts";
-import { HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, PROTOCOL_VERSION, WORKSPACE_BUNDLE_V2, type HelloCommand, type HelloData } from "./protocol.ts";
+import { HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, PROTOCOL_VERSION, WORKSPACE_BUNDLE_V2, type HelloCommand, type HelloData } from "./protocol.ts";
 import { SERVER_EXTENSION_VERSIONS } from "./version.ts";
 export { SERVER_VERSION, SERVER_EXTENSION_VERSIONS } from "./version.ts";
 
@@ -14,7 +14,7 @@ export function serverHello(identity: HelloIdentity = {}): HelloData {
     ...(build ? { build } : identity.restartBuildId ? { buildId: identity.restartBuildId } : {}),
     ...(identity.instanceId ? { instanceId: identity.instanceId } : {}),
     capabilities: identity.capabilities ? [...identity.capabilities] : [...(identity.runtimeLifecycle ? ["runtime-client-retention-v1"] : []),...(identity.agentDir ? ["runtime-status-v1", "runtime-state-v1", "runtime-subscriptions-v1", "runtime-background-state-v1", "runtime-background-execution-v1", "runtime-background-admission-v2", "runtime-cancellation-v1", "runtime-result-supervision-v1", "runtime-catalog-v1", "runtime-subagent-launch-v1", "runtime-subagent-foreground-model-view-v1"] : []), "native-client-v1", "cancel-run-v1", "package-sync-v1", "global-package-sync-v1", "session-browser-v1", "folder-browser-v1", "session-transfer-v1", "compressed-bundle-v1", "remote-reload-v1",
-      WORKSPACE_BUNDLE_V2, ...(identity.durableHostedInputs ? [HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY] : []),
+      WORKSPACE_BUNDLE_V2, ...(identity.durableHostedInputs ? [HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY, HOSTED_CANCELLATION_CAPABILITY] : []),
       ...(identity.safeUpgrade && build && identity.instanceId ? ["safe-upgrade-v1", "idle-upgrade-admission-v1", "installed-replacement-v1"] : []),
       ...(identity.restartBuildId && identity.instanceId ? ["runtime-restart-v1"] : [])] };
 }

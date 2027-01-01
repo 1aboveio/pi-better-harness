@@ -18,6 +18,7 @@ export type { DialogAnswer, PendingDialog };
 
 export const HOSTED_INPUT_CAPABILITY = "hosted-input-id-v1";
 export const HOSTED_INPUT_RECEIPT_CAPABILITY = "hosted-input-receipt-v1";
+export const HOSTED_CANCELLATION_CAPABILITY = "hosted-cancel-receipt-v1";
 export type HostedInputType = "prompt" | "steer" | "follow_up";
 
 export interface HostedInputIdentity {
@@ -52,7 +53,7 @@ export function isHostedMessageId(value: unknown): value is string {
 }
 
 /** A Pi RPC command addressed to one hosted session. */
-export type SessionCommand = (Exclude<RpcCommand, { type: HostedInputType }> & { sessionId: string }) | HostedInputRequest | HostedInputReceiptRequest;
+export type SessionCommand = ((Exclude<RpcCommand, { type: HostedInputType }> | CancelRunCommand) & { sessionId: string }) | HostedInputRequest | HostedInputReceiptRequest;
 
 export function isHostedInputType(type: string): type is HostedInputType {
   return type === "prompt" || type === "steer" || type === "follow_up";
@@ -97,7 +98,18 @@ export interface CancelRunCommand {
   type: "cancel_run";
   expectedRunId: string;
   action: "abort" | "dequeue" | "abort_and_dequeue" | "abort_retry" | "abort_compaction" | "abort_bash";
+  operationId?: string;
+  /** Only read the receipt for the original payload. Never admit a new cancellation. */
+  retryOnly?: boolean;
 }
+
+export type CancellationIdentity = Required<Pick<CancelRunCommand, "operationId" | "expectedRunId" | "action">>;
+export type RetrievedQueue = { steering: string[]; followUp: string[] };
+export type CancellationReceipt = CancellationIdentity & { sessionId: string } & (
+  | { status: "accepted" | "terminated"; queue?: RetrievedQueue }
+  | { status: "rejected"; error: string }
+  | { status: "pending_verification" }
+);
 
 export interface HelloCommand {
   id?: string;
