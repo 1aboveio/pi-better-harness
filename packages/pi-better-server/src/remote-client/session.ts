@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { buildContextEntries, buildSessionContext, SettingsManager, type RpcSessionState } from "@earendil-works/pi-coding-agent";
 import type { DaemonClient } from "../client.ts";
-import type { CancelRunCommand } from "../protocol.ts";
+import { HOSTED_INPUT_CAPABILITY, type CancelRunCommand, type HostedInputIdentity, type HostedInputType } from "../protocol.ts";
 import { settingsNames } from "../shared-harness-commands.ts";
 import { remoteArgumentCompletions } from "./menu.ts";
 
@@ -677,15 +677,25 @@ export class RemoteClientSession {
 
   async prompt(text: string, options: Presentation = {}): Promise<any> {
     if (this.reconnecting && !this.failed && !this.detached && !/^\/(?:better-)?harness-settings(?:\s+remote(?:\s+(?:disconnect|sessions))?)?\s*$/i.test(text)) throw new Error("Remote server upgrade is reconnecting; commands are paused and will not be replayed");
-    if (await this.options.onLocalCommand?.(text)) return "handled";
+    if (!options.retryOnly && await this.options.onLocalCommand?.(text)) return "handled";
     this.assertConnected();
     if (options.tools || options.systemPrompt) return unsupported("Per-prompt local tools/system prompt");
-    const data = await this.request("prompt", { message: text, images: options.images, streamingBehavior: options.streamingBehavior });
+    const data = await this.submitInput("prompt", text, options.images, options, options.streamingBehavior);
     options.preflightResult?.(data?.disposition ?? "started");
     return data?.disposition;
   }
-  async steer(text: string, images?: any[]): Promise<any> { return (await this.request("steer", { message: text, images }))?.disposition; }
-  async followUp(text: string, images?: any[]): Promise<any> { return (await this.request("follow_up", { message: text, images }))?.disposition; }
+  async steer(text: string, images?: any[], identity?: HostedInputIdentity): Promise<any> { return (await this.submitInput("steer", text, images, identity))?.disposition; }
+  async followUp(text: string, images?: any[], identity?: HostedInputIdentity): Promise<any> { return (await this.submitInput("follow_up", text, images, identity))?.disposition; }
+  private async submitInput(type: HostedInputType, message: string, images?: any[], identity?: HostedInputIdentity, streamingBehavior?: string): Promise<any> {
+    const { messageId = identity?.retryOnly ? undefined : randomUUID(), retryOnly, expectedRunId } = identity ?? {};
+    const durable = this.client.server?.capabilities?.includes(HOSTED_INPUT_CAPABILITY);
+    try {
+      return await this.request(type, { message, images, streamingBehavior, messageId, retryOnly, expectedRunId });
+    } catch (error) {
+      if (!durable || !messageId) throw error;
+      throw new Error(`${String(error)}. For a lookup-only retry, use the original ${type} request with messageId ${messageId} and retryOnly true on session ${this.sessionId}.`, { cause: error });
+    }
+  }
   async abort(): Promise<void> { await this.cancelRun("abort"); }
   abortBash(): Promise<void> { return this.bashId ? this.cancelFromUi("abort_bash") : Promise.resolve(); }
   abortRetry(): Promise<void> { return this.cancelFromUi("abort_retry"); }

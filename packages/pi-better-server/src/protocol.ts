@@ -16,8 +16,26 @@ import type { DialogAnswer, PendingDialog } from "./ui-bridge.ts";
 
 export type { DialogAnswer, PendingDialog };
 
+export const HOSTED_INPUT_CAPABILITY = "hosted-input-id-v1";
+export type HostedInputType = "prompt" | "steer" | "follow_up";
+
+export interface HostedInputIdentity {
+  messageId?: string;
+  /** Look up the original submission only. An unknown ID cannot admit work. */
+  retryOnly?: boolean;
+  /** Optionally pin a first submission to the run/idle target from get_state. */
+  expectedRunId?: string;
+}
+
+export type HostedInputCommand = Extract<RpcCommand, { type: HostedInputType }> & HostedInputIdentity;
+export type HostedInputRequest = HostedInputCommand & { sessionId: string };
+
 /** A Pi RPC command addressed to one hosted session. */
-export type SessionCommand = RpcCommand extends infer C ? (C extends RpcCommand ? C & { sessionId: string } : never) : never;
+export type SessionCommand = (Exclude<RpcCommand, { type: HostedInputType }> & { sessionId: string }) | HostedInputRequest;
+
+export function isHostedInputType(type: string): type is HostedInputType {
+  return type === "prompt" || type === "steer" || type === "follow_up";
+}
 
 export type SessionStatus = "running" | "closed";
 

@@ -157,6 +157,24 @@ the next LLM call. `steer` on an idle session starts the next turn.
 `new_session`, `switch_session`, `fork` and `clone` are refused: one session id
 owns one session file.
 
+On a native daemon advertising `hosted-input-id-v1`, generate and retain a
+`messageId` (1 to 200 printable ASCII characters without spaces, for example a
+UUID) before sending `prompt`, `steer` or `follow_up`.
+Retain the exact session, command, text, images and `streamingBehavior` with
+it. After a lost reply, resend those fields with the original `messageId`,
+`retryOnly: true`, and a fresh RPC `id`. This only looks up a previous
+submission. The daemon returns the original Pi response when available, even
+after a restart. A conflicting request is refused. An absent record is also
+refused, so reconnecting to a new owner or finding a later run cannot admit
+the original request as new work. `expectedRunId` from `get_state` can pin a
+new submission to a particular target. Include it unchanged on retry.
+
+The daemon commits a record before handing the input to Pi. An unknown Pi
+outcome after interruption means the ID is held for verification and cannot
+be delivered again. A success response retains Pi's original disposition and
+does not attest that a model or tool ran. Older clients can omit `messageId`
+and receive the same RPC response shape, without the ability to retry by ID.
+
 ## Handshake
 
 A client may open with `hello { protocolVersion, piVersion?, extensionVersions?, capabilities? }`.

@@ -7,6 +7,7 @@ import { readGitBranch } from "./git.ts";
 import { join } from "node:path";
 import { EventLog, type EventLogOptions } from "./event-log.ts";
 import { HostedSession } from "./hosted-session.ts";
+import { HostedInputStore } from "./hosted-input-store.ts";
 import { checkProviderAuth } from "./move/auth.ts";
 import { OwnershipStore } from "./core/ownership.ts";
 import { indexPathFor, ownershipPathFor } from "./paths.ts";
@@ -67,6 +68,7 @@ export class SessionRegistry {
   private readonly options: SessionRegistryOptions;
   private readonly now: () => number;
   private readonly sessionIdleMs: number;
+  private readonly inputs: HostedInputStore;
   private creating = 0;
   private stopping = false;
   private shutdownTask: Promise<void> | undefined;
@@ -82,6 +84,7 @@ export class SessionRegistry {
     if (!Number.isFinite(this.sessionIdleMs) || this.sessionIdleMs < 0) throw new Error("sessionIdleMs must be a non-negative finite number");
     this.log = options.log ?? (() => undefined);
     this.ownership = new OwnershipStore(ownershipPathFor(options.serverDir));
+    this.inputs = new HostedInputStore(join(options.serverDir, "hosted-inputs.sqlite"));
     this.load();
   }
 
@@ -367,7 +370,8 @@ export class SessionRegistry {
       await Promise.allSettled([...this.operations.values(), ...this.pending.values(), ...this.releasing.values()]);
       const hosted = [...this.live.values()];
       this.live.clear();
-      await Promise.all(hosted.map((session) => session.dispose({ abort: true })));
+      try { await Promise.all(hosted.map((session) => session.dispose({ abort: true }))); }
+      finally { this.inputs.close(); }
     })();
     return this.shutdownTask;
   }
@@ -440,7 +444,7 @@ export class SessionRegistry {
         if (this.live.get(entry.sessionId) !== runtime || runtime.isDisposed) return;
         if (kind === "work") this.workChanged(entry.sessionId);
         else this.touch(entry.sessionId, kind !== "metadata");
-      }, activity);
+      }, activity, { store: this.inputs, sessionId: entry.sessionId, ownershipEpoch: () => this.ownership.get(entry.sessionId).epoch });
       hosted = runtime;
       await runtime.bindUi();
       this.live.set(entry.sessionId, runtime);
