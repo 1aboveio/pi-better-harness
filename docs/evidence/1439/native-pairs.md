@@ -5,6 +5,26 @@ reinstallable target and measures the native hosted RPC path on one runner.
 #1428 owns packaged release qualification, previous-release comparisons,
 process-tree budgets, and the wider host and context matrix.
 
+## Native execution adapter
+
+`HostedSession` owns the generation, writer and read checks, input and
+cancellation claims, recovery eligibility and event log. Its default
+`NativeHostedExecutor` maps input to the existing `AgentSession` preflight,
+queue and turn lifecycle. It also owns live cancellation targets, native
+shell and compaction execution, and the SDK work and persistence observations
+used by maintenance. Session metadata, history and extension binding still
+use the existing native session support. The client uses the same RPC and
+subscription interfaces.
+
+The host commits a dispatch attempt before entering the adapter and commits
+withdrawal before asking the executor to clear the queue. The executor checks
+the target again immediately before aborting if queue publication can have
+changed it. Native receipts correlate actual invocation, persisted entry and
+provider result by message identity. The host stores and publishes the
+confirmed stages. A missing correlation leaves the stage unknown. The host
+fences dispatch first on close, calls abort before releasing dialogs, and lets
+extension shutdown finish before the adapter disposes the SDK context.
+
 ## Preserve and install the target
 
 After native parent squashes, the coordinator records the permanent
@@ -39,6 +59,18 @@ commit after installation. It records the verified tree, dependency lock and
 SDK identity, and starts the daemon by absolute path inside that installation.
 The Goal lane explicitly loads the target's extensions. The driver, client and
 Goal fixture command come from the fixed workload checkout on both sides.
+
+Use the full A commit `584980c564078cf83e740c0b43396e86cf5156e2`, retained in
+[#1467](https://github.com/1aboveio/pi-better-harness/pull/1467), as `SHA` in the
+archive command above. The tree is `74e0db999efdce82c86ad6b49c973accbaba9726`
+and the SDK is Pi 1.0.0. Check the generated source archive and installed
+lockfile against the calibration lock before any comparison.
+
+| Input | SHA-256 |
+| --- | --- |
+| A source tar | `9aada62a00651047f4be4336fa1c5332f9bd580e11b0d9aeaddc1a963b6d658f` |
+| A `package-lock.json` | `69240865cb2087dddac9544ea1d3f1cdf6bf2b9ab0f15f492140015e435a7610` |
+| Ordinary 40-pair policy | `5d6da867b730acdf53900f56ed9ae47c1bb35d37c8761e0913b16cf7db106003` |
 
 ## Run and compare
 
@@ -77,10 +109,11 @@ For the retained `584980c5` calibration, run **ordinary** A and B from the
 exact `584980c564078cf83e740c0b43396e86cf5156e2` workload checkout with its
 locked dependencies. Its driver SHA-256 is
 `5dddf33fa10f0e16e32a2e925e50a8a13071fce39ea68290cd30e0f7c73b3162`.
-Use a separate pinned workload checkout for `hosted-goal-prefix/2`. Record
-that full commit and its driver digest once and use it for Goals and controls
-on both archive targets. With either workload checkout, set the archive target
-path and revision independently through `PI_HOSTED_NATIVE_TARGET` and
+Use `2186b38e4ef952765a8749255a4475650d17f21a` as the separate workload checkout
+for `hosted-goal-prefix/2`. Its driver SHA-256 is
+`20d580629d1e843908dc4fb261c96ae9008557335cbff7641dc3459ab54328b4`.
+Use it for Goals and controls on both archive targets. With either workload
+checkout, set the archive target path and revision independently through `PI_HOSTED_NATIVE_TARGET` and
 `PI_HOSTED_NATIVE_REVISION`. Keep the original calibration samples and report
 the two workload identities separately.
 
