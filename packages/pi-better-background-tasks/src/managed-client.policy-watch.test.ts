@@ -1,16 +1,15 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { requestBackgroundTool } from './managed-client.ts';
+import { socketPathFor } from './shared-work-client.mjs';
+import { closeBackgroundObservation } from './work-observation.ts';
 import { FOREGROUND_SANDBOX_POLICY_CHANNEL, FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, observeForegroundSandboxPolicy } from './sandbox.js';
 
-const mocks = vi.hoisted(() => ({
-    root: '',
-    grantPaths: [] as string[],
-}));
+const mocks = vi.hoisted(() => ({ root: '' }));
 
 vi.mock('@earendil-works/pi-coding-agent', () => ({ getAgentDir: () => mocks.root }));
 vi.mock('./shared-runtime-profile.ts', async importOriginal => ({
@@ -19,25 +18,17 @@ vi.mock('./shared-runtime-profile.ts', async importOriginal => ({
     observedProfile: () => undefined,
     waitForProfile: async () => undefined,
 }));
-vi.mock('node:fs', async importOriginal => {
-    const fs = await importOriginal<typeof import('node:fs')>();
-    return {
-        ...fs,
-        renameSync: (from: string, to: string) => {
-            mocks.grantPaths.push(to);
-            fs.renameSync(from, to);
-        },
-    };
-});
 
 beforeEach(() => {
-    mocks.grantPaths = [];
-    mocks.root = realpathSync(mkdtempSync(join(tmpdir(), 'bg-policy-watch-')));
+    // The isolated macOS TMPDIR can exceed the Unix socket path limit.
+    mocks.root = realpathSync(mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'bg-policy-watch-')));
     chmodSync(mocks.root, 0o700);
+    vi.stubEnv('PI_CODING_AGENT_DIR', mocks.root);
 });
 
 afterEach(() => {
-    delete process.env.PI_CODING_AGENT_DIR;
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
     rmSync(mocks.root, { recursive: true, force: true });
 });
 
@@ -83,13 +74,19 @@ function createPolicyBus(root: string, asynchronous: boolean) {
     };
 }
 
-it.each([false, true])('shares one policy listener across 15 concurrent requests (async=%s)', async (asynchronous) => {
-    process.env.PI_CODING_AGENT_DIR = mocks.root;
+it.each([
+    { asynchronous: false, outcome: 'success' },
+    { asynchronous: true, outcome: 'success' },
+    { asynchronous: false, outcome: 'timeout' },
+    { asynchronous: true, outcome: 'timeout' },
+])('shares one policy listener and detaches 15 grants after $outcome (async=$asynchronous)', async ({ asynchronous, outcome }) => {
     const serverDir = join(mocks.root, 'server');
     mkdirSync(serverDir, { recursive: true, mode: 0o700 });
-    const sock = join(serverDir, 'pi-server.sock');
+    const sock = socketPathFor(serverDir);
     const instanceId = '8617a6c9-c6aa-449b-8fce-9dc0b6e9c86c';
     const deferred: Array<() => void> = [];
+    const count = 15;
+    const grantPaths: string[] = [];
 
     const server = createServer(socket => {
         let buf = '';
@@ -124,6 +121,7 @@ it.each([false, true])('shares one policy listener across 15 concurrent requests
                         data: { status: 'ready', instanceId, seq: 1, rows: [], scopeRevision: 'r1' },
                     }) + '\n');
                 } else if (msg.type === 'runtime_background_tool') {
+                    grantPaths.push(join(mocks.root, 'background-tool-admission', `${msg.authority.id}.json`));
                     deferred.push(() => {
                         socket.write(JSON.stringify({
                             id: msg.id,
@@ -131,12 +129,14 @@ it.each([false, true])('shares one policy listener across 15 concurrent requests
                             data: { content: [{ type: 'text', text: 'ok' }] },
                         }) + '\n');
                     });
+                    if (deferred.length === count) server.emit('requestsHeld');
                 }
             }
         });
     });
 
-    await new Promise<void>(resolve => server.listen(sock, resolve));
+    server.listen(sock);
+    await once(server, 'listening');
     writeFileSync(
         join(mocks.root, 'server-registration-v1.json'),
         JSON.stringify({ version: 1, agentDir: mocks.root, serverDir }),
@@ -153,22 +153,17 @@ it.each([false, true])('shares one policy listener across 15 concurrent requests
             getSessionFile: () => undefined,
         },
     } as any;
-    const count = 15;
     observeForegroundSandboxPolicy(pi);
     await new Promise(resolve => setImmediate(resolve));
 
     try {
-        const pending = Promise.all(
-            Array.from({ length: count }, (_, i) =>
-                requestBackgroundTool(pi, ctx, `k/${i}`, 'bg_task_status', { id: `bgs_${i}` }, {}),
-            ),
-        );
-
-        for (let attempt = 0; attempt < 200 && deferred.length < count; attempt++) {
-            await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        expect(deferred).toHaveLength(count);
-        expect(mocks.grantPaths).toHaveLength(count);
+        if (outcome === 'timeout') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const ready = once(server, 'requestsHeld');
+        const requests = Array.from({ length: count }, (_, i) =>
+            requestBackgroundTool(pi, ctx, `k/${i}`, 'bg_task_status', { id: `bgs_${i}` }, {}));
+        const pending = Promise.allSettled(requests);
+        await Promise.race([ready, ...requests]);
+        expect(new Set(grantPaths).size).toBe(count);
         // One existing policy mirror delivers to all pending grants.
         expect(policy.bus.listenerCount(FOREGROUND_SANDBOX_POLICY_CHANNEL)).toBe(1);
 
@@ -177,25 +172,33 @@ it.each([false, true])('shares one policy listener across 15 concurrent requests
         policy.bus.emit(FOREGROUND_SANDBOX_POLICY_REQUEST_CHANNEL, undefined);
         await new Promise(resolve => setImmediate(resolve));
         expect(policy.publishes).toBe(1);
-        for (const grantPath of mocks.grantPaths) {
+        for (const grantPath of grantPaths) {
             expect(existsSync(grantPath)).toBe(true);
         }
 
-        // Changing the policy still revokes every in-flight grant file without re-emitting.
-        policy.resetPublishes();
-        policy.changePolicy('enabled');
-        await new Promise(resolve => setImmediate(resolve));
-        expect(policy.publishes).toBe(1);
-        for (const grantPath of mocks.grantPaths) {
-            expect(existsSync(grantPath)).toBe(false);
+        if (outcome === 'timeout') {
+            await vi.advanceTimersByTimeAsync(5_000);
+            for (const result of await pending) {
+                expect(result).toMatchObject({ status: 'rejected', reason: { message: 'runtime-unhealthy: runtime_background_tool timed out' } });
+            }
+        } else {
+            policy.resetPublishes();
+            policy.changePolicy('enabled');
+            await new Promise(resolve => setImmediate(resolve));
+            expect(policy.publishes).toBe(1);
+            for (const path of grantPaths) expect(existsSync(path)).toBe(false);
+            for (const resolve of deferred) resolve();
+            await Promise.all(requests);
         }
 
-        for (const resolve of deferred) resolve();
-        await pending;
-
-        // Shared watcher unsubscribes once all in-flight calls finish.
+        // A leaked callback would remove a new file at its old grant path.
+        for (const path of grantPaths) writeFileSync(path, 'replacement', { flag: 'wx' });
+        policy.bus.emit(FOREGROUND_SANDBOX_POLICY_CHANNEL, { state: 'enabled', background: null });
+        await new Promise(resolve => setImmediate(resolve));
+        for (const path of grantPaths) expect(existsSync(path)).toBe(true);
         expect(policy.bus.listenerCount(FOREGROUND_SANDBOX_POLICY_CHANNEL)).toBe(1);
     } finally {
+        closeBackgroundObservation(pi);
         server.close();
     }
 });
