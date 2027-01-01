@@ -27,7 +27,37 @@ async function boot(t: TestContext, env: Env, fault = "none") {
   ]);
   const client = await DaemonClient.connect(socketPath);
   t.after(() => client.close());
-  return { client, exited, async stop(signal?: "SIGKILL") {
+  async function submitAtAcceptance(input: HostedInputRequest) {
+    let outcome: { response: Awaited<ReturnType<DaemonClient["request"]>> } | { error: string } | undefined;
+    void client.request({ ...input }).then(
+      response => outcome = { response },
+      error => outcome = { error: String(error) },
+    );
+    const diagnostics = () => `request=${outcome ? JSON.stringify(outcome) : "unanswered"}, exitCode=${child.exitCode}, signal=${child.signalCode}\n${stderr}`;
+    const committed = gate(env, "input-committed");
+    try {
+      await waitFor("post-commit input checkpoint", () => {
+        if (committed.started()) return true;
+        if (outcome || child.exitCode !== null || child.signalCode !== null) {
+          throw new Error("Request or daemon exited before the commit checkpoint");
+        }
+        return false;
+      });
+    } catch (cause) {
+      throw new Error(`Hosted input ${input.messageId} did not reach the commit checkpoint: ${diagnostics()}`, { cause });
+    }
+    return async () => {
+      const observed = await waitFor("socket outcome after the commit checkpoint", () => outcome).catch(cause => {
+        throw new Error(`Hosted input ${input.messageId} never settled after commit: ${diagnostics()}`, { cause });
+      });
+      assert.deepEqual(observed, { error: "Error: connection closed" }, diagnostics());
+    };
+  }
+  return { client, submitAtAcceptance, async assertCleanExit() {
+    const status = await waitFor("daemon clean exit", () => child.exitCode !== null || child.signalCode !== null ? exited : undefined)
+      .catch(cause => { throw new Error(`Daemon did not exit after the commit checkpoint\n${stderr}`, { cause }); });
+    assert.deepEqual(status, [0, null], stderr);
+  }, async stop(signal?: "SIGKILL") {
     if (signal) child.kill(signal);
     else child.send("stop");
     assert.deepEqual(await exited, signal ? [null, signal] : [0, null], stderr);
@@ -80,16 +110,19 @@ for (const fault of ["accepted", "clean-stop"] as const) {
     }
     const { data: { runId } } = await first.client.call({ type: "get_state", sessionId });
     const input = { type: "steer", sessionId, expectedRunId: runId, messageId: "checkpoint", message: "tool recovered" } as const;
-    void first.client.request(input).catch(() => undefined);
-    const before = await waitFor("durable acceptance", () => readState(env, sessionId, input.messageId));
-    assert.deepEqual({ ...before }, { state: "pending", response: null });
-    assert.deepEqual(llmCalls(env), []);
-    assert.deepEqual(toolCalls(env), []);
-    if (fault === "accepted") await first.stop("SIGKILL");
-    else {
-      assert.deepEqual(await first.exited, [0, null]);
+    const assertLostReply = await first.submitAtAcceptance(input);
+    const pending = { state: "pending", response: null };
+    if (fault === "accepted") {
+      assert.deepEqual({ ...readState(env, sessionId, input.messageId) }, pending);
+      await first.stop("SIGKILL");
+    } else {
+      await first.assertCleanExit();
       assert.equal(existsSync(join(env.serverDir, "clean-stop.json")), true);
     }
+    await assertLostReply();
+    assert.deepEqual({ ...readState(env, sessionId, input.messageId) }, pending);
+    assert.deepEqual(llmCalls(env), []);
+    assert.deepEqual(toolCalls(env), []);
 
     const second = await boot(t, env);
     await waitFor("recovered tool crossing the real tool boundary", gate(env, "recovered").started);
@@ -354,8 +387,9 @@ test("recovery passes through the execution permissions loaded on reopen", { tim
   const first = await boot(t, env, "clean-stop");
   const sessionId = await create(first.client, env);
   const input = { type: "prompt", sessionId, messageId: "checkpoint", message: "tool blocked-by-policy" } as const;
-  void first.client.request(input).catch(() => undefined);
-  assert.deepEqual(await first.exited, [0, null]);
+  const assertLostReply = await first.submitAtAcceptance(input);
+  await first.assertCleanExit();
+  await assertLostReply();
   assert.equal(readState(env, sessionId, input.messageId)?.state, "pending");
 
   writeFileSync(join(env.agentDir, "extensions", "guard.ts"), `export default function (pi) {
