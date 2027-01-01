@@ -522,7 +522,7 @@ export class ManagedSubagentHost {
                         launchAuthority: host.current.supervisorScope
                             ? { ...host.current.launchAuthority, initiator: { kind: "runtime", root: host.root }, consumer: supervisionConsumer,
                                 budget: host.current.supervisorBudget }
-                            : host.current.launchAuthority ?? { owner: host.current.owner, pid: host.current.pid, start: host.current.start, settings: host.current.settings, model: host.current.model, projectTrusted: host.current.projectTrusted, background: host.current.background, activeProviders: host.current.activeProviders, permissions: host.current.permissions } });
+                            : host.current.launchAuthority ?? { owner: host.current.owner, pid: host.current.pid, start: host.current.start, settings: host.current.settings, model: host.current.model, ...(host.current.modelApi ? { modelApi: host.current.modelApi } : {}), projectTrusted: host.current.projectTrusted, background: host.current.background, activeProviders: host.current.activeProviders, permissions: host.current.permissions } });
                     return { PI_MANAGED_SUBAGENT: JSON.stringify({ path: host.path, owner: host.current.ownerKey,
                         key: host.current.key, epoch: host.epoch, id: input.id, token: attempt.token,
                         ...(host.shared && { shared: 1, generationLease: host.shared.generationLease !== undefined }) }) };
@@ -568,9 +568,15 @@ export class ManagedSubagentHost {
     private executionContext(record: any) {
             const ctx = this.session.extensionRunner.createContext();
             const branch = [...record.settings, ...(record.owner.goalId ? [{ type: "custom", customType: "pi-better-goal", data: { kind: "set", goal: { goalId: record.owner.goalId } } }] : []), { id: record.owner.branchId }];
-            const model = record.model?.split("/");
+            const slash = typeof record.model === "string" ? record.model.indexOf("/") : -1;
+            const provider = slash > 0 ? record.model.slice(0, slash) : "";
+            const id = slash > 0 ? record.model.slice(slash + 1) : "";
+            const api = typeof record.modelApi === "string" && record.modelApi.trim() ? record.modelApi : undefined;
+            const model = provider.trim() && id.trim()
+                ? ctx.modelRegistry.find(provider, id) ?? { provider, id, ...(api ? { api } : {}) }
+                : undefined;
             return { ...ctx, cwd: record.owner.workspace, hasUI: false, isProjectTrusted: () => record.projectTrusted,
-                model: model ? ctx.modelRegistry.find(model[0], model.slice(1).join("/")) : undefined,
+                model,
                 sessionManager: { getSessionId: () => record.owner.sessionId, getBranch: () => branch, getLeafId: () => record.owner.branchId,
                     getSessionFile: () => undefined, getEntries: () => branch } };
     }

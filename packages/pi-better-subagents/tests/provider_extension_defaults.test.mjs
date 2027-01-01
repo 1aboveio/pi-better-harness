@@ -102,4 +102,23 @@ describe("built-in provider extensions", () => {
         openEnvironment(t, { settings: { providerExtensions: { "ollama-cloud": [] } } });
         assert.deepEqual(resolveFromShippedConfig().specs, []);
     });
+
+    it("loads defaultExtensions from settings.json into isolated children and reports missing entries", (t) => {
+        const installedPkg = "pi-default-test-ext";
+        const missing = "npm:pi-subagent-test-missing-default";
+        const { agentDir } = openEnvironment(t, {
+            providerPackage: installedPkg,
+            settings: { defaultExtensions: [`npm:${installedPkg}`, missing] },
+        });
+        const resolution = resolveExtensions({ tools: "read,bash", config: loadConfig() });
+        assert.equal(resolution.mode, "isolated");
+        assert.deepEqual(resolution.specs, [`npm:${installedPkg}`, missing]);
+        assert.deepEqual(resolution.reasons[`npm:${installedPkg}`], ["default"]);
+        assert.deepEqual(resolution.reasons[missing], ["default"]);
+
+        assert.deepEqual(extensionArgs(resolution, resolveExtensionPath), {
+            args: ["--no-extensions", "--extension", join(agentDir, "npm", "node_modules", installedPkg)],
+            missing: [missing],
+        });
+    });
 });

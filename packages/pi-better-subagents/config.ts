@@ -53,6 +53,13 @@ export interface SubagentConfig extends TimingSettings {
      */
     providerExtensions?: Record<string, string | string[]> | null;
     /**
+     * Extension spec(s) loaded in every non-clean isolated subagent launch
+     * (same spec format as `toolExtensions` and `providerExtensions`:
+     * `"npm:<pkg>"` or path). Skipped in `clean` mode, `inherit` mode, and
+     * `supervisorScope`.
+     */
+    defaultExtensions?: string | string[] | null;
+    /**
      * OPERATOR-ONLY escape hatch: load every globally-installed extension in
      * children (pre-#17 behavior). Never model-selectable. Re-exposes the
      * mid-turn exit-0 drain if any installed package breaks process lifetime.

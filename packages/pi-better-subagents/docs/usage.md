@@ -741,12 +741,16 @@ The default editable worker gets the Harness `apply_patch` adapter. An explicit
 can use an ordinary provider override. The default web tools load their
 configured package. Both execution modes use the selected tools without an additional permission checkbox.
 
-Two maps in `config.json` drive it, with a built-in default for provider auth:
+Three settings in `config.json` drive it, with a built-in default for provider auth:
 
 - `toolExtensions` — tool name → package(s) providing it. Built-ins (`read`,
   `bash`, `edit`, `write`) need no entry.
 - `providerExtensions` — provider → auth package. Model auth is not tool-shaped:
   `xai/grok-4.5` needs `pi-xai-oauth` loaded whatever tools it was granted.
+- `defaultExtensions` — extension spec(s) (string or array, using the same
+  `"npm:<pkg>"` or path format) loaded in every non-clean isolated subagent
+  launch. Skipped in `clean` mode, `inheritExtensions: true` mode, and
+  `supervisorScope`.
 
 The built-in map loads `pi-ollama-cloud` for `ollama-cloud` models, so a role
 resolved against that provider works without a manual entry. An entry for the

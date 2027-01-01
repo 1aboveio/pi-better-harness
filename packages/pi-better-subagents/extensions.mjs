@@ -85,7 +85,7 @@ export function toolList(tools) {
  * @param {string} [a.model]        Model as "provider/id" — pulls in provider auth.
  * @param {boolean} [a.clean]       Hermetic builtins-only child.
  * @param {boolean} [a.allowNested] Child may spawn its own subagents.
- * @param {object} [a.config]       Extension config (toolExtensions, providerExtensions, inheritExtensions).
+ * @param {object} [a.config]       Extension config (toolExtensions, providerExtensions, defaultExtensions, inheritExtensions).
  * @returns {{mode: "isolated"|"clean"|"inherit", specs: string[], unmapped: string[], reasons: Record<string,string[]>}}
  *   mode     — "isolated" passes --no-extensions + explicit -e (the default);
  *              "clean" passes --no-extensions with no -e;
@@ -138,6 +138,10 @@ export function resolveExtensions(a = {}) {
         for (const spec of toSpecList(providerMap[provider])) {
             add(spec, `provider:${provider}`);
         }
+    }
+
+    for (const spec of toSpecList(cfg.defaultExtensions)) {
+        add(spec, "default");
     }
 
     return { mode: "isolated", specs, unmapped, reasons };
