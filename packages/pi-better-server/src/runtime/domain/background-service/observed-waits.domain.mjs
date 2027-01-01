@@ -12,7 +12,7 @@ import { formatProgressDuration } from "./stall.domain.mjs";
 import { validateCondition } from "./conditions.domain.mjs";
 import { STEP_GATE_COMMAND_ENV, commandExecution, parseStepGateFailure, processExists, resolveWindowsLaunchShell, stepGateScript, validateCommandSpec, } from "./process.domain.mjs";
 import { currentProcessStartToken, readProcessStartToken } from "./process-identity.domain.mjs";
-import { assertBackgroundExecutionAllowed, backgroundExecutionLimits, confineCommandSpec, resolveForegroundSandboxPlan, currentForegroundSandboxPolicy, resolveWorkerSandboxPlan, sandboxProvenance, } from "./sandbox.domain.mjs";
+import { assertBackgroundExecutionAllowed, backgroundExecutionLimits, confineCommandSpec, formatSandboxNotice, resolveForegroundSandboxPlan, currentForegroundSandboxPolicy, resolveWorkerSandboxPlan, sandboxProvenance, } from "./sandbox.domain.mjs";
 import { openStore, cancellationCredential, } from "./shared-operation-coordinator/index.domain.mjs";
 import { createLocalSupervisor, defaultSupervisorDirectory, supervisorPaths, supervisorTaskIdForToken, } from "./supervisor/index.domain.mjs";
 import { processGroupExitVerified, verifyProcessIdentity } from "./supervisor/identity.domain.mjs";
@@ -992,6 +992,7 @@ export class ObservedWaitHost {
             started: started.started,
             claimed: started.claimed,
             notices: prepared.notices,
+            ...(prepared.sandboxNotice ? { sandboxNotice: prepared.sandboxNotice } : {}),
         };
         if (input.kind === "watch" && input.waitForFirstCheck !== false) {
             const check = await this.firstCheck(taskId);
@@ -1014,6 +1015,8 @@ export class ObservedWaitHost {
             if (launch.firstCheck.stderr.trim())
                 lines.push(`stderr: ${tailText(launch.firstCheck.stderr, 10)}`);
         }
+        if (launch.sandboxNotice)
+            lines.push(launch.sandboxNotice);
         for (const notice of launch.notices)
             lines.push(`Notice: ${notice}`);
         return lines.join("\n");
@@ -1897,6 +1900,7 @@ export class ObservedWaitHost {
             started: started.started,
             claimed: started.claimed,
             notices: prepared.notices,
+            ...(prepared.sandboxNotice ? { sandboxNotice: prepared.sandboxNotice } : {}),
         };
     }
     statusForWorker(run, taskId) {
@@ -2648,12 +2652,14 @@ export class ObservedWaitHost {
                 throw new Error("Invalid step gate: require_successful_steps needs a non-empty shell command. The task was not started.");
             }
         }
+        const sandboxNotice = formatSandboxNotice(plan, cwd);
         return {
             plan,
             spec,
             cwd,
             ...(spec.env ? { env: spec.env } : {}),
             notices: [],
+            ...(sandboxNotice ? { sandboxNotice } : {}),
             gated,
             provenance: sandboxProvenance(plan, false),
             ...(limits.commandTimeoutSeconds !== undefined ? { commandTimeoutSeconds: limits.commandTimeoutSeconds } : {}),

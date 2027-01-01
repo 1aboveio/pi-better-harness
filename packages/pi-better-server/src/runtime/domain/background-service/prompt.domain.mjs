@@ -15,6 +15,7 @@ export const BACKGROUND_TASKS_PROMPT = [
     "- Nothing here automatically diverts a foreground command. A sleep or monitor loop submitted through foreground `bash` blocks the turn.",
     "- Omit `timeout_seconds` on `bg_task_spawn` unless you need a bound. Raise it on `bg_task_watch` for a wait longer than 15 minutes, and leave `callback` alone: do not poll.",
     "- Write the check so a broken check is visible; do not end it with `exit 0` or `|| true`.",
+    "- When the Background tasks sandbox restricts writes, only the project root(s) are writable; /tmp and home caches are read-only.",
     "- Stop tasks you started for a turn-scoped purpose before finishing the turn.",
 ].join("\n");
 export function publishBackgroundTasksGuidance(options, guidance = BACKGROUND_TASKS_PROMPT) {

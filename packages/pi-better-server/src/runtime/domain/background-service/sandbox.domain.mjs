@@ -1,7 +1,7 @@
 // Generated fixed launch domain from packages/pi-better-background-tasks/src/sandbox.ts. Do not edit directly.
 import { accessSync, constants, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, resolve, sep } from "node:path";
 import { commandExecution } from "./process.domain.mjs";
 import { baseDir } from "./registry.domain.mjs";
 import { canonicalizePath, compileWritePolicy, describeSandboxSupport, directApplicationTarget, maybeBuildSandboxCommand } from "./shared-sandbox-core.domain.mjs";
@@ -236,6 +236,31 @@ export function backgroundProcessDiagnosticsAccess(pi) {
     const mirror = events ? mirrors.get(events) : undefined;
     const access = mirror?.processAccess ?? "unknown";
     return access === "read" && mirror?.mainConfined ? "confined" : access;
+}
+function isWithinRoot(target, root) {
+    if (target === root)
+        return true;
+    const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+    return target.startsWith(prefix);
+}
+export function formatSandboxNotice(plan, cwd) {
+    if (!plan.confined)
+        return undefined;
+    const outside = plan.permissions?.outsideProject;
+    if (outside === "read-write" || outside === "write")
+        return undefined;
+    const project = plan.permissions?.projectFiles;
+    const projectWritable = project !== "off" && project !== "read";
+    const roots = projectWritable ? [canonicalizePath(plan.writableRoot)] : [];
+    const base = roots.length > 0
+        ? `Sandboxed: writable roots ${roots.join(", ")}; paths outside (including /tmp and home caches) are read-only.`
+        : "Sandboxed: writable roots none; paths outside (including /tmp and home caches) are read-only.";
+    if (!cwd)
+        return base;
+    const resolvedCwd = canonicalizePath(cwd);
+    if (roots.some((root) => isWithinRoot(resolvedCwd, root)))
+        return base;
+    return `${base} Note: cwd ${cwd} is read-only inside the sandbox.`;
 }
 export function sandboxProvenance(plan, remote = false) {
     const policy = launchPolicies.get(plan);
