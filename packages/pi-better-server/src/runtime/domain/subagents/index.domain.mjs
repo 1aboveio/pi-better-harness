@@ -2146,7 +2146,8 @@ function discoveredSkillsFromContext(ctx) {
 }
 function installSubagents(pi, managed, generationFd) {
     managementPort = managed;
-    const hosted = !managed && isHostedRuntime(pi.events);
+    const worker = globalThis[Symbol.for("pi-better-subagents.managed-worker.v1")] === true;
+    const hosted = !managed && (worker || isHostedRuntime(pi.events));
     const profile = managed || hosted ? undefined : foregroundProfile(PiCodingAgent.getAgentDir(), "subagents", {
         client: new URL("./runtime-client/src/runtime/client.mjs", import.meta.url), verifyState: verifyManagedFallbackState,
     });

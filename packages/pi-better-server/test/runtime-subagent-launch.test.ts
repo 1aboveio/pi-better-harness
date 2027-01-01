@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fork, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { closeSync, constants, openSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WorkClient } from "../src/runtime/work-client.mjs";
 import { processMatchesStart } from "../src/daemon-owner.ts";
 import { readBoundedTail } from "../../pi-better-subagents/shared-log-utils.ts";
+import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
 
 // Hold an actual cleanup read until the socket and launch receipt have both responded.
 async function launchDuringRegistryCleanup(root: string, transport: string, agent: string, launch: () => Promise<any>) {
@@ -48,6 +50,8 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
   const root = mkdtempSync(join(base, "launch-")), transport = realpathSync(mkdtempSync("/tmp/p761-"));
   const agent = join(root, "agent"), cwd = join(root, "workspace"); mkdirSync(join(agent, "agents/roles"), { recursive: true }); mkdirSync(cwd);
   const entered = join(cwd, "entered.json"), release = join(cwd, "release");
+  const nestedModel = journalOnly ? undefined : await startContinuationModel(root);
+  if (nestedModel) writeFileSync(join(agent, "models.json"), JSON.stringify(continuationModels(nestedModel.baseUrl)));
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "offline-fixture" } }));
   writeFileSync(join(agent, "settings.json"), JSON.stringify({ piBetterHarness: { subagents: { providerExtensions: { openai: new URL("./support/subagent-offline-model.ts", import.meta.url).pathname }, defaultTools: "read", maxConcurrent: 1 } } }));
   writeFileSync(join(agent, "agents/roles/fixture.md"), "---\nschema: pi-agent/v1\nkind: role\nid: role.fixture\nname: Fixture\ndefaults:\n  model: openai/gpt-4.1\n---\nFrozen launch instructions.\n");
@@ -213,6 +217,30 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     assert.equal(continued.recipe.model, prior.recipe.model);
     assert.equal(continued.cwd, prior.cwd);
     assert.equal(continued.status, "completed");
+    if (nestedModel) {
+      const paramsFor = (level: number) => ({ prompt: `delegation-level-${level}`, model: "test/model", callback: false,
+        tools: "read", skills: [], isolation: false, sandbox: false, allow_nested: true });
+      const hashPrompt = (level: number) => createHash("sha256").update(paramsFor(level).prompt).digest("hex");
+      for (const level of [1, 2, 3]) {
+        writeFileSync(join(root, `control-${hashPrompt(level)}.json`), JSON.stringify({ captureToolExchange: true }));
+        writeFileSync(join(root, `tool-call-${hashPrompt(level)}.json`), JSON.stringify({ name: "subagent_spawn", arguments: paramsFor(level + 1) }));
+      }
+      const top = await launch(paramsFor(1), "nested-root", sibling);
+      attempts.push(top.details.runId);
+      const resultFile = join(root, `tool-results-${hashPrompt(3)}.json`);
+      await waitFile(resultFile);
+      const levelThree = JSON.parse(readFileSync(resultFile, "utf8"));
+      assert.match(JSON.stringify(levelThree.toolResponses), /delegation depth limit \(3\)/);
+      const tree = new DatabaseSync(join(agent, "operation-coordinator.sqlite"), { readOnly: true });
+      try {
+        const rows = tree.prepare(`SELECT json_extract(a.value,'$.id') AS id, json_extract(a.value,'$.delegation.depth') AS depth
+          FROM subagent_launch_intents, json_each(attempts) AS a WHERE json_extract(a.value,'$.delegation.root')=? ORDER BY depth`).all(top.details.runId);
+        attempts.push(...rows.slice(1).map(row => String(row.id)));
+        assert.deepEqual(rows.map(row => row.depth), [1, 2, 3]);
+        for (const { id } of rows) assert.equal((await terminal(String(id))).delegation.root, top.details.runId);
+        assert.equal(existsSync(join(root, `request-${hashPrompt(4)}.json`)), false);
+      } finally { tree.close(); }
+    }
   } catch (error) {
     console.error("Managed launch scenario failed:", error, errors);
     // Preserve the pre-cleanup writer/journal evidence, not just a terminal label.
@@ -247,6 +275,7 @@ for (const journalOnly of [false, true]) test(`registered SDK launch survives pa
     throw error;
   } finally {
     writeFileSync(release, "release");
+    await nestedModel?.close();
     if (parent?.exitCode === null) { const exit = once(parent, "exit"); parent.send({ stop: true }); await exit; }
     if (sibling?.exitCode === null) { const exit = once(sibling, "exit"); sibling.send({ stop: true }); await exit; }
     if (daemon.exitCode === null) { const exit = once(daemon, "exit"); daemon.send("stop"); await exit; }

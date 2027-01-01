@@ -37,12 +37,14 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   mkdirSync(workspace, { mode: 0o700 });
   const requests: string[] = [];
   const bgRelease = join(directory, "release-background");
+  const pressureBackgroundRelease = join(directory, "release-pressure-background");
   const model = await startContinuationModel(directory, prompt => requests.push(prompt));
   const children: ReturnType<typeof foreground>[] = [];
   const workerPids = new Set<number>();
   let passed = false;
   t.after(async () => {
     writeFileSync(bgRelease, "");
+    writeFileSync(pressureBackgroundRelease, "");
     const kill = (pid: number, group = false) => {
       try { process.kill(group ? -pid : pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
     };
@@ -231,10 +233,10 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
   for (const host of unrelated) { host.send({ tool: "quit" }); host.process.stdin!.end(); }
   assert.deepEqual(await Promise.all(unrelated.map(host => host.exit)), [{ code: 0, signal: null }, { code: 0, signal: null }]);
   const bgMarker = join(directory, "background-pids");
-  const backgroundLaunch = (key: string) => ({ key, tool: "bg_task_spawn", params: {
+  const backgroundLaunch = (key: string, release = bgRelease) => ({ key, tool: "bg_task_spawn", params: {
     shell: false, callback: false, timeout_seconds: 40, argv: [process.execPath, "-e", `const fs=require('node:fs');
       fs.appendFileSync(process.argv[1],process.pid+'\\n');
-      const timer=setInterval(()=>{if(fs.existsSync(process.argv[2])){clearInterval(timer);console.log('shared background complete')}},25)`, bgMarker, bgRelease],
+      const timer=setInterval(()=>{if(fs.existsSync(process.argv[2])){clearInterval(timer);console.log('shared background complete')}},25)`, bgMarker, release],
   } });
   const liveBackground = await observer.call(backgroundLaunch("shared-background"));
   const backgroundId = liveBackground.details?.id, operationId = liveBackground.details?.operationId;
@@ -393,6 +395,11 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
 
   let pressureAttempts = 0;
   if (!installedRoot) {
+    const pressureBackground = await observer.call(backgroundLaunch("background-during-burst", pressureBackgroundRelease));
+    const pressureBackgroundId = pressureBackground.details?.id;
+    assert.ok(pressureBackgroundId, JSON.stringify(pressureBackground));
+    const pressureBackgroundStatus = { tool: "background_status", params: { id: pressureBackgroundId } };
+    await until("Background running before burst", async () => (await observer.call(pressureBackgroundStatus))?.status === "running" ? true : undefined);
     const prompt = "stop-during-launch-pressure";
     const pressureDigest = createHash("sha256").update(prompt).digest("hex");
     writeFileSync(join(directory, `control-${pressureDigest}.json`), JSON.stringify({ holdForForegroundExit: true }));
@@ -433,11 +440,14 @@ test("real Embedded foregrounds share an exact Subagent attempt, control and agg
       assert.match(result.error, /capacity unavailable/);
     });
     await until("peer exited and pressure cancellation settled", () => operation(peerId)?.outcome === "completed"
-      && operation(pressureId)?.outcome === "killed" && count() === 0 ? true : undefined);
+      && operation(pressureId)?.outcome === "killed" && count() === 1 ? true : undefined);
+    assert.equal((await observer.call(pressureBackgroundStatus))?.status, "running");
+    writeFileSync(pressureBackgroundRelease, "");
+    await until("mixed pressure returned to baseline", () => count() === 0 ? true : undefined);
     pressureAttempts = 2;
     const bounded = { failedStarts: failures.details.failed.length, skipped: failures.details.skipped.length,
       chargedBefore: before.chargedStarts, chargedAfter: after.chargedStarts, queuedOwners: after.queuedOwners,
-      peerId, pressureId, remainingReservations: count() };
+      peerId, pressureId, pressureBackgroundId, slotsAfterSubagents: 1, remainingReservations: count() };
     t.diagnostic(JSON.stringify({ bounded }));
     saveReport("launch-pressure-verified", { bounded });
     // Drain retry tickets before the independent crash scenario, even when a
