@@ -1,4 +1,4 @@
-import { globSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { globSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DefaultPackageManager } from "@earendil-works/pi-coding-agent";
@@ -29,12 +29,36 @@ function checkedPath(root, path, label, { directory = false, optional = false } 
   return canonical;
 }
 
+function checkExtensionSource(root, target, label, optional) {
+  const canonical = checkedPath(root, target, label, { directory: true, optional });
+  if (!canonical || !statSync(canonical).isDirectory()) return canonical;
+  // Pi reads manifest and ignore files while discovering directory entries.
+  // Check those inputs and the subdirectories Pi may enter before discovery.
+  for (const name of ["package.json", ".gitignore", ".ignore", ".fdignore"]) {
+    checkedPath(root, join(target, name), relative(root, join(target, name)), { optional: true });
+  }
+  for (const entry of readdirSync(target, { withFileTypes: true })) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const child = join(target, entry.name);
+    if (entry.isDirectory() || (entry.isSymbolicLink() && statSync(child, { throwIfNoEntry: false })?.isDirectory())) {
+      checkedPath(root, child, relative(root, child), { directory: true });
+      const manifest = join(child, "package.json");
+      checkedPath(root, manifest, relative(root, manifest), { optional: true });
+    }
+  }
+  return canonical;
+}
+
 function discoverExtensions(root, manager, path, manifest, declaredSources) {
+  // An object-valued pi manifest disables directory conventions, including
+  // when extensions is omitted or explicitly empty.
+  const explicit = manifest.pi && typeof manifest.pi === "object" && !Array.isArray(manifest.pi);
   const extensions = manifest.pi?.extensions;
-  if (!extensions?.length) return;
   const base = dirname(join(root, path));
+  if (explicit && (!Array.isArray(extensions) || !extensions.every(entry => typeof entry === "string"))) return;
+  if (!explicit) checkExtensionSource(root, join(base, "extensions"), posix.join(dirname(path), "extensions"), true);
   let unstagedOllama = false;
-  for (const declaration of extensions) {
+  for (const declaration of explicit ? extensions : []) {
     if (/^[!+-]/.test(declaration)) continue;
     const label = posix.join(dirname(path), declaration);
     const target = resolve(base, declaration);
@@ -49,17 +73,30 @@ function discoverExtensions(root, manager, path, manifest, declaredSources) {
       const separator = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf(sep));
       const anchor = resolve(base, prefix.slice(0, separator + 1));
       checkedPath(root, anchor, label, { directory: true, optional: true });
+      for (const match of globSync(declaration, { cwd: base, withFileTypes: true, exclude(entry) {
+        const target = resolve(base, entry.parentPath, entry.name);
+        // Absolute globs can start at a lexical ancestor of the checkout.
+        if (outsideCheckout(relative(target, root))) checkedPath(root, target, label, { directory: true });
+        return false;
+      } })) {
+        const file = resolve(base, match.parentPath, match.name);
+        if (relative(base, file).split(sep).some(segment => segment !== ".." && segment.startsWith("."))) continue;
+        checkExtensionSource(root, file, label);
+      }
     } else if (label === bundledOllama && manifest.bundledDependencies?.includes("pi-ollama-cloud") &&
         !checkedPath(root, target, label, { optional: true })) {
       checkedPath(root, join(root, "node_modules/pi-ollama-cloud/index.ts"), label);
       unstagedOllama = true;
     } else {
-      checkedPath(root, target, label, { directory: true });
+      checkExtensionSource(root, target, label);
     }
   }
-  // Use the pinned package manager's filesystem resolver only. It applies Pi's
-  // directory conventions, glob semantics, and overrides without loading extensions.
-  for (const file of manager.collectManifestFiles(base, "extensions").allFiles) {
+  // Use the extension branch of Pi's package collection. This avoids reading
+  // other resource types and never evaluates an extension.
+  const selected = new Map();
+  if (explicit) manager.addManifestEntries(extensions, base, "extensions", selected, {});
+  else manager.collectDefaultResources(base, "extensions", selected, {});
+  for (const file of selected.keys()) {
     const entry = relative(root, file).split(sep).join("/");
     const canonical = checkedPath(root, file, entry);
     declaredSources.set(entry, { kind: "extension", canonical });

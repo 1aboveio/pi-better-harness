@@ -84,7 +84,16 @@ try {
     const { unrelated, history } = runtimeBackgroundScales[id];
     measurements = await backgroundPublication(join(tmpdir(), "publication"), unrelated, history, trace, fault, seed ? Number(seed) : undefined);
   } else if (id === "policy-grants") measurements = await runPolicy();
-  else if (Object.hasOwn(runtimeTestCases, id)) measurements = await runNamedTests(...runtimeTestCases[id]);
+  else if (Object.hasOwn(runtimeTestCases, id)) {
+    // Pi's Jiti loader otherwise transforms the cold Harness extension graph
+    // synchronously. Keep the same resource paths and let Jiti load their
+    // TypeScript natively before falling back to the transformer.
+    if (id === "kv-structure" || Object.hasOwn(runtimeKvProviders, id)) {
+      process.env.JITI_TRY_NATIVE = "true";
+      await import("../../packages/pi-better-server/test/support/source-ts-loader.mjs");
+    }
+    measurements = await runNamedTests(...runtimeTestCases[id]);
+  }
   else throw new Error(`Unknown runtime workload: ${id}`);
   if (Object.hasOwn(runtimeKvProviders, id)) {
     const provider = runtimeKvProviders[id];

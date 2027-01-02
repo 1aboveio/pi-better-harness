@@ -122,8 +122,10 @@ The inventory reads workspace manifests and discovers worker entry files and
 direct `Worker` and `fork` registrations. It uses the installed TypeScript
 parser to read calls across lines. It inspects declared first-party binaries
 and extensions regardless of filename suffix or general source scan exclusions.
-For declared `pi.extensions`, the pinned Pi package manager resolves files,
-directories, globs and overrides without executing extension code. Coverage is
+The pinned Pi package manager resolves declared files, directories, globs and
+overrides, and discovers conventional `extensions/` entries when a package has
+no `pi` manifest. An explicit manifest that omits extensions or sets an empty
+list disables that convention. The resolver does not execute extension code. Coverage is
 registered against each selected file. The inventory rejects source paths and
 symlink targets outside the checkout. Binaries with a recognized shell shebang
 retain their inventory entries without JavaScript parsing. Model Router's
@@ -173,6 +175,10 @@ tighter amplification budgets.
 The legacy publication, Embedded receipt, receipt replay and Subagent
 cancellation workloads use Node's built-in TypeScript loader to bound module-open
 concurrency. The watchdog measures their entire startup, test execution and exit.
+The three KV shards use the built-in TypeScript loader and the workspace source
+resolver. They enable Jiti's native-first loading so Pi can load the real
+Harness extensions without eagerly transforming their TypeScript graph. The
+watchdog measures the whole startup and still checks the workload event loop.
 
 For the two-minute target, compare the longest matrix path from `changes` to
 `ci` with the longest existing required path on the same candidate. Include

@@ -15,6 +15,13 @@ function fixture(t) {
   return root;
 }
 
+function packageExtensions(root, workspace) {
+  const manager = new DefaultPackageManager({ cwd: root, agentDir: root });
+  const resources = Object.fromEntries(["extensions", "skills", "prompts", "themes"].map(kind => [kind, new Map()]));
+  manager.collectPackageResources(workspace, resources, undefined, {});
+  return [...resources.extensions.keys()].sort();
+}
+
 test("new workspace extension and worker must be named before inventory can pass", t => {
   const root = fixture(t);
   const workspace = join(root, "packages", "fixture");
@@ -131,8 +138,7 @@ for (const [kind, extensions, files] of [
   for (const file of ["nested/index.ts", "omit.ts", "restore.ts", ".hidden.ts", "readme.md"]) {
     writeFileSync(join(dir, file), "export {};\n");
   }
-  const manager = new DefaultPackageManager({ cwd: root, agentDir: root });
-  assert.deepEqual(manager.collectManifestFiles(workspace, "extensions").allFiles.sort(), files.map(file => join(dir, file)).sort());
+  assert.deepEqual(packageExtensions(root, workspace), files.map(file => join(dir, file)).sort());
   const entries = files.map(file => `extension:packages/fixture/generated/extensions/${file}`).sort();
   const worker = "worker:packages/fixture/index-job.mjs";
   const manifest = { cases: [{ id: "launcher" }], coveredEntries: { launcher: [] }, exemptions: [] };
@@ -143,6 +149,35 @@ for (const [kind, extensions, files] of [
   assert.deepEqual(checkRuntimeInventory(root, manifest), { discovered: entries.length + 1, covered: entries.length + 1 });
   manifest.coveredEntries.launcher.push("extension:packages/fixture/generated/extensions/.hidden.ts");
   assert.throws(() => checkRuntimeInventory(root, manifest), { message: "Stale runtime entry: extension:packages/fixture/generated/extensions/.hidden.ts" });
+});
+
+test("Pi convention extensions and their workers require coverage unless the manifest disables convention discovery", t => {
+  const root = realpathSync(fixture(t));
+  const workspace = join(root, "extras", "fixture");
+  const dir = join(workspace, "extensions");
+  mkdirSync(join(dir, "generated"), { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["extras/*"] }));
+  const pkg = { name: "fixture", keywords: ["pi-package"] };
+  const writeManifest = manifest => writeFileSync(join(workspace, "package.json"), JSON.stringify(manifest));
+  writeManifest(pkg);
+  writeFileSync(join(dir, "demo.ts"), 'throw new Error("inventory executed the extension");');
+  writeFileSync(join(dir, "generated", "index.ts"), 'new Worker(new URL("../task.mjs", import.meta.url));');
+  writeFileSync(join(dir, "task.mjs"), "export {};");
+  writeFileSync(join(dir, "ignored.ts"), "export {};");
+  writeFileSync(join(dir, ".gitignore"), "ignored.ts\n");
+  assert.deepEqual(packageExtensions(root, workspace), [join(dir, "demo.ts"), join(dir, "generated", "index.ts")]);
+  const extensions = ["extension:extras/fixture/extensions/demo.ts", "extension:extras/fixture/extensions/generated/index.ts"];
+  const worker = "worker:extras/fixture/extensions/task.mjs";
+  const manifest = { cases: [{ id: "launcher" }], coveredEntries: { launcher: [] }, exemptions: [] };
+  assert.throws(() => checkRuntimeInventory(root, manifest), { message: [...extensions, worker].map(entry => `Uncovered runtime entry: ${entry}`).join("\n") });
+  manifest.coveredEntries.launcher.push(...extensions, worker);
+  assert.deepEqual(checkRuntimeInventory(root, manifest), { discovered: 3, covered: 3 });
+  for (const pi of [{}, { extensions: [] }, { extensions: ["!*.ts"] }]) {
+    writeManifest({ ...pkg, pi });
+    assert.deepEqual(packageExtensions(root, workspace), []);
+    assert.deepEqual(discoverRuntimeEntries(root), []);
+    assert.throws(() => checkRuntimeInventory(root, manifest), { message: [...extensions, worker].map(entry => `Stale runtime entry: ${entry}`).join("\n") });
+  }
 });
 
 test("Pi extension inventory rejects paths and symlinks outside the checkout", { skip: process.platform === "win32" }, t => {
@@ -161,6 +196,13 @@ test("Pi extension inventory rejects paths and symlinks outside the checkout", {
     writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture", pi: { extensions: [declaration] } }));
     assert.throws(() => discoverRuntimeEntries(root), /missing or not a file inside the checkout/, declaration);
   }
+  writeFileSync(join(workspace, "package.json"), JSON.stringify({ name: "fixture" }));
+  symlinkSync(outside, join(workspace, "extensions"));
+  assert.throws(() => discoverRuntimeEntries(root), /inside the checkout: packages\/fixture\/extensions/);
+  rmSync(join(workspace, "extensions"));
+  mkdirSync(join(workspace, "extensions"));
+  symlinkSync(outside, join(workspace, "extensions", "nested"));
+  assert.throws(() => discoverRuntimeEntries(root), /inside the checkout: packages\/fixture\/extensions\/nested/);
 });
 
 test("worker discovery rejects unverifiable targets", t => {
