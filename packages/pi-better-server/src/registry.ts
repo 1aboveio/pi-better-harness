@@ -11,7 +11,7 @@ import { HostedInputStore } from "./hosted-input-store.ts";
 import { checkProviderAuth } from "./move/auth.ts";
 import { OwnershipStore } from "./core/ownership.ts";
 import { indexPathFor, ownershipPathFor } from "./paths.ts";
-import type { DaemonCommand, SessionStatus, SessionSummary } from "./protocol.ts";
+import { isHostedMessageId, type DaemonCommand, type SessionStatus, type SessionSummary } from "./protocol.ts";
 
 export interface IndexEntry {
   sessionId: string;
@@ -47,6 +47,7 @@ export interface SessionRegistryOptions {
   log?: (message: string) => void;
   /** Bounds for each session's replay ring and on-disk event log. */
   eventLog?: EventLogOptions;
+  canDispatchInput?: () => boolean;
 }
 
 /**
@@ -84,7 +85,9 @@ export class SessionRegistry {
     if (!Number.isFinite(this.sessionIdleMs) || this.sessionIdleMs < 0) throw new Error("sessionIdleMs must be a non-negative finite number");
     this.log = options.log ?? (() => undefined);
     this.ownership = new OwnershipStore(ownershipPathFor(options.serverDir));
-    this.inputs = new HostedInputStore(join(options.serverDir, "hosted-inputs.sqlite"));
+    this.inputs = new HostedInputStore(join(options.serverDir, "hosted-inputs.sqlite"), (sessionId, messageId, recovery) => {
+      this.live.get(sessionId)?.publishHostedInputRecovery(messageId, recovery);
+    });
     this.load();
   }
 
@@ -149,6 +152,20 @@ export class SessionRegistry {
 
   get(sessionId: string): HostedSession | undefined {
     return this.live.get(sessionId);
+  }
+
+  getHostedInputReceipt(sessionId: string, messageId: unknown) {
+    if (!isHostedMessageId(messageId)) throw new Error("Invalid hosted input identity");
+    const blocked = this.ownership.blockedReason(sessionId);
+    if (blocked) throw new Error(blocked);
+    let receipt;
+    try { receipt = this.entries.has(sessionId) ? this.inputs.receipt(sessionId, messageId) : undefined; }
+    catch (error) {
+      this.log(`session ${sessionId}: hosted input receipt unavailable: ${String(error)}`);
+      throw new Error("Hosted input receipt unavailable");
+    }
+    if (!receipt) throw new Error("No hosted input with that message ID in this session");
+    return receipt;
   }
 
   resumeError(sessionId: string): string | undefined {
@@ -276,6 +293,7 @@ export class SessionRegistry {
   private async closeNow(sessionId: string): Promise<void> {
     const entry = this.entries.get(sessionId);
     if (!entry) throw new Error(`Unknown session: ${sessionId}`);
+    this.inputs.withdrawPending(sessionId);
     await this.releaseLive(sessionId, true);
     entry.status = "closed";
     entry.activityBusy = false;
@@ -444,7 +462,11 @@ export class SessionRegistry {
         if (this.live.get(entry.sessionId) !== runtime || runtime.isDisposed) return;
         if (kind === "work") this.workChanged(entry.sessionId);
         else this.touch(entry.sessionId, kind !== "metadata");
-      }, activity, { store: this.inputs, sessionId: entry.sessionId, ownershipEpoch: () => this.ownership.get(entry.sessionId).epoch });
+      }, activity, { store: this.inputs, sessionId: entry.sessionId, writerEpoch: () => {
+        const owner = this.ownership.get(entry.sessionId);
+        return owner.state === "owned" ? owner.epoch : undefined;
+      }, canDispatch: () => !this.stopping && (this.options.canDispatchInput?.() ?? true),
+        canRead: () => (this.ownership.peek(entry.sessionId)?.state ?? "owned") === "owned", log: this.log });
       hosted = runtime;
       await runtime.bindUi();
       this.live.set(entry.sessionId, runtime);
@@ -453,6 +475,7 @@ export class SessionRegistry {
       entry.activityBusy = runtime.executionActive;
       entry.sessionFile = session.sessionFile ?? entry.sessionFile;
       this.persist();
+      if (!manager) runtime.recoverInputs();
       return runtime;
     } catch (error) {
       this.maintenance.revokeManager(sessionManager);

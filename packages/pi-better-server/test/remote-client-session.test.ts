@@ -454,12 +454,13 @@ for (const trigger of ["explicit", "event"] as const) {
   });
 }
 
-async function hosted(t: TestContext, configure?: (env: ReturnType<typeof makeEnv>) => void) {
+async function hosted(t: TestContext, configure?: (env: ReturnType<typeof makeEnv>) => void, { periodicMaintenance = true } = {}) {
   const previous = { ...process.env };
   const env = makeEnv();
   configure?.(env);
   Object.assign(process.env, env.vars);
   const daemon = await startDaemon({ serverDir: env.serverDir });
+  if (!periodicMaintenance) t.mock.method(daemon, "sweepIdle", async () => {});
   const clients: DaemonClient[] = [];
   const sessions: RemoteClientSession[] = [];
   t.after(async () => {
@@ -546,6 +547,83 @@ test("real daemon: a changed hosted generation replaces the cache and resumes a 
   assert.equal(session.getLastAssistantText(), "tool-done:gate:generation");
   assert.equal(session.messages.filter(message => message.role === "user" && (typeof message.content === "string" ? message.content === "before restart" : message.content.some((block: any) => block.text === "before restart"))).length, 1);
 });
+
+for (const reopenBeforeReply of [true, false]) {
+  test(`real daemon: closing during a presentation refresh discards the retired snapshot (reopen ${reopenBeforeReply ? "before" : "after"} reply)`, { timeout: 15_000 }, async t => {
+    const f = await hosted(t);
+    const session = await f.attach();
+    const oldHost = f.daemon.registry.get(f.sessionId)!;
+    let enter!: () => void;
+    let release!: () => void;
+    let fail!: (error: string) => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const failed = new Promise<string>(resolve => { fail = resolve; });
+    t.after(release);
+    if (reopenBeforeReply) {
+      const inventory = oldHost.session.modelRuntime;
+      const getAvailable = inventory.getAvailable.bind(inventory);
+      t.mock.method(inventory, "getAvailable", async () => {
+        const available = await getAvailable();
+        enter();
+        await held;
+        return available;
+      });
+    } else {
+      const capture = oldHost.clientSnapshot.bind(oldHost);
+      t.mock.method(oldHost, "clientSnapshot", async (includeHostedInputs?: boolean) => {
+        const snapshot = await capture(includeHostedInputs);
+        enter();
+        await held;
+        return snapshot;
+      });
+    }
+    type Reply = Awaited<ReturnType<DaemonClient["request"]>>;
+    let observeReply!: (response: Reply) => void;
+    const oldReply = new Promise<Reply>(resolve => { observeReply = resolve; });
+    const request = f.owner.request.bind(f.owner);
+    t.mock.method(f.owner, "request", async (command: Record<string, unknown>) => {
+      const response = await request(command);
+      if (command.type === "client_snapshot") observeReply(response);
+      return response;
+    });
+    await session.bindExtensions({ onError: ({ error }: { error: string }) => fail(error) });
+    const replacement = Promise.race([
+      untilEvent(session, "remote_snapshot"),
+      failed.then(error => ({ type: "failed", error })),
+    ]);
+    await session.prompt("before retiring the snapshot", { messageId: "original" });
+    await entered;
+    await f.owner.call({ type: "close_session", sessionId: f.sessionId });
+    if (!reopenBeforeReply) {
+      release();
+      await oldReply;
+    }
+    await f.owner.call({ type: "open_session", sessionId: f.sessionId });
+    const currentHost = f.daemon.registry.get(f.sessionId)!;
+    assert.notEqual(currentHost.generation, oldHost.generation);
+    assert.equal(oldHost.isDisposed, true);
+    await f.owner.call({ type: "set_session_name", sessionId: f.sessionId, name: "replacement metadata" });
+    if (reopenBeforeReply) release();
+    else await f.owner.call({ type: "subscribe", sessionId: f.sessionId, sinceSeq: session.lastSeq });
+
+    const event = await replacement;
+    assert.equal(event.type, "remote_snapshot", event.error);
+    const discarded = await oldReply;
+    assert.equal(discarded.success, true, discarded.error);
+    assert.deepEqual(discarded.data, { snapshotStatus: "retired", replacementReady: reopenBeforeReply });
+    assert.equal(event.snapshot.generation, currentHost.generation);
+    assert.equal(session.sessionName, "replacement metadata");
+    const delivered = untilEvent(session, "hosted_input_receipt", event => event.messageId === "replacement-input" && event.evidence.modelRequest);
+    await f.owner.call({ type: "prompt", sessionId: f.sessionId, message: "after reopening", messageId: "replacement-input" });
+    await delivered;
+    await session.waitForIdle();
+    assert.equal(session.lastSeq, currentHost.lastSeq);
+    assert.equal(session.getHostedInputStatus("replacement-input").status, "available");
+    const prompts = session.messages.filter(message => message.role === "user");
+    assert.deepEqual(prompts.map(message => message.content[0].text), ["before retiring the snapshot", "after reopening"]);
+  });
+}
 
 test("real daemon: model/settings changes, steering, follow-up and explicit abort execute on the hosted session", { timeout: 30_000 }, async t => {
   const f = await hosted(t);
@@ -735,7 +813,7 @@ test("real daemon: asynchronous queue restoration clears only the remote queued 
 });
 
 test("cancel, retry and authorization touch only the addressed queue with one or sixteen unrelated sessions", { timeout: 30_000 }, async t => {
-  const f = await hosted(t);
+  const f = await hosted(t, undefined, { periodicMaintenance: false });
   const session = await f.attach();
   await session.prompt("tool queue-count");
   const held = gate(f.env, "queue-count");
