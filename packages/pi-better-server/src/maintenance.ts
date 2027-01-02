@@ -97,7 +97,7 @@ function guardCacheWarmer(session: AgentSession, state: Admission): void {
   warmers.set(warmer, { state, methods });
 }
 
-function cacheWarmingState(session: AgentSession): "unsupported" | "busy" | "idle" {
+export function cacheWarmingState(session: AgentSession): "unsupported" | "busy" | "idle" {
   if (!hasGuardedCacheWarmer) return "idle";
   const warmer = (session as unknown as { _cacheWarmer?: Record<string, any> })._cacheWarmer;
   const guard = warmer && warmers.get(warmer);
@@ -200,6 +200,7 @@ export function assertHostedAdmission(session: AgentSession, metadata = false): 
 }
 
 export function hostedSdkCalls(session: AgentSession): number { return guards.managers.get(session.sessionManager)?.calls ?? 0; }
+export function hostedPersistenceSafe(session: AgentSession): boolean { return guards.managers.get(session.sessionManager)?.persistenceSafe === true; }
 const warmingRuns = new WeakMap<object, number>();
 let warmingRunCounter = 0;
 export function hostedCacheReasons(session: AgentSession) {
@@ -294,14 +295,14 @@ export class HostMaintenance {
       if (!valid) throw new Error("Maintenance lease has expired");
       if (this.operations || this.registry.hasPendingOperations) throw new MaintenanceBusyError("operations", "Remote session operations are already in progress");
       for (const hosted of sessions) {
-        const warming = cacheWarmingState(hosted.session);
-        if (purpose === "upgrade" && (!guards.managers.get(hosted.session.sessionManager)?.persistenceSafe || warming === "unsupported")) throw new MaintenanceBusyError("unsupported-sdk", "Safe upgrade deferred: SDK persistence/admission ABI is unsupported");
+        const warming = hosted.cacheWarming;
+        if (purpose === "upgrade" && (!hosted.persistenceSafe || warming === "unsupported")) throw new MaintenanceBusyError("unsupported-sdk", "Safe upgrade deferred: SDK persistence/admission ABI is unsupported");
         if (hosted.needsInput.length) throw new MaintenanceBusyError("dialog", "Wait for remote dialogs to finish before reloading or upgrading");
         if (hosted.activityChecking) throw new MaintenanceBusyError("activity", "Wait for remote activity observation to finish before reloading or upgrading");
         // Reload continues to allow passive snapshots. Upgrade must also wait for their auth/read awaits.
         const executionActive = purpose === "upgrade" && backgroundHandoff
           ? hosted.executionActiveForUpgrade(backgroundHandoff()) : hosted.executionActive;
-        if (warming !== "idle" || executionActive || (purpose === "upgrade" && hosted.operationsActive) || hostedSdkCalls(hosted.session) || hosted.session.pendingMessageCount || !hosted.session.isIdle) {
+        if (warming !== "idle" || executionActive || (purpose === "upgrade" && hosted.operationsActive) || hosted.hasPendingExecution) {
           throw new MaintenanceBusyError("work", "Wait for remote model, tool, bash, compaction, background work and dialogs to finish before reloading or upgrading");
         }
       }

@@ -11,19 +11,20 @@ import { socketPathFor } from "../src/paths.ts";
 import { encodeLine, HOSTED_CANCELLATION_CAPABILITY, HOSTED_INPUT_CAPABILITY, HOSTED_INPUT_RECEIPT_CAPABILITY,
   HOSTED_INPUT_SNAPSHOT_CAPABILITY, LineDecoder, type CancellationIdentity } from "../src/protocol.ts";
 import { RemoteClientSession } from "../src/remote-client/session.ts";
-import { startDaemon } from "../src/server.ts";
 import { Client, gate, llmCalls, makeEnv, waitFor } from "./helpers.ts";
+import { hostedContract } from "./support/hosted-contract.ts";
+import { startHostedContractServer } from "./support/hosted-contract-server.ts";
 
 const image = {
   type: "image", mimeType: "image/png",
   data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
 };
 
-async function fixture(t: TestContext) {
-  const env = makeEnv();
+async function fixture(t: TestContext, env = makeEnv()) {
   const logs: string[] = [];
   Object.assign(process.env, env.vars, { PI_FAKE_INPUT_LEDGER: "1" });
-  const daemon = await startDaemon({ serverDir: env.serverDir, eventLog: { maxEvents: 24, ringSize: 4 }, log: line => logs.push(line) });
+  const daemon = await startHostedContractServer({ serverDir: env.serverDir, eventLog: { maxEvents: 24, ringSize: 4 }, log: line => logs.push(line) },
+    env.vars.PI_HOSTED_CONTRACT_CASE);
   const sockets: { close(): void }[] = [];
   t.after(async () => {
     for (const socket of sockets) socket.close();
@@ -107,9 +108,21 @@ function holdInput(t: TestContext, env: ReturnType<typeof makeEnv>, text: string
   return preflight;
 }
 
+// Retain the native SDK write-side probe separately from the shared RPC outcomes.
+function observeNativeCancellation(t: TestContext, daemon: Awaited<ReturnType<typeof startHostedContractServer>>, sessionId: string) {
+  if (process.env.PI_HOSTED_CONTRACT_LAUNCHER) return;
+  const { session } = daemon.registry.get(sessionId)!;
+  const clears = t.mock.method(session, "clearQueue");
+  const aborts = t.mock.method(session, "abort");
+  t.after(() => {
+    assert.equal(clears.mock.callCount(), 1);
+    assert.equal(aborts.mock.callCount(), 1);
+  });
+}
+
 for (const action of ["dequeue", "abort_and_dequeue"] as const) {
-  test(`${action} publishes committed withdrawal once to the attached session`, { timeout: 15_000 }, async t => {
-    const { env, daemon, owner, wire, create, sessionId } = await fixture(t);
+  hostedContract(`live-${action}`, `${action} publishes committed withdrawal once to the attached session`, { timeout: 15_000 }, async (t, env, record) => {
+    const { daemon, owner, wire, create, sessionId } = await fixture(t, env);
     const unrelated = await wire();
     const otherId = await create(unrelated);
     const otherUpdates: Frame[] = [];
@@ -137,6 +150,7 @@ for (const action of ["dequeue", "abort_and_dequeue"] as const) {
     assert.equal(pending.status, "available");
     assert.equal(pending.receipt.recovery?.status, "pending");
     assert.equal(pending.queued, false);
+    record("before cancellation", { receipts: [pending.receipt], outcomes: { queued: pending.queued } });
     const updates: Frame[] = [];
     remote.subscribe(event => { if (event.type === "hosted_input_recovery" && event.messageId === victim.messageId) updates.push(event); });
     const snapshotReads = t.mock.method(HostedInputStore.prototype, "sessionReceipts");
@@ -159,13 +173,15 @@ for (const action of ["dequeue", "abort_and_dequeue"] as const) {
     assert.equal(snapshotReads.mock.callCount(), 0);
     assert.deepEqual(receiptReads.mock.calls.map(call => call.arguments), [[sessionId, victim.messageId]]);
     assert.deepEqual(llmCalls(env), []);
+    record("same attachment after cancellation", { receipts: [withdrawn], cancellations: operationId ? [result.data] : [],
+      outcomes: { queue: operationId ? result.data.queue : result.data, updates: updates.map(event => event.recovery) } });
     preflight?.release();
     t.diagnostic(`${action}: one live withdrawal, zero unrelated callbacks, zero model calls`);
   });
 }
 
-test("an attached recovery follows the attempt, late history and invalidation in order", { timeout: 15_000 }, async t => {
-  const { env, daemon, owner, wire, sessionId } = await fixture(t);
+hostedContract("live-late-evidence", "an attached recovery follows the attempt, late history and invalidation in order", { timeout: 15_000 }, async (t, env, record) => {
+  const { daemon, owner, wire, sessionId } = await fixture(t, env);
   await owner.call({ type: "prompt", sessionId, message: "establish transcript before recovery" });
   await daemon.registry.get(sessionId)!.session.waitForIdle();
   const earlier = { type: "follow_up", sessionId, messageId: "earlier", message: "earlier recovery blocks preflight" };
@@ -220,11 +236,14 @@ test("an attached recovery follows the attempt, late history and invalidation in
   await remote.waitForIdle();
   assert.equal(llmCalls(env).filter(call => call.messages.at(-1)?.text === delivered.message).length, 1);
   assert.doesNotMatch(JSON.stringify(llmCalls(env)), /tool invalidated/);
+  record("live evidence settled", { entries: (await owner.call({ type: "get_entries", sessionId })).data.entries,
+    receipts: await Promise.all([earlier, delivered, stale].map(input => remote.getHostedInputReceipt(input.messageId))),
+    outcomes: { recoveryTransitions: ["pending", ...observed] } });
   t.diagnostic("attached receipt went pending -> pending_verification -> confirmed history despite a failed reply write; stale input invalidated without dispatch");
 });
 
-test("reconnect recovers pruned per-ID receipts and a dropped cancellation reply while the next turn runs", { timeout: 25_000 }, async t => {
-  const { env, daemon, owner, wire, raw, sessionId } = await fixture(t);
+hostedContract("pruned-reconnect", "reconnect recovers pruned per-ID receipts and a dropped cancellation reply while the next turn runs", { timeout: 25_000 }, async (t, env, record) => {
+  const { daemon, owner, wire, raw, sessionId } = await fixture(t, env);
   const old = await wire();
   const initial = await RemoteClientSession.connect(old, sessionId);
   await initial.prompt("finished before disconnect", { messageId: "finished" });
@@ -285,8 +304,7 @@ test("reconnect recovers pruned per-ID receipts and a dropped cancellation reply
   const attached = RemoteClientSession.connect(replacement, sessionId);
   const first = await waitFor("first snapshot held at socket", () => snapshots[0]);
   const hosted = daemon.registry.get(sessionId)!;
-  const clears = t.mock.method(hosted.session, "clearQueue");
-  const aborts = t.mock.method(hosted.session, "abort");
+  observeNativeCancellation(t, daemon, sessionId);
   assert.deepEqual(first.frame.data.hostedInputs.queuedMessageIds, ["withdrawn"]);
   const interrupted = await wire(path);
   await assert.rejects(interrupted.call(cancel), /connection closed/);
@@ -324,17 +342,19 @@ test("reconnect recovers pruned per-ID receipts and a dropped cancellation reply
   assert.deepEqual(subscriptions[1]?.data.generation, remote.generation);
   assert.ok(duplicated.length > 0);
   assert.equal(remote.lastSeq, subscriptions[1]?.data.lastSeq);
-  assert.deepEqual(await remote.readCancellation(cancellation), expectedCancellation);
+  const recoveredCancellation = await remote.readCancellation(cancellation);
+  assert.deepEqual(recoveredCancellation, expectedCancellation);
   assert.equal(barrier.finished(), false);
   assert.deepEqual(remote.getSteeringMessages(), ["queued after tool"]);
   assert.deepEqual(remote.getFollowUpMessages(), ["queued during snapshot"]);
-  assert.equal(clears.mock.callCount(), 1);
-  assert.equal(aborts.mock.callCount(), 1);
-  for (const id of ["queued", "between", "withdrawn", "old-pending-row", "finished"]) {
+  const ids = ["queued", "between", "withdrawn", "old-pending-row", "finished"];
+  const receipts = [];
+  for (const id of ids) {
     const status = remote.getHostedInputStatus(id);
     assert.equal(status.status, "available");
     assert.deepEqual(status.receipt, await remote.getHostedInputReceipt(id));
     assert.equal(status.queued, id === "queued" || id === "between", id);
+    receipts.push(status.receipt);
     if (id === "old-pending-row") {
       for (const item of [status.receipt.handedToPi, status.receipt.history, status.receipt.modelRequest]) assert.deepEqual(item, { status: "unknown" });
     }
@@ -344,6 +364,10 @@ test("reconnect recovers pruned per-ID receipts and a dropped cancellation reply
       assert.deepEqual(status.receipt.modelRequest, { status: "unknown" });
     }
   }
+  record("reconnected while B runs", { receipts, cancellations: [recoveredCancellation], outcomes: {
+    retained: replay.data.truncated, truncated: subscriptions.map(frame => frame.data.truncated),
+    steering: remote.getSteeringMessages(), followUp: remote.getFollowUpMessages(),
+  } });
   const lateEvents: Frame[] = [];
   remote.subscribe(event => { lateEvents.push(event); });
   const oldCount = oldEvents.length;
@@ -367,12 +391,16 @@ test("reconnect recovers pruned per-ID receipts and a dropped cancellation reply
   assert.ok(calls.every(call => call.messages.every(message => message.text !== withdrawn)));
   assert.deepEqual(requests.filter(item => ["prompt", "steer", "follow_up"].includes(item.type)), []);
   assert.equal(requests.filter(request => request.type === "cancel_run" && !request.retryOnly).length, 1);
+  const { data: { entries } } = await owner.call({ type: "get_entries", sessionId });
+  record("B settled", { entries, receipts: await Promise.all(ids.map(id => remote.getHostedInputReceipt(id))),
+    outcomes: { duplicateEvidence: receivedBetween.flatMap(event => Object.keys(event.evidence)).sort() } });
   await owner.call({ type: "move_fence", sessionId, moveId: "withdrawal-revocation" });
   const denied = await owner.request({ ...cancel, retryOnly: true });
   assert.equal(denied.success, false);
   assert.match(denied.error ?? "", /fenced/);
   assert.equal(denied.data, undefined);
   assert.ok(!JSON.stringify(denied).includes(withdrawn));
+  record("authorization revoked", { sessionDenial: { sessionId, error: denied.error! } });
   t.diagnostic(`retained replay from ${oldCursor.sinceSeq}, truncated snapshot at ${first.frame.data.lastSeq}, recovered at ${second.frame.data.lastSeq}, ${duplicated.length} duplicated frames; one dequeue and abort, A receipt recovered during B preflight and B's tool, zero withdrawn deliveries`);
   remote.dispose();
 });
@@ -381,8 +409,8 @@ function onceClose(client: DaemonClient): Promise<void> {
   return new Promise(resolve => client.onClose(resolve));
 }
 
-test("a delayed receipt from a detached socket cannot regress a new attachment", { timeout: 15_000 }, async t => {
-  const { env, daemon, owner, wire, sessionId } = await fixture(t);
+hostedContract("retired-attachment", "a delayed receipt from a detached socket cannot regress a new attachment", { timeout: 15_000 }, async (t, env, record) => {
+  const { daemon, owner, wire, sessionId } = await fixture(t, env);
   const barrier = gate(env, "late");
   t.after(barrier.release);
   await owner.call({ type: "prompt", sessionId, messageId: "starter", message: "tool late" });
@@ -402,6 +430,7 @@ test("a delayed receipt from a detached socket cannot regress a new attachment",
   const rejected = assert.rejects(pending, /remote transport changed/);
   const late = await waitFor("old receipt held", () => held);
   assert.equal(late.frame.data.modelRequest.status, "unknown");
+  record("held receipt", { receipts: [late.frame.data] });
   remote.dispose();
   // Synchronize with the unsubscribe and lease release, keeping the old socket open.
   await old.call({ type: "get_state", sessionId });
@@ -418,6 +447,9 @@ test("a delayed receipt from a detached socket cannot regress a new attachment",
   await old.call({ type: "get_state", sessionId });
   assert.equal(oldEvents.length, before);
   assert.deepEqual(replacement.getHostedInputStatus("target"), latest);
+  const { data: { entries } } = await owner.call({ type: "get_entries", sessionId });
+  assert.equal(entries.at(-1).message?.content?.[0]?.text, "echo:later");
+  record("new attachment", { entries, receipts: [latest.receipt], outcomes: { oldSocketEvents: oldEvents.length - before } });
   replacement.dispose();
 });
 

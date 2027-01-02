@@ -4,12 +4,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { DaemonClient, HOSTED_INPUT_CAPABILITY, startDaemon } from "../src/index.ts";
+import { DaemonClient, HOSTED_INPUT_CAPABILITY } from "../src/index.ts";
 import { HostedInputStore } from "../src/hosted-input-store.ts";
 import { encodeLine } from "../src/protocol.ts";
 import { RemoteClientSession } from "../src/remote-client/session.ts";
 import { deliverMessage } from "../src/remote/steer.ts";
 import { Client, gate, llmCalls, makeEnv, spawnDaemon, waitFor, type Env } from "./helpers.ts";
+import { hostedContract } from "./support/hosted-contract.ts";
+import { startHostedContractServer } from "./support/hosted-contract-server.ts";
 
 const image = {
   type: "image", mimeType: "image/png",
@@ -52,8 +54,7 @@ async function rpc(client: Client, id: string, body: Record<string, unknown>) {
   return response;
 }
 
-test("a lost reply and concurrent retries with distinct RPC IDs claim and admit input once across restart", { timeout: 45_000 }, async t => {
-  const env = makeEnv();
+hostedContract("lost-input-reply", "a lost reply and concurrent retries with distinct RPC IDs claim and admit input once across restart", { timeout: 45_000 }, async (t, env, record) => {
   env.vars.PI_FAKE_HELD_INPUT = "tool once";
   env.vars.PI_FAKE_INPUT_LEDGER = "1";
   const child = await spawnDaemon(env);
@@ -87,14 +88,17 @@ test("a lost reply and concurrent retries with distinct RPC IDs claim and admit 
   const tool = gate(env, "once");
   await waitFor("tool starts", tool.started);
   tool.release();
-  await waitFor("settled history", async () => (await a.request({ type: "get_messages", sessionId })).data.messages.some(
-    (entry: { role: string }) => entry.role === "toolResult"));
+  await waitFor("the tool's final reply reached history", async () => (await a.request({ type: "get_messages", sessionId })).data.messages.some(
+    (message: { role: string; content: Array<{ text?: string }> }) => message.role === "assistant" && message.content[0]?.text === "tool-done:gate:once"));
   assert.deepEqual(lines(env, ".tools"), ["once"]);
   assert.equal(llmCalls(env).filter(call => call.messages.at(-1)?.text === original.message).length, 1);
   const receiptRequest = { type: "get_hosted_input_receipt", sessionId, messageId: original.messageId };
   const beforeRestart = await a.request(receiptRequest);
   assert.equal(beforeRestart.success, true, beforeRestart.error);
+  assert.ok((await a.request({ type: "get_messages", sessionId })).data.messages.some(
+    (message: { role: string; content: Array<{ text?: string }> }) => message.role === "toolResult" && message.content[0]?.text === "gate:once"));
   for (const stage of ["received", "handedToPi", "history", "modelRequest"]) assert.equal(beforeRestart.data[stage].status, "confirmed");
+  record("before restart", { receipts: [beforeRestart.data], outcomes: { replies: replies.map(reply => reply.data) } });
 
   const exited = once(child.child, "exit");
   child.child.kill("SIGKILL");
@@ -108,6 +112,8 @@ test("a lost reply and concurrent retries with distinct RPC IDs claim and admit 
   assert.deepEqual(inputs(env), [original.message]);
   assert.deepEqual(lines(env, ".tools"), ["once"]);
   assert.equal(readClaims(env, sessionId).length, 1);
+  record("after restart", { entries: (await after.request({ type: "get_entries", sessionId })).data.entries,
+    receipts: [(await after.request(receiptRequest)).data], outcomes: { retry: replay.data } });
 });
 
 test("a killed in-flight input stays unknown and cannot start a new turn", { timeout: 45_000 }, async t => {
@@ -148,11 +154,10 @@ test("a killed in-flight input stays unknown and cannot start a new turn", { tim
   assert.deepEqual(readClaims(env, sessionId), claims);
 });
 
-async function fixture(t: TestContext, vars: Record<string, string> = {}, { periodicMaintenance = true } = {}) {
-  const env = makeEnv();
+async function fixture(t: TestContext, vars: Record<string, string> = {}, { periodicMaintenance = true, env = makeEnv() } = {}) {
   const originalEnv = { ...process.env };
   Object.assign(process.env, env.vars, { PI_FAKE_INPUT_LEDGER: "1" }, vars);
-  const daemon = await startDaemon({ serverDir: env.serverDir });
+  const daemon = await startHostedContractServer({ serverDir: env.serverDir }, env.vars.PI_HOSTED_CONTRACT_CASE);
   // The work-count cases measure RPCs, while the daemon timer sweeps all sessions.
   if (!periodicMaintenance) t.mock.method(daemon, "sweepIdle", async () => {});
   t.after(async () => {
@@ -166,10 +171,12 @@ async function fixture(t: TestContext, vars: Record<string, string> = {}, { peri
   return { env, daemon, client, sessionId: await create(client, env) };
 }
 
-test("receipts identify identical queued inputs in persisted history and distinct SDK provider requests", { timeout: 30_000 }, async t => {
-  const { env, daemon, client, sessionId } = await fixture(t, { PI_FAKE_RECEIPT_INTERCEPT: "1" });
+hostedContract("identical-inputs", "per-ID receipts link identical queued inputs to separate history and provider requests", { timeout: 30_000 }, async (t, env, record) => {
+  const { daemon, client, sessionId } = await fixture(t, { PI_FAKE_RECEIPT_INTERCEPT: "1" }, { env });
   const wire = await DaemonClient.connect(daemon.socketPath);
   t.after(() => wire.close());
+  const remote = await RemoteClientSession.connect(wire, sessionId);
+  t.after(() => remote.dispose());
   const receipt = (messageId: string) => wire.getHostedInputReceipt(sessionId, messageId);
   const tool = gate(env, "receipt-tool");
   await wire.call({ type: "steer", sessionId, message: "tool receipt-tool", messageId: "starter" });
@@ -177,7 +184,7 @@ test("receipts identify identical queued inputs in persisted history and distinc
   assert.equal((await receipt("starter")).modelRequest.status, "confirmed");
   assert.equal(tool.finished(), false);
 
-  const queued = { type: "follow_up", sessionId, message: "identical input" };
+  const queued = { type: "follow_up", sessionId, message: "identical input", images: [image] };
   for (const messageId of ["first", "second"]) {
     assert.equal((await wire.call({ ...queued, messageId })).data.disposition, "queued");
   }
@@ -188,20 +195,29 @@ test("receipts identify identical queued inputs in persisted history and distinc
   assert.match(rejectedBeforePi.error!, /Agent is already processing/);
   const intercepted = await wire.call({ type: "steer", message: "receipt extension echo", messageId: "intercepted", sessionId });
   assert.equal(intercepted.data.disposition, "handled");
-  for (const messageId of ["first", "second", "refused", "not-handed", "intercepted"]) {
+  const pending = [];
+  const tracked = ["first", "second", "refused", "not-handed", "intercepted"];
+  for (const messageId of tracked) {
     const evidence = await receipt(messageId);
     assert.equal(evidence.received.status, "confirmed");
     assert.equal(evidence.handedToPi.status, messageId === "not-handed" ? "unknown" : "confirmed");
     assert.deepEqual(evidence.history, { status: "unknown" });
     assert.deepEqual(evidence.modelRequest, { status: "unknown" });
+    pending.push(evidence);
   }
+  const changed = await wire.request({ ...queued, messageId: "first", images: [{ ...image, data: "YQ==" }] });
+  assert.equal(changed.success, false);
+  assert.match(changed.error!, /different request/);
+  assert.equal(changed.data, undefined);
+  record("held tool", { receipts: pending, outcomes: { refused: refused.error, rejectedBeforePi: rejectedBeforePi.error,
+    interception: intercepted.data, changedAttachment: changed.error } });
   assert.equal(llmCalls(env).length, 1);
   assert.equal(gate(env, "rejected-tool").started(), false);
   tool.release();
-  await waitFor("queued messages and extension input settled", () => daemon.registry.get(sessionId)?.session.isIdle);
+  await remote.waitForIdle();
 
   const requests = lines(env, ".requests").map(line => JSON.parse(line));
-  const userContent = [{ type: "text", text: queued.message }];
+  const userContent = [{ type: "text", text: queued.message }, image];
   const matching = requests.filter(messages => messages.some((message: any) => message.role === "user" && message.content?.[0]?.text === queued.message));
   assert.equal(matching.length, 3, "two follow-up requests and the extension's request");
   assert.deepEqual(matching.slice(0, 2).map(messages => messages.filter((message: any) => message.role === "user" && message.content?.[0]?.text === queued.message).length), [1, 2]);
@@ -209,8 +225,8 @@ test("receipts identify identical queued inputs in persisted history and distinc
   assert.deepEqual(requests[1].slice(0, requests[0].length), requests[0]);
   assert.deepEqual(lines(env, ".tools"), ["receipt-tool"]);
 
-  const history = readFileSync(daemon.registry.get(sessionId)!.session.sessionFile!, "utf8").trim().split("\n").map(line => JSON.parse(line));
-  const historyIds = history.filter(entry => entry.message?.role === "user" && entry.message.content?.[0]?.text === queued.message).map(entry => entry.id);
+  const { data: { entries: history } } = await wire.call({ type: "get_entries", sessionId });
+  const historyIds = history.filter((entry: any) => entry.message?.role === "user" && entry.message.content?.[0]?.text === queued.message).map((entry: any) => entry.id);
   assert.equal(historyIds.length, 2);
   const [first, second] = await Promise.all([receipt("first"), receipt("second")]);
   for (const [index, evidence] of [first, second].entries()) {
@@ -220,7 +236,7 @@ test("receipts identify identical queued inputs in persisted history and distinc
       const requestMessage = matching[index][evidence.modelRequest.messageIndex];
       assert.equal(requestMessage, matching[index].at(-1));
       assert.deepEqual(requestMessage.content, userContent);
-      assert.deepEqual(requestMessage, history.find(entry => entry.id === historyIds[index]).message);
+      assert.deepEqual(requestMessage, history.find((entry: any) => entry.id === historyIds[index]).message);
     }
   }
   assert.notDeepEqual(first.modelRequest, second.modelRequest);
@@ -232,7 +248,8 @@ test("receipts identify identical queued inputs in persisted history and distinc
     assert.deepEqual(evidence.history, { status: "unknown" });
     assert.deepEqual(evidence.modelRequest, { status: "unknown" });
   }
-  assert.equal(history.filter(entry => entry.message?.content?.[0]?.text === "receipt extension echo").length, 1);
+  assert.equal(history.filter((entry: any) => entry.message?.content?.[0]?.text === "receipt extension echo").length, 1);
+  assert.equal(history.at(-1).message?.content?.[0]?.text, "echo:receipt extension echo");
   await wire.call({ ...queued, messageId: "first", retryOnly: true });
   assert.deepEqual(await receipt("first"), first);
   assert.deepEqual(await receipt("second"), second);
@@ -240,30 +257,35 @@ test("receipts identify identical queued inputs in persisted history and distinc
 
   const other = await create(client, env);
   await assert.rejects(wire.getHostedInputReceipt(other, "first"), /No hosted input/);
-  daemon.registry.ownership.fence(sessionId, "handoff-fence");
+  const receipts = await Promise.all(["starter", ...tracked].map(receipt));
+  await wire.call({ type: "move_fence", sessionId, moveId: "handoff-fence" });
   const denied = await wire.request({ type: "get_hosted_input_receipt", sessionId, messageId: "first" });
   assert.match(denied.error!, /fenced for a move/);
   assert.equal(denied.data, undefined);
+  record("settled", { entries: history, receipts, sessionDenial: { sessionId, error: denied.error! } });
   t.diagnostic(`matched ${historyIds.length} disk entries to ${matching.length} raw requests, with separate first-inclusion receipts`);
 });
 
-test("a provider request after an uncorrelated context projection leaves model evidence unknown", { timeout: 30_000 }, async t => {
-  const { env, daemon, sessionId } = await fixture(t, { PI_FAKE_RECEIPT_CONTEXT: "1" });
+hostedContract("filtered-input", "a provider request after an uncorrelated context projection leaves model evidence unknown", { timeout: 30_000 }, async (t, env, record) => {
+  const { daemon, sessionId } = await fixture(t, { PI_FAKE_RECEIPT_CONTEXT: "1" }, { env });
   const wire = await DaemonClient.connect(daemon.socketPath);
   t.after(() => wire.close());
+  const remote = await RemoteClientSession.connect(wire, sessionId);
+  t.after(() => remote.dispose());
   await wire.call({ type: "prompt", sessionId, message: "removed from request", messageId: "filtered" });
-  await waitFor("provider response after projection", () => daemon.registry.get(sessionId)?.session.isIdle);
+  await remote.waitForIdle();
   assert.equal(llmCalls(env).length, 1);
   assert.equal(llmCalls(env)[0]!.messages.some(message => message.role === "user"), false);
   const evidence = await wire.getHostedInputReceipt(sessionId, "filtered");
   assert.equal(evidence.history.status, "confirmed");
-  const file = daemon.registry.get(sessionId)!.session.sessionFile!;
-  assert.ok(readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)).some(entry =>
+  const { data: { entries } } = await wire.call({ type: "get_entries", sessionId });
+  assert.ok(entries.some((entry: any) =>
     evidence.history.status === "confirmed" && entry.id === evidence.history.entryId && entry.message?.content?.[0]?.text === "removed from request"));
   assert.deepEqual(evidence.modelRequest, { status: "unknown" });
   await wire.call({ type: "close_session", sessionId });
   assert.deepEqual(await wire.getHostedInputReceipt(sessionId, "filtered"), evidence);
-  assert.equal(daemon.registry.get(sessionId), undefined);
+  assert.match((await wire.request({ type: "get_messages", sessionId })).error!, /Session not open/);
+  record("closed session", { entries, receipts: [evidence] });
 });
 
 test("recording and reading evidence touches only the target with one or sixteen unrelated subscribed sessions", { timeout: 30_000 }, async t => {
@@ -301,10 +323,12 @@ test("recording and reading evidence touches only the target with one or sixteen
   }
 });
 
-test("active steering and follow-up keep their order and attachments, with immutable IDs", { timeout: 30_000 }, async t => {
-  const { env, daemon, client, sessionId } = await fixture(t);
+hostedContract("active-steering", "active steering and follow-up keep their order and attachments, with immutable IDs", { timeout: 30_000 }, async (t, env, record) => {
+  const { daemon, client, sessionId } = await fixture(t, {}, { env });
   const wire = await DaemonClient.connect(daemon.socketPath);
   t.after(() => wire.close());
+  const remote = await RemoteClientSession.connect(wire, sessionId);
+  t.after(() => remote.dispose());
   assert.ok(wire.server?.capabilities?.includes(HOSTED_INPUT_CAPABILITY));
   await wire.call({ type: "steer", sessionId, message: "tool barrier", messageId: "start" });
   const barrier = gate(env, "barrier");
@@ -331,7 +355,7 @@ test("active steering and follow-up keep their order and attachments, with immut
   assert.equal(llmCalls(env).length, 1);
   barrier.release();
   await waitFor("follow-ups after tool and steering", () => llmCalls(env).some(call => call.messages.at(-1)?.text === alternate.message));
-  await waitFor("fully settled", () => daemon.registry.get(sessionId)?.session.isIdle);
+  await remote.waitForIdle();
   assert.deepEqual((await wire.call({ ...steering, retryOnly: true })).data, steerReply.data);
   assert.deepEqual((await wire.call({ ...follow, retryOnly: true })).data, followReply.data);
   const previousTarget = await wire.request({ ...steering, messageId: "new-id-with-stale-target" });
@@ -347,6 +371,10 @@ test("active steering and follow-up keep their order and attachments, with immut
   const claim = claims.find(row => row.id === steering.messageId)!;
   assert.deepEqual(claim.payload.images, [image]);
   assert.equal(claim.target.runId, runId);
+  const { data: { entries } } = await wire.call({ type: "get_entries", sessionId });
+  assert.equal(entries.at(-1).message?.content?.[0]?.text, `echo:${alternate.message}`);
+  record("settled", { entries, receipts: await Promise.all(["start", steering.messageId, follow.messageId, "same-text-another-id", alternate.messageId]
+    .map(id => wire.getHostedInputReceipt(sessionId, id))), outcomes: { steer: steerReply.data, followUp: followReply.data, staleRun: previousTarget.error } });
 
   const other = await create(client, env);
   const lookup = await wire.request({ ...follow, sessionId: other, retryOnly: true });
@@ -418,8 +446,8 @@ test("preflight inputs use the starting turn's queue and retry with their origin
   assert.equal(readClaims(env, sessionId).length, 3);
 });
 
-test("a failed claim leaves no input in Pi, and a failed acknowledgement preserves the in-flight fence", { timeout: 30_000 }, async t => {
-  const { env, daemon, client, sessionId } = await fixture(t);
+hostedContract("input-write-faults", "a failed claim leaves no dispatched input and a failed acknowledgement preserves the in-flight fence", { timeout: 30_000 }, async (t, env, record) => {
+  const { daemon, client, sessionId } = await fixture(t, {}, { env });
   const saved = { type: "prompt", sessionId, message: "swallow seed", messageId: "seed" };
   assert.equal((await client.request(saved)).data.disposition, "handled");
   await waitFor("seed command settled", () => !daemon.registry.get(sessionId)?.turnActive);
@@ -459,6 +487,12 @@ test("a failed claim leaves no input in Pi, and a failed acknowledgement preserv
     assert.equal(during.data, undefined);
   });
   assert.equal((await client.request({ ...saved, retryOnly: true })).data.disposition, "handled");
+  const evidence = await client.request({ type: "get_hosted_input_receipt", sessionId, messageId: after.messageId });
+  assert.equal(evidence.success, true, evidence.error);
+  assert.equal(evidence.data.recovery.status, "pending_verification");
+  assert.deepEqual(llmCalls(env), []);
+  record("write failures and retries", { receipts: [evidence.data], outcomes: { failedClaim: failed.error, missing: missing.error,
+    failedAcknowledgement: unknown.error, retry: repeated.error } });
 });
 
 test("a lost CLI steer reply retains the selected command and message ID after the turn ends", { timeout: 30_000 }, async t => {

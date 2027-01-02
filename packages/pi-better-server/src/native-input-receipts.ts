@@ -1,8 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import type { HostedInputEvidence, HostedInputStage, HostedInputStore } from "./hosted-input-store.ts";
-import type { HostedInputReceipt } from "./protocol.ts";
+import type { ExecutionEvidence } from "./hosted-executor.ts";
 
 type Agent = AgentSession["agent"];
 type Message = Parameters<Agent["steer"]>[0];
@@ -16,17 +15,10 @@ export class NativeInputReceipts {
   private readonly messageIds = new WeakMap<Message, string>();
   private readonly pendingRequest = new Set<Message>();
   private readonly projectedMessages = new WeakMap<Message, Message>();
-  private readonly store: HostedInputStore;
-  private readonly sessionId: string;
-  private readonly log: (message: string) => void;
-  private readonly changed: (messageId: string, evidence: Partial<HostedInputReceipt>) => void;
+  private readonly evidence: ExecutionEvidence;
 
-  constructor(session: AgentSession, store: HostedInputStore, sessionId: string, log: (message: string) => void,
-    changed: (messageId: string, evidence: Partial<HostedInputReceipt>) => void, queued: (messageId: string) => void) {
-    this.store = store;
-    this.sessionId = sessionId;
-    this.log = log;
-    this.changed = changed;
+  constructor(session: AgentSession, evidence: ExecutionEvidence) {
+    this.evidence = evidence;
     const { agent, sessionManager } = session;
     const prompt = session.prompt.bind(session);
     session.prompt = (text, options) => this.inInput(options, () => prompt(text, options));
@@ -39,7 +31,7 @@ export class NativeInputReceipts {
         enqueue(message);
         // Pi emits queue_update before the enqueue on the supported SDKs.
         const messageId = this.messageIds.get(message);
-        if (messageId !== undefined) queued(messageId);
+        if (messageId !== undefined) evidence.queued(messageId);
       };
     }
     const run = agent.prompt.bind(agent);
@@ -55,7 +47,7 @@ export class NativeInputReceipts {
       const entryId = append(message);
       const messageId = this.messageIds.get(message);
       if (messageId && sessionManager.isPersisted() && sessionManager.getSessionFile()) {
-        this.record(messageId, "history", { status: "confirmed", entryId });
+        evidence.record(messageId, "history", { status: "confirmed", entryId });
       }
       return entryId;
     };
@@ -97,7 +89,7 @@ export class NativeInputReceipts {
     agent.streamFunction = (model, context, options) => {
       // The provider sees this exact SDK transcript. A later payload hook can rewrite it
       // without carrying the message identity, so leave those requests unconfirmed.
-      if (this.pendingRequest.size === 0 || options?.sessionId !== this.sessionId ||
+      if (this.pendingRequest.size === 0 || options?.sessionId !== evidence.sessionId ||
           session.extensionRunner.hasHandlers("context") || session.extensionRunner.hasHandlers("context_with_system") ||
           session.extensionRunner.hasHandlers("before_provider_request")) return stream(model, context, options);
       const matched: { message: Message; messageId: string; messageIndex: number }[] = [];
@@ -115,7 +107,7 @@ export class NativeInputReceipts {
         void Promise.resolve(response).then(result => result.result()).then(result => {
           if (result.stopReason === "error" || result.stopReason === "aborted") return;
           for (const { message, messageId, messageIndex } of matched) {
-            if (this.pendingRequest.delete(message)) this.record(messageId, "modelRequest", { status: "confirmed", requestId, messageIndex });
+            if (this.pendingRequest.delete(message)) evidence.record(messageId, "modelRequest", { status: "confirmed", requestId, messageIndex });
           }
         }, () => undefined);
       }
@@ -127,7 +119,7 @@ export class NativeInputReceipts {
     if (!messageId) return send();
     this.tickets.set(options, { messageId, linked: false });
     const response = send();
-    this.record(messageId, "handedToPi", { status: "confirmed", at: new Date().toISOString() });
+    this.evidence.record(messageId, "handedToPi", { status: "confirmed", at: new Date().toISOString() });
     return response;
   }
 
@@ -156,15 +148,5 @@ export class NativeInputReceipts {
     if (users.length !== 1) return;
     ticket.linked = true;
     this.messageIds.set(users[0]!, ticket.messageId);
-  }
-
-  private record<S extends HostedInputStage>(messageId: string, stage: S, evidence: HostedInputEvidence<S>): void {
-    try {
-      if (!this.store.recordEvidence(this.sessionId, messageId, stage, evidence)) return;
-    } catch (error) {
-      this.log(`session ${this.sessionId}: hosted input ${stage} evidence could not be stored: ${String(error)}`);
-      return;
-    }
-    this.changed(messageId, { [stage]: evidence });
   }
 }
