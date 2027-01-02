@@ -479,7 +479,8 @@ export class HostedSession {
     const manager = this.session.sessionManager;
     const transcript = this.executor.transcript;
     if (transcript) return { ownershipEpoch, generation: this.generation, runId: this.executor.runId,
-      turnActive: this.executor.recoveryTargetBusy, cwd: manager.getCwd(), sessionFile: transcript.checkpoint, leafId: transcript.leafId };
+      turnActive: this.executor.recoveryTargetBusy, cwd: manager.getCwd(), sessionFile: transcript.checkpoint,
+      leafId: transcript.messages.length === 0 ? null : transcript.leafId };
     const file = manager.getSessionFile();
     // Before Pi's first write, reopening recreates the empty manager with a new filename.
     const sessionFile = file && manager.isPersisted() && existsSync(file) ? file : null;

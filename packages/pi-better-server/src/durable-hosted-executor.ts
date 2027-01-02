@@ -19,19 +19,19 @@ const unavailable = (capability: string) => new Error(`Pi Durable executor unava
 // The optional peer is absent in native builds. Keep this structural surface scoped to SDK 1.12.0.
 type Scope = object;
 type Doc<T> = object & { readonly valueType?: T };
-type EntryData = { messageId?: string; timestamp?: number };
+type EntryData = { messageId?: string; timestamp?: number; initialModelChange?: true };
 type Entry = { id: number; kind: string; model?: readonly Message[]; data?: EntryData };
 type SystemMessage = Extract<Message, { role: "system" }>;
 type InboxItem = { id: number; mode: "steer" | "followUp"; content: Extract<Message, { role: "user" }>["content"]; entry?: { data?: Entry["data"] } };
 type Inbox = { items: InboxItem[] };
 type Live = { run?: { taskId: number; first?: number }; runFailure?: { reason: string; detail?: string } };
 type Binding = { sessionId: string; cwd: string; writerEpoch: number; provider: string; modelId: string;
-  thinkingLevel: AgentSession["thinkingLevel"]; toolset: string; promptSections?: Record<string, string>; declarations?: string };
+  thinkingLevel: AgentSession["thinkingLevel"]; toolset: string; promptSections?: Record<string, string>; declarations?: string; modelSelectedAt?: number };
 type Submission = { id: number; type: string; status: string; requestId?: string };
 type Change = { type: "entry"; value: Entry } | { type: "submission"; value: Submission }
   | { type: "document"; kind: "change"; record: { kind: string }; value: unknown };
 type InputDraft = { type: "input"; content: Extract<Message, { role: "user" }>["content"]; requestId: string;
-  entry: { kind: string; data: { messageId?: string } }; whenBusy?: "steer" | "followUp" | "reject"; whenIdle?: "reject" };
+  entry: { kind: string; data: EntryData }; whenBusy?: "steer" | "followUp" | "reject"; whenIdle?: "reject" };
 type RequestMatch = { entry: number; messageId: string; messageIndex: number };
 type InputHookScope = { open: boolean; message?: { text: string; kind: "steer" | "follow_up" } };
 interface Tx {
@@ -140,6 +140,7 @@ export class DurableHostedExecutor implements HostedExecutor {
   private armed = false;
   private failed = false;
   private recoveredActive = false;
+  private initialSystem?: Entry;
   private settling?: Promise<void>;
   private readonly idleWaiters = new Set<() => void>();
 
@@ -202,6 +203,9 @@ export class DurableHostedExecutor implements HostedExecutor {
         binding.promptSections = persistedSections;
         binding.declarations = serializedDeclarations;
       }
+      // Match Pi's setup-only lifetime. The bound route persists even before a conversation exists.
+      const modelSelectedAt = creating ? Date.now() : stored?.modelSelectedAt;
+      if (modelSelectedAt !== undefined) binding.modelSelectedAt = modelSelectedAt;
       registry.install(sdk.defineExtension({ name: "harness-hosted", hooks: [sdk.hook(sdk.GenerationTask, {
         beforeRequest: executor.linkRequest.bind(executor),
       })], sections: Object.entries(persistedSections ?? {}).map(([key, text]) => ({ key, tag: false, render: () => text })),
@@ -222,7 +226,6 @@ export class DurableHostedExecutor implements HostedExecutor {
         Object.assign(await tx.doc(bindingDoc), binding);
         const timestamp = Date.now();
         await tx.appendEntry(root.id, { kind: thinkingEntry, data: { timestamp } });
-        await tx.appendEntry(root.id, { kind: modelEntry, data: { timestamp } });
         await tx.appendEntry(root.id, { kind: "pi.system", model: [{ role: "system", content: "", sections: promptSections, timestamp,
           ...(declarations.length && { toolsAdded: declarations }) }] });
         executor.assertWriter();
@@ -254,6 +257,7 @@ export class DurableHostedExecutor implements HostedExecutor {
         for (const entry of page.items) executor.addEntry(entry, false);
         cursor = page.next;
       } while (cursor !== undefined);
+      if (creating) executor.appendInitialModelChange();
       Object.defineProperties(session, {
         isIdle: { configurable: true, get: () => !executor.turnActive },
         isStreaming: { configurable: true, get: () => executor.isStreaming },
@@ -405,7 +409,17 @@ export class DurableHostedExecutor implements HostedExecutor {
   }
 
   private addEntry(entry: Entry, publish: boolean): void {
-    const manager = this.options.session.sessionManager;
+    if (this.binding.modelSelectedAt !== undefined && this.transcript.messages.length === 0) {
+      if (entry.kind === "pi.system") {
+        this.initialSystem = entry;
+        return;
+      }
+      if (entry.kind === inputEntry && this.initialSystem) {
+        if (entry.data?.initialModelChange && !this.options.creating) this.appendInitialModelChange();
+        this.appendMessages(this.initialSystem, publish);
+        this.initialSystem = undefined;
+      }
+    }
     if (entry.kind === thinkingEntry || entry.kind === modelEntry) {
       const id = String(entry.id);
       const fields = { id, parentId: this.transcript.leafId, timestamp: new Date(entry.data?.timestamp ?? 0).toISOString() };
@@ -416,6 +430,21 @@ export class DurableHostedExecutor implements HostedExecutor {
       this.transcript.leafId = id;
       return;
     }
+    this.appendMessages(entry, publish);
+  }
+
+  private appendInitialModelChange(): void {
+    const timestamp = this.binding.modelSelectedAt;
+    if (timestamp === undefined) return;
+    // This virtual entry belongs to the session and has a stable ID once its first input commits.
+    const id = "initial-model";
+    this.transcript.entries.push({ type: "model_change", id, parentId: this.transcript.leafId, timestamp: new Date(timestamp).toISOString(),
+      provider: this.binding.provider, modelId: this.binding.modelId });
+    this.transcript.leafId = id;
+  }
+
+  private appendMessages(entry: Entry, publish: boolean): void {
+    const manager = this.options.session.sessionManager;
     for (const original of entry.model ?? []) {
       const message = hostedModelMessage(original);
       const id = String(entry.id);
@@ -592,7 +621,9 @@ export class DurableHostedExecutor implements HostedExecutor {
           throw new Error("Remote run changed; hosted input skipped");
         }
         const draft: InputDraft = { type: "input", content: [{ type: "text", text }, ...images], requestId,
-          entry: { kind: inputEntry, data: messageId === undefined ? {} : { messageId } }, whenBusy: behavior ?? "reject",
+          entry: { kind: inputEntry, data: { ...(messageId !== undefined && { messageId }),
+            ...(this.options.creating && this.initialSystem !== undefined && kind !== "follow_up" && !live.run && { initialModelChange: true }) } },
+          whenBusy: behavior ?? "reject",
           ...(active && behavior === "steer" ? { whenIdle: "reject" } : {}) };
         queued = !!live.run || kind === "follow_up";
         if (!live.run && kind === "follow_up") {

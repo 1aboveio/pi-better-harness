@@ -54,9 +54,10 @@ export default function (pi: ExtensionAPI) {
     pi.on("context", event => ({ messages: event.messages.filter(message => message.role !== "user" || textOf(message) !== "removed from request") }));
   }
   if (process.env.PI_FAKE_DURABLE_FOCUSED === "1") {
-    pi.on("context", event => {
+    pi.on("context", async event => {
       const last = event.messages.at(-1);
       if (last?.role === "user" && textOf(last) === "deny provider") throw new Error("test context policy denied");
+      if (last?.role === "toolResult" && textOf(last) === process.env.PI_FAKE_HOLD_RESULT_CONTEXT) await holdGate("after-tool-commit");
     });
   }
 

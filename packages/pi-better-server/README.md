@@ -153,6 +153,15 @@ writer, model and tool set, marks an interrupted task before scheduling, and
 withdraws unrecoverable queued work. A receipt with no correlated evidence
 remains unknown. Cancelling a run uses its scoped `expectedRunId`.
 
+The Durable SDK keeps a tool result that committed before cancellation. If
+cancellation wins, the SDK commits an aborted tool result, even if the tool
+function returns during cancellation. Recovery uses the same abort path for
+an interrupted task. The abort result records the task outcome. External
+effects may have occurred before the result committed. The server preserves
+the SDK's committed result in history and does not retry the interrupted tool.
+Native history can instead retain a late tool return and an assistant error on
+cancellation, or end at the tool call after a crash.
+
 Events reach a connection only after `subscribe` (or, for the connection that
 issued `create_session`, from the start). `open_session` loads a session but
 does not stream. Each event is `{ type: "event", sessionId, seq, event }`, where
