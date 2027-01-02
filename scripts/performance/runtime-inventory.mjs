@@ -297,19 +297,22 @@ function constInitializer(checker, node) {
 }
 
 const launcherModules = new Map([["worker_threads", "Worker"], ["child_process", "fork"], ["url", "fileURLToPath"]]);
-const memberName = node => ts.isPropertyAccessExpression(node) ? node.name.text :
-  ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
 
 function makeLauncherResolver(checker, builtins) {
   const absent = Symbol("absent property");
-  const requireNamespaces = new Map([...launcherModules].map(([module, binding]) => [module, new Map([[binding, binding]])]));
-  const staticName = name => {
-    if (ts.isComputedPropertyName(name)) name = ts.skipOuterExpressions(name.expression);
-    else if (ts.isIdentifier(name)) return name.text;
-    if (ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text;
+  const primitives = new Map([...launcherModules.values()].map(name => [name, Symbol(name)]));
+  const requireNamespaces = new Map([...launcherModules].map(([module, binding]) => [module, new Map([[binding, primitives.get(binding)]])]));
+  // Bound recursively composed keys even when many consts refer to the same value.
+  let remaining;
+  const isKey = value => typeof value === "string" || typeof value === "number";
+  const keyOf = value => isKey(value) ? String(value) : undefined;
+  const staticName = (name, active) => {
+    if (ts.isComputedPropertyName(name)) return keyOf(fromNode(name.expression, active));
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text;
+    if (ts.isNumericLiteral(name)) return String(Number(name.text));
   };
   function fromSymbol(symbol, active) {
-    if (!symbol || active.has(symbol)) return;
+    if (!symbol || active.has(symbol) || active.size >= 128 || --remaining < 0) return;
     active.add(symbol);
     try {
       if (symbol.flags & ts.SymbolFlags.Alias) return fromSymbol(checker.getAliasedSymbol(symbol), active);
@@ -321,7 +324,7 @@ function makeLauncherResolver(checker, builtins) {
     if (!declaration) return;
     if (ts.isSourceFile(declaration)) return declaration;
     const builtin = builtins.get(declaration.getSourceFile().fileName);
-    if (builtin && symbol.name === builtin) return builtin;
+    if (builtin && symbol.name === builtin) return primitives.get(builtin);
     if (ts.isExportAssignment(declaration)) return fromNode(declaration.expression, active);
     if (ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer) {
       return fromNode(declaration.initializer, active);
@@ -329,15 +332,18 @@ function makeLauncherResolver(checker, builtins) {
     if (ts.isBindingElement(declaration)) return fromBinding(declaration, active);
   }
   function fromBinding(binding, active) {
-    if (binding.dotDotDotToken || !ts.isObjectBindingPattern(binding.parent)) return;
-    const name = staticName(binding.propertyName ?? binding.name);
+    if (binding.dotDotDotToken || !ts.isObjectBindingPattern(binding.parent) || active.has(binding) || active.size >= 128 || --remaining < 0) return;
+    const name = staticName(binding.propertyName ?? binding.name, active);
     if (name === undefined) return;
     const parent = binding.parent.parent;
     let receiver;
-    if (ts.isBindingElement(parent)) receiver = fromBinding(parent, active);
-    else if (ts.isVariableDeclaration(parent) && parent.parent.flags & ts.NodeFlags.Const && parent.initializer) {
-      receiver = fromNode(parent.initializer, active);
-    }
+    active.add(binding);
+    try {
+      if (ts.isBindingElement(parent)) receiver = fromBinding(parent, active);
+      else if (ts.isVariableDeclaration(parent) && parent.parent.flags & ts.NodeFlags.Const && parent.initializer) {
+        receiver = fromNode(parent.initializer, active);
+      }
+    } finally { active.delete(binding); }
     const value = property(receiver, name, active);
     return value === absent && binding.initializer ? fromNode(binding.initializer, active) : value;
   }
@@ -362,7 +368,7 @@ function makeLauncherResolver(checker, builtins) {
           if (spread !== absent) return spread;
           continue;
         }
-        const key = staticName(field.name);
+        const key = staticName(field.name, active);
         if (key === undefined) return;
         if (key !== name) continue;
         if (ts.isPropertyAssignment(field)) return fromNode(field.initializer, active);
@@ -374,15 +380,36 @@ function makeLauncherResolver(checker, builtins) {
   }
   function fromNode(node, active) {
     node = ts.skipOuterExpressions(node);
-    if (active.has(node)) return;
+    if (active.has(node) || active.size >= 128 || --remaining < 0) return;
     if (ts.isObjectLiteralExpression(node)) return node;
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isNumericLiteral(node)) return Number(node.text);
     active.add(node);
     try {
-      const member = memberName(node);
-      if (member !== undefined) return property(fromNode(node.expression, active), member, active);
+      if (ts.isPropertyAccessExpression(node)) return property(fromNode(node.expression, active), node.name.text, active);
+      if (ts.isElementAccessExpression(node)) {
+        const member = keyOf(fromNode(node.argumentExpression, active));
+        if (member !== undefined) return property(fromNode(node.expression, active), member, active);
+      }
       if (ts.isIdentifier(node)) {
         const symbol = checker.getSymbolAtLocation(node);
-        return symbol ? fromSymbol(symbol, active) : node.text;
+        return symbol ? fromSymbol(symbol, active) : primitives.get(node.text);
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        const left = fromNode(node.left, active);
+        const right = fromNode(node.right, active);
+        if (typeof left === "number" && typeof right === "number") return left + right;
+        if (isKey(left) && isKey(right)) return joinKey(String(left), String(right));
+      }
+      if (ts.isTemplateExpression(node)) {
+        let text = node.head.text;
+        for (const span of node.templateSpans) {
+          const value = keyOf(fromNode(span.expression, active));
+          if (value === undefined) return;
+          text = joinKey(text, value, span.literal.text);
+          if (text === undefined) return;
+        }
+        return text;
       }
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "require" &&
           !checker.getSymbolAtLocation(node.expression) && ts.isStringLiteralLike(node.arguments[0] ?? node)) {
@@ -390,7 +417,15 @@ function makeLauncherResolver(checker, builtins) {
       }
     } finally { active.delete(node); }
   }
-  return node => fromNode(node, new Set());
+  function joinKey(...parts) {
+    // Longer composed strings are outside the static key analysis.
+    if (parts.reduce((length, part) => length + part.length, 0) <= 16_384) return parts.join("");
+  }
+  return node => {
+    remaining = 1024;
+    const value = fromNode(node, new Set());
+    return typeof value === "symbol" && value !== absent ? value.description : undefined;
+  };
 }
 
 function workerTarget(checker, launcherName, node, path) {
@@ -475,9 +510,17 @@ function discoverLaunchTargets(root, sources, entries, projectSources, declared)
     for (const caller of dependents.get(path) ?? []) relevant.add(caller);
   }
   for (const path of declared) relevant.add(path);
-  host.resolveModuleNames = (specifiers, from) => specifiers.map(specifier => {
-    const target = imports.get(from)?.get(specifier);
-    return target && (relevant.has(target.resolvedFileName) || builtinSources.has(target.resolvedFileName)) ? target : undefined;
+  // Keep value imports available for keys exported by modules which do not
+  // mention a launcher. Type-only, dynamic and side-effect edges introduce no
+  // static bindings for the key resolver.
+  host.resolveModuleNameLiterals = (literals, from) => literals.map(literal => {
+    const target = imports.get(from)?.get(literal.text);
+    if (!target) return {};
+    const declaration = literal.parent;
+    const importsValue = ts.isImportDeclaration(declaration) && declaration.importClause && !declaration.importClause.isTypeOnly;
+    const exportsValue = ts.isExportDeclaration(declaration) && !declaration.isTypeOnly;
+    return relevant.has(target.resolvedFileName) || builtinSources.has(target.resolvedFileName) || importsValue || exportsValue
+      ? { resolvedModule: target } : {};
   });
   host.readFile = path => {
     const builtin = builtinSources.get(path);
@@ -489,14 +532,14 @@ function discoverLaunchTargets(root, sources, entries, projectSources, declared)
   for (const source of relevant) {
     if (!program.getSourceFile(source)) throw new Error(`Runtime launch source could not be loaded by the parser: ${source}`);
   }
-  const [syntaxError] = program.getSyntacticDiagnostics();
+  const syntaxError = [...relevant].flatMap(path => program.getSyntacticDiagnostics(program.getSourceFile(path)))[0];
   if (syntaxError) throw new Error(`Could not parse runtime launch source ${syntaxError.file?.fileName}: ${ts.flattenDiagnosticMessageText(syntaxError.messageText, " ")}`);
   const checker = program.getTypeChecker();
   const launcherName = makeLauncherResolver(checker, builtinSources);
   const rootRealPath = realpathSync(root);
   const inTreeFile = path => statSync(path, { throwIfNoEntry: false })?.isFile() && !outsideCheckout(relative(rootRealPath, realpathSync(path)));
   for (const file of program.getSourceFiles()) {
-    if (file.isDeclarationFile) continue;
+    if (file.isDeclarationFile || !relevant.has(file.fileName)) continue;
     const path = relative(root, file.fileName).split(sep).join("/");
     function visit(node) {
       const kind = ts.isNewExpression(node) ? "Worker" : ts.isCallExpression(node) ? "fork" : undefined;

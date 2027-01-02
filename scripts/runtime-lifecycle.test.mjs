@@ -570,6 +570,45 @@ test("declared CLI resolves launch primitives through static object properties",
   }
 });
 
+for (const position of ["declaration", "access", "binding"]) test(`declared CLI resolves static computed ${position} keys`, t => {
+  const root = realpathSync(fixture(t));
+  const workspace = join(root, "packages", "fixture");
+  mkdirSync(workspace, { recursive: true });
+  const put = (path, source) => writeFileSync(join(workspace, path), source);
+  writeFileSync(join(root, "package.json"), '{"workspaces":["packages/*"]}');
+  put("package.json", '{"name":"fixture","bin":"cli.mts"}');
+  put("job.mjs", 'console.log("job ran");');
+  put("child.mjs", 'console.log("child ran");');
+  put("keys.mts", 'const text = "ad" as const; export const thread = ("lo" + text) as "load"; export const method = `st${"art"}`; export const other = "metadata";');
+  put("relay.mts", 'export { thread as workerKey, method as forkKey, other } from "./keys.mts";');
+  const importKeys = 'import { workerKey, forkKey, other } from "./relay.mts";';
+  const members = position === "declaration" ? '[(workerKey!)]: Worker, [forkKey]: fork, [other]: 0' : 'load: Worker, start: fork';
+  put("launch.mts", `${importKeys} import { Worker } from "node:worker_threads"; import { fork } from "node:child_process";
+    export const launch = { api: { ${members} } };`);
+  const handler = {
+    declaration: 'const { load: Thread, start } = launch.api;',
+    access: 'const Thread = launch.api[(workerKey as string)]; const start = launch.api[forkKey];',
+    binding: 'const { api: { [workerKey]: Thread, [forkKey]: start } } = launch;',
+  }[position];
+  put("cli.mts", `${importKeys} import { launch } from "./launch.mts"; ${handler}
+    new Thread(new URL("./job.mjs", import.meta.url)); start(new URL("./child.mjs", import.meta.url));
+    const unrelated = { [workerKey]: class {}, [forkKey]() {} };
+    new unrelated[workerKey]("irrelevant"); unrelated[forkKey]("irrelevant");
+    function unreachable() {
+      const strings = { [workerKey]: "Worker", [forkKey]: "fork" };
+      new strings[workerKey]("irrelevant"); strings[forkKey]("irrelevant");
+      const a = b, b = a;
+      new launch.api[a]("unknown key");
+    }`);
+  const output = execFileSync(process.execPath, ["--experimental-strip-types", join(workspace, "cli.mts")], { encoding: "utf8", timeout: 4000 });
+  assert.deepEqual(output.trim().split("\n").sort(), ["child ran", "job ran"]);
+  const bin = "bin:fixture:fixture:packages/fixture/cli.mts";
+  const targets = ["worker:packages/fixture/child.mjs", "worker:packages/fixture/job.mjs"];
+  const check = entries => checkRuntimeInventory(root, { cases: [{ id: "cli" }], coveredEntries: { cli: [bin, ...entries] }, exemptions: [] });
+  assert.throws(() => check([]), { message: targets.map(entry => `Uncovered runtime entry: ${entry}`).join("\n") });
+  assert.deepEqual(check(targets), { discovered: 3, covered: 3 });
+});
+
 test("measured results must match the required case IDs exactly once", () => {
   const candidate = "c".repeat(40);
   const limits = { wallMs: 100 };
