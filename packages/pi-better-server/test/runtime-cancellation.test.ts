@@ -12,13 +12,18 @@ const { createObservedWaitHost } = await import(new URL("../../pi-better-backgro
 const { registerTools } = await import(new URL("../../pi-better-background-tasks/src/tools.ts", import.meta.url).href);
 const { createLocalSupervisor, supervisorPaths } = await import(new URL("../../pi-better-background-tasks/src/supervisor/index.ts", import.meta.url).href);
 const { openStore } = await import(new URL("../../operation-coordinator/index.ts", import.meta.url).href);
+// Match the measured fixture's loader in its real child hosts as well. The
+// normal package test lane uses tsx for these source entry points.
+const childLoader = process.execArgv.includes("--experimental-transform-types")
+  ? ["--experimental-transform-types", "--import", new URL("./support/source-ts-loader.mjs", import.meta.url).href]
+  : ["--import", "tsx"];
 
 test("registered stop tool cancels through authorized socket and another connection recovers the exact receipt", { timeout: 30000 }, async () => {
   mkdirSync(resolve(".work/759"), { recursive: true });
   const root = mkdtempSync(resolve(".work/759/cancel-"));
   const transport = mkdtempSync("/tmp/p759-");
   const daemon = fork(new URL("./support/work-daemon.ts", import.meta.url), [], {
-    execArgv: ["--import", "tsx"], env: { ...process.env, TMPDIR: root, PI_CODING_AGENT_DIR: root, PI_SERVER_DIR: transport },
+    execArgv: childLoader, env: { ...process.env, TMPDIR: root, PI_CODING_AGENT_DIR: root, PI_SERVER_DIR: transport },
     stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
   let errors = "";
@@ -71,7 +76,7 @@ test("registered stop tool cancels through authorized socket and another connect
     try { assert.equal(unknownStore.getOperation(other.operationId)?.terminalRevision, 0); }
     finally { unknownStore.close(); }
     await createLocalSupervisor({ directory }).stop(other.id);
-    legacy = fork(new URL("./support/cancellation-legacy-host.ts", import.meta.url), [root], { execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "pipe", "ipc"] });
+    legacy = fork(new URL("./support/cancellation-legacy-host.ts", import.meta.url), [root], { execArgv: childLoader, stdio: ["ignore", "ignore", "pipe", "ipc"] });
     let legacyErrors = ""; legacy.stderr!.on("data", chunk => { legacyErrors += chunk; });
     const [legacyReady] = await Promise.race([once(legacy, "message"), once(legacy, "exit").then(() => { throw new Error(legacyErrors); })]);
     taskId = legacyReady.launch.id;
@@ -114,7 +119,7 @@ for (const stage of ["unaccepted", "accepted", "before-stop-file", "after-stop-f
     const children: ReturnType<typeof fork>[] = [];
     const clients: WorkClient[] = [];
     const start = async (fault?: string) => {
-      const child = fork(new URL("./support/cancellation-daemon.ts", import.meta.url), [], { execArgv: ["--import", "tsx"],
+      const child = fork(new URL("./support/cancellation-daemon.ts", import.meta.url), [], { execArgv: childLoader,
         env: { ...process.env, PI_CODING_AGENT_DIR: root, PI_SERVER_DIR: transport, PI_TEST_CANCEL_FAULT: fault ?? "" },
         stdio: ["ignore", "ignore", "pipe", "ipc"] });
       children.push(child);
@@ -210,7 +215,7 @@ test("real Pi SDK loads the Background extension and executes the socket cancell
   const transport = mkdtempSync("/tmp/p759-");
   const previous = { agent: process.env.PI_CODING_AGENT_DIR, tmp: process.env.TMPDIR };
   process.env.PI_CODING_AGENT_DIR = root; process.env.TMPDIR = root;
-  const daemon = fork(new URL("./support/cancellation-daemon.ts", import.meta.url), [], { execArgv: ["--import", "tsx"],
+  const daemon = fork(new URL("./support/cancellation-daemon.ts", import.meta.url), [], { execArgv: childLoader,
     env: { ...process.env, PI_SERVER_DIR: transport, PI_TEST_CANCEL_FAULT: "" }, stdio: ["ignore", "ignore", "pipe", "ipc"] });
   let errors = ""; daemon.stderr!.on("data", chunk => { errors += chunk; });
   let session: any;
