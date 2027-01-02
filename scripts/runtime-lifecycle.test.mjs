@@ -442,10 +442,10 @@ test("only an exact, nonempty PR prose diff selects the lifecycle skip", t => {
 test("PR selection checks both trees for prompt inputs outside conventional prompt paths", t => {
   const script = fileURLToPath(new URL("./ci-changed-areas.mjs", import.meta.url));
   for (const [kind, prompt] of [
-    ["explicit", true], ["alias", true], ["package", true], ["deleted", true],
+    ["explicit", true], ["alias", true], ["package", true], ["package-alias", true], ["deleted", true],
     ["ambiguous", true], ["mixed", true], ["ordinary", false],
   ]) {
-    if (kind === "alias" && process.platform === "win32") continue;
+    if (["alias", "package-alias"].includes(kind) && process.platform === "win32") continue;
     const root = fixture(t);
     const git = (...args) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
       "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
@@ -460,6 +460,10 @@ test("PR selection checks both trees for prompt inputs outside conventional prom
       symlinkSync("../../docs/review.md", join(root, ".pi", "prompts", "review.md"));
     }
     if (kind === "package") put("package.json", '{"pi":{"prompts":["./docs"]}}');
+    if (kind === "package-alias") {
+      put("package.json", '{"name":"fixture"}');
+      symlinkSync("docs", join(root, "prompts"));
+    }
     if (kind === "ambiguous") put(".pi/settings.json", '{"packages":[{"source":"../local","prompts":["+docs/review.md"]}]}');
     if (kind === "ordinary") {
       put("package.json", '{"pi":{"prompts":["./prompts"]}}');

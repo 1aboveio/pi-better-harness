@@ -352,7 +352,7 @@ function mayLoadProseAsPrompt() {
         return { mode: entry[1], blob: entry[2], path: entry[3] };
       });
       const aliases = entries.filter(({ mode }) => mode === "120000" || mode === "160000").map(({ path }) => path);
-      if (aliases.some(path => path === ".pi" || path === ".pi/prompts" || isPromptInput(path))) return true;
+      if (aliases.some(path => path === ".pi" || isPromptInput(`${path}/`))) return true;
       for (const { path, mode, blob } of entries) {
         const settings = path === ".pi/settings.json";
         if (!settings && posix.basename(path) !== "package.json") continue;
