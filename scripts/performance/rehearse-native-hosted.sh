@@ -40,6 +40,8 @@ install_locked() (
 verify_candidate_metadata() {
   local manifest=packages/pi-better-harness/package.json
   local windows_upstream=5e215c6af748685a96635bbbd00335f89db30a09
+  local pressure_upstream=5ae668501e08653160bccd637a328e3820dc8316
+  local pressure_fixture=packages/pi-better-server/test/runtime-subagent-park-fixture.ts
   local -a windows_paths=(
     packages/pi-better-server/test/installed-embedded-stages.test.ts
     packages/pi-better-server/test/installed-embedded.acceptance.mjs
@@ -47,9 +49,11 @@ verify_candidate_metadata() {
     packages/pi-better-server/test/support/installed-embedded-stages.mjs
   )
   git merge-base --is-ancestor "$prior_candidate" "$candidate" || return
+  git merge-base --is-ancestor "$pressure_upstream" "$candidate" || return
   git diff --exit-code --no-renames "$prior_candidate" "$candidate" -- packages package.json ":(exclude)$manifest" \
-    "${windows_paths[@]/#/:(exclude,top,literal)}" || return
+    "${windows_paths[@]/#/:(exclude,top,literal)}" ":(exclude,top,literal)$pressure_fixture" || return
   git diff --exit-code --no-renames "$windows_upstream" "$candidate" -- "${windows_paths[@]}" || return
+  git diff --exit-code --no-renames "$pressure_upstream" "$candidate" -- "$pressure_fixture" || return
   check_sha "$repo/package-lock.json" "$candidate_lock_sha" || return
   jq -es 'length == 2 and .[0].packages["packages/pi-better-harness"].version == "0.87.2" and
     (.[0] | .packages["packages/pi-better-harness"].version = "0.87.3") == .[1]' \
