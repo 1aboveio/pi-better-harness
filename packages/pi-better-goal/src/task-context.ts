@@ -4,7 +4,28 @@ import type { GoalSnapshot } from "./types.js";
 /** Synchronous request bus shared with an installed `pi-better-harness` runtime. */
 export const TASK_CONTEXT_EVENT = "pi-better-harness:task-context";
 
-export type TaskContextAction = "saved" | "adopt" | "inspect" | "audit" | "continuation" | "start" | "bind" | "pause" | "resume" | "complete" | "edit";
+export type TaskContextAction = "saved" | "adopt" | "inspect" | "audit" | "continuation" | "start" | "bind" | "pause" | "resume" | "complete" | "edit" | "scope";
+
+export const SCOPE_CHANGE_EVENT = "pi-better-goal:scope-change";
+export interface InitialScopeRequest {
+  kind: "initial";
+  objective: string;
+  terms: readonly string[];
+  sourceRef?: string;
+  refused?: string;
+}
+export interface BoundScopeRequest {
+  kind: "bound";
+  goalId: string;
+  objective: string;
+  addedCriteria: readonly string[];
+  removedCriteria: readonly string[];
+  removedBoundaries: readonly string[];
+  addedOpenSteps: readonly { text: string; reopened: boolean }[];
+  verificationSupport?: readonly string[];
+  refused?: string;
+}
+export type ScopeChangeRequest = InitialScopeRequest | BoundScopeRequest;
 
 export const OUTCOME_ACCEPTED_EVENT = "pi-better-harness:outcome-accepted";
 export const DETACHED_STEP_COMPLETED_EVENT = "pi-better-harness:detached-step-completed";
@@ -35,6 +56,7 @@ export interface OutcomeAcceptedEvent {
     doneWhen?: readonly string[];
     status: string;
     goalId?: string;
+    scopeSourceRef?: string;
   };
 }
 
@@ -66,6 +88,7 @@ export interface TaskContextRequest {
   manual?: boolean;
   status?: GoalSnapshot["status"];
   doneWhen?: readonly string[];
+  scopeSourceRef?: string;
   openSteps?: readonly string[];
   /** Continuation only. Absent when there is no eligible stable-ID Todo. */
   readyStepIds?: string[];

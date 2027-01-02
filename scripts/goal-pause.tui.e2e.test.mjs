@@ -22,6 +22,8 @@ const probePath = join(fixtures, "scripted-model.mjs");
 const skillPath = join(fixtures, "switch-fixture.md");
 const readyPath = join(fixtures, "ready");
 const logPath = join(fixtures, "model-calls.jsonl");
+const proofPath = join(fixtures, "pause-widget.txt");
+const proof = "Pause widget was visible after Escape and stayed paused during the question.";
 // A private tmux server (-L) keeps the test off the user's default server.
 const session = `pi-goal-pause-${process.pid}`;
 
@@ -107,6 +109,7 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
   assert.equal(afterQuestion[1].kind, "question");
   assert.match(afterQuestion[1].guidance, pausedGuidance);
   assert.match(afterQuestion[1].guidance, /Call goal_resume only when/);
+  writeFileSync(proofPath, proof);
 
   sendLiteral("go");
   sendKey("Enter");
@@ -114,7 +117,7 @@ test("golden path: escape pauses the goal, a question does not resume it, go doe
   waitForFile(join(fixtures, "complete-settled"));
   const calls = modelCalls().slice(1);
   assert.deepEqual(calls.map((call) => call.kind),
-    ["slow-continuation", "question", "go", "after-resume", "continuation", "after-complete"]);
+    ["slow-continuation", "question", "go", "after-resume", "continuation", "after-read", "after-inspect", "after-observe", "after-complete"]);
   const [, question, go, resumed, continuation] = calls;
   assert.match(go.guidance, pausedGuidance);
   // Pi 1.0 sends the continuation directly. Newer hosts also run before_agent_start.
@@ -293,8 +296,25 @@ function respond(context) {
     kind = "after-resume";
     reply = fauxAssistantMessage("Resuming the goal.");
   } else if (last?.role === "toolResult" && last.toolName === "update_goal") {
-    kind = "after-complete";
-    reply = fauxAssistantMessage("Goal finished.");
+    if (textOf(last).includes("Observation recorded.")) {
+      kind = "after-observe";
+      reply = fauxAssistantMessage([fauxToolCall("update_goal", { status: "complete" })], { stopReason: "toolUse" });
+    } else {
+      if (last.isError || !textOf(last).includes("Goal marked complete.")) throw new Error("Goal audit failed: " + textOf(last));
+      kind = "after-complete";
+      reply = fauxAssistantMessage("Goal finished.");
+    }
+  } else if (last?.role === "toolResult" && last.toolName === "read") {
+    if (last.isError || !textOf(last).includes(${JSON.stringify(proof)})) throw new Error("Pause proof could not be read: " + textOf(last));
+    kind = "after-read";
+    reply = fauxAssistantMessage([fauxToolCall("get_goal", {})], { stopReason: "toolUse" });
+  } else if (last?.role === "toolResult" && last.toolName === "get_goal") {
+    const { requirements, resultRefs } = JSON.parse(last.content.at(-1).text);
+    const evidenceRef = resultRefs.find(result => result.tool === "read").ref;
+    kind = "after-inspect";
+    reply = fauxAssistantMessage([fauxToolCall("update_goal", { status: "observe", observation: {
+      criterionId: requirements[0].id, evidenceRef, excerpt: ${JSON.stringify(proof)}, outcome: "passed",
+    } })], { stopReason: "toolUse" });
   } else if (textOf(last).includes("Continue working toward the active thread goal")) {
     continuations += 1;
     if (textOf(last).includes("streaming off fixture")) {
@@ -308,7 +328,7 @@ function respond(context) {
       reply = fauxAssistantMessage("working through step " + "one two three four five six seven eight ".repeat(200));
     } else {
       kind = "continuation";
-      reply = fauxAssistantMessage([fauxToolCall("update_goal", { status: "complete" })], { stopReason: "toolUse" });
+      reply = fauxAssistantMessage([fauxToolCall("read", { path: ${JSON.stringify(proofPath)} })], { stopReason: "toolUse" });
     }
   } else if (textOf(last).includes("Coordinate the switch fixture.") && textOf(last).includes("#1372")) {
     kind = "switch";

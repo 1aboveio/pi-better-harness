@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { hasUnverifiedActivity } from "./activity.js";
 import { reconstructGoalSnapshot, reconstructContinuationState, type ContinuationState } from "./goal-state.js";
+import { canUseDeclaredAction, readScope, type GoalScope } from "./scope.js";
 import { EXTENSION_NAME, type ActivitySnapshot, type GoalSnapshot } from "./types.js";
 import { ordinaryCause, wakeState, type Cause } from "./wake.js";
 
@@ -41,6 +42,8 @@ export interface DecisionWorkRequest {
 }
 export interface DecisionEvidence {
   continuation?: ContinuationState | null;
+  scope?: GoalScope | undefined;
+  scopeCompare?: boolean;
   autoContinue: boolean;
   foreground?: boolean;
   activity?: ActivitySnapshot | null;
@@ -78,7 +81,8 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
     ({ state, reason, owner: actor, nextAction });
   const ordinary = !goal.workflowBinding && !observation
     ? ordinaryCause(wakeState(continuation?.wake), work?.task ?? { action: "continuation" }) : undefined;
-  const fresh = ordinary && !continuation?.wake?.used.includes(ordinary.key) ? ordinary : undefined;
+  const fresh = ordinary && !continuation?.wake?.used.includes(ordinary.key) &&
+    (ordinary.key !== "declared" || canUseDeclaredAction(evidence.scope, continuation?.wake, evidence.scopeCompare === true)) ? ordinary : undefined;
   const handback = acceptedHandback(goal, continuation);
   let result: DecisionView;
   if (goal.status === "complete") {
@@ -171,7 +175,8 @@ export function recordedGoalDecision(value: unknown): GoalDecision | undefined {
 }
 
 /** Replay one saved branch without a runtime, scheduler, or writer. */
-export function replayGoalDecision(entries: readonly EntryLike[], autoContinue = true) {
+export function replayGoalDecision(entries: readonly EntryLike[], autoContinue = true,
+  scopeCompare = process.env.PI_BETTER_GOAL_SCOPE_MODE === "compare") {
   const goal = reconstructGoalSnapshot(entries);
   if (!goal) return;
   const continuation = reconstructContinuationState(entries, goal.goalId);
@@ -189,11 +194,15 @@ export function replayGoalDecision(entries: readonly EntryLike[], autoContinue =
     if (data?.kind === "clear") break;
     if (data?.kind === "set") { completionSource = data.source; break; }
   }
+  const scope = readScope(entries, goal.goalId);
+  const wake = continuation?.wake;
+  const current = recorded?.actionKey === "declared" && scope &&
+    (wake?.used.includes("declared") || !canUseDeclaredAction(scope, wake, scopeCompare)) ? undefined : recorded;
   const handback = acceptedHandback(goal, continuation);
   const decision = handback
     ? { goalId: goal.goalId, ...handback, actions: recorded?.actions ?? [], revision: recorded?.revision ?? 0 }
-    : recorded ?? { ...projectGoalDecision(goal, { continuation, autoContinue, completionSource }), revision: 0 };
-  return { goal, continuation, completionSource, recorded, decision,
+    : current ?? { ...projectGoalDecision(goal, { continuation, scope, scopeCompare, autoContinue, completionSource }), revision: recorded?.revision ?? 0 };
+  return { goal, continuation, scope, completionSource, recorded, decision,
     legacy: { status: goal.status, pauseReason: goal.pauseReason, wakeReason: continuation?.wake?.reason,
       nextAction: continuation?.wake?.nextAction, used: continuation?.wake?.used ?? [] } };
 }

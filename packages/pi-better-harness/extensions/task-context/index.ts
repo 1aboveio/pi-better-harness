@@ -21,7 +21,7 @@ import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, formatOutcome, type Outc
 import { changeLedgerPreference, parseOutcomeTodoPreferences } from "./preferences.js";
 import { canRenderTaskRuntime, renderCompactTaskHeader, type CompactTaskHeader } from "./compact-task-header.js";
 import type { GoalSnapshot } from "pi-better-goal/src/types.ts";
-import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, TASK_CONTEXT_EVENT, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
+import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, SCOPE_CHANGE_EVENT, type BoundScopeRequest, type InitialScopeRequest, TASK_CONTEXT_EVENT, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
 
 import {
   completedPlanClearDelay,
@@ -224,7 +224,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
   };
   type DetachedWork = { goalId: string; openSteps: string[]; ledgerId: string | null };
   const openSteps = (plan: PlanSnapshot | null) =>
-    plan?.steps.filter(step => step.status !== "completed").map(step => step.step) ?? [];
+    plan?.steps.filter(step => step.status !== "completed" && !step.verificationSupport).map(step => step.step) ?? [];
   const restoreDetachedWork = (entries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>, goalId: string) => {
     let boundary = entries.length;
     for (let i = entries.length - 1; i >= 0; i--) {
@@ -577,7 +577,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
       }
     } else if (currentPlan) {
       for (const step of currentPlan.steps) {
-        if (step.status === "completed") continue;
+        if (step.status === "completed" || step.verificationSupport) continue;
         actions.push({ task: step.id ? `${step.id} ${step.step}` : step.step, reason: step.status,
           nextAction: step.status === "blocked" ? "Check what blocks this Todo step." : "Continue this Todo step when its dependencies are ready." });
       }
@@ -835,7 +835,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
     description: "Manage the accepted Goal, Todo, workflow canonical task plan, and optional durable long-term work ledger through one interface. Existing workflow and ledger revision checks apply.",
     promptSnippet: "Remember the accepted Goal and update Todo, workflow, or durable ledger progress",
     promptGuidelines: [
-      "Capture the accepted Goal before substantive implementation, delegation, or investigation. A goal-only update is valid. Derive observable goal.doneWhen criteria from the requested result. For example, verifying and configuring access means checking current permissions, making any necessary authorized change, and verifying that change. After saving, continue the work the user already authorized in this turn.",
+      "Capture the accepted Goal before substantive implementation, delegation, or investigation. A goal-only update is valid. Derive observable goal.doneWhen criteria from the requested result. For an already scoped Goal, bind a new authorized requirement with update_goal before adding it here. After saving, continue the work the user already authorized in this turn.",
       "Use update_todo with newTask:true and its goal when the user switches to unrelated work and the session has no unfinished Goal execution. Omit newTask for a correction or refinement of the same task. To switch away from a running, paused, or budget-limited Goal, ask the user to run /goal <objective> (/goal --replace <objective> in headless mode) or /goal clear.",
       "For a running Goal, call update_goal after verifying delivery. For a saved Goal, set goal.status to complete after verification.",
       "Use a Todo checklist when several meaningful milestones help track delivery. For generic plans, call update_todo as each step finishes, becomes blocked, or changes scope so the display stays current. Do not wait to batch several completions.",
@@ -945,6 +945,48 @@ function taskContextExtension(pi: ExtensionAPI): void {
         steps = steps.map((step, i) => ({ ...inherited.steps[i]!, status: step.status }));
       }
       const replacement = steps?.length ? replacePlan(input.newTask ? null : currentPlan, steps, input.explanation ?? inherited?.explanation) : null;
+      if (!todoOwner && !activeRun && !input.workflow && (nextOutcome || input.todo)) {
+        const difference = (left?: string[], right?: string[]) => {
+          const present = new Set(right?.map(text => text.trim()));
+          return (left ?? []).map(text => text.trim()).filter(text => text && !present.has(text));
+        };
+        const previousSteps = new Map(currentPlan?.steps.map(step => [step.id, step]));
+        const completedText = new Set(currentPlan?.steps.filter(step => step.status === "completed").map(step => step.step.toLowerCase()));
+        const addedOpenSteps = (replacement?.steps ?? []).flatMap(step => {
+          const prior = previousSteps.get(step.id);
+          if (step.status === "completed" || prior?.status !== "completed" && prior?.step === step.step &&
+              JSON.stringify(prior.dependsOn ?? []) === JSON.stringify(step.dependsOn ?? [])) return [];
+          return [{ text: step.step, reopened: prior?.status === "completed" || completedText.has(step.step.toLowerCase()) }];
+        });
+        if (outcome?.goalId && !input.newTask) {
+          const proposed = nextOutcome ?? outcome;
+          const change: BoundScopeRequest = { kind: "bound", goalId: outcome.goalId, objective: proposed.objective,
+            addedCriteria: difference(proposed.doneWhen, outcome.doneWhen), removedCriteria: difference(outcome.doneWhen, proposed.doneWhen),
+            removedBoundaries: difference(outcome.boundaries, proposed.boundaries), addedOpenSteps };
+          pi.events.emit(SCOPE_CHANGE_EVENT, change);
+          if (change.refused) throw new Error(change.refused);
+          const support = new Set(change.verificationSupport);
+          for (const step of replacement?.steps ?? []) {
+            const prior = previousSteps.get(step.id);
+            if (support.has(step.step) || (prior?.step === step.step && prior.verificationSupport)) step.verificationSupport = true;
+          }
+          const supportIds = new Set(replacement?.steps.filter(step => step.verificationSupport && step.status !== "completed").map(step => step.id));
+          const dependent = replacement?.steps.find(step => !step.verificationSupport && step.dependsOn?.some(id => supportIds.has(id)));
+          if (dependent) throw new Error(`Required Todo '${dependent.step}' cannot depend on an optional verification step.`);
+        } else if (nextOutcome?.status === "active" && !nextOutcome.reopenedGoalId && !nextOutcome.objective.startsWith("/")) {
+          const unchanged = !input.newTask && outcome?.scopeSourceRef && outcome.objective === nextOutcome.objective &&
+            !difference(nextOutcome.doneWhen, outcome.doneWhen).length && !difference(nextOutcome.boundaries, outcome.boundaries).length;
+          const terms = [...nextOutcome.doneWhen ?? [], ...nextOutcome.boundaries ?? [],
+            ...openSteps(input.todo === undefined && !input.newTask ? currentPlan : replacement)];
+          if (!unchanged || addedOpenSteps.length) {
+            delete nextOutcome.scopeSourceRef;
+            const change: InitialScopeRequest = { kind: "initial", objective: nextOutcome.objective, terms };
+            pi.events.emit(SCOPE_CHANGE_EVENT, change);
+            if (change.refused) throw new Error(change.refused);
+            if (change.sourceRef) nextOutcome.scopeSourceRef = change.sourceRef;
+          }
+        }
+      }
       const detachOnCommit = input.newTask && ledgerId !== null;
       const detached = input.newTask && outcome?.goalId
         ? { goalId: outcome.goalId, openSteps: openSteps(currentPlan), ledgerId } : undefined;
@@ -1306,6 +1348,17 @@ function taskContextExtension(pi: ExtensionAPI): void {
       }
       return;
     }
+    if (request.action === "scope") {
+      if (!request.goalId || !sessionContext) return;
+      request.workflowOwnsPlan = !!(displayedWorkflowOwner || rushBinding || dynamic.run() || dynamic.pending());
+      if (outcome?.goalId !== request.goalId || request.workflowOwnsPlan) return;
+      const source = [...sessionContext.sessionManager.getBranch()].reverse().find(entry => entry.type === "custom" && entry.customType === OUTCOME_ENTRY &&
+        (entry.data as { outcome?: Outcome })?.outcome?.goalId === request.goalId);
+      request.scopeSourceRef = outcome.scopeSourceRef ?? source?.id ?? request.goalId;
+      request.objective = outcome.objective;
+      request.doneWhen = outcome.doneWhen;
+      return;
+    }
     if (request.action === "audit") {
       if (request.goalId && sessionContext) {
         const entries = sessionContext.sessionManager.getBranch();
@@ -1331,6 +1384,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
       const state = request.goalId && sessionContext && readDynamic(sessionContext.sessionManager.getBranch(), request.goalId);
       if (state && "run" in state) {
         const run = state.run;
+        request.workflowOwnsPlan = true;
         request.openSteps = [...request.openSteps ?? [], ...openWork(run),
           ...(run.evidence ? [] : ["Finish the workflow with evidence for its objective"])];
         const originalCriteria = request.doneWhen?.length ? request.doneWhen

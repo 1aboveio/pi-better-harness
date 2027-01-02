@@ -9,6 +9,7 @@ export interface WakeState {
   probe?: string;
   pending?: string[];
   nextAction?: string;
+  nextActionScope?: { revision: number; criterionId: string; evidenceRef?: string | undefined };
   reason?: string;
 }
 

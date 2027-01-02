@@ -61,7 +61,7 @@ async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boo
     getCommands: () => options.workflow && options.workflow !== "missing"
       ? [{ name: "skill:rush-issues", source: "skill", sourceInfo: { path: skillPath } }] : [],
     getActiveTools: () => active, setActiveTools(names: string[]) { active = names; },
-    appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
+    appendEntry(customType: string, data: unknown) { entries.push({ id: `entry-${entries.length}`, type: "custom", customType, data }); },
     sendMessage(...args: unknown[]) { messages.push(args); },
     sendUserMessage(...args: unknown[]) { messages.push(args); },
     on(name: string, handler: Function) { hooks.set(name, [...hooks.get(name) ?? [], handler]); },
@@ -95,7 +95,30 @@ async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boo
     setIdle(value: boolean) { idle = value; },
     goal: () => reconstructGoalSnapshot(entries),
     outcome: () => restoreOutcome(entries),
-    update: (input: unknown) => tools.get("update_todo").execute("update", input, undefined, undefined, ctx),
+    async update(input: { goal?: OutcomeInput; outcome?: OutcomeInput; todo?: PlanStepInput[]; newTask?: boolean; [key: string]: unknown }) {
+      const proposed = input.goal ?? input.outcome;
+      const goal = reconstructGoalSnapshot(entries);
+      if (proposed?.objective && (!goal || goal.status === "complete") && !restoreOutcome(entries)?.reopenedGoalId && !proposed.objective.startsWith("/") &&
+          !input.todo?.some(step => !step.step.trim())) {
+        // These lifecycle cases begin with a user-approved request. The host
+        // scope replay separately exercises unsupported proposals.
+        const text = [proposed.objective, ...proposed.doneWhen ?? [], ...proposed.boundaries ?? [],
+          ...(input.todo ?? []).map(step => step.step)].join("\n");
+        await emit("input", { source: "interactive", text });
+        entries.push({ type: "message", message: { role: "user", content: text } });
+      }
+      return tools.get("update_todo").execute("update", input, undefined, undefined, ctx);
+    },
+    async checkTodo(readPath: string) {
+      const { scope } = (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details;
+      const step = `Read ${readPath}`;
+      const result = await tools.get("update_goal").execute("check-todo", { status: "check", scopeAction: {
+        kind: "validate", criterionId: scope.requirements[0].id, gap: "Checkout has not been verified.",
+        smallestAction: step, verification: { readPath }, returnCondition: "the checkout result is observed.",
+      } }, undefined, undefined, ctx);
+      assert.equal(result.details.ok, true);
+      return step;
+    },
     async restoreLegacyTaskSwitch(next: OutcomeInput, todo?: PlanStepInput[]) {
       const goalId = restoreOutcome(entries)?.goalId;
       assert.ok(goalId);
@@ -118,7 +141,14 @@ async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boo
     getGoal: async () => (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details,
     getTodo: async () => (await tools.get("get_todo").execute("get", {}, undefined, undefined, ctx)).details,
     releaseWorkflow: async () => (await tools.get("release_workflow").execute("release", {}, undefined, undefined, ctx)).details,
-    declareNextAction: (nextAction: string) => tools.get("update_goal").execute("continue", { status: "continue", nextAction }, undefined, undefined, ctx),
+    async declareNextAction(readPath: string) {
+      const { scope } = (await tools.get("get_goal").execute("get", {}, undefined, undefined, ctx)).details;
+      const nextAction = `Read ${readPath}`;
+      return tools.get("update_goal").execute("continue", { status: "continue", nextAction, scopeAction: {
+        kind: "validate", criterionId: scope.requirements[0].id, gap: "The checkout receipt is still missing.",
+        smallestAction: nextAction, verification: { readPath }, returnCondition: "the checkout result is available for audit.",
+      } }, undefined, undefined, ctx);
+    },
     complete: (evidence?: { criterion: string; result: string }[]) => tools.get("update_goal").execute("complete", { status: "complete", evidence }, undefined, undefined, ctx),
     command: (args: string) => commands.get("goal").handler(args, ctx),
   };
@@ -201,8 +231,8 @@ for (const first of ["pause", "resume"] as const) {
     const after = await h.getTodo();
     assert.deepEqual(after.plan, before.plan);
     assert.deepEqual(after.goal, { ...before.outcome, goalId: id, status: "active" });
-    await h.update({ goal: { objective: "Deliver checkout and receipts" } });
-    assert.equal(h.outcome()?.objective, "Deliver checkout and receipts");
+    await assert.rejects(h.update({ goal: { objective: "Deliver checkout and receipts" } }), /changes the accepted Goal/);
+    assert.equal(h.outcome()?.objective, objective);
     assert.equal((await h.getGoal()).goal.objective, h.outcome()?.objective);
     assert.equal(h.goal()?.goalId, id);
   });
@@ -619,12 +649,14 @@ for (const harnessFirst of [false, true]) {
     const goal = h.goal();
     assert.equal(goal?.status, "active");
     assert.equal(goal?.objective, accepted.objective);
-    assert.deepEqual(h.outcome(), { ...accepted, status: "active", goalId: goal!.goalId });
+    const { scopeSourceRef, ...outcome } = h.outcome()!;
+    assert.ok(scopeSourceRef);
+    assert.deepEqual(outcome, { ...accepted, status: "active", goalId: goal!.goalId });
     assert.equal((await h.getTodo()).progress.completed, 1);
     assert.deepEqual(h.messages, [], "the current tool turn must not queue a duplicate kickoff");
-    await h.update({ outcome: { ...accepted, objective: "Ship checkout and refunds" } });
-    assert.equal(h.goal()?.goalId, goal!.goalId, "a refinement does not start a second Goal");
-    assert.equal(h.outcome()?.objective, "Ship checkout and refunds");
+    await assert.rejects(h.update({ outcome: { ...accepted, objective: "Ship checkout and refunds" } }), /changes the accepted Goal/);
+    assert.equal(h.goal()?.goalId, goal!.goalId);
+    assert.equal(h.outcome()?.objective, accepted.objective);
     assert.equal(h.entries.filter(e => e.customType === EXTENSION_NAME && e.data.kind === "set").length, 1);
     await h.command("complete");
     assert.equal(h.outcome()?.status, "complete", "the existing completion bridge remains authoritative");
@@ -641,8 +673,7 @@ for (const { autoContinue, declared } of [
     await h.command(`settings auto-continue ${autoContinue ? "on" : "off"}`);
     await h.emit("agent_start");
     await h.update({ outcome: accepted });
-    const nextAction = "Run the checkout smoke test in staging and capture the receipt.";
-    if (declared) assert.equal((await h.declareNextAction(nextAction)).details.ok, true);
+    if (declared) assert.equal((await h.declareNextAction("checkout-receipt.log")).details.ok, true);
     assert.deepEqual(h.messages, []);
     await h.emit("agent_end", { messages: [{
       role: "assistant", content: [{ type: "text", text: "Checkout verification is still pending." }], stopReason: "stop",
@@ -655,9 +686,9 @@ for (const { autoContinue, declared } of [
     assert.equal(h.goal()?.status, "active");
     if (autoContinue && declared) {
       assert.equal((await h.getGoal()).continuation.wake.sends, 1);
-      assert.match(JSON.stringify(h.messages[0]), /Run the checkout smoke test in staging and capture the receipt/);
+      assert.match(JSON.stringify(h.messages[0]), /Read checkout-receipt\.log/);
       await h.emit("agent_start");
-      const repeated = await h.declareNextAction("Capture the receipt from a staging checkout smoke test.");
+      const repeated = await h.declareNextAction("checkout-retry.log");
       assert.equal(repeated.details.ok, false);
       assert.match(repeated.content[0].text, /follow-up was already used/);
       await h.emit("agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: "Still verifying checkout." }] }] });
@@ -807,7 +838,8 @@ test("update_todo rejects a new task before writing a Goal's workflow transition
 test("update_todo can start a new task after explicit /goal clear", async t => {
   const h = await fixture(t, { autoStart: false });
   await h.command("Ship checkout");
-  await h.update({ todo: [{ step: "Verify checkout", status: "pending" }] });
+  const step = await h.checkTodo("checkout-receipt.log");
+  await h.update({ todo: [{ step, status: "pending" }] });
   await h.command("clear");
   await h.update({ newTask: true, goal: { objective: "Investigate refunds" },
     todo: [{ step: "Verify refunds", status: "pending" }] });
@@ -1201,17 +1233,18 @@ for (const state of ["paused", "held"] as const) {
 test("evidence cannot complete a detached Goal with a required Todo", async t => {
   const h = await fixture(t);
   await h.update({ outcome: accepted });
-  await h.update({ todo: [{ step: "Verify checkout", status: "pending" }] });
+  const step = accepted.doneWhen[0]!;
+  await h.update({ todo: [{ step, status: "pending" }] });
   await h.restoreLegacyTaskSwitch({ objective: "Refunds" }, [{ step: "Verify refunds", status: "pending" }]);
   const result = await h.complete(accepted.doneWhen.map(criterion => ({ criterion, result: "Test passed" })));
   assert.equal(result.details.ok, false);
   assert.deepEqual(result.details.missing, []);
-  assert.deepEqual(result.details.openSteps, ["Verify checkout"]);
+  assert.deepEqual(result.details.openSteps, [step]);
   assert.equal(h.goal()?.status, "active");
   const goalId = h.goal()!.goalId;
   await assert.rejects(h.update({ completeDetached: { goalId, step: "Verify refunds" } }), /not open/);
-  await assert.rejects(h.update({ completeDetached: { goalId: "other", step: "Verify checkout" } }), /No matching/);
-  await h.update({ completeDetached: { goalId, step: "Verify checkout" } });
+  await assert.rejects(h.update({ completeDetached: { goalId: "other", step } }), /No matching/);
+  await h.update({ completeDetached: { goalId, step } });
   await h.emit("session_tree");
   assert.equal((await h.complete(accepted.doneWhen.map(criterion => ({ criterion, result: "Test passed" })))).details.ok, true);
   assert.equal(h.outcome()?.objective, "Refunds");
@@ -1219,8 +1252,12 @@ test("evidence cannot complete a detached Goal with a required Todo", async t =>
 
 test("a legacy task switch keeps the original Goal's latest acceptance criteria on the branch", async t => {
   const h = await fixture(t);
-  await h.update({ outcome: accepted });
   const doneWhen = ["Checkout succeeds", "Receipt arrives"];
+  // Recreate the pre-scope branch records, including the earlier accepted revision.
+  await h.update({ outcome: accepted });
+  const scopeIndex = h.entries.findIndex(entry => entry.customType === "pi-better-goal:scope");
+  assert.ok(scopeIndex >= 0);
+  h.entries.splice(scopeIndex, 1);
   await h.update({ outcome: { ...accepted, doneWhen } });
   await h.restoreLegacyTaskSwitch({ objective: "Document refunds", doneWhen: ["Guide published"] },
     [{ step: "Publish guide", status: "pending" }]);

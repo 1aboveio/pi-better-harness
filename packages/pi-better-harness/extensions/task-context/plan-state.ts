@@ -166,6 +166,8 @@ export function planProgress(plan: PlanSnapshot): PlanProgress {
 
 export function projectPlanContinuation(plan: PlanSnapshot) {
   if (plan.steps.length === 0 || plan.steps.length > MAX_STEPS) return undefined;
+  const required = plan.steps.filter(step => !step.verificationSupport);
+  if (!required.length) return undefined;
   const ids = new Set<string>();
   for (const step of plan.steps) {
     // Saved plans don't record ID provenance. Generated IDs can change when labels are edited.
@@ -174,10 +176,11 @@ export function projectPlanContinuation(plan: PlanSnapshot) {
     ids.add(step.id);
   }
   const progress = planProgress(plan);
+  const openStepIds = required.filter(step => step.status !== "completed").map(step => step.id);
   return {
-    readyStepIds: progress.readyIndices.map(index => plan.steps[index]!.id),
-    openStepIds: plan.steps.filter(step => step.status !== "completed").map(step => step.id),
-    allStepsComplete: progress.state === "complete",
+    readyStepIds: progress.readyIndices.map(index => plan.steps[index]!).filter(step => !step.verificationSupport).map(step => step.id),
+    openStepIds,
+    allStepsComplete: openStepIds.length === 0,
   };
 }
 

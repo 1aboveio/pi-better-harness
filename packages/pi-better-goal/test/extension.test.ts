@@ -2858,7 +2858,7 @@ test("Goal panel refuses edits and budget changes on a command-bound Goal", asyn
   assert.equal(h.entries.length, 1);
 });
 
-test("Goal panel edits preserve a scheduled automatic wake and use the new objective", async (t) => {
+test("Goal panel edits invalidate a scheduled action scoped to the previous objective", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   isolatePreferences(t);
   const h = createPanelHarness(t);
@@ -2869,7 +2869,11 @@ test("Goal panel edits preserve a scheduled automatic wake and use the new objec
   assert.equal(h.panel({ action: "edit", goalId, value: "Review the packaging output" }).handled, true);
   t.mock.timers.tick(120_000);
   await flushPromises();
-  assert.equal(h.messages.length, 2, "the scheduled wake follows the initial kickoff exactly once");
+  assert.equal(h.messages.length, 1, "the stale action cannot wake the revised Goal");
+  await settleNetworkFailure(h, h.declareNextAction);
+  t.mock.timers.tick(120_000);
+  await flushPromises();
+  assert.equal(h.messages.length, 2);
   assert.match((h.messages[1] as { content: string }).content, /Review the packaging output/);
 });
 
@@ -3064,8 +3068,11 @@ function createPanelHarness(t: TestContext) {
 }
 
 async function declareNextAction(tools: Map<string, ToolDefinition>, ctx: ExtensionContext): Promise<void> {
+  const readPath = "latest-result.log";
+  const nextAction = `Read ${readPath}`;
   const result = await tools.get("update_goal")!.execute("declare", {
-    status: "continue", nextAction: "Review the latest result and check the next step.",
+    status: "continue", nextAction, scopeAction: { kind: "validate", criterionId: "objective", smallestAction: nextAction, verification: { readPath },
+      gap: "The existing result has yet to be inspected for the requested outcome.", returnCondition: "the result has been integrated." },
   }, undefined, undefined, toolContext(ctx));
   assert.equal((result.details as { ok: boolean }).ok, true, JSON.stringify(result.content));
 }

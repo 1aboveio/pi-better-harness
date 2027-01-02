@@ -12,6 +12,8 @@ export interface PlanStepInput {
 
 export interface PlanStep extends PlanStepInput {
   id: string;
+  /** Set only by the scoped Goal bridge after admitting a verification action. */
+  verificationSupport?: true;
 }
 
 export interface PlanSnapshot {

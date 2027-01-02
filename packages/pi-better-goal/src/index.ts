@@ -54,7 +54,8 @@ import { currentWorkflowOwner, restoredWorkflowMatches, ISSUE_WORKFLOW_SKILLS, s
 import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, completionPlan, pauseGate, workflowWake, operationResumeSchedulerGate, type WorkflowWake } from "./workflow-gates.js";
 import { creditMilestones, ordinaryCause, wakeState, type Cause } from "./wake.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
-import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, inspectTaskContextDisplay, OUTCOME_ACCEPTED_EVENT, requestTaskContext, type OutcomeAcceptedEvent } from "./task-context.js";
+import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, inspectTaskContextDisplay, OUTCOME_ACCEPTED_EVENT, requestTaskContext, SCOPE_CHANGE_EVENT, type ScopeChangeRequest, type OutcomeAcceptedEvent } from "./task-context.js";
+import { canUseDeclaredAction, checkInitialScope, checkScopeAction, checkTodoScope, createScope, hasPassingObservation, isScopedDispatch, isVerificationSupport, launchClaim, launchClaimed, matchesValidation, matchingLaunch, readScope, recordAction, recordObservation, recordRequirement, scopeInputDigest, resultEntries, reviseObjective, SCOPE_ENTRY, SCOPE_INPUT_ENTRY, SCOPE_LAUNCH_ENTRY, ScopeAction, ScopeObservation, ScopeSource, type GoalScope } from "./scope.js";
 import {
   EVENT_ACTIVITY,
   sessionIdleEvent,
@@ -98,6 +99,7 @@ const MAX_AUTOMATIC_CONTINUATIONS = parseRetryLimit(
 );
 const SEND_LIMIT_REASON = "Automatic continuation limit reached";
 const ZERO_RETRY_REASON = "The no-progress retry limit is set to 0";
+const SCOPE_COMPARE = process.env.PI_BETTER_GOAL_SCOPE_MODE === "compare";
 
 /**
  * Tools that block the foreground turn until the user answers. Background
@@ -440,6 +442,32 @@ function installGoal(pi: ExtensionAPI): void {
   const displayBranch = createBranchProjection<GoalSnapshot | null>(reconstructDisplayGoal);
   const publishGoalGuidance = createGoalGuidancePublisher();
   const getWorkflow = (ctx: ExtensionContext) => currentWorkflowOwner(ctx.sessionManager.getBranch());
+  const scopeRules = new Map<string, string>();
+  const appendScope = (scope: GoalScope) => {
+    pi.appendEntry(SCOPE_ENTRY, scope);
+    if (decisionGoal?.goalId === scope.goalId) decisionScope = scope;
+  };
+  const unsubscribeScopeChange = pi.events.on(SCOPE_CHANGE_EVENT, value => {
+    const request = value as ScopeChangeRequest;
+    if (!currentCtx) return;
+    const entries = currentCtx.sessionManager.getBranch();
+    if (request.kind === "initial") {
+      Object.assign(request, checkInitialScope(entries, request.objective, request.terms));
+      return;
+    }
+    const goal = getGoal(currentCtx);
+    if (!goal || goal.goalId !== request.goalId || goal.status === "complete") return;
+    const scope = readScope(entries, goal.goalId);
+    if (!scope) return;
+    if (request.objective !== goal.objective || request.removedCriteria.length || request.removedBoundaries.length ||
+        request.addedCriteria.some(text => !scope.requirements.some(item => item.text === text))) {
+      request.refused = "This changes the accepted Goal. Use a user-approved Goal edit or bind the exact authorized requirement with update_goal before changing its criteria. Keep existing criteria and boundaries.";
+      return;
+    }
+    const refusal = checkTodoScope(scope, request.addedOpenSteps);
+    if (refusal) request.refused = refusal;
+    else request.verificationSupport = request.addedOpenSteps.map(step => step.text).filter(text => isVerificationSupport(scope, text));
+  });
   const registeredSkillPath = (name: string): string | undefined =>
     pi.getCommands?.().find((item) => item.name === `skill:${name}` && item.source === "skill")?.sourceInfo.path;
   const workflowAvailable = (owner: NonNullable<ReturnType<typeof currentWorkflowOwner>>): boolean => {
@@ -502,6 +530,7 @@ function installGoal(pi: ExtensionAPI): void {
 
   let decisionGoal: GoalSnapshot | null = null;
   let decisionContinuation: ContinuationState | null = null;
+  let decisionScope: GoalScope | undefined;
   let decisionObservation: DecisionView | undefined;
   let decisionCheck: { reason: string } | undefined;
   let decisionQueued: Cause | undefined;
@@ -530,7 +559,8 @@ function installGoal(pi: ExtensionAPI): void {
   function refreshDecision(ctx: ExtensionContext, notify = false, redraw = true): void {
     if (!decisionGoal || ctx.sessionManager !== currentCtx?.sessionManager) return;
     const projected = projectGoalDecision(decisionGoal, {
-      continuation: decisionContinuation, autoContinue: automaticContinuation(), foreground: agentLoopActive,
+      continuation: decisionContinuation, scope: decisionScope, scopeCompare: SCOPE_COMPARE,
+      autoContinue: automaticContinuation(), foreground: agentLoopActive,
       activity: latestSnapshot, queued: decisionQueued, check: decisionCheck?.reason,
       observation: decisionObservation, work: decisionWork, completionSource: decisionSource,
     });
@@ -553,9 +583,10 @@ function installGoal(pi: ExtensionAPI): void {
   }
 
   function restoreDecision(ctx: ExtensionContext): void {
-    const restored = replayGoalDecision(ctx.sessionManager.getBranch(), automaticContinuation());
+    const restored = replayGoalDecision(ctx.sessionManager.getBranch(), automaticContinuation(), SCOPE_COMPARE);
     decisionGoal = restored?.goal ?? null;
     decisionContinuation = restored?.continuation ?? null;
+    decisionScope = restored?.scope;
     decisionCheck = undefined;
     decisionQueued = undefined;
     decisionSource = restored?.completionSource;
@@ -626,7 +657,10 @@ function installGoal(pi: ExtensionAPI): void {
     decisionSource = source;
     decisionCheck = undefined;
     decisionQueued = undefined;
-    if (previous?.goalId !== goal.goalId) decisionContinuation = null;
+    if (previous?.goalId !== goal.goalId) {
+      decisionContinuation = null;
+      decisionScope = undefined;
+    }
     decisionObservation = observation;
     if (panelGoal?.goalId !== goal.goalId) panelGoal = { goalId: goal.goalId, held: false };
     budgetedGoal = goal.status === "active" && goal.tokenBudget ? goal.goalId : undefined;
@@ -634,6 +668,11 @@ function installGoal(pi: ExtensionAPI): void {
     // structured outcome, but Goal still owns its trigger, clocks, pauses, and wakes.
     if (!previous || previous.goalId !== goal.goalId) {
       requestTaskContext(pi, binding, goal);
+      if (!goal.command && !goal.workflowBinding && !getWorkflow(ctx)) {
+        const accepted = requestTaskContext(pi, "scope", goal);
+        if (!accepted.workflowOwnsPlan) appendScope(createScope(goal.goalId, accepted.objective ?? goal.objective,
+          accepted.scopeSourceRef ? { sourceRef: accepted.scopeSourceRef, doneWhen: accepted.doneWhen } : undefined));
+      }
     } else if (goal.status === "complete") {
       requestTaskContext(pi, "complete", goal);
     } else if (goal.status === "paused" || goal.status === "budgetLimited") {
@@ -669,6 +708,7 @@ function installGoal(pi: ExtensionAPI): void {
     } : "pause", current);
     pi.appendEntry(EXTENSION_NAME, goalClearEntry(current?.goalId ?? null, source));
     decisionGoal = null;
+    decisionScope = undefined;
     decision = undefined;
     decisionWork = undefined;
     pi.events.emit(GOAL_DECISION_CHANGED, ctx.sessionManager);
@@ -957,6 +997,7 @@ function installGoal(pi: ExtensionAPI): void {
     saved.sends++;
     delete saved.reason;
     delete saved.nextAction;
+    delete saved.nextActionScope;
     if (saved.pending?.includes(cause.key)) {
       saved.used.push(...saved.pending.filter(key => key !== cause.key));
       delete saved.pending;
@@ -1455,6 +1496,9 @@ function installGoal(pi: ExtensionAPI): void {
       if (preferences.autoStartFromOutcome) return "Goal saved. Auto-start requires completion criteria in goal.doneWhen. Use /goal resume to start it manually.";
     }
     if (!preferences.autoStartFromOutcome) return "Goal saved. Use /goal resume to start it.";
+    if (!reopenedGoal && !getWorkflow(ctx) && !saved.scopeSourceRef) {
+      return "Goal saved. Use /goal resume to accept and start this Goal or save it from the original user instruction.";
+    }
     const prepared = prepareSavedGoal(ctx, objective, reopenedGoal);
     if (typeof prepared === "string") {
       if (reopenedGoal) notifyGoal(ctx, `Cannot reopen Goal: ${prepared}`, "error");
@@ -1501,7 +1545,7 @@ function installGoal(pi: ExtensionAPI): void {
     const stall = observeGoalStall(goal, continuation, { foregroundRunning, backgroundRunning: latestSnapshot?.backgroundRunning ?? false });
     const displayed = bound ? { ...goal, objective: saved.objective } : goal;
     const executionDecision = !goal ? undefined : goal.goalId === decision?.goalId && goal.status === decisionGoal?.status
-      ? decision : replayGoalDecision(ctx.sessionManager.getBranch(), automaticContinuation())?.decision;
+      ? decision : replayGoalDecision(ctx.sessionManager.getBranch(), automaticContinuation(), SCOPE_COMPARE)?.decision;
     return {
       content: [{ type: "text" as const, text: formatGoal(displayed, continuation, stall, preferences, permissionHold, saved, executionDecision) }],
       details: { goal: displayed ?? saved ?? null,
@@ -1615,10 +1659,15 @@ function installGoal(pi: ExtensionAPI): void {
         return true;
       }
     }
-    // An edit on the same Goal leaves its pending wake, retry state, and clock intact.
+    // Retain the wake receipts and clock. A changed scope is rechecked before dispatch.
     pi.appendEntry(EXTENSION_NAME, goalSetEntry(updated, "command"));
     decisionGoal = updated;
-    if (action === "edit") requestTaskContext(pi, "edit", updated);
+    if (action === "edit") {
+      const scope = readScope(ctx.sessionManager.getBranch(), goal.goalId);
+      if (scope) appendScope(reviseObjective(scope, updated.objective));
+      requestTaskContext(pi, "edit", updated);
+    }
+    refreshDecision(ctx, false, false);
     refreshGoalWidget?.();
     return true;
   };
@@ -1794,25 +1843,66 @@ function installGoal(pi: ExtensionAPI): void {
     promptSnippet: "Inspect the current goal, status, token budget, tokens used, active time, and total elapsed time.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-      return inspectGoal(ctx);
+      const result = inspectGoal(ctx);
+      const goal = getGoal(ctx);
+      if (!goal) return result;
+      const entries = ctx.sessionManager.getBranch();
+      const scope = readScope(entries, goal.goalId);
+      if (!scope) return result;
+      const sources = entries.filter(entry => entry.type === "custom" && entry.customType === SCOPE_INPUT_ENTRY &&
+        (entry.data as { goalId?: string })?.goalId === goal.goalId).slice(-5).map(entry => entry.id);
+      const results = resultEntries(entries, goal.goalId, 8).map(item => ({ ref: item.entry.id, tool: item.message.toolName }));
+      result.content.push({ type: "text", text: JSON.stringify({ scopeRevision: scope.revision, requirements: scope.requirements,
+        userInputRefs: sources, rulePaths: [...scopeRules.keys()], resultRefs: results }) });
+      return { ...result, details: { ...result.details, scope } };
     },
   });
 
   pi.registerTool({
     name: "update_goal",
     label: "Update Goal",
-    description: "Mark the Goal complete after verifying the requested outcome. For each recorded doneWhen criterion, supply its exact text and observed result in evidence. If the Goal has no criteria, use its objective. A scheduler finish alone only confirms that workflow actions have settled. For a standalone Goal only, before yielding use continue with a concrete nextAction once, or human with the required user action. Never request a turn to poll.",
+    description: "Inspect get_goal for accepted criteria and source/result references. For a scoped Goal, use require with scopeSource for an authorized user correction, applicable mandatory rule, or observed cross-account read. Use observe with observation to record an entry-point pass or failure, then complete to audit. Before expanding work, launching a worker/background check, or adding another validation round, use check with scopeAction. To request one automatic follow-up use continue with nextAction and scopeAction. Use human for a required user action. Never request a turn to poll. For older Goals and workflows, supply each exact criterion and observed result in evidence when completing.",
     promptSnippet: "Mark the current Codex-style goal complete after verification.",
     parameters: Type.Object({
       evidence: Type.Optional(Type.Array(Type.Object({
         criterion: Type.String(),
         result: Type.String({ description: "Observed result and its source, such as a test run, deployment receipt, or issue state." }),
       }))),
-      status: Type.String({ description: "complete, continue or human" }),
+      status: Type.String({ description: "complete, continue, human, check, observe or require" }),
       nextAction: Type.Optional(Type.String({ maxLength: 512 })),
+      scopeAction: Type.Optional(ScopeAction),
+      observation: Type.Optional(ScopeObservation),
+      scopeSource: Type.Optional(ScopeSource),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const input = params as { status: string; nextAction?: string; evidence?: Array<{ criterion: string; result: string }> };
+      const input = params;
+      const reply = (text: string, ok = false) => ({ content: [{ type: "text" as const, text }], details: { ok } });
+      if (input.status === "check" || input.status === "observe" || input.status === "require") {
+        const goal = getGoal(ctx);
+        const entries = ctx.sessionManager.getBranch();
+        const scope = goal && readScope(entries, goal.goalId);
+        if (!scope || !isPokeable(goal) || getWorkflow(ctx)) return reply("This action needs an active scoped Goal.");
+        if (input.status === "require" || input.status === "observe") {
+          const updated = input.status === "require" && input.scopeSource ? recordRequirement(scope, entries, scopeRules, input.scopeSource)
+            : input.status === "observe" && input.observation ? recordObservation(scope, entries, input.observation)
+            : "Supply scopeSource or observation for the requested action.";
+          if (typeof updated === "string") return reply(updated);
+          if (SCOPE_COMPARE) return reply("Scope comparison: the record would be accepted. No scope record was written.");
+          appendScope(updated);
+          refreshDecision(ctx);
+          return reply(input.status === "require" ? "Accepted requirement recorded." : "Observation recorded.", true);
+        }
+        const action = input.scopeAction;
+        const refusal = checkScopeAction(scope, action);
+        if (SCOPE_COMPARE) return reply(`Scope comparison: previously unchecked. Candidate: ${refusal ?? "allow"}`);
+        if (refusal || !action) return reply(refusal ?? "Supply scopeAction.");
+        if (currentContinuationState(ctx, goal.goalId)?.blocked) return reply("Goal continuation requires human resume.");
+        if (action.dispatch && matchingLaunch(scope, ctx.sessionManager.getSessionId(), action.dispatch.tool, action.dispatch.arguments)) {
+          return reply("This exact launch already has a scope check.");
+        }
+        appendScope(recordAction(scope, action, ctx.sessionManager.getSessionId()));
+        return reply(`Scope check accepted. Return when ${action.returnCondition}`, true);
+      }
       if (input.status === "continue" || input.status === "human") {
         const goal = getGoal(ctx);
         const action = input.nextAction?.trim();
@@ -1821,14 +1911,34 @@ function installGoal(pi: ExtensionAPI): void {
           return { content: [{ type: "text", text: "A concrete nextAction and an active, unheld standalone Goal are required." }], details: { ok: false } };
         }
         const wake = wakeState(prior?.wake);
-        if (input.status === "continue" && wake.used.includes("declared")) {
-          return { content: [{ type: "text", text: "The declared follow-up was already used. Continue useful work now or report what is missing." }], details: { ok: false } };
+        if (input.status === "continue" && !SCOPE_COMPARE && wake.used.includes("declared")) {
+          return reply("The declared follow-up was already used. Continue useful work now or report what is missing.");
         }
+        if (input.status === "continue") {
+          const scope = readScope(ctx.sessionManager.getBranch(), goal.goalId);
+          if (scope) {
+            const proposal = input.scopeAction;
+            const criterion = scope.requirements.find(item => item.id === proposal?.criterionId);
+            if (!SCOPE_COMPARE && wake.nextAction === action && proposal?.criterionId === wake.nextActionScope?.criterionId &&
+                wake.nextActionScope?.revision === scope.revision && proposal?.gapEvidenceRef === wake.nextActionScope.evidenceRef &&
+                proposal && criterion && (proposal.kind !== "validate" || matchesValidation(criterion.text, proposal))) {
+              return reply(`Next action already recorded: ${action}`, true);
+            }
+            const refusal = proposal?.dispatch ? "Use check before launching a worker or background operation."
+              : proposal?.smallestAction.trim() !== action ? "nextAction must match the smallest sufficient action." : checkScopeAction(scope, proposal);
+            if (SCOPE_COMPARE) return reply(`Scope comparison: legacy would ${wake.used.includes("declared") ? "refuse" : "allow"}. Candidate: ${refusal ?? "allow"}`);
+            if (refusal || !proposal) return reply(refusal ?? "Supply scopeAction.");
+            appendScope(recordAction(scope, proposal));
+            wake.nextActionScope = { revision: scope.revision, criterionId: proposal.criterionId, evidenceRef: proposal.gapEvidenceRef };
+          }
+        }
+        if (input.status === "continue" && wake.used.includes("declared")) return reply("The declared follow-up was already used.");
         delete wake.reason;
         if (input.status === "human") {
           delete wake.nextAction;
           wake.reason = action;
           setGoal(goalWithStatus(goal, "paused", undefined, "handback"), ctx, "tool");
+          delete wake.nextActionScope;
         } else wake.nextAction = action;
         appendContinuationState({ ...(prior ?? createContinuationState(goal.goalId)), wake });
         refreshDecision(ctx, input.status === "human");
@@ -1892,7 +2002,17 @@ function installGoal(pi: ExtensionAPI): void {
       }
       const criteria = audit.doneWhen?.length ? audit.doneWhen : audit.objective ? [audit.objective] : [];
       const evidence = [...input.evidence ?? [], ...audit.evidence ?? []];
-      const missing = criteria.filter(criterion => !evidence.some(item => item.criterion === criterion && item.result.trim()));
+      const scope = !releaseOwner && !audit.workflowOwnsPlan ? readScope(ctx.sessionManager.getBranch(), current.goalId) : undefined;
+      const missing = criteria.filter(criterion => !scope?.requirements.some(item => item.text === criterion) &&
+        !evidence.some(item => item.criterion === criterion && item.result.trim()));
+      if (scope) missing.push(...scope.requirements.filter(item => {
+        if (item.observation) return !hasPassingObservation(item);
+        // Preserve the original explicit audit for pre-existing evidence formats.
+        return item.requiresObservation || !evidence.some(proof => proof.criterion === item.text && proof.result.trim());
+      }).map(item => item.text));
+      if (scope && SCOPE_COMPARE) return reply(audit.ledgerBlocker || audit.openSteps?.length || missing.length
+        ? `Scope comparison: completion would be refused. ${[audit.ledgerBlocker, ...audit.openSteps ?? [], ...missing].filter(Boolean).join("\n")}`
+        : "Scope comparison: completion would pass. The Goal was left unchanged.");
       if (audit.ledgerBlocker || audit.openSteps?.length || missing.length) {
         // Once verification is supplied, varying inspection output cannot clear an old checklist.
         if (audit.detachedTodoOpen && !missing.length && !releaseOwner && (current.status === "active" || current.status === "paused")) {
@@ -2201,7 +2321,13 @@ function installGoal(pi: ExtensionAPI): void {
     // A paused goal stays paused while the user talks: the message is ordinary
     // conversation. Resume requires /goal resume or an eligible goal_resume call.
     const goal = getGoal(ctx);
+    if ((!goal || goal.status === "complete") && event.text?.trim()) {
+      pi.appendEntry(SCOPE_INPUT_ENTRY, { initial: true, inputDigest: scopeInputDigest(event.text) });
+    }
     if (goal?.status === "active") {
+      if (event.text?.trim() && readScope(ctx.sessionManager.getBranch(), goal.goalId)) {
+        pi.appendEntry(SCOPE_INPUT_ENTRY, { goalId: goal.goalId, inputDigest: scopeInputDigest(event.text) });
+      }
       const state = currentContinuationState(ctx, goal.goalId);
       if (state?.blocked) return;
       executionGeneration += 1;
@@ -2216,6 +2342,8 @@ function installGoal(pi: ExtensionAPI): void {
     currentCtx = ctx;
     const goal = currentGoalSnapshot(ctx);
     const owner = getWorkflow(ctx);
+    scopeRules.clear();
+    for (const rule of _event.systemPromptOptions?.contextFiles ?? []) scopeRules.set(rule.path, rule.content);
     // A defined `enabled` means a Harness runtime is present, even when
     // Outcome & Todo is off. Then Harness owns the structured outcome text.
     const harnessPresent = requestTaskContext(pi, "inspect", goal).enabled !== undefined;
@@ -2322,6 +2450,28 @@ function installGoal(pi: ExtensionAPI): void {
       }
     }
     await publishSnapshot(ctx);
+  });
+
+  pi.on("tool_call", (event, ctx) => {
+    if (!isScopedDispatch(event.toolName, event.input)) return;
+    const goal = getGoal(ctx);
+    const scope = goal && readScope(ctx.sessionManager.getBranch(), goal.goalId);
+    if (!scope || goal.status === "complete" || getWorkflow(ctx)) return;
+    if (!SCOPE_COMPARE && isPokeable(goal) && !currentContinuationState(ctx, goal.goalId)?.blocked) {
+      const admission = matchingLaunch(scope, ctx.sessionManager.getSessionId(), event.toolName, event.input);
+      if (admission) {
+        const claim = launchClaim(scope, admission);
+        // A rewind can still see an approval from before the launch. Check the
+        // owning session's receipts, including entries outside the active branch.
+        if (launchClaimed(ctx.sessionManager.getEntries?.() ?? ctx.sessionManager.getBranch(), claim)) {
+          return { block: true, reason: "This Goal launch was already claimed. Inspect the original result or receipt." };
+        }
+        pi.appendEntry(SCOPE_LAUNCH_ENTRY, claim);
+        return;
+      }
+    }
+    return { block: true, reason: SCOPE_COMPARE ? "Scope comparison is read-only. No launch was sent." :
+      "Use update_goal check to admit this exact launch for an accepted Goal criterion." };
   });
 
   pi.on("agent_end", async (event, ctx) => {
@@ -2469,6 +2619,7 @@ function installGoal(pi: ExtensionAPI): void {
     let milestone = false;
     let reason = "No executable next action is recorded";
     let valid: () => boolean;
+    let scope: GoalScope | undefined;
     if (owner && ISSUE_WORKFLOW_SKILLS.has(owner.name)) {
       const branch = ctx.sessionManager.getBranch();
       if (!ownsCurrentRun(branch, owner, goal.goalId)) {
@@ -2530,7 +2681,11 @@ function installGoal(pi: ExtensionAPI): void {
       reason = "Workflow binding unavailable";
       valid = () => false;
     } else {
-      const next = () => ordinaryCause(wake, requestTaskContext(pi, "continuation", goal));
+      scope = readScope(ctx.sessionManager.getBranch(), goal.goalId);
+      const next = () => {
+        const cause = ordinaryCause(wake, requestTaskContext(pi, "continuation", goal));
+        if (cause?.key !== "declared" || canUseDeclaredAction(readScope(ctx.sessionManager.getBranch(), goal.goalId), wake, SCOPE_COMPARE)) return cause;
+      };
       cause = next();
       valid = () => current() && next()?.key === cause?.key;
     }
@@ -2559,7 +2714,7 @@ function installGoal(pi: ExtensionAPI): void {
       lastEvidenceSignature: evidence?.signature ?? previous.lastEvidenceSignature,
       lastEvidenceSummary: evidence?.summary ?? previous.lastEvidenceSummary,
       ...(awaitingStep && { awaitingDetachedStep: true }),
-      ...(repeated || (!evidence && !milestone)
+      ...(repeated || (!evidence && !milestone) || (scope && !cause)
         ? (previous.lastProgressAt !== undefined ? { lastProgressAt: previous.lastProgressAt } : {})
         : { lastProgressAt: now }),
       noProgressRetries,
@@ -2606,6 +2761,8 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    scopeRules.clear();
+    if (typeof unsubscribeScopeChange === "function") unsubscribeScopeChange();
     cancelStart();
     displayBranch.reset();
     if (typeof unsubscribeSettingsRequest === "function") unsubscribeSettingsRequest();

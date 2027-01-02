@@ -16,6 +16,7 @@ const wakeSettings = [
   "PI_BETTER_GOAL_IDLE_CONTINUATION_DELAY_MS",
   "PI_BETTER_GOAL_MAX_NO_PROGRESS_RETRIES",
   "PI_BETTER_GOAL_MAX_AUTOMATIC_CONTINUATIONS",
+  "PI_BETTER_GOAL_SCOPE_MODE",
 ] as const;
 
 type WakeSettings = Partial<Record<typeof wakeSettings[number], string>>;

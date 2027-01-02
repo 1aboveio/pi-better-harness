@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, TuiAltScreen, VStack, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 import { createGoalSnapshot, goalSetEntry, goalWithStatus } from "pi-better-goal/src/goal-state.ts";
+import { GOAL_PANEL_START_EVENT } from "pi-better-goal/src/task-context.ts";
 import goalExtension from "../../../pi-better-goal/src/index.js";
 import extension from "../../extensions/task-context/index.js";
 import { planSetEntry, replacePlan } from "../../extensions/task-context/plan-state.js";
@@ -157,13 +158,24 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   };
   const goalCommand = (args: string) => f.commands.get("goal").handler(args, f.ctx);
   const todo = (input: unknown) => f.tools.get("update_todo").execute("todo", input, undefined, undefined, f.ctx);
+  const checkTodo = async (readPath: string) => {
+    const smallestAction = `Read ${readPath}`;
+    const result = await f.tools.get("update_goal").execute("check-todo", { status: "check", scopeAction: {
+      kind: "validate", criterionId: "objective", gap: "Checkout evidence is missing.", smallestAction,
+      verification: { readPath }, returnCondition: "checkout evidence is available for audit.",
+    } }, undefined, undefined, f.ctx);
+    assert.equal(result.details.ok, true);
+  };
   const screen = () => f.render().join("\n");
   assert.deepEqual(f.render(), []);
   await goalCommand("Ship checkout");
-  await todo({ todo: [{ step: "Run smoke test", status: "in_progress" }] });
+  await runHook("agent_start");
+  await runHook("agent_settled");
+  await checkTodo("smoke-test.log");
+  await todo({ todo: [{ step: "Read smoke-test.log", status: "in_progress" }] });
   const workLeaf = manager.getLeafId()!;
   assert.match(screen(), /goal active\s+0:00/);
-  assert.match(screen(), /Run smoke test/);
+  assert.match(screen(), /Read smoke-test\.log/);
 
   const history = t.mock.method(manager, "getBranch");
   const lookup = t.mock.method(manager, "getEntry");
@@ -177,11 +189,17 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   assert.match(screen(), /\x1b\[35m.*Ship checkout/);
 
   await assert.rejects(todo({ todo: [{ id: "check", step: "Invalid step", status: "completed", dependsOn: ["missing"] }] }), /missing|unknown/i);
-  assert.match(screen(), /Run smoke test/);
+  assert.match(screen(), /Read smoke-test\.log/);
   assert.doesNotMatch(screen(), /Invalid step/);
-  await todo({ goal: { objective: "Checkout with receipts" }, todo: [{ step: "Verify receipt", status: "in_progress" }] });
+  const edit = { action: "edit", sessionId: manager.getSessionId(), handled: false,
+    goalId: (await f.tools.get("get_goal").execute("get", {}, undefined, undefined, f.ctx)).details.goal.goalId,
+    value: "Checkout with receipts" };
+  f.events.emit(GOAL_PANEL_START_EVENT, edit);
+  assert.equal(edit.handled, true);
+  await checkTodo("receipt.log");
+  await todo({ todo: [{ step: "Read receipt.log", status: "in_progress" }] });
   assert.match(screen(), /Checkout with receipts/);
-  assert.match(screen(), /Verify receipt/);
+  assert.match(screen(), /Read receipt\.log/);
   await goalCommand("pause");
   assert.match(screen(), /goal paused\s+0:11/);
   await goalCommand("resume");
@@ -195,17 +213,17 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   assert.deepEqual(f.render(), []);
   await todo({ goal: { objective: "A different branch" }, todo: [{ step: "Verify invoice", status: "in_progress" }] });
   assert.match(screen(), /A different branch/);
-  assert.doesNotMatch(screen(), /Checkout with receipts|Verify receipt/);
+  assert.doesNotMatch(screen(), /Checkout with receipts|Read receipt\.log/);
   manager.branch(workLeaf);
   await runHook("session_tree");
-  assert.match(screen(), /Run smoke test/);
+  assert.match(screen(), /Read smoke-test\.log/);
   assert.doesNotMatch(screen(), /Verify invoice/);
   manager.branch(completedLeaf);
   await runHook("session_tree");
   manager.appendCompaction("Checkout summary", root, 1_000);
   await runHook("session_compact", { reason: "manual", willRetry: false });
   assert.match(screen(), /goal complete\s+0:11/);
-  assert.match(screen(), /Verify receipt/);
+  assert.match(screen(), /Read receipt\.log/);
 
   await runHook("session_shutdown", { reason: "resume" });
   goalHooks.delete("session_shutdown");
@@ -218,7 +236,7 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   await f.hooks.get("session_start")({ reason: "resume" }, f.ctx);
   const replacementHooks = await mountGoal(t, f);
   assert.match(screen(), /Resumed session/);
-  assert.doesNotMatch(screen(), /Verify receipt|goal complete/);
+  assert.doesNotMatch(screen(), /Read receipt\.log|goal complete/);
   f.ctx.ui.confirm = async () => false;
   await goalCommand("Cancelled switch");
   assert.match(screen(), /Resumed session/);
@@ -236,7 +254,7 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   await f.hooks.get("session_start")({ reason: "reload" }, f.ctx);
   await mountGoal(t, f);
   assert.match(screen(), /Start resumed work/);
-  assert.doesNotMatch(screen(), /goal active|Verify receipt/);
+  assert.doesNotMatch(screen(), /goal active|Read receipt\.log/);
 });
 
 test("standalone Goal falls back to fresh history when the leaf index is unavailable and caches again after recovery", async t => {
