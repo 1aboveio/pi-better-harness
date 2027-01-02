@@ -149,3 +149,34 @@ an incomplete series, or a missing measurement does not establish parity.
 The summary exits 2 for an incomplete or inconclusive series and 1 for
 regression, a broken invariant, or a hard ceiling violation. Budget changes
 require review and fresh data before any candidate comparison.
+
+## Linux source rehearsal for PR #1467
+
+After the workflow is present on the PR head, apply the `native-linux-proof`
+label to PR #1467 to request one run. The workflow measures that event's head
+commit on one Ubuntu 24.04 x64 runner. It uses Node 24.14.1, the pinned Linux
+engine and tiny model from `scripts/performance/kv-engine.mjs`, and the original
+A workload and policy. All 40 fresh A/A pairs must calibrate before B is
+installed or measured. A startup failure, missing sample, crossing interval,
+or exceeded ceiling leaves the corresponding proof incomplete or failed. The
+rehearsal is separate from required checks and installed qualification.
+
+Retain the artifact for the exact head, including any failed or partial run.
+Its `source.bundle` carries the measured head and A in its ancestry. Before
+squashing the PR, retain the verified bundle and its checksum in the evidence
+store beyond the Actions artifact's 30-day expiry. The bundle needs the
+recorded main ancestor `6ef0782ebb755135b0955956c2cfdcb2ea842c73` and can be
+restored in a repository that still has that ancestor.
+
+```sh
+# From the artifact directory, after downloading it intact.
+sha256sum -c source.bundle.sha256
+# In a repository containing the main ancestor, with BUNDLE set to the absolute path.
+git bundle verify "$BUNDLE"
+git fetch "$BUNDLE" HEAD:refs/heads/local-native-proof-1467
+git rev-parse local-native-proof-1467
+git rev-parse 584980c564078cf83e740c0b43396e86cf5156e2^{tree}
+```
+
+Compare those identities with `inputs.json` before using the recovered source.
+Fetch into a fresh local branch name for another run artifact.

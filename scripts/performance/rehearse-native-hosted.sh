@@ -1,0 +1,179 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+baseline=584980c564078cf83e740c0b43396e86cf5156e2
+anchor=6ef0782ebb755135b0955956c2cfdcb2ea842c73
+baseline_tree=74e0db999efdce82c86ad6b49c973accbaba9726
+lock_sha=69240865cb2087dddac9544ea1d3f1cdf6bf2b9ab0f15f492140015e435a7610
+sdk=1.0.0
+policy_sha=5d6da867b730acdf53900f56ed9ae47c1bb35d37c8761e0913b16cf7db106003
+support=packages/pi-better-server/test/support
+driver=$support/measure-hosted-input.mjs
+summarizer=$support/summarize-hosted-pairs.mjs
+
+logged() {
+  local log=$1 rc=0
+  shift
+  "$@" >"$log" 2>&1 || rc=$?
+  if (( rc != 0 )); then
+    printf 'Step exited %s. Evidence %s\n' "$rc" "$log" >&2
+    tail -n 12 "$log" >&2
+  fi
+  return "$rc"
+}
+
+check_sha() {
+  printf '%s  %s\n' "$2" "$1" | sha256sum -c -
+}
+
+install_locked() (
+  cd "$1" || exit
+  check_sha package-lock.json "$lock_sha" || exit
+  npm ci --allow-remote=all --no-audit --no-fund || exit
+  check_sha package-lock.json "$lock_sha" || exit
+  jq -e --arg sdk "$sdk" '.version == $sdk' node_modules/@earendil-works/pi-coding-agent/package.json
+)
+
+campaign() {
+  local mode=$1 right_path=$2 right_sha=$3 out="$evidence/$1"
+  local i side target revision report rc
+  local -a order reports=()
+  mkdir "$out" || return
+  for ((i=1; i<=40; i++)); do
+    if (( i % 2 == 1 )); then order=(a b); else order=(b a); fi
+    for side in "${order[@]}"; do
+      if [[ $side == a ]]; then target=$scratch/a; revision=$baseline; else target=$right_path; revision=$right_sha; fi
+      report="$out/$side$i.json"
+      rc=0
+      PI_HOSTED_NATIVE_TARGET="$target" PI_HOSTED_NATIVE_REVISION="$revision" \
+        node --import tsx "$driver" "$engine" "$model" 1 >"$report" 2>"$out/$side$i.log" || rc=$?
+      if (( rc != 0 )); then
+        printf '%s trial %s exited %s. Evidence %s\n' "$mode" "$side$i" "$rc" "$report" >&2
+        jq -c '{failure,cleanupErrors}' "$report" >&2 || true
+        tail -n 10 "$out/$side$i.log" >&2
+        return "$rc"
+      fi
+    done
+    reports+=("$out/a$i.json" "$out/b$i.json")
+  done
+  rc=0
+  node "$summarizer" "$mode" "$evidence/policy.json" "${reports[@]}" >"$out/summary.json" 2>"$out/summary.log" || rc=$?
+  if (( rc != 0 )); then
+    printf '%s summary exited %s. Evidence %s/summary.json and summary.log\n' "$mode" "$rc" "$out" >&2
+    jq -c '.results | to_entries[] | .key as $key | .value as $metric | $metric.quantiles[] |
+      select(.status != "calibrated" and .status != "within-tolerance") |
+      {metric:$key,p,status,interval,tolerance:$metric.tolerance,ceiling:$metric.ceiling,max:$metric.max}' "$out/summary.json" >&2 || true
+    tail -n 10 "$out/summary.log" >&2
+    return "$rc"
+  fi
+  local expected=within-tolerance
+  if [[ $mode == aa ]]; then expected=calibrated; fi
+  jq -e --arg status "$expected" --arg policy "$policy_sha" --arg mode "$mode" '
+    .mode == $mode and .policySha256 == $policy and .complete == true and .pairs == 40 and .requiredPairs == 40 and
+    ([.results[].quantiles[].status] | length == 54 and all(. == $status))' "$out/summary.json" >/dev/null || {
+      printf '%s did not produce all 54 expected quantiles for the frozen policy. Evidence %s/summary.json\n' "$mode" "$out" >&2
+      return 1
+    }
+}
+
+compare() {
+  stage=calibrate-aa
+  campaign aa "$scratch/a-repeat" "$baseline" || return "$?"
+
+  stage=install-b
+  mkdir "$scratch/b" || return "$?"
+  git -C "$repo" archive --format=tar --output="$scratch/b.tar" "$candidate" || return "$?"
+  sha256sum "$scratch/b.tar" >"$evidence/candidate-archive.sha256" || return "$?"
+  tar -xf "$scratch/b.tar" -C "$scratch/b" || return "$?"
+  logged "$evidence/install-b.log" install_locked "$scratch/b" || return "$?"
+
+  stage=compare-ab
+  campaign ab "$scratch/b" "$candidate"
+}
+
+main() {
+  [[ $# == 3 ]] || { printf 'Usage: rehearse-native-hosted.sh HEAD RUNNER_TEMP EVIDENCE_DIR\n' >&2; return 64; }
+  candidate=$1
+  evidence=$(realpath "$3")
+  stage=preflight
+  trap 'rc=$?; printf "exit=%s stage=%s\n" "$rc" "$stage" >"$evidence/status.txt"' EXIT
+  repo=$(git rev-parse --show-toplevel)
+  [[ $candidate =~ ^[0-9a-f]{40}$ && $candidate == "$(git rev-parse HEAD)" && $candidate != "$baseline" ]] || {
+    printf 'Checkout HEAD does not match the requested candidate commit.\n' >&2; return 1;
+  }
+  [[ $(git rev-parse "$baseline^{tree}") == "$baseline_tree" ]] || {
+    printf 'Pinned A is missing or its tree differs.\n' >&2; return 1;
+  }
+  git merge-base --is-ancestor "$baseline" "$candidate"
+  git merge-base --is-ancestor "$anchor" "$baseline"
+  git merge-base --is-ancestor "$anchor" refs/remotes/origin/main
+  # shellcheck disable=SC1091
+  source /etc/os-release
+  [[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 && $(node --version) == v24.14.1 ]] || {
+    printf 'Expected Ubuntu 24.04 x64 with Node 24.14.1.\n' >&2; return 1;
+  }
+
+  scratch=$(mktemp -d "$2/n1439.XXXXXX")
+  mkdir "$scratch/t" "$scratch/npm" "$scratch/state" "$scratch/assets" "$scratch/engine"
+  export TMPDIR="$scratch/t" npm_config_cache="$scratch/npm" UV_CACHE_DIR="$scratch/uv"
+  export PI_SERVER_TEST_BASE
+  PI_SERVER_TEST_BASE=$(realpath "$scratch/state")
+  node --input-type=module -e '
+    const socket = process.argv[1];
+    if (Buffer.byteLength(socket) > 103) throw new Error("Fixture Unix socket exceeds 103 bytes: " + socket);
+    console.log(socket);' "$PI_SERVER_TEST_BASE/pbs-hosted-v1/srv/pi-server.sock" >"$evidence/socket-path.txt"
+  jq -n --arg candidate "$candidate" --arg candidateTree "$(git rev-parse 'HEAD^{tree}')" \
+    --arg baseline "$baseline" --arg baselineTree "$baseline_tree" --arg anchor "$anchor" --arg sdk "$sdk" \
+    --arg node "$(node --version)" --arg npm "$(npm --version)" --arg lockSha256 "$lock_sha" --arg policySha256 "$policy_sha" \
+    '$ARGS.named + {host:"ubuntu-24.04/x64", pairsPerCampaign:40, order:"alternating AB/BA", unrelatedSessions:1}' >"$evidence/inputs.json"
+
+  stage=preserve-source
+  # Main supplies the bundle prerequisites after a squash removes the PR branch.
+  logged "$evidence/bundle-create.log" git bundle create "$evidence/source.bundle" "$anchor..HEAD"
+  logged "$evidence/bundle-verify.log" git bundle verify "$evidence/source.bundle"
+  [[ $(git bundle list-heads "$evidence/source.bundle" HEAD) == "$candidate HEAD" ]]
+  (cd "$evidence" && sha256sum source.bundle >source.bundle.sha256)
+  git archive --format=tar --output="$scratch/a.tar" "$baseline"
+  check_sha "$scratch/a.tar" 9aada62a00651047f4be4336fa1c5332f9bd580e11b0d9aeaddc1a963b6d658f >"$evidence/baseline-archive.check"
+
+  stage=prepare-engine
+  local engine_version engine_hash
+  node scripts/performance/kv-engine.mjs --setup "$scratch/assets" >"$evidence/engine-setup.json" 2>"$evidence/engine-setup.log" || {
+    tail -n 12 "$evidence/engine-setup.log" >&2
+    return 1
+  }
+  node --input-type=module -e 'import { pinnedEngineIdentity } from "./scripts/performance/kv-engine.mjs";
+    const { release, engineSha256, executableSha256, modelRevision, modelSha256 } = pinnedEngineIdentity("linux", "x64");
+    console.log(JSON.stringify({ release, engineSha256, executableSha256, modelRevision, modelSha256 }));' >"$evidence/engine-pins.json"
+  engine_version=$(jq -er '.release' "$evidence/engine-pins.json")
+  engine_hash=$(jq -er '.executableSha256' "$evidence/engine-pins.json")
+  logged "$evidence/engine-unpack.log" tar -xzf "$scratch/assets/llama-$engine_version-bin-ubuntu-x64.tar.gz" -C "$scratch/engine"
+  engine="$scratch/engine/llama-$engine_version/llama-server"
+  model="$scratch/assets/stories260K.gguf"
+  { check_sha "$engine" "$engine_hash"; check_sha "$model" 270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d; } >"$evidence/engine-bytes.check"
+  logged "$evidence/engine-version.log" "$engine" --version
+
+  stage=install-aa
+  logged "$evidence/workload-checkout.log" git worktree add --detach "$scratch/workload" "$baseline"
+  mkdir "$scratch/a" "$scratch/a-repeat"
+  tar -xf "$scratch/a.tar" -C "$scratch/a"
+  tar -xf "$scratch/a.tar" -C "$scratch/a-repeat"
+  logged "$evidence/install-workload.log" install_locked "$scratch/workload"
+  logged "$evidence/install-a.log" install_locked "$scratch/a"
+  logged "$evidence/install-a-repeat.log" install_locked "$scratch/a-repeat"
+
+  stage=verify-workload
+  cd "$scratch/workload"
+  [[ $(git rev-parse HEAD) == "$baseline" && -z $(git status --porcelain) ]]
+  check_sha "$driver" 5dddf33fa10f0e16e32a2e925e50a8a13071fce39ea68290cd30e0f7c73b3162
+  check_sha "$summarizer" 9a3c931e0f77840107c717f6edb480e0f46de6ae8cc6c79ec02c74b7cacf2ae4
+  check_sha docs/evidence/1439/native-pair-draft.json "$policy_sha"
+  cp docs/evidence/1439/native-pair-draft.json "$evidence/policy.json"
+  compare
+  stage=complete
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi
