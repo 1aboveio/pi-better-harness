@@ -103,7 +103,10 @@ try {
     $diagnosticModule = [Uri]::new((Join-Path $PSScriptRoot '../../packages/pi-better-server/test/support/installed-embedded-stages.mjs')).AbsoluteUri
     $completion = @"
 import { publishWindowsEmbeddedSummary } from '$module';
-import { embeddedFailureKind, writeEmbeddedDiagnostic } from '$diagnosticModule';
+import { embeddedFailureKind, writeEmbeddedDiagnostic, backgroundLaunchKind } from '$diagnosticModule';
+const launch = backgroundLaunchKind({ isError: true, result: { content: [{ text: 'PRIVATE_PATH store-busy' }] } });
+console.log(['PI_EMBEDDED_LAUNCH', launch, 234].join('\t'));
+console.log(['PI_EMBEDDED_DRAIN', 3, 1, 1, 123, 456].join('\t'));
 const workerTimeout = { code: 'EMBEDDED_WORKER_TIMEOUT', stack: 'PRIVATE_PATH', message: 'PRIVATE_PATH' };
 writeEmbeddedDiagnostic('driver', 'startup', 'progress');
 writeEmbeddedDiagnostic('driver', 'ordinary-subagent-admission', 'progress');
@@ -130,7 +133,10 @@ publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, c
         "$driver`tPRIVATE_PATH`n" + ($driver -replace "`t24$", "`t3600001") + "`n" +
         "PI_EMBEDDED_DIAGNOSTIC`tdriver`tPRIVATE_PATH`tassertion`t12`t4`t0`n" +
         "PI_EMBEDDED_DIAGNOSTIC`tcleanup`tnamespace-cleanup`tassertion`t123`t4`t0`tPRIVATE_PATH`n" +
-        "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms`tPRIVATE_PATH`n" + ($emitted -join "`n") + "`n$line"
+        "PI_EMBEDDED_LAUNCH`tPRIVATE_PATH`t100`nPI_EMBEDDED_DRAIN`t0`t1`t0`t1`t1`tPRIVATE_PATH`n" +
+        "PI_EMBEDDED_DRAIN`t1`t0`t0`t-1`t2`nPI_EMBEDDED_LAUNCH`tok`t12345678`n" +
+        "PI_EMBEDDED_RPC`t12`t1.250`t27.000`tms`tPRIVATE_PATH`n" + ($emitted -join "`n") +
+        "`nPI_EMBEDDED_LAUNCH`tok`t1`nPI_EMBEDDED_DRAIN`t1`t0`t0`t1`t1`n$line"
     [IO.File]::WriteAllText((Join-Path $ordinary.FullName 'diagnostic.json'), $maxActual)
     $live = Join-Path $private.FullName 'embedded-timeline-live.tsv'
     $capture = [WindowsCorporateCapture]::new([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($raw)), $live)
@@ -153,6 +159,9 @@ publishWindowsEmbeddedSummary({ stageName: 'full', hosted: true, passed: true, c
             [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($row[9])) -cne $maxActual) { throw 'Embedded capture lost the exact multibyte path pair.' }
     }
     $summary = [WindowsCorporateCapture]::ReadEmbeddedRpcSummary($live)
+    if ([WindowsCorporateCapture]::ReadEmbeddedLaunch($live) -cne "PI_EMBEDDED_LAUNCH`tstore-busy`t234" -or
+        [WindowsCorporateCapture]::ReadEmbeddedDrain($live) -cne "PI_EMBEDDED_DRAIN`t3`t1`t1`t123`t456" -or
+        @(Select-String -LiteralPath $live -Pattern 'PI_EMBEDDED_(LAUNCH|DRAIN)').Count -ne 2) { throw 'Expected only the first valid launch and drain summaries.' }
     if ([WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($live) -cne "PI_EMBEDDED_PHASE_MS`t100`t200`t300`t400") { throw 'Hosted phase durations did not match.' }
     if ([WindowsCorporateCapture]::ReadEmbeddedDriverSummary($live) -cne $driver -or
         @(Select-String -LiteralPath $live -SimpleMatch 'PI_EMBEDDED_DRIVER_MS').Count -ne 1) { throw 'Hosted driver durations did not match.' }

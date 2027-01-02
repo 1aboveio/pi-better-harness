@@ -5,6 +5,7 @@ export const targetedStages: readonly string[];
 export function assertEmbeddedCancellationReply(reply: unknown, params: { id: string; request_id: string }, operationId: string): string;
 export function assertEmbeddedCancellationReceipt(database: import("node:sqlite").DatabaseSync, operationId: string, requestKey: string): void;
 export const foregroundReadyMs: number;
+export function backgroundLaunchKind(reply: unknown): string;
 export function embeddedFailureKind(error: unknown): string;
 export function writeEmbeddedDiagnostic(layer: string, stage: string, kind: string, error?: unknown): void;
 export function attestInstalledPackages(npm: string, generation: Record<string, string>, integrity: Record<string, string>, options?: {
@@ -32,6 +33,11 @@ export function sampleActiveRpc(scenario: string, rpc: (operation: string) => un
 } | undefined>;
 
 type NativeProcess = { ProcessId: number; ParentProcessId?: number; ExecutablePath?: string; CreationDate?: string };
+type ProcessSample = { owned: NativeProcess[]; processes: NativeProcess[] };
+export function waitForDetachedExit(initial: NativeProcess[], options: {
+  timeoutMs: number; gone(pid: number): boolean; sample(remainingMs: number): Promise<ProcessSample>;
+  now?: () => number; pause?: (ms: number) => Promise<void>;
+}): Promise<ProcessSample>;
 export function windowsProcessSampler(launch?: (args: string[]) => ChildProcessByStdio<Writable, Readable, null>): {
   sample(timeout?: number): Promise<NativeProcess[]>;
   close(): Promise<void>;
