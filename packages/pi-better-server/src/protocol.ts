@@ -84,12 +84,14 @@ export function isHostedInputType(type: string): type is HostedInputType {
 }
 
 export type SessionStatus = "running" | "closed";
+export type HostedExecutorId = "native" | "pi-durable";
 
 export interface SessionSummary {
   sessionId: string;
   cwd: string;
   sessionFile: string;
   status: SessionStatus;
+  executor?: HostedExecutorId;
   name?: string;
   model?: string;
   /** Git branch checked out in `cwd`, when it is a git work tree. */
@@ -166,6 +168,7 @@ export type DaemonCommand =
   | {
       id?: string;
       type: "create_session";
+      executor?: HostedExecutorId;
       cwd?: string;
       name?: string;
       model?: { provider: string; modelId: string };
