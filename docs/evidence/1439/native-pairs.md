@@ -156,22 +156,36 @@ A push that synchronizes PR #1467 against `main` triggers the rehearsal when
 the PR diff includes its workflow or script. The job checks out the exact
 same-repository PR head on one Ubuntu 24.04 x64 runner. It uses Node 24.14.1,
 the pinned Linux engine and tiny model from `scripts/performance/kv-engine.mjs`,
-and the original A workload and policy. The Harness version changes from
+and the original A workload with a b7550 compatibility adapter and the frozen
+policy. The Harness version changes from
 0.87.2 in A's lockfile to 0.87.3 in B's. Each lock has its own fixed digest.
 B must match the previous PR's package tree except for the Harness version
 field in its package manifest. The runner checks both CLI files against their
 A source blobs before clearing the executable bits added by npm in the
 workload checkout.
 
+The Linux adapter checks the original driver and b7550 executable hashes and
+records the adapter and transformed driver hashes in `linux-fixture.json` and
+each report. It sets `cache_prompt` on each request because b7550 lacks the
+startup flags. It exposes the engine's actual final `timings.cache_n` to the
+SDK as `usage.prompt_tokens_details.cached_tokens`. Missing or inconsistent
+timing and usage counters fail. The same slot, model, settings, one visible
+output token, and both warm reuse checks above 95% remain mandatory. On
+b7550 the original cold hosted request tokenized to 24,032, outside the frozen
+19,000-22,000 window. The adapter uses 416 repetitions of the original fixture
+text in both arms. The local cold hosted request rendered to 20,588 tokens.
+The warm turns are independently checked against the same window during the run.
+
 All 40 fresh A/A pairs must calibrate before B is installed or measured. A
 startup failure, missing sample, crossing interval, or exceeded ceiling leaves
-the proof incomplete or failed. Linux procps `time=` reports cumulative CPU
-time in whole seconds, so subtracting two samples can miss subsecond work or
-turn it into a 1,000 ms jump at the second boundary. `cpu-clock.txt` records the
-runner's procps version, kernel tick rate and sample format. The kernel tick
-rate does not change the precision of `time=`. The frozen measurement and limits
-still apply. The rehearsal is separate from required checks and installed
-qualification.
+the proof incomplete or failed. Linux procps `time=` reports whole seconds.
+The adapter keeps the original RSS sample and records the `ps` CPU value for
+diagnosis. For the frozen CPU intervals it uses user and system counters from
+`/proc/<pid>/stat` at the same boundaries for both arms. It requires 100 ticks
+per second, the same PID and start tick, and monotonic counters. The unchanged
+summarizer takes their difference in milliseconds under the frozen limits.
+`cpu-clock.txt` records the runner's procps version and clock rate. The rehearsal
+is separate from required checks and installed qualification.
 
 Retain the artifact for the exact head, including any failed or partial run.
 Its `source.bundle` carries the measured head and A in its ancestry. Before

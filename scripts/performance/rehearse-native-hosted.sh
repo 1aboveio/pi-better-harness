@@ -75,13 +75,18 @@ campaign() {
       report="$out/$side$i.json"
       rc=0
       PI_HOSTED_NATIVE_TARGET="$target" PI_HOSTED_NATIVE_REVISION="$revision" \
-        node --import tsx "$driver" "$engine" "$model" 1 >"$report" 2>"$out/$side$i.log" || rc=$?
+        node --import tsx "$repo/scripts/performance/native-hosted-b7550.mjs" "$driver" "$engine" "$model" 1 >"$report" 2>"$out/$side$i.log" || rc=$?
       if (( rc != 0 )); then
         printf '%s trial %s exited %s. Evidence %s\n' "$mode" "$side$i" "$rc" "$report" >&2
         jq -c '{failure,cleanupErrors}' "$report" >&2 || true
         tail -n 10 "$out/$side$i.log" >&2
         return "$rc"
       fi
+      jq -e --slurpfile expected "$evidence/linux-fixture.json" '
+        .linuxFixture == $expected[0] and .tooling.linuxFixture == $expected[0] and .inference.cachePrompt == true' "$report" >/dev/null || {
+          printf 'Missing or mismatched Linux fixture identity in %s\n' "$report" >&2
+          return 1
+        }
     done
     reports+=("$out/a$i.json" "$out/b$i.json")
   done
@@ -206,6 +211,7 @@ main() {
   check_sha "$driver" 5dddf33fa10f0e16e32a2e925e50a8a13071fce39ea68290cd30e0f7c73b3162
   check_sha "$summarizer" 9a3c931e0f77840107c717f6edb480e0f46de6ae8cc6c79ec02c74b7cacf2ae4
   check_sha docs/evidence/1439/native-pair-draft.json "$policy_sha"
+  node "$repo/scripts/performance/native-hosted-b7550.mjs" "$driver" --check >"$evidence/linux-fixture.json"
   cp docs/evidence/1439/native-pair-draft.json "$evidence/policy.json"
   compare
   stage=complete

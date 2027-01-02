@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/native-hosted-rehearsal.yml'
       - 'scripts/performance/rehearse-native-hosted.sh'
+      - 'scripts/performance/native-hosted-b7550.mjs'
 
 permissions:
   contents: read
