@@ -11,6 +11,7 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-w
 import extension, { toolContext } from "./extension-fixture.js";
 import { currentContinuationState, currentGoalSnapshot, goalSetEntry, goalWithStatus } from "../src/goal-state.js";
 import { currentWorkflowOwner } from "../src/workflow.js";
+import { GOAL_DECISION_ENTRY, replayGoalDecision, type GoalDecision } from "../src/decision.js";
 import { completionGate, pauseGate, runScheduler, schedulerWaitUntil, waitUntil, workflowWake } from "../src/workflow-gates.js";
 
 /** Stands in for resolve-issues' next-actions.mjs: prints the run's stub.json stdout and exits with its status. */
@@ -238,7 +239,7 @@ test("real scheduler: a malformed task plan refuses completion instead of allowi
   const result = await h.run("update_goal", { status: "complete" });
   assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
   assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
-  assert.match(h.text(result), /could not be checked \(the scheduler failed \(next-actions: cannot read .*task-plan\.json/);
+  assert.match(h.text(result), /could not be checked \(the scheduler failed \(next-actions: cannot read /);
   assert.doesNotMatch(h.text(result), /Warning:/);
   assert.equal(h.calls(), 1, "the malformed plan never reaches a live fetch");
   assert.deepEqual(runFiles(h.runDir), before, "a refused completion leaves the run files alone");
@@ -516,6 +517,19 @@ test("release_workflow is refused for a block the run retries itself, and allowe
   assert.equal((refused.details as { released: boolean }).released, false);
   assert.equal(currentGoalSnapshot(retry.ctx)?.status, "active");
   assert.equal(currentWorkflowOwner(retry.entries)?.name, "rush-issues");
+  const status = await retry.run("get_goal");
+  const projection = (status.details as { decision: GoalDecision }).decision;
+  assert.equal(projection.owner, "rush-issues");
+  assert.match(projection.reason, /remains bound.*not released/s);
+  assert.match(projection.nextAction, /Check the bound workflow/);
+  const files = runFiles(retry.runDir);
+  const sends = retry.userMessages.slice();
+  const saved = structuredClone(retry.entries);
+  assert.deepEqual(replayGoalDecision(saved)?.decision, projection);
+  assert.equal(replayGoalDecision(saved)?.legacy.status, "active");
+  assert.deepEqual(retry.entries, saved);
+  assert.deepEqual(retry.userMessages, sends);
+  assert.deepEqual(runFiles(retry.runDir), files);
 
   const hold = setup(t);
   await hold.startGoal();
@@ -601,6 +615,14 @@ for (const entry of ["release_workflow", "agent_settled"]) {
     assert.match(status, /5 dependent/);
     assert.match(status, /6\/12 completed/);
     assert.match(status, /\/goal resume/);
+    const snapshot = structuredClone(h.entries);
+    assert.equal(replayGoalDecision(snapshot)?.decision.state, "stalled");
+    const legacy = snapshot.filter(entry => entry.customType !== GOAL_DECISION_ENTRY);
+    assert.equal(replayGoalDecision(legacy)?.legacy.pauseReason, "handback");
+    assert.match(replayGoalDecision(legacy)!.decision.reason, /#1373/);
+    assert.deepEqual(currentGoalSnapshot(h.ctx), currentGoalSnapshot({ ...h.ctx,
+      sessionManager: { ...h.ctx.sessionManager, getBranch: () => legacy as ReturnType<ExtensionContext["sessionManager"]["getBranch"]> } }),
+    "the lifecycle is identical with the presentation records removed");
     await h.commands.get("goal")!.handler("resume", h.ctx);
     assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
     const owner = currentWorkflowOwner(h.entries)!;

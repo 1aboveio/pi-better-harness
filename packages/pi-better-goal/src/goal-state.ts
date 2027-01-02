@@ -338,8 +338,12 @@ export function currentGoalSnapshot(ctx: ExtensionContext): GoalSnapshot | null 
 }
 
 export function currentContinuationState(ctx: ExtensionContext, goalId: string): ContinuationState | null {
+  return reconstructContinuationState(ctx.sessionManager.getBranch(), goalId);
+}
+
+export function reconstructContinuationState(entries: Iterable<SessionEntryLike>, goalId: string): ContinuationState | null {
   let state: ContinuationState | null = null;
-  for (const entry of ctx.sessionManager.getBranch() as Iterable<SessionEntryLike>) {
+  for (const entry of entries) {
     if (entry.type !== "custom" || entry.customType !== EXTENSION_NAME || !entry.data || typeof entry.data !== "object") {
       continue;
     }

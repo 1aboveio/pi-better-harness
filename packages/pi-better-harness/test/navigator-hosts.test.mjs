@@ -126,9 +126,10 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         on(key, fn) { bus.on(key, fn); return () => bus.off(key, fn); },
     };
     const messages = [];
+    let historyReads = 0;
     const theme = { fg: (_c, s) => s };
     const ctx = { cwd, mode: "tui", hasUI: true, isIdle: () => true, isProjectTrusted: () => false,
-        sessionManager: { getSessionId: () => sessionId, getBranch: () => entries,
+        sessionManager: { getSessionId: () => sessionId, getBranch: () => { historyReads++; return entries; },
             getEntry: id => entries.find(entry => entry.id === id), getLeafEntry: () => entries.at(-1),
             getLeafId: () => entries.at(-1).id, getSessionFile: () => undefined },
         ui: { theme, notify() {}, setStatus() {}, setWidget(key, value) { widgets.set(key, value); },
@@ -144,7 +145,9 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         await flush();
     }
     const activity = async () => (await tools.get("get_background_activity").execute("check", {}, undefined, undefined, ctx)).details;
-    const render = () => widgets.get("background-work-list")({ requestRender() {} }, theme).render(160).join("\n");
+    let panel;
+    const render = (width = 160) => (panel ??= widgets.get("background-work-list")({ requestRender() {} }, theme)).render(width).join("\n");
+    const decision = async () => (await tools.get("get_goal").execute("decision", {}, undefined, undefined, ctx)).details.decision;
     for (const install of [subagents, background, goal, todo]) install(pi);
     const connectConversation = await localConversation(t, cwd);
     registerLocalSessions(pi, cwd);
@@ -153,6 +156,9 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         finally { await stopDaemon?.(); }
     });
     await emit("session_start");
+    const startupDecision = await decision();
+    assert.ok(["stalled", "waiting"].includes(startupDecision.state));
+    assert.match(render(), new RegExp(`goal  ${startupDecision.state}`));
     const conversation = await connectConversation();
     const initialConversation = await conversation.receive("conversation");
     assert.equal(initialConversation.row.sessionId, sessionId);
@@ -205,7 +211,16 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     await flush();
     await waitForCount(2);
     const screen = render();
-    for (const label of [/todo.*0\/1 complete/, /goal  ● Active.*Ask me.*Pause/, /Worker/, /Build/]) assert.match(screen, label);
+    for (const label of [/todo.*0\/1 complete/, /goal  waiting.*Ask me.*Pause/, /Worker/, /Build/]) assert.match(screen, label);
+    const waiting = await decision();
+    assert.equal(waiting.state, "waiting");
+    for (const field of [waiting.reason, waiting.owner, waiting.nextAction]) assert.ok(screen.includes(field), field);
+    const schedulerOrDispatchEntries = entries.length;
+    const readsBeforeRedraw = historyReads;
+    for (let i = 0; i < 60; i++) assert.match(render(34), /Verify change/);
+    assert.equal(historyReads, readsBeforeRedraw, "redraw uses the prepared branch decision");
+    assert.equal(entries.length, schedulerOrDispatchEntries);
+    assert.equal(messages.length, before);
     const workerLine = () => render().split("\n").find(line => line.includes("Worker"));
     const assertWorkerModel = line => {
         assert.equal(line.match(/gpt-6\.2-sol/g)?.length, 1, line);

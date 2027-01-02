@@ -80,7 +80,7 @@ async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boo
   settings.refresh();
   return {
     entries, ctx, events, messages, emit, settings,
-    render: (): string[] => panel.render(80),
+    render: (width = 80): string[] => panel.render(width),
     startButton(label = "Start Goal") {
       const rows: string[] = panel.render(80);
       const y = rows.findIndex(row => row.includes(label));
@@ -246,7 +246,7 @@ test("Start Goal adopts only an unfinished Todo and keeps its progress", async t
   assert.deepEqual((await h.getTodo()).plan, before.plan);
   assert.equal(h.messages.length, 1);
   const frame = h.render().join("\n");
-  assert.match(frame, /goal  ● Active.*Ask me.*Pause/);
+  assert.match(frame, /goal  running.*Ask me.*Pause/);
   assert.match(frame, /todo  1\/2 complete/);
   assert.doesNotMatch(frame, /\[Start Goal\]/);
 });
@@ -279,11 +279,41 @@ test("the Goal bar restores a review stop and clears it on resume", async t => {
   paused.reviewSummary = "Review stopped on #1373 · 5 dependent tasks blocked";
   h.entries.push({ type: "custom", customType: EXTENSION_NAME, data: goalSetEntry(paused, "runtime") });
   await h.emit("session_tree");
-  assert.match(h.render().join("\n"), /Paused.*Resume[\s\S]*#1373.*5 dependent tasks/);
+  assert.match(h.render().join("\n"), /stalled.*Resume[\s\S]*#1373.*5 dependent tasks/);
   h.setIdle(true);
   await h.command("resume");
-  assert.match(h.render().join("\n"), /Active/);
+  assert.match(h.render().join("\n"), /goal  running/);
   assert.doesNotMatch(h.render().join("\n"), /#1373/);
+});
+
+test("a narrow Goal panel retains a blocked task and reload keeps the same decision", async t => {
+  const h = await fixture(t, { tui: true, autoStart: false });
+  const notices: string[] = [];
+  h.ctx.ui.notify = (text: string) => notices.push(text);
+  await h.update({ goal: accepted, todo: [
+    { id: "built", step: "Build release", status: "completed" },
+    { id: "ship", step: "Publish release", status: "blocked" },
+  ] });
+  assert.equal((await h.getGoal()).executionStatus, "saved");
+  assert.equal(h.messages.length, 0);
+  await h.command("resume");
+  const sends = h.messages.length;
+  h.setIdle(true);
+  await h.emit("agent_settled");
+  await h.command("pause");
+  const { decision } = await h.getGoal();
+  assert.equal(decision.state, "paused");
+  assert.deepEqual(decision.actions.map((item: { task: string }) => item.task), ["ship Publish release"]);
+  const panel = h.render(32).join("\n");
+  assert.match(panel, /ship Publish release/);
+  assert.match(panel, /Check\s+what\s+blocks this Todo step/);
+  assert.match(notices.at(-1)!, /Status: paused\nReason: Goal paused\.\nOwner: You\nNext: Use \/goal resume/);
+  const decisionNotices = () => notices.filter(text => text.startsWith("Status: paused"));
+  await h.emit("session_tree");
+  assert.deepEqual((await h.getGoal()).decision, decision);
+  await h.emit("agent_settled");
+  assert.equal(decisionNotices().length, 1);
+  assert.equal(h.messages.length, sends);
 });
 
 test("the Goal bar keeps decisions with the selected task through start, pause, reload and completion", async t => {
@@ -304,7 +334,7 @@ test("the Goal bar keeps decisions with the selected task through start, pause, 
   await choose("Start Goal", "");
   const goalId = h.goal()?.goalId;
   assert.ok(goalId);
-  assert.match(h.render().join("\n"), /Active.*Autopilot/);
+  assert.match(h.render().join("\n"), /running.*Autopilot/);
   h.entries.push({ type: "custom", customType: "harness-user-proxy", data: {
     goalId, requestId: "sort", receipt: "delivered", mode: "auto", source: "User Proxy",
     questions: [{ question: "Sort order?", options: [{ label: "Newest first" }] }],
@@ -329,13 +359,13 @@ test("the Goal bar keeps decisions with the selected task through start, pause, 
   await choose("···", "Set token budget");
   assert.equal(h.goal()?.tokenBudget, 3000);
   await choose("Resume", "");
-  assert.match(h.render().join("\n"), /Active.*Ask me.*1 decision/);
+  assert.match(h.render().join("\n"), /running.*Ask me.*1 decision/);
   h.ctx.ui.confirm = async () => false;
   await choose("···", "Mark as complete");
   assert.equal(h.goal()?.status, "active");
   h.ctx.ui.confirm = async () => true;
   await choose("···", "Mark as complete");
-  assert.match(h.render().join("\n"), /Complete.*1 decision/);
+  assert.match(h.render().join("\n"), /complete.*1 decision/);
   assert.doesNotMatch(h.render().join("\n"), /Pause|Resume|Ask me/);
   await h.update({ newTask: true, goal: { objective: "Another task" } });
   assert.match(h.render().join("\n"), /Ready.*Ask me/);

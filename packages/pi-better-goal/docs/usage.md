@@ -31,6 +31,21 @@ saved Goal with acceptance criteria, explicitly reopened work, or an issue workf
 invoked with `/skill:rush-issues` or `/skill:resolve-issues`. Saving a checklist, opening a session and changing a setting do not
 start execution. A workflow-owned Goal keeps its coordinator and completion gates.
 
+The panel, `/goal`, `get_goal`, Goal decision notices and Recap use Goal's
+execution decision. It reports the state, reason, owner and next action from
+recorded evidence. A refused workflow handoff keeps the coordinator bound and
+shows what to check before trying again. Recap retains the decision that applied
+when that transcript entry was created.
+
+`replayGoalDecision` in `src/decision.ts` accepts one saved branch and returns its
+decision alongside the legacy lifecycle and continuation record. The workflow
+gate tests replay saved examples without attaching a session or invoking the
+scheduler. Dispatch still uses the original gates. When rolling back the
+presentation, keep the session and run records, including continuation causes,
+pauses, and delivery receipts. Older versions ignore the separate decision
+entries. Review the saved branch and in-flight receipts before changing any
+dispatch behavior.
+
 ## Commands And Tools
 
 ```text

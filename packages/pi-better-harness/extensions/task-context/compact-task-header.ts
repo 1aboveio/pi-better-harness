@@ -1,4 +1,5 @@
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { renderGoalDecision, type GoalDecision } from "pi-better-goal/src/decision.ts";
 import type { PlanRenderTheme } from "./plan-presentation.js";
 import { renderGoalBar, type GoalBar } from "./goal-bar.js";
 
@@ -10,6 +11,7 @@ export interface CompactTaskHeader {
   runtime?: { status: string; clock?: string; subject?: "workflow" };
   /** Preformatted high-level ledger counts shown in the existing Todo surface. */
   ledger?: string;
+  decision?: GoalDecision;
 }
 
 function runtimeLabel(runtime: NonNullable<CompactTaskHeader["runtime"]>): string {
@@ -26,8 +28,10 @@ export function renderCompactTaskHeader(summary: string | undefined, width: numb
   let left = theme.fg("warning", "todo") + (header.disclosure ? theme.fg("accent", ` ${header.disclosure}`) : "") +
     (summary ? theme.fg("dim", `  ${summary}`) : "");
   const runtime = header.runtime;
+  const decisionLines = header.decision ? renderGoalDecision(header.decision, size, wrapTextWithAnsi).map(text => theme.fg("muted", text)) : [];
   if (header.goalBar) {
-    const lines = renderGoalBar(header.goalBar, size, theme);
+    const lines = renderGoalBar(header.goalBar, size, theme, header.decision?.state);
+    lines.push(...decisionLines.slice(1));
     for (const detail of [header.subtitle, header.ledger]) {
       if (detail) lines.push(" ".repeat(Math.min(2, size)) + theme.fg("muted", truncateToWidth(detail.replace(/\s+/g, " ").trim(), Math.max(0, size - 2))));
     }
@@ -53,6 +57,7 @@ export function renderCompactTaskHeader(summary: string | undefined, width: numb
     : title;
   const lines = [truncateToWidth(heading, size)];
   if (inline) header.onStartButton?.(0, size - rightWidth, size);
+  lines.push(...decisionLines);
   const details: string[] = [];
   if (header.subtitle) {
     const text = header.subtitle.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
