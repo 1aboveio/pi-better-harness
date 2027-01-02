@@ -228,6 +228,97 @@ test("trusted project extension inventory uses tracked files and checks direct w
   assert.throws(() => discoverRuntimeEntries(root), /inside the checkout: \.\.\/\.\.\/external\.ts/);
 });
 
+test("trusted project links retain Pi entry names and require tracked workers", { skip: process.platform === "win32" }, async t => {
+  const root = realpathSync(fixture(t));
+  const git = (...args) => execFileSync("git", args, { cwd: root });
+  mkdirSync(join(root, ".pi", "extensions"), { recursive: true });
+  mkdirSync(join(root, "actual"));
+  writeFileSync(join(root, "package.json"), '{"workspaces":[]}');
+  writeFileSync(join(root, ".pi", "settings.json"), '{"extensions":["./alias"]}');
+  writeFileSync(join(root, "actual", "index.ts"), 'new Worker(new URL("./job.mjs", import.meta.url));');
+  writeFileSync(join(root, "actual", "job.mjs"), "export {};");
+  writeFileSync(join(root, "actual", "file.ts"), "export {};");
+  symlinkSync("../second", join(root, ".pi", "extensions", "sub"));
+  symlinkSync("../actual", join(root, ".pi", "second"));
+  symlinkSync("../actual", join(root, ".pi", "alias"));
+  symlinkSync("../../actual/file.ts", join(root, ".pi", "extensions", "file.ts"));
+  symlinkSync("../irrelevant", join(root, "unrelated"));
+  git("init", "-q", "--template=");
+  git("add", "-f", "--", ".pi", "actual", "package.json", "unrelated");
+  const entries = ["extension:.pi/alias/index.ts", "extension:.pi/extensions/file.ts", "extension:.pi/extensions/sub/index.ts", "worker:actual/job.mjs"];
+  const agentDir = join(root, "private-agent");
+  const settingsManager = SettingsManager.create(root, agentDir, { projectTrusted: true });
+  const pi = await new DefaultPackageManager({ cwd: root, agentDir, settingsManager }).resolve();
+  // Pi deduplicates aliases to the same loaded module. Inventory keeps each declaration.
+  assert.deepEqual(pi.extensions.filter(item => item.enabled && item.metadata.scope === "project")
+    .map(item => item.path.slice(root.length + 1)).sort(), [".pi/alias/index.ts", ".pi/extensions/file.ts"]);
+  const manifest = { cases: [{ id: "project" }], coveredEntries: {}, exemptions: [] };
+  assert.throws(() => checkRuntimeInventory(root, manifest), { message: entries.map(entry => `Uncovered runtime entry: ${entry}`).join("\n") });
+  assert.deepEqual(checkRuntimeInventory(root, { ...manifest, coveredEntries: { project: entries } }), { discovered: 4, covered: 4 });
+  git("rm", "--cached", "--", "actual/job.mjs");
+  assert.throws(() => discoverRuntimeEntries(root), /Worker entry is missing or not a file inside the checkout: \.\/job\.mjs/);
+});
+
+test("project inventory rejects unsafe tracked links on discovery paths", { skip: process.platform === "win32" }, t => {
+  const parent = realpathSync(fixture(t));
+  const root = join(parent, "repo");
+  mkdirSync(join(root, ".pi", "extensions"), { recursive: true });
+  mkdirSync(join(parent, "outside"));
+  writeFileSync(join(parent, "outside", "index.ts"), "export {};");
+  mkdirSync(join(root, "untracked"));
+  writeFileSync(join(root, "untracked", "index.ts"), "export {};");
+  writeFileSync(join(root, "package.json"), '{"workspaces":[]}');
+  execFileSync("git", ["init", "-q", "--template="], { cwd: root });
+  for (const target of ["../../../outside", "../../untracked", "./alias", "../../missing"]) {
+    const alias = join(root, ".pi", "extensions", "alias");
+    symlinkSync(target, alias);
+    execFileSync("git", ["add", "-f", "--", ".pi", "package.json"], { cwd: root });
+    assert.throws(() => discoverRuntimeEntries(root), /inside the checkout: \.pi\/extensions\/alias/, target);
+    rmSync(alias);
+  }
+});
+
+test("project inventory uses Git link modes even when the checkout stores link text", t => {
+  const root = realpathSync(fixture(t));
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  mkdirSync(join(root, ".pi", "extensions"), { recursive: true });
+  mkdirSync(join(root, "actual"));
+  writeFileSync(join(root, "package.json"), '{"workspaces":[]}');
+  writeFileSync(join(root, "actual", "index.ts"), "export {};");
+  git("init", "-q", "--template=");
+  git("config", "core.symlinks", "false");
+  git("add", "-f", "--", "actual", "package.json");
+  for (const [path, target] of [[".pi/extensions/sub", "../../actual"], [".pi/extensions/alias.ts", "../../actual/index.ts"]]) {
+    writeFileSync(join(root, path), target);
+    const object = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: root, input: target, encoding: "utf8" }).trim();
+    git("update-index", "--add", "--cacheinfo", `120000,${object},${path}`);
+  }
+  assert.deepEqual(discoverRuntimeEntries(root), ["extension:.pi/extensions/alias.ts", "extension:.pi/extensions/sub/index.ts"]);
+});
+
+for (const atProjectRoot of [true, false]) test(`tracked ${atProjectRoot ? "project root" : "convention directory"} link keeps its logical paths`,
+  { skip: process.platform === "win32" }, async t => {
+    const root = realpathSync(fixture(t));
+    const git = (...args) => execFileSync("git", args, { cwd: root });
+    const config = join(root, atProjectRoot ? "config" : ".pi");
+    const directory = atProjectRoot ? join(config, "extensions") : join(root, "actual");
+    mkdirSync(config);
+    mkdirSync(directory);
+    writeFileSync(join(root, "package.json"), '{"workspaces":[]}');
+    writeFileSync(join(config, "settings.json"), '{"extensions":["-extensions/demo.ts"]}');
+    writeFileSync(join(directory, "demo.ts"), "export {};");
+    writeFileSync(join(directory, "selected.ts"), "export {};");
+    symlinkSync(atProjectRoot ? "config" : "../actual", atProjectRoot ? join(root, ".pi") : join(config, "extensions"));
+    git("init", "-q", "--template=");
+    git("add", "-f", "--", ".");
+    const agentDir = join(root, "private-agent");
+    const settingsManager = SettingsManager.create(root, agentDir, { projectTrusted: true });
+    const pi = await new DefaultPackageManager({ cwd: root, agentDir, settingsManager }).resolve();
+    const enabled = pi.extensions.filter(entry => entry.enabled && entry.metadata.scope === "project");
+    assert.deepEqual(enabled.map(entry => entry.path), [join(root, ".pi", "extensions", "selected.ts")]);
+    assert.deepEqual(discoverRuntimeEntries(root), ["extension:.pi/extensions/selected.ts"]);
+  });
+
 test("Pi extension inventory rejects paths and symlinks outside the checkout", { skip: process.platform === "win32" }, t => {
   const parent = fixture(t);
   const root = join(parent, "repo");

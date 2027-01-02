@@ -128,8 +128,10 @@ no `pi` manifest. An explicit manifest that omits extensions or sets an empty
 list disables that convention. Coverage is also required for trusted project
 extensions selected from `.pi/extensions/`
 or explicitly enabled through project settings, including local packages. Git
-checkouts use the index's file list so personal settings, ignore files and
-extensions cannot replace or hide tracked entries. Exported source trees use
+checkouts use the index's file list and link targets so personal settings,
+ignore files and extensions cannot replace or hide tracked entries. Tracked
+project aliases retain their logical names and must resolve within the tracked
+tree. Exported source trees use
 the files in the snapshot. The resolver reads only local inventory metadata and
 never installs or imports extensions. Coverage is
 registered against each selected file. The inventory rejects source paths and

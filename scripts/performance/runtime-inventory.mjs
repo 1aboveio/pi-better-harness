@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, globSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -25,7 +25,17 @@ function declaredPathError(path) {
 function checkedPath(root, path, label, { directory = false, optional = false } = {}) {
   if (outsideCheckout(relative(root, path))) throw declaredPathError(label);
   const stat = statSync(path, { throwIfNoEntry: false });
-  if (!stat && optional) return;
+  if (!stat && optional) {
+    // A missing ordinary path can be optional. A dangling link on the way to
+    // it cannot silently remove a declared or convention-discovered entry.
+    for (let part = path; part !== root; part = dirname(part)) {
+      if (lstatSync(part, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        const target = statSync(part, { throwIfNoEntry: false });
+        if (!target || outsideCheckout(relative(root, realpathSync(part)))) throw declaredPathError(label);
+      }
+    }
+    return;
+  }
   const canonical = stat?.isFile() || (directory && stat?.isDirectory()) ? realpathSync(path) : undefined;
   if (!canonical || outsideCheckout(relative(root, canonical))) throw declaredPathError(label);
   return canonical;
@@ -36,19 +46,32 @@ function checkExtensionSource(root, target, label, optional) {
   if (!canonical || !statSync(canonical).isDirectory()) return canonical;
   // Pi reads manifest and ignore files while discovering directory entries.
   // Check those inputs and the subdirectories Pi may enter before discovery.
-  for (const name of ["package.json", ".gitignore", ".ignore", ".fdignore"]) {
+  if (checkDirectoryExtensionEntries(root, target)) return canonical;
+  for (const name of [".gitignore", ".ignore", ".fdignore"]) {
     checkedPath(root, join(target, name), relative(root, join(target, name)), { optional: true });
   }
   for (const entry of readdirSync(target, { withFileTypes: true })) {
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
     const child = join(target, entry.name);
-    if (entry.isDirectory() || (entry.isSymbolicLink() && statSync(child, { throwIfNoEntry: false })?.isDirectory())) {
-      checkedPath(root, child, relative(root, child), { directory: true });
-      const manifest = join(child, "package.json");
-      checkedPath(root, manifest, relative(root, manifest), { optional: true });
-    }
+    if (entry.isSymbolicLink()) checkedPath(root, child, relative(root, child), { directory: true });
+    if (entry.isDirectory() || (entry.isSymbolicLink() && statSync(child).isDirectory())) checkDirectoryExtensionEntries(root, child);
   }
   return canonical;
+}
+
+function checkDirectoryExtensionEntries(root, dir) {
+  const check = path => checkedPath(root, path, relative(root, path), { optional: true, directory: true });
+  const manifest = check(join(dir, "package.json"));
+  if (manifest && statSync(manifest).isFile()) {
+    let entries;
+    try { entries = JSON.parse(readFileSync(manifest, "utf8").replace(/^\uFEFF/, ""))?.pi?.extensions; }
+    catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+    if (Array.isArray(entries) && entries.every(entry => typeof entry === "string")) {
+      // Check every manifest entry before reporting whether it supplies an entry.
+      if (entries.map(entry => check(resolve(dir, entry))).some(Boolean)) return true;
+    }
+  }
+  return Boolean(check(join(dir, "index.ts")) || check(join(dir, "index.js")));
 }
 
 function collectProjectExtensions(root) {
@@ -110,38 +133,98 @@ function collectProjectExtensions(root) {
   return [...entries].filter(([, resource]) => resource.enabled).map(([path]) => relative(root, path).split(sep).join("/"));
 }
 
-function discoverProjectExtensions(root, declaredSources) {
-  const tracked = existsSync(join(root, ".git")) ? new Set(execFileSync("git", ["ls-files", "--cached", "-z"], {
-    cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-  }).split("\0").filter(Boolean)) : undefined;
-  if (tracked && ![...tracked].some(path => path === ".pi" || path === ".pi/settings.json" ||
-      path === ".pi/extensions" || path.startsWith(".pi/extensions/"))) return;
-  let view = root;
+function trackedProjectView(root, staging, tracked) {
+  const view = join(staging, "checkout");
+  const directories = new Set([""]);
+  const links = new Map();
+  for (const [path, { mode, object }] of tracked) {
+    if (process.platform === "win32" && /[\\:]/.test(path)) throw declaredPathError(path);
+    for (let dir = posix.dirname(path); dir !== "." && !directories.has(dir); dir = posix.dirname(dir)) directories.add(dir);
+    if (mode === "120000") links.set(path, execFileSync("git", ["cat-file", "blob", object], { cwd: root, encoding: "utf8" }));
+  }
+  // Resolve only through indexed files and directories. In particular, a link
+  // cannot reach an untracked intermediate path or escape by following '..'.
+  const resolveTracked = path => {
+    let current = "", hops = 0;
+    const remaining = path.split("/");
+    while (remaining.length) {
+      const part = remaining.shift();
+      if (part === "." || !part) continue;
+      if (part === "..") {
+        if (!current) return;
+        current = posix.dirname(current);
+        if (current === ".") current = "";
+        continue;
+      }
+      const next = current ? `${current}/${part}` : part;
+      if (links.has(next)) {
+        const target = links.get(next);
+        if (++hops > 40 || !target || /[\\\0]|^(?:\/|[a-z]:)/i.test(target)) return;
+        remaining.unshift(...target.split("/"));
+      } else {
+        if (!directories.has(next) && (remaining.length || !/^100/.test(tracked.get(next)?.mode ?? ""))) return;
+        current = next;
+      }
+    }
+    return current;
+  };
   const ownedFile = path => {
-    const canonical = checkedPath(root, join(root, path), path);
-    if (tracked && !tracked.has(relative(root, canonical).split(sep).join("/"))) throw declaredPathError(path);
+    const entry = resolveTracked(path);
+    if (!entry || directories.has(entry)) throw declaredPathError(path);
+    const file = join(root, entry);
+    const canonical = checkedPath(root, file, path);
+    if (canonical !== file) throw declaredPathError(path);
     return canonical;
   };
-  try {
-    if (tracked) {
-      // Project conventions can be shadowed by an untracked index or ignore
-      // file. Give Pi the tracked names and only the metadata its resolver reads.
-      view = realpathSync(mkdtempSync(join(tmpdir(), "pi-project-inventory-")));
-      for (const path of [".pi", ".pi/extensions"]) {
-        if (tracked.has(path)) throw declaredPathError(path);
-      }
-      for (const path of tracked) {
-        const target = join(view, path);
-        mkdirSync(dirname(target), { recursive: true });
-        const metadata = path === ".pi/settings.json" || /(?:^|\/)(?:package\.json|\.gitignore|\.ignore|\.fdignore)$/.test(path);
-        writeFileSync(target, metadata ? readFileSync(ownedFile(path)) : "");
-      }
+  const metadata = new Set();
+  for (const path of [".pi/settings.json", ...tracked.keys()]) {
+    if (path === ".pi/settings.json" || /(?:^|\/)(?:package\.json|\.gitignore|\.ignore|\.fdignore)$/.test(path)) {
+      const entry = resolveTracked(path);
+      if (entry) metadata.add(entry);
     }
+  }
+  for (const dir of directories) mkdirSync(join(view, dir), { recursive: true });
+  for (const [path, { mode }] of tracked) {
+    if (/^100/.test(mode)) writeFileSync(join(view, path), metadata.has(path) ? readFileSync(ownedFile(path)) : "", { flag: "wx" });
+  }
+  // Stage aliases only after all writes. Invalid links point at a nonexistent
+  // private location and fail when discovery reaches them, not elsewhere.
+  for (const path of links.keys()) {
+    const entry = resolveTracked(path);
+    const target = entry === undefined ? join(staging, "invalid-link") : join(view, entry);
+    const alias = join(view, path);
+    if (process.platform === "win32" && entry !== undefined && !directories.has(entry)) linkSync(target, alias);
+    else symlinkSync(target, alias, process.platform === "win32" ? "junction" : undefined);
+  }
+  return { view, ownedFile };
+}
+
+function discoverProjectExtensions(root, declaredSources) {
+  if (!existsSync(join(root, ".git"))) {
+    for (const entry of collectProjectExtensions(root)) {
+      declaredSources.set(entry, { kind: "extension", canonical: checkedPath(root, join(root, entry), entry) });
+    }
+    return;
+  }
+  const tracked = new Map();
+  for (const row of execFileSync("git", ["ls-files", "--stage", "-z"], {
+    cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  }).split("\0").filter(Boolean)) {
+    const tab = row.indexOf("\t");
+    const [mode, object, stage] = row.slice(0, tab).split(" ");
+    if (stage !== "0") throw new Error(`Unmerged runtime inventory input: ${row.slice(tab + 1)}`);
+    tracked.set(row.slice(tab + 1), { mode, object });
+  }
+  if (![...tracked.keys()].some(path => path === ".pi" || path === ".pi/settings.json" ||
+      path === ".pi/extensions" || path.startsWith(".pi/extensions/"))) return;
+  const staging = realpathSync(mkdtempSync(join(tmpdir(), "pi-project-inventory-")));
+  try {
+    const { view, ownedFile } = trackedProjectView(root, staging, tracked);
     for (const entry of collectProjectExtensions(view)) {
-      declaredSources.set(entry, { kind: "extension", canonical: ownedFile(entry), tracked });
+      declaredSources.set(entry, { kind: "extension", canonical: ownedFile(entry), ownedFile });
     }
   } finally {
-    if (view !== root) rmSync(view, { recursive: true, force: true });
+    rmSync(staging, { recursive: true, force: true });
   }
 }
 
@@ -276,9 +359,13 @@ function discoverLaunchTargets(root, sources, entries, projectSources) {
         const [generated, source] = generatedWorkerSources.get(path) ?? [];
         // A present target must itself be a file within the checkout, even for build outputs.
         const checkedFile = entry === generated && !statSync(target, { throwIfNoEntry: false }) ? join(root, source) : target;
-        const tracked = projectSources.get(file.fileName);
-        if (url.search || url.hash || outsideCheckout(targetRelative) || !inTreeFile(checkedFile) ||
-            (tracked && !tracked.has(relative(root, realpathSync(checkedFile)).split(sep).join("/")))) {
+        const ownedFile = projectSources.get(file.fileName);
+        let valid = false;
+        if (!url.search && !url.hash && !outsideCheckout(targetRelative)) {
+          try { valid = ownedFile ? Boolean(ownedFile(entry)) : inTreeFile(checkedFile); }
+          catch (error) { if (!ownedFile) throw error; }
+        }
+        if (!valid) {
           throw new Error(`${label} entry is missing or not a file inside the checkout: ${value}`);
         }
         entries.add(`worker:${entry}`);
@@ -321,9 +408,9 @@ export function discoverRuntimeEntries(root) {
   const projectSources = new Map();
   const sourceGlobs = ["packages", ...workspace.workspaces.filter(path => !path.startsWith("packages/"))]
     .map(path => `${path}/**/*.{ts,js,mjs,cts,cjs,mts}`);
-  for (const [path, { kind, canonical, tracked }] of declaredSources) {
+  for (const [path, { kind, canonical, ownedFile }] of declaredSources) {
     if (kind === "extension") entries.add(`extension:${path}`);
-    if (tracked) projectSources.set(canonical, tracked);
+    if (ownedFile) projectSources.set(canonical, ownedFile);
     if (path === bundledOllama || sources.has(canonical)) continue;
     const source = readFileSync(canonical, "utf8");
     if (kind === "bin" && shellShebang.test(source)) continue;
