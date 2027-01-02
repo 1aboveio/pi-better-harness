@@ -301,64 +301,94 @@ const memberName = node => ts.isPropertyAccessExpression(node) ? node.name.text 
   ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
 
 function makeLauncherResolver(checker, builtins) {
-  function fromSymbol(symbol, seen) {
-    if (!symbol || seen.has(symbol)) return;
-    seen.add(symbol);
-    if (symbol.flags & ts.SymbolFlags.Alias) return fromSymbol(checker.getAliasedSymbol(symbol), seen);
+  const absent = Symbol("absent property");
+  const requireNamespaces = new Map([...launcherModules].map(([module, binding]) => [module, new Map([[binding, binding]])]));
+  const staticName = name => {
+    if (ts.isComputedPropertyName(name)) name = ts.skipOuterExpressions(name.expression);
+    else if (ts.isIdentifier(name)) return name.text;
+    if (ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text;
+  };
+  function fromSymbol(symbol, active) {
+    if (!symbol || active.has(symbol)) return;
+    active.add(symbol);
+    try {
+      if (symbol.flags & ts.SymbolFlags.Alias) return fromSymbol(checker.getAliasedSymbol(symbol), active);
+      return fromDeclaration(symbol, active);
+    } finally { active.delete(symbol); }
+  }
+  function fromDeclaration(symbol, active) {
     const declaration = symbol.valueDeclaration ?? symbol.declarations?.[0];
     if (!declaration) return;
+    if (ts.isSourceFile(declaration)) return declaration;
     const builtin = builtins.get(declaration.getSourceFile().fileName);
     if (builtin && symbol.name === builtin) return builtin;
-    if (ts.isExportAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)) {
-      return ts.isExportAssignment(declaration) ? fromNode(declaration.expression, seen) :
-        fromSymbol(checker.getShorthandAssignmentValueSymbol(declaration), seen);
-    }
+    if (ts.isExportAssignment(declaration)) return fromNode(declaration.expression, active);
     if (ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer) {
-      return fromNode(declaration.initializer, seen);
+      return fromNode(declaration.initializer, active);
     }
-    if (ts.isBindingElement(declaration) && ts.isObjectBindingPattern(declaration.parent) &&
-        ts.isVariableDeclaration(declaration.parent.parent) && declaration.parent.parent.parent.flags & ts.NodeFlags.Const) {
-      const key = declaration.propertyName ?? declaration.name;
-      const source = declaration.parent.parent.initializer;
-      if (source && (ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return fromMember(source, key.text, seen);
-    }
+    if (ts.isBindingElement(declaration)) return fromBinding(declaration, active);
   }
-  function namespaceMember(receiver, name, seen) {
-    receiver = ts.skipOuterExpressions(receiver);
-    const member = memberName(receiver);
-    if (member) return symbolMember(namespaceMember(receiver.expression, member, seen), name, seen);
-    if (ts.isIdentifier(receiver)) return symbolMember(checker.getSymbolAtLocation(receiver), name, seen);
-  }
-  function symbolMember(symbol, name, seen) {
-    if (!symbol || seen.has(symbol)) return;
-    seen.add(symbol);
-    if (symbol.flags & ts.SymbolFlags.Alias) return symbolMember(checker.getAliasedSymbol(symbol), name, seen);
-    const declaration = symbol.valueDeclaration ?? symbol.declarations?.[0];
-    if (!declaration) return;
-    if (ts.isSourceFile(declaration) || builtins.has(declaration.getSourceFile().fileName)) {
-      const module = checker.getSymbolAtLocation(declaration.getSourceFile());
-      return module && checker.getExportsOfModule(module).find(entry => entry.name === name);
+  function fromBinding(binding, active) {
+    if (binding.dotDotDotToken || !ts.isObjectBindingPattern(binding.parent)) return;
+    const name = staticName(binding.propertyName ?? binding.name);
+    if (name === undefined) return;
+    const parent = binding.parent.parent;
+    let receiver;
+    if (ts.isBindingElement(parent)) receiver = fromBinding(parent, active);
+    else if (ts.isVariableDeclaration(parent) && parent.parent.flags & ts.NodeFlags.Const && parent.initializer) {
+      receiver = fromNode(parent.initializer, active);
     }
-    if (ts.isExportAssignment(declaration) ||
-        ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer) {
-      return namespaceMember(ts.isExportAssignment(declaration) ? declaration.expression : declaration.initializer, name, seen);
-    }
+    const value = property(receiver, name, active);
+    return value === absent && binding.initializer ? fromNode(binding.initializer, active) : value;
   }
-  function fromMember(receiver, name, seen) {
-    receiver = ts.skipOuterExpressions(receiver);
-    if (ts.isCallExpression(receiver) && ts.isIdentifier(receiver.expression) && receiver.expression.text === "require" &&
-        !checker.getSymbolAtLocation(receiver.expression) && ts.isStringLiteralLike(receiver.arguments[0] ?? receiver)) {
-      return launcherModules.get(receiver.arguments[0].text.replace(/^node:/, "")) === name ? name : undefined;
+  function property(receiver, name, active) {
+    if (receiver instanceof Map) return receiver.get(name) ?? absent;
+    if (!receiver || typeof receiver !== "object") return;
+    if (ts.isSourceFile(receiver)) {
+      const module = checker.getSymbolAtLocation(receiver);
+      if (!module) return;
+      const entry = checker.getExportsOfModule(module).find(symbol => symbol.name === name);
+      return entry ? fromSymbol(entry, active) : absent;
     }
-    return fromSymbol(namespaceMember(receiver, name, seen), seen);
+    if (!ts.isObjectLiteralExpression(receiver) || active.has(receiver)) return;
+    active.add(receiver);
+    try {
+      // Later own properties win. An unknown spread or computed key may
+      // replace the requested property, so only continue past proven absence.
+      for (let index = receiver.properties.length - 1; index >= 0; index--) {
+        const field = receiver.properties[index];
+        if (ts.isSpreadAssignment(field)) {
+          const spread = property(fromNode(field.expression, active), name, active);
+          if (spread !== absent) return spread;
+          continue;
+        }
+        const key = staticName(field.name);
+        if (key === undefined) return;
+        if (key !== name) continue;
+        if (ts.isPropertyAssignment(field)) return fromNode(field.initializer, active);
+        if (ts.isShorthandPropertyAssignment(field)) return fromSymbol(checker.getShorthandAssignmentValueSymbol(field), active);
+        return;
+      }
+      return absent;
+    } finally { active.delete(receiver); }
   }
-  function fromNode(node, seen) {
+  function fromNode(node, active) {
     node = ts.skipOuterExpressions(node);
-    const member = memberName(node);
-    if (member) return fromMember(node.expression, member, seen);
-    if (!ts.isIdentifier(node)) return;
-    const symbol = checker.getSymbolAtLocation(node);
-    return symbol ? fromSymbol(symbol, seen) : node.text;
+    if (active.has(node)) return;
+    if (ts.isObjectLiteralExpression(node)) return node;
+    active.add(node);
+    try {
+      const member = memberName(node);
+      if (member !== undefined) return property(fromNode(node.expression, active), member, active);
+      if (ts.isIdentifier(node)) {
+        const symbol = checker.getSymbolAtLocation(node);
+        return symbol ? fromSymbol(symbol, active) : node.text;
+      }
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "require" &&
+          !checker.getSymbolAtLocation(node.expression) && ts.isStringLiteralLike(node.arguments[0] ?? node)) {
+        return requireNamespaces.get(node.arguments[0].text.replace(/^node:/, ""));
+      }
+    } finally { active.delete(node); }
   }
   return node => fromNode(node, new Set());
 }
@@ -451,7 +481,7 @@ function discoverLaunchTargets(root, sources, entries, projectSources, declared)
   });
   host.readFile = path => {
     const builtin = builtinSources.get(path);
-    if (builtin) return `export const ${builtin}: unknown; declare const api: { ${builtin}: typeof ${builtin} }; export default api;`;
+    if (builtin) return `export const ${builtin}: unknown; export default { ${builtin} };`;
     // The generated domain puts its provenance comment before the copied shebang.
     return sources.get(resolve(path))?.replace(/^(\/\/ Generated fixed launch domain [^\r\n]+\r?\n)#!/, "$1//");
   };

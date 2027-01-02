@@ -120,8 +120,8 @@ failure.
 
 The inventory reads workspace manifests and discovers worker entry files and
 direct `Worker` and `fork` registrations. It uses the installed TypeScript
-parser to read calls across lines and follow static local imports and
-re-exports of the Node launch primitives. It inspects declared first-party binaries
+parser to read calls across lines and follow static local bindings of the Node
+launch primitives through imports, re-exports, and object literals. It inspects declared first-party binaries
 and extensions regardless of filename suffix or general source scan exclusions.
 The pinned Pi package manager resolves declared files, directories, globs and
 overrides, and discovers conventional `extensions/` entries when a package has

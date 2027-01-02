@@ -529,6 +529,47 @@ test("local launch bindings reach real Worker and fork targets across module rel
   assert.throws(() => discoverRuntimeEntries(root), /scripts\/main\.mjs:1: Worker entry must be a static relative URL/);
 });
 
+test("declared CLI resolves launch primitives through static object properties", t => {
+  const root = realpathSync(fixture(t));
+  const workspace = join(root, "packages", "fixture");
+  mkdirSync(workspace, { recursive: true });
+  const put = (path, source) => writeFileSync(join(workspace, path), source);
+  writeFileSync(join(root, "package.json"), '{"workspaces":["packages/*"]}');
+  put("package.json", '{"name":"fixture","bin":"cli.mjs"}');
+  put("job.mjs", 'console.log("job ran");');
+  put("child.mjs", 'console.log("child ran");');
+  const imports = 'import { Worker } from "node:worker_threads"; import { fork } from "node:child_process";';
+  const named = 'import { launch } from "./launch.mjs";';
+  const fake = '{Worker: class {}, fork() {}}';
+  const bin = "bin:fixture:fixture:packages/fixture/cli.mjs";
+  const children = ["worker:packages/fixture/child.mjs", "worker:packages/fixture/job.mjs"];
+  const check = entries => checkRuntimeInventory(root, { cases: [{ id: "cli" }], coveredEntries: { cli: [bin, ...entries] }, exemptions: [] });
+  for (const [label, source, prelude, worker, fork, live = true] of [
+    ["shorthand", 'export const launch = { Worker, fork };', named, "launch.Worker", "launch.fork"],
+    ["renamed", 'export const launch = { Thread: Worker, start: fork };', named, "launch.Thread", "launch.start"],
+    ["default and bracket", 'export default { ["Worker"]: Worker, ["fork"]: fork };',
+      'import api from "./launch.mjs";', 'api["Worker"]', 'api["fork"]'],
+    ["nested and destructured", 'export const launch = { api: { Worker, fork } };',
+      `${named} const { api: { Worker: Thread, fork: start } } = launch;`, "Thread", "start"],
+    ["namespace, re-export and spread", `const primitives = { Worker, fork }; export const launch = { ...${fake}, ...primitives };`,
+      'import * as relay from "./relay.mjs"; const api = relay.api;', "api.Worker", "api.fork"],
+    ["unrelated members", `export const launch = ${fake};`, named, "launch.Worker", "launch.fork", false],
+    ["later spread wins", `export const launch = { Worker, fork, ...${fake} };`, named, "launch.Worker", "launch.fork", false],
+    ["unknown spread blocks inference", `function extra() { return ${fake}; } export const launch = { Worker, fork, ...extra() };`,
+      named, "launch.Worker", "launch.fork", false],
+  ]) {
+    put("launch.mjs", imports + source);
+    put("relay.mjs", 'export { launch as api } from "./launch.mjs";');
+    put("cli.mjs", `${prelude} new ${worker}(new URL("./job.mjs", import.meta.url)); ${fork}(new URL("./child.mjs", import.meta.url));`);
+    const output = execFileSync(process.execPath, [join(workspace, "cli.mjs")], { encoding: "utf8", timeout: 4000 });
+    assert.deepEqual(output.trim().split("\n").filter(Boolean).sort(), live ? ["child ran", "job ran"] : [], label);
+    if (live) assert.throws(() => check([]), { message: children.map(entry => `Uncovered runtime entry: ${entry}`).join("\n") }, label);
+    const expected = live ? [bin, ...children] : [bin];
+    assert.deepEqual(discoverRuntimeEntries(root), expected, label);
+    assert.deepEqual(check(live ? children : []), { discovered: expected.length, covered: expected.length }, label);
+  }
+});
+
 test("measured results must match the required case IDs exactly once", () => {
   const candidate = "c".repeat(40);
   const limits = { wallMs: 100 };
