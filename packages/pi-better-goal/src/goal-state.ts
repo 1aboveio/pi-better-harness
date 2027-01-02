@@ -21,6 +21,7 @@ interface GoalLike {
   pauseReason?: unknown;
   handbackNeed?: unknown;
   reviewSummary?: unknown;
+  reviewNextAction?: unknown;
   tokenBudget?: number | null;
   usage?: { tokensUsed?: number; activeSeconds?: number };
   createdAt?: number;
@@ -146,7 +147,10 @@ function normalizeGoal(goal: GoalLike): GoalSnapshot {
     status: goal.status,
     ...(pauseReason ? { pauseReason } : {}),
     ...(pauseReason === "handback" && typeof goal.handbackNeed === "string" && goal.handbackNeed.trim() && { handbackNeed: goal.handbackNeed }),
-    ...(pauseReason === "handback" && typeof goal.reviewSummary === "string" && { reviewSummary: goal.reviewSummary }),
+    ...(pauseReason === "handback" && typeof goal.reviewSummary === "string" && {
+      reviewSummary: goal.reviewSummary,
+      ...(typeof goal.reviewNextAction === "string" && goal.reviewNextAction.trim() && { reviewNextAction: goal.reviewNextAction }),
+    }),
     tokenBudget: typeof goal.tokenBudget === "number" ? goal.tokenBudget : null,
     usage: {
       tokensUsed: typeof goal.usage?.tokensUsed === "number" ? goal.usage.tokensUsed : 0,
@@ -239,7 +243,7 @@ export function goalWithStatus(
   now = unixSeconds(),
   pauseReason?: GoalPauseReason,
 ): GoalSnapshot {
-  const { pauseReason: _previousReason, handbackNeed: _previousNeed, reviewSummary: _previousReview, ...rest } = goal;
+  const { pauseReason: _previousReason, handbackNeed: _previousNeed, reviewSummary: _previousReview, reviewNextAction: _previousAction, ...rest } = goal;
   goal = rest;
   const accruedActiveSeconds =
     goal.status === "active" && goal.activeStartedAt !== null

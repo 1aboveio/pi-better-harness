@@ -120,6 +120,7 @@ export interface GoalSnapshot {
   /** Named input from an accepted workflow handback. */
   handbackNeed?: string;
   reviewSummary?: string;
+  reviewNextAction?: string;
   tokenBudget: number | null;
   usage: GoalUsage;
   createdAt: number;

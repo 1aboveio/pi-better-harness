@@ -60,7 +60,7 @@ function acceptedHandback(goal: GoalSnapshot, continuation?: ContinuationState |
       state: "stalled",
       reason: detail?.startsWith(`${goal.reviewSummary}\n`) ? detail : goal.reviewSummary,
       owner: goal.workflowBinding?.name ?? "Current session",
-      nextAction: "Review the findings before using /goal resume.",
+      nextAction: goal.reviewNextAction ?? "Review the findings before using /goal resume.",
     };
   }
   if (goal.handbackNeed) {
