@@ -35,7 +35,7 @@ export function sampleActiveRpc(scenario: string, rpc: (operation: string) => un
 type NativeProcess = { ProcessId: number; ParentProcessId?: number; ExecutablePath?: string; CreationDate?: string };
 type ProcessSample = { owned: NativeProcess[]; processes: NativeProcess[] };
 export function waitForDetachedExit(initial: NativeProcess[], options: {
-  timeoutMs: number; gone(pid: number): boolean; sample(remainingMs: number): Promise<ProcessSample>;
+  timeoutMs: number; gone?(pid: number): boolean; sample(remainingMs: number): Promise<ProcessSample>;
   now?: () => number; pause?: (ms: number) => Promise<void>;
 }): Promise<ProcessSample>;
 export function windowsProcessSampler(launch?: (args: string[]) => ChildProcessByStdio<Writable, Readable, null>): {

@@ -2055,9 +2055,6 @@ async function runAcceptance() {
     let firstSample = true;
     const drained = await waitForDetachedExit(afterExit.owned, {
       timeoutMs: stages.remaining(25000),
-      gone(pid) {
-        try { process.kill(pid, 0); return false; } catch (error) { if (error.code === "ESRCH") return true; throw error; }
-      },
       async sample(remainingMs) {
         const exitedMs = Math.round(performance.now() - releasedAt);
         const current = ownedWindowsProcesses([], await windowsProcesses(Math.min(15000, remainingMs)));

@@ -411,6 +411,9 @@ jobs:
         with:
           node-version: 24.14.1
 
+      - name: Verify detached process cleanup on Windows
+        run: node --import tsx --test --test-name-pattern="detached release" packages/pi-better-server/test/installed-embedded-stages.test.ts
+
       - name: Windows installer registry, cancellation and same-build retry
         run: node --import tsx --test --test-name-pattern="a cleanup error during cancellation|npm registry and keeps npm isolated|rejects registry credentials|release publication handles" packages/pi-better-server/test/startup-install.test.ts
 
