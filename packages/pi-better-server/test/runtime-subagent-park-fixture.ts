@@ -153,7 +153,9 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
         for (;;) {
           const value = find();
           if (value !== undefined) return value;
-          assert.ok(Date.now() < deadline, `${label}: ${root}\n${errors.slice(-3000)}`);
+          if (Date.now() >= deadline) {
+            assert.fail(`${label}: ${root}\n${pressureSnapshot()}\n${errors.slice(-3000)}`);
+          }
           await delay(25);
         }
       };
@@ -162,11 +164,37 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
       const wait = db.prepare("SELECT * FROM waits WHERE wait_id=? AND generation=?");
       const claims = db.prepare("SELECT state,attempt_id,claimed_at FROM resume_claims WHERE wait_id=? AND generation=?");
       const outcome = db.prepare("SELECT record_json FROM assignment_outcomes WHERE assignment_id=?");
+      const runs = new Map<string, string>();
+      const describeRun = (id: string) => {
+        try {
+          const { pid, status, failureReason } = metaFor(id);
+          return { id, pid, status, failureReason, entered: existsSync(`${entered}.${pid}`),
+            resumed: existsSync(`${resumeGate}.entered.${pid}`) };
+        } catch (error) { return { id, metadataError: String(error) }; }
+      };
+      // Capture only this scenario's runs, before cleanup opens both gates.
+      const pressureSnapshot = () => JSON.stringify({
+        modelsStoreLocked: existsSync(join(agent, "models-store.json.lock")),
+        runs: Array.from(runs, ([key, id]) => {
+          const run = describeRun(id);
+          const path = join(root, "pi-better-subagents/runs", id, "park.json");
+          if (!existsSync(path)) return { key, run };
+          try {
+            const { waitId, generation, phase, heldReason } = JSON.parse(readFileSync(path, "utf8"));
+            const row = wait.get(waitId, generation);
+            return { key, run, waitId, generation, parkPhase: phase, heldReason,
+              waitPhase: row?.phase, reason: row?.phase_reason, disarmed: row?.dispatch_disarmed,
+              claims: claims.all(waitId, generation).map(claim => ({ ...claim,
+                writer: typeof claim.attempt_id === "string" ? describeRun(claim.attempt_id) : undefined })) };
+          } catch (error) { return { key, run, snapshotError: String(error) }; }
+        }),
+      });
       const start = async (child: typeof parent, key: string, prompt = key) => {
         const receipt = await launch({ ...params, prompt, max_minutes: 2 }, key, child);
         const id = receipt.details.runId as string;
         assert.ok(id, JSON.stringify(receipt));
         attempts.push(id);
+        runs.set(key, id);
         return id;
       };
       const park = async (child: typeof parent, key: string) => {
@@ -185,6 +213,11 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
         const [blockA, blockB] = await Promise.all([
           start(parent, "block-a", "Hold a capacity slot for A"), start(sibling, "block-b", "Hold a capacity slot for B"),
         ]);
+        // A launch receipt can precede SDK startup. Stopping a blocker then can
+        // leave the shared model store locked while the next writer starts.
+        const blockerPids = [blockA, blockB].map(id => metaFor(id).pid);
+        await until("both capacity blockers entered the model", () =>
+          blockerPids.every(pid => existsSync(`${entered}.${pid}`)) ? true : undefined);
         writeFileSync(release, "release all dependencies");
         const scope = ({ record }: typeof a) => [record.waitId, record.generation] as const;
         for (const item of [a, b, cancelled]) {
