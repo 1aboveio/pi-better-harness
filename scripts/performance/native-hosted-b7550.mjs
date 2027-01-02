@@ -95,7 +95,7 @@ const context = ${context}, modelId = 'hosted-fixture'`],
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [driver, engine, model, scale, control] = process.argv.slice(2);
   assert.ok(driver, 'Expected driver path');
-  let source = adaptDriver(readFileSync(driver, 'utf8'));
+  const source = adaptDriver(readFileSync(driver, 'utf8'));
   const identity = { protocol: 'hosted-input/linux-native-kv-v1', release, executableSha256, modelRevision, modelSha256,
     context, flashAttention, batch, microbatch,
     adapterSha256: sha(readFileSync(new URL(import.meta.url))), driverSha256: driverSha,
@@ -109,10 +109,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     assert.equal(sha(readFileSync(engine)), executableSha256, 'Expected pinned Linux b7550 executable');
     assert.equal(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim(), '100', 'Unexpected Linux clock tick rate');
     globalThis.nativeHostedLinux = { identity, cacheUsage, cpuSnapshot, verifyCpuPair };
-    if (process.env.PI_NATIVE_HOSTED_TRACE_DIR) {
-      const { traceDriver } = await import('./native-hosted-trace.mjs');
-      source = traceDriver(source, process.env.PI_NATIVE_HOSTED_TRACE_DIR);
-    }
     const url = pathToFileURL(resolve(driver)).href;
     process.argv = [process.execPath, driver, engine, model, scale, ...(control ? [control] : [])];
     registerHooks({

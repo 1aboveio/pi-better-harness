@@ -40,18 +40,17 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24.14.1
-      - name: Trace one native A/A pair (diagnostic only)
+      - name: Calibrate A/A, then compare A/B
         env:
           CANDIDATE: ${{ github.event.pull_request.head.sha }}
         run: |
-          [[ "$GITHUB_RUN_ATTEMPT" == 1 && $(git show -s --format=%P HEAD) == 963b367eceddf77d5137c5f290e8ae26d9706da1 ]]
           timeout --kill-after=30s 28m bash scripts/performance/rehearse-native-hosted.sh \
-            "$CANDIDATE" "$RUNNER_TEMP" "$RUNNER_TEMP/native-1439-evidence" --diagnostic
+            "$CANDIDATE" "$RUNNER_TEMP" "$RUNNER_TEMP/native-1439-evidence"
       - name: Retain raw evidence and source bundle
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: native-hosted-1439-diagnostic-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          name: native-hosted-1439-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
           retention-days: 30
           if-no-files-found: error
           path: ${{ runner.temp }}/native-1439-evidence

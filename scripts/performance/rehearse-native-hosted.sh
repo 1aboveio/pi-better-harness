@@ -138,40 +138,8 @@ compare() {
   campaign ab "$scratch/b" "$candidate"
 }
 
-diagnostic_pair() {
-  local side target out="$evidence/diagnostic"
-  for side in a1 b1; do
-    target=$scratch/a
-    if [[ $side == b1 ]]; then target=$scratch/a-repeat; fi
-    mkdir "$out/$side" || return
-    PI_NATIVE_HOSTED_TRACE_DIR="$out/$side" PI_HOSTED_NATIVE_TARGET="$target" PI_HOSTED_NATIVE_REVISION="$baseline" \
-      node --import tsx "$repo/scripts/performance/native-hosted-b7550.mjs" "$driver" "$engine" "$model" 1 \
-      >"$out/$side/trial.json" 2>"$out/$side/trial.log" || {
-        jq -c '{failure,cleanupErrors}' "$out/$side/trial.json" >&2 || true
-        tail -n 12 "$out/$side/trial.log" >&2
-        return 1
-      }
-    logged "$out/$side/trace-check.log" node "$repo/scripts/performance/native-hosted-trace.mjs" verify "$out/$side" || return
-  done
-  jq -es 'length == 2 and .[0].target.root != .[1].target.root and
-    .[0].trial.endedAt <= .[1].trial.startedAt and
-    (map({runner:.trial.runner, revision:.target.revision, lock:.target.lockSha256, machine, inference, tooling,
-      requests:[.requests[] | {phase,prefix,tools,settingsSha256,userInputs,generatedSha256}]}) | .[0] == .[1])' \
-    "$out/a1/trial.json" "$out/b1/trial.json" >"$out/matched.check" || {
-      printf 'Diagnostic trials have different inputs or overlap. Evidence %s\n' "$out" >&2
-      return 1
-    }
-  stage=diagnostic-only
-  printf 'Diagnostic pair retained at %s. Acceptance pairs: 0.\n' "$out" >&2
-  return 2
-}
-
 main() {
-  [[ $# == 3 || ( $# == 4 && $4 == --diagnostic ) ]] || {
-    printf 'Usage: rehearse-native-hosted.sh HEAD RUNNER_TEMP EVIDENCE_DIR [--diagnostic]\n' >&2; return 64;
-  }
-  local mode=${4:-}
-  unset PI_NATIVE_HOSTED_TRACE_DIR PI_NATIVE_REPLY_DAEMON
+  [[ $# == 3 ]] || { printf 'Usage: rehearse-native-hosted.sh HEAD RUNNER_TEMP EVIDENCE_DIR\n' >&2; return 64; }
   candidate=$1
   evidence=$(realpath "$3")
   stage=preflight
@@ -218,14 +186,6 @@ main() {
   git archive --format=tar --output="$scratch/a.tar" "$baseline"
   check_sha "$scratch/a.tar" 9aada62a00651047f4be4336fa1c5332f9bd580e11b0d9aeaddc1a963b6d658f >"$evidence/baseline-archive.check"
 
-  if [[ $mode == --diagnostic ]]; then
-    stage=diagnostic-preflight
-    mkdir "$evidence/diagnostic"
-    jq -n --arg head "$candidate" '{mode:"diagnostic",head:$head,acceptancePairs:0,maxTrials:2}' >"$evidence/diagnostic/run.json"
-    logged "$evidence/diagnostic/preflight.log" node "$repo/scripts/performance/native-hosted-trace.mjs" probe \
-      "$scratch/state" "$evidence/diagnostic"
-  fi
-
   stage=prepare-engine
   local engine_version engine_hash model_hash
   node scripts/performance/kv-engine.mjs --setup-installed "$scratch/assets" >"$evidence/engine-setup.json" 2>"$evidence/engine-setup.log" || {
@@ -267,11 +227,6 @@ main() {
   check_sha docs/evidence/1439/native-pair-draft.json "$policy_sha"
   node "$repo/scripts/performance/native-hosted-b7550.mjs" "$driver" --check >"$evidence/linux-fixture.json"
   cp docs/evidence/1439/native-pair-draft.json "$evidence/policy.json"
-  if [[ $mode == --diagnostic ]]; then
-    stage=diagnostic-trials
-    diagnostic_pair
-    return "$?"
-  fi
   compare
   stage=complete
 }
