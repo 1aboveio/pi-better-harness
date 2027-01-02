@@ -120,9 +120,70 @@ test("a held tool-only turn has no last assistant text", { timeout: 25_000 }, as
   const sessionId = await create(client, env);
   const held = gate(env, "held");
   t.after(held.release);
+  await client.call({ type: "prompt", sessionId, message: "prior" });
+  await waitFor("prior answer", async () => (await client.call({ type: "get_last_assistant_text", sessionId })).data.text === "echo:prior");
   await client.call({ type: "prompt", sessionId, message: "tool held" });
   await waitFor("held tool", held.started);
   assert.deepEqual((await client.call({ type: "get_last_assistant_text", sessionId })).data, {});
+});
+
+test("last assistant text skips only empty aborted replies, live and after reopen", { timeout: 30_000 }, async t => {
+  for (const executor of ["native", "pi-durable"] as const) {
+    const env = makeEnv();
+    const path = join(env.agentDir, "extensions", "fake.ts");
+    const source = readFileSync(path, "utf8");
+    const marker = 'stream.push({ type: "start",';
+    assert.ok(source.includes(marker));
+    writeFileSync(path, source.replace(marker, `if (['abort fixture', 'partial abort', 'blank abort', 'empty error'].includes(text)) {
+      const reason = text === 'empty error' ? 'error' : 'aborted';
+      const content = text === 'partial abort' ? [{type:'text', text:'  part'}, {type:'text', text:'ial  '}] :
+        text === 'blank abort' ? [{type:'text', text:'  '}] : [];
+      const reply = {...message, content, stopReason:reason, errorMessage:reason};
+      stream.push({type:'start', partial:reply});
+      stream.push({type:'error', reason, error:reply});
+      return;
+    }
+    ${marker}`));
+
+    let daemon = await boot(t, env);
+    const { sessionId } = await daemon.client.call({ type: "create_session", executor, cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
+    assert.ok(sessionId);
+    const lastText = async () => (await daemon.client.call({ type: "get_last_assistant_text", sessionId })).data;
+    const replies = async () => (await daemon.client.call({ type: "get_messages", sessionId })).data.messages
+      .filter((message: { role: string }) => message.role === "assistant");
+    let count = 0;
+    const prompt = async (message: string, stopReason: string, expected: { text?: string }, content?: unknown[]) => {
+      count++;
+      await daemon.client.call({ type: "prompt", sessionId, message });
+      const last = await waitFor(`${executor} ${message} commits`, async () => {
+        const history = await replies();
+        return history.length === count && !(await daemon.client.call({ type: "get_state", sessionId })).data.isStreaming && history.at(-1);
+      });
+      assert.equal(last.stopReason, stopReason);
+      if (content) assert.deepEqual(last.content, content);
+      assert.deepEqual(await lastText(), expected, `${executor} after ${message}`);
+    };
+    const reopen = async (expected: { text?: string }) => {
+      const history = await replies();
+      await daemon.kill();
+      daemon = await boot(t, env);
+      await daemon.client.call({ type: "open_session", sessionId });
+      assert.deepEqual(await replies(), history);
+      assert.deepEqual(await lastText(), expected, `${executor} after reopen`);
+      assert.equal(llmCalls(env).length, count);
+    };
+
+    await prompt("abort fixture", "aborted", {}, []);
+    await prompt("prior", "stop", { text: "echo:prior" });
+    await prompt("abort fixture", "aborted", { text: "echo:prior" }, []);
+    await prompt("abort fixture", "aborted", { text: "echo:prior" }, []);
+    await reopen({ text: "echo:prior" });
+    await prompt("partial abort", "aborted", { text: "partial" });
+    await reopen({ text: "partial" });
+    await prompt("blank abort", "aborted", {}, [{ type: "text", text: "  " }]);
+    await prompt("another answer", "stop", { text: "echo:another answer" });
+    await prompt("empty error", "error", {}, []);
+  }
 });
 
 for (const target of ["history", "provider"] as const) {

@@ -735,7 +735,10 @@ export class HostedSession {
           if (!transcript) return ok(id, "get_last_assistant_text", { text: session.getLastAssistantText() });
           for (let index = transcript.messages.length - 1; index >= 0; index--) {
             const message = transcript.messages[index];
-            if (message?.role === "assistant") return ok(id, "get_last_assistant_text", {
+            if (message?.role !== "assistant") continue;
+            // Match AgentSession.getLastAssistantText on the supported Durable host ABI (Pi 1.0).
+            if (message.stopReason === "aborted" && message.content.length === 0) continue;
+            return ok(id, "get_last_assistant_text", {
               text: message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("").trim() || undefined,
             });
           }
