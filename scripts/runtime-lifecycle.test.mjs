@@ -591,6 +591,18 @@ test("declared CLI resolves launch primitives through static object properties",
       `${named} const { api: { [+0]: Thread, [1e3]: start } } = launch;`, "Thread", "start"],
     ["bigint keys share string property names", 'const api = { [-1n]: Worker, [0x2n]: fork }; export const launch = api;',
       named, 'launch[-1]', 'launch["2"]'],
+    ["bare bigint declarations preserve adjacent keys beyond safe integer range",
+      'const api = { 0x20_0000_0000_0001n: Worker, 9_007_199_254_740_992n: fork }; export const launch = { ...api };',
+      'import { api } from "./relay.mjs"; const key = "9007199254740993";', "api[key]", "api[9007199254740992n]"],
+    ["bare bigint binding keys match computed and string fields", 'export const launch = { [5n]: Worker, "8": fork };',
+      `${named} const { 0b1_01n: Thread, 0o1_0n: start } = launch;`, "Thread", "start"],
+    ["bare bigint rest exclusions use the same keys as spread fields", `const api = { ["5"]: class {}, [8n]() {} };
+      const { 0b1_01n: dropWorker, 0o1_0n: dropFork, ...rest } = api;
+      export const launch = { 5: Worker, [8n]: fork, ...rest };`, named, "launch[5n]", 'launch["8"]'],
+    ["unrelated bare bigint fields do not hide earlier launchers", `const api = { Worker, fork, 0x3n: false };
+      export const { 3n: extra, ...launch } = api;`, named, "launch.Worker", "launch.fork"],
+    ["bare bigint fields and methods override equivalent launcher keys",
+      'export const launch = { "1": Worker, [2]: fork, 0x1n: class {}, 0b10n() {} };', named, 'launch["1"]', "launch[2n]", false],
     ["normalized later keys override launchers", `const api = { [-0]: Worker, [0x2n]: fork,
       0: class {}, ["2"]() {} }; export const launch = api;`, named, "launch[0]", "launch[2]", false],
   ]) await t.test(label, () => {

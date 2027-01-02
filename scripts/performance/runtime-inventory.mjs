@@ -316,11 +316,18 @@ function makeLauncherResolver(checker, builtins) {
       case "boolean": return String(value);
     }
   }
-  const staticName = (name, active) => {
+  function literalValue(node) {
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isNumericLiteral(node)) return Number(node.text);
+    if (ts.isBigIntLiteral(node) && node.text.length <= 16_384) {
+      try { return BigInt(node.text.slice(0, -1)); } catch { return; }
+    }
+  }
+  function staticName(name, active) {
     if (ts.isComputedPropertyName(name)) return keyOf(fromNode(name.expression, active));
-    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text;
-    if (ts.isNumericLiteral(name)) return String(Number(name.text));
-  };
+    if (ts.isIdentifier(name)) return name.text;
+    return keyOf(literalValue(name));
+  }
   function fromSymbol(symbol, active) {
     if (!symbol || active.has(symbol) || active.size >= 128 || --remaining < 0) return;
     active.add(symbol);
@@ -413,11 +420,8 @@ function makeLauncherResolver(checker, builtins) {
     node = ts.skipOuterExpressions(node);
     if (active.has(node) || active.size >= 128 || --remaining < 0) return;
     if (ts.isObjectLiteralExpression(node)) return node;
-    if (ts.isStringLiteralLike(node)) return node.text;
-    if (ts.isNumericLiteral(node)) return Number(node.text);
-    if (ts.isBigIntLiteral(node) && node.text.length <= 16_384) {
-      try { return BigInt(node.text.slice(0, -1)); } catch { return; }
-    }
+    const literal = literalValue(node);
+    if (literal !== undefined) return literal;
     if (node.kind === ts.SyntaxKind.NullKeyword) return null;
     if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
     if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
@@ -425,7 +429,7 @@ function makeLauncherResolver(checker, builtins) {
     active.add(node);
     try {
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-        const member = ts.isPropertyAccessExpression(node) ? node.name.text : keyOf(fromNode(node.argumentExpression, active));
+        const member = ts.isPropertyAccessExpression(node) ? staticName(node.name, active) : keyOf(fromNode(node.argumentExpression, active));
         if (member === undefined) return;
         const value = property(fromNode(node.expression, active), member, active);
         return value === absent ? undefinedValue : value;
