@@ -51,7 +51,7 @@ import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, co
 import { creditMilestones, ordinaryCause, wakeState, type Cause } from "./wake.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
 import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, inspectTaskContextDisplay, OUTCOME_ACCEPTED_EVENT, requestTaskContext, SCOPE_CHANGE_EVENT, type ScopeChangeRequest, type OutcomeAcceptedEvent } from "./task-context.js";
-import { checkScopeAction, createScope, dispatchKey, inputLineDigests, isScopedDispatch, readScope, recordAction, recordObservation, recordRequirement, resultEntries, reviseObjective, SCOPE_ENTRY, SCOPE_INPUT_ENTRY, ScopeAction, ScopeObservation, ScopeSource, type GoalScope } from "./scope.js";
+import { checkInitialScope, checkScopeAction, checkTodoScope, createScope, inputLineDigests, isScopedDispatch, launchClaim, launchClaimed, matchingLaunch, readScope, recordAction, recordObservation, recordRequirement, requestDigests, resultEntries, reviseObjective, SCOPE_ENTRY, SCOPE_INPUT_ENTRY, SCOPE_LAUNCH_ENTRY, ScopeAction, ScopeObservation, ScopeSource, type GoalScope } from "./scope.js";
 import {
   EVENT_ACTIVITY,
   sessionIdleEvent,
@@ -437,21 +437,26 @@ function installGoal(pi: ExtensionAPI): void {
   const publishGoalGuidance = createGoalGuidancePublisher();
   const getWorkflow = (ctx: ExtensionContext) => currentWorkflowOwner(ctx.sessionManager.getBranch());
   const scopeRules = new Map<string, string>();
-  let dispatchPermit: { goalId: string; generation: number; criterionId: string; key: string; revision: number; evidenceRef?: string | undefined } | undefined;
   const appendScope = (scope: GoalScope) => pi.appendEntry(SCOPE_ENTRY, scope);
   const unsubscribeScopeChange = pi.events.on(SCOPE_CHANGE_EVENT, value => {
     const request = value as ScopeChangeRequest;
     if (!currentCtx) return;
+    const entries = currentCtx.sessionManager.getBranch();
+    if (request.kind === "initial") {
+      Object.assign(request, checkInitialScope(entries, request.objective, request.terms));
+      return;
+    }
     const goal = getGoal(currentCtx);
     if (!goal || goal.goalId !== request.goalId || goal.status === "complete") return;
-    const scope = readScope(currentCtx.sessionManager.getBranch(), goal.goalId);
+    const scope = readScope(entries, goal.goalId);
     if (!scope) return;
-    if (request.addedOpenSteps.length && scope.requirements.every(item => item.observation?.outcome === "passed")) {
-      request.refused = "The accepted requirements have passing observations. Use the completion audit before adding more work.";
-    } else if (request.objective !== goal.objective || request.removedCriteria.length || request.removedBoundaries.length ||
+    if (request.objective !== goal.objective || request.removedCriteria.length || request.removedBoundaries.length ||
         request.addedCriteria.some(text => !scope.requirements.some(item => item.text === text))) {
       request.refused = "This changes the accepted Goal. Use a user-approved Goal edit or bind the exact authorized requirement with update_goal before changing its criteria. Keep existing criteria and boundaries.";
+      return;
     }
+    const refusal = checkTodoScope(scope, request.addedOpenSteps);
+    if (refusal) request.refused = refusal;
   });
   const registeredSkillPath = (name: string): string | undefined =>
     pi.getCommands?.().find((item) => item.name === `skill:${name}` && item.source === "skill")?.sourceInfo.path;
@@ -1331,6 +1336,9 @@ function installGoal(pi: ExtensionAPI): void {
       if (preferences.autoStartFromOutcome) return "Goal saved. Auto-start requires completion criteria in goal.doneWhen. Use /goal resume to start it manually.";
     }
     if (!preferences.autoStartFromOutcome) return "Goal saved. Use /goal resume to start it.";
+    if (!reopenedGoal && !getWorkflow(ctx) && !saved.scopeSourceRef) {
+      return "Goal saved. Use /goal resume to accept and start this Goal or save it from the original user instruction.";
+    }
     const prepared = prepareSavedGoal(ctx, objective, reopenedGoal);
     if (typeof prepared === "string") {
       if (reopenedGoal) notifyGoal(ctx, `Cannot reopen Goal: ${prepared}`, "error");
@@ -1722,12 +1730,10 @@ function installGoal(pi: ExtensionAPI): void {
         if (SCOPE_COMPARE) return reply(`Scope comparison: previously unchecked. Candidate: ${refusal ?? "allow"}`);
         if (refusal || !action) return reply(refusal ?? "Supply scopeAction.");
         if (currentContinuationState(ctx, goal.goalId)?.blocked) return reply("Goal continuation requires human resume.");
-        if (action.dispatch && dispatchPermit?.generation === executionGeneration && dispatchPermit.revision === scope.revision) {
-          return reply("Use the pending launch admission before requesting another.");
+        if (action.dispatch && matchingLaunch(scope, ctx.sessionManager.getSessionId(), action.dispatch.tool, action.dispatch.arguments)) {
+          return reply("This exact launch already has a scope check.");
         }
-        appendScope(recordAction(scope, action));
-        if (action.dispatch) dispatchPermit = { goalId: goal.goalId, generation: executionGeneration, criterionId: action.criterionId,
-          revision: scope.revision, evidenceRef: action.gapEvidenceRef, key: dispatchKey(action.dispatch.tool, action.dispatch.arguments) };
+        appendScope(recordAction(scope, action, ctx.sessionManager.getSessionId()));
         return reply(`Scope check accepted. Return when ${action.returnCondition}`, true);
       }
       if (input.status === "continue" || input.status === "human") {
@@ -2090,7 +2096,6 @@ function installGoal(pi: ExtensionAPI): void {
 
   pi.on("ui_prompt_start", () => { uiPromptDepth += 1; });
   pi.on("session_tree", async (_event, ctx) => {
-    dispatchPermit = undefined;
     cancelStart();
     launchGoals = new Map();
     releaseCheck = undefined;
@@ -2129,6 +2134,9 @@ function installGoal(pi: ExtensionAPI): void {
     // A paused goal stays paused while the user talks: the message is ordinary
     // conversation. Resume requires /goal resume or an eligible goal_resume call.
     const goal = getGoal(ctx);
+    if ((!goal || goal.status === "complete") && event.text?.trim()) {
+      pi.appendEntry(SCOPE_INPUT_ENTRY, { initial: true, lineDigests: requestDigests(event.text) });
+    }
     if (goal?.status === "active") {
       if (event.text?.trim() && readScope(ctx.sessionManager.getBranch(), goal.goalId)) {
         pi.appendEntry(SCOPE_INPUT_ENTRY, { goalId: goal.goalId, lineDigests: inputLineDigests(event.text) });
@@ -2225,7 +2233,6 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_start", async (_event, ctx) => {
-    dispatchPermit = undefined;
     runBudgetOwner = budgetedGoal;
     executionGeneration += 1;
     turnGeneration += 1;
@@ -2261,12 +2268,18 @@ function installGoal(pi: ExtensionAPI): void {
     const goal = getGoal(ctx);
     const scope = goal && readScope(ctx.sessionManager.getBranch(), goal.goalId);
     if (!scope || goal.status === "complete" || getWorkflow(ctx)) return;
-    const item = scope.requirements.find(item => item.id === dispatchPermit?.criterionId);
-    if (!SCOPE_COMPARE && isPokeable(goal) && dispatchPermit?.goalId === scope.goalId && dispatchPermit.generation === executionGeneration &&
-        dispatchPermit.revision === scope.revision && item && item.observation?.outcome !== "passed" &&
-        item.observation?.evidenceRef === dispatchPermit.evidenceRef && dispatchPermit.key === dispatchKey(event.toolName, event.input)) {
-      dispatchPermit = undefined;
-      return;
+    if (!SCOPE_COMPARE && isPokeable(goal) && !currentContinuationState(ctx, goal.goalId)?.blocked) {
+      const admission = matchingLaunch(scope, ctx.sessionManager.getSessionId(), event.toolName, event.input);
+      if (admission) {
+        const claim = launchClaim(scope, admission);
+        // A rewind can still see an approval from before the launch. Check the
+        // owning session's receipts, including entries outside the active branch.
+        if (launchClaimed(ctx.sessionManager.getEntries?.() ?? ctx.sessionManager.getBranch(), claim)) {
+          return { block: true, reason: "This Goal launch was already claimed. Inspect the original result or receipt." };
+        }
+        pi.appendEntry(SCOPE_LAUNCH_ENTRY, claim);
+        return;
+      }
     }
     return { block: true, reason: SCOPE_COMPARE ? "Scope comparison is read-only. No launch was sent." :
       "Use update_goal check to admit this exact launch for an accepted Goal criterion." };
@@ -2554,7 +2567,6 @@ function installGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
-    dispatchPermit = undefined;
     scopeRules.clear();
     if (typeof unsubscribeScopeChange === "function") unsubscribeScopeChange();
     cancelStart();

@@ -479,7 +479,7 @@ async function listNewerSubagents(host, liveId, completed) {
   return { count: shown.length, pages: cursors.size + 1, firstCursor: cursors.values().next().value };
 }
 
-const launch = (host, marker, hold, callback = true) => host.tool("bg_task_spawn", { shell: false, callback,
+const launchArgs = (marker, hold, callback = true) => ({ shell: false, callback,
   timeout_seconds: hold ? (windows ? (marker.endsWith("embedded-A.executions") ? Math.ceil(stages.remaining() / 1000) + 60 : 180) : 90) : 30,
   argv: [process.execPath, "-e", `const fs=require('node:fs');fs.appendFileSync(process.argv[1], 'started\\n');console.log('embedded-proof');${hold ?
     `const marker=process.argv[1];
@@ -489,6 +489,7 @@ const launch = (host, marker, hold, callback = true) => host.tool("bg_task_spawn
       else if (fs.existsSync(marker+'.release')) watcher.close();
     }
     check();` : ""}`, marker] });
+const launch = (host, marker, hold, callback) => host.tool("bg_task_spawn", launchArgs(marker, hold, callback));
 function installed(generation) {
   const goal = generation["pi-better-goal"];
   const witness = artifacts.goalArchives?.[goal];
@@ -1292,8 +1293,19 @@ async function runObservationAcceptance(coordinatorPath) {
         if (task && matches(task, snapshot)) return task;
       }
     };
-    const spawnGoalTask = async label => {
-      const launched = await launch(goalHost, marker(label), true, false);
+    const spawnGoalTask = async (label, criterionId) => {
+      const args = launchArgs(marker(label), true, false);
+      if (criterionId) {
+        const checked = await goalHost.tool("update_goal", { status: "check", scopeAction: {
+          kind: "dispatch", criterionId,
+          gap: "The active Goal has no linked Background result to verify.",
+          smallestAction: "Start one controlled Background operation with callbacks disabled.",
+          returnCondition: "The linked operation's terminal result is observed by Goal.",
+          dispatch: { tool: "bg_task_spawn", arguments: args },
+        } });
+        assert.equal(checked.result.details?.ok, true, JSON.stringify(checked));
+      }
+      const launched = await goalHost.tool("bg_task_spawn", args);
       assert.equal(launched.isError, false, JSON.stringify(launched));
       await until(`${label} command started`, () => existsSync(marker(label)));
       return launched.result.details;
@@ -1327,7 +1339,8 @@ async function runObservationAcceptance(coordinatorPath) {
     await delay(4 * wakeDelay);
     assert.equal(agentStarts(), beforeUnlinked, "unlinked work must leave the Goal idle");
 
-    const linked = await spawnGoalTask("linked");
+    const inspected = await goalHost.tool("get_goal", {});
+    const linked = await spawnGoalTask("linked", inspected.result.details?.scope?.requirements[0]?.id ?? "objective");
     await until("Goal observed running linked work", () => observed(linked.id, item => item.active));
     const beforeLinked = agentStarts();
     const linkedResult = await completeGoalTask("linked", linked);

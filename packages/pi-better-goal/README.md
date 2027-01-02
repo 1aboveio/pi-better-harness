@@ -47,7 +47,9 @@ memory and does not collect activity.
 
 `get_goal` lists the accepted criteria, their sources and recent result references. Use `update_goal` with `status:"observe"` to link a pass or failure to a result on the current branch. The completion audit also checks any remaining Todo, linked ledger, and applicable workflow requirements. A reported account-isolation regression stays open until a later result verifies the affected account and the denied access.
 
-Use `status:"require"` with the exact source excerpt for a user correction or applicable loaded project rule. Use `status:"check"` before declared expansion, worker or background dispatch, or extra validation. A launch check authorizes the exact tool arguments once. A second action for the same criterion needs a new observed failure. The scope check verifies sources and declared actions. Existing permission checks still control operation execution, and ordinary shell commands retain their current behavior.
+Use `status:"require"` with the exact source excerpt for a user correction or applicable loaded project rule. For an auto-started Goal, quote the objective and its explicit acceptance criteria from the user's original request. New or reopened Todo steps must match an unmet criterion or a checked support action. When the user edits the objective, record new evidence for that objective.
+
+Use `status:"check"` before declared expansion, worker or background dispatch, or extra validation. An exact launch check survives reload until the owning session claims it. After a claim, inspect the original result or receipt before trying again. A second action for the same criterion needs a new observed failure. Existing permission checks still control operation execution, and ordinary shell commands retain their current behavior.
 
 Set `PI_BETTER_GOAL_SCOPE_MODE=compare` before starting Pi to inspect legacy and candidate automatic follow-up decisions without sending the scoped follow-up or admitting a new scoped launch. Comparison preserves the session records, launch receipts, and holds. Inspect existing receipts before switching back to enforcement.
 

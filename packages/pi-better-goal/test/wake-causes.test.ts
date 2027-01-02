@@ -5,15 +5,16 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-w
 import extension, { loadGoalExtension, toolContext } from "./extension-fixture.js";
 import { currentContinuationState, currentGoalSnapshot } from "../src/goal-state.js";
 import { TASK_CONTEXT_EVENT } from "../src/task-context.js";
+import { createScope, recordObservation, reviseObjective, SCOPE_ENTRY } from "../src/scope.js";
 
-async function session(t: TestContext, name = "owner", factory = extension, saved?: unknown[]) {
+async function session(t: TestContext, name = "owner", factory = extension, saved?: unknown[], allEntries?: unknown[]) {
   const entries: unknown[] = saved?.slice() ?? [];
   const handlers = new Map<string, Function>();
   const tools = new Map<string, ToolDefinition>();
   const events = new EventEmitter();
   const sends: string[] = [];
   const ctx = { cwd: process.cwd(), isIdle: () => true, hasUI: false,
-    sessionManager: { getBranch: () => entries, getSessionId: () => name },
+    sessionManager: { getBranch: () => entries, getEntries: () => allEntries ?? entries, getSessionId: () => name },
     ui: { notify() {}, setWidget() {}, setStatus() {} } } as unknown as ExtensionContext;
   factory({ events, getCommands: () => [],
     appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
@@ -72,7 +73,7 @@ test("scope comparison replays the launch decision without dispatch and preserve
   assert.equal(fresh.sends.length, 1, "only the original kickoff ran");
 });
 
-test("a launch admission is bound to its arguments and consumed once without running the command", async t => {
+test("a launch admission survives reload, binds its arguments and is consumed once", async t => {
   const h = await session(t);
   await h.fire("agent_start");
   const scopeAction = { kind: "dispatch", criterionId: "objective", gap: "The failing exit path has not been verified.",
@@ -81,12 +82,35 @@ test("a launch admission is bound to its arguments and consumed once without run
   const launch = { toolName: "bg_task_spawn", input: { command: "true" } };
   assert.equal((await h.fire("tool_call", launch)).block, true);
   assert.deepEqual((await h.update({ status: "check", scopeAction })).details, { ok: true });
-  assert.equal((await h.fire("tool_call", { ...launch, input: { command: "false" } })).block, true);
-  assert.equal(await h.fire("tool_call", launch), undefined);
-  assert.equal((await h.fire("tool_call", launch)).block, true);
-  const another = await h.update({ status: "check", scopeAction: { ...scopeAction, kind: "validate", dispatch: undefined,
+  const restarted = await session(t, "owner", extension, h.entries);
+  await restarted.fire("agent_start");
+  assert.equal((await restarted.fire("tool_call", { ...launch, input: { command: "false" } })).block, true);
+  assert.equal(await restarted.fire("tool_call", launch), undefined);
+  const restoredClaim = await session(t, "owner", extension, restarted.entries);
+  assert.match((await restoredClaim.fire("tool_call", launch)).reason, /already claimed/);
+  const rewound = await session(t, "owner", extension, h.entries, restarted.entries);
+  assert.match((await rewound.fire("tool_call", launch)).reason, /already claimed/);
+  const clone = await session(t, "clone", extension, h.entries);
+  assert.equal((await clone.fire("tool_call", launch)).block, true);
+  const another = await restoredClaim.update({ status: "check", scopeAction: { ...scopeAction, kind: "validate", dispatch: undefined,
     smallestAction: "Set up a second checks environment" } });
   assert.match(JSON.stringify(another.content), /already has an admitted action/);
+});
+
+test("an objective edit needs new evidence while keeping the stable criterion ID", () => {
+  const initial = createScope("goal", "Verify staging refresh");
+  const revised = reviseObjective(initial, "Verify production refresh");
+  const result = (id: string) => ({ type: "message", id, message: { role: "toolResult", toolName: "read",
+    content: [{ type: "text", text: "Nickname persisted" }] } });
+  const entries = [{ type: "custom", customType: SCOPE_ENTRY, data: initial }, result("staging"),
+    { type: "custom", customType: SCOPE_ENTRY, data: revised }, result("production")] as unknown as Parameters<typeof recordObservation>[1];
+  const observe = (evidenceRef: string) => recordObservation(revised, entries, {
+    criterionId: "objective", evidenceRef, excerpt: "Nickname persisted", outcome: "passed",
+  });
+  assert.match(observe("staging") as string, /after the objective changed/);
+  const observation = observe("production");
+  assert.equal(typeof observation, "object");
+  assert.deepEqual(typeof observation === "object" && observation.requirements[0]?.observation, { outcome: "passed", evidenceRef: "production" });
 });
 
 test("idle alone cannot restart a Goal, manual recovery and a declared action each run once", async t => {

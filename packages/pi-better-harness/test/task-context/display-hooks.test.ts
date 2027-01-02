@@ -158,11 +158,19 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
   };
   const goalCommand = (args: string) => f.commands.get("goal").handler(args, f.ctx);
   const todo = (input: unknown) => f.tools.get("update_todo").execute("todo", input, undefined, undefined, f.ctx);
+  const checkTodo = async (smallestAction: string) => {
+    const result = await f.tools.get("update_goal").execute("check-todo", { status: "check", scopeAction: {
+      kind: "validate", criterionId: "objective", gap: "Checkout evidence is missing.", smallestAction,
+      returnCondition: "checkout evidence is available for audit.",
+    } }, undefined, undefined, f.ctx);
+    assert.equal(result.details.ok, true);
+  };
   const screen = () => f.render().join("\n");
   assert.deepEqual(f.render(), []);
   await goalCommand("Ship checkout");
   await runHook("agent_start");
   await runHook("agent_settled");
+  await checkTodo("Run smoke test");
   await todo({ todo: [{ step: "Run smoke test", status: "in_progress" }] });
   const workLeaf = manager.getLeafId()!;
   assert.match(screen(), /goal active\s+0:00/);
@@ -187,6 +195,7 @@ test("Goal and Todo display follows appends, edits, navigation, compaction and s
     value: "Checkout with receipts" };
   f.events.emit(GOAL_PANEL_START_EVENT, edit);
   assert.equal(edit.handled, true);
+  await checkTodo("Verify receipt");
   await todo({ todo: [{ step: "Verify receipt", status: "in_progress" }] });
   assert.match(screen(), /Checkout with receipts/);
   assert.match(screen(), /Verify receipt/);

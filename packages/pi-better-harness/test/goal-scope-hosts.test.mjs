@@ -54,6 +54,9 @@ for (const backend of ["embedded", "direct", "managed"]) {
 
     const drift = "Migrate every test to a new framework";
     await assert.rejects(call("update_todo", { goal: { objective, doneWhen: [drift] } }), /changes the accepted Goal/);
+    await assert.rejects(call("update_todo", { todo: [{ step: drift, status: "pending" }] }), /needs an accepted criterion/);
+    await call("update_todo", { todo: [{ id: "historical", step: drift, status: "completed" }] });
+    await assert.rejects(call("update_todo", { todo: [{ id: "historical", step: drift, status: "pending" }] }), /needs an accepted criterion/);
     const refreshRef = await read("refresh.txt", "Check the refreshed nickname.");
     assert.equal((await observe("objective", refreshRef, "Owner refresh: Nikki")).details.ok, true);
     const proposal = { kind: "validate", criterionId: "objective", gap: "Raise coverage", smallestAction: drift, returnCondition: "the migration passes" };
@@ -79,6 +82,16 @@ for (const backend of ["embedded", "direct", "managed"]) {
     assert.equal((await inspect()).goal.status, "complete");
 
     if (backend === "direct") {
+      await capture("authorize the nickname request for auto-start", () => session.prompt(`${objective}\nNickname is present after refresh`));
+      await capture("enable opt-in auto-start", () => session.prompt("/goal settings auto-start-from-outcome on"), 0);
+      const authorized = { objective, doneWhen: ["Nickname is present after refresh"] };
+      await assert.rejects(call("update_todo", { newTask: true, goal: { ...authorized, doneWhen: [...authorized.doneWhen, drift] } }), /No original instruction/);
+      await assert.rejects(call("update_todo", { newTask: true, goal: authorized, todo: [{ step: drift, status: "pending" }] }), /No original instruction/);
+      assert.equal((await inspect()).goal.status, "complete");
+      await call("update_todo", { newTask: true, goal: authorized });
+      assert.deepEqual((await inspect()).scope.requirements.map(item => item.text), authorized.doneWhen);
+      await capture("clear the verified request fixture", () => session.prompt("/goal complete"), 0);
+
       const migration = "Migrate checkout tests to the new framework";
       await capture("start explicitly requested migration", () => session.prompt(`/goal ${migration}`));
       assert.deepEqual((await inspect()).scope.requirements.map(item => item.text), [migration]);

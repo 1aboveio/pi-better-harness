@@ -19,7 +19,7 @@ import { OUTCOME_ENTRY, prepareOutcome, restoreOutcome, formatOutcome, type Outc
 import { changeLedgerPreference, parseOutcomeTodoPreferences } from "./preferences.js";
 import { canRenderTaskRuntime, renderCompactTaskHeader, type CompactTaskHeader } from "./compact-task-header.js";
 import type { GoalSnapshot } from "pi-better-goal/src/types.ts";
-import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, SCOPE_CHANGE_EVENT, type ScopeChangeRequest, TASK_CONTEXT_EVENT, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
+import { DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, OUTCOME_ACCEPTED_EVENT, type OutcomeAcceptedEvent, SCOPE_CHANGE_EVENT, type BoundScopeRequest, type InitialScopeRequest, TASK_CONTEXT_EVENT, type TaskContextRequest } from "pi-better-goal/src/task-context.ts";
 
 import {
   completedPlanClearDelay,
@@ -872,18 +872,6 @@ function taskContextExtension(pi: ExtensionAPI): void {
       if (input.todo !== undefined && input.workflow !== undefined) throw new Error("Send either todo or workflow, not both.");
       let todoOwner = owner;
       const nextOutcome = input.goal ? prepareOutcome(outcome, input.goal, input.newTask) : null;
-      if (outcome?.goalId && !input.newTask && !owner && !activeRun && (nextOutcome || input.todo)) {
-        const difference = (left?: string[], right?: string[]) => (left ?? []).map(text => text.trim())
-          .filter(text => text && !(right ?? []).some(other => other.trim() === text));
-        const proposed = nextOutcome ?? outcome;
-        const change: ScopeChangeRequest = { goalId: outcome.goalId, objective: proposed.objective,
-          addedCriteria: difference(proposed.doneWhen, outcome.doneWhen), removedCriteria: difference(outcome.doneWhen, proposed.doneWhen),
-          removedBoundaries: difference(outcome.boundaries, proposed.boundaries),
-          addedOpenSteps: difference(input.todo?.filter(step => step.status !== "completed").map(step => step.step),
-            currentPlan?.steps.map(step => step.step)) };
-        pi.events.emit(SCOPE_CHANGE_EVENT, change);
-        if (change.refused) throw new Error(change.refused);
-      }
       if (!input.newTask) assertOutcomeCompletionAllowed(ctx, nextOutcome);
       if (nextOutcome?.goalId) {
         const goal = reconstructGoalSnapshot(ctx.sessionManager.getBranch());
@@ -919,6 +907,40 @@ function taskContextExtension(pi: ExtensionAPI): void {
         steps = steps.map((step, i) => ({ ...inherited.steps[i]!, status: step.status }));
       }
       const replacement = steps?.length ? replacePlan(input.newTask ? null : currentPlan, steps, input.explanation ?? inherited?.explanation) : null;
+      if (!todoOwner && !activeRun && !input.workflow && (nextOutcome || input.todo)) {
+        const difference = (left?: string[], right?: string[]) => {
+          const present = new Set(right?.map(text => text.trim()));
+          return (left ?? []).map(text => text.trim()).filter(text => text && !present.has(text));
+        };
+        const previousSteps = new Map(currentPlan?.steps.map(step => [step.id, step]));
+        const completedText = new Set(currentPlan?.steps.filter(step => step.status === "completed").map(step => step.step.toLowerCase()));
+        const addedOpenSteps = (replacement?.steps ?? []).flatMap(step => {
+          const prior = previousSteps.get(step.id);
+          if (step.status === "completed" || prior?.status !== "completed" && prior?.step === step.step &&
+              JSON.stringify(prior.dependsOn ?? []) === JSON.stringify(step.dependsOn ?? [])) return [];
+          return [{ text: step.step, reopened: prior?.status === "completed" || completedText.has(step.step.toLowerCase()) }];
+        });
+        if (outcome?.goalId && !input.newTask) {
+          const proposed = nextOutcome ?? outcome;
+          const change: BoundScopeRequest = { kind: "bound", goalId: outcome.goalId, objective: proposed.objective,
+            addedCriteria: difference(proposed.doneWhen, outcome.doneWhen), removedCriteria: difference(outcome.doneWhen, proposed.doneWhen),
+            removedBoundaries: difference(outcome.boundaries, proposed.boundaries), addedOpenSteps };
+          pi.events.emit(SCOPE_CHANGE_EVENT, change);
+          if (change.refused) throw new Error(change.refused);
+        } else if (nextOutcome?.status === "active" && !nextOutcome.reopenedGoalId && !nextOutcome.objective.startsWith("/")) {
+          const unchanged = !input.newTask && outcome?.scopeSourceRef && outcome.objective === nextOutcome.objective &&
+            !difference(nextOutcome.doneWhen, outcome.doneWhen).length && !difference(nextOutcome.boundaries, outcome.boundaries).length;
+          const terms = [...nextOutcome.doneWhen ?? [], ...nextOutcome.boundaries ?? [],
+            ...openSteps(input.todo === undefined && !input.newTask ? currentPlan : replacement)];
+          if (!unchanged || addedOpenSteps.length) {
+            delete nextOutcome.scopeSourceRef;
+            const change: InitialScopeRequest = { kind: "initial", objective: nextOutcome.objective, terms };
+            pi.events.emit(SCOPE_CHANGE_EVENT, change);
+            if (change.refused) throw new Error(change.refused);
+            if (change.sourceRef) nextOutcome.scopeSourceRef = change.sourceRef;
+          }
+        }
+      }
       const detachOnCommit = input.newTask && ledgerId !== null;
       const detached = input.newTask && outcome?.goalId
         ? { goalId: outcome.goalId, openSteps: openSteps(currentPlan), ledgerId } : undefined;
@@ -1286,7 +1308,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
       if (outcome?.goalId !== request.goalId || request.workflowOwnsPlan) return;
       const source = [...sessionContext.sessionManager.getBranch()].reverse().find(entry => entry.type === "custom" && entry.customType === OUTCOME_ENTRY &&
         (entry.data as { outcome?: Outcome })?.outcome?.goalId === request.goalId);
-      request.scopeSourceRef = source?.id ?? request.goalId;
+      request.scopeSourceRef = outcome.scopeSourceRef ?? source?.id ?? request.goalId;
       request.objective = outcome.objective;
       request.doneWhen = outcome.doneWhen;
       return;

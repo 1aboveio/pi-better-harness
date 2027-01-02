@@ -4,6 +4,7 @@ import { Type, type Static } from "typebox";
 
 export const SCOPE_ENTRY = "pi-better-goal:scope";
 export const SCOPE_INPUT_ENTRY = "pi-better-goal:scope-input";
+export const SCOPE_LAUNCH_ENTRY = "pi-better-goal:scope-launch";
 
 const text = Type.String({ minLength: 1, maxLength: 512 });
 export const ScopeAction = Type.Object({
@@ -38,15 +39,21 @@ interface Requirement {
   text: string;
   sourceRef: string;
   requiresObservation?: boolean;
+  evidenceSinceRevision?: number;
   observation?: { outcome: ScopeObservation["outcome"]; evidenceRef: string };
 }
+
+type AdmittedAction = Pick<ScopeAction, "criterionId" | "gap" | "kind" | "smallestAction" | "returnCondition"> & {
+  evidenceRef?: string | undefined;
+  launch?: { key: string; sessionId: string; revision: number };
+};
 
 export interface GoalScope {
   version: 1;
   goalId: string;
   revision: number;
   requirements: Requirement[];
-  actions: (Pick<ScopeAction, "criterionId" | "gap" | "kind" | "smallestAction" | "returnCondition"> & { evidenceRef?: string | undefined })[];
+  actions: AdmittedAction[];
 }
 
 function digest(value: string): string {
@@ -55,6 +62,28 @@ function digest(value: string): string {
 
 export function inputLineDigests(text: string): string[] {
   return text.split(/\r?\n/).map(line => digest(line.trim()));
+}
+
+export function requestDigests(text: string): string[] {
+  return [...new Set([digest(text.trim()), ...inputLineDigests(text),
+    ...inputLineDigests(text.replace(/^\s*(?:[-*]|\d+\.)\s+/gm, ""))])];
+}
+
+export function checkInitialScope(entries: readonly SessionEntry[], objective: string, terms: readonly string[]): { sourceRef?: string; refused?: string } {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (entry?.type === "custom" && (entry.customType === SCOPE_ENTRY ||
+        entry.customType === "pi-better-goal" && ["set", "clear"].includes((entry.data as { kind?: string })?.kind ?? ""))) break;
+    if (entry?.type !== "custom" || entry.customType !== SCOPE_INPUT_ENTRY) continue;
+    const data = entry.data as { lineDigests?: string[]; initial?: boolean } | undefined;
+    if (!data?.initial || !data.lineDigests) break;
+    if (!data.lineDigests.includes(digest(objective.trim()))) {
+      return { refused: "Use the exact requested objective from the user's message." };
+    }
+    const unsupported = terms.find(term => !data.lineDigests!.includes(digest(term.trim())));
+    return unsupported ? { refused: `No original instruction authorizes required work: ${unsupported}` } : { sourceRef: entry.id };
+  }
+  return {};
 }
 
 function requirement(text: string, sourceRef: string): Requirement {
@@ -78,9 +107,11 @@ export function readScope(entries: readonly SessionEntry[], goalId: string): Goa
 }
 
 export function reviseObjective(scope: GoalScope, text: string): GoalScope {
-  const requirements = scope.requirements.map(item => item.id === "objective" ? { id: item.id, sourceRef: scope.goalId, text } : item);
-  if (!requirements.some(item => item.id === "objective")) requirements.unshift({ id: "objective", text, sourceRef: scope.goalId });
-  return { ...scope, revision: scope.revision + 1, requirements, actions: scope.actions.filter(action => action.criterionId !== "objective") };
+  const revision = scope.revision + 1;
+  const objective = { id: "objective", sourceRef: scope.goalId, text, evidenceSinceRevision: revision, requiresObservation: true };
+  const requirements = scope.requirements.map(item => item.id === "objective" ? objective : item);
+  if (!requirements.some(item => item.id === "objective")) requirements.unshift(objective);
+  return { ...scope, revision, requirements, actions: scope.actions.filter(action => action.criterionId !== "objective") };
 }
 
 export function resultEntries(entries: readonly SessionEntry[], goalId: string, limit = Infinity) {
@@ -141,6 +172,12 @@ export function recordObservation(scope: GoalScope, entries: readonly SessionEnt
     return "Supply the exact observation excerpt from a result on this Goal's branch. Errors cannot prove a pass.";
   }
   const previous = results.find(result => result.entry.id === item.observation?.evidenceRef);
+  if (item.evidenceSinceRevision !== undefined && !entries.slice(0, result.index).some(entry => {
+    if (entry.type !== "custom" || entry.customType !== SCOPE_ENTRY) return false;
+    const revision = entry.data as GoalScope | undefined;
+    return revision?.goalId === scope.goalId && revision.revision === item.evidenceSinceRevision &&
+      revision.requirements.some(candidate => candidate.id === item.id && candidate.text === item.text);
+  })) return "Use evidence recorded after the objective changed.";
   if (previous && result.index <= previous.index) return "Use a newer observation for the same criterion.";
   return { ...scope, requirements: scope.requirements.map(prior => prior === item
     ? { ...item, observation: { outcome: input.outcome, evidenceRef: input.evidenceRef } } : prior) };
@@ -178,9 +215,42 @@ export function checkScopeAction(scope: GoalScope, action?: ScopeAction): string
   if (action.kind !== "dispatch" && action.dispatch) return "Only a dispatch action can carry launch arguments.";
 }
 
-export function recordAction(scope: GoalScope, action: ScopeAction): GoalScope {
+export function checkTodoScope(scope: GoalScope, steps: readonly { text: string; reopened: boolean }[]): string | undefined {
+  if (!steps.length) return;
+  if (scope.requirements.every(item => item.observation?.outcome === "passed")) {
+    return "The accepted requirements have passing observations. Use the completion audit before adding more work.";
+  }
+  for (const { text, reopened } of steps) {
+    const admitted = scope.requirements.some(requirement => {
+      if (requirement.observation?.outcome === "passed" || (reopened && requirement.observation?.outcome !== "failed")) return false;
+      return requirement.text === text || scope.actions.some(action => action.kind !== "dispatch" && action.smallestAction === text &&
+        action.criterionId === requirement.id && action.evidenceRef === requirement.observation?.evidenceRef);
+    });
+    if (!admitted) return `Todo '${text}' needs an accepted criterion or an update_goal check for its exact action and remaining gap.`;
+  }
+}
+
+export function recordAction(scope: GoalScope, action: ScopeAction, sessionId?: string): GoalScope {
   const actions = scope.actions.filter(prior => prior.criterionId !== action.criterionId);
   const { criterionId, kind, gap, smallestAction, returnCondition, gapEvidenceRef: evidenceRef } = action;
-  actions.push({ criterionId, kind, gap, smallestAction, returnCondition, evidenceRef });
+  actions.push({ criterionId, kind, gap, smallestAction, returnCondition, evidenceRef,
+    ...(action.dispatch && sessionId && { launch: { key: dispatchKey(action.dispatch.tool, action.dispatch.arguments), sessionId, revision: scope.revision } }) });
   return { ...scope, actions };
+}
+
+export function launchClaim(scope: GoalScope, action: AdmittedAction): string {
+  return JSON.stringify([scope.goalId, action.launch?.sessionId, action.launch?.revision, action.criterionId, action.evidenceRef, action.launch?.key]);
+}
+
+export function matchingLaunch(scope: GoalScope, sessionId: string, tool: string, input: Record<string, unknown>) {
+  const key = dispatchKey(tool, input);
+  return scope.actions.find(action => {
+    const requirement = scope.requirements.find(item => item.id === action.criterionId);
+    return action.launch?.sessionId === sessionId && action.launch.key === key &&
+      requirement && requirement.observation?.outcome !== "passed" && requirement.observation?.evidenceRef === action.evidenceRef;
+  });
+}
+
+export function launchClaimed(entries: readonly SessionEntry[], claim: string) {
+  return entries.some(entry => entry.type === "custom" && entry.customType === SCOPE_LAUNCH_ENTRY && entry.data === claim);
 }
