@@ -31,6 +31,7 @@ test(`Outcome & Todo masks legacy Plan loaded ${legacyFirst ? "before" : "after"
   const ready = join(dir, "ready");
   const probe = join(dir, "tools.json");
   const callsPath = join(dir, "calls.jsonl");
+  const holdTurn = join(dir, "hold-continuation");
   const legacy = join(dir, "legacy-plan");
   const legacyEffects = join(dir, "legacy-effects.jsonl");
   const socket = `outcome-todo-${process.pid}-${legacyFirst}`;
@@ -56,7 +57,7 @@ export default function(pi) {
     status: i === 0 ? "in_progress" : "pending",
     ...(i === 1 ? { dependsOn: ["step_1"] } : {}),
   }));
-  writeFileSync(fixture, `import { appendFileSync, renameSync, writeFileSync } from 'node:fs';
+  writeFileSync(fixture, `import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import { createAssistantMessageEventStream } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
 function streamSimple(model, context) {
   const last = context.messages.findLast(message => message.role === 'toolResult' || (message.role === 'user' && /SEED_OUTCOME|OFF_PROBE/.test(JSON.stringify(message))));
@@ -71,7 +72,20 @@ function streamSimple(model, context) {
     stopReason:seed||outcomeOnly?'toolUse':'stop',timestamp:Date.now(),
     usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
   const stream = createAssistantMessageEventStream();
-  queueMicrotask(()=>{stream.push({type:'start',partial:message});stream.push({type:'done',reason:message.stopReason,message});stream.end();});
+  const continuation = context.messages.findLast(message => message.role === 'user');
+  queueMicrotask(()=>{
+    stream.push({type:'start',partial:message});
+    const finish = () => {stream.push({type:'done',reason:message.stopReason,message});stream.end();};
+    if (!JSON.stringify(continuation)?.includes('Continue working toward the active thread goal.') || !existsSync(${JSON.stringify(holdTurn)})) {
+      finish();
+      return;
+    }
+    const timer = setInterval(() => {
+      if (existsSync(${JSON.stringify(holdTurn)})) return;
+      clearInterval(timer);
+      finish();
+    }, 20);
+  });
   return stream;
 }
 export default function(pi){
@@ -151,14 +165,19 @@ export default function(pi){
   const assertNoStandaloneGoal = frame => assert.doesNotMatch(frame, /^goal (?:active|paused|complete|budgetLimited)\b/m, `Goal must be owned by the combined header:\n${frame}`);
   const goalLabel = "Start Goal";
   const goalLine = frame => frame.split("\n").find(line => /^goal  /.test(line));
-  const running = frame => /● Active.*Pause.*\d+:\d\d/.test(goalLine(frame) ?? "");
+  const running = frame => /^goal  running.*Pause.*\d+:\d\d/.test(goalLine(frame) ?? "") && frame.includes("Reason: Foreground execution started.");
+  const settled = (frame, manual = manualByEnvironment) => {
+    const line = goalLine(frame);
+    return line?.startsWith(manual ? "goal  paused " : "goal  stalled ") && line.includes("Pause") &&
+      /\d+:\d\d/.test(line) && frame.includes(manual ? "Automatic continuation is off." : "Next action is ready");
+  };
   const assertCompactOutcome = (frame, { bound = false, mutedPrefix } = {}) => {
     const rows = frame.split("\n");
     const index = rows.findIndex(line => /^todo(?:\s|$)/.test(line));
     assert.ok(index > 0, `compact Todo header must be visible:\n${frame}`);
     const header = rows[index];
     assert.match(header, /^todo\s+[▸▾]\s{2}0\/9 complete\b/, `Todo keeps the caret after its title and n/total on the left:\n${frame}`);
-    if (bound) assert.ok(running(frame), `Goal status and active clock stay together:\n${frame}`);
+    if (bound) assert.ok(running(frame) || settled(frame), `Goal status and active clock stay together:\n${frame}`);
     else assert.match(goalLine(frame), /Ready.*Ask me.*Start Goal/, "the saved Goal is visible before execution starts");
     const subtitle = rows[index - 2] ?? "";
     assert.ok(subtitle.trimStart().startsWith(objective.slice(0, 24)), `accepted Outcome is the subtitle:\n${frame}`);
@@ -295,6 +314,7 @@ export default function(pi){
     command("/reload");
     wait(() => existsSync(ready));
     const savedFrame = wait(frame => frame.includes(goalLabel) && frame.includes("Reloaded keybindings"));
+    writeFileSync(holdTurn, "");
     if (process.env.PI_TODO_TUI_MOUSE === "1" && legacyFirst) {
       const rows = savedFrame.split("\n");
       const y = rows.findIndex(row => row.includes(goalLabel)) + 1;
@@ -315,12 +335,14 @@ export default function(pi){
     assertCompactOutcome(bound, { bound: true, mutedPrefix });
     assertNoStandaloneGoal(bound);
     assert.equal(bound.split("\n").filter(line => /^todo(?:\s|$)/.test(line)).length, 1, "one compact header owns the bound Goal");
+    rmSync(holdTurn);
+    wait(frame => settled(frame));
 
     command("/harness-settings todo hide");
     const standalone = wait(frame => /^goal active \d+:\d{2}\b/m.test(frame) && !headerLine(frame));
     assert.match(standalone, new RegExp(`^goal active \\d+:\\d{2} ${objective.slice(0, 10)}`, "m"), "display off returns the clock to Goal's standalone line");
     command("/harness-settings todo show");
-    const combined = wait(frame => /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && running(frame));
+    const combined = wait(frame => /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && settled(frame));
     assertNoStandaloneGoal(combined);
 
     assert.equal(calls().length, 6, "starting queues one turn and changing display queues none");
@@ -348,7 +370,7 @@ export default function(pi){
     rmSync(ready, { force: true });
     command("/reload");
     wait(() => existsSync(ready));
-    const reloaded = wait(frame => frame.includes("Reloaded keybindings") && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && running(frame));
+    const reloaded = wait(frame => frame.includes("Reloaded keybindings") && /^todo\s+[▸▾]\s{2}0\/9 complete/m.test(frame) && settled(frame));
     assert.ok(goalLine(reloaded).includes(mouse ? "Autopilot" : "Ask me"));
     assertCompactOutcome(reloaded, { bound: true, mutedPrefix });
     assertNoStandaloneGoal(reloaded);
@@ -361,10 +383,13 @@ export default function(pi){
     assert.deepEqual(readFileSync(legacyEffects, "utf8").trim().split("\n").map(JSON.parse), ["factory", "shutdown", "factory", "shutdown", "factory", "shutdown"], "each reload must mask Plan again without leaking listeners");
     if (mouse) {
       clickControl("Pause");
-      wait(frame => /Paused.*Autopilot.*Resume/.test(goalLine(frame)));
+      wait(frame => /^goal  paused.*Autopilot.*Resume/.test(goalLine(frame) ?? ""));
       assert.equal(calls().length, 6);
+      writeFileSync(holdTurn, "");
       clickControl("Resume");
       wait(frame => running(frame) && calls().length === 7);
+      rmSync(holdTurn);
+      wait(frame => settled(frame));
       if (!manualByEnvironment) command("/goal settings auto-continue off");
       wait(frame => frame.includes("Manual · Auto-continue off") && goalLine(frame)?.includes("Continue"));
       clickControl("Continue");
@@ -373,7 +398,7 @@ export default function(pi){
       clickControl("···");
       wait(frame => frame.includes("Goal actions") && frame.includes("Decision history"));
       key("Escape");
-      wait(frame => !frame.includes("Goal actions") && running(frame));
+      wait(frame => !frame.includes("Goal actions") && settled(frame, true));
       assert.equal(calls().length, 8, "opening and dismissing the menu does not wake the Goal");
     }
   } finally {

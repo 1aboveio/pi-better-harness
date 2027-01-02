@@ -454,6 +454,7 @@ export async function pauseGate(
   if (wake?.kind === "human") return { allow: true, humanNeed: wake.reason, ...(wake.reviewSummary && { reviewSummary: wake.reviewSummary }) };
 
   const refusals: string[] = [];
+  const needs = new Map<string, string>();
   const byId = evidence?.units ?? new Map(units.filter(isRecord).map(unit => [String(unit.id), unit]));
   const reported = new Set<string>();
   for (const action of run.due) {
@@ -466,7 +467,11 @@ export async function pauseGate(
       continue;
     }
     // Older schedulers could report an unblock for a single held unit.
-    if (action.action === "unblock" && humanNeed(unit)) continue;
+    const need = action.action === "unblock" ? humanNeed(unit) : undefined;
+    if (need !== undefined && id !== null) {
+      needs.set(id, need);
+      continue;
+    }
     if (reported.has(id)) continue;
     reported.add(id);
     refusals.push(status === "blocked" && typeof unit.blockedReason === "string"
@@ -475,7 +480,9 @@ export async function pauseGate(
         : `unit ${id} is blocked ${unit.blockedReason}; the run retries it itself (${action.action})`
       : `unit ${id} is ${status || "unfinished"} with ${action.action} due`);
   }
-  if (refusals.length === 0) return { allow: true };
+  if (refusals.length === 0) return { allow: true, ...(needs.size > 0 && {
+    humanNeed: [...needs.values()].join("\n"),
+  }) };
   return {
     allow: false,
     message: `Workflow not released: the ${owner.name} run still has work it can do itself, so the goal stays active.\n` +

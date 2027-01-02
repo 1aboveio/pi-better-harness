@@ -511,7 +511,10 @@ function installGoal(pi: ExtensionAPI): void {
   let notifiedDecisionKey: string | undefined;
   let decisionKey: string | undefined;
   let decisionRevision = 0;
-  const decisionIdentity = ({ revision: _revision, ...view }: GoalDecision) => JSON.stringify(view);
+  const decisionIdentity = (view: Omit<GoalDecision, "revision">) => JSON.stringify([
+    view.goalId, view.state, view.reason, view.owner, view.nextAction, view.actionKey, view.waitUntil,
+    view.handoffRefused, view.actions,
+  ]);
 
   const unsubscribeDecision = onGoalDecisionRead(pi, (session, goalId) =>
     currentCtx?.sessionManager === session && (!goalId || goalId === decision?.goalId) ? decision : undefined);
@@ -530,7 +533,7 @@ function installGoal(pi: ExtensionAPI): void {
       activity: latestSnapshot, queued: decisionQueued, check: decisionCheck?.reason,
       observation: decisionObservation, work: decisionWork, completionSource: decisionSource,
     });
-    const key = JSON.stringify(projected);
+    const key = decisionIdentity(projected);
     if (key !== decisionKey || !decision) {
       decision = { ...projected, revision: ++decisionRevision };
       decisionKey = key;
@@ -560,11 +563,15 @@ function installGoal(pi: ExtensionAPI): void {
     decisionRevision = decision?.revision ?? 0;
     decisionKey = decision && decisionIdentity(decision);
     savedDecisionKey = notifiedDecisionKey = restored?.recorded && decisionIdentity(restored.recorded);
-    // A timed scheduler wait and an explicit handoff verdict remain attributable
-    // to their saved decision. Activity is always refreshed by its provider.
+    // Activity is refreshed by its provider. A runtime pause for a missing
+    // command can be checked against the current registry without invoking it.
     const prior = restored?.recorded;
-    decisionObservation = prior && ((prior.waitUntil && prior.waitUntil > Date.now()) ||
-        prior.handoffRefused || restored?.goal.pauseReason === "handback")
+    const command = decisionGoal?.status === "paused" && !decisionGoal.pauseReason && decisionSource === "runtime"
+      ? decisionGoal.command : undefined;
+    decisionObservation = command && typeof pi.getCommands === "function" && !commandAvailable(pi, command) ? missingCommandDecision(command.name)
+      : prior && (decisionGoal?.status === "active"
+        ? prior.handoffRefused || (prior.waitUntil && prior.waitUntil > Date.now())
+        : decisionGoal?.pauseReason === "handback" && !prior.handoffRefused)
       ? { state: prior.state, reason: prior.reason, owner: prior.owner, nextAction: prior.nextAction,
         ...(prior.actionKey && { actionKey: prior.actionKey }), ...(prior.waitUntil && { waitUntil: prior.waitUntil }),
         ...(prior.handoffRefused && { handoffRefused: true }) } : undefined;
@@ -607,7 +614,8 @@ function installGoal(pi: ExtensionAPI): void {
     refreshDecision(ctx);
   });
 
-  const setGoal = (goal: GoalSnapshot, ctx: ExtensionContext, source: GoalEntrySource, binding: "start" | "bind" | "adopt" = "start"): void => {
+  const setGoal = (goal: GoalSnapshot, ctx: ExtensionContext, source: GoalEntrySource, binding: "start" | "bind" | "adopt" = "start",
+    observation?: DecisionView): void => {
     executionGeneration += 1;
     lastAgentEvidence = null;
     const previous = getGoal(ctx);
@@ -618,7 +626,7 @@ function installGoal(pi: ExtensionAPI): void {
     decisionCheck = undefined;
     decisionQueued = undefined;
     if (previous?.goalId !== goal.goalId) decisionContinuation = null;
-    if (goal.status !== "paused" || goal.pauseReason !== "handback") decisionObservation = undefined;
+    decisionObservation = observation;
     if (panelGoal?.goalId !== goal.goalId) panelGoal = { goalId: goal.goalId, held: false };
     budgetedGoal = goal.status === "active" && goal.tokenBudget ? goal.goalId : undefined;
     // Bridge lifecycle after the raw Goal entry is durable. Harness may own the
@@ -807,12 +815,14 @@ function installGoal(pi: ExtensionAPI): void {
     return { ok: true, goal };
   };
 
+  function missingCommandDecision(name: string): DecisionView {
+    return { state: "stalled", reason: `/${name} is no longer registered at its original source.`,
+      owner: "You", nextAction: "Restore the original command before resuming." };
+  }
+
   const boundCommandReady = (goal: GoalSnapshot, ctx: ExtensionContext): boolean => {
     if (!goal.command || commandAvailable(pi, goal.command)) return true;
-    setGoal(goalWithStatus(goal, "paused"), ctx, "runtime");
-    decisionObservation = { state: "stalled", reason: `/${goal.command.name} is no longer registered at its original source.`,
-      owner: "You", nextAction: "Restore the original command before resuming." };
-    refreshDecision(ctx);
+    setGoal(goalWithStatus(goal, "paused"), ctx, "runtime", "start", missingCommandDecision(goal.command.name));
     if (decision) notifyGoal(ctx, describeGoalDecision(decision).join("\n"), "error");
     return false;
   };
@@ -2014,7 +2024,12 @@ function installGoal(pi: ExtensionAPI): void {
         if (boundOwner?.name === owner.name && boundOwner.path === owner.path) {
           const paused = goalWithStatus(goal, "paused", undefined, "handback");
           if (verdict?.allow && verdict.reviewSummary) paused.reviewSummary = verdict.reviewSummary;
-          setGoal(paused, ctx, "tool");
+          const need = verdict?.allow ? verdict.humanNeed : undefined;
+          const observation: DecisionView = paused.reviewSummary
+            ? { state: "stalled", owner: owner.name, reason: need ?? paused.reviewSummary, nextAction: "Review the findings before using /goal resume." }
+            : need ? { state: "needs-input", owner: "You", reason: need, nextAction: need }
+            : { state: "stalled", owner: owner.name, reason: warning ?? "Workflow handed back unfinished work.", nextAction: "Review the handoff before using /goal resume." };
+          setGoal(paused, ctx, "tool", "start", observation);
           resumeCommand = goal.command.name;
         }
       }
@@ -2283,6 +2298,7 @@ function installGoal(pi: ExtensionAPI): void {
     setSessionIdle(false);
     agentLoopActive = true;
     decisionQueued = undefined;
+    refreshDecision(ctx);
     clearIdleContinuation();
     continuationQueuedFor = null;
     lastAgentEvidence = null;
@@ -2486,7 +2502,7 @@ function installGoal(pi: ExtensionAPI): void {
         appendContinuationState({ ...previous, wake: { ...wake, reason } });
         const paused = goalWithStatus(goal, "paused", undefined, "handback");
         if (result.reviewSummary) paused.reviewSummary = result.reviewSummary;
-        setGoal(paused, ctx, "runtime");
+        setGoal(paused, ctx, "runtime", "start", decisionObservation);
         recordWorkflow(null);
         refreshDecision(ctx, true);
         return;

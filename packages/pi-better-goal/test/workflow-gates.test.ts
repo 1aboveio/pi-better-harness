@@ -82,7 +82,7 @@ function setup(t: TestContext, skill = "rush-issues") {
     await commands.get("goal")?.handler(`/skill:${skill} #1`, ctx);
     bindPlan();
   };
-  return { ctx, entries, handlers, commands, userMessages, notices, scheduler, plan, bindPlan, startGoal, run, text, runDir, skillDir, events: pi.events };
+  return { pi, ctx, entries, handlers, commands, userMessages, notices, scheduler, plan, bindPlan, startGoal, run, text, runDir, skillDir, events: pi.events };
 }
 
 function setupRealScheduler(t: TestContext) {
@@ -531,14 +531,22 @@ test("release_workflow is refused for a block the run retries itself, and allowe
   assert.deepEqual(retry.userMessages, sends);
   assert.deepEqual(runFiles(retry.runDir), files);
 
-  const hold = setup(t);
-  await hold.startGoal();
-  hold.plan([{ id: "7", status: "blocked", blockedReason: "human-decision", humanItem: 3, humanNeed: "Provide credentials" }, { id: "a", status: "succeeded" }]);
-  hold.scheduler([{ action: "unblock", unit: "7", detail: "unit 7 is blocked human-decision" }]);
-  const released = await hold.run("release_workflow");
+  const need = "Provide staging credentials";
+  retry.plan([{ id: "7", status: "blocked", blockedReason: "human-decision", humanItem: 3, humanNeed: need }, { id: "a", status: "succeeded" }]);
+  retry.scheduler([{ action: "unblock", unit: "7", detail: "unit 7 is blocked human-decision" }]);
+  const released = await retry.run("release_workflow");
   assert.equal((released.details as { released: boolean }).released, true);
-  assert.equal(currentGoalSnapshot(hold.ctx)?.status, "paused");
-  assert.equal(currentGoalSnapshot(hold.ctx)?.pauseReason, "handback");
+  assert.equal(currentGoalSnapshot(retry.ctx)?.status, "paused");
+  assert.equal(currentGoalSnapshot(retry.ctx)?.pauseReason, "handback");
+  assert.equal(currentWorkflowOwner(retry.entries), null);
+  const accepted = (await retry.run("get_goal")).details as { decision: GoalDecision };
+  assert.equal(accepted.decision.state, "needs-input");
+  assert.equal(accepted.decision.owner, "You");
+  assert.equal(accepted.decision.reason, need);
+  assert.equal(accepted.decision.nextAction, need);
+  await retry.handlers.get("session_tree")!({}, retry.ctx);
+  assert.deepEqual(((await retry.run("get_goal")).details as { decision: GoalDecision }).decision, accepted.decision);
+  assert.deepEqual(retry.userMessages, sends);
 
   const decision = setup(t);
   await decision.startGoal();
@@ -546,6 +554,37 @@ test("release_workflow is refused for a block the run retries itself, and allowe
   decision.scheduler([{ action: "unblock", unit: "8", detail: "decide it" }]);
   assert.match(decision.text(await decision.run("release_workflow")), /unit 8 is blocked human-decision item 1/);
   assert.equal(currentGoalSnapshot(decision.ctx)?.status, "active");
+});
+
+test("a runtime-paused Goal restores its missing command decision until the binding returns", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const saved = goalWithStatus(currentGoalSnapshot(h.ctx)!, "paused");
+  const getCommands = h.pi.getCommands;
+  h.pi.getCommands = () => [];
+  const decision: GoalDecision = {
+    goalId: saved.goalId, revision: 5, actions: [], state: "stalled",
+    reason: "/skill:rush-issues is no longer registered at its original source.", owner: "You",
+    nextAction: "Restore the original command before resuming.",
+  };
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(saved, "runtime") },
+    { type: "custom", customType: GOAL_DECISION_ENTRY, data: { version: 1, decision } });
+  const status = async () => ((await h.run("get_goal")).details as { decision: GoalDecision }).decision;
+  for (const event of ["session_tree", "session_start"]) {
+    await h.handlers.get(event)!({ reason: "reload" }, h.ctx);
+    assert.deepEqual(await status(), decision);
+  }
+  const before = h.userMessages.slice();
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.match(h.notices.at(-1)!, /no longer registered at its original source/);
+  assert.deepEqual(h.userMessages, before);
+
+  h.pi.getCommands = getCommands;
+  await h.handlers.get("session_tree")!({}, h.ctx);
+  const restored = await status();
+  assert.equal(restored.state, "paused");
+  assert.equal(restored.nextAction, "Use /goal resume.");
+  assert.deepEqual(h.userMessages, before);
 });
 
 test("release_workflow lets a quiet unit through and fails open when the scheduler cannot run", async (t) => {

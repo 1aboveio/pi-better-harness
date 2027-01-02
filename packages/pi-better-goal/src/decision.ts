@@ -72,9 +72,10 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
   } else if (continuation?.blocked) {
     result = view("paused", reason || "Automatic continuation limit reached.", "Review outstanding work, then use /goal resume.", "You");
   } else if (goal.status === "paused") {
-    result = observation ?? (goal.reviewSummary
+    result = (observation?.handoffRefused ? undefined : observation) ?? (goal.reviewSummary
       ? view("stalled", goal.reviewSummary, "Review the findings before using /goal resume.")
-      : view("needs-input", reason || "Workflow handed back unfinished work.", reason || "Review the handoff and provide the requested input.", "You"));
+      : reason ? view("needs-input", reason, reason, "You")
+      : view("stalled", "Workflow handed back unfinished work.", "Review the handoff before using /goal resume."));
   } else if (evidence.check) {
     result = view("recovering", evidence.check, "Wait for the check result. Inspect the original binding if it fails.");
   } else if (observation?.handoffRefused) {
