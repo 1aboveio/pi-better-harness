@@ -143,7 +143,7 @@ jobs:
           candidate_dir=$(mktemp -d)
           npm pack "pi-better-harness@$BASE" --registry=https://registry.npmjs.org/ --ignore-scripts --pack-destination "$base_dir"
           tar -xzf "$base_dir/pi-better-harness-$BASE.tgz" -C "$base_dir"
-          diff -u <(jq -S 'del(.version, .pi.video)' "$base_dir/package/package.json") <(jq -S 'del(.version, .pi.video)' "$WORKSPACE/package.json")
+          diff -u <(jq -S 'del(.version, .pi.image, .pi.video)' "$base_dir/package/package.json") <(jq -S 'del(.version, .pi.image, .pi.video)' "$WORKSPACE/package.json")
           node scripts/generate-harness-changelog.mjs
           cp "$WORKSPACE/README.md" "$WORKSPACE/CHANGELOG.md" "$WORKSPACE/package.json" "$base_dir/package/"
           archive="$candidate_dir/pi-better-harness-docs.tgz"
