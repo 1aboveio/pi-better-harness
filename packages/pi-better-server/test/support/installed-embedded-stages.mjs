@@ -227,10 +227,20 @@ export function windowsProcessSampler(launch = args => {
   };
 }
 
-export async function waitForDetachedExit(initial, { timeoutMs, gone, sample, now = () => performance.now(), pause = delay }) {
+function processGone(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    if (error.code === "ESRCH") return true;
+    throw error;
+  }
+}
+
+export async function waitForDetachedExit(initial, { timeoutMs, gone = processGone, sample, now = () => performance.now(), pause = delay }) {
   const deadline = now() + timeoutMs;
-  // A runner can start another helper after the pre-release inventory. Probe
-  // known PIDs cheaply, then require a fresh empty inventory within one budget.
+  // CIM can still list an exited runner or reveal a late helper. Probe known
+  // PIDs cheaply, then require a fresh empty inventory within one budget.
   let pending = initial;
   while (now() < deadline) {
     if (pending.every(row => gone(row.ProcessId))) {
