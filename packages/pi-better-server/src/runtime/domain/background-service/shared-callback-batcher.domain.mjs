@@ -543,7 +543,11 @@ export function createCallbackBatcher(host, options = {}) {
         }
         const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id) => Boolean(id)) };
         try {
-            const triggerTurn = representedItems.some(([, item]) => item.event.triggerTurn?.() !== false);
+            let triggerTurn = false;
+            for (const [, { event }] of representedItems) {
+                if (event.triggerTurn?.() !== false)
+                    triggerTurn = true;
+            }
             awaitingRun = triggerTurn && mode === "followUp" && gated;
             await host.sendMessage({
                 customType: "background-completion-batch",

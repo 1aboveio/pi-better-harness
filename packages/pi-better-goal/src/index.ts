@@ -1422,8 +1422,16 @@ function installGoal(pi: ExtensionAPI): void {
     const branch = request.goalId === null && request.goalAnchor ? ctx.sessionManager.getBranch() : [];
     const index = branch.findIndex(entry => entry.id === request.goalAnchor);
     const owner = request.goalId ?? (index >= 0 ? reconstructGoalSnapshot(branch.slice(0, index + 1))?.goalId : undefined);
-    request.allowed = goal ? owner === goal.goalId && isPokeable(goal) && automaticContinuation() &&
-      !continuation?.blocked && !continuation?.wake?.used.includes(backgroundWaitKey(request.wait)) : !owner;
+    request.allowed = !goal && !owner;
+    if (!isPokeable(goal) || owner !== goal.goalId || !automaticContinuation() || continuation?.blocked) return;
+    const key = backgroundWaitKey(request.wait);
+    const wake = wakeState(continuation?.wake);
+    if (wake.used.includes(key) || wake.sends >= MAX_AUTOMATIC_CONTINUATIONS) return;
+    // The callback and manual resume share the same durable interpretation cause.
+    appendContinuationState({ ...(continuation ?? createContinuationState(goal.goalId)),
+      wake: { ...wake, used: [...wake.used, key], sends: wake.sends + 1 } });
+    request.allowed = true;
+    refreshDecision(ctx);
   });
 
   pi.events.on(EVENT_REGISTER_PROVIDER, (provider) => {

@@ -633,7 +633,8 @@ export class BackgroundObservation {
           return "missing";
         });
         let waits = cached?.row.waits;
-        let grouped = cached?.row.grouped;
+        // Non-grouped rows omit the field, while the dependency query yields a boolean.
+        let grouped = cached?.row.grouped === true;
         if (dependencyVersion === undefined || !cached || cached.authority !== authority || cached.dependencyVersion !== dependencyVersion) {
           this.metrics.dependencyQueries++;
           work.waits++;

@@ -55,6 +55,27 @@ function recordingHost() {
   return { host, messages };
 }
 
+test("a mixed callback batch admits a grouped wake before handing off the results", async t => {
+  let groupedReserved = false;
+  const { host, messages } = recordingHost();
+  const sendMessage = host.sendMessage;
+  host.sendMessage = (...args) => {
+    assert.equal(groupedReserved, true, "each represented callback checks wake admission before sending");
+    return sendMessage(...args);
+  };
+  const batcher = createCallbackBatcher(host, { windowMs: 10_000 });
+  t.after(() => batcher.cancel());
+  batcher.enqueue(event("ordinary"));
+  batcher.enqueue(event("grouped", { source: "background-task", triggerTurn() {
+    groupedReserved = true;
+    return true;
+  } }));
+  assert.equal(await batcher.flush(), true);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.options.triggerTurn, true);
+  assert.match(messages[0]!.message.content, /grouped/);
+});
+
 for (const urgent of [false, true]) for (const succeeds of [false, true]) {
   test(`cancelled canonical batcher awaits ${urgent ? "urgent" : "ordinary"} ${succeeds ? "accepted" : "refused"} in-flight handoff`, async () => {
     let accept!: () => void, refuse!: (error: Error) => void;

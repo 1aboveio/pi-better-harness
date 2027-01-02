@@ -367,6 +367,9 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         const beforeGroupRedraw = historyReads;
         for (let i = 0; i < 60; i++) assert.match(render(34), /Database check/);
         assert.equal(historyReads, beforeGroupRedraw);
+        const { currentContinuationState } = await import("../../pi-better-goal/src/goal-state.ts");
+        const automaticSends = () => currentContinuationState(ctx, saved.goalId)?.wake?.sends ?? 0;
+        const beforeHandoff = automaticSends();
         await execute("bg_task_stop", { id: database.details.id });
         const settled = await waitForDecision(state => group(state)?.phase === "ready");
         assert.equal(settled.state, "waiting");
@@ -378,6 +381,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
             await delay(30);
         }
         assert.equal(waitHandoffs[0].options.triggerTurn, true);
+        assert.equal(automaticSends(), beforeHandoff + 1);
         assert.match(waitHandoffs[0].message.content, new RegExp(`${waitId} generation ${generation}`));
         assert.match(waitHandoffs[0].message.content, /failed/);
         assert.match(waitHandoffs[0].message.content, /cancelled/);
@@ -391,6 +395,11 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         idle = true;
         await emit("agent_settled");
         const revisions = {};
+        await commands.get("goal").handler("settings auto-continue off", ctx);
+        const beforeManual = messages.length;
+        await commands.get("goal").handler("resume", ctx);
+        assert.equal(messages.length, beforeManual, "a settled generation already handed off cannot start a second interpretation");
+        assert.equal((await decision()).manualWaitKey, undefined);
         for (const { id, terminalRevision } of group(settled).dependencies) {
             await execute("bg_task_status", { id });
             const operation = registered.details.dependencies.find(dep => dep.taskId === id);
@@ -399,6 +408,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         const ack = await execute("acknowledge_operation_result", { wait_id: waitId, generation,
             terminal_revisions: revisions, disposition: "continue", note: "Evidence interpreted" });
         assert.equal(ack.details?.phase, "consumed", JSON.stringify(ack.content));
+        await commands.get("goal").handler("settings auto-continue on", ctx);
         const wakeSwitch = "PI_BETTER_BACKGROUND_GROUPED_WAKE_DISABLED";
         const previousSwitch = process.env[wakeSwitch];
         process.env[wakeSwitch] = "1";
