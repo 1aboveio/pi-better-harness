@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { assertEmbeddedCancellationReceipt, assertEmbeddedCancellationReply, assertOwnedProcessesGone, backgroundLaunchKind, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource, windowsProcessSampler } from "./support/installed-embedded-stages.mjs";
+import { assertEmbeddedCancellationReceipt, assertEmbeddedCancellationReply, assertOwnedProcessesGone, backgroundLaunchKind, embeddedInvocation, executableIdentity, fixtureDeadlineMs, fixtureStage, foregroundReadyMs, ownedProcessLedger, requireTargetedPasses, sampleActiveRpc, stageResultRow, stageRun, targetedStages, verifyCaptureSource, waitForDetachedExit, windowsProcessSampler } from "./support/installed-embedded-stages.mjs";
 import { startContinuationModel } from "./support/subagent-offline-model.ts";
 
 test("launch diagnostics identify the failure without copying tool output", () => {
@@ -247,6 +247,36 @@ test("Windows process sampling reuses one host for fresh queries and discards a 
   } finally {
     await sampler.close();
   }
+});
+
+test("detached release waits for a late descendant and verifies a fresh inventory", async () => {
+  const runner = { ProcessId: 10 }, child = { ProcessId: 11 };
+  let now = 0, samples = 0;
+  const final = await waitForDetachedExit([runner], {
+    timeoutMs: 1000, now: () => now, pause: async ms => { now += ms; },
+    gone: pid => pid === runner.ProcessId || now >= 60,
+    sample: async () => {
+      samples++;
+      return { owned: now < 60 ? [child] : [], processes: [{ ProcessId: 99 }] };
+    },
+  });
+  assert.equal(samples, 2, "do not run a full inventory while a known PID is still live");
+  assert.deepEqual(final.processes, [{ ProcessId: 99 }]);
+  assert.deepEqual(final.owned, []);
+});
+
+test("detached release rejects lingering processes, failed samples and late empty answers", async () => {
+  let now = 0;
+  const options = { timeoutMs: 100, now: () => now, pause: async (ms: number) => { now += ms; }, gone: () => true };
+  await assert.rejects(waitForDetachedExit([{ ProcessId: 1 }], { ...options,
+    sample: async () => ({ owned: [{ ProcessId: 2 }], processes: [{ ProcessId: 2 }] }),
+  }), { code: "ETIMEDOUT" });
+  assert.equal(now, 100, "new samples share one deadline");
+  await assert.rejects(waitForDetachedExit([], { ...options, sample: async () => { throw new Error("CIM unavailable"); } }), /CIM unavailable/);
+  await assert.rejects(waitForDetachedExit([], { ...options, sample: async remaining => {
+    now += remaining + 1;
+    return { owned: [], processes: [] };
+  } }), { code: "ETIMEDOUT" });
 });
 
 test("an observed orphan prevents a clean teardown and creation identity distinguishes PID reuse", () => {

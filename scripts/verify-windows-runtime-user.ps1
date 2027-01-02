@@ -394,7 +394,7 @@ try {
             $drain = [WindowsCorporateCapture]::ReadEmbeddedDrain($timeline)
             if ($drain) {
                 $fields = $drain.Split("`t")
-                Write-Host "Windows Embedded release: before=$($fields[1]) remaining=$($fields[2]) new=$($fields[3]) exitedMs=$($fields[4]) sampledMs=$($fields[5])"
+                Write-Host "Windows Embedded release: before=$($fields[1]) firstSampleRemaining=$($fields[2]) new=$($fields[3]) exitedMs=$($fields[4]) sampledMs=$($fields[5])"
             }
             $phases = [WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($timeline)
             if ($phases) {
