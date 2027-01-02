@@ -8,10 +8,11 @@ import test, { type TestContext } from "node:test";
 
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
-import extension, { toolContext } from "./extension-fixture.js";
+import extension, { loadGoalExtension, toolContext } from "./extension-fixture.js";
 import { continuationStateEntry, createContinuationState, currentContinuationState, currentGoalSnapshot, goalSetEntry, goalWithStatus } from "../src/goal-state.js";
 import { currentWorkflowOwner } from "../src/workflow.js";
 import { GOAL_DECISION_ENTRY, replayGoalDecision, type GoalDecision } from "../src/decision.js";
+import { GOAL_DISPATCH_ENTRY, type DispatchReceipt } from "../src/dispatch-receipt.js";
 import { completionGate, pauseGate, runScheduler, schedulerWaitUntil, waitUntil, workflowWake } from "../src/workflow-gates.js";
 
 /** Stands in for resolve-issues' next-actions.mjs: prints the run's stub.json stdout and exits with its status. */
@@ -30,7 +31,7 @@ type Unit = Record<string, unknown>;
 
 const timersMocked = new WeakSet<TestContext>();
 
-function setup(t: TestContext, skill = "rush-issues") {
+function setup(t: TestContext, skill = "rush-issues", install = extension) {
   if (!timersMocked.has(t)) {
     timersMocked.add(t);
     t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
@@ -68,7 +69,7 @@ function setup(t: TestContext, skill = "rush-issues") {
     registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
     on(event: string, handler: (event: any, ctx: ExtensionContext) => any) { handlers.set(event, handler); },
   } as unknown as ExtensionAPI;
-  extension(pi);
+  install(pi);
   t.after(async () => { await handlers.get("session_shutdown")?.({}, ctx); });
 
   const scheduler = (due: Due[], exit = due.length > 0 ? 1 : 0) =>
@@ -82,7 +83,12 @@ function setup(t: TestContext, skill = "rush-issues") {
     await commands.get("goal")?.handler(`/skill:${skill} #1`, ctx);
     bindPlan();
   };
-  return { pi, ctx, entries, handlers, commands, userMessages, notices, scheduler, plan, bindPlan, startGoal, run, text, runDir, skillDir, events: pi.events };
+  const accept = (prompt = userMessages.at(-1)) => handlers.get("before_agent_start")?.({ prompt }, ctx);
+  const start = async (prompt = userMessages.at(-1)) => {
+    await handlers.get("agent_start")?.({}, ctx);
+    await handlers.get("message_start")?.({ message: { role: "user", content: prompt } }, ctx);
+  };
+  return { pi, ctx, entries, handlers, commands, userMessages, notices, scheduler, plan, bindPlan, startGoal, accept, start, run, text, runDir, skillDir, events: pi.events };
 }
 
 function setupRealScheduler(t: TestContext) {
@@ -375,7 +381,8 @@ test("scheduler finish is refused after a revision change in the same bound run"
 test("a second invocation of the same skill cannot complete the original Goal", async t => {
   const h = setup(t);
   await h.startGoal();
-  h.scheduler([{ action: "wait", unit: null, detail: "first run is unfinished" }]);
+  saveVerifiedPlan(h, [{ id: "1", status: "pending" }]);
+  h.scheduler([{ action: "start-review", unit: "1", detail: "first run is unfinished" }]);
   const owner = currentWorkflowOwner(h.entries)!;
   h.entries.push({ type: "custom", customType: "pi-better-workflow", data: { version: 1, kind: "set", owner } });
   const second = join(h.runDir, "..", "run-2");
@@ -391,6 +398,7 @@ test("a second invocation of the same skill cannot complete the original Goal", 
   assert.deepEqual(currentWorkflowOwner(h.entries), owner);
   await h.commands.get("goal")!.handler("pause", h.ctx);
   await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.match(h.userMessages.at(-1)!, /first run is unfinished/);
   assert.match(h.text(await h.run("update_goal", { status: "complete" })), /first run is unfinished/);
   h.scheduler([FINISH]);
   assert.equal(h.text(await h.run("update_goal", { status: "complete" })), "Goal marked complete.");
@@ -567,8 +575,11 @@ test("a runtime-paused Goal restores its missing command decision until the bind
     reason: "/skill:rush-issues is no longer registered at its original source.", owner: "You",
     nextAction: "Restore the original command before resuming.",
   };
-  h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(saved, "runtime") },
+  const receipt: DispatchReceipt = { version: 1, goalId: saved.goalId, id: "original-dispatch", actionKey: "original-action", phase: "accepted" };
+  h.entries.push({ type: "custom", customType: GOAL_DISPATCH_ENTRY, data: receipt },
+    { type: "custom", customType: "pi-better-goal", data: goalSetEntry(saved, "runtime") },
     { type: "custom", customType: GOAL_DECISION_ENTRY, data: { version: 1, decision } });
+  assert.deepEqual(replayGoalDecision(h.entries)?.decision, decision);
   const status = async () => ((await h.run("get_goal")).details as { decision: GoalDecision }).decision;
   for (const event of ["session_tree", "session_start"]) {
     await h.handlers.get(event)!({ reason: "reload" }, h.ctx);
@@ -584,6 +595,8 @@ test("a runtime-paused Goal restores its missing command decision until the bind
   const restored = await status();
   assert.equal(restored.state, "paused");
   assert.equal(restored.nextAction, "Use /goal resume.");
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.match(h.notices.at(-1)!, /Waiting for the original start receipt/);
   assert.deepEqual(h.userMessages, before);
 });
 
@@ -631,6 +644,8 @@ test("an accepted human handoff takes priority over a saved automatic retry cap"
   assert.match((await status()).details.decision.reason, /identical retries/);
   assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
 
+  const receipt: DispatchReceipt = { version: 1, goalId, id: "original-dispatch", actionKey: "original-action", phase: "accepted" };
+  h.entries.push({ type: "custom", customType: GOAL_DISPATCH_ENTRY, data: receipt });
   saveVerifiedPlan(h, [HOLD, { id: "9", status: "succeeded" }], 2);
   h.scheduler([HANDOFF]);
   const sends = [...h.userMessages];
@@ -640,6 +655,7 @@ test("an accepted human handoff takes priority over a saved automatic retry cap"
   const branch = structuredClone(h.entries);
   const replay = replayGoalDecision(branch)?.decision;
   const withoutProjection = replayGoalDecision(branch.filter(entry => entry.customType !== GOAL_DECISION_ENTRY))?.decision;
+  assert.deepEqual(replayGoalDecision(branch)?.dispatch, receipt);
   await h.handlers.get("session_tree")!({}, h.ctx);
   const reloaded = (await status()).details.decision;
   assert.deepEqual([live.details.decision, replay, withoutProjection, reloaded].map(view => [view?.state, view?.owner]),
@@ -767,6 +783,94 @@ test("#1372: /goal resume on the old active hold rechecks and reenters once", { 
   assert.equal(h.userMessages.length, before + 1);
   assert.match(h.userMessages.at(-1)!, /#1373.*--resume/);
   assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
+});
+
+test("recover an accepted workflow continuation by origin through reload", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  await h.commands.get("goal")!.handler("pause", h.ctx);
+  const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+  const wake = { sends: 2, used: ["earlier-action"], milestones: { runId: "run-1", revision: 3, open: ["1"] } };
+  h.entries.push({ type: "custom", customType: "pi-better-goal",
+    data: continuationStateEntry({ ...createContinuationState(goalId), wake }) });
+  saveVerifiedPlan(h, [{ id: "1", status: "pending" }], 3);
+  h.scheduler([{ action: "implement", unit: "1", detail: "Continue the recorded unit" }]);
+  const checks = join(h.skillDir, "checks");
+  writeFileSync(join(h.skillDir, "scripts", "next-actions.mjs"), STUB_SCHEDULER.replace(
+    'import { readFileSync } from "node:fs";',
+    `import { appendFileSync, readFileSync } from "node:fs"; appendFileSync(${JSON.stringify(checks)}, "check\\n");`,
+  ));
+  const files = runFiles(h.runDir);
+  const count = h.userMessages.length;
+  const command = (args: string) => h.commands.get("goal")!.handler(args, h.ctx);
+  const view = async () => (await h.run("get_goal")).details as { decision: GoalDecision };
+  await command("recheck");
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  assert.deepEqual(currentContinuationState(h.ctx, goalId)?.wake, wake);
+  assert.equal(h.userMessages.length, count);
+  const pending = command("resume");
+  await Promise.all([pending, command("resume"), command("recheck")]);
+  assert.equal(readFileSync(checks, "utf8"), "check\ncheck\n", "one explicit read and one shared recovery read");
+  assert.deepEqual(runFiles(h.runDir), files);
+  assert.equal(h.userMessages.length, count + 1);
+  const reservation = replayGoalDecision(h.entries)?.dispatch;
+  assert.equal(reservation?.phase, "reserved");
+  assert.doesNotMatch((await view()).decision.reason, /queued/i);
+  await h.accept("different input");
+  assert.equal(replayGoalDecision(h.entries)?.dispatch?.phase, "reserved");
+  await h.accept();
+  assert.equal((await view()).decision.state, "waiting");
+  const saved = structuredClone(h.entries);
+  assert.equal(replayGoalDecision(saved)?.dispatch?.id, reservation?.id);
+  assert.equal(replayGoalDecision(saved)?.decision.state, "waiting");
+  await h.handlers.get("session_start")!({ reason: "reload" }, h.ctx);
+  await Promise.all([command("resume"), command("recheck"), h.handlers.get("agent_settled")!({}, h.ctx)]);
+  t.mock.timers.tick(120_000);
+  assert.equal(h.userMessages.length, count + 1);
+  const recovered = currentContinuationState(h.ctx, goalId)?.wake;
+  assert.equal(recovered?.sends, 2);
+  assert.deepEqual(recovered?.used, ["earlier-action", reservation?.actionKey]);
+  assert.deepEqual(recovered?.milestones, wake.milestones);
+  await h.start();
+  assert.equal((await view()).decision.state, "running");
+  await command("pause");
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  assert.equal((await view()).decision.state, "paused");
+  assert.equal(h.userMessages.length, count + 1);
+});
+
+test("read-only rollback keeps the original action available and spends no send", async t => {
+  const { default: install } = await loadGoalExtension({ PI_BETTER_GOAL_DISABLE_WAKE: "1" });
+  const h = setup(t, "rush-issues", install);
+  await h.startGoal();
+  const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+  saveVerifiedPlan(h, [{ id: "1", status: "pending" }]);
+  h.scheduler([{ action: "implement", unit: "1", detail: "Continue the verified action" }]);
+  const count = h.userMessages.length;
+  const state = currentContinuationState(h.ctx, goalId);
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.match(h.text(await h.run("get_goal")), /Continue the verified action/);
+  assert.deepEqual(currentContinuationState(h.ctx, goalId), state);
+  assert.equal(replayGoalDecision(h.entries)?.dispatch, undefined);
+  assert.equal(h.userMessages.length, count);
+});
+
+test("a newer run of the same workflow receives zero stale recovery sends", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  saveVerifiedPlan(h, [{ id: "1", status: "pending" }]);
+  h.scheduler([{ action: "implement", unit: "1", detail: "Original work" }]);
+  await h.commands.get("goal")!.handler("pause", h.ctx);
+  const original = currentWorkflowOwner(h.entries)!;
+  const count = h.userMessages.length;
+  const pending = h.commands.get("goal")!.handler("resume", h.ctx);
+  h.entries.push({ type: "custom", customType: "pi-better-workflow", data: { version: 1, kind: "set", owner: original } });
+  const replacement = { version: 1, kind: "set", owner: original.name, path: join(h.runDir, "..", "replacement", "task-plan.json"), runId: "replacement" };
+  h.entries.push({ type: "custom", customType: "pi-better-workflow-plan", data: replacement });
+  await pending;
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  assert.deepEqual(h.entries.filter(entry => entry.customType === "pi-better-workflow-plan").at(-1)?.data, replacement);
+  assert.equal(h.userMessages.length, count);
 });
 
 test("#1372: reject false dependency claims, missing coverage and live work", async t => {
@@ -1258,7 +1362,8 @@ test("a scheduler deadline rechecks work before sending one continuation", { tim
     await sent;
     assert.equal(h.userMessages.length, before + cycle + 1, `${interruption}: the wake sends one continuation at the deadline`);
     assert.match(h.userMessages.at(-1) ?? "", /Continue the existing goal/);
-    await h.handlers.get("agent_start")?.({}, h.ctx);
+    await h.accept();
+    await h.start();
     await h.handlers.get("agent_end")?.({ messages: [] }, h.ctx);
   }
   const state = currentContinuationState(h.ctx, goalId);

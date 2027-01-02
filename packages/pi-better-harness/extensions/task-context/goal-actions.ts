@@ -60,6 +60,7 @@ export async function goalAction(pi: ExtensionAPI, ctx: ExtensionContext, target
     const options: Choice[] = [{ value: "details", label: "View goal details" }];
     if (goal?.status !== "complete") {
       options.push({ value: "mode", label: "Decision mode" });
+      if (goal) options.push({ value: "recheck", label: "Recheck original operation" });
       if (!goal?.command && !goal?.workflowBinding && !task.objective.startsWith("/")) options.push({ value: "edit", label: "Edit goal" });
       if (goal) options.push({ value: "budget", label: "Set token budget" });
     }
@@ -109,7 +110,7 @@ export async function goalAction(pi: ExtensionAPI, ctx: ExtensionContext, target
     return ctx.ui.notify(formatOutcome(task), "info");
   }
   if (!goal || (choice !== "edit" && choice !== "budget" && choice !== "cancel" && choice !== "complete" &&
-      choice !== "pause" && choice !== "resume" && choice !== "details")) return;
+      choice !== "pause" && choice !== "resume" && choice !== "recheck" && choice !== "details")) return;
   const request: GoalPanelStartRequest = { action: choice, sessionId, goalId: goal.goalId, value };
   pi.events.emit(GOAL_PANEL_START_EVENT, request);
   if (request.handled && choice === "cancel") target.save({ ...task, status: "cancelled" });

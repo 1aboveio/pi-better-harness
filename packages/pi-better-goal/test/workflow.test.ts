@@ -159,6 +159,13 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   const rushOwner = { name: "rush-issues", path: rushPath, role: "coordinator", planOwner: "workflow" };
   const runDir = join(dir, ".resolve-issues", "rush", "run-1");
   mkdirSync(runDir, { recursive: true });
+  mkdirSync(join(dir, "scripts"));
+  writeFileSync(join(dir, "scripts", "next-actions.mjs"), `
+    import { readFileSync } from "node:fs";
+    const run = process.argv[process.argv.indexOf("--run") + 1];
+    process.stdout.write(readFileSync(run + "/due.json", "utf8"));
+  `);
+  writeFileSync(join(runDir, "due.json"), JSON.stringify({ due: [] }));
   const planPath = join(runDir, "task-plan.json");
   writeFileSync(planPath, JSON.stringify({
     runId: "run-1", planRevision: 1, warehouseCanaryRequired: false,
@@ -291,6 +298,7 @@ test("an alias declaring workflow-alias-of binds its coordinator for goal handba
   assert.equal(entries.length, beforeResume);
   assert.equal(userMessages.length, before);
   writeFileSync(aliasPath, originalAlias);
+  writeFileSync(join(runDir, "due.json"), JSON.stringify({ due: [{ action: "implement", unit: "1", detail: "Continue unit 1" }] }));
   const resumed = await goalTools.get("goal_resume")!.execute("go-ahead", { reason: "authorize resolving the issues" }, undefined, undefined, toolContext(ctx));
   assert.equal((resumed.details as { ok: boolean }).ok, true, "the user's go-ahead resumes a handed-back goal");
   assert.equal(currentGoalSnapshot(ctx)?.goalId, goalId);

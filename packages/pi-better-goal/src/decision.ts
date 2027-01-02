@@ -1,8 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { hasUnverifiedActivity } from "./activity.js";
+import { dispatchDecision, restoreDispatch } from "./dispatch-receipt.js";
 import { reconstructGoalSnapshot, reconstructContinuationState, type ContinuationState } from "./goal-state.js";
 import { EXTENSION_NAME, type ActivitySnapshot, type GoalSnapshot } from "./types.js";
-import { ordinaryCause, wakeState, type Cause } from "./wake.js";
+import { ordinaryCause, wakeState } from "./wake.js";
 
 export const GOAL_DECISION_ENTRY = "pi-better-goal:decision";
 export const GOAL_DECISION_CHANGED = "pi-better-goal:decision-changed";
@@ -44,7 +45,7 @@ export interface DecisionEvidence {
   autoContinue: boolean;
   foreground?: boolean;
   activity?: ActivitySnapshot | null;
-  queued?: Cause | undefined;
+  dispatch?: DecisionView | undefined;
   check?: string | undefined;
   observation?: DecisionView | undefined;
   work?: DecisionWork | undefined;
@@ -71,7 +72,7 @@ function acceptedHandback(goal: GoalSnapshot, continuation?: ContinuationState |
 /** Presentation only. Every input is already observed by its owner. */
 export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEvidence): Omit<GoalDecision, "revision"> {
   const owner = goal.workflowBinding?.name ?? "Current session";
-  const { continuation, observation, queued, work } = evidence;
+  const { continuation, observation, dispatch, work } = evidence;
   const reason = continuation?.wake?.reason;
   const actions = work?.actions ?? [];
   const view = (state: GoalDecisionState, reason: string, nextAction: string, actor = owner): DecisionView =>
@@ -91,18 +92,18 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
     result = handback;
   } else if (continuation?.blocked) {
     result = view("paused", reason || "Automatic continuation limit reached.", "Review outstanding work, then use /goal resume.", "You");
+  } else if (evidence.check) {
+    result = view("recovering", evidence.check, "Wait for the check result. Inspect the original binding if it fails.");
   } else if (goal.status === "paused") {
     result = (observation?.handoffRefused ? undefined : observation) ?? (reason
       ? view("needs-input", reason, reason, "You")
       : view("stalled", "Workflow handed back unfinished work.", "Review the handoff before using /goal resume."));
-  } else if (evidence.check) {
-    result = view("recovering", evidence.check, "Wait for the check result. Inspect the original binding if it fails.");
   } else if (observation?.handoffRefused) {
     result = observation;
+  } else if (dispatch) {
+    result = dispatch;
   } else if (evidence.foreground) {
     result = view("running", "Foreground execution started.", "Continue the current Goal work.");
-  } else if (queued) {
-    result = { ...view("running", "Continuation queued.", queued.reason), actionKey: queued.key };
   } else if (observation?.state === "needs-input") {
     result = observation;
   } else if (evidence.activity && !hasUnverifiedActivity(evidence.activity) && evidence.activity.backgroundRunning) {
@@ -190,10 +191,13 @@ export function replayGoalDecision(entries: readonly EntryLike[], autoContinue =
     if (data?.kind === "set") { completionSource = data.source; break; }
   }
   const handback = acceptedHandback(goal, continuation);
-  const decision = handback
-    ? { goalId: goal.goalId, ...handback, actions: recorded?.actions ?? [], revision: recorded?.revision ?? 0 }
-    : recorded ?? { ...projectGoalDecision(goal, { continuation, autoContinue, completionSource }), revision: 0 };
-  return { goal, continuation, completionSource, recorded, decision,
+  const dispatch = restoreDispatch(entries, goal.goalId);
+  const projected = projectGoalDecision(goal, { continuation, autoContinue, completionSource,
+    ...(dispatch && { dispatch: dispatchDecision(dispatch, false, goal.workflowBinding?.name ?? "Current session") }) });
+  const decision = handback || (dispatch && goal.status === "active")
+    ? { ...projected, actions: recorded?.actions ?? projected.actions, revision: recorded?.revision ?? 0 }
+    : recorded ?? { ...projected, revision: 0 };
+  return { goal, continuation, completionSource, recorded, dispatch, decision,
     legacy: { status: goal.status, pauseReason: goal.pauseReason, wakeReason: continuation?.wake?.reason,
       nextAction: continuation?.wake?.nextAction, used: continuation?.wake?.used ?? [] } };
 }
