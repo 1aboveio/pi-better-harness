@@ -1,4 +1,4 @@
-import { writeFileSync, existsSync, watch } from "node:fs";
+import { writeFileSync, renameSync, existsSync, watch } from "node:fs";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 /** External model substitute; the production SDK and worker bootstrap remain real. */
@@ -66,10 +66,13 @@ export default function offline(pi: ExtensionAPI) {
           if (existsSync(capacityGate)) { watcher.close(); finish(); }
         });
       } else if (!resumed && turn === 2 && writerGate && !existsSync(writerGate)) {
-        writeFileSync(`${writerGate}.entered`, JSON.stringify({ pid: process.pid }));
         const watcher = watch(process.env.LAUNCH_WORKSPACE!, () => {
           if (existsSync(writerGate)) { watcher.close(); finish(); }
         });
+        const marker = `${writerGate}.entered`;
+        const pending = `${marker}.${process.pid}.tmp`;
+        writeFileSync(pending, JSON.stringify({ pid: process.pid }));
+        renameSync(pending, marker);
       } else if (resumed && turn === 1 && bootstrapGate && !existsSync(bootstrapGate)) {
         writeFileSync(`${bootstrapGate}.entered`, JSON.stringify({ pid: process.pid }));
         if (capacityGate) writeFileSync(`${bootstrapGate}.entered.${process.pid}`, JSON.stringify({ pid: process.pid }));
