@@ -56,6 +56,8 @@ Test this separately with competing real parents, concurrent single and batch re
 
 ## Scheduling and publishing
 
+**Amendment, 2027-01-02.** At the [ADR 0044](0044-npm-next-promotion.md) cutover, step 5 keeps using exact npm pins. Step 6 publishes verified bytes under `next`. After a maintainer trial, a separate manual dispatch moves `latest` through OIDC and completes the Git tags and releases. Only the final protected write job of each operation receives npm authority. The publication time target above covers automation. All qualification, digest, provenance and retry checks remain in force.
+
 1. Use one automatic concurrency group for pushes to `main` with `cancel-in-progress: false`. Keep the active run and only the newest pending SHA. If B and then C arrive while A runs, C replaces B and runs after A. B remains unqualified. A maintainer can submit B's full SHA through a protected manual entry point outside that group.
 2. For either trigger, verify that the selected SHA is the merge commit of a PR into `main` and that its required checks passed. Pin checkout, workload and reports to that SHA even when the dispatch ref differs. Run qualification in read-only jobs with their own timeouts, separate from the current five-minute marking job. Give these jobs no publish credentials.
 3. Compare job conclusions and reports against the required policy revision and suite manifest. Verify the full SHA, workload revision, package versions and digests of the candidate and its dependencies. Each required case must succeed and report measurements within budget. A skip, cancellation, timeout, missing report or mismatch blocks the tag. Only the final marking job may create `green/<full-sha>`. Never move an existing tag.
