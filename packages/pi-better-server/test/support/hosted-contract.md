@@ -72,6 +72,14 @@ out of the native lane. With a long private `PI_SERVER_TEST_BASE`, preload
 The preload addresses the same socket within each private test directory.
 It is for local test processes with a fixed working directory.
 
+The existing Linux Server `standalone` shard stages the optional SDK 1.12.0
+outside the checkout after its regular tests and uses the lockfile's Pi 1.0.0.
+Its focused cases cover daemon selection and live results, Embedded refusal,
+Direct foreground use, unsupported policy, and the real SDK checkpoint paths.
+The test subprocesses run inside a private network namespace with a private
+temporary directory. These checks supplement the shared comparison and the
+offline KV measurement.
+
 Run `test/durable-hosted.acceptance.ts` explicitly with `node --test` and the
 optional SDK on `NODE_PATH`. Its suffix falls outside the ordinary `.test.ts`
 selector. Run `test/durable-tool-authority.acceptance.mjs` explicitly with
