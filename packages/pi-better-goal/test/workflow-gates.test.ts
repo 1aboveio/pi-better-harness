@@ -873,33 +873,41 @@ test("review handoff reconciles a delivered exclusion with a bare prerequisite i
   const roster = units.filter(unit => unit.id !== "1455");
   const handoff = splitParentHandoff();
   const qualified = "1aboveio/pi-better-harness#1455";
+  const url = "https://github.com/1aboveio/pi-better-harness/issues/1455";
   const foreign = "1aboveio/other#1455";
   const accepted = (issue: string) => ({ issue, acceptanceStatus: "passed", acceptanceEvidence: "Recorded acceptance for #1455" });
   const cases = [
     { name: "bare exclusion", item: accepted("1455"), allow: true },
+    { name: "hash-prefixed local exclusion", item: accepted("#1455"), allow: true },
+    { name: "hash-prefixed local exclusion without a repository", item: accepted("#1455"), locator: {}, allow: true },
     { name: "qualified exclusion", item: accepted(qualified), allow: true },
+    { name: "qualified exclusion URL", item: accepted(url), allow: true },
     { name: "repository from legacy issue URL", item: accepted(qualified),
       locator: { specUrl: "https://github.com/1aboveio/pi-better-harness/issues/1425" }, allow: true },
+    { name: "saved ref supplies issue identity", item: { ...accepted("legacy-key"), ref: qualified }, allow: true },
     { name: "exact foreign prerequisite", item: accepted(foreign), prerequisite: foreign, allow: true },
     { name: "foreign repository for bare prerequisite", item: accepted(foreign), allow: false },
+    { name: "foreign issue takes precedence over a local ref", item: { ...accepted(foreign), ref: qualified }, allow: false },
     { name: "no repository binding", item: accepted(qualified), locator: {}, allow: false },
     { name: "unverified acceptance", item: { ...accepted(qualified), acceptanceStatus: "unverified" }, allow: false },
     { name: "no acceptance evidence", item: { ...accepted(qualified), acceptanceEvidence: " " }, allow: false },
     { name: "no settlement row", item: accepted(qualified), omitCoverage: true, allow: false },
     { name: "duplicate issue identity", item: accepted(qualified), duplicate: accepted("1455"), allow: false },
+    { name: "duplicate hash-prefixed identity", item: accepted("#1455"), duplicate: accepted(qualified), allow: false },
   ];
   for (const { name, item, allow, locator, prerequisite, omitCoverage, duplicate } of cases) {
-    const excluded = duplicate ? [item, duplicate] : [item];
-    const planUnits = prerequisite ? roster.map(unit => unit.id === "1428" ? { ...unit, dependsOn: ["1426", "1427", prerequisite] } : unit) : roster;
-    saveVerifiedPlan(h, planUnits, 212, { ...(locator ?? { specLocator }), excluded });
-    const settlement = handoff.settlement.filter(row => row.unit !== "1455");
-    if (!omitCoverage) settlement.push(...excluded.map(row => ({ unit: row.issue, status: "delivered", evidence: row.acceptanceEvidence })));
-    h.scheduler([{ ...handoff, settlement }]);
-    const gate = await pauseGate(h.entries, owner);
-    const wake = await workflowWake(h.entries, owner, { reserveProbe: () => assert.fail("unexpected live check") });
-    assert.equal(gate.allow, allow, name);
-    assert.equal(wake.kind, allow ? "human" : "unknown", name);
-    if (allow) assert.match(wake.reason, /#1429 acceptance depends on #1447/, name);
+    await t.test(name, async () => {
+      const excluded = duplicate ? [item, duplicate] : [item];
+      const planUnits = prerequisite ? roster.map(unit => unit.id === "1428" ? { ...unit, dependsOn: ["1426", "1427", prerequisite] } : unit) : roster;
+      saveVerifiedPlan(h, planUnits, 212, { ...(locator ?? { specLocator }), excluded });
+      const settlement = handoff.settlement.filter(row => row.unit !== "1455");
+      if (!omitCoverage) settlement.push(...excluded.map(row => ({ unit: row.issue, status: "delivered", evidence: row.acceptanceEvidence })));
+      h.scheduler([{ ...handoff, settlement }]);
+      const gate = await pauseGate(h.entries, owner);
+      const wake = await workflowWake(h.entries, owner, { reserveProbe: () => assert.fail("unexpected live check") });
+      assert.deepEqual({ release: gate.allow, wake: wake.kind }, { release: allow, wake: allow ? "human" : "unknown" });
+      if (allow) assert.match(wake.reason, /#1429 acceptance depends on #1447/);
+    });
   }
 });
 

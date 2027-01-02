@@ -747,6 +747,22 @@ function qualifiedIssueRef(value: unknown) {
     /^https?:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/issues\/(\d+)\b/.exec(ref) ?? undefined;
 }
 
+/** Follow the scheduler's issue, ref, id order. Keep the raw ID for settlement. */
+function excludedPrerequisiteId(item: Record<string, unknown>, id: string, repo?: string): string | undefined {
+  for (const value of [item.issue, item.ref, item.id]) {
+    if (value == null) continue;
+    const text = String(value).trim();
+    const qualified = qualifiedIssueRef(text);
+    if (qualified && qualified[1] !== repo) return undefined;
+    const digits = qualified?.[2] ?? (repo ? /^#?(\d+)$/.exec(text)?.[1] : undefined);
+    if (digits === undefined) continue;
+    const number = Number(digits);
+    return Number.isSafeInteger(number) && number > 0 ? String(number) : undefined;
+  }
+  // A plan without a repository can still name an exclusion by a local number.
+  return /^#\d+$/.test(id) ? id.slice(1) : undefined;
+}
+
 function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): Pick<WorkflowWake, "reason" | "reviewSummary" | "nextAction"> | undefined {
   if (action.unit !== null || !action.settlement?.length) return undefined;
   const covered = new Map<string, string>();
@@ -766,11 +782,8 @@ function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): Pick<
       const id = String(item.issue ?? item.id);
       if (excluded.has(id) || evidence.units.has(id)) return undefined;
       excluded.set(id, item);
-      const ref = qualifiedIssueRef(id);
-      if (ref && ref[1] === repo) {
-        const number = Number(ref[2]);
-        if (!Number.isSafeInteger(number) || number < 1) return undefined;
-        const bare = String(number);
+      const bare = excludedPrerequisiteId(item, id, repo);
+      if (bare !== undefined && bare !== id) {
         if (excludedAliases.has(bare) || evidence.units.has(bare)) return undefined;
         excludedAliases.set(bare, id);
       }
