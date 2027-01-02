@@ -570,6 +570,16 @@ test("declared CLI resolves launch primitives through static object properties",
     ["later string indices overwrite launchers and suppress binding defaults",
       'export const launch = { Worker, fork, 0: Worker, [1n]: fork, ..."ab" };',
       `${named} const { 0: Thread = launch.Worker, 1: start = launch.fork } = launch;`, "Thread", "start", false, true],
+    ["missing primitive properties use nested binding defaults", `const seed = { text: "ab", number: 42 };
+      const { text: { 2: Thread = Worker }, number: { missing: start = fork } } = seed;
+      export const launch = { Thread, start };`, named, "launch.Thread", "launch.start"],
+    ["explicit prototype fields participate in direct defaults", `const value = { __proto__: { Thread: Worker } };
+      const { Thread: W = class {}, missing: F = fork } = value;
+      export const launch = { W, F };`, named, "launch.W", "launch.F"],
+    ["inherited constructors suppress defaults for boxed primitives and rest copies", `const { constructor: W = Worker } = "ab";
+      const { ...rest } = {};
+      const { constructor: F = fork } = rest;
+      export const launch = { W, F };`, named, "launch.W", "launch.F", false],
     ["exported rest", 'const api = { Worker, fork, disabled: false }; export const { disabled, ...launch } = api;',
       named, "launch.Worker", "launch.fork"],
     ["nested rest with a computed exclusion and defaults", `const api = { runtime: { Worker, fork, extra: false } };
