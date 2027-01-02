@@ -150,6 +150,49 @@ for (const target of ["history", "provider"] as const) {
   });
 }
 
+test("an ordinary tool exception without a result hook reaches the provider and survives reopen", { timeout: 25_000 }, async t => {
+  for (const executor of ["native", "pi-durable"] as const) {
+    const env = makeEnv();
+    const first = await boot(t, env);
+    const { client, socket } = first;
+    const { sessionId } = await client.call({ type: "create_session", executor, cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
+    assert.ok(sessionId);
+    const observer = await Client.connect(socket);
+    t.after(() => observer.close());
+    assert.equal((await observer.request({ type: "subscribe", sessionId })).success, true);
+    await client.call({ type: "prompt", sessionId, message: "tool missing/subdir" });
+    await waitFor("settlement", () => observer.events.some(row => row.event.type === "agent_settled"));
+
+    const results = async (connection: DaemonClient) => (await connection.call({ type: "get_messages", sessionId })).data.messages
+      .filter((message: { role: string }) => message.role === "toolResult");
+    const messages = await results(client);
+    assert.equal(messages.length, 1);
+    const [result] = messages;
+    const content = [{ type: "text", text: `ENOENT: no such file or directory, open '${join(env.gateDir, "missing/subdir.started")}'` }];
+    assert.deepEqual({ content: result.content, details: result.details, isError: result.isError }, { content, details: {}, isError: true }, executor);
+    const events = observer.events.map(row => row.event);
+    const lifecycle = events.filter(event => event.toolCallId === result.toolCallId);
+    assert.deepEqual(lifecycle.map(event => event.type), ["tool_execution_start", "tool_execution_end"]);
+    assert.deepEqual(lifecycle[0].args, { name: "missing/subdir" });
+    assert.deepEqual(lifecycle[1].result, { content, details: {} });
+    assert.equal(lifecycle[1].isError, true);
+    const messageEnd = events.findIndex(event => event.type === "message_end" && event.message?.toolCallId === result.toolCallId);
+    assert.ok(messageEnd > events.indexOf(lifecycle[1]));
+    assert.deepEqual(events[messageEnd].message, result);
+
+    const requests = readFileSync(env.logFile + ".requests", "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1].filter((message: { role: string }) => message.role === "toolResult"), [result]);
+    assert.deepEqual(effects(env), ["missing/subdir"]);
+    await first.kill();
+    const { client: reopened } = await boot(t, env);
+    await reopened.call({ type: "open_session", sessionId });
+    assert.deepEqual(await results(reopened), [result]);
+    assert.deepEqual(effects(env), ["missing/subdir"]);
+    assert.equal(llmCalls(env).length, 2);
+  }
+});
+
 for (const scenario of [
   { name: "structured input", tool: "structuredContent: { sample: 42 }", hook: "{ details: { sample: event.structuredContent?.sample ?? null } }", details: { sample: 42 }, requests: 2, structured: { sample: 42 } },
   { name: "structured replacement", tool: "structuredContent: { sample: 42 }", hook: "{ structuredContent: { sample: 43 } }", details: {}, requests: 2, structured: { sample: 43 } },
