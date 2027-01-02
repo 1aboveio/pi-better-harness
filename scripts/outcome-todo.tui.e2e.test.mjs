@@ -56,15 +56,28 @@ export default function(pi) {
     status: i === 0 ? "in_progress" : "pending",
     ...(i === 1 ? { dependsOn: ["step_1"] } : {}),
   }));
+  const saveOutcome = `Please ${objective[0].toLowerCase()}${objective.slice(1)}.
+Save the goal without a checklist for now. These are the acceptance criteria:
+${doneWhen.map(term => `- ${term}`).join("\n")}
+Keep this boundary:
+${boundaries.map(term => `- ${term}`).join("\n")}`;
+  const saveChecklist = `${saveOutcome.replace("Save the goal without a checklist for now.", "Keep the saved goal and add the required checklist below.")}
+
+Add these Todo steps:
+${todo.map(term => `- ${term.step}`).join("\n")}`;
   writeFileSync(fixture, `import { appendFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createAssistantMessageEventStream } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
 function streamSimple(model, context) {
-  const last = context.messages.findLast(message => message.role === 'toolResult' || (message.role === 'user' && /SEED_OUTCOME|OFF_PROBE/.test(JSON.stringify(message))));
+  const textOf = message => typeof message.content === 'string' ? message.content : message.content.map(block => block.text ?? '').join('\\n');
+  const requests = [${JSON.stringify(saveOutcome)}, ${JSON.stringify(saveChecklist)}, 'OFF_PROBE'];
+  // A manual start can append a fresh turn after a previous tool result.
+  const turn = context.messages.slice(context.messages.findLastIndex(message => message.role === 'assistant') + 1);
+  const last = turn.findLast(message => message.role === 'toolResult' || (message.role === 'user' && requests.includes(textOf(message))));
   const system = context.messages.filter(message => message.role === 'system');
   const tools = context.tools ?? system.flatMap(message => message.toolsAdded ?? []);
   appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify({tools: tools.map(t => t.name), systemPrompt:context.systemPrompt ?? system.map(message => message.content), messages: context.messages})+'\\n');
-  const seed = last?.role === 'user' && JSON.stringify(last).includes('SEED_OUTCOME_TODO');
-  const outcomeOnly = last?.role === 'user' && JSON.stringify(last).includes('SEED_OUTCOME_ONLY');
+  const seed = last?.role === 'user' && textOf(last) === requests[1];
+  const outcomeOnly = last?.role === 'user' && textOf(last) === requests[0];
   const message = {role:'assistant',api:model.api,provider:model.provider,model:model.id,
     content: seed || outcomeOnly ? [{type:'toolCall',id:outcomeOnly?'seed-outcome':'seed-todo',name:'update_todo',arguments:{outcome:{objective:${JSON.stringify(objective)},doneWhen:${JSON.stringify(doneWhen)},boundaries:${JSON.stringify(boundaries)}},...(seed?{todo:${JSON.stringify(todo)}}:{})}}]
       : [{type:'text',text: last?.role === 'toolResult' ? 'Seed complete' : 'Probe complete'}],
@@ -217,14 +230,15 @@ export default function(pi){
     assert.equal(calls().length, 1);
     assert.ok(["update_todo", "get_todo"].every(name => calls()[0].tools?.includes(name)), JSON.stringify(calls()[0].tools));
 
-    command("SEED_OUTCOME_ONLY");
+    command(saveOutcome);
     wait(frame => frame.includes("Seed complete") && calls().length === 3);
-    assert.equal(calls()[2].messages.findLast(message => message.role === "toolResult")?.isError, false, "an outcome alone must be accepted without a checklist");
+    const outcomeResult = calls()[2].messages.findLast(message => message.role === "toolResult");
+    assert.equal(outcomeResult?.isError, false, `an outcome alone must be accepted without a checklist: ${JSON.stringify(outcomeResult?.content)}`);
     const outcomeOnly = wait(frame => goalLine(frame)?.includes("Ready") && frame.includes(objective.slice(0, 24)));
     assert.ok(outcomeOnly.includes(goalLabel), "Goal is visible as soon as the objective is saved without a checklist");
     assertNoHeader(outcomeOnly);
 
-    command("SEED_OUTCOME_TODO");
+    command(saveChecklist);
     const compact = wait(frame => /todo\s+[▸▾]\s{2}0\/9 complete/i.test(frame) && frame.includes("Seed complete"));
     assert.doesNotMatch(compact, /^\s*[▸▾]?\s*plan\s+\d+\/\d+/im);
     assert.equal(calls().length, 5, "each explicit seed turn makes one tool call and one follow-up");
@@ -270,10 +284,11 @@ export default function(pi){
       return header !== undefined && header.length > 40 && !frame.includes("EDITOR_BOUNDARY_SENTINEL");
     });
 
+    const todoRows = frame => frame.slice(frame.indexOf(headerLine(frame)));
     command("/harness-settings todo expand");
-    wait(frame => /Journey task 9/.test(frame) && /^todo\s+▾\s{2}0\/9 complete/m.test(frame));
+    wait(frame => /^todo\s+▾\s{2}0\/9 complete/m.test(frame) && /Journey task 9/.test(todoRows(frame)));
     command("/harness-settings todo collapse");
-    wait(frame => /^todo\s+▸\s{2}0\/9 complete/im.test(frame) && !frame.includes("Journey task 9"));
+    wait(frame => /^todo\s+▸\s{2}0\/9 complete/im.test(frame) && !todoRows(frame).includes("Journey task 9"));
     command("/harness-settings todo hide");
     wait(frame => !headerLine(frame));
     command("/harness-settings todo");
