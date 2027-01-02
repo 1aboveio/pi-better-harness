@@ -6,7 +6,7 @@ import { openKvSession, providers } from "./kv-session.mjs";
 import { startBackground } from "./kv-background.mjs";
 import { assertPrefix, enginePrompt, requestDigests, requestParts, toolNames } from "./kv-prefix.mjs";
 import { startEngine } from "./kv-engine.mjs";
-import { goal20kTrial, validateTrial } from "./kv-measurement.mjs";
+import { goal20kControlTrial, goal20kTrial, validateTrial } from "./kv-measurement.mjs";
 
 const longInput = "The cat sat on the mat. ".repeat(570);
 const goal = "Inspect the synthetic inventory";
@@ -35,7 +35,8 @@ for (const api of providers) test(`${api}: measured Goal cache reuse`, { timeout
   mkdirSync(work, { mode: 0o700 });
   const expected = goal20kTrial(api);
   const plan = expected.turns;
-  const report = { version: 1, case: "warm-kv-20k", provider: api, expected, status: "failed", turns: [], controls: [] };
+  const report = { version: 1, case: "warm-kv-20k", provider: api, candidate: process.env.PI_KV_CANDIDATE,
+    expected, status: "failed", turns: [], controls: [] };
   const started = performance.now();
   let engine;
   t.after(async () => {
@@ -44,10 +45,13 @@ for (const api of providers) test(`${api}: measured Goal cache reuse`, { timeout
     await engine?.close();
   });
   const captures = [];
+  const capturedTurns = [];
   const fixture = await openKvSession(t, api, { tools: ["get_goal", "update_goal", "goal_resume", "get_todo", "bg_task_spawn", "bg_task_status"] });
   const { session, capture, queueTool, outputs } = fixture;
-  const turn = async (id, text, count = 1) => {
-    const requests = await capture(id, () => session.prompt(text), count);
+  const turn = async (id, text, continuations = []) => {
+    const ids = [id, ...continuations];
+    const requests = await capture(id, () => session.prompt(text), ids.length);
+    capturedTurns.push(...ids);
     captures.push(...requests);
     return requests.at(-1);
   };
@@ -74,7 +78,7 @@ for (const api of providers) test(`${api}: measured Goal cache reuse`, { timeout
     assert.ok(historyContains(paused, "is paused"), "pause guidance missing");
     await turn("paused-question", "What remains to do? This is a question.");
     queueTool("goal_resume", { reason: "User explicitly asked to resume" });
-    await turn("resume", "Go ahead and resume the Goal.", 3);
+    await turn("resume", "Go ahead and resume the Goal.", ["resume-tool-result", "resume-follow-up"]);
     const resume = session.messages.findLast(message => message.role === "toolResult" && message.toolName === "goal_resume");
     assert.equal(resume?.details?.goal?.status, "active");
     await turn("resumed-conversation", "Summarize where we are now.");
@@ -87,7 +91,7 @@ for (const api of providers) test(`${api}: measured Goal cache reuse`, { timeout
     await turn("compaction-follow-up", "Check the summary once more.");
     await capture("reload", () => session.reload(), 0);
     await turn("reload-follow-up", "Continue after reload.");
-    assert.equal(captures.length, plan.length, "unexpected number of foreground turns");
+    assert.deepEqual(capturedTurns, plan.map(turn => turn.id), "captured foreground turns differ from committed trial");
 
     const path = `body.${requestParts(initial).key}`;
     assert.throws(() => assertPrefix(captures[1], rewriteSystem(captures[2]), "1417 system control"),
@@ -113,17 +117,15 @@ for (const api of providers) test(`${api}: measured Goal cache reuse`, { timeout
     validateTrial(expected, engine.identity, report.turns);
 
     // The engine still finds a long prefix after a late rewrite. The provider comparison must fail independently.
-    const controlTrial = Object.freeze({ trial: `${expected.trial}/controls`, slot: 0, turns: Object.freeze([
-      Object.freeze({ id: "late-rewrite", eligibility: "warm" }), Object.freeze({ id: "cache-erased", eligibility: "warm" }),
-    ]) });
+    const rewrite = goal20kControlTrial(expected, "late-rewrite");
     const last = captures.at(-1);
     const rewritten = structuredClone(last);
     const items = requestParts(rewritten).history;
     const end = items.at(-1);
     if (typeof end.content === "string") end.content += " A bounded rewrite.";
     else end.content.at(-1).text += " A bounded rewrite.";
-    const hit = await rowFor(controlTrial.trial, controlTrial.turns[0], rewritten);
-    validateTrial({ ...controlTrial, turns: [controlTrial.turns[0]] }, engine.identity, [hit]);
+    const hit = await rowFor(rewrite.trial, rewrite.turns[0], rewritten);
+    validateTrial(rewrite, engine.identity, [hit]);
     assert.throws(() => assertPrefix(last, rewritten, "late rewrite"), /late rewrite: cached prefix changed at body\./);
     report.controls.push({ id: "late-rewrite", observed: hit });
     // Intentionally use a small independent probe for the detector control.
@@ -133,8 +135,9 @@ for (const api of providers) test(`${api}: measured Goal cache reuse`, { timeout
     report.step = "cache-erased";
     await engine.observe(enginePrompt(short));
     await engine.reset();
-    const miss = await rowFor(controlTrial.trial, controlTrial.turns[1], short);
-    assert.throws(() => validateTrial({ ...controlTrial, turns: [controlTrial.turns[1]] }, engine.identity, [miss]), /reuse .* must exceed 0.95/);
+    const erased = goal20kControlTrial(expected, "cache-erased");
+    const miss = await rowFor(erased.trial, erased.turns[0], short);
+    assert.throws(() => validateTrial(erased, engine.identity, [miss]), /reuse .* must exceed 0.95/);
     report.controls.push({ id: "cache-erased", observed: miss });
     report.status = "passed";
   } catch (error) {

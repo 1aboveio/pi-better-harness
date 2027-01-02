@@ -1,0 +1,214 @@
+{
+  "version": 1,
+  "suite": "runtime-pr-v1",
+  "cases": [
+    { "id": "background-1", "seed": 1427, "limits": { "wallMs": 8000, "heartbeatMs": 3000, "cpuMs": 8000, "memoryBytes": 536870912, "fileDescriptors": 128, "processStarts": 8, "ioBytes": 134217728 } },
+    { "id": "background-16", "seed": 1427, "limits": { "wallMs": 10000, "heartbeatMs": 3500, "cpuMs": 10000, "memoryBytes": 536870912, "fileDescriptors": 128, "processStarts": 8, "ioBytes": 134217728 } },
+    { "id": "background-legacy", "limits": { "wallMs": 12000, "heartbeatMs": 4000, "cpuMs": 12000, "memoryBytes": 536870912, "fileDescriptors": 128, "processStarts": 8, "ioBytes": 134217728 } },
+    { "id": "policy-grants", "limits": { "wallMs": 20000, "heartbeatMs": 5000, "cpuMs": 16000, "memoryBytes": 805306368, "fileDescriptors": 256, "processStarts": 12, "ioBytes": 268435456 } },
+    { "id": "receipt-recovery", "limits": { "wallMs": 12000, "heartbeatMs": 4000, "cpuMs": 12000, "memoryBytes": 536870912, "fileDescriptors": 128, "processStarts": 8, "ioBytes": 134217728 } },
+    { "id": "expiry-backoff", "limits": { "wallMs": 12000, "heartbeatMs": 4000, "cpuMs": 12000, "memoryBytes": 536870912, "fileDescriptors": 128, "processStarts": 8, "ioBytes": 134217728 } },
+    { "id": "subagent-park-resume", "limits": { "wallMs": 50000, "heartbeatMs": 7000, "cpuMs": 40000, "memoryBytes": 2147483648, "fileDescriptors": 512, "processStarts": 100, "ioBytes": 1073741824 } },
+    { "id": "subagent-cancel", "limits": { "wallMs": 25000, "heartbeatMs": 6000, "cpuMs": 22000, "memoryBytes": 1073741824, "fileDescriptors": 256, "processStarts": 40, "ioBytes": 536870912 } },
+    { "id": "receipt-replay", "limits": { "wallMs": 20000, "heartbeatMs": 5000, "cpuMs": 16000, "memoryBytes": 1073741824, "fileDescriptors": 256, "processStarts": 40, "ioBytes": 536870912 } },
+    { "id": "runtime-cancel", "limits": { "wallMs": 25000, "heartbeatMs": 6000, "cpuMs": 22000, "memoryBytes": 1073741824, "fileDescriptors": 256, "processStarts": 40, "ioBytes": 536870912 } },
+    { "id": "kv-structure", "shard": "kv-structure", "limits": { "wallMs": 100000, "heartbeatMs": 7000, "cpuMs": 160000, "memoryBytes": 1610612736, "fileDescriptors": 512, "processStarts": 160, "ioBytes": 1073741824 } },
+    { "id": "kv-completions", "shard": "kv-completions", "seed": 42, "limits": { "wallMs": 113000, "heartbeatMs": 7000, "cpuMs": 360000, "memoryBytes": 1610612736, "fileDescriptors": 256, "processStarts": 24, "ioBytes": 536870912 } },
+    { "id": "kv-responses", "shard": "kv-responses", "seed": 42, "limits": { "wallMs": 113000, "heartbeatMs": 7000, "cpuMs": 360000, "memoryBytes": 1610612736, "fileDescriptors": 256, "processStarts": 24, "ioBytes": 536870912 } }
+  ],
+  "coveredEntries": {
+    "subagent-park-resume": [
+      "extension:packages/pi-better-subagents/index.ts",
+      "worker:packages/pi-better-server/src/runtime/domain/subagents/managed-worker.mjs",
+      "worker:packages/pi-better-server/src/runtime/domain/subagents/managed-launch-bootstrap.mjs"
+    ],
+    "receipt-recovery": [
+      "worker:packages/pi-better-server/src/runtime/embedded.ts",
+      "worker:packages/pi-better-server/src/runtime/query-worker.mjs"
+    ],
+    "runtime-cancel": [
+      "extension:packages/pi-better-background-tasks/src/index.ts",
+      "worker:packages/pi-better-server/src/runtime/domain/background-service/supervisor/generated/runner.mjs"
+    ]
+  },
+  "exemptions": [
+    {
+      "rationale": "The standalone status commands query a runtime once. Their CLI packaging and refusal diagnostics belong to the Server standalone and Subagent client tests.",
+      "entries": [
+        "bin:pi-better-background-tasks:pi-background-runtime-status:packages/pi-better-background-tasks/runtime-client/src/runtime/status-cli.mjs",
+        "bin:pi-better-subagents:pi-subagents-runtime-status:packages/pi-better-subagents/runtime-client/src/runtime/status-cli.mjs"
+      ]
+    },
+    {
+      "rationale": "Catalog and workspace recovery are user-invoked commands that exit after reporting or writing their result. They have no ongoing delivery loop.",
+      "entries": [
+        "bin:pi-better-harness:pi-agent-catalog:packages/pi-better-harness/bin/pi-agent-catalog.mjs",
+        "bin:pi-better-subagents:pi-agent-catalog:packages/pi-better-subagents/agent-catalog.mjs",
+        "bin:pi-better-subagents:pi-subagents-recover:packages/pi-better-subagents/bin/recover-workspace.mjs"
+      ]
+    },
+    {
+      "rationale": "Runtime Doctor checks a candidate or serving runtime on demand. runtime-doctor.test.ts and runtime-doctor-cli.test.ts run in the POSIX resource and Windows native lanes.",
+      "entries": [
+        "bin:pi-better-harness:pi-better-doctor:packages/pi-better-harness/bin/pi-better-doctor.mjs",
+        "extension:packages/pi-better-harness/extensions/runtime-doctor/index.ts"
+      ]
+    },
+    {
+      "rationale": "The Harness CLI handles setup and settings. cli.test.mjs and install-settings.test.mjs run against the minimum supported Node in the Pi compatibility lane.",
+      "entries": ["bin:pi-better-harness:pi-better-harness:packages/pi-better-harness/bin/pi-better-harness.mjs"]
+    },
+    {
+      "rationale": "Provisioning and the startup worker manage the installed runtime before a session can attach. The installed-entry and startup-install suites exercise build identity, installation and retry.",
+      "entries": [
+        "bin:pi-better-server:pi-better-server-install:packages/pi-better-server/scripts/install-local.mjs",
+        "worker:packages/pi-better-server/src/runtime/startup-worker.mjs"
+      ]
+    },
+    {
+      "rationale": "The daemon CLI and guardian own installed process identity and shutdown. The installed-entry and daemon-owner checks exercise those entry points. The common suite uses a source daemon fixture.",
+      "entries": [
+        "bin:pi-better-server:pi-better-server:packages/pi-better-server/src/cli.ts",
+        "extension:packages/pi-better-harness/extensions/harness-server/index.ts",
+        "worker:packages/pi-better-server/src/runtime/guardian.ts"
+      ]
+    },
+    {
+      "rationale": "Remote clients and detach commands need an attached host or terminal handoff. The Pi native remote compatibility check covers attachment and browsing. The common local workloads do not measure remote command forwarding.",
+      "entries": [
+        "bin:pi-better-harness:pi-remote:packages/pi-better-harness/bin/pi-remote.mjs",
+        "bin:pi-better-server:pi-remote:packages/pi-better-server/bin/pi-remote.mjs",
+        "extension:packages/pi-better-harness/extensions/server/detach.ts",
+        "extension:packages/pi-better-harness/extensions/server/remote.ts",
+        "extension:packages/pi-better-server/extensions/detach.ts",
+        "extension:packages/pi-better-server/extensions/remote-client.ts",
+        "worker:packages/pi-better-server/src/remote/process-runner.ts"
+      ]
+    },
+    {
+      "rationale": "SSH connection sharing and child cleanup need an actual OpenSSH master. The OpenSSH master and Windows Native lanes cover their respective transports.",
+      "entries": [
+        "extension:packages/pi-better-harness/extensions/ssh/index.ts",
+        "extension:packages/pi-better-ssh/src/index.ts",
+        "worker:packages/pi-better-ssh/src/process-runner.ts"
+      ]
+    },
+    {
+      "rationale": "These prompt, display and settings hooks do not own a shared runtime worker. Harness package tests cover instruction loading, Codex prompts, tool guards, settings and Recap. Recap also has a live Pi compatibility TUI check.",
+      "entries": [
+        "extension:packages/pi-better-harness/extensions/codex-model-prompt/index.ts",
+        "extension:packages/pi-better-harness/extensions/harness-instructions/index.ts",
+        "extension:packages/pi-better-harness/extensions/minimal-output/index.ts",
+        "extension:packages/pi-better-harness/extensions/project-context/index.ts",
+        "extension:packages/pi-better-harness/extensions/recap/index.ts",
+        "extension:packages/pi-better-harness/extensions/settings/index.ts",
+        "extension:packages/pi-better-harness/extensions/tool-call-guard/index.ts"
+      ]
+    },
+    {
+      "rationale": "Task Context owns local feedback and row-clear timers. The Harness task-context suite exercises its extension and session lifecycle separately from the shared runtime subscription budgets.",
+      "entries": ["extension:packages/pi-better-harness/extensions/task-context/index.ts"]
+    },
+    {
+      "rationale": "Read Aloud drives provider audio and playback from the foreground. Its package playback and client tests own that boundary.",
+      "entries": ["extension:packages/pi-better-read-aloud/src/index.ts"]
+    },
+    {
+      "rationale": "The UI extension and its compiler and browser workers require rendered pages. The installed Result Browser and isolated JSX Chromium checks exercise the packaged entry, page limits and stall recovery.",
+      "entries": [
+        "extension:packages/pi-better-ui/src/index.ts",
+        "worker:packages/pi-better-ui/runtime/compiler.mjs",
+        "worker:packages/pi-better-ui/src/jsx/compile-worker.ts",
+        "worker:packages/pi-better-ui/src/jsx/worker.js",
+        "worker:packages/pi-better-ui/src/jsx/worker.ts"
+      ]
+    },
+    {
+      "rationale": "The model router's package tests exercise routing, child requirements and price policy. The bundled Ollama entry is a third-party provider. The common suite uses the scripted Subagent provider.",
+      "entries": [
+        "extension:packages/pi-better-model-router/node_modules/pi-ollama-cloud/index.ts",
+        "extension:packages/pi-better-model-router/src/index.ts"
+      ]
+    },
+    {
+      "rationale": "The installed Harness wrappers select and retain a runtime generation. Installed generation checks exercise those wrappers. The common fixture invokes the standalone implementations beneath them.",
+      "entries": [
+        "extension:packages/pi-better-harness/extensions/background-tasks/index.ts",
+        "extension:packages/pi-better-harness/extensions/subagents/index.ts"
+      ]
+    },
+    {
+      "rationale": "Goal's retries and pause or resume decisions have package and goal-retry-runtime coverage. The common suite measures delivery with a separate, scripted owner.",
+      "entries": [
+        "extension:packages/pi-better-harness/extensions/goal/index.ts",
+        "extension:packages/pi-better-goal/src/index.ts"
+      ]
+    },
+    {
+      "rationale": "The native sandbox golden tests exercise policy enforcement and platform kernels. The common suite exercises the foreground consumption and revocation of policy grants.",
+      "entries": [
+        "extension:packages/pi-better-harness/extensions/sandbox/index.ts",
+        "extension:packages/pi-better-sandbox/index.ts"
+      ]
+    },
+    {
+      "rationale": "Supervisor and User Proxy require their foreground review surfaces and user decisions. The Supervisor browser and pending User Proxy proposal lanes exercise those controls.",
+      "entries": [
+        "extension:packages/pi-better-harness/extensions/supervisor/activate.ts",
+        "extension:packages/pi-better-harness/extensions/user-proxy/index.ts"
+      ]
+    },
+    {
+      "rationale": "Console resource discovery forks a single reader per inventory request and exits after returning it. Its workload is browser console discovery rather than task delivery.",
+      "entries": ["worker:packages/pi-better-harness/lib/console-resource-reader.mjs"]
+    },
+    {
+      "rationale": "The source runner, its generator and the non-Server copy are checked by runner fixture and drift tests. The common suite exercises the emitted Server runner.",
+      "entries": [
+        "worker:packages/pi-better-background-tasks/src/supervisor/emit-runner.mjs",
+        "worker:packages/pi-better-background-tasks/src/supervisor/generated/runner.mjs",
+        "worker:packages/pi-better-background-tasks/src/supervisor/runner.ts",
+        "worker:packages/pi-better-server/src/runtime/domain/background-service/supervisor/runner.domain.mjs"
+      ]
+    },
+    {
+      "rationale": "Direct workers have foreground ownership and a separate exit contract. The Foreground-owned Direct workers job runs the Direct smoke fixture.",
+      "entries": [
+        "worker:packages/pi-better-server/src/runtime/domain/subagents/direct-worker.mjs",
+        "worker:packages/pi-better-subagents/direct-worker.mjs"
+      ]
+    },
+    {
+      "rationale": "Maintenance, failure folding and isolated workspace preparation use separate workers. The terminal-failure worker suite and isolated workspace lane exercise those paths. The normal common launch and stop do not force maintenance or workspace preparation.",
+      "entries": [
+        "worker:packages/pi-better-server/src/runtime/domain/subagents/managed-failure-worker.mjs",
+        "worker:packages/pi-better-server/src/runtime/domain/subagents/registry-cleanup-worker.mjs",
+        "worker:packages/pi-better-server/src/runtime/domain/subagents/workspace-prepare-worker.mjs",
+        "worker:packages/pi-better-subagents/managed-failure-worker.mjs",
+        "worker:packages/pi-better-subagents/registry-cleanup-worker.mjs",
+        "worker:packages/pi-better-subagents/workspace-prepare-worker.mjs"
+      ]
+    },
+    {
+      "rationale": "These worker extension entries also serve standalone and confined launches. The task_runtime and worker-waits-kernel suites cover the guarded child tools and supported kernel boundaries. The common suite covers the Managed worker and its restricted bridge through park and resume.",
+      "entries": [
+        "worker:packages/pi-better-server/src/runtime/domain/subagents/task-runtime.mjs",
+        "worker:packages/pi-better-subagents/child-apply-patch.ts",
+        "worker:packages/pi-better-subagents/child-codemode.ts",
+        "worker:packages/pi-better-subagents/child-incidents.ts",
+        "worker:packages/pi-better-subagents/child-operations.ts",
+        "worker:packages/pi-better-subagents/child-ownership.ts",
+        "worker:packages/pi-better-subagents/child-process-list.ts",
+        "worker:packages/pi-better-subagents/child-steer.ts",
+        "worker:packages/pi-better-subagents/task-runtime.mjs"
+      ]
+    },
+    {
+      "rationale": "The standalone Managed bootstrap source is synchronized into the Server domain. The common Managed lifecycle cases run that Server copy. The standalone task_runtime suite exercises its bootstrap behavior separately.",
+      "entries": [
+        "worker:packages/pi-better-subagents/managed-launch-bootstrap.mjs",
+        "worker:packages/pi-better-subagents/managed-worker.mjs"
+      ]
+    }
+  ]
+}

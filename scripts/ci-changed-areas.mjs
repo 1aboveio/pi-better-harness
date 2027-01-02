@@ -20,6 +20,7 @@
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
+import { posix } from "node:path";
 
 export const AREA_NAMES = ["workspace", "sandbox", "windows", "server", "extensions", "resources", "ssh"];
 
@@ -40,7 +41,7 @@ const SHARED = [
 
 /** Paths whose change exercises a lane. Glob `**` spans directories. */
 const AREA_PATTERNS = {
-  workspace: ["packages/**", "scripts/**", "bin/**"],
+  workspace: ["packages/**", "scripts/**", "bin/**", ".pi/prompts/**", ".pi/extensions/**"],
   ssh: [
     "packages/pi-better-ssh/**",
     "packages/ssh-core/**",
@@ -241,11 +242,18 @@ const EXPLICIT_CODE = new Set(
     .filter((pattern) => !pattern.includes("*")),
 );
 
+function isPromptInput(file) {
+  return /(?:^|\/)(?:prompts|prompt-templates)\//.test(file) ||
+    /(?:^|\/)(?:AGENTS(?:\.override)?|CLAUDE|SYSTEM|APPEND_SYSTEM)\.md$/i.test(file) ||
+    file.startsWith("packages/pi-better-harness/extensions/harness-instructions/modules/") ||
+    file.startsWith("packages/pi-better-harness/lib/codex-models/");
+}
+
 function isCode(file) {
   // The catalog loads these Markdown files as agent definitions.
   if (file.startsWith("packages/pi-better-subagents/roles/")) return true;
-  if (file.startsWith("packages/pi-better-harness/lib/codex-models/")) return true;
-  if (file.startsWith("packages/pi-better-ui/skills/") || file.startsWith("packages/pi-better-ui/prompts/") || file.startsWith("packages/pi-better-ui/test/fixtures/domain/")) return true;
+  if (isPromptInput(file) || file.startsWith(".pi/extensions/")) return true;
+  if (file.startsWith("packages/pi-better-ui/skills/") || file.startsWith("packages/pi-better-ui/test/fixtures/domain/")) return true;
   return EXPLICIT_CODE.has(file) || !NOT_CODE.some((pattern) => pattern.test(file));
 }
 
@@ -295,8 +303,8 @@ export function selectAreas(changedFiles) {
   return areas;
 }
 
-/** Changed paths between the pull request base and HEAD, or null when unknown. */
-export function readChangedFiles(env = process.env) {
+/** Changed paths and modes between the pull request base and HEAD, or null when unknown. */
+function readChanges(env = process.env) {
   const base = env.GITHUB_BASE_REF || env.CI_BASE_REF;
   if (!base) {
     return null;
@@ -308,20 +316,102 @@ export function readChangedFiles(env = process.env) {
       if (parents !== `${env.CI_PR_BASE_SHA} ${env.CI_PR_HEAD_SHA}`) return null;
       range = "HEAD^1..HEAD";
     }
-    const output = execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", range], {
+    const output = execFileSync("git", ["diff", "--no-renames", "--raw", "-z", range], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    return output.split("\0");
+    const records = output.split("\0");
+    if (records.pop() !== "" || records.length % 2) throw new Error("Incomplete Git diff");
+    const changes = [];
+    for (let i = 0; i < records.length; i += 2) {
+      const modes = /^:(\d{6}) (\d{6}) [a-f0-9]+ [a-f0-9]+ [ADMT]$/.exec(records[i]);
+      if (!modes || !records[i + 1]) throw new Error("Unrecognized Git diff entry");
+      changes.push({ path: records[i + 1], oldMode: modes[1], newMode: modes[2] });
+    }
+    return changes;
   } catch (error) {
     console.error(`Could not diff against origin/${base}: ${error.message}`);
     return null;
   }
 }
 
+const prose = /^(?:README\.md|CONTRIBUTING\.md|docs\/(?!tests\/)[\w./-]+\.md)$/;
+
+function mayLoadProseAsPrompt(changed) {
+  // CI grants the skip before installing Pi. Prove from Git objects that the
+  // repository has no prompt source that can reach a prose path. Settings
+  // overrides and package filters can change which paths are enabled. Treat
+  // an unresolved configuration as code instead of reimplementing Pi here.
+  const jsonByBlob = new Map();
+  try {
+    for (const revision of ["HEAD^1", "HEAD^2", "HEAD"]) {
+      const records = execFileSync("git", ["ls-tree", "-r", "-z", revision], { encoding: "utf8" }).split("\0");
+      if (records.pop() !== "") throw new Error("Incomplete Git tree");
+      const entries = records.map(record => {
+        const entry = /^(\d{6}) (?:blob|commit) ([a-f0-9]+)\t([\s\S]+)$/.exec(record);
+        if (!entry) throw new Error("Unrecognized Git tree entry");
+        return { mode: entry[1], blob: entry[2], path: entry[3] };
+      });
+      const aliases = entries.filter(({ mode }) => mode === "120000" || mode === "160000").map(({ path }) => path);
+      if (aliases.some(path => path === ".pi" || isPromptInput(`${path}/`))) return true;
+      // Even an alias outside a conventional location can be reached through
+      // another resource, such as a linked skill directory or package input.
+      for (const { path, mode, blob } of entries) {
+        if (mode !== "120000") continue;
+        const link = execFileSync("git", ["cat-file", "blob", blob], { encoding: "utf8" });
+        if (!link || /[\\:\r\n\0]|^\//.test(link)) return true;
+        const target = posix.join(posix.dirname(path), link);
+        if (target === "." || target === ".." || target.startsWith("../") ||
+            aliases.some(alias => alias === target || alias.startsWith(`${target}/`) || target.startsWith(`${alias}/`)) ||
+            changed.some(file => file === target || file.startsWith(`${target}/`))) return true;
+      }
+      for (const { path, mode, blob } of entries) {
+        const settings = path === ".pi/settings.json";
+        if (!settings && posix.basename(path) !== "package.json") continue;
+        if (!/^100/.test(mode)) return true;
+        if (!jsonByBlob.has(blob)) {
+          const source = execFileSync("git", ["cat-file", "blob", blob], { encoding: "utf8" });
+          jsonByBlob.set(blob, JSON.parse(source.replace(/^\uFEFF/, "")));
+        }
+        const data = jsonByBlob.get(blob);
+        if (settings) {
+          if ([data.prompts, data.packages].some(list => list !== undefined && (!Array.isArray(list) || list.length))) return true;
+          continue;
+        }
+        const prompts = data.pi?.prompts;
+        if (prompts === undefined) continue;
+        if (!Array.isArray(prompts)) return true;
+        for (const declaration of prompts) {
+          // A plain package path confined to a conventional prompt directory
+          // can only expose paths already classified as code.
+          if (typeof declaration !== "string" || /^[!+~\/-]|[\\:*?\[\]{}]/.test(declaration)) return true;
+          const target = posix.join(posix.dirname(path), declaration);
+          if (target === ".." || target.startsWith("../") || !isPromptInput(`${target}/`) ||
+              aliases.some(alias => alias === target || alias.startsWith(`${target}/`) || target.startsWith(`${alias}/`))) return true;
+        }
+      }
+    }
+    return false;
+  } catch (error) {
+    console.error(`Could not exclude prompt inputs: ${error.message}`);
+    return true;
+  }
+}
+
+function selectRuntimeLifecycle(changes, promptRisk) {
+  // Require affirmative evidence from the exact PR tree. Unknown paths, an
+  // empty diff, and documentation fixtures all exercise the common suite.
+  const plainFile = /^(?:000000|100644)$/;
+  return !promptRisk && changes?.length && changes.every(({ path, oldMode, newMode }) =>
+    plainFile.test(oldMode) && plainFile.test(newMode) && prose.test(path) && !isCode(path)) ? "docs-only" : "run";
+}
+
 function main() {
-  const changed = readChangedFiles();
-  const areas = changed === null ? allAreas(true) : selectAreas(changed);
+  const changes = readChanges();
+  const changed = changes?.map(change => change.path) ?? null;
+  const exactPR = process.env.GITHUB_EVENT_NAME === "pull_request" && process.env.CI_PR_BASE_SHA && process.env.CI_PR_HEAD_SHA;
+  const promptRisk = exactPR && changed?.some(path => prose.test(path) && !isCode(path)) && mayLoadProseAsPrompt(changed);
+  const areas = changed === null || promptRisk ? allAreas(true) : selectAreas(changed);
   if (changed === null) {
     console.log("No usable base ref: every area is in scope.");
   } else {
@@ -331,7 +421,8 @@ function main() {
     }
   }
   const outputPath = process.env.GITHUB_OUTPUT;
-  const lines = AREA_NAMES.map((name) => `${name}=${areas[name]}`).join("\n");
+  const lifecycle = exactPR ? selectRuntimeLifecycle(changes, promptRisk) : "run";
+  const lines = [...AREA_NAMES.map((name) => `${name}=${areas[name]}`), `runtime_lifecycle=${lifecycle}`].join("\n");
   if (outputPath) {
     appendFileSync(outputPath, `${lines}\n`);
   } else {

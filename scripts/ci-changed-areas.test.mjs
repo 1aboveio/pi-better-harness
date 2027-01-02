@@ -15,6 +15,16 @@ test("official model prompt Markdown is executable input", () => {
   assert.ok(selectAreas(["packages/pi-better-harness/lib/codex-models/texts/digest.md"]).extensions);
 });
 
+test("prompt templates and instruction modules select the workspace checks", () => {
+  for (const path of [
+    ".pi/prompts/review.md",
+    ".pi/extensions/prompt-provider.ts",
+    "packages/pi-better-harness/extensions/harness-instructions/modules/engineering.md",
+    "packages/pi-better-harness/lib/prompt-revisions.mjs",
+  ]) assert.deepEqual(selected([path]), ["workspace"], path);
+  assert.deepEqual(selected(["docs/prompts/example.md"]), AREA_NAMES);
+});
+
 test("prose and local state select no lane", () => {
   assert.deepEqual(selected(["README.md", "docs/adr/0001-example.md", ".pi/settings.json"]), []);
 });

@@ -71,6 +71,140 @@ actual packaged Pi startup and idle samples for Embedded, Daemon and Direct.
 It links the runnable fixture, exact commands, raw counters and outstanding
 comparisons. Run this fixture locally with private state.
 
+## Common PR runtime lifecycle
+
+`runtime-lifecycle` runs four independent Ubuntu jobs for code PRs and manual
+CI runs. The existing `ci` check accepts a skip only for a nonempty prose diff
+between verified PR trees. Selector failure still runs the matrix and fails
+the aggregate. The aggregate validates each downloaded shard report against
+the checked-out revision and the committed manifest. CI retains per-case
+measurements, workload logs and the separate pinned-asset setup timings.
+Prompt templates and Harness instruction modules are runtime inputs even when
+they use Markdown. The selector checks both sides of a rename and allows the
+prose exception only for regular, non-executable Markdown in a prose location.
+
+Replay on Linux x64 with Node 24.14.1 and Python 3 after `npm ci`. Use a private
+`PI_KV_CACHE` and a fresh evidence directory for each invocation. Stage the
+pinned assets before disconnecting from the network.
+
+```sh
+node scripts/performance/runtime-inventory.mjs
+node scripts/performance/kv-engine.mjs --setup "$PI_KV_CACHE"
+node scripts/performance/run-runtime-lifecycle.mjs "$evidence"
+node scripts/performance/runtime-report.mjs validate "$evidence/report.json" \
+  scripts/performance/runtime-pr-cases.json "$(git rev-parse HEAD)"
+node --test scripts/runtime-lifecycle.test.mjs scripts/ci-changed-areas.test.mjs
+```
+
+Use `--shard lifecycle`, `--shard kv-structure`, `--shard kv-completions` or
+`--shard kv-responses` to replay the exact selection for one CI runner. Each
+reports only its own cases. Use `--case <id>` to replay one case. Append `--fault drop`, `--fault duplicate`,
+`--fault leak` or `--fault stall` to `--case background-1` for a negative control.
+Each command exits unsuccessfully. The publication assertions distinguish zero
+deliveries, two deliveries and a retained subscription. The stall trips the
+heartbeat limit and records which descendants were reaped. The inventory test
+adds a disposable extension and worker and checks that both are named in the
+failure.
+
+| Case | Boundary and budget |
+| --- | --- |
+| `background-1`, `background-16` | One completion through SQLite and the real subscription encoder. Vary unrelated sessions from 1 to 16 and old records from 0 to 1,000. Require one task lookup, one owner snapshot and zero unrelated notifications. Replay seeded attach/dispose and reordered frames. |
+| `background-legacy` | Existing terminal-publication tests count legacy maintenance separately and require zero legacy index checks in their publication window. |
+| `policy-grants` | Hold 1 and 16 admissions at the transport boundary. Require one publication for a snapshot request. Restrict and restore policy, then verify old grants are revoked and callbacks are disposed. |
+| `receipt-recovery`, `expiry-backoff` | Recover an exact Background result and persist the owner receipt. Advance virtual time for expiry and bounded retries. |
+| `receipt-replay` | Terminate the native owner after Pi persists the completion and before its receipt RPC reaches the Daemon. Reopen the same session, observe the same event ID, and require one transcript entry, terminal revision and execution. |
+| `subagent-park-resume`, `subagent-cancel` | Use the scripted provider with a real Managed Pi worker. Park and resume the saved conversation, or call `subagent_stop` while the original worker is still live. |
+| `runtime-cancel` | Exercise authorized Background cancellation through the runtime socket. |
+| `kv-structure` | Require all 25 named cases, including ordered conditioning checks, workflow and compaction cases, real Background/Subagent callbacks across both providers, and the lost-release watcher regression. |
+| `kv-completions`, `kv-responses` | Use isolated pinned CPU engines for the approximately 20K-token replay. Require all 14 foreground turns and all four controls per provider. Each of the 12 eligible warm turns must exceed 95% reuse. |
+
+The inventory reads workspace manifests and discovers worker entry files and
+direct `Worker` and `fork` registrations. It uses the installed TypeScript
+parser to read calls across lines and follow static local bindings of the Node
+launch primitives through imports, re-exports, object literals, and object rest
+and spread. Property declarations, reads, and destructuring use the same
+JavaScript string-key normalization for fixed primitive keys. Rest keeps only
+own properties and excludes the keys extracted by the binding. The resolver
+does not evaluate calls to user code or infer a member through an unresolved
+key that could replace or exclude it. It inspects declared first-party binaries
+and extensions regardless of filename suffix or general source scan exclusions.
+The pinned Pi package manager resolves declared files, directories, globs and
+overrides, and discovers conventional `extensions/` entries when a package has
+no `pi` manifest. An explicit manifest that omits extensions or sets an empty
+list disables that convention. Coverage is also required for trusted project
+extensions selected from `.pi/extensions/`
+or explicitly enabled through project settings, including local packages. Git
+checkouts use the index's file list and link targets so personal settings,
+ignore files and extensions cannot replace or hide tracked entries. Tracked
+project aliases retain their logical names and must resolve within the tracked
+tree. Exported source trees use
+the files in the snapshot. The resolver reads only local inventory metadata and
+never installs or imports extensions. Coverage is
+registered against each selected file. The inventory rejects source paths and
+symlink targets outside the checkout. Binaries with a recognized shell shebang
+retain their inventory entries without JavaScript parsing. Model Router's
+bundled Ollama entry keeps the path used in its packed package when the verified
+dependency file is hoisted in a source checkout.
+Use a statically resolvable relative URL based
+on `import.meta.url` for direct registrations. A local `const` and a
+`fileURLToPath` wrapper are supported. Missing or out-of-tree files fail the
+check. The two packed UI worker URLs are checked against their specific build
+sources in a source checkout. `runtime-pr-cases.json` assigns each exact entry
+to a case or exemption with a rationale for review. Generated runtime-client
+copies follow the canonical inventory.
+
+`runtime-report.mjs` exports `readManifest` and `validateRuntimeReport` for
+installed workload and release consumers. Version 1 reports identify the
+`candidate`, `suite` and `manifestVersion`. Each expected case ID occurs exactly
+once with `status: "passed"`, `trace`, `measurements`, `resources`, `limits` and
+its configured `seed`. Each consumer supplies its own manifest and candidate.
+Installed qualification can add package, artifact and baseline identities.
+Reused PR case IDs must preserve their domain evidence. Named cases require the
+exact passing test names. Publication cases require the trusted scale, seed,
+owner, lookup and delivery counts, and idle and terminal-replay trace events.
+Policy evidence requires all five passes and the one- and sixteen-grant scales.
+Producer-supplied limits cannot override these expectations. The `runtime-pr-v1`
+suite rejects case IDs without a measurement contract. Installed suites with
+their own suite ID still supply their own checks for installed-specific cases.
+
+The Linux watchdog runs the offline KV fixture with a fresh evidence directory.
+The child report binds the per-turn observations to the candidate, provider,
+trial and slot. The aggregate checks the pinned engine identities and turn
+eligibility from source, and requires the measured high-reuse rewrite and
+zero-reuse erase controls. Cold and first post-compaction prefills are recorded
+separately. The structural shard checks the explicit one-shot loadout change.
+The Harness workspace lane also checks one-shot activation and finish through
+each of Embedded, Direct and Managed for both serialized providers.
+
+The external Linux watchdog samples the isolated tree every 50 ms and adopts
+orphaned descendants for cleanup. RSS sums resident pages for sampled processes.
+CPU uses sampled process time and reaped process usage. I/O uses kernel `rchar`
+and `wchar`, including cached operations. A parent's counters include the
+children it has waited for. Samples combine the current tree's counters with
+the final counters of processes reaped by the watchdog. The process count
+combines sampled identities and observed Node spawn attempts. Short-lived native
+grandchildren can escape process-count sampling. Operation counts enforce the
+tighter amplification budgets.
+
+The legacy publication, Embedded receipt, receipt replay and Subagent
+cancellation workloads use Node's built-in TypeScript loader to bound module-open
+concurrency. The watchdog measures their entire startup, test execution and exit.
+The Background cancellation workload also uses the built-in TypeScript loader
+in its test process and child hosts, with native-first Jiti for the real Pi SDK
+extension load. Both socket cancellation assertions run under the same watchdog.
+The three KV shards use the built-in TypeScript loader and the workspace source
+resolver. They enable Jiti's native-first loading so Pi can load the real
+Harness extensions without eagerly transforming their TypeScript graph. The
+watchdog measures the whole startup and still checks the workload event loop.
+The two 20K CPU trials verify that b7550 uses batch 2048, microbatch 1024 and
+flash attention disabled. The installed trial uses its own microbatch size.
+
+For the two-minute target, compare the longest matrix path from `changes` to
+`ci` with the longest existing required path on the same candidate. Include
+checkout, locked install, pinned-asset setup, artifact upload and the aggregate
+download and verification. The reports include watchdog wall time and peak
+process-tree RSS. The hosted critical-path comparison requires Actions timing.
+
 ## Provider prefix and CPU KV reuse
 
 After `npm ci`, run the structural checks with a private temporary directory.
@@ -131,6 +265,7 @@ fixture's deadlines bound startup and HTTP exchanges, including response bodies.
 The structural fixture follows the local prompt-cache prototype's loopback
 provider approach. It adds default package selection, callback wakes, compaction
 evidence and the pinned engine replay.
+
 ## Installed 153K KV cache rehearsal
 
 Use a fresh private root and a private npm cache. Long POSIX fixture paths use

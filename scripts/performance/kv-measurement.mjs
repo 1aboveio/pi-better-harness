@@ -11,6 +11,11 @@ export function goal20kTrial(provider) {
   return Object.freeze({ trial: `goal-20k/${provider}`, slot: 0, minCold: 18_500, maxCold: 21_500, turns: goalTurns });
 }
 
+export function goal20kControlTrial(expected, id) {
+  assert.ok(["late-rewrite", "cache-erased"].includes(id), `Unknown KV measurement control: ${id}`);
+  return { trial: `${expected.trial}/controls`, slot: expected.slot, turns: [{ id, eligibility: "warm" }] };
+}
+
 // The manifest is supplied by the workload before capture. A report may not
 // invent a turn or use its own eligibility flags to waive a failed measurement.
 export function validateTrial(expected, identity, rows) {

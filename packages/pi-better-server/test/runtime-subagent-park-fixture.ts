@@ -3,21 +3,20 @@ import assert from "node:assert/strict";
 import { fork, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { defaultSandboxPermissions } from "../../pi-better-sandbox/permissions.ts";
 import { connect } from "node:net";
 import { WorkClient } from "../src/runtime/work-client.mjs";
-import { createServerArtifact } from "../src/startup/artifact.ts";
-import { stageLocalRuntime } from "../src/startup/stage-local.ts";
 import type { RuntimePlatform } from "../src/startup/managed-types.ts";
 import { inspectDaemonOwner, ownerIdentityVerified, ownerIsAlive, processMatchesStart, type DaemonOwnerIdentity } from "../src/daemon-owner.ts";
 import { onlyStatusProbeRemains } from "./support/runtime-status.ts";
 import { parkPhaseTrace } from "./support/park-phase-trace.ts";
 const { launchFixtureRequest } = await import(String("./support/launch-phase-probe.mjs"));
 
-type RecoveryScenario = "standalone" | "unavailable" | "parent" | "park" | "writer" | "claim" | "spawn" | "result" | "bootstrap" | "published" | "lease" | "tools" | "pressure";
+type RecoveryScenario = "standalone" | "unavailable" | "parent" | "park" | "writer" | "claim" | "spawn" | "result" | "bootstrap" | "published" | "lease" | "tools" | "cancel" | "pressure";
 
 function createFixtureRoot(): string {
   const base = resolve("../../.work/761");
@@ -25,10 +24,10 @@ function createFixtureRoot(): string {
   return mkdtempSync(join(base, "launch-"));
 }
 
-export function testContinuationRecovery(scenario: RecoveryScenario): void {
+export function testContinuationRecovery(scenario: RecoveryScenario, fixtureRoot = createFixtureRoot): void {
   const name = `managed worker continuation recovery: ${scenario}`;
   if (scenario !== "unavailable") {
-    test(name, { timeout: 60000 }, t => runScenario(scenario, t, createFixtureRoot()));
+    test(name, { timeout: 60000 }, t => runScenario(scenario, t, fixtureRoot()));
     return;
   }
 
@@ -40,6 +39,9 @@ export function testContinuationRecovery(scenario: RecoveryScenario): void {
       // so downloading Node and installing dependencies cannot consume the reconnect deadline.
       const platform = `${process.platform}-${process.arch}` as RuntimePlatform;
       const installRoot = join(root, "agent", "managed-runtime");
+      const [{ createServerArtifact }, { stageLocalRuntime }] = await Promise.all([
+        import("../src/startup/artifact.ts"), import("../src/startup/stage-local.ts"),
+      ]);
       const { seedFixtureNodeArchive } = await import(String("../../../scripts/test-support/remove-owned-fixture.mjs"));
       seedFixtureNodeArchive({ installRoot });
       await stageLocalRuntime({ artifact: createServerArtifact({ platform }), installRoot, signal: t.signal });
@@ -69,17 +71,22 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
   const env = { ...process.env,
     ...(scenario === "tools" ? { LAUNCH_POLICY: JSON.stringify({ state: "disabled", permissions: toolPolicy.main, subagentPermissions: toolPolicy.subagents, subagentTools: toolPolicy.subagentTools }) } : {}), PI_CODING_AGENT_DIR: agent, PI_SERVER_DIR: transport, TMPDIR: root,
     LAUNCH_BACKGROUND: scenario === "standalone" ? "0" : "1", LAUNCH_WORKSPACE: cwd, LAUNCH_ENTERED: entered, LAUNCH_RELEASE: release,
+    ...(scenario === "cancel" ? { CONTINUATION_CANCEL: "1" } : {}),
     ...(scenario === "bootstrap" ? { CONTINUATION_BOOTSTRAP_GATE: join(cwd, "resume-release") } : {}),
     ...(scenario === "pressure" ? { CONTINUATION_BOOTSTRAP_GATE: resumeGate, CONTINUATION_CAPACITY_GATE: capacityGate,
       CONTINUATION_DEPENDENCY_STARTS: dependencyStarts } : {}),
     ...(scenario === "writer" ? { CONTINUATION_WRITER_GATE: join(cwd, "writer-release") } : {}),
     ...(["claim", "spawn", "result", "published", "lease"].includes(scenario) ? { CONTINUATION_CRASH_POINT: scenario, CONTINUATION_CRASH_MARKER: join(cwd, "crashed") } : {}) };
   const execPath = process.env.PI_TEST_PRIVATE_RUNTIME_NODE ?? process.execPath;
-  let daemon = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  // Bound cold loader allocations while the daemon, parent and worker overlap.
+  const cancelNodeArgs = ["--max-semi-space-size=4", "--experimental-transform-types"];
+  const daemonLoader = scenario === "cancel" ? cancelNodeArgs : ["--import", "tsx"];
+  let daemon = fork(new URL("./support/work-daemon.ts", import.meta.url), [], { execPath, execArgv: daemonLoader, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
   let errors = ""; daemon.stderr!.on("data", data => { errors += data; });
   let parent: ReturnType<typeof fork> | undefined;
   let sibling: ReturnType<typeof fork> | undefined;
   const attempts: string[] = [];
+  let scenarioFailed = false;
   let bootstrapProof: Record<string, unknown> | undefined;
   let initialInstance: string | undefined;
   const runtimeOwners: DaemonOwnerIdentity[] = [];
@@ -90,6 +97,10 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
     }
   };
   const metaFor = (id: string) => JSON.parse(readFileSync(join(root, "pi-better-subagents/runs", id, "meta.json"), "utf8"));
+  const workerLog = (id: string) => {
+    const path = join(root, "pi-better-subagents/runs", id, "output.log");
+    return existsSync(path) ? readFileSync(path, "utf8").slice(-4000) : "";
+  };
   const terminal = async (id: string) => {
     // Recovered children have no exit listener; the current health pass is 15 s.
     const deadline = Date.now() + 20000;
@@ -115,9 +126,13 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
       trace?.mark("initial-daemon-hello");
       try { initialInstance = (await probe.ready).instanceId; } finally { probe.close(); }
       trace?.mark("initial-daemon-stop");
-      const stopped = once(daemon, "exit"); daemon.send("stop"); await stopped;
+      const stopped = once(daemon, "exit"); daemon.send("stop");
+      assert.deepEqual(await stopped, [0, null], "the source daemon must stop before the SDK launches its installed successor");
     }
-    parent = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    const parentLoader = scenario === "cancel"
+      ? [...cancelNodeArgs, "--import", new URL("./support/source-ts-loader.mjs", import.meta.url).href]
+      : ["--import", "tsx"];
+    parent = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: parentLoader, env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     parent.stderr!.on("data", data => { errors += data; });
     trace?.mark("sdk-parent-ready");
     const [ready] = await Promise.race([once(parent, "message"), once(parent, "exit").then(() => { throw new Error(errors); })]);
@@ -126,7 +141,7 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
       if (scenario === "standalone") { assert.match(String(message.error ?? JSON.stringify(message.result)), /did not authorize.*Background/); return { denied: true }; }
       assert.equal(message.error, undefined, `${message.stack ?? message.error}\n${errors}`); return message.result;
     };
-    const params = { prompt: "Execute fixture", role: "fixture", model: "openai/gpt-4.1", callback: false, tools: "read,bg_task_spawn,bg_task_status,bg_task_log,wait_for_operations,acknowledge_operation_result", skills: [] };
+    const params = { prompt: "Execute fixture", role: "fixture", model: "openai/gpt-4.1", callback: false, tools: scenario === "cancel" ? "read" : "read,bg_task_spawn,bg_task_status,bg_task_log,wait_for_operations,acknowledge_operation_result", skills: [] };
     if (scenario === "pressure") {
       assert.equal(ready.sessionId.length > 0, true);
       sibling = fork(new URL("./support/subagent-launch-sdk.mjs", import.meta.url), [], { execPath: process.execPath, execArgv: ["--import", "tsx"], env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
@@ -262,6 +277,36 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
     if (scenario === "standalone") { assert.equal(first.denied, true); return; }
     assert.equal(first.details.launched, true);
     attempts.push(first.details.runId);
+    if (scenario === "cancel") {
+      const id = first.details.runId;
+      const deadline = Date.now() + 15000;
+      while (!existsSync(entered)) {
+        assert.ok(Date.now() < deadline, `Worker did not reach the model before cancellation: ${workerLog(id)}\n${errors}`);
+        await delay(25);
+      }
+      const writer = metaFor(id);
+      assert.equal(JSON.parse(readFileSync(entered, "utf8")).pid, writer.pid);
+      assert.ok(processMatchesStart(writer.pid, writer.pidStartTime), "stop must target a live admitted worker");
+      const message = await launchFixtureRequest(parent, { key: "lifecycle-stop", tool: "subagent_stop", params: { id } });
+      assert.equal(message.error, undefined, message.stack);
+      assert.notEqual(message.result?.isError, true, JSON.stringify(message.result));
+      assert.equal((await terminal(id)).status, "killed");
+      assert.equal(Boolean(processMatchesStart(writer.pid, writer.pidStartTime)), false);
+      const db = new DatabaseSync(join(agent, "operation-coordinator.sqlite"), { readOnly: true });
+      try {
+        const row = db.prepare("SELECT record_json FROM assignment_outcomes WHERE assignment_id=?");
+        const outcomeDeadline = Date.now() + 5000;
+        let outcome;
+        while (!(outcome = row.get(id))) {
+          assert.ok(Date.now() < outcomeDeadline, "cancelled worker must publish its assignment outcome");
+          await delay(25);
+        }
+        assert.equal(JSON.parse(String(outcome.record_json)).outcome, "cancelled");
+        assert.equal(db.prepare("SELECT count(*) AS n FROM operations").get()?.n, 0);
+      } finally { db.close(); }
+      t.diagnostic(JSON.stringify({ runId: id, pid: writer.pid, terminal: "killed", assignment: "cancelled", operations: 0 }));
+      return;
+    }
     trace?.mark("sdk-parent-stop");
     const exited = once(parent, "exit"); parent.send({ stop: true }); await exited; parent = undefined;
     if (scenario === "writer") {
@@ -287,7 +332,12 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
     const parkedDeadline = Date.now() + 20000;
     trace?.mark("authoritative-park-file");
     while (!existsSync(join(root, "pi-better-subagents/runs", first.details.runId, "park.json"))) {
-      assert.ok(Date.now() < parkedDeadline, `Worker did not park: ${errors}`);
+      const meta = metaFor(first.details.runId);
+      // In this scenario the SDK launched the worker through the installed successor.
+      const servingFixtureDaemonExited = scenario !== "unavailable" && (daemon.exitCode !== null || daemon.signalCode !== null);
+      if (Date.now() >= parkedDeadline || !["running", "orphaned"].includes(meta.status) || servingFixtureDaemonExited) {
+        assert.fail(`Worker did not park (status=${meta.status}): ${workerLog(first.details.runId)}\n${errors}`);
+      }
       await delay(50);
     }
     if (restart) {
@@ -498,20 +548,23 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
     } finally { db.close(); }
     assert.notEqual(JSON.parse(readFileSync(`${entered}.continued`, "utf8")).pid, metaFor(first.details.runId).pid);
   } catch (error) {
+    scenarioFailed = true;
     trace?.report("failure");
     console.error("Managed launch scenario failed:", error, errors);
     throw error;
   } finally {
+    const cleanupErrors: unknown[] = [];
+    const clean = async (work: () => unknown) => { try { await work(); } catch (error) { cleanupErrors.push(error); } };
     trace?.mark("cleanup");
-    writeFileSync(release, "release");
+    await clean(() => writeFileSync(release, "release"));
     if (scenario === "pressure") {
-      writeFileSync(capacityGate, "release");
-      writeFileSync(resumeGate, "release");
+      await clean(() => writeFileSync(capacityGate, "release"));
+      await clean(() => writeFileSync(resumeGate, "release"));
     }
-    if (parent?.exitCode === null) { const exit = once(parent, "exit"); parent.send({ stop: true }); await exit; }
-    if (sibling?.exitCode === null) { const exit = once(sibling, "exit"); sibling.send({ stop: true }); await exit; }
-    if (daemon.exitCode === null) { const exit = once(daemon, "exit"); daemon.send("stop"); await exit; }
-    for (const id of attempts) {
+    await clean(() => stopFixtureChild(parent, { stop: true }));
+    await clean(() => stopFixtureChild(sibling, { stop: true }));
+    await clean(() => stopFixtureChild(daemon, "stop"));
+    for (const id of attempts) await clean(async () => {
       const meta = metaFor(id);
       if (processMatchesStart(meta.pid, meta.pidStartTime)) {
         try { process.kill(-meta.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
@@ -521,10 +574,10 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
           await delay(25);
         }
       }
-    }
+    });
     // On a failed assertion, clean up only captured, still-matching fixture
     // owners. A successful idle proof has already observed all of them exit.
-    for (const owner of [...runtimeOwners].reverse()) if (ownerIsAlive(owner)) {
+    for (const owner of [...runtimeOwners].reverse()) if (ownerIsAlive(owner)) await clean(async () => {
       assert.ok(ownerIdentityVerified(owner), "refuse to signal an unverified fixture runtime owner");
       try { process.kill(owner.pid, "SIGTERM"); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
@@ -533,8 +586,27 @@ async function runScenario(scenario: RecoveryScenario, t: import("node:test").Te
         assert.ok(Date.now() < cleanupDeadline, "fixture runtime did not stop; preserve its evidence directory");
         await delay(25);
       }
-    }
+    });
     // No owner may still write a checkpoint into the transport being removed.
-    rmSync(transport, { recursive: true, force: true });
+    if (!cleanupErrors.length) await clean(() => rmSync(transport, { recursive: true, force: true }));
+    if (cleanupErrors.length) {
+      if (!scenarioFailed) throw new AggregateError(cleanupErrors, "Managed launch fixture cleanup failed");
+      console.error("Managed launch scenario cleanup failed:", cleanupErrors);
+    }
   }
+}
+
+export function temporarySubagentFixture() {
+  return realpathSync(mkdtempSync(join(tmpdir(), "subagent-lifecycle-")));
+}
+
+async function stopFixtureChild(child: ReturnType<typeof fork> | undefined, command: object | string) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  let sendError: Error | null = null;
+  if (child.connected) child.send(command, error => { if (error) { sendError = error; child.kill("SIGTERM"); } });
+  const timeout = AbortSignal.timeout(3000);
+  const result = await Promise.race([exited, once(timeout, "abort").then(() => null)]);
+  if (result === null) { child.kill("SIGKILL"); await exited; throw new Error(`Fixture child ${child.pid} did not stop`); }
+  if (sendError && (sendError as NodeJS.ErrnoException).code !== "ERR_IPC_CHANNEL_CLOSED") throw sendError;
 }

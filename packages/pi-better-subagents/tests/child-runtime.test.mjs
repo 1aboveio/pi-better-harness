@@ -98,7 +98,15 @@ for (const group of [false, true]) {
       const { spawn } = require('node:child_process');
       const { writeFileSync } = require('node:fs');
       const child = spawn(process.execPath, ['-e', ${JSON.stringify(descendantSource)}], { stdio: 'inherit' });
-      process.on('SIGTERM', () => { ${group ? '' : "child.kill('SIGTERM');"} child.on('exit', () => { writeFileSync(${JSON.stringify(stopped)}, 'stopped'); process.exit(0); }); });
+      // A group signal can exit the descendant before this launcher handles SIGTERM.
+      const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve([code, signal])));
+      process.on('SIGTERM', async () => {
+        ${group ? '' : "child.kill('SIGTERM');"}
+        const [code, signal] = await exited;
+        if (code !== 0 || signal !== null) process.exit(1);
+        writeFileSync(${JSON.stringify(stopped)}, 'stopped');
+        process.exit(0);
+      });
       writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.pid, child.pid]));
       setInterval(() => {}, 1000);
     `);
