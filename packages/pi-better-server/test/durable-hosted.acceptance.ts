@@ -95,6 +95,7 @@ test("Durable cancellation preserves exactly the tool result committed before th
   const history = async () => (await client.call({ type: "get_entries", sessionId })).data.entries;
   const state = async () => (await client.call({ type: "get_state", sessionId })).data;
   const toolResults = async () => (await history()).filter((row: { message?: { role: string } }) => row.message?.role === "toolResult");
+  const assistants = async () => (await history()).filter((row: { message?: { role: string } }) => row.message?.role === "assistant");
   const before = gate(env, "before-commit");
   const after = gate(env, "after-commit");
   const commitBoundary = gate(env, "after-tool-commit");
@@ -119,6 +120,9 @@ test("Durable cancellation preserves exactly the tool result committed before th
   assert.equal(abortOutcome.status, "aborted");
   assert.equal(aborted.id, String(abortOutcome.result.entryId));
   assert.equal(llmCalls(env).length, 1);
+  const [original] = await assistants();
+  assert.equal(original.message.stopReason, "toolUse");
+  assert.equal((await assistants()).length, 1, "the aborted run retains only its actual assistant response");
 
   await client.call({ type: "prompt", sessionId, message: "tool after-commit" });
   await waitFor("second tool running", after.started);

@@ -74,7 +74,10 @@ It is for local test processes with a fixed working directory.
 
 Run `test/durable-hosted.acceptance.ts` explicitly with `node --test` and the
 optional SDK on `NODE_PATH`. Its suffix falls outside the ordinary `.test.ts`
-selector. For the real offline Durable cache workload, run
+selector. Run `test/durable-tool-authority.acceptance.mjs` explicitly with
+`node --import tsx --test` and the same SDK to probe abort handling through the
+SDK API. It separates a tool's observed return from the terminal abort and
+checks the request projection after reopen. For the real offline Durable cache workload, run
 `measure-hosted-input.mjs LLAMA_SERVER STORIES260K_GGUF 1 durable` with `tsx`
 and the same optional SDK. Set `PI_HOSTED_KV_REQUESTS` to a fresh private file.
 When using the Unix socket preload, set `PI_HOSTED_KV_SOCKET_PRELOAD` to its
