@@ -300,12 +300,22 @@ const launcherModules = new Map([["worker_threads", "Worker"], ["child_process",
 
 function makeLauncherResolver(checker, builtins) {
   const absent = Symbol("absent property");
+  const undefinedValue = Symbol("known undefined");
+  const restSource = Symbol("object rest source");
   const primitives = new Map([...launcherModules.values()].map(name => [name, Symbol(name)]));
   const requireNamespaces = new Map([...launcherModules].map(([module, binding]) => [module, new Map([[binding, primitives.get(binding)]])]));
   // Bound recursively composed keys even when many consts refer to the same value.
   let remaining;
-  const isKey = value => typeof value === "string" || typeof value === "number";
-  const keyOf = value => isKey(value) ? String(value) : undefined;
+  function keyOf(value) {
+    if (value === undefinedValue) return "undefined";
+    if (value === null) return "null";
+    switch (typeof value) {
+      case "string":
+      case "number":
+      case "bigint":
+      case "boolean": return String(value);
+    }
+  }
   const staticName = (name, active) => {
     if (ts.isComputedPropertyName(name)) return keyOf(fromNode(name.expression, active));
     if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text;
@@ -332,9 +342,7 @@ function makeLauncherResolver(checker, builtins) {
     if (ts.isBindingElement(declaration)) return fromBinding(declaration, active);
   }
   function fromBinding(binding, active) {
-    if (binding.dotDotDotToken || !ts.isObjectBindingPattern(binding.parent) || active.has(binding) || active.size >= 128 || --remaining < 0) return;
-    const name = staticName(binding.propertyName ?? binding.name, active);
-    if (name === undefined) return;
+    if (!ts.isObjectBindingPattern(binding.parent) || active.has(binding) || active.size >= 128 || --remaining < 0) return;
     const parent = binding.parent.parent;
     let receiver;
     active.add(binding);
@@ -343,13 +351,30 @@ function makeLauncherResolver(checker, builtins) {
       else if (ts.isVariableDeclaration(parent) && parent.parent.flags & ts.NodeFlags.Const && parent.initializer) {
         receiver = fromNode(parent.initializer, active);
       }
+      if (binding.dotDotDotToken) {
+        const excluded = new Set();
+        for (const sibling of binding.parent.elements) {
+          if (sibling === binding) break;
+          excluded.add(staticName(sibling.propertyName ?? sibling.name, active));
+        }
+        return { [restSource]: receiver, excluded };
+      }
+      const name = staticName(binding.propertyName ?? binding.name, active);
+      if (name === undefined) return;
+      const value = property(receiver, name, active);
+      if ((value === absent || value === undefinedValue) && binding.initializer) return fromNode(binding.initializer, active);
+      return value === absent ? undefinedValue : value;
     } finally { active.delete(binding); }
-    const value = property(receiver, name, active);
-    return value === absent && binding.initializer ? fromNode(binding.initializer, active) : value;
   }
-  function property(receiver, name, active) {
+  function property(receiver, name, active, ownOnly = false) {
+    if (--remaining < 0) return;
     if (receiver instanceof Map) return receiver.get(name) ?? absent;
     if (!receiver || typeof receiver !== "object") return;
+    if (restSource in receiver) {
+      if (receiver.excluded.has(name)) return absent;
+      const value = property(receiver[restSource], name, active, true);
+      return value === absent || !receiver.excluded.has(undefined) ? value : undefined;
+    }
     if (ts.isSourceFile(receiver)) {
       const module = checker.getSymbolAtLocation(receiver);
       if (!module) return;
@@ -359,23 +384,29 @@ function makeLauncherResolver(checker, builtins) {
     if (!ts.isObjectLiteralExpression(receiver) || active.has(receiver)) return;
     active.add(receiver);
     try {
+      let prototype;
       // Later own properties win. An unknown spread or computed key may
       // replace the requested property, so only continue past proven absence.
       for (let index = receiver.properties.length - 1; index >= 0; index--) {
         const field = receiver.properties[index];
         if (ts.isSpreadAssignment(field)) {
-          const spread = property(fromNode(field.expression, active), name, active);
+          const spread = property(fromNode(field.expression, active), name, active, true);
           if (spread !== absent) return spread;
           continue;
         }
         const key = staticName(field.name, active);
         if (key === undefined) return;
+        // An uncomputed __proto__ initializer sets the prototype, not an own field.
+        if (key === "__proto__" && ts.isPropertyAssignment(field) && !ts.isComputedPropertyName(field.name)) {
+          prototype = field.initializer;
+          continue;
+        }
         if (key !== name) continue;
         if (ts.isPropertyAssignment(field)) return fromNode(field.initializer, active);
         if (ts.isShorthandPropertyAssignment(field)) return fromSymbol(checker.getShorthandAssignmentValueSymbol(field), active);
         return;
       }
-      return absent;
+      return prototype && !ownOnly ? property(fromNode(prototype, active), name, active) : absent;
     } finally { active.delete(receiver); }
   }
   function fromNode(node, active) {
@@ -384,22 +415,49 @@ function makeLauncherResolver(checker, builtins) {
     if (ts.isObjectLiteralExpression(node)) return node;
     if (ts.isStringLiteralLike(node)) return node.text;
     if (ts.isNumericLiteral(node)) return Number(node.text);
+    if (ts.isBigIntLiteral(node) && node.text.length <= 16_384) {
+      try { return BigInt(node.text.slice(0, -1)); } catch { return; }
+    }
+    if (node.kind === ts.SyntaxKind.NullKeyword) return null;
+    if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
+    if (ts.isVoidExpression(node)) return undefinedValue;
     active.add(node);
     try {
-      if (ts.isPropertyAccessExpression(node)) return property(fromNode(node.expression, active), node.name.text, active);
-      if (ts.isElementAccessExpression(node)) {
-        const member = keyOf(fromNode(node.argumentExpression, active));
-        if (member !== undefined) return property(fromNode(node.expression, active), member, active);
+      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        const member = ts.isPropertyAccessExpression(node) ? node.name.text : keyOf(fromNode(node.argumentExpression, active));
+        if (member === undefined) return;
+        const value = property(fromNode(node.expression, active), member, active);
+        return value === absent ? undefinedValue : value;
       }
       if (ts.isIdentifier(node)) {
         const symbol = checker.getSymbolAtLocation(node);
+        if (node.text === "undefined" && !symbol?.declarations?.length) return undefinedValue;
         return symbol ? fromSymbol(symbol, active) : primitives.get(node.text);
       }
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      if (ts.isPrefixUnaryExpression(node)) {
+        const value = fromNode(node.operand, active);
+        if (node.operator === ts.SyntaxKind.PlusToken && typeof value === "number") return +value;
+        if (typeof value === "number" || typeof value === "bigint") {
+          if (node.operator === ts.SyntaxKind.MinusToken) return -value;
+          if (node.operator === ts.SyntaxKind.TildeToken) return ~value;
+        }
+      }
+      if (ts.isBinaryExpression(node) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken].includes(node.operatorToken.kind)) {
         const left = fromNode(node.left, active);
         const right = fromNode(node.right, active);
+        if (node.operatorToken.kind === ts.SyntaxKind.MinusToken) {
+          if (typeof left === "number" && typeof right === "number") return left - right;
+          if (typeof left === "bigint" && typeof right === "bigint") return left - right;
+          return;
+        }
         if (typeof left === "number" && typeof right === "number") return left + right;
-        if (isKey(left) && isKey(right)) return joinKey(String(left), String(right));
+        if (typeof left === "bigint" && typeof right === "bigint") return left + right;
+        if (typeof left === "string" || typeof right === "string") {
+          const first = keyOf(left);
+          const last = keyOf(right);
+          if (first !== undefined && last !== undefined) return joinKey(first, last);
+        }
       }
       if (ts.isTemplateExpression(node)) {
         let text = node.head.text;
@@ -424,7 +482,7 @@ function makeLauncherResolver(checker, builtins) {
   return node => {
     remaining = 1024;
     const value = fromNode(node, new Set());
-    return typeof value === "symbol" && value !== absent ? value.description : undefined;
+    if (typeof value === "symbol" && primitives.get(value.description) === value) return value.description;
   };
 }
 

@@ -529,7 +529,7 @@ test("local launch bindings reach real Worker and fork targets across module rel
   assert.throws(() => discoverRuntimeEntries(root), /scripts\/main\.mjs:1: Worker entry must be a static relative URL/);
 });
 
-test("declared CLI resolves launch primitives through static object properties", t => {
+test("declared CLI resolves launch primitives through static object properties", async t => {
   const root = realpathSync(fixture(t));
   const workspace = join(root, "packages", "fixture");
   mkdirSync(workspace, { recursive: true });
@@ -557,7 +557,43 @@ test("declared CLI resolves launch primitives through static object properties",
     ["later spread wins", `export const launch = { Worker, fork, ...${fake} };`, named, "launch.Worker", "launch.fork", false],
     ["unknown spread blocks inference", `function extra() { return ${fake}; } export const launch = { Worker, fork, ...extra() };`,
       named, "launch.Worker", "launch.fork", false],
-  ]) {
+    ["exported rest", 'const api = { Worker, fork, disabled: false }; export const { disabled, ...launch } = api;',
+      named, "launch.Worker", "launch.fork"],
+    ["nested rest with a computed exclusion and defaults", `const api = { runtime: { Worker, fork, extra: false } };
+      const { runtime: { [\`ex\${"tra"}\`]: extra, ...keep } } = api;
+      const { nothing = keep } = {};
+      export const launch = { api: { ...nothing } };`,
+      'import { api } from "./relay.mjs"; const { api: { Worker: Thread, fork: start } } = api;', "Thread", "start"],
+    ["explicit undefined allows defaults through a rest copy", `const api = { Worker: undefined, fork: void 0 };
+      const { ...rest } = api;
+      const { Worker: Thread = Worker, fork: start = fork } = { ...${fake}, ...rest };
+      export const launch = { Worker: Thread, fork: start };`, named, "launch.Worker", "launch.fork"],
+    ["excluded fields leave earlier spread members intact", `const original = ${fake};
+      const { Worker: dropWorker, ["fork"]: dropFork, ...rest } = original;
+      export const launch = { Worker, fork, ...rest };`, named, "launch.Worker", "launch.fork"],
+    ["excluded launchers stay absent and allow defaults", `const api = { Worker, fork };
+      const { ["Worker"]: dropWorker, fork: dropFork, ...rest } = api;
+      const { Worker: Thread = class {}, fork: start = () => {} } = rest;
+      export const launch = { Worker: Thread, fork: start };`, named, "launch.Worker", "launch.fork", false],
+    ["rest respects later overrides", `const api = { Worker, fork, extra: false, ...${fake} };
+      export const { extra, ...launch } = api;`, named, "launch.Worker", "launch.fork", false],
+    ["rest leaves inherited fields out of a spread", `const api = { __proto__: { Worker, fork } };
+      const { ...rest } = api; export const launch = { ...${fake}, ...rest };`, named, "launch.Worker", "launch.fork", false],
+    ["unknown exclusions do not prove a launch", `const api = { Worker, fork };
+      function key() { return "Worker"; }
+      const { [key()]: dropWorker, fork: dropFork, ...rest } = api;
+      export const launch = { ...${fake}, ...rest };`, named, "launch.Worker", "launch.fork", false],
+    ["signed keys normalized across declarations and access", 'const w = -1, f = -(1 + 1); export const launch = { [w]: Worker, [f]: fork };',
+      named, 'launch["-1"]', 'launch[-0x2]'],
+    ["numeric keys normalized in bindings and rest", `const api = { [-0]: Worker, 1_000: fork, [-1]: false };
+      const { [-(+1)]: excluded, ...rest } = api;
+      export const launch = { api: rest };`,
+      `${named} const { api: { [+0]: Thread, [1e3]: start } } = launch;`, "Thread", "start"],
+    ["bigint keys share string property names", 'const api = { [-1n]: Worker, [0x2n]: fork }; export const launch = api;',
+      named, 'launch[-1]', 'launch["2"]'],
+    ["normalized later keys override launchers", `const api = { [-0]: Worker, [0x2n]: fork,
+      0: class {}, ["2"]() {} }; export const launch = api;`, named, "launch[0]", "launch[2]", false],
+  ]) await t.test(label, () => {
     put("launch.mjs", imports + source);
     put("relay.mjs", 'export { launch as api } from "./launch.mjs";');
     put("cli.mjs", `${prelude} new ${worker}(new URL("./job.mjs", import.meta.url)); ${fork}(new URL("./child.mjs", import.meta.url));`);
@@ -567,7 +603,7 @@ test("declared CLI resolves launch primitives through static object properties",
     const expected = live ? [bin, ...children] : [bin];
     assert.deepEqual(discoverRuntimeEntries(root), expected, label);
     assert.deepEqual(check(live ? children : []), { discovered: expected.length, covered: expected.length }, label);
-  }
+  });
 });
 
 for (const position of ["declaration", "access", "binding"]) test(`declared CLI resolves static computed ${position} keys`, t => {

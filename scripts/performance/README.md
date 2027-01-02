@@ -121,7 +121,12 @@ failure.
 The inventory reads workspace manifests and discovers worker entry files and
 direct `Worker` and `fork` registrations. It uses the installed TypeScript
 parser to read calls across lines and follow static local bindings of the Node
-launch primitives through imports, re-exports, and object literals. It inspects declared first-party binaries
+launch primitives through imports, re-exports, object literals, and object rest
+and spread. Property declarations, reads, and destructuring use the same
+JavaScript string-key normalization for fixed primitive keys. Rest keeps only
+own properties and excludes the keys extracted by the binding. The resolver
+does not evaluate calls to user code or infer a member through an unresolved
+key that could replace or exclude it. It inspects declared first-party binaries
 and extensions regardless of filename suffix or general source scan exclusions.
 The pinned Pi package manager resolves declared files, directories, globs and
 overrides, and discovers conventional `extensions/` entries when a package has
