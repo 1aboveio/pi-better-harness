@@ -183,20 +183,21 @@ main() {
   check_sha "$scratch/a.tar" 9aada62a00651047f4be4336fa1c5332f9bd580e11b0d9aeaddc1a963b6d658f >"$evidence/baseline-archive.check"
 
   stage=prepare-engine
-  local engine_version engine_hash
-  node scripts/performance/kv-engine.mjs --setup "$scratch/assets" >"$evidence/engine-setup.json" 2>"$evidence/engine-setup.log" || {
+  local engine_version engine_hash model_hash
+  node scripts/performance/kv-engine.mjs --setup-installed "$scratch/assets" >"$evidence/engine-setup.json" 2>"$evidence/engine-setup.log" || {
     tail -n 12 "$evidence/engine-setup.log" >&2
     return 1
   }
-  node --input-type=module -e 'import { pinnedEngineIdentity } from "./scripts/performance/kv-engine.mjs";
-    const { release, engineSha256, executableSha256, modelRevision, modelSha256 } = pinnedEngineIdentity("linux", "x64");
+  node --input-type=module -e 'import { pinnedInstalledEngineIdentity } from "./scripts/performance/kv-engine.mjs";
+    const { release, engineSha256, executableSha256, modelRevision, modelSha256 } = pinnedInstalledEngineIdentity("linux", "x64", 32768);
     console.log(JSON.stringify({ release, engineSha256, executableSha256, modelRevision, modelSha256 }));' >"$evidence/engine-pins.json"
   engine_version=$(jq -er '.release' "$evidence/engine-pins.json")
   engine_hash=$(jq -er '.executableSha256' "$evidence/engine-pins.json")
+  model_hash=$(jq -er '.modelSha256' "$evidence/engine-pins.json")
   logged "$evidence/engine-unpack.log" tar -xzf "$scratch/assets/llama-$engine_version-bin-ubuntu-x64.tar.gz" -C "$scratch/engine"
   engine="$scratch/engine/llama-$engine_version/llama-server"
-  model="$scratch/assets/stories260K.gguf"
-  { check_sha "$engine" "$engine_hash"; check_sha "$model" 270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d; } >"$evidence/engine-bytes.check"
+  model="$repo/scripts/performance/installed-kv-v1.gguf"
+  { check_sha "$engine" "$engine_hash" && check_sha "$model" "$model_hash"; } >"$evidence/engine-bytes.check"
   logged "$evidence/engine-version.log" "$engine" --version
 
   stage=install-aa

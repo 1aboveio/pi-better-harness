@@ -155,8 +155,8 @@ require review and fresh data before any candidate comparison.
 A push that synchronizes PR #1467 against `main` triggers the rehearsal when
 the PR diff includes its workflow or script. The job checks out the exact
 same-repository PR head on one Ubuntu 24.04 x64 runner. It uses Node 24.14.1,
-the pinned Linux engine and tiny model from `scripts/performance/kv-engine.mjs`,
-and the original A workload with a b7550 compatibility adapter and the frozen
+the pinned Linux b7550 engine, the checked-in `scripts/performance/installed-kv-v1.gguf`,
+and the original A workload with a Linux instrumentation adapter and the frozen
 policy. The Harness version changes from
 0.87.2 in A's lockfile to 0.87.3 in B's. Each lock has its own fixed digest.
 B must match the previous PR's package tree, with two exceptions. The Harness
@@ -166,17 +166,27 @@ checks both CLI files against their
 A source blobs before clearing the executable bits added by npm in the
 workload checkout.
 
-The Linux adapter checks the original driver and b7550 executable hashes and
-records the adapter and transformed driver hashes in `linux-fixture.json` and
-each report. It sets `cache_prompt` on each request because b7550 lacks the
-startup flags. It exposes the engine's actual final `timings.cache_n` to the
-SDK as `usage.prompt_tokens_details.cached_tokens`. Missing or inconsistent
-timing and usage counters fail. The same slot, model, settings, one visible
-output token, and both warm reuse checks above 95% remain mandatory. On
-b7550 the original cold hosted request tokenized to 24,032, outside the frozen
-19,000-22,000 window. The adapter uses 416 repetitions of the original fixture
-text in both arms. The local cold hosted request rendered to 20,588 tokens.
-The warm turns are independently checked against the same window during the run.
+The separate `hosted-input/linux-native-kv-v1` protocol records its identity
+in `linux-fixture.json` and each trial. It pins the original driver, transformed
+driver, adapter, b7550 executable, and installed fixture by hash. The checked-in
+model uses one full causal attention layer and the same 512-token vocabulary as
+`stories260K.gguf`. The adapter uses 32,768 context, Flash Attention disabled,
+batch 2,048 and microbatch 512, with one CPU slot in both arms. It forwards the
+ordered tools and uses `tool_choice: none` with a one-character ASCII grammar
+for the real single-token reply. The separate shared black-box contract covers
+tool effects.
+
+The adapter uses 416 repetitions of the original fixture text in both arms and
+checks all three turns against the 19,000-22,000 input window. Request-level
+`cache_prompt` controls reuse. The adapter exposes the engine's actual final
+`timings.cache_n` to the SDK as `usage.prompt_tokens_details.cached_tokens` and
+rejects missing or inconsistent counters. The test requires a fresh cold slot,
+stable warm prefixes and more than 95% warm reuse before and after daemon restart.
+
+The earlier Linux `stories260K.gguf` run timed out in its first A/A prefill at
+6,144 of 20,620 tokens against the 15-second owner deadline. The Linux fixture
+uses the same deadlines, frozen budgets, and 40-pair campaigns. Retain the failed
+run and the original macOS workload results independently of this protocol.
 
 All 40 fresh A/A pairs must calibrate before B is installed or measured. A
 startup failure, missing sample, crossing interval, or exceeded ceiling leaves

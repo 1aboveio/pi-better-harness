@@ -5,9 +5,13 @@ import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { installedPrefillArgs, pinnedInstalledEngineIdentity } from './kv-engine.mjs';
 
 const driverSha = '5dddf33fa10f0e16e32a2e925e50a8a13071fce39ea68290cd30e0f7c73b3162';
-const engineSha = '7adcd29cc7756b77e2ed16fc1893a510a819816517d31a5963165d1e74cf0727';
+const { release, executableSha256, modelRevision, modelSha256, context, flashAttention, batch, microbatch } =
+  pinnedInstalledEngineIdentity('linux', 'x64', 32_768);
+const prefillArgs = installedPrefillArgs({ batch, microbatch });
+const generation = { tool_choice: 'none', grammar: 'root ::= [A-Za-z0-9]' };
 const promptRepeats = 416;
 const sha = data => createHash('sha256').update(data).digest('hex');
 
@@ -49,11 +53,21 @@ export function verifyCpuPair(before, after) {
 export function adaptDriver(source) {
   assert.equal(sha(source), driverSha, 'Expected the frozen A ordinary driver');
   const edits = [
-    ["'--no-webui',\n    control === 'no-cache' ? '--no-cache-prompt' : '--cache-prompt'", "'--no-webui'"],
+    ["'270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d', 'Expected the verified stories260K.gguf'",
+      `${JSON.stringify(modelSha256)}, 'Expected the verified installed-kv-v1.gguf'`],
+    ["'--ctx-size', String(context), '--override-kv', `llama.context_length=int:${context}`", "'--ctx-size', String(context)"],
+    ["'--no-webui',\n    control === 'no-cache' ? '--no-cache-prompt' : '--cache-prompt'",
+      `...${JSON.stringify(prefillArgs)}, '--ctx-checkpoints', '0', '--no-webui'`],
+    ["const context = 32768, modelId = 'hosted-fixture'", `const generation = ${JSON.stringify(generation)};
+const context = ${context}, modelId = 'hosted-fixture'`],
+    ['inference: { modelSha256: modelSha, executableSha256: sha(readFileSync(engine)) },',
+      'inference: { modelSha256: modelSha, executableSha256: sha(readFileSync(engine)), generation },'],
+    ["'no generated text reached the client');",
+      "'no generated text reached the client');\n      assert.match(text(assistant.content), /^[A-Za-z0-9]$/, 'Linux fixture must generate one visible ASCII character');"],
     ['  report.inference.args = engineArgs;',
       "  report.inference.args = engineArgs;\n  report.inference.cachePrompt = control !== 'no-cache';"],
     ['messages: input, tools, timings_per_token: true',
-      "messages: input, tools, timings_per_token: true, cache_prompt: control !== 'no-cache'"],
+      "messages: input, tools, timings_per_token: true, ...generation, cache_prompt: control !== 'no-cache'"],
     ['fixtureText.repeat(goalWorkload ? 410 : 500)', `fixtureText.repeat(${promptRepeats})`],
     ['        for (const line of lines) {', '        for (const [index, line] of lines.entries()) {'],
     ['          if (event.usage) {', `          if (event.usage) {
@@ -82,7 +96,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const [driver, engine, model, scale, control] = process.argv.slice(2);
   assert.ok(driver, 'Expected driver path');
   const source = adaptDriver(readFileSync(driver, 'utf8'));
-  const identity = { adapterSha256: sha(readFileSync(new URL(import.meta.url))), driverSha256: driverSha,
+  const identity = { protocol: 'hosted-input/linux-native-kv-v1', release, executableSha256, modelRevision, modelSha256,
+    context, flashAttention, batch, microbatch,
+    adapterSha256: sha(readFileSync(new URL(import.meta.url))), driverSha256: driverSha,
     transformedSha256: sha(source), clockTicks: 100, promptRepeats };
   if (engine === '--check') {
     execFileSync(process.execPath, ['--check', '--input-type=module'], { input: source });
@@ -90,7 +106,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else {
     assert.ok(process.platform === 'linux' && process.arch === 'x64' && model && scale === '1' &&
       [undefined, 'no-cache'].includes(control) && process.argv.length === (control ? 7 : 6));
-    assert.equal(sha(readFileSync(engine)), engineSha, 'Expected pinned Linux b7550 executable');
+    assert.equal(sha(readFileSync(engine)), executableSha256, 'Expected pinned Linux b7550 executable');
     assert.equal(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim(), '100', 'Unexpected Linux clock tick rate');
     globalThis.nativeHostedLinux = { identity, cacheUsage, cpuSnapshot, verifyCpuPair };
     const url = pathToFileURL(resolve(driver)).href;
