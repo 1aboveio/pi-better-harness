@@ -81,41 +81,73 @@ test("independent Pi and Harness processes update settings without losing siblin
   const f = fixture(t);
   writeFileSync(f.path, '{"theme":"dark"}');
   const module = new URL("./index.ts", import.meta.url).href;
-  const children = ["goal", "callbacks", "sandbox", "subagents", "pi"].map(key => {
+  const keys = ["goal", "callbacks", "sandbox", "subagents"];
+  const rounds = 10;
+  const deadline = AbortSignal.timeout(30_000);
+  const children = [...keys, "pi"].map(key => {
     const initialize = key === "pi"
-      ? `import assert from 'node:assert/strict'; import {SettingsManager} from '@earendil-works/pi-coding-agent'; const pi=SettingsManager.create(${JSON.stringify(f.root)},${JSON.stringify(f.root)}); assert.deepEqual(pi.drainErrors(),[]);`
+      ? `import {SettingsManager} from '@earendil-works/pi-coding-agent';
+        const pi = SettingsManager.create(root, root);
+        assert.deepEqual(pi.drainErrors(), []);`
       : `import {updateHarnessSetting} from ${JSON.stringify(module)};`;
-    const writes = key === "pi"
-      ? `for(let i=0;i<10;i++){pi.setTheme('light'); await pi.flush(); assert.deepEqual(pi.drainErrors(),[]);}`
-      : `for(let i=0;i<10;i++) updateHarnessSetting(${JSON.stringify(key)},()=>({saved:true}),{agentDir:()=>${JSON.stringify(f.root)}});`;
-    const code = `import {once} from 'node:events'; ${initialize}
-      process.send('ready'); await once(process,'message'); ${writes} process.disconnect();`;
+    const write = key === "pi"
+      ? `pi.setTheme(round % 2 ? 'light' : 'dark');
+        await pi.flush();
+        assert.deepEqual(pi.drainErrors(), []);`
+      : `updateHarnessSetting(${JSON.stringify(key)}, () => ({ saved: true, round }), { agentDir: () => root });`;
+    const code = `import assert from 'node:assert/strict';
+      import {once} from 'node:events';
+      const root = ${JSON.stringify(f.root)};
+      ${initialize}
+      process.send('ready');
+      for (let round = 1; round <= ${rounds}; round++) {
+        const [command] = await once(process, 'message');
+        assert.equal(command, round);
+        ${write}
+        process.send(round);
+      }
+      process.disconnect();`;
     const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
       code], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
     let stderr = "";
     child.stderr!.on("data", data => { stderr += data; });
+    const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
     const exited = new Promise<void>((resolve, reject) => {
-      child.on("error", reject);
-      child.on("close", code => code === 0 ? resolve() : reject(new Error(`${key}: ${stderr || `exit ${code}`}`)));
+      child.on("error", error => reject(new Error(`${key}: ${error.message}`, { cause: error })));
+      child.once("close", (code, signal) => code === 0 ? resolve() : reject(new Error(`${key}: ${stderr || `exit ${signal ?? code}`}`)));
+      deadline.addEventListener("abort", () => reject(new Error(`${key}: timed out waiting for the writer`)), { once: true });
     });
-    const ready = Promise.race([once(child, "message"), exited.then(() => { throw new Error(`${key} exited before ready`); })]);
-    return { child, ready, exited };
+    async function expectMessage(expected: "ready" | number) {
+      const [message] = await Promise.race([
+        once(child, "message"),
+        exited.then(() => { throw new Error(`${key} exited before acknowledging ${expected}`); }),
+      ]);
+      assert.equal(message, expected, `${key} acknowledgement`);
+    }
+    return { child, ready: expectMessage("ready"), expectMessage, exited, closed };
   });
   try {
     // Pi retains an initial read error and silently skips later saves. Exercise
     // concurrent writes only after every independent manager has loaded safely.
     await Promise.all(children.map(value => value.ready));
-    for (const { child } of children) child.send("write");
+    // Keep each writer to one lock acquisition per round so Pi's retry budget
+    // only has to cover writers from the current round.
+    for (let round = 1; round <= rounds; round++) {
+      const written = Promise.all(children.map(writer => writer.expectMessage(round)));
+      for (const { child } of children) if (child.connected) child.send(round);
+      await written;
+      assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), {
+        theme: round % 2 ? "light" : "dark",
+        piBetterHarness: Object.fromEntries(keys.map(key => [key, { saved: true, round }])),
+      }, `settings after round ${round}`);
+    }
     await Promise.all(children.map(value => value.exited));
   } finally {
-    for (const { child } of children) if (child.exitCode === null && child.signalCode === null) child.kill();
-    await Promise.allSettled(children.map(value => value.exited));
+    for (const { child } of children) {
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+    await Promise.all(children.map(value => value.closed));
   }
-  assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), {
-    theme: "light", piBetterHarness: {
-      goal: { saved: true }, callbacks: { saved: true }, sandbox: { saved: true }, subagents: { saved: true },
-    },
-  });
 });
 
 test("a Harness writer waits for a briefly delayed settings lock holder and preserves its update", async t => {
