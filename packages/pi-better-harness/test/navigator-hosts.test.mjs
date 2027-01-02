@@ -68,6 +68,9 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const { default: todo } = await import("../extensions/task-context/index.ts");
     const { foregroundProfile } = await import("../../pi-better-subagents/shared-runtime-profile.ts");
     const { createGoalSnapshot, goalSetEntry } = await import("../../pi-better-goal/src/goal-state.ts");
+    const { GOAL_DISPATCH_ENTRY } = await import("../../pi-better-goal/src/dispatch-receipt.ts");
+    const { replayGoalDecision } = await import("../../pi-better-goal/src/decision.ts");
+    const { GOAL_PANEL_START_EVENT } = await import("../../pi-better-goal/src/task-context.ts");
     const { replacePlan, planSetEntry } = await import("../extensions/task-context/plan-state.ts");
     const { initTheme } = await import("@earendil-works/pi-coding-agent");
     initTheme("dark", false);
@@ -115,12 +118,14 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         profile.status = () => ({});
     }
     const saved = createGoalSnapshot("Deliver the change", null);
+    const receipt = { version: 1, goalId: saved.goalId, id: "original-dispatch", actionKey: "original-action", phase: "accepted" };
     const entries = [
         { type: "custom", id: branchId, customType: "pi-better-goal", data: goalSetEntry(saved, "command") },
         { type: "custom", id: "plan", parentId: branchId, customType: "pi-better-plan",
             data: planSetEntry(replacePlan(null, [{ step: "Verify change", status: "in_progress" }])) },
+        { type: "custom", id: "receipt", parentId: "plan", customType: GOAL_DISPATCH_ENTRY, data: receipt },
     ];
-    const bus = new EventEmitter(), handlers = new Map(), widgets = new Map(), tools = new Map();
+    const bus = new EventEmitter(), handlers = new Map(), widgets = new Map(), tools = new Map(), commands = new Map();
     const events = {
         emit: bus.emit.bind(bus),
         on(key, fn) { bus.on(key, fn); return () => bus.off(key, fn); },
@@ -134,7 +139,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
             getLeafId: () => entries.at(-1).id, getSessionFile: () => undefined },
         ui: { theme, notify() {}, setStatus() {}, setWidget(key, value) { widgets.set(key, value); },
             getEditorComponent() { return this.factory; }, setEditorComponent(f) { this.factory = f; } } };
-    const pi = { events, registerTool: tool => tools.set(tool.name, tool), registerCommand() {},
+    const pi = { events, registerTool: tool => tools.set(tool.name, tool), registerCommand: (name, command) => commands.set(name, command),
         on(key, fn) { if (!handlers.has(key)) handlers.set(key, []); handlers.get(key).push(fn); },
         getActiveTools: () => [], getAllTools: () => [], setActiveTools() {},
         appendEntry(customType, data) { entries.push({ type: "custom", id: String(entries.length), parentId: entries.at(-1).id, customType, data }); },
@@ -157,8 +162,21 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     });
     await emit("session_start");
     const startupDecision = await decision();
-    assert.ok(["stalled", "waiting"].includes(startupDecision.state));
-    assert.match(render(), new RegExp(`goal  ${startupDecision.state}`));
+    assert.equal(startupDecision.state, "waiting");
+    assert.match(startupDecision.reason, /queued.*original start receipt/);
+    assert.match(render(), /goal  waiting/);
+    await commands.get("goal").handler("recheck", ctx);
+    assert.equal((await decision()).actionKey, receipt.actionKey);
+    assert.equal(messages.length, 0);
+    // Reconcile settlement on the same attached branch through the panel.
+    pi.appendEntry(GOAL_DISPATCH_ENTRY, { ...receipt, phase: "settled" });
+    assert.equal(replayGoalDecision(entries).decision.actionKey, undefined);
+    const recheck = { action: "recheck", goalId: saved.goalId, sessionId };
+    events.emit(GOAL_PANEL_START_EVENT, recheck);
+    assert.equal(recheck.handled, true);
+    assert.equal((await decision()).actionKey, undefined);
+    assert.doesNotMatch(render(), /Waiting for the original start receipt/);
+    assert.equal(messages.length, 0);
     const conversation = await connectConversation();
     const initialConversation = await conversation.receive("conversation");
     assert.equal(initialConversation.row.sessionId, sessionId);
@@ -215,6 +233,9 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const waiting = await decision();
     assert.equal(waiting.state, "waiting");
     for (const field of [waiting.reason, waiting.owner, waiting.nextAction]) assert.ok(screen.includes(field), field);
+    await commands.get("goal").handler("recheck", ctx);
+    assert.equal((await decision()).state, "waiting");
+    assert.equal(messages.length, before, "live recheck preserves both original operations");
     const schedulerOrDispatchEntries = entries.length;
     const readsBeforeRedraw = historyReads;
     for (let i = 0; i < 60; i++) assert.match(render(34), /Verify change/);

@@ -16,7 +16,7 @@ export type GoalPanelStartRequest =
   | { action: "start"; sessionId: string; objective: string; startedGoalId?: string }
   | { action: "state"; autoContinue?: boolean; held?: boolean; goalId?: string; canContinue?: boolean }
   | {
-      action: "pause" | "resume" | "complete" | "cancel" | "details" | "edit" | "budget";
+      action: "pause" | "resume" | "recheck" | "complete" | "cancel" | "details" | "edit" | "budget";
       sessionId: string;
       goalId: string;
       /** Objective text or a token count. An empty budget removes the limit. */

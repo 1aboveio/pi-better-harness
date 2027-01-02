@@ -71,6 +71,9 @@ export interface WorkflowWakeOptions {
   force?: boolean;
   /** Supply a live branch reader when entries is a session snapshot. */
   getEntries?: () => Iterable<EntryLike>;
+  /** An explicitly recovered Goal may inspect the original plan before rebinding it. */
+  originalPlan?: NonNullable<ReturnType<typeof boundPlanEntry>>;
+  readOnly?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -327,10 +330,10 @@ interface PlannedRun {
 /** The run a gate would check, or what it could not locate, so each gate decides how to report it. */
 type RunLocation = PlannedRun | { missing: "scheduler" | "plan"; problem: string };
 
-function locateRun(entries: Iterable<EntryLike>, owner: WorkflowOwner): RunLocation {
+function locateRun(entries: Iterable<EntryLike>, owner: WorkflowOwner, original?: WorkflowWakeOptions["originalPlan"]): RunLocation {
   const script = findScheduler(owner);
   if (!script) return { missing: "scheduler", problem: `${owner.name} ships no scheduler` };
-  const plan = boundPlanEntry(entries, owner);
+  const plan = original ?? boundPlanEntry(entries, owner);
   if (!plan) return { missing: "plan", problem: `no task plan is bound for ${owner.name} yet` };
   return { runDir: dirname(plan.path), script, planPath: plan.path, ...(plan.runId !== undefined && { runId: plan.runId }) };
 }
@@ -573,11 +576,11 @@ function workflowInputs(
 
 function readWorkflowEvidence(
   located: PlannedRun, branch: EntryLike[], owner: WorkflowOwner, plan: Record<string, unknown>, rows: unknown[],
-  isCurrent: () => boolean,
+  isCurrent: () => boolean, original?: WorkflowWakeOptions["originalPlan"],
 ): WorkflowEvidence | undefined {
   const { runId, planPath, runDir } = located;
   const active = currentWorkflowOwner(branch);
-  if (active?.name !== owner.name || active.path !== owner.path || !runId || runId !== basename(runDir) ||
+  if ((!original && (active?.name !== owner.name || active.path !== owner.path)) || !runId || runId !== basename(runDir) ||
     !isAbsolute(planPath) || basename(planPath) !== "task-plan.json") return undefined;
   try {
     if (typeof plan.planRevision !== "number" || !Number.isSafeInteger(plan.planRevision) || plan.planRevision < 0) return undefined;
@@ -641,7 +644,7 @@ async function checkWorkflowScheduler(
   try {
     const key = await schedulerProbeKey(evidence);
     if (!evidence.isCurrent()) return { run: cached };
-    if (options && ((!options.force && options.previousProbe === key) || !options.reserveProbe(key))) {
+    if (options && (!options.force && options.previousProbe === key || !options.readOnly && !options.reserveProbe(key))) {
       return { run: { ok: false, reason: "Live issue-tree evidence is unavailable for the current scheduler inputs. Retry manually to check again." } };
     }
     if (!evidence.isCurrent()) return { run: cached };
@@ -740,7 +743,10 @@ function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]
   const wake = { isCurrent, milestones };
   if (due.length === 1 && due[0]!.action === "handoff") {
     const need = handoffNeed(evidence, due[0]!);
-    return need ? { ...wake, kind: "human", ...need, humanNeed: need.reason }
+    const reviewKey = need?.reviewSummary && semanticKey("workflow-review-resume", [run,
+      [...evidence.units.values()].filter(unit => unit.blockedReason === "review-handback")
+        .map(unit => [unit.id, unit.headSha, unit.attempt]).sort()]);
+    return need ? { ...wake, kind: "human", ...need, humanNeed: need.reason, ...(reviewKey && { key: reviewKey }) }
       : { ...wake, kind: "unknown", reason: "The scheduler handoff does not verify the blockers for every open item." };
   }
   const actionable = due.filter((action) => !NON_ACTIONABLE.has(action.action));
@@ -769,13 +775,13 @@ export async function workflowWake(
   entries: Iterable<EntryLike>, owner: WorkflowOwner, options: WorkflowWakeOptions,
 ): Promise<WorkflowWake> {
   const branch = Array.from(entries);
-  const located = locateRun(branch, owner);
+  const located = locateRun(branch, owner, options.originalPlan);
   const unknown = (reason: string, isCurrent = () => false): WorkflowWake => ({ kind: "unknown", reason, isCurrent });
   const current = workflowInputs(located, branch, options.getEntries ?? (() => Array.isArray(entries) ? entries : branch), owner);
   if ("missing" in located) return unknown(located.problem, current);
   const plan = readPlan(located.planPath);
   const rows = planUnits(plan);
-  const evidence = plan && rows && current && readWorkflowEvidence(located, branch, owner, plan, rows, current);
+  const evidence = plan && rows && current && readWorkflowEvidence(located, branch, owner, plan, rows, current, options.originalPlan);
   if (!evidence) return unknown(`Could not verify the bound ${owner.name} task plan.`, current);
   const { run } = await checkWorkflowScheduler(evidence, options);
   if (!evidence.isCurrent()) return unknown("The bound workflow inputs changed during the scheduler check.");

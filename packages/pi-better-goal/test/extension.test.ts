@@ -43,6 +43,7 @@ test("goal action completions expose selectable actions with context", () => {
   assert.deepEqual(goalArgumentCompletions(""), [
     { value: "pause", label: "pause", description: "Pause work on the current Goal and Todo" },
     { value: "resume", label: "resume", description: "Start or resume work on the current Goal and Todo" },
+    { value: "recheck", label: "recheck", description: "Inspect the original operation without resuming it" },
     { value: "clear", label: "clear", description: "Remove the current goal" },
     { value: "complete", label: "complete", description: "Mark the current goal complete" },
     { value: "settings", label: "settings", description: "Inspect or persist goal continuation, resume, Escape pause, and automatic execution settings" },
@@ -273,7 +274,7 @@ test("only the slash command creates a goal and installs an observability-safe w
   assert.equal((result.details as { goal: { objective: string } }).goal.objective, "Ship slash-only goals");
 
   const rendered = component.render(80);
-  assert.match(rendered.join("\n"), /Status: running[\s\S]*Continuation queued/);
+  assert.doesNotMatch(rendered.join("\n"), /Status: running|Continuation queued/, "a void send call is not host acceptance or start");
   const [line] = rendered;
   assert.match(line ?? "", /goal active \d+:\d{2} Ship slash-only goals/);
 
