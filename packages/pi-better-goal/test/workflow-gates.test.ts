@@ -910,6 +910,80 @@ test("manual resume requires a fresh choice when publication joins a prompted re
   assert.match(await status(), /Provide staging credentials/);
 });
 
+for (const gap of ["empty", "unknown"] as const) {
+  test(`scheduler observation (${gap}) cannot authorize an unselected publication`, async t => {
+    const h = setup(t);
+    const previousDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = h.ctx.cwd;
+    t.after(() => {
+      if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousDir;
+    });
+    await h.startGoal();
+    const command = (args: string) => h.commands.get("goal")!.handler(args, h.ctx);
+    const status = async () => h.text(await h.run("get_goal"));
+    const reservations = () => h.entries.filter(entry => entry.customType === GOAL_DISPATCH_ENTRY &&
+      (entry.data as DispatchReceipt).phase === "reserved");
+    await command("settings auto-continue off");
+    await command("pause");
+    saveVerifiedPlan(h, [{ id: "1", status: "pending" }, { id: "2", status: "pending" },
+      { ...HOLD, id: "3" }, { id: "4", status: "pending" }]);
+    const repair = { action: "start-fix", unit: "1", detail: "Repair the check" };
+    const publish = { action: "deliver", unit: "2", detail: "Publish the release" };
+    h.scheduler([repair, publish]);
+    Object.assign(h.ctx, { hasUI: true, mode: "tui" });
+    Object.assign(h.ctx.ui, { select: async (_title: string, options: string[]) => options[1] });
+    const count = h.userMessages.length;
+    await command("resume");
+    await h.accept();
+    await h.start();
+    await h.handlers.get("agent_settled")!({}, h.ctx);
+    assert.match(h.userMessages.at(-1)!, /Repair the check/);
+    assert.match(await status(), /Publish the release/);
+    await command("settings auto-continue on");
+    h.scheduler([], gap === "empty" ? 0 : 2);
+    await command("recheck");
+    assert.doesNotMatch(await status(), /Publish the release/);
+    assert.match(await status(), /Provide staging credentials/);
+    if (gap === "unknown") await h.handlers.get("session_tree")!({}, h.ctx);
+    h.scheduler([repair, publish]);
+    await h.handlers.get("agent_start")!({}, h.ctx);
+    await h.handlers.get("agent_end")!({ messages: [] }, h.ctx);
+    await h.handlers.get("agent_settled")!({}, h.ctx);
+    t.mock.timers.tick(600_000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.userMessages.length, count + 1, `Only repair may send after ${gap}`);
+    assert.equal(reservations().length, 1);
+    assert.match(await status(), /Publish the release/);
+    assert.match(await status(), /Provide staging credentials/);
+    await command("recheck");
+    assert.equal(h.userMessages.length, count + 1);
+    Object.assign(h.ctx.ui, { select: async (_title: string, options: string[]) => {
+      assert.match(options[1]!, /Publish the release/);
+      return undefined;
+    } });
+    await command("resume");
+    assert.equal(h.userMessages.length, count + 1);
+    if (gap === "empty") {
+      await h.handlers.get("session_tree")!({}, h.ctx);
+      h.scheduler([publish, { action: "implement", unit: "4", detail: "Independent fix" }]);
+      const sent = new Promise<void>(resolve => h.events.on("test:sent", () => resolve()));
+      await h.handlers.get("agent_settled")!({}, h.ctx);
+      t.mock.timers.tick(600_000);
+      await sent;
+      assert.equal(h.userMessages.length, count + 2);
+      assert.match(h.userMessages.at(-1)!, /Independent fix/);
+      assert.doesNotMatch(h.userMessages.at(-1)!, /Publish the release/);
+    } else {
+      Object.assign(h.ctx.ui, { select: async (_title: string, options: string[]) => options[1] });
+      await command("resume");
+      assert.equal(h.userMessages.length, count + 2);
+      assert.match(h.userMessages.at(-1)!, /Publish the release/);
+      assert.match(await status(), /Provide staging credentials/);
+    }
+  });
+}
+
 test("recover an accepted workflow continuation by origin through reload", async t => {
   const h = setup(t);
   await h.startGoal();

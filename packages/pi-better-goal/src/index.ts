@@ -594,7 +594,8 @@ function installGoal(pi: ExtensionAPI): void {
     const ready = result.kind === "ready";
     const review = result.kind === "human" && result.reviewSummary;
     const used = decisionContinuation?.wake?.used ?? [];
-    const manual = new Set(resumeOptions?.choices.filter(choice => choice.manual).map(choice => choice.key));
+    const manualKeys = resumeOptions?.manualKeys ?? resumeOptions?.choices.filter(choice => choice.manual).map(choice => choice.key) ?? [];
+    const manual = new Set(manualKeys);
     const choices: NonNullable<typeof resumeOptions>["choices"] = (ready || review ? result.actions ?? (result.key ? [{ key: result.key, reason: result.reason }] : []) : [])
       .filter(action => !used.includes(`workflow:${action.key}`))
       .map(action => manual.has(action.key) ? { ...action, manual: true as const } : action);
@@ -604,10 +605,11 @@ function installGoal(pi: ExtensionAPI): void {
       JSON.stringify(resumeOptions.choices) !== JSON.stringify(choices) || JSON.stringify(resumeOptions.approvals) !== JSON.stringify(approvals));
     if (result.kind === "unknown") {
       if (resumeOptions || approvals.length) {
-        resumeOptions = { choices: [], approvals: result.approvals ?? resumeOptions?.approvals ?? [], planRevision, requireChoice: true };
+        resumeOptions = { manualKeys, choices: [], approvals: result.approvals ?? resumeOptions?.approvals ?? [], planRevision, requireChoice: true };
       }
     } else {
-      resumeOptions = { choices, approvals, planRevision, requireChoice: !!(changed || resumeOptions?.requireChoice || choices.length > 1) };
+      resumeOptions = { manualKeys, choices, approvals, planRevision,
+        requireChoice: !!(changed || resumeOptions?.requireChoice || choices.length > 1 || choices.some(choice => choice.manual)) };
     }
     const manualOnly = ready && choices.length > 0 && choices.every(choice => choice.manual);
     const waiting = result.kind === "wait" && result.wakeAt !== undefined && result.wakeAt > Date.now();
@@ -869,7 +871,10 @@ function installGoal(pi: ExtensionAPI): void {
       const cause = { key: `workflow:${fresh.key}`, reason: fresh.reason };
       wake.used = [...wake.used, cause.key];
       const remaining = options.choices.filter(choice => choice.key !== fresh.key).map(choice => ({ ...choice, manual: true as const }));
-      resumeOptions = { ...options, choices: remaining, requireChoice: remaining.length > 0 };
+      const manualKeys = new Set(options.manualKeys);
+      manualKeys.delete(fresh.key);
+      for (const choice of remaining) manualKeys.add(choice.key);
+      resumeOptions = { ...options, manualKeys: [...manualKeys], choices: remaining, requireChoice: remaining.length > 0 };
       delete wake.reason;
       if (!attached) recordWorkflow(owner, plan, goal.goalId);
       const active = goal.status === "active" ? goal : goalWithStatus(goal, "active");
@@ -2797,7 +2802,9 @@ function installGoal(pi: ExtensionAPI): void {
         return;
       }
       if (result.kind === "ready" && result.key) {
-        const fresh = resumeOptions?.choices.filter(action => !action.manual) ?? [];
+        const manual = new Set(resumeOptions?.manualKeys);
+        const actions = result.actions ?? [{ key: result.key, reason: result.reason }];
+        const fresh = actions.filter(action => !manual.has(action.key) && !wake.used.includes(`workflow:${action.key}`));
         const keys = fresh.map(action => `workflow:${action.key}`);
         if (keys.length) cause = { key: keys[0]!, keys, reason: fresh.map(action => action.reason).join("\n") };
         else if (resumeOptions?.choices.length) {

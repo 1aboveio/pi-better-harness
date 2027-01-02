@@ -34,6 +34,8 @@ export interface GoalDecision extends DecisionView {
 }
 export interface ResumeOptions {
   planRevision: number;
+  // Unselected actions can disappear from the scheduler's current due list.
+  manualKeys?: string[];
   choices: { key: string; reason: string; manual?: true }[];
   approvals: string[];
   requireChoice: boolean;
@@ -196,6 +198,7 @@ export function recordedGoalDecision(value: unknown): GoalDecision | undefined {
   const decision = record?.decision;
   const resume = decision?.resume;
   if (resume !== undefined && (!resume || !Number.isSafeInteger(resume.planRevision) || typeof resume.requireChoice !== "boolean" ||
+      (resume.manualKeys !== undefined && (!Array.isArray(resume.manualKeys) || !resume.manualKeys.every(key => typeof key === "string"))) ||
       !Array.isArray(resume.approvals) || !resume.approvals.every(text => typeof text === "string") ||
       !Array.isArray(resume.choices) || !resume.choices.every(choice => choice && typeof choice.key === "string" && typeof choice.reason === "string"))) return;
   if (record?.version === 1 && decision && Number.isSafeInteger(decision.revision) && typeof decision.goalId === "string" &&
