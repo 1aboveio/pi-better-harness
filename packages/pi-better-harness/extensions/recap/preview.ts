@@ -111,7 +111,7 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string,
     if (!editor || !editor.onEscape || !editor.actionHandlers || !editor.insertTextAtCursor || !editor.isShowingAutocomplete ||
         tui.hasOverlay()) return;
 
-    const { render, handleInput, handleMouse, onChange } = editor;
+    const { render, handleInput, handleMouse, onChange, onSubmit } = editor;
     // Avoid joining every draft line on each redraw.
     let empty = editor.getText() === "";
     if (!send && !empty) return;
@@ -157,6 +157,11 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string,
       empty = text === "";
       if (!empty) { invalidate(); request?.abort(); }
       onChange?.call(editor, text);
+    };
+    const submit = (text: string) => {
+      // Pi clears the editor before onSubmit and may start the next turn asynchronously.
+      if (text.trim()) dismiss();
+      return onSubmit?.call(editor, text);
     };
     const ready = () => active && tui.getFocusedComponent?.() === editor && !tui.hasOverlay() && !editor.isShowingAutocomplete();
     const isEmpty = () => editor.onChange === change ? empty : editor.getText() === "";
@@ -216,7 +221,7 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string,
     };
     const input = (data: string) => {
       if (isVisible() && acceptsTab(editor, data) && canSubmit()) {
-        dismiss();
+        // Tab creates a draft. Keep the suggestion available if the draft is cleared.
         if (!editor.onExtensionShortcut?.(data)) editor.insertTextAtCursor(suggestion);
         return;
       }
@@ -257,6 +262,7 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string,
     editor.handleInput = input;
     editor.handleMouse = mouse;
     editor.onChange = change;
+    if (onSubmit) editor.onSubmit = submit;
     const dispose = () => {
       clearTimeout(cooldown);
       request?.abort();
@@ -265,6 +271,7 @@ export function previewSuggestion(ctx: ExtensionContext, suggestion: string,
       if (editor.handleInput === input) editor.handleInput = handleInput;
       if (editor.handleMouse === mouse) editor.handleMouse = handleMouse;
       if (editor.onChange === change) editor.onChange = onChange;
+      if (editor.onSubmit === submit) editor.onSubmit = onSubmit;
     };
     return { invalidate, dispose, render: () => [] };
   }
