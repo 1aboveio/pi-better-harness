@@ -37,6 +37,12 @@ recorded evidence. A refused workflow handoff keeps the coordinator bound and
 shows what to check before trying again. Recap retains the decision that applied
 when that transcript entry was created.
 
+Use `/goal recheck` or **Recheck original operation** in the Goal actions to read
+the saved dispatch receipt or inspect the original workflow plan. Recheck spends
+no continuation send and keeps pauses and budgets in force. An accepted workflow
+continuation waits for its original start receipt, including across reload. When
+the evidence is unavailable, the coordinator reports what it could not confirm.
+
 `replayGoalDecision` in `src/decision.ts` accepts one saved branch and returns its
 decision alongside the legacy lifecycle and continuation record. The workflow
 gate tests replay saved examples without attaching a session or invoking the
@@ -44,7 +50,10 @@ scheduler. Dispatch still uses the original gates. When rolling back the
 presentation, keep the session and run records, including continuation causes,
 pauses, and delivery receipts. Older versions ignore the separate decision
 entries. Review the saved branch and in-flight receipts before changing any
-dispatch behavior.
+dispatch behavior. Set `PI_BETTER_GOAL_DISABLE_WAKE=1` for read-only comparison
+of issue workflow recovery. This keeps recheck available and stops new automatic
+Goal wakes and issue workflow recovery sends. Inspect unresolved receipts before
+enabling those sends again.
 
 ## Commands And Tools
 
@@ -56,6 +65,7 @@ dispatch behavior.
 /goal /template <objective>
 /goal pause
 /goal resume
+/goal recheck
 /goal clear
 /goal complete
 /goal settings

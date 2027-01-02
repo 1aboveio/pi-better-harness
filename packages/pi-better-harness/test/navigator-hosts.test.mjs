@@ -69,6 +69,10 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const { default: todo } = await import("../extensions/task-context/index.ts");
     const { foregroundProfile } = await import("../../pi-better-subagents/shared-runtime-profile.ts");
     const { createGoalSnapshot, goalSetEntry } = await import("../../pi-better-goal/src/goal-state.ts");
+    const { GOAL_DISPATCH_ENTRY } = await import("../../pi-better-goal/src/dispatch-receipt.ts");
+    const { replayGoalDecision } = await import("../../pi-better-goal/src/decision.ts");
+    const { reserveGroupedWaitWake } = await import("../../pi-better-background-tasks/src/goal-wait.ts");
+    const { GOAL_PANEL_START_EVENT } = await import("../../pi-better-goal/src/task-context.ts");
     const { replacePlan, planSetEntry } = await import("../extensions/task-context/plan-state.ts");
     const { initTheme } = await import("@earendil-works/pi-coding-agent");
     initTheme("dark", false);
@@ -120,10 +124,12 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         owner: { sessionId, workspace: cwd, branchId, goalId: null }, dependencies: [
             { id: "ci", terminalRevision: 1, terminalOutcome: "failed" }, { id: "database-check", terminalRevision: 0, terminalOutcome: null },
         ] }];
+    const receipt = { version: 1, goalId: saved.goalId, id: "original-dispatch", actionKey: "original-action", phase: "accepted" };
     const entries = [
         { type: "custom", id: branchId, customType: "pi-better-goal", data: goalSetEntry(saved, "command") },
         { type: "custom", id: "plan", parentId: branchId, customType: "pi-better-plan",
             data: planSetEntry(replacePlan(null, [{ step: "Verify change", status: "in_progress" }])) },
+        { type: "custom", id: "receipt", parentId: "plan", customType: GOAL_DISPATCH_ENTRY, data: receipt },
     ];
     const bus = new EventEmitter(), handlers = new Map(), widgets = new Map(), tools = new Map(), commands = new Map();
     const events = {
@@ -175,8 +181,26 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     });
     await emit("session_start");
     const startupDecision = await decision();
-    assert.ok(["stalled", "waiting"].includes(startupDecision.state));
-    assert.match(render(), new RegExp(`goal  ${startupDecision.state}`));
+    assert.equal(startupDecision.state, "waiting");
+    assert.match(startupDecision.reason, /queued.*original start receipt/);
+    assert.match(render(), /goal  waiting/);
+    await commands.get("goal").handler("recheck", ctx);
+    assert.equal((await decision()).actionKey, receipt.actionKey);
+    assert.equal(messages.length, 0);
+    const entriesBeforeWake = entries.length;
+    assert.equal(reserveGroupedWaitWake(pi, ctx, { waitId: "saved-wait", generation: 2 }, { goalId: saved.goalId, goalAnchor: branchId }), false);
+    assert.equal(entries.length, entriesBeforeWake, "an unresolved dispatch receipt blocks another wake reservation");
+    // Reconcile settlement on the same attached branch through the panel.
+    pi.appendEntry(GOAL_DISPATCH_ENTRY, { ...receipt, phase: "settled" });
+    const replayedSettlement = replayGoalDecision(entries).decision;
+    assert.equal(replayedSettlement.actionKey, undefined);
+    if (mode === "embedded") assert.equal(replayedSettlement.waits?.[0]?.waitId, "saved-wait");
+    const recheck = { action: "recheck", goalId: saved.goalId, sessionId };
+    events.emit(GOAL_PANEL_START_EVENT, recheck);
+    assert.equal(recheck.handled, true);
+    assert.equal((await decision()).actionKey, undefined);
+    assert.doesNotMatch(render(), /Waiting for the original start receipt/);
+    assert.equal(messages.length, 0);
     if (mode === "embedded") {
         const check = await activity();
         assert.equal(check.providers.find(provider => provider.providerId === "background-tasks").waits[0].automatic, false);
@@ -245,6 +269,9 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const waiting = await decision();
     assert.equal(waiting.state, "waiting");
     for (const field of [waiting.reason, waiting.owner, waiting.nextAction]) assert.ok(screen.includes(field), field);
+    await commands.get("goal").handler("recheck", ctx);
+    assert.equal((await decision()).state, "waiting");
+    assert.equal(messages.length, before, "live recheck preserves both original operations");
     const schedulerOrDispatchEntries = entries.length;
     const readsBeforeRedraw = historyReads;
     for (let i = 0; i < 60; i++) assert.match(render(34), /Verify change/);
@@ -363,7 +390,6 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         assert.match(render(), /Observer: Background Tasks/);
         const groupMessages = () => messages.filter(message => typeof message.content === "string" && message.content.includes(waitId));
         assert.equal(groupMessages().length, 0, "partial outcomes never reach completion delivery");
-        const { replayGoalDecision } = await import("../../pi-better-goal/src/decision.ts");
         const beforeReplay = structuredClone(entries);
         assert.deepEqual(replayGoalDecision(entries).decision.waits, partial.waits);
         assert.deepEqual(entries, beforeReplay);
@@ -466,7 +492,6 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         await getObservedWaitHost(pi).reconcileNow();
         assert.equal(waitHandoffs.length, beforeReadOnly, "read-only comparison preserves the prior handoff");
         assert.ok(entries.some(entry => entry.details?.completionEventIds?.length === 2));
-        const { reserveGroupedWaitWake } = await import("../../pi-better-background-tasks/src/goal-wait.ts");
         assert.equal(reserveGroupedWaitWake(pi, ctx, { waitId, generation }, { goalId: saved.goalId, goalAnchor: branchId }), false);
         delete process.env[wakeSwitch];
         await commands.get("goal").handler("pause", ctx);
