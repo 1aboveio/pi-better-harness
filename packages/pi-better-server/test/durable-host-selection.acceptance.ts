@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -23,25 +23,30 @@ test("the daemon defaults to native and streams results from an explicit Durable
   const create = { type: "create_session", cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } };
   const native = await client.call(create);
   const durable = await client.call({ ...create, executor: "pi-durable" });
-  assert.equal(native.data.executor, "native");
+  // Omitted selection keeps the legacy native summary shape and uses a native session file.
+  assert.equal(Object.hasOwn(native.data, "executor"), false);
   assert.equal(durable.data.executor, "pi-durable");
-  for (const { sessionId, data } of [native, durable]) {
+  for (const [executor, { sessionId }] of [["native", native], ["pi-durable", durable]] as const) {
     const subscribed = await observer.request({ type: "subscribe", sessionId });
     assert.equal(subscribed.success, true, subscribed.error);
-    await client.call({ type: "prompt", sessionId, message: `hello ${data.executor}` });
-    await waitFor(`${data.executor} assistant event`, () => observer.events.some(row => row.sessionId === sessionId &&
+    await client.call({ type: "prompt", sessionId, message: `hello ${executor}` });
+    await waitFor(`${executor} assistant event`, () => observer.events.some(row => row.sessionId === sessionId &&
       row.event.type === "message_end" && row.event.message.role === "assistant"));
     const reply = await client.call({ type: "get_last_assistant_text", sessionId });
-    assert.equal(reply.data.text, `echo:hello ${data.executor}`);
+    assert.equal(reply.data.text, `echo:hello ${executor}`);
   }
+  assert.ok(native.data.sessionFile.endsWith(".jsonl") && existsSync(native.data.sessionFile));
+  assert.equal(existsSync(join(env.serverDir, "durable", `${native.sessionId}.sqlite`)), false);
+  assert.ok(existsSync(join(env.serverDir, "durable", `${durable.sessionId}.sqlite`)));
   assert.equal(llmCalls(env).length, 2);
 });
 
 for (const mode of ["embedded", "direct"] as const) {
   test(`${mode} keeps the foreground session usable without a hosted executor`, { timeout: 20_000 }, async t => {
     const env = makeEnv();
-    const saved = Object.entries(env.vars).map(([name]) => [name, process.env[name]] as const);
+    const saved = [...Object.keys(env.vars), "PI_SUBAGENT_DURABLE_DIR"].map(name => [name, process.env[name]] as const);
     Object.assign(process.env, env.vars);
+    if (mode === "embedded") delete process.env.PI_SUBAGENT_DURABLE_DIR;
     t.after(() => {
       for (const [name, value] of saved) {
         if (value === undefined) delete process.env[name];
@@ -62,7 +67,7 @@ for (const mode of ["embedded", "direct"] as const) {
     }
     const decision = await profile.start();
     assert.equal(decision.managed.status, "not-requested");
-    assert.equal(decision.backends[component], mode);
+    assert.equal(decision.backends[component], mode, decision.refusals?.[component]?.message);
     const embedded = profile.embedded()?.connect();
     t.after(() => embedded?.close());
     if (mode === "embedded") {

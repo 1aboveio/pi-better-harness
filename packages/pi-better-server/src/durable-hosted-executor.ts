@@ -394,9 +394,10 @@ export class DurableHostedExecutor implements HostedExecutor {
       }
     };
     void execute().catch(error => {
-      const message: AssistantMessage = { role: "assistant", api: model.api, provider: model.provider, model: model.id,
-        content: [], timestamp: Date.now(), stopReason: "error", errorMessage: error instanceof Error ? error.message : "Pi Durable provider request failed",
-        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      // Match Pi's lazy stream setup error as serialized in history and later requests.
+      const message: AssistantMessage = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "error", errorMessage: error instanceof Error ? error.message : "Pi Durable provider request failed", timestamp: Date.now() };
       output.push({ type: "error", reason: "error", error: message });
     });
     return output;
@@ -555,7 +556,9 @@ export class DurableHostedExecutor implements HostedExecutor {
     let cancelled = false;
     if (live?.type === "document") {
       const next = live.value as Live;
-      if (this.active && (next.run === undefined || next.run.taskId !== this.active.taskId)) {
+      // A post-tool continuation takes a new SDK task ID while retaining the run's first entry.
+      if (this.active && (!next.run || (next.run.taskId !== this.active.taskId &&
+          (this.active.first === undefined || next.run.first !== this.active.first)))) {
         cancelled = this.active.effects.signal.aborted;
         this.target = randomUUID();
         this.active = undefined;
@@ -567,6 +570,9 @@ export class DurableHostedExecutor implements HostedExecutor {
         this.target = randomUUID();
         this.active = { ...next.run, effects: new AbortController() };
         this.hooks?.publish({ type: "agent_start", runId: this.target });
+      } else if (next.run && this.active) {
+        this.active.taskId = next.run.taskId;
+        this.active.first = next.run.first;
       }
     }
     for (const change of changes) {
@@ -743,7 +749,14 @@ export class DurableHostedExecutor implements HostedExecutor {
         }
         // Scoped live cancellation fences effects, leaving the SDK free to commit their actual outcome.
         active.effects.abort();
-        await this.harness!.waitForTask(active.taskId, this.scope);
+        while (this.active === active) {
+          const taskId = active.taskId;
+          await this.harness!.waitForTask(taskId, this.scope);
+          this.assertWriter();
+          if (this.active === active && active.taskId === taskId) {
+            throw new Error("Pi Durable target has not settled");
+          }
+        }
         await this.settling;
         this.assertWriter();
         return { status: "terminated", queue };
