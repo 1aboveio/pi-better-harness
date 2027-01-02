@@ -1044,7 +1044,10 @@ test("Recap waits for both the real Goal and this session's workers, then appear
   assert.equal(f.requests.length, 0);
   coverage = "verified"; notify(); await tick();
   assert.equal(f.requests.length, 1);
-  assert.match(f.requests[0].context.systemPrompt, /Goal is now paused/);
+  assert.match(f.requests[0].context.systemPrompt, /Status: paused\nReason: Goal paused\.\nOwner: You\nNext: Use \/goal resume\./);
+  const savedDecision = f.sessionManager.getBranch().find(entry => entry.customType === "pi-better-session-recap")?.data.goalDecision;
+  assert.equal(savedDecision?.state, "paused");
+  assert.equal(savedDecision?.nextAction, "Use /goal resume.");
   assert.equal(f.updates.length, 1);
   notify(); await tick();
   assert.equal(f.requests.length, 1);
@@ -1056,7 +1059,7 @@ test("Recap waits for both the real Goal and this session's workers, then appear
   f.fire("agent_settled");
   assert.equal(f.requests.length, 1, "an active Goal still waits with zero workers");
   await command("complete"); await tick();
-  assert.match(f.requests[1].context.systemPrompt, /Goal is now complete/);
+  assert.match(f.requests[1].context.systemPrompt, /Status: complete\nReason: Completed by the user/);
   assert.equal(f.updates.length, 2);
   assert.equal(unrelatedUpdates, 0, "only the owning session was notified");
 });

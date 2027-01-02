@@ -273,7 +273,7 @@ test("only the slash command creates a goal and installs an observability-safe w
   assert.equal((result.details as { goal: { objective: string } }).goal.objective, "Ship slash-only goals");
 
   const rendered = component.render(80);
-  assert.equal(rendered.length, 1, "Goal leaves separation to the next widget's leading gap");
+  assert.match(rendered.join("\n"), /Status: running[\s\S]*Continuation queued/);
   const [line] = rendered;
   assert.match(line ?? "", /goal active \d+:\d{2} Ship slash-only goals/);
 

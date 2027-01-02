@@ -1,6 +1,7 @@
 import { withHarnessCommands } from "../settings/commands.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { reconstructGoalSnapshot } from "pi-better-goal/src/goal-state.ts";
+import { describeGoalDecision, readGoalDecision, recordedGoalDecision, replayGoalDecision, type GoalDecision } from "pi-better-goal/src/decision.ts";
 import { sessionIdleEvent, type SessionIdleInspection } from "pi-better-goal/src/types.ts";
 import { Text, visibleWidth } from "@earendil-works/pi-tui";
 import { readHarnessSetting, updateHarnessSetting } from "../shared-harness-settings.ts";
@@ -46,14 +47,15 @@ function recapExtension(pi: ExtensionAPI): void {
     run = undefined;
   }
 
-  pi.registerEntryRenderer?.<{ version: number }>(ENTRY, (entry, _options, theme) => {
+  pi.registerEntryRenderer?.<{ version: number; goalDecision?: GoalDecision }>(ENTRY, (entry, _options, theme) => {
     if (entry.data?.version !== 2) return;
     const summary = parseSummary(entry.data);
     if (!summary) return;
     const prefix = theme.fg("muted", "↳ " + theme.italic(theme.bold("Recap:")) + " ");
     const prefixWidth = visibleWidth(prefix);
+    const decision = recordedGoalDecision({ version: 1, decision: entry.data.goalDecision });
     const next = summary.next ? "\n" + theme.italic(theme.bold(theme.fg("accent", "Next:"))) + " " + theme.fg("muted", summary.next) : "";
-    const body = new Text(theme.fg("muted", summary.recap) + next, 0, 0);
+    const body = new Text(theme.fg("muted", summary.recap) + (decision ? "\n" + describeGoalDecision(decision).join("\n") : next), 0, 0);
     const stacked = new Text(prefix.trimEnd(), 0, 0);
     return {
       render(width) {
@@ -176,6 +178,7 @@ function recapExtension(pi: ExtensionAPI): void {
       const branch = ctx.sessionManager.getBranch();
       const goal = reconstructGoalSnapshot(branch);
       if (goal && goal.status !== "paused" && goal.status !== "complete") return;
+      const decision = goal ? readGoalDecision(pi, ctx, goal.goalId) ?? replayGoalDecision(branch)?.decision : undefined;
       const answer = latestAnswer(branch, interrupted);
       if (!answer || (interrupted ? goal?.status !== "paused" : answer.message.timestamp !== end.timestamp) ||
           restoredSummary(branch, answer.id)) {
@@ -185,7 +188,7 @@ function recapExtension(pi: ExtensionAPI): void {
       const request = new AbortController();
       run = request;
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]);
-      void summarize(ctx, branch, answer, prefs.prompt || DEFAULT_PROMPT, signal, goal?.status, interrupted)
+      void summarize(ctx, branch, answer, prefs.prompt || DEFAULT_PROMPT, signal, goal?.status, interrupted, decision)
         .then(record => {
           if (run !== request) return;
           if (!record || signal.aborted || !eligible()) { cancel(); return; }
@@ -195,13 +198,14 @@ function recapExtension(pi: ExtensionAPI): void {
             const currentGoal = reconstructGoalSnapshot(current);
             if (currentGoal?.goalId === goal?.goalId && latestAnswer(current, interrupted)?.id === answer.id &&
                 !restoredSummary(current, answer.id)) {
-              if (currentGoal?.status !== goal?.status) {
+              const currentDecision = currentGoal ? readGoalDecision(pi, ctx, currentGoal.goalId) ?? replayGoalDecision(current)?.decision : undefined;
+              if (currentGoal?.status !== goal?.status || currentDecision?.revision !== decision?.revision) {
                 run = undefined;
                 onIdle(true);
                 return;
               }
               const { suggestion, ...saved } = record;
-              pi.appendEntry(ENTRY, saved);
+              pi.appendEntry(ENTRY, { ...saved, ...(decision && { goalDecision: decision }) });
               cancel();
               if (suggestion && !interrupted) {
                 const review = prefs.reviewSuggestions && currentGoal?.status !== "paused"

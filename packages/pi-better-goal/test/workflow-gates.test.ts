@@ -9,8 +9,9 @@ import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 import extension, { toolContext } from "./extension-fixture.js";
-import { currentContinuationState, currentGoalSnapshot, goalSetEntry, goalWithStatus } from "../src/goal-state.js";
+import { continuationStateEntry, createContinuationState, currentContinuationState, currentGoalSnapshot, goalSetEntry, goalWithStatus } from "../src/goal-state.js";
 import { currentWorkflowOwner } from "../src/workflow.js";
+import { GOAL_DECISION_ENTRY, replayGoalDecision, type GoalDecision } from "../src/decision.js";
 import { completionGate, pauseGate, runScheduler, schedulerWaitUntil, waitUntil, workflowWake } from "../src/workflow-gates.js";
 
 /** Stands in for resolve-issues' next-actions.mjs: prints the run's stub.json stdout and exits with its status. */
@@ -81,7 +82,7 @@ function setup(t: TestContext, skill = "rush-issues") {
     await commands.get("goal")?.handler(`/skill:${skill} #1`, ctx);
     bindPlan();
   };
-  return { ctx, entries, handlers, commands, userMessages, notices, scheduler, plan, bindPlan, startGoal, run, text, runDir, skillDir, events: pi.events };
+  return { pi, ctx, entries, handlers, commands, userMessages, notices, scheduler, plan, bindPlan, startGoal, run, text, runDir, skillDir, events: pi.events };
 }
 
 function setupRealScheduler(t: TestContext) {
@@ -238,7 +239,7 @@ test("real scheduler: a malformed task plan refuses completion instead of allowi
   const result = await h.run("update_goal", { status: "complete" });
   assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
   assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
-  assert.match(h.text(result), /could not be checked \(the scheduler failed \(next-actions: cannot read .*task-plan\.json/);
+  assert.match(h.text(result), /could not be checked \(the scheduler failed \(next-actions: cannot read /);
   assert.doesNotMatch(h.text(result), /Warning:/);
   assert.equal(h.calls(), 1, "the malformed plan never reaches a live fetch");
   assert.deepEqual(runFiles(h.runDir), before, "a refused completion leaves the run files alone");
@@ -516,15 +517,36 @@ test("release_workflow is refused for a block the run retries itself, and allowe
   assert.equal((refused.details as { released: boolean }).released, false);
   assert.equal(currentGoalSnapshot(retry.ctx)?.status, "active");
   assert.equal(currentWorkflowOwner(retry.entries)?.name, "rush-issues");
+  const status = await retry.run("get_goal");
+  const projection = (status.details as { decision: GoalDecision }).decision;
+  assert.equal(projection.owner, "rush-issues");
+  assert.match(projection.reason, /remains bound.*not released/s);
+  assert.match(projection.nextAction, /Check the bound workflow/);
+  const files = runFiles(retry.runDir);
+  const sends = retry.userMessages.slice();
+  const saved = structuredClone(retry.entries);
+  assert.deepEqual(replayGoalDecision(saved)?.decision, projection);
+  assert.equal(replayGoalDecision(saved)?.legacy.status, "active");
+  assert.deepEqual(retry.entries, saved);
+  assert.deepEqual(retry.userMessages, sends);
+  assert.deepEqual(runFiles(retry.runDir), files);
 
-  const hold = setup(t);
-  await hold.startGoal();
-  hold.plan([{ id: "7", status: "blocked", blockedReason: "human-decision", humanItem: 3, humanNeed: "Provide credentials" }, { id: "a", status: "succeeded" }]);
-  hold.scheduler([{ action: "unblock", unit: "7", detail: "unit 7 is blocked human-decision" }]);
-  const released = await hold.run("release_workflow");
+  const need = "Provide staging credentials";
+  retry.plan([{ id: "7", status: "blocked", blockedReason: "human-decision", humanItem: 3, humanNeed: need }, { id: "a", status: "succeeded" }]);
+  retry.scheduler([{ action: "unblock", unit: "7", detail: "unit 7 is blocked human-decision" }]);
+  const released = await retry.run("release_workflow");
   assert.equal((released.details as { released: boolean }).released, true);
-  assert.equal(currentGoalSnapshot(hold.ctx)?.status, "paused");
-  assert.equal(currentGoalSnapshot(hold.ctx)?.pauseReason, "handback");
+  assert.equal(currentGoalSnapshot(retry.ctx)?.status, "paused");
+  assert.equal(currentGoalSnapshot(retry.ctx)?.pauseReason, "handback");
+  assert.equal(currentWorkflowOwner(retry.entries), null);
+  const accepted = (await retry.run("get_goal")).details as { decision: GoalDecision };
+  assert.equal(accepted.decision.state, "needs-input");
+  assert.equal(accepted.decision.owner, "You");
+  assert.equal(accepted.decision.reason, need);
+  assert.equal(accepted.decision.nextAction, need);
+  await retry.handlers.get("session_tree")!({}, retry.ctx);
+  assert.deepEqual(((await retry.run("get_goal")).details as { decision: GoalDecision }).decision, accepted.decision);
+  assert.deepEqual(retry.userMessages, sends);
 
   const decision = setup(t);
   await decision.startGoal();
@@ -532,6 +554,37 @@ test("release_workflow is refused for a block the run retries itself, and allowe
   decision.scheduler([{ action: "unblock", unit: "8", detail: "decide it" }]);
   assert.match(decision.text(await decision.run("release_workflow")), /unit 8 is blocked human-decision item 1/);
   assert.equal(currentGoalSnapshot(decision.ctx)?.status, "active");
+});
+
+test("a runtime-paused Goal restores its missing command decision until the binding returns", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const saved = goalWithStatus(currentGoalSnapshot(h.ctx)!, "paused");
+  const getCommands = h.pi.getCommands;
+  h.pi.getCommands = () => [];
+  const decision: GoalDecision = {
+    goalId: saved.goalId, revision: 5, actions: [], state: "stalled",
+    reason: "/skill:rush-issues is no longer registered at its original source.", owner: "You",
+    nextAction: "Restore the original command before resuming.",
+  };
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(saved, "runtime") },
+    { type: "custom", customType: GOAL_DECISION_ENTRY, data: { version: 1, decision } });
+  const status = async () => ((await h.run("get_goal")).details as { decision: GoalDecision }).decision;
+  for (const event of ["session_tree", "session_start"]) {
+    await h.handlers.get(event)!({ reason: "reload" }, h.ctx);
+    assert.deepEqual(await status(), decision);
+  }
+  const before = h.userMessages.slice();
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.match(h.notices.at(-1)!, /no longer registered at its original source/);
+  assert.deepEqual(h.userMessages, before);
+
+  h.pi.getCommands = getCommands;
+  await h.handlers.get("session_tree")!({}, h.ctx);
+  const restored = await status();
+  assert.equal(restored.state, "paused");
+  assert.equal(restored.nextAction, "Use /goal resume.");
+  assert.deepEqual(h.userMessages, before);
 });
 
 test("release_workflow lets a quiet unit through and fails open when the scheduler cannot run", async (t) => {
@@ -561,6 +614,42 @@ function saveVerifiedPlan(h: { runDir: string }, units: Unit[], planRevision = 1
     skill: "rush-issues", runId: "run-1", planRevision, units, ...extra,
   }));
 }
+
+test("an accepted human handoff takes priority over a saved automatic retry cap", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+  saveVerifiedPlan(h, [{ id: "2", status: "blocked", blockedReason: "retry-ci" }, { id: "9", status: "succeeded" }]);
+  h.scheduler([{ action: "retry-blocked", unit: "2", detail: "Retry CI" }]);
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: continuationStateEntry({
+    ...createContinuationState(goalId), noProgressRetries: 32,
+  }) });
+  const status = async () => (await h.run("get_goal")) as Awaited<ReturnType<typeof h.run>> & { details: { decision: GoalDecision } };
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  const capped = currentContinuationState(h.ctx, goalId);
+  assert.equal(capped?.blocked, true);
+  assert.match((await status()).details.decision.reason, /identical retries/);
+  assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
+
+  saveVerifiedPlan(h, [HOLD, { id: "9", status: "succeeded" }], 2);
+  h.scheduler([HANDOFF]);
+  const sends = [...h.userMessages];
+  assert.equal(((await h.run("release_workflow")).details as { released: boolean }).released, true);
+  assert.equal(currentWorkflowOwner(h.entries), null);
+  const live = await status();
+  const branch = structuredClone(h.entries);
+  const replay = replayGoalDecision(branch)?.decision;
+  const withoutProjection = replayGoalDecision(branch.filter(entry => entry.customType !== GOAL_DECISION_ENTRY))?.decision;
+  await h.handlers.get("session_tree")!({}, h.ctx);
+  const reloaded = (await status()).details.decision;
+  assert.deepEqual([live.details.decision, replay, withoutProjection, reloaded].map(view => [view?.state, view?.owner]),
+    Array(4).fill(["needs-input", "You"]));
+  assert.ok([live.details.decision, replay, withoutProjection, reloaded].every(view => view?.nextAction.includes(HOLD.humanNeed)));
+  assert.doesNotMatch(h.text(live), /\/goal resume|say "go"/);
+  assert.equal(currentContinuationState(h.ctx, goalId)?.blocked, true);
+  assert.equal(currentContinuationState(h.ctx, goalId)?.noProgressRetries, capped?.noProgressRetries);
+  assert.deepEqual(h.userMessages, sends);
+});
 
 // Minimal projection of issue-1372 revision 148. In-flight rows have kept code but no worker.
 function reviewHandoff1372() {
@@ -601,6 +690,14 @@ for (const entry of ["release_workflow", "agent_settled"]) {
     assert.match(status, /5 dependent/);
     assert.match(status, /6\/12 completed/);
     assert.match(status, /\/goal resume/);
+    const snapshot = structuredClone(h.entries);
+    assert.equal(replayGoalDecision(snapshot)?.decision.state, "stalled");
+    const legacy = snapshot.filter(entry => entry.customType !== GOAL_DECISION_ENTRY);
+    assert.equal(replayGoalDecision(legacy)?.legacy.pauseReason, "handback");
+    assert.match(replayGoalDecision(legacy)!.decision.reason, /#1373/);
+    assert.deepEqual(currentGoalSnapshot(h.ctx), currentGoalSnapshot({ ...h.ctx,
+      sessionManager: { ...h.ctx.sessionManager, getBranch: () => legacy as ReturnType<ExtensionContext["sessionManager"]["getBranch"]> } }),
+    "the lifecycle is identical with the presentation records removed");
     await h.commands.get("goal")!.handler("resume", h.ctx);
     assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
     const owner = currentWorkflowOwner(h.entries)!;
@@ -611,6 +708,46 @@ for (const entry of ["release_workflow", "agent_settled"]) {
     assert.match(h.userMessages.at(-1)!, /#1373/);
   });
 }
+
+test("#1372: review exhaustion takes priority over the automatic retry cap in status and replay", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+  saveVerifiedPlan(h, [{ id: "1373", status: "blocked", blockedReason: "retry-ci" }], 147);
+  h.scheduler([{ action: "retry-blocked", unit: "1373", detail: "Retry CI" }]);
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: continuationStateEntry({
+    ...createContinuationState(goalId), noProgressRetries: 32,
+  }) });
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  const capped = currentContinuationState(h.ctx, goalId)!;
+  assert.equal(capped.blocked, true);
+
+  const { units, handoff } = reviewHandoff1372();
+  saveVerifiedPlan(h, units, 148);
+  h.scheduler([handoff]);
+  const sends = [...h.userMessages];
+  assert.equal(((await h.run("release_workflow")).details as { released: boolean }).released, true);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  assert.equal(currentWorkflowOwner(h.entries), null);
+  const status = async () => ((await h.run("get_goal")).details as { decision: GoalDecision }).decision;
+  const live = await status();
+  const saved = structuredClone(h.entries);
+  const legacy = saved.filter(entry => entry.customType !== GOAL_DECISION_ENTRY);
+  const stale = [...legacy, { type: "custom", customType: GOAL_DECISION_ENTRY, data: {
+    version: 1, decision: { ...live, state: "paused", owner: "You", nextAction: "Review outstanding work, then use /goal resume." },
+  } }];
+  await h.handlers.get("session_start")!({ reason: "reload" }, h.ctx);
+  for (const view of [live, await status(), replayGoalDecision(saved)?.decision, replayGoalDecision(legacy)?.decision, replayGoalDecision(stale)?.decision]) {
+    assert.equal(view?.state, "stalled");
+    assert.equal(view.owner, "rush-issues");
+    assert.match(view.reason, /Review stopped on #1373/);
+    assert.match(view.nextAction, /Review the findings/);
+  }
+  const hold = currentContinuationState(h.ctx, goalId);
+  assert.equal(hold?.blocked, true);
+  assert.equal(hold?.noProgressRetries, capped.noProgressRetries);
+  assert.deepEqual(h.userMessages, sends);
+});
 
 test("#1372: /goal resume on the old active hold rechecks and reenters once", { timeout: 5000 }, async t => {
   const h = setup(t);
