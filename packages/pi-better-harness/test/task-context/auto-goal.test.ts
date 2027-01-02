@@ -92,6 +92,10 @@ async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boo
     },
     startWorkflow: () => commands.get("harness-settings").handler("dynamic-workflow", ctx),
     workflow: async (input: unknown) => (await tools.get("dynamic_workflow").execute("wf", input, undefined, undefined, ctx)).details.run,
+    scheduler(due: { action: string; unit: string; detail: string }[]) {
+      mkdirSync(join(dir, "scripts"), { recursive: true });
+      writeFileSync(join(dir, "scripts", "next-actions.mjs"), `console.log(${JSON.stringify(JSON.stringify({ due }))});\n`);
+    },
     setIdle(value: boolean) { idle = value; },
     goal: () => reconstructGoalSnapshot(entries),
     outcome: () => restoreOutcome(entries),
@@ -245,6 +249,8 @@ test("Start Goal adopts only an unfinished Todo and keeps its progress", async t
   assert.equal(h.outcome()?.goalId, h.goal()?.goalId);
   assert.deepEqual((await h.getTodo()).plan, before.plan);
   assert.equal(h.messages.length, 1);
+  assert.doesNotMatch(h.render().join("\n"), /goal  running/);
+  await h.emit("agent_start");
   const frame = h.render().join("\n");
   assert.match(frame, /goal  running.*Ask me.*Pause/);
   assert.match(frame, /todo  1\/2 complete/);
@@ -282,6 +288,7 @@ test("the Goal bar restores a review stop and clears it on resume", async t => {
   assert.match(h.render().join("\n"), /stalled.*Resume[\s\S]*#1373.*5 dependent tasks/);
   h.setIdle(true);
   await h.command("resume");
+  await h.emit("agent_start");
   assert.match(h.render().join("\n"), /goal  running/);
   assert.doesNotMatch(h.render().join("\n"), /#1373/);
 });
@@ -334,6 +341,7 @@ test("the Goal bar keeps decisions with the selected task through start, pause, 
   await choose("Start Goal", "");
   const goalId = h.goal()?.goalId;
   assert.ok(goalId);
+  await h.emit("agent_start");
   assert.match(h.render().join("\n"), /running.*Autopilot/);
   h.entries.push({ type: "custom", customType: "harness-user-proxy", data: {
     goalId, requestId: "sort", receipt: "delivered", mode: "auto", source: "User Proxy",
@@ -359,6 +367,7 @@ test("the Goal bar keeps decisions with the selected task through start, pause, 
   await choose("···", "Set token budget");
   assert.equal(h.goal()?.tokenBudget, 3000);
   await choose("Resume", "");
+  await h.emit("agent_start");
   assert.match(h.render().join("\n"), /running.*Ask me.*1 decision/);
   h.ctx.ui.confirm = async () => false;
   await choose("···", "Mark as complete");
@@ -545,13 +554,19 @@ test("reopening a Goal restores the run bound after its handback and resume", as
   const goalId = h.goal()!.goalId;
   const bind = (runId: string) => {
     const plan = { owner: "rush-issues", runId, path: join(h.ctx.cwd, runId, "task-plan.json") };
+    mkdirSync(join(plan.path, ".."), { recursive: true });
+    writeFileSync(plan.path, JSON.stringify({ runId, planRevision: 1, units: [{ id: "1", status: "pending" }] }));
     h.entries.push({ type: "custom", customType: WORKFLOW_PLAN_ENTRY, data: { version: 1, kind: "set", ...plan } });
     return plan;
   };
   bind("original");
   assert.equal((await h.releaseWorkflow()).goalPaused, true);
+  h.scheduler([{ action: "implement", unit: "1", detail: "Continue checkout verification" }]);
+  h.setIdle(true);
+  await h.emit("agent_settled");
   await h.command("resume");
   assert.equal(h.goal()?.goalId, goalId);
+  assert.equal(h.goal()?.status, "active");
   const resumed = bind("resumed");
   await h.command("complete");
   assert.equal(h.goal()?.status, "complete");
@@ -932,7 +947,7 @@ test("reopening the original slash-command Outcome restores its binding without 
   assert.equal(original.command?.args, "verify deployment");
   const plan = { owner: "rush-issues", runId: "deployment", path: join(h.ctx.cwd, ".resolve-issues/rush/deployment/task-plan.json") };
   mkdirSync(join(plan.path, ".."), { recursive: true });
-  writeFileSync(plan.path, JSON.stringify({ runId: plan.runId, planRevision: 1, units: [] }));
+  writeFileSync(plan.path, JSON.stringify({ runId: plan.runId, planRevision: 1, units: [{ id: "1", status: "pending" }] }));
   h.entries.push({ type: "custom", customType: WORKFLOW_PLAN_ENTRY, data: { version: 1, kind: "set", ...plan } });
   await h.command("complete");
   for (const todo of [[], [{ step: "Replace workflow plan", status: "pending" }]]) {
@@ -952,6 +967,9 @@ test("reopening the original slash-command Outcome restores its binding without 
   assert.equal(h.goal()?.status, "paused");
   assert.deepEqual(h.goal()?.command, original.command);
   assert.equal(h.messages.length, sent);
+  h.scheduler([{ action: "implement", unit: "1", detail: "Verify the recorded deployment" }]);
+  h.setIdle(true);
+  await h.emit("agent_settled");
   await h.command("resume");
   const reopened = h.goal()!;
   assert.equal(reopened.status, "active");
