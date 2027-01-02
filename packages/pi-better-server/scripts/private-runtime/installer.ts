@@ -12,8 +12,10 @@ const callerCleans = process.argv[7] === "--caller-cleans";
 const cleanLocalStage = callerCleans && process.argv[8] === "--clean-local-stage";
 // A detached caller can close its pipes before a waiting installer acquires
 // the build lock. EOF on stdin cancels preparation and reaches finally.
-if (requestedMode === "local") process.stderr.on("error", () => {});
+if (requestedMode === "local" || cleanLocalStage) process.stderr.on("error", () => {});
 const expectedStage = process.argv[9];
+// A cached verifier leaves its stage to the live caller and removes it only after losing that parent.
+const verifyingCaller = Number(process.argv[10]);
 let lock: string | undefined;
 let acquired = false;
 let ownsWork = false;
@@ -109,7 +111,7 @@ function removeOwned(path: string) {
 }
 
 try {
-  if (cleanLocalStage && (!["online", "local"].includes(requestedMode) || !expectedStage || dirname(work) !== installRoot || !basename(work).startsWith(".stage-") ||
+  if (cleanLocalStage && (!["online", "local", "reuse-only"].includes(requestedMode) || !expectedStage || dirname(work) !== installRoot || !basename(work).startsWith(".stage-") ||
       process.cwd() !== work || localStageIdentity(work) !== expectedStage)) throw new Error("permission: unexpected private stage identity");
   writeFileSync(join(work, "installer.pid"), String(process.pid), { flag: "wx", mode: 0o600 });
   ownsWork = true;
@@ -252,7 +254,7 @@ try {
   const sameStage = !cleanLocalStage || (ownsWork && localStageIdentity(work) === expectedStage);
   if (candidate && sameStage) removeOwned(candidate);
   if (ownsWork) {
-    if (cleanLocalStage) {
+    if (cleanLocalStage && process.ppid !== verifyingCaller) {
       if (localStageIdentity(work) === expectedStage) rmSync(work, { recursive: true, force: true, maxRetries: 3 });
     } else {
       rmSync(join(work, "installer.pid"), { force: true });

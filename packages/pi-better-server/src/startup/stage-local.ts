@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { accessSync, chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { checkWindowsContents, checkWindowsExecuteAccess, ensureWindowsCodeDirectory, ensureWindowsDirectory } from "../runtime/windows-directory.ts";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
@@ -296,6 +296,23 @@ async function removeLocalStage(work: string, identity: string, installerCleans:
   }
 }
 
+// execFile cannot detach. On POSIX, give the installer its own session so a
+// closing terminal cannot stop it before it releases its lock and stage.
+function startInstaller(node: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
+  const child = spawn(node, args, { ...options, detached: !windows, windowsHide: true, stdio: "pipe" });
+  const result = new Promise<string>((resolve, reject) => {
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      if (code === 0) resolve(stdout);
+      else reject(Object.assign(new Error(`Command failed: ${[node, ...args].join(" ")}\n${stderr}`), { code, signal, stdout, stderr }));
+    });
+  });
+  return { child, result };
+}
+
 export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run" | "installRoot"> & LocalRoot & { npmConfigCwd?: string }): Promise<StagedRuntime> {
   const { artifact, signal, onProgress } = options;
   signal?.throwIfAborted();
@@ -389,13 +406,14 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
     const home = join(work, "home");
     const env = { HOME: home, ...(systemRoot ? { SystemRoot: systemRoot, USERPROFILE: home, TEMP: work, TMP: work } : {}),
       PATH: dirname(node) };
-    // A POSIX cold installer can unlink its own executable and outlive this caller.
-    const handoff = !windows && !reuse ? ["--clean-local-stage", workIdentity] : [];
-    installerCleans = handoff.length > 0;
-    const installation = execute(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "local", artifact.build.contentId, "--caller-cleans", ...handoff],
-      { cwd: work, env, windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    // A POSIX installer can unlink its own executable and outlive this caller.
+    const handoff = windows ? [] : ["--clean-local-stage", workIdentity, ...(reuse ? [String(process.pid)] : [])];
+    // Verification owns no lock or npm child, so this caller can still clean up after it crashes.
+    installerCleans = !windows && !reuse;
+    const installation = startInstaller(node, [join(work, "installer.ts"), work, root, sha, reuse ? "reuse-only" : "local", artifact.build.contentId, "--caller-cleans", ...handoff],
+      { cwd: work, env });
     let preparationError: unknown;
-    if (!reuse && installation.child.stdin && installation.child.stderr) {
+    if (!reuse) {
       const { stdin, stderr } = installation.child;
       const closed = new AbortController();
       installation.child.once("exit", () => closed.abort());
@@ -415,7 +433,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
         }
       });
     }
-    const result = await installation.catch(error => {
+    const stdout = await installation.result.catch(error => {
       if (preparationError) throw preparationError;
       if (windows && ["EPERM", "EACCES"].includes(error.code)) {
         throw new Error(`permission: Windows refused to start the verified runtime in ${root}: ${error.message}`, { cause: error });
@@ -423,7 +441,7 @@ export async function stageLocalRuntime(options: Omit<StageRuntimeOptions, "run"
       throw error;
     });
     signal?.throwIfAborted();
-    runtime = validateStaged(JSON.parse(result.stdout));
+    runtime = validateStaged(JSON.parse(stdout));
     if (runtime.root !== finalRoot) throw new Error("Runtime staging: unexpected published identity");
     onProgress?.("staged");
   } catch (error) {

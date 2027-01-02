@@ -505,7 +505,7 @@ test("local installer releases the lock if its caller disconnects before supplyi
   assert.deepEqual(readdirSync(join(setup.root, "releases")), []);
 });
 
-for (const stop of ["caller exit", "cooperative cancellation"] as const) {
+for (const stop of ["caller exit", "terminal hangup", "cooperative cancellation"] as const) {
 test(`a failed local installer removes its private stage after ${stop}`, { skip: process.platform === "win32", timeout: 20_000 }, async t => {
   const setup = localNodeArchiveFixture(t, `
     const fs = require('node:fs');
@@ -535,7 +535,7 @@ test(`a failed local installer removes its private stage after ${stop}`, { skip:
     process.stdin.on('data', () => controller.abort()).on('end', () => process.exit(0));
     await stageLocalRuntime({ artifact: { build, sha256, bytes: readFileSync(artifactPath) }, installRoot, signal: controller.signal });
   `, JSON.stringify([setup.artifact.build, setup.artifact.sha256, setup.pins, setup.root, join(setup.root, "archive-source", "artifact.gz")])],
-  { stdio: ["pipe", "ignore", "pipe"] });
+  { stdio: ["pipe", "ignore", "pipe"], detached: stop === "terminal hangup" });
   const callerExit = once(child, "close");
   let stderr = "";
   child.stderr.on("data", chunk => { stderr += String(chunk); });
@@ -558,6 +558,9 @@ test(`a failed local installer removes its private stage after ${stop}`, { skip:
       child.stdin.end();
       assert.deepEqual(await callerExit, [0, null], stderr);
       assert.equal(existsSync(cancel), false);
+    } else if (stop === "terminal hangup") {
+      process.kill(-child.pid!, "SIGHUP");
+      assert.deepEqual(await callerExit, [null, "SIGHUP"], stderr);
     } else {
       child.stdin.write("abort\n");
       await waitFor(() => existsSync(cancel), "the live caller must mark its stage cancelled");
@@ -583,6 +586,47 @@ test(`a failed local installer removes its private stage after ${stop}`, { skip:
     await callerExit;
     finishNpm();
     if (existsSync(entered)) await waitFor(() => !existsSync(lock), "fixture installer must release its lock");
+  }
+});
+}
+
+for (const stop of ["caller exit", "terminal hangup"] as const) {
+test(`cached verification removes its private stage after ${stop}`, { skip: process.platform === "win32", timeout: 20_000 }, async t => {
+  const setup = await cachedFixture(t);
+  // An existing build owner holds the verifier while its caller stops.
+  const lock = join(setup.root, "locks", setup.artifact.build.contentId);
+  mkdirSync(lock);
+  const artifactPath = join(setup.home, "artifact.gz");
+  writeFileSync(artifactPath, setup.artifact.bytes);
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { readFileSync } from 'node:fs';
+    import { stageLocalRuntime } from ${JSON.stringify(new URL("../src/startup/stage-local.ts", import.meta.url).href)};
+    const [build, sha256, installRoot, artifactPath] = JSON.parse(process.argv[1]);
+    process.stdin.on('data', () => {}).on('end', () => process.exit(0));
+    await stageLocalRuntime({ artifact: { build, sha256, bytes: readFileSync(artifactPath) }, installRoot, offline: true });
+  `, JSON.stringify([setup.artifact.build, setup.artifact.sha256, setup.root, artifactPath])],
+  { stdio: ["pipe", "ignore", "pipe"], detached: true });
+  const callerExit = once(child, "close");
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += String(chunk); });
+  const stages = () => readdirSync(setup.root).filter(name => name.startsWith(".stage-"));
+  async function waitFor(condition: () => boolean, description: string) {
+    const deadline = Date.now() + 5_000;
+    while (!condition() && Date.now() < deadline) await delay(20);
+    assert.ok(condition(), `${description}\n${stderr}`);
+  }
+  try {
+    await waitFor(() => stages().some(name => existsSync(join(setup.root, name, "installer.pid"))), "the verifier must claim its stage");
+    if (stop === "caller exit") child.stdin.end();
+    else process.kill(-child.pid!, "SIGHUP");
+    assert.deepEqual(await callerExit, stop === "caller exit" ? [0, null] : [null, "SIGHUP"], stderr);
+    rmSync(lock, { recursive: true });
+    await waitFor(() => stages().length === 0, "the verifier must remove its stage without its caller");
+    assert.deepEqual(readStagedRuntime(setup.runtime.manifestPath), setup.runtime);
+  } finally {
+    child.stdin.end();
+    await callerExit;
+    rmSync(lock, { recursive: true, force: true });
   }
 });
 }
