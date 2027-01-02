@@ -51,6 +51,23 @@ export interface DecisionEvidence {
   completionSource?: "command" | "tool" | "runtime" | undefined;
 }
 
+/** A settled handback names the current prerequisite while the retry cap stays in effect. */
+function acceptedHandback(goal: GoalSnapshot, continuation?: ContinuationState | null): DecisionView | undefined {
+  if (goal.status !== "paused" || goal.pauseReason !== "handback") return;
+  if (goal.reviewSummary) {
+    const detail = continuation?.wake?.reason;
+    return {
+      state: "stalled",
+      reason: detail?.startsWith(`${goal.reviewSummary}\n`) ? detail : goal.reviewSummary,
+      owner: goal.workflowBinding?.name ?? "Current session",
+      nextAction: "Review the findings before using /goal resume.",
+    };
+  }
+  if (goal.handbackNeed) {
+    return { state: "needs-input", reason: goal.handbackNeed, owner: "You", nextAction: goal.handbackNeed };
+  }
+}
+
 /** Presentation only. Every input is already observed by its owner. */
 export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEvidence): Omit<GoalDecision, "revision"> {
   const owner = goal.workflowBinding?.name ?? "Current session";
@@ -62,6 +79,7 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
   const ordinary = !goal.workflowBinding && !observation
     ? ordinaryCause(wakeState(continuation?.wake), work?.task ?? { action: "continuation" }) : undefined;
   const fresh = ordinary && !continuation?.wake?.used.includes(ordinary.key) ? ordinary : undefined;
+  const handback = acceptedHandback(goal, continuation);
   let result: DecisionView;
   if (goal.status === "complete") {
     result = view("complete", evidence.completionSource === "command" ? "Completed by the user." : "Goal completion accepted.", "Review the delivered results.");
@@ -69,15 +87,13 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
     result = view("paused", "Token budget exhausted.", goal.command ? "Use the original command to review budget options." : "Set a higher token budget before resuming.", "You");
   } else if (goal.status === "paused" && goal.pauseReason !== "handback") {
     result = observation?.state === "stalled" ? observation : view("paused", goal.pauseReason === "interrupt" ? "Paused after interruption." : "Goal paused.", "Use /goal resume.", "You");
-  } else if (goal.status === "paused" && goal.handbackNeed) {
-    // The cap still governs automatic continuation. The accepted input is the next prerequisite.
-    result = view("needs-input", goal.handbackNeed, goal.handbackNeed, "You");
+  } else if (handback) {
+    result = handback;
   } else if (continuation?.blocked) {
     result = view("paused", reason || "Automatic continuation limit reached.", "Review outstanding work, then use /goal resume.", "You");
   } else if (goal.status === "paused") {
-    result = (observation?.handoffRefused ? undefined : observation) ?? (goal.reviewSummary
-      ? view("stalled", goal.reviewSummary, "Review the findings before using /goal resume.")
-      : reason ? view("needs-input", reason, reason, "You")
+    result = (observation?.handoffRefused ? undefined : observation) ?? (reason
+      ? view("needs-input", reason, reason, "You")
       : view("stalled", "Workflow handed back unfinished work.", "Review the handoff before using /goal resume."));
   } else if (evidence.check) {
     result = view("recovering", evidence.check, "Wait for the check result. Inspect the original binding if it fails.");
@@ -173,8 +189,11 @@ export function replayGoalDecision(entries: readonly EntryLike[], autoContinue =
     if (data?.kind === "clear") break;
     if (data?.kind === "set") { completionSource = data.source; break; }
   }
-  const projected = projectGoalDecision(goal, { continuation, autoContinue, completionSource });
-  return { goal, continuation, completionSource, recorded, decision: recorded ?? { ...projected, revision: 0 },
+  const handback = acceptedHandback(goal, continuation);
+  const decision = handback
+    ? { goalId: goal.goalId, ...handback, actions: recorded?.actions ?? [], revision: recorded?.revision ?? 0 }
+    : recorded ?? { ...projectGoalDecision(goal, { continuation, autoContinue, completionSource }), revision: 0 };
+  return { goal, continuation, completionSource, recorded, decision,
     legacy: { status: goal.status, pauseReason: goal.pauseReason, wakeReason: continuation?.wake?.reason,
       nextAction: continuation?.wake?.nextAction, used: continuation?.wake?.used ?? [] } };
 }

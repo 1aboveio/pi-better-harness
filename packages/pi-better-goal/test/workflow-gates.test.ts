@@ -709,6 +709,46 @@ for (const entry of ["release_workflow", "agent_settled"]) {
   });
 }
 
+test("#1372: review exhaustion takes priority over the automatic retry cap in status and replay", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+  saveVerifiedPlan(h, [{ id: "1373", status: "blocked", blockedReason: "retry-ci" }], 147);
+  h.scheduler([{ action: "retry-blocked", unit: "1373", detail: "Retry CI" }]);
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: continuationStateEntry({
+    ...createContinuationState(goalId), noProgressRetries: 32,
+  }) });
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  const capped = currentContinuationState(h.ctx, goalId)!;
+  assert.equal(capped.blocked, true);
+
+  const { units, handoff } = reviewHandoff1372();
+  saveVerifiedPlan(h, units, 148);
+  h.scheduler([handoff]);
+  const sends = [...h.userMessages];
+  assert.equal(((await h.run("release_workflow")).details as { released: boolean }).released, true);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  assert.equal(currentWorkflowOwner(h.entries), null);
+  const status = async () => ((await h.run("get_goal")).details as { decision: GoalDecision }).decision;
+  const live = await status();
+  const saved = structuredClone(h.entries);
+  const legacy = saved.filter(entry => entry.customType !== GOAL_DECISION_ENTRY);
+  const stale = [...legacy, { type: "custom", customType: GOAL_DECISION_ENTRY, data: {
+    version: 1, decision: { ...live, state: "paused", owner: "You", nextAction: "Review outstanding work, then use /goal resume." },
+  } }];
+  await h.handlers.get("session_start")!({ reason: "reload" }, h.ctx);
+  for (const view of [live, await status(), replayGoalDecision(saved)?.decision, replayGoalDecision(legacy)?.decision, replayGoalDecision(stale)?.decision]) {
+    assert.equal(view?.state, "stalled");
+    assert.equal(view.owner, "rush-issues");
+    assert.match(view.reason, /Review stopped on #1373/);
+    assert.match(view.nextAction, /Review the findings/);
+  }
+  const hold = currentContinuationState(h.ctx, goalId);
+  assert.equal(hold?.blocked, true);
+  assert.equal(hold?.noProgressRetries, capped.noProgressRetries);
+  assert.deepEqual(h.userMessages, sends);
+});
+
 test("#1372: /goal resume on the old active hold rechecks and reenters once", { timeout: 5000 }, async t => {
   const h = setup(t);
   await h.startGoal();
