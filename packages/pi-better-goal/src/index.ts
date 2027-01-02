@@ -14,7 +14,9 @@ import { dispatchDecision, dispatchMarker, dispatchMessageId, GOAL_DISPATCH_ENTR
 
 import {
   collectActivitySnapshot,
+  backgroundWaitKey,
   hasUnverifiedActivity,
+  ownedBackgroundWaits,
   planBackgroundDrainWake,
   summarizeActiveBackground,
   terminalAttentionSignature,
@@ -30,6 +32,7 @@ import {
   goalSetEntry,
   goalWithStatus,
   reconstructDisplayGoal,
+  reconstructGoalSnapshot,
   validateObjective,
   validateTokenBudget,
   type GoalEntrySource,
@@ -519,7 +522,7 @@ function installGoal(pi: ExtensionAPI): void {
   let decisionRevision = 0;
   const decisionIdentity = (view: Omit<GoalDecision, "revision">) => JSON.stringify([
     view.goalId, view.state, view.reason, view.owner, view.nextAction, view.actionKey, view.waitUntil,
-    view.handoffRefused, view.actions,
+    view.handoffRefused, view.actions, view.waits, view.manualWaitKey,
   ]);
 
   const unsubscribeDecision = onGoalDecisionRead(pi, (session, goalId) =>
@@ -867,6 +870,20 @@ function installGoal(pi: ExtensionAPI): void {
       const plan = boundPlanEntry(branch, owner, current.goalId);
       if (!plan) return { ok: false, message: "The original workflow plan is unavailable. Restore its recorded binding before resuming." };
       return resumeOriginalWorkflow(current, ctx, source, owner, plan);
+    }
+    const waits = ownedBackgroundWaits(latestSnapshot, current.goalId);
+    if (source === "command" && current.status === "active" && !held && waits.length) {
+      const wait = waits.find(wait => backgroundWaitKey(wait) === decision?.manualWaitKey);
+      if (!wait || isForegroundBusy(ctx) || continuationQueuedFor === current.goalId || boundWorkflow(current, ctx)) {
+        return { ok: false, message: decision?.nextAction ?? "Inspect the grouped wait before continuing." };
+      }
+      if (!boundCommandReady(current, ctx)) return { ok: false, message: "Restore the bound command before continuing." };
+      const wake = wakeState(continuation?.wake);
+      wake.used = [...wake.used, backgroundWaitKey(wait)];
+      appendContinuationState({ ...(continuation ?? createContinuationState(current.goalId)), wake });
+      continuationQueuedFor = current.goalId;
+      sendGoalContinuation(current, `Interpret Background wait ${wait.waitId} generation ${wait.generation}. Inspect the exact results before acknowledging it.\n\n${continuationPrompt(current, getWorkflow(ctx))}`, "continuation");
+      return { ok: true, goal: current };
     }
     if (!automaticContinuation() && current.status === "active" && !held && source === "command" &&
         !isForegroundBusy(ctx) && continuationQueuedFor !== current.goalId && !current.workflowBinding && !boundWorkflow(current, ctx)) {
@@ -1531,6 +1548,38 @@ function installGoal(pi: ExtensionAPI): void {
     }, () => held("Workflow admission evidence is unavailable"));
   });
 
+  pi.events.on("pi-better-goal:grouped-wait-wake", (value) => {
+    const request = value as { session: ExtensionContext["sessionManager"]; goalId: string | null; goalAnchor: string | null;
+      wait: Parameters<typeof backgroundWaitKey>[0]; allowed: boolean; onRefused?: () => void };
+    const ctx = currentCtx;
+    if (!ctx || request?.session !== ctx.sessionManager) return;
+    const goal = getGoal(ctx);
+    const continuation = goal && currentContinuationState(ctx, goal.goalId);
+    const branch = request.goalId === null && request.goalAnchor ? ctx.sessionManager.getBranch() : [];
+    const index = branch.findIndex(entry => entry.id === request.goalAnchor);
+    const owner = request.goalId ?? (index >= 0 ? reconstructGoalSnapshot(branch.slice(0, index + 1))?.goalId : undefined);
+    request.allowed = !goal && !owner;
+    if (!isPokeable(goal) || owner !== goal.goalId || !automaticContinuation() || continuation?.blocked ||
+        dispatch?.goalId === goal.goalId) return;
+    const key = backgroundWaitKey(request.wait);
+    const wake = wakeState(continuation?.wake);
+    if (wake.used.includes(key) || wake.sends >= MAX_AUTOMATIC_CONTINUATIONS) return;
+    // The callback and manual resume share the same durable interpretation cause.
+    appendContinuationState({ ...(continuation ?? createContinuationState(goal.goalId)),
+      wake: { ...wake, used: [...wake.used, key], sends: wake.sends + 1 } });
+    const execution = executionGeneration;
+    request.allowed = true;
+    request.onRefused = () => {
+      if (currentCtx !== ctx || executionGeneration !== execution || getGoal(ctx)?.goalId !== goal.goalId) return;
+      const current = currentContinuationState(ctx, goal.goalId);
+      if (!current?.wake?.used.includes(key)) return;
+      appendContinuationState({ ...current, wake: { ...current.wake,
+        used: current.wake.used.filter(used => used !== key), sends: Math.max(0, current.wake.sends - 1) } });
+      refreshDecision(ctx);
+    };
+    refreshDecision(ctx);
+  });
+
   pi.events.on(EVENT_REGISTER_PROVIDER, (provider) => {
     const candidate = provider as Partial<BackgroundActivityProvider> | undefined;
     if (!candidate || typeof candidate.id !== "string" || typeof candidate.getActivity !== "function") {
@@ -1816,6 +1865,7 @@ function installGoal(pi: ExtensionAPI): void {
     if (request.action === "state") {
       request.autoContinue = automaticContinuation();
       request.canContinue = !request.autoContinue && !isForegroundBusy(ctx) && continuationQueuedFor !== panelGoal?.goalId;
+      if (decision?.waits?.length) request.canContinue &&= Boolean(decision.manualWaitKey);
       if (panelGoal) Object.assign(request, panelGoal);
       else {
         delete request.goalId;

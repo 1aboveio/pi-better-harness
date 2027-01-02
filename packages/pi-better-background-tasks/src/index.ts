@@ -60,7 +60,8 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
     if (managedSelected() || directSelected()) return deliverBackgroundTasksPrompt(event, directSelected() || embeddedSelected());
   });
   const directGoalActivity = () => directSelected() ? [...direct.records()] : undefined;
-  registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct);
+  const supportsWaitWake = () => managedSelected() && !embeddedSelected() && process.env.PI_BETTER_BACKGROUND_GROUPED_WAKE_DISABLED !== "1";
+  registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct, supportsWaitWake);
   navigator.ensureBackgroundTasksNavigatorProvider(pi);
   // Subscribed at load so a sandbox extension that publishes later is heard, and
   // asked for a snapshot in case one published before this extension existed.
@@ -69,7 +70,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI, options?: {
   pi.on("session_start", async (_event, ctx) => {
     stopReviewSettings ??= pi.events.on("harness-settings:request", registerReviewSetting);
     registerReviewSetting();
-    registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct);
+    registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct, supportsWaitWake);
     navigator.ensureBackgroundTasksNavigator(ctx);
   });
   let startupSession: object | undefined;

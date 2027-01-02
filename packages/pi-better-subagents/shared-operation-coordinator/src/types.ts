@@ -302,6 +302,8 @@ export interface RegisterWaitInput {
     /** Present for a worker parking; absent for a responsive parent. */
     park?: WaitParkIntent | null;
     origin?: {
+        /** Session entry at parent wait registration, for Goal attribution only. */
+        goalAnchor?: string | null;
         taskIds?: string[];
         assignmentRef?: string | null;
         attemptId?: string | null;

@@ -26,6 +26,14 @@ export function hasUnverifiedActivity(snapshot: ActivitySnapshot): boolean {
   return snapshot.coverage === "unverified" || snapshot.providers.some(provider => provider.coverage === "unverified");
 }
 
+export function ownedBackgroundWaits(snapshot: ActivitySnapshot | null | undefined, goalId: string) {
+  return snapshot?.providers.flatMap(provider => provider.waits?.filter(wait => wait.owner.goalId === goalId) ?? []) ?? [];
+}
+
+export function backgroundWaitKey(wait: { waitId: string; generation: number }): string {
+  return `wait:${JSON.stringify([wait.waitId, wait.generation])}`;
+}
+
 export function activeItems(snapshot: ActivitySnapshot): BackgroundWorkItem[] {
   return snapshot.providers.flatMap((provider) => provider.items.filter((item) => item.active));
 }
@@ -63,7 +71,7 @@ export function planBackgroundDrainWake(
   }
 
   const active = activeSignature(snapshot);
-  if (snapshot.backgroundRunning || active) {
+  if (snapshot.backgroundRunning || active || ownedBackgroundWaits(snapshot, goal.goalId).length) {
     return { nextTracker: { ...current, goalId: goal.goalId, activeSignature: active }, wakeSignature: null };
   }
 
@@ -89,13 +97,14 @@ export function planBackgroundDrainWake(
 }
 
 function resolveLaunchGoalBindings(ctx: ExtensionContext, providers: BackgroundProviderSnapshot[], cache: Map<string, string | undefined>): void {
-  const anchors = new Map<string, string | undefined>();
-  for (const { items } of providers) {
+  const anchors = new Set<string>();
+  for (const { items, waits } of providers) {
     for (const { terminalResult } of items) {
       if (terminalResult?.callback === false && terminalResult.goalId === undefined && terminalResult.launchBranchId) {
-        anchors.set(terminalResult.launchBranchId, undefined);
+        anchors.add(terminalResult.launchBranchId);
       }
     }
+    for (const wait of waits ?? []) if (wait.owner.goalId === null && wait.goalAnchor) anchors.add(wait.goalAnchor);
   }
   if (!anchors.size) return;
 
@@ -121,6 +130,10 @@ function resolveLaunchGoalBindings(ctx: ExtensionContext, providers: BackgroundP
   // Launch entries predate terminal results. A missing anchor stays off this branch until navigation.
   if (remaining) for (const id of anchors.keys()) if (!cache.has(id)) cache.set(id, undefined);
   for (const provider of providers) {
+    if (provider.waits) provider.waits = provider.waits.map(wait => {
+      const goalId = wait.goalAnchor && cache.get(wait.goalAnchor);
+      return wait.owner.goalId === null && goalId ? { ...wait, owner: { ...wait.owner, goalId } } : wait;
+    });
     provider.items = provider.items.map(item => {
       const result = item.terminalResult;
       const goalId = result?.launchBranchId && cache.get(result.launchBranchId);
@@ -162,6 +175,7 @@ export async function collectActivitySnapshot(
         providerId: snapshot.providerId || provider.id,
         coverage: snapshot.coverage ?? "verified",
         items: snapshot.items,
+        ...(snapshot.waits?.length ? { waits: snapshot.waits } : {}),
         ...(snapshot.nextDeadline !== undefined ? { nextDeadline: snapshot.nextDeadline } : {}),
         ...(!provider.onActivityChanged ? { compatibilityIntervalMs: 2_000 } : {}),
       };
@@ -209,9 +223,10 @@ export async function collectActivitySnapshot(
 
   const coverage = providerSnapshots.some(provider => provider.coverage === "unverified") ? "unverified" : "verified";
   if (coverage === "verified") resolveLaunchGoalBindings(ctx, providerSnapshots, launchGoals);
+  const backgroundRunning = activeBackgroundCount > 0 || providerSnapshots.some(provider => provider.waits?.some(wait => wait.phase === "waiting"));
   const category: ActivityCategory = foregroundRunning
     ? "foreground-running"
-    : coverage === "unverified" ? "unverified" : activeBackgroundCount > 0
+    : coverage === "unverified" ? "unverified" : backgroundRunning
       ? "background-running"
       : "idle-waiting";
 
@@ -220,7 +235,7 @@ export async function collectActivitySnapshot(
     coverage,
     category,
     foregroundRunning,
-    backgroundRunning: activeBackgroundCount > 0,
+    backgroundRunning,
     activeBackgroundCount,
     unhealthyBackgroundCount,
     terminalAttentionCount,

@@ -4,6 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import { Interaction } from "../../pi-better-ui/src/interaction.ts";
@@ -70,6 +71,7 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const { createGoalSnapshot, goalSetEntry } = await import("../../pi-better-goal/src/goal-state.ts");
     const { GOAL_DISPATCH_ENTRY } = await import("../../pi-better-goal/src/dispatch-receipt.ts");
     const { replayGoalDecision } = await import("../../pi-better-goal/src/decision.ts");
+    const { reserveGroupedWaitWake } = await import("../../pi-better-background-tasks/src/goal-wait.ts");
     const { GOAL_PANEL_START_EVENT } = await import("../../pi-better-goal/src/task-context.ts");
     const { replacePlan, planSetEntry } = await import("../extensions/task-context/plan-state.ts");
     const { initTheme } = await import("@earendil-works/pi-coding-agent");
@@ -118,6 +120,10 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         profile.status = () => ({});
     }
     const saved = createGoalSnapshot("Deliver the change", null);
+    if (mode === "embedded") snapshot.backgroundWaits = [{ waitId: "saved-wait", generation: 2, phase: "waiting", goalAnchor: branchId,
+        owner: { sessionId, workspace: cwd, branchId, goalId: null }, dependencies: [
+            { id: "ci", terminalRevision: 1, terminalOutcome: "failed" }, { id: "database-check", terminalRevision: 0, terminalOutcome: null },
+        ] }];
     const receipt = { version: 1, goalId: saved.goalId, id: "original-dispatch", actionKey: "original-action", phase: "accepted" };
     const entries = [
         { type: "custom", id: branchId, customType: "pi-better-goal", data: goalSetEntry(saved, "command") },
@@ -131,22 +137,35 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         on(key, fn) { bus.on(key, fn); return () => bus.off(key, fn); },
     };
     const messages = [];
-    let historyReads = 0;
+    const waitHandoffs = [];
+    let failGroupedSend;
+    let historyReads = 0, idle = true;
     const theme = { fg: (_c, s) => s };
-    const ctx = { cwd, mode: "tui", hasUI: true, isIdle: () => true, isProjectTrusted: () => false,
+    const ctx = { cwd, mode: "tui", hasUI: true, isIdle: () => idle, isProjectTrusted: () => false,
         sessionManager: { getSessionId: () => sessionId, getBranch: () => { historyReads++; return entries; },
             getEntry: id => entries.find(entry => entry.id === id), getLeafEntry: () => entries.at(-1),
             getLeafId: () => entries.at(-1).id, getSessionFile: () => undefined },
         ui: { theme, notify() {}, setStatus() {}, setWidget(key, value) { widgets.set(key, value); },
             getEditorComponent() { return this.factory; }, setEditorComponent(f) { this.factory = f; } } };
-    const pi = { events, registerTool: tool => tools.set(tool.name, tool), registerCommand: (name, command) => commands.set(name, command),
+    const pi = { events, registerTool: tool => tools.set(tool.name, tool), registerCommand: (name, definition) => commands.set(name, definition),
         on(key, fn) { if (!handlers.has(key)) handlers.set(key, []); handlers.get(key).push(fn); },
         getActiveTools: () => [], getAllTools: () => [], setActiveTools() {},
         appendEntry(customType, data) { entries.push({ type: "custom", id: String(entries.length), parentId: entries.at(-1).id, customType, data }); },
-        sendMessage(message) { messages.push(message); }, sendUserMessage(message) { messages.push(message); } };
+        sendMessage(message, options) {
+            const grouped = message.customType === "background-completion-batch" && message.content.includes(" generation ");
+            const failure = grouped ? failGroupedSend : undefined;
+            if (grouped) failGroupedSend = undefined;
+            if (failure === "refused") throw Error("host refused before acceptance");
+            messages.push(message);
+            if (grouped) {
+                waitHandoffs.push({ options, message });
+                entries.push({ ...message, type: "custom_message", id: String(entries.length), parentId: entries.at(-1).id });
+                if (failure === "unknown") return Promise.reject(Error("host lost the result after accepting the message"));
+            }
+        }, sendUserMessage(message) { messages.push(message); } };
     const flush = () => new Promise(resolve => setImmediate(resolve));
-    async function emit(type) {
-        for (const fn of handlers.get(type) ?? []) await fn({ type }, ctx);
+    async function emit(type, details) {
+        for (const fn of handlers.get(type) ?? []) await fn({ type, ...details }, ctx);
         await flush();
     }
     const activity = async () => (await tools.get("get_background_activity").execute("check", {}, undefined, undefined, ctx)).details;
@@ -168,22 +187,39 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     await commands.get("goal").handler("recheck", ctx);
     assert.equal((await decision()).actionKey, receipt.actionKey);
     assert.equal(messages.length, 0);
+    const entriesBeforeWake = entries.length;
+    assert.equal(reserveGroupedWaitWake(pi, ctx, { waitId: "saved-wait", generation: 2 }, { goalId: saved.goalId, goalAnchor: branchId }), false);
+    assert.equal(entries.length, entriesBeforeWake, "an unresolved dispatch receipt blocks another wake reservation");
     // Reconcile settlement on the same attached branch through the panel.
     pi.appendEntry(GOAL_DISPATCH_ENTRY, { ...receipt, phase: "settled" });
-    assert.equal(replayGoalDecision(entries).decision.actionKey, undefined);
+    const replayedSettlement = replayGoalDecision(entries).decision;
+    assert.equal(replayedSettlement.actionKey, undefined);
+    if (mode === "embedded") assert.equal(replayedSettlement.waits?.[0]?.waitId, "saved-wait");
     const recheck = { action: "recheck", goalId: saved.goalId, sessionId };
     events.emit(GOAL_PANEL_START_EVENT, recheck);
     assert.equal(recheck.handled, true);
     assert.equal((await decision()).actionKey, undefined);
     assert.doesNotMatch(render(), /Waiting for the original start receipt/);
     assert.equal(messages.length, 0);
+    if (mode === "embedded") {
+        const check = await activity();
+        assert.equal(check.providers.find(provider => provider.providerId === "background-tasks").waits[0].automatic, false);
+        assert.match(render(), /ci · failed/);
+        assert.match(render(), /database-check · result pending/);
+        assert.doesNotMatch(render(), /can continue automatically/);
+        snapshot.backgroundWaits = [];
+        for (const notify of listeners) notify(snapshot);
+        await flush();
+        assert.doesNotMatch(render(), /saved-wait/);
+    }
+    if (direct) assert.equal(tools.has("wait_for_operations"), false);
     const conversation = await connectConversation();
     const initialConversation = await conversation.receive("conversation");
     assert.equal(initialConversation.row.sessionId, sessionId);
     await conversation.receive("ui.available", frame => frame.available === null);
     const { writeMeta, logPathFor } = await import("../../pi-better-subagents/registry.ts");
     let owner;
-    const execute = (name, params) => tools.get(name).execute(name, params, new AbortController().signal, undefined, ctx);
+    const execute = (name, params) => tools.get(name).execute(randomUUID(), params, new AbortController().signal, undefined, ctx);
     if (direct) {
         const { DirectOwner } = await import("../../pi-better-subagents/direct-owner.ts");
         const run = DirectOwner.prototype.run;
@@ -321,4 +357,156 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
         assert.equal(messages.length, before + 1);
     }
     assert.match(render(), /todo.*0\/1 complete/);
+    if (direct) assert.equal((await decision()).waits, undefined);
+    if (daemon) {
+        const ciGate = join(cwd, "ci-finished");
+        const database = await execute("bg_task_spawn", { name: "Database check", shell: false, callback: false,
+            argv: [process.execPath, "-e", "setTimeout(()=>{}, 30000)"] });
+        const ci = await execute("bg_task_spawn", { name: "CI", shell: false, callback: false,
+            argv: [process.execPath, "-e", "const fs=require('node:fs');setInterval(()=>{if(fs.existsSync(process.argv[1]))process.exit(2)},20)", ciGate] });
+        assert.ok(database.details?.id && ci.details?.id, JSON.stringify([database.content, ci.content]));
+        t.after(async () => { writeFileSync(ciGate, ""); });
+        const registered = await execute("wait_for_operations", { task_ids: [ci.details.id, database.details.id], continuation_note: "Interpret both checks" });
+        const { waitId, generation } = registered.details ?? {};
+        assert.ok(waitId && generation, JSON.stringify(registered));
+        async function waitForDecision(matches) {
+            const until = performance.now() + 10000;
+            for (;;) {
+                const state = await decision();
+                if (matches(state)) return state;
+                assert.ok(performance.now() < until, JSON.stringify(state));
+                await delay(40);
+            }
+        }
+        const group = state => state.waits?.find(wait => wait.waitId === waitId);
+        await waitForDecision(state => group(state)?.phase === "waiting");
+        writeFileSync(ciGate, "");
+        const partial = await waitForDecision(state => group(state)?.dependencies[0].terminalOutcome === "failed");
+        assert.equal(partial.state, "waiting");
+        assert.equal(group(partial).dependencies[1].terminalRevision, 0);
+        assert.equal(group(partial).owner.sessionId, sessionId);
+        assert.match(render(), /CI .*failed/);
+        assert.match(render(), /Database check .*running/);
+        assert.match(render(), /Observer: Background Tasks/);
+        const groupMessages = () => messages.filter(message => typeof message.content === "string" && message.content.includes(waitId));
+        assert.equal(groupMessages().length, 0, "partial outcomes never reach completion delivery");
+        const beforeReplay = structuredClone(entries);
+        assert.deepEqual(replayGoalDecision(entries).decision.waits, partial.waits);
+        assert.deepEqual(entries, beforeReplay);
+        await emit("session_start");
+        assert.equal((await waitForDecision(state => group(state)?.dependencies[0].terminalOutcome === "failed")).state, "waiting");
+        assert.equal(groupMessages().length, 0, "restoring the original wait cannot wake the Goal");
+        assert.match(render(34), /Database check/);
+        const beforeGroupRedraw = historyReads;
+        for (let i = 0; i < 60; i++) assert.match(render(34), /Database check/);
+        assert.equal(historyReads, beforeGroupRedraw);
+        const { currentContinuationState } = await import("../../pi-better-goal/src/goal-state.ts");
+        const automaticSends = () => currentContinuationState(ctx, saved.goalId)?.wake?.sends ?? 0;
+        const beforeHandoff = automaticSends();
+        await execute("bg_task_stop", { id: database.details.id });
+        const settled = await waitForDecision(state => group(state)?.phase === "ready");
+        assert.equal(settled.state, "waiting");
+        assert.deepEqual(group(settled).dependencies.map(dep => dep.terminalOutcome), ["failed", "cancelled"]);
+        assert.equal(group(settled).generation, generation);
+        const until = performance.now() + 10000;
+        while (!waitHandoffs.length) {
+            assert.ok(performance.now() < until, "grouped wait was never handed off");
+            await delay(30);
+        }
+        assert.equal(waitHandoffs[0].options.triggerTurn, true);
+        assert.equal(automaticSends(), beforeHandoff + 1);
+        assert.match(waitHandoffs[0].message.content, new RegExp(`${waitId} generation ${generation}`));
+        assert.match(waitHandoffs[0].message.content, /failed/);
+        assert.match(waitHandoffs[0].message.content, /cancelled/);
+        assert.equal(new Set(waitHandoffs[0].message.details.completionEventIds).size, 2);
+        await getObservedWaitHost(pi).reconcileNow();
+        assert.equal(waitHandoffs.length, 1);
+        // Let the fixture model settle, then acknowledge the exact evidence through Background.
+        idle = false;
+        await emit("agent_start");
+        await emit("agent_end", { messages: [] });
+        idle = true;
+        await emit("agent_settled");
+        const revisions = {};
+        await commands.get("goal").handler("settings auto-continue off", ctx);
+        const beforeManual = messages.length;
+        await commands.get("goal").handler("resume", ctx);
+        assert.equal(messages.length, beforeManual, "a settled generation already handed off cannot start a second interpretation");
+        assert.equal((await decision()).manualWaitKey, undefined);
+        for (const { id, terminalRevision } of group(settled).dependencies) {
+            await execute("bg_task_status", { id });
+            const operation = registered.details.dependencies.find(dep => dep.taskId === id);
+            revisions[operation.operationId] = terminalRevision;
+        }
+        const ack = await execute("acknowledge_operation_result", { wait_id: waitId, generation,
+            terminal_revisions: revisions, disposition: "continue", note: "Evidence interpreted" });
+        assert.equal(ack.details?.phase, "consumed", JSON.stringify(ack.content));
+        await commands.get("goal").handler("settings auto-continue on", ctx);
+        const { getCallbackBatcher } = await import("../../pi-better-background-tasks/src/shared-callback-batcher.ts");
+        const registerSettled = () => execute("wait_for_operations", { task_ids: [ci.details.id, database.details.id], continuation_note: "Review retained evidence" });
+        for (const failure of ["refused", "unknown"]) {
+            const before = waitHandoffs.length;
+            const sends = automaticSends();
+            failGroupedSend = failure;
+            const next = (await registerSettled()).details;
+            assert.equal(next.phase, "ready");
+            await waitForDecision(state => state.waits?.some(wait => wait.waitId === next.waitId && wait.phase === "ready"));
+            const deadline = performance.now() + 5000;
+            while (failGroupedSend) {
+                assert.ok(performance.now() < deadline, `Managed never attempted the ${failure} handoff`);
+                await delay(20);
+            }
+            await getCallbackBatcher(pi).settled();
+            await commands.get("goal").handler("settings auto-continue off", ctx);
+            const manual = await decision();
+            assert.equal(Boolean(manual.manualWaitKey), failure === "refused", `${failure}: manual interpretation availability`);
+            assert.equal(automaticSends(), sends + (failure === "unknown" ? 1 : 0));
+            await getCallbackBatcher(pi).flush();
+            assert.equal(waitHandoffs.length, before + 1, `${failure}: one visible handoff`);
+            assert.equal(waitHandoffs[before].options.triggerTurn, failure === "unknown");
+            const receipts = waitHandoffs[before].message.details.completionEventIds;
+            assert.equal(new Set(receipts).size, 2);
+            const coordinator = new DatabaseSync(join(cwd, "operation-coordinator.sqlite"), { readOnly: true });
+            try {
+                const delivery = coordinator.prepare("SELECT state FROM outbox_events WHERE event_id=?");
+                while (!receipts.every(id => delivery.get(id)?.state === "delivered")) {
+                    assert.ok(performance.now() < deadline, `${failure}: the original receipts were not persisted`);
+                    await delay(20);
+                }
+            } finally { coordinator.close(); }
+            for (const { id } of group(settled).dependencies) await execute("bg_task_status", { id });
+            const nextAck = await execute("acknowledge_operation_result", { wait_id: next.waitId, generation: next.generation,
+                terminal_revisions: revisions, disposition: "continue", note: "Evidence interpreted" });
+            assert.equal(nextAck.details?.phase, "consumed", JSON.stringify(nextAck.content));
+            await commands.get("goal").handler("settings auto-continue on", ctx);
+        }
+        const beforeReadOnly = waitHandoffs.length;
+        const wakeSwitch = "PI_BETTER_BACKGROUND_GROUPED_WAKE_DISABLED";
+        const previousSwitch = process.env[wakeSwitch];
+        process.env[wakeSwitch] = "1";
+        t.after(() => {
+            if (previousSwitch === undefined) delete process.env[wakeSwitch];
+            else process.env[wakeSwitch] = previousSwitch;
+        });
+        await emit("session_start");
+        await getObservedWaitHost(pi).reconcileNow();
+        assert.equal(waitHandoffs.length, beforeReadOnly, "read-only comparison preserves the prior handoff");
+        assert.ok(entries.some(entry => entry.details?.completionEventIds?.length === 2));
+        assert.equal(reserveGroupedWaitWake(pi, ctx, { waitId, generation }, { goalId: saved.goalId, goalAnchor: branchId }), false);
+        delete process.env[wakeSwitch];
+        await commands.get("goal").handler("pause", ctx);
+        assert.equal(reserveGroupedWaitWake(pi, ctx, { waitId, generation }, { goalId: saved.goalId, goalAnchor: branchId }), false);
+        assert.equal((await decision()).state, "paused");
+        const pausedWait = await registerSettled();
+        assert.equal(pausedWait.details?.phase, "ready", JSON.stringify(pausedWait.content));
+        const pausedHandoffDeadline = performance.now() + 10000;
+        while (waitHandoffs.length === beforeReadOnly) {
+            assert.ok(performance.now() < pausedHandoffDeadline, "settled wait evidence did not reach the paused Goal");
+            await delay(30);
+        }
+        assert.equal(waitHandoffs[beforeReadOnly].options.triggerTurn, false);
+        assert.match(waitHandoffs[beforeReadOnly].message.content, new RegExp(pausedWait.details.waitId));
+        assert.equal(new Set(waitHandoffs[beforeReadOnly].message.details.completionEventIds).size, 2);
+        assert.equal((await decision()).state, "paused");
+    }
 });

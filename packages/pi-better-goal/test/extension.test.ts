@@ -22,6 +22,7 @@ import { GOAL_PANEL_START_EVENT, TASK_CONTEXT_EVENT, type GoalPanelStartRequest,
 import type { BackgroundProviderSnapshot, BackgroundTerminalResult } from "../src/types.js";
 import { harnessProducerSource, installedHarnessFixture, registeredProducerTools } from "./permission-producer-fixture.js";
 import { invokeBeforeAgentStart } from "./before-agent-start.js";
+import { replayGoalDecision } from "../src/decision.js";
 
 interface SessionEntry {
   type: string;
@@ -2785,6 +2786,54 @@ test("a manual Goal continues once per click and stops at its foreground budget"
   assert.equal(h.messages.length, 2);
   assert.equal(h.panel({ action: "resume", goalId }).handled, true);
   assert.equal(h.messages.length, 3);
+});
+
+test("a manual grouped wait survives reload and offers one interpretation when all results arrive", async t => {
+  isolatePreferences(t);
+  const h = createPanelHarness(t);
+  const goal = createGoalSnapshot("Check CI and the database", null);
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: goalSetEntry(goal, "runtime") });
+  const wait: NonNullable<BackgroundProviderSnapshot["waits"]>[number] = {
+    waitId: "wait-checks", generation: 3, phase: "waiting", observer: "Background Tasks", automatic: true, goalAnchor: null,
+    owner: { sessionId: "panel-session", workspace: h.ctx.cwd, branchId: null, goalId: goal.goalId },
+    dependencies: [
+      { id: "ci", label: "CI", terminalRevision: 1, terminalOutcome: "failed" },
+      { id: "database", label: "Database check", running: true, terminalRevision: 0, terminalOutcome: null },
+    ],
+  };
+  let observed = wait;
+  let notify = () => {};
+  h.events.emit("pi-better-goal:register-provider", { id: "checks", activityVersion: 1,
+    getActivity: () => ({ providerId: "checks", items: [], waits: [observed], nextDeadline: null }),
+    onActivityChanged(fn: () => void) { notify = fn; return () => {}; },
+  });
+  const start = () => h.handlers.get("session_start")?.({}, h.ctx);
+  await start();
+  await h.commands.get("goal")!.handler("settings auto-continue off", h.ctx);
+  const snapshot = structuredClone(h.entries);
+  const replayed = replayGoalDecision(h.entries, false);
+  assert.equal(replayed?.decision.state, "waiting");
+  assert.deepEqual(replayed?.decision.waits?.[0], wait);
+  assert.equal(replayed?.legacy.status, "active");
+  assert.deepEqual(h.entries, snapshot);
+  assert.equal(h.messages.length, 0);
+  await start();
+  assert.equal(panelRequest(h.events, { action: "state" }).canContinue, false);
+  await h.commands.get("goal")!.handler("resume", h.ctx);
+  assert.equal(h.messages.length, 0);
+
+  observed = { ...wait, phase: "ready", dependencies: [wait.dependencies[0]!,
+    { id: "database", terminalRevision: 1, terminalOutcome: "cancelled" }] };
+  notify();
+  await flushPromises();
+  assert.equal(panelRequest(h.events, { action: "state" }).canContinue, true);
+  assert.equal(h.panel({ action: "resume", goalId: goal.goalId }).handled, true);
+  assert.match(JSON.stringify(h.messages[0]), /wait-checks generation 3/);
+  await start();
+  assert.equal(panelRequest(h.events, { action: "state" }).canContinue, false);
+  assert.equal(panelRequest(h.events, { action: "state" }).autoContinue, false);
+  assert.equal(h.messages.length, 1);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "active");
 });
 
 test("Goal panel edits a held Goal and its budget without resetting usage or continuation", async (t) => {

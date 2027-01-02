@@ -537,8 +537,11 @@ async function navigator(coordinatorPath) {
       assert.equal(held.prepare("SELECT phase FROM operations WHERE task_id=?").get(id).phase, "running");
     } finally { held.close(); }
     if (!/Background Tasks \(durable\)/.test(pane())) detail();
+    // The detail overlay takes focus after it opens. Arm and confirm on the same surface.
+    const showsTaskDetail = text => text.includes(label) && /Background Tasks \(durable\)/.test(text) && /NAV-LOG/.test(text);
+    await screen("retry-detail", showsTaskDetail);
     key("x");
-    await screen("retry-armed", text => text.includes("x again to stop"));
+    await screen("retry-armed", text => showsTaskDetail(text) && text.includes(`x again to stop ${label}`));
     key("x");
     await screen("stopped", text => text.split("\n").some(line => line.includes(label) && /\bcancelled\b/.test(line)));
     const checked = new DatabaseSync(coordinatorPath, { readOnly: true });
