@@ -136,6 +136,32 @@ Daemon commands: `list_sessions`, `create_session`, `open_session`,
 Responses use Pi's `{ type: "response", command, success }` shape and echo `id`
 and `sessionId`.
 
+Omit `executor` in `create_session` for native Pi, or select it explicitly with
+`"native"`. Native clients and hosted sessions require no Durable installation.
+`"pi-durable"` uses the experimental `@earendil-works/pi-durable@1.12.0` SDK when
+the exact optional peer is installed on the server. This bridge currently
+requires Pi 1.0.0, a fixed model route and tool set, and extensions limited to
+input, context, tool-call, tool-result and settle notification hooks. Attachments
+require an image-capable model. Idle follow-ups wait in the checkpoint inbox
+for the next prompt. An input hook handling active RPC input can enqueue one
+plain-text steer or follow-up for the same run through `sendUserMessage`.
+Slash commands, compaction, interactive bash, live reload, and checkpoint
+transfer require additional support. The server refuses unavailable capabilities.
+
+Pi Durable owns the SQLite checkpoint. On reopen the server verifies the saved
+writer, model and tool set, marks an interrupted task before scheduling, and
+withdraws unrecoverable queued work. A receipt with no correlated evidence
+remains unknown. Cancelling a run uses its scoped `expectedRunId`.
+
+An admitted live abort signals the addressed run's tool and model operations.
+The SDK can still commit an actual tool return and the original continuation's
+auth error. The continuation does not reach the provider once cancellation has
+fenced it. On crash recovery, the SDK's task abort and its diagnostics remain in
+the checkpoint. Hosted history and later model requests carry committed tool
+output. An interruption diagnostic alone leaves the tool return unknown, so
+history can end at the tool call even if an external effect already happened.
+The server never retries that interrupted tool.
+
 Events reach a connection only after `subscribe` (or, for the connection that
 issued `create_session`, from the start). `open_session` loads a session but
 does not stream. Each event is `{ type: "event", sessionId, seq, event }`, where

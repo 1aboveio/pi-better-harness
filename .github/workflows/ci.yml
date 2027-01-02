@@ -609,6 +609,9 @@ jobs:
             const parent = pathToFileURL(resolve(path));
             for (const name of Object.keys({ ...manifest.peerDependencies, ...manifest.devDependencies })) {
               if (!name.startsWith("@earendil-works/pi-")) continue;
+              // Durable is an independently versioned optional executor, tested in the server job.
+              if (name === "@earendil-works/pi-durable" && manifest.peerDependenciesMeta?.[name]?.optional &&
+                  !manifest.devDependencies?.[name]) continue;
               const entry = import.meta.resolve(name, parent.href);
               const { version } = JSON.parse(readFileSync(new URL("../package.json", entry), "utf8"));
               assert.equal(version, process.env.PI_SDK_VERSION, `${path} resolved the wrong ${name}`);
@@ -1010,6 +1013,30 @@ jobs:
           concurrency=4
           if [[ "$TEST_PARTITION" == standalone ]]; then concurrency=1; fi
           node --import tsx --import ../../scripts/isolate-registry.mjs --test --test-concurrency="$concurrency" "${tests[@]}"
+
+      - name: Stage optional Pi Durable SDK for focused Server tests
+        if: matrix.partition == 'standalone'
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/hosted-durable-sdk"
+          mkdir -m 700 "$sdk"
+          npm install --prefix "$sdk" --no-save --package-lock=false --ignore-scripts \
+            --prefer-offline --no-audit --no-fund @earendil-works/pi-durable@1.12.0
+
+      - name: Exercise hosted Pi Durable with Pi 1.0.0 offline
+        if: matrix.partition == 'standalone'
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          state=$(mktemp -d "$RUNNER_TEMP/hosted-durable-state.XXXXXX")
+          bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc --bind "$state" /tmp \
+            --clearenv --setenv PATH "$PATH" --setenv HOME /tmp --setenv TMPDIR /tmp \
+            --setenv PI_SERVER_TEST_BASE /tmp --setenv NODE_PATH "$RUNNER_TEMP/hosted-durable-sdk/node_modules" \
+            -- node --import tsx --import ./scripts/isolate-registry.mjs --test --test-concurrency=1 \
+            packages/pi-better-server/test/hosted-executor-selection.test.ts \
+            packages/pi-better-server/test/durable-host-selection.acceptance.ts \
+            packages/pi-better-server/test/durable-hosted.acceptance.ts \
+            packages/pi-better-server/test/durable-tool-authority.acceptance.mjs
 
   ssh-master:
     name: OpenSSH master (${{ matrix.os }})

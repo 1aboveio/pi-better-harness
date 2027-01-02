@@ -6,7 +6,7 @@ import type { EventLog, LoggedEvent, Replay } from "./event-log.ts";
 import type { HostedInputEvidence, HostedInputStage, HostedInputStore, PendingHostedInput } from "./hosted-input-store.ts";
 import { isHostedInputType, isHostedMessageId, type HostedInputCommand, type HostedInputRecovery, type HostedInputSnapshot, type CancelRunCommand, type CancellationReceipt, UNSUPPORTED_SESSION_COMMANDS } from "./protocol.ts";
 import { assertHostedAdmission, fenceHostedSession, reloadHostedSession, hostedCacheReasons } from "./maintenance.ts";
-import type { HostedExecutor } from "./hosted-executor.ts";
+import type { ExecutionEvidence, ExecutionHooks, HostedExecutor } from "./hosted-executor.ts";
 import { NativeHostedExecutor } from "./native-hosted-executor.ts";
 import type { SessionActivity } from "./session-activity.ts";
 import { UiBridge, type PendingDialog } from "./ui-bridge.ts";
@@ -97,7 +97,7 @@ export class HostedSession {
   private recoveringInputs?: { idleRunId: string; pending: PendingHostedInput[] };
 
   constructor(session: AgentSession, log: EventLog, onActivity: (kind?: "work" | "metadata") => void, activity?: SessionActivity,
-    inputs?: InputScope) {
+    inputs?: InputScope, executor?: HostedExecutor) {
     this.session = session;
     this.log = log;
     this.log.onCommitted(entry => {
@@ -121,7 +121,7 @@ export class HostedSession {
       this.publish(event);
       this.onActivity("work");
     });
-    this.executor = new NativeHostedExecutor(session, {
+    const hooks: ExecutionHooks = {
       isClosed: () => this.disposed,
       publish: event => {
         if (event.type === "message_start" || event.type === "message_update") this.activeMessage = event.message;
@@ -135,11 +135,14 @@ export class HostedSession {
       },
       activity: () => this.onActivity("work"),
       refuseQueued: (error, messages) => this.publish({ type: "prompt_error", command: "queued", error: `queued message did not run: ${error}`, messages }),
-    }, inputs && {
+    };
+    const evidence: ExecutionEvidence | undefined = inputs && {
       sessionId: inputs.sessionId,
       record: (messageId, stage, evidence) => this.recordInputEvidence(inputs, messageId, stage, evidence),
       queued: messageId => this.publish({ type: "hosted_input_queued", messageId }, false),
-    });
+    };
+    this.executor = executor ?? new NativeHostedExecutor(session, hooks, evidence);
+    executor?.attach?.(hooks, evidence);
   }
 
   private recordInputEvidence<S extends HostedInputStage>(scope: InputScope, messageId: string, stage: S, evidence: HostedInputEvidence<S>): void {
@@ -166,13 +169,15 @@ export class HostedSession {
 
   private rpcState(): RpcSessionState & { runId: string } {
     const session = this.session;
+    const transcript = this.executor.transcript;
     return {
       runId: this.executor.runId, model: session.model, thinkingLevel: session.thinkingLevel,
       isStreaming: this.executor.isStreaming, isCompacting: this.executor.isCompacting,
       steeringMode: session.steeringMode, followUpMode: session.followUpMode,
-      sessionFile: session.sessionFile, sessionId: session.sessionId,
-      sessionName: session.sessionName, autoCompactionEnabled: session.autoCompactionEnabled,
-      messageCount: session.messages.length, pendingMessageCount: session.pendingMessageCount,
+      sessionFile: transcript?.checkpoint ?? session.sessionFile, sessionId: session.sessionId,
+      sessionName: session.sessionName, autoCompactionEnabled: transcript ? false : session.autoCompactionEnabled,
+      messageCount: (transcript?.messages ?? session.messages).length,
+      pendingMessageCount: transcript ? transcript.queue.steering.length + transcript.queue.followUp.length : session.pendingMessageCount,
     };
   }
 
@@ -192,7 +197,7 @@ export class HostedSession {
   }
 
   consoleProjection() {
-    const messages = [...this.session.messages, ...(this.activeMessage ? [this.activeMessage] : [])];
+    const messages = [...(this.executor.transcript?.messages ?? this.session.messages), ...(this.activeMessage ? [this.activeMessage] : [])];
     const lines = messages.flatMap(message => {
       if (!message || typeof message !== "object" || !("content" in message)) return [];
       const content = message.content;
@@ -210,14 +215,16 @@ export class HostedSession {
     if (this.inputs?.canRead() === false) throw new Error("Session snapshot access was revoked");
     if (this.disposed) throw new RetiredSnapshotError();
     const manager = session.sessionManager;
-    const commands = session.extensionRunner.getRegisteredCommands().map((entry) => ({ name: entry.invocationName, description: entry.description }));
+    const transcript = this.executor.transcript;
+    const commands = transcript ? [] : session.extensionRunner.getRegisteredCommands().map((entry) => ({ name: entry.invocationName, description: entry.description }));
     const snapshot = {
       generation: this.generation, lastSeq: this.lastSeq,
       sessionId: session.sessionId, cwd: manager.getCwd(), name: session.sessionName,
-      sessionFile: session.sessionFile, state: { ...this.rpcState(), model: clientModel(session.model), lastSeq: this.lastSeq, hasController: this.hasController, needsInput: this.needsInput, steering: session.getSteeringMessages(), followUp: session.getFollowUpMessages() },
-      messages: session.messages, entries: manager.getEntries(), leafId: manager.getLeafId(),
+      sessionFile: transcript?.checkpoint ?? session.sessionFile, state: { ...this.rpcState(), model: clientModel(session.model), lastSeq: this.lastSeq, hasController: this.hasController, needsInput: this.needsInput,
+        steering: transcript?.queue.steering ?? session.getSteeringMessages(), followUp: transcript?.queue.followUp ?? session.getFollowUpMessages() },
+      messages: transcript?.messages ?? session.messages, entries: transcript?.entries ?? manager.getEntries(), leafId: transcript ? transcript.leafId : manager.getLeafId(),
       tools: session.getAllTools().map((tool) => ({ name: tool.name, description: tool.description, parameters: session.getToolDefinition(tool.name)?.parameters })),
-      commands, models: models.map(clientModel), contextUsage: session.getContextUsage(), stats: session.getSessionStats(),
+      commands, models: models.map(clientModel), contextUsage: transcript ? undefined : session.getContextUsage(), stats: transcript ? undefined : session.getSessionStats(),
       activeMessage: this.activeMessage, activeTools: [...this.activeTools.values()],
       ...(includeHostedInputs ? { hostedInputs: this.readHostedInputs() } : {}),
     };
@@ -275,6 +282,7 @@ export class HostedSession {
   /** Keep subscriptions and controller leases while the host admission fence excludes execution. */
   async reload(): Promise<void> {
     if (this.disposed) throw new Error("Session runtime is closed; explicitly close and reopen the session");
+    if (this.executor.transcript) throw new Error("Pi Durable executor unavailable for live resource reload; close and reopen the session");
     try {
       // The owned loader resets activity after SDK shutdown, before constructing extensions.
       await reloadHostedSession(this.session);
@@ -290,7 +298,12 @@ export class HostedSession {
   }
 
   /** Fence pre-fetched dispatch references before close crosses its first await. */
-  fence(): void { this.disposed = true; fenceHostedSession(this.session); this.activity?.revokeRuntime(); }
+  fence(): void {
+    this.disposed = true;
+    fenceHostedSession(this.session);
+    this.activity?.revokeRuntime();
+    this.executor.fence?.();
+  }
 
   get lastSeq(): number {
     this.log.flush();
@@ -386,7 +399,7 @@ export class HostedSession {
       this.log.flush();
       this.listeners.clear();
       this.runtimeReleased = true;
-      this.executor.dispose();
+      await this.executor.dispose();
     }
   }
 
@@ -469,6 +482,10 @@ export class HostedSession {
 
   private inputTarget(ownershipEpoch: number): InputTarget {
     const manager = this.session.sessionManager;
+    const transcript = this.executor.transcript;
+    if (transcript) return { ownershipEpoch, generation: this.generation, runId: this.executor.runId,
+      turnActive: this.executor.recoveryTargetBusy, cwd: manager.getCwd(), sessionFile: transcript.checkpoint,
+      leafId: transcript.messages.length === 0 ? null : transcript.leafId };
     const file = manager.getSessionFile();
     // Before Pi's first write, reopening recreates the empty manager with a new filename.
     const sessionFile = file && manager.isPersisted() && existsSync(file) ? file : null;
@@ -511,7 +528,8 @@ export class HostedSession {
       }
       assertHostedAdmission(this.session);
       const command = JSON.parse(payload) as HostedInputCommand;
-      const reply = this.dispatchInput(command, messageId, scope);
+      const reply = this.dispatchInput(this.executor.transcript && command.expectedRunId !== undefined
+        ? { ...command, expectedRunId: idleRunId } : command, messageId, scope);
       if (!this.inputReplies.has(messageId)) return;
       await reply;
     }
@@ -626,16 +644,22 @@ export class HostedSession {
   private async dispatch(command: RpcCommand | CancelRunCommand, messageId?: string): Promise<RpcResponse> {
     const id = command.id;
     const session = this.session;
+    const transcript = this.executor.transcript;
     try {
       if (UNSUPPORTED_SESSION_COMMANDS.has(command.type)) {
         return fail(id, command.type, `${command.type} is not supported: the daemon pins one session file per session; use create_session`);
+      }
+      if (transcript && ["set_model", "cycle_model", "set_thinking_level", "cycle_thinking_level", "set_steering_mode", "set_follow_up_mode",
+        "set_auto_compaction", "set_auto_retry", "get_session_stats", "get_tree", "get_fork_messages", "export_html"].includes(command.type)) {
+        return fail(id, command.type, `${command.type} requires a supported Pi Durable bridge`);
       }
       switch (command.type) {
         case "prompt":
         case "steer":
         case "follow_up": {
           const { type, message, images } = command;
-          const outcome = await this.executor.submit(type, message, { images, streamingBehavior: type === "prompt" ? command.streamingBehavior : undefined }, messageId,
+          const outcome = await this.executor.submit(type, message, { images, streamingBehavior: type === "prompt" ? command.streamingBehavior : undefined,
+            ...(transcript ? { expectedRunId: (command as HostedInputCommand).expectedRunId } : {}) }, messageId,
             error => this.publish({ type: "prompt_error", command: type, ...(id !== undefined ? { id } : {}), error }));
           return ok(id, type, dispositionData(outcome));
         }
@@ -697,18 +721,29 @@ export class HostedSession {
           return ok(id, "get_fork_messages", { messages: session.getUserMessagesForForking() });
         case "get_entries": {
           const manager = session.sessionManager;
-          let entries = manager.getEntries();
+          let entries = transcript?.entries ?? manager.getEntries();
           if (command.since !== undefined) {
             const index = entries.findIndex((entry) => entry.id === command.since);
             if (index === -1) return fail(id, "get_entries", `Entry not found: ${command.since}`);
             entries = entries.slice(index + 1);
           }
-          return ok(id, "get_entries", { entries, leafId: manager.getLeafId() });
+          return ok(id, "get_entries", { entries, leafId: transcript ? transcript.leafId : manager.getLeafId() });
         }
         case "get_tree":
           return ok(id, "get_tree", { tree: session.sessionManager.getTree(), leafId: session.sessionManager.getLeafId() });
-        case "get_last_assistant_text":
-          return ok(id, "get_last_assistant_text", { text: session.getLastAssistantText() });
+        case "get_last_assistant_text": {
+          if (!transcript) return ok(id, "get_last_assistant_text", { text: session.getLastAssistantText() });
+          for (let index = transcript.messages.length - 1; index >= 0; index--) {
+            const message = transcript.messages[index];
+            if (message?.role !== "assistant") continue;
+            // Match AgentSession.getLastAssistantText on the supported Durable host ABI (Pi 1.0).
+            if (message.stopReason === "aborted" && message.content.length === 0) continue;
+            return ok(id, "get_last_assistant_text", {
+              text: message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("").trim() || undefined,
+            });
+          }
+          return ok(id, "get_last_assistant_text", { text: undefined });
+        }
         case "set_session_name": {
           const name = command.name.trim();
           if (!name) return fail(id, "set_session_name", "Session name cannot be empty");
@@ -717,8 +752,9 @@ export class HostedSession {
           return ok(id, "set_session_name");
         }
         case "get_messages":
-          return ok(id, "get_messages", { messages: session.messages });
+          return ok(id, "get_messages", { messages: transcript?.messages ?? session.messages });
         case "get_commands": {
+          if (transcript) return ok(id, "get_commands", { commands: [] });
           const commands: unknown[] = [];
           for (const entry of session.extensionRunner.getRegisteredCommands()) {
             commands.push({ name: entry.invocationName, description: entry.description, source: "extension", sourceInfo: entry.sourceInfo });

@@ -16,7 +16,7 @@ export class MaintenanceBusyError extends Error {
   }
 }
 
-type Admission = { gate: HostMaintenance; manager?: SessionManager; closed: boolean; calls: number; persistenceSafe: boolean; reloadEntry: boolean };
+type Admission = { gate: HostMaintenance; manager?: SessionManager; closed: boolean; calls: number; persistenceSafe: boolean; reloadEntry: boolean; durable?: boolean };
 type Method = (this: any, ...args: any[]) => any;
 type WarmGuard = { state: Admission; methods: Map<string, Method> };
 type GuardState = { managers: WeakMap<object, Admission>; installed: WeakSet<object>; supported: WeakSet<object>; tools: WeakSet<object>; warmers?: WeakMap<object, WarmGuard> };
@@ -36,9 +36,12 @@ function assertAdmission(state: Admission, metadata = false): void {
 }
 
 /** Keep synchronous SDK setters synchronous; hold async admission across every preflight await. */
-function tracked(state: Admission | undefined, original: Method, receiver: unknown, args: unknown[], metadata = false): any {
+function tracked(state: Admission | undefined, original: Method, receiver: unknown, args: unknown[], metadata = false, nativeExecution = false): any {
   if (!state) return Reflect.apply(original, receiver, args);
-  try { assertAdmission(state, metadata); }
+  try {
+    assertAdmission(state, metadata);
+    if (nativeExecution && state.durable) throw new Error("Native execution is unavailable for a Pi Durable session");
+  }
   catch (error) {
     if (original.constructor.name === "AsyncFunction") return Promise.reject(error);
     throw error;
@@ -88,7 +91,7 @@ function guardCacheWarmer(session: AgentSession, state: Admission): void {
     const guarded = function (this: unknown, ...args: unknown[]) {
       // Timer callbacks are fire-and-forget: a fenced refresh is an inert promise,
       // not an unhandled rejection. Never cancel an admitted request here.
-      if (state.closed || state.gate.busy) return name === "refresh" ? Promise.resolve() : undefined;
+    if (state.closed || state.durable || state.gate.busy) return name === "refresh" ? Promise.resolve() : undefined;
       return tracked(state, original, this, args);
     };
     Object.defineProperty(warmer, name, { configurable: true, writable: true, value: guarded });
@@ -125,7 +128,7 @@ function guardTools(session: AgentSession): void {
   if (!guards.tools.has(agent)) {
     for (const name of ["prompt", "continue", "steer", "followUp"] as const) {
       const original = agent[name] as Method;
-      Object.defineProperty(agent, name, { configurable: true, writable: true, value: function (...args: any[]) { return tracked(state, original, agent, args); } });
+      Object.defineProperty(agent, name, { configurable: true, writable: true, value: function (...args: any[]) { return tracked(state, original, agent, args, false, true); } });
     }
     guards.tools.add(agent);
   }
@@ -143,13 +146,14 @@ function installSdkGuards(): void {
       return descriptor?.configurable && typeof descriptor.value === "function";
     });
     for (const name of ["prompt", "steer", "followUp", "sendUserMessage", "executeBash", "compact", "navigateTree", "setModel", "cycleModel", "_executeNestedToolCall"]) {
-      wrap(proto, name, (original, session, args) => tracked(guards.managers.get(session.sessionManager), original, session, args));
+      wrap(proto, name, (original, session, args) => tracked(guards.managers.get(session.sessionManager), original, session, args,
+        false, name !== "setModel" && name !== "cycleModel"));
     }
     wrap(proto, "sendCustomMessage", (original, session, args) => {
       const options = args[1];
       // A next-turn message is queued work too; only an immediate, non-triggering notice is metadata.
       const metadata = !options?.triggerTurn && options?.deliverAs !== "nextTurn" && !session.isStreaming;
-      return tracked(guards.managers.get(session.sessionManager), original, session, args, metadata);
+      return tracked(guards.managers.get(session.sessionManager), original, session, args, metadata, true);
     });
     for (const name of ["setSessionName", "setThinkingLevel", "cycleThinkingLevel", "setActiveToolsByName", "setScopedModels", "setSteeringMode", "setFollowUpMode", "syncQueueModesFromSettings", "setAutoCompactionEnabled", "setAutoRetryEnabled", "setCacheWarmingMode", "recordBashResult", "clearQueue"]) {
       wrap(proto, name, (original, session, args) => tracked(guards.managers.get(session.sessionManager), original, session, args, true));
@@ -250,11 +254,11 @@ export class HostMaintenance {
   }
 
   /** Called before the SDK constructor can bind or capture any callbacks. */
-  registerManager(manager: SessionManager): void {
+  registerManager(manager: SessionManager, durable = false): void {
     const proto = SessionManager.prototype as unknown as Record<string, unknown>;
     const sessionProto = AgentSession.prototype as unknown as Record<string, unknown>;
     guards.managers.set(manager, {
-      gate: this, manager, closed: false, calls: 0, reloadEntry: false,
+      gate: this, manager, closed: false, calls: 0, reloadEntry: false, durable,
       persistenceSafe: (/^0\.82\./.test(VERSION) || hasGuardedCacheWarmer) && guards.supported.has(AgentSession.prototype) && guards.supported.has(SessionManager.prototype) &&
         ["_persist", "_rewriteFile"].every(name => typeof proto[name] === "function" && !Object.hasOwn(manager, name)) &&
         ["_buildRuntime", "_refreshToolRegistry", "prompt", "compact", "executeBash"].every(name => typeof sessionProto[name] === "function"),
