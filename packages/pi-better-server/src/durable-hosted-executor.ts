@@ -598,10 +598,13 @@ export class DurableHostedExecutor implements HostedExecutor {
       (active.first === undefined || next.first !== active.first))) ? active : undefined;
     const cancelled = ending?.effects.signal.aborted ?? false;
     const settled = ending !== undefined && next === undefined;
-    const start = (run: NonNullable<Live["run"]>) => {
+    const handoff = ending !== undefined && next !== undefined;
+    const start = (run: NonNullable<Live["run"]>, previous?: ActiveRun) => {
       this.target = randomUUID();
-      this.active = { ...run, effects: new AbortController(), messageOffset: this.transcript.messages.length, assistantStarted: false };
-      this.hooks?.publish({ type: "agent_start", runId: this.target });
+      this.active = { ...run, effects: new AbortController(),
+        messageOffset: previous?.messageOffset ?? this.transcript.messages.length, assistantStarted: false };
+      if (previous) this.awaitingEvidence.clear();
+      else this.hooks?.publish({ type: "agent_start", runId: this.target });
     };
     const end = (run: ActiveRun) => {
       this.target = randomUUID();
@@ -616,16 +619,15 @@ export class DurableHostedExecutor implements HostedExecutor {
     }
     // Publication order is unspecified; entry IDs are allocated in append order.
     for (const entry of entries.sort((a, b) => a.id - b.id)) {
-      // A final commit may place queued input for the successor after the ending run's last entry.
+      // Rotate the execution target at the successor's first entry while keeping one public lifecycle.
       if (ending && this.active === ending && next?.first !== undefined && entry.id >= next.first) {
-        end(ending);
-        start(next);
+        start(next, ending);
       }
       this.addEntry(entry, true, toolEvents.get(entry.id));
     }
     if (ending && this.active === ending) {
-      end(ending);
-      if (next) start(next);
+      if (next) start(next, ending);
+      else end(ending);
     }
     for (const change of changes) {
       if (change.type === "submission" && change.value.requestId && ["done", "unanswered"].includes(change.value.status)) {
@@ -637,12 +639,12 @@ export class DurableHostedExecutor implements HostedExecutor {
         this.lateErrors.delete(change.value.requestId);
       }
     }
-    if (inbox?.type === "document") {
-      this.inbox = (inbox.value as Inbox).items;
+    if (inbox?.type === "document" || handoff) {
+      if (inbox?.type === "document") this.inbox = (inbox.value as Inbox).items;
       const queue: RetrievedQueue = { steering: [], followUp: [] };
       for (const item of this.inbox) appendContents(queue, item);
       this.transcript.queue = queue;
-      this.hooks?.publish({ type: "queue_update", ...queue, queuedMessageIds: this.queuedMessageIds() });
+      this.hooks?.publish({ type: "queue_update", ...queue, queuedMessageIds: this.queuedMessageIds(), ...(handoff && { runId: this.target }) });
     }
     if (settled) {
       const runId = this.target;

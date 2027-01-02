@@ -643,35 +643,77 @@ test("subscribers and tail receive complete turns before agent_end, including on
   }
 });
 
-test("queued successor lifecycle puts the next input after the ending run's answer", { timeout: 25_000 }, async t => {
+test("queued successor lifecycle matches native on live and replayed subscriptions", { timeout: 25_000 }, async t => {
+  const tails: string[] = [];
+  for (const executor of ["native", "pi-durable"] as const) {
+    const env = makeEnv();
+    const { client, socket } = await boot(t, env);
+    const { sessionId } = await client.call({ type: "create_session", executor, cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
+    assert.ok(sessionId);
+    const observer = await Client.connect(socket);
+    t.after(() => observer.close());
+    assert.equal((await observer.request({ type: "subscribe", sessionId })).success, true);
+    const held = gate(env, "first");
+    t.after(held.release);
+    await client.call({ type: "prompt", sessionId, message: "tool first" });
+    await waitFor("first tool", held.started);
+    await client.call({ type: "follow_up", sessionId, message: "next" });
+    held.release();
+    await waitFor("queue drains", () => observer.events.some(row => row.event.type === "agent_settled"));
+    const events = observer.events.map(row => row.event);
+    const pairs = ["system", "user", "assistant", "toolResult", "assistant", "user", "assistant"];
+    const lifecycle = events.filter(event => /^(agent_(start|end|settled)|message_(start|end))$/.test(event.type));
+    assert.deepEqual(lifecycle.map(event => [event.type, event.message?.role]), [
+      ["agent_start", undefined], ...pairs.flatMap(role => [["message_start", role], ["message_end", role]]),
+      ["agent_end", undefined], ["agent_settled", undefined],
+    ], executor);
+    const messages = events.filter(event => event.type === "message_end").map(event => event.message);
+    assert.deepEqual(lifecycle.at(-2).messages, messages);
+    assert.deepEqual(messages.slice(4).map(message => message.content), [
+      [{ type: "text", text: "tool-done:gate:first" }], [{ type: "text", text: "next" }], [{ type: "text", text: "echo:next" }],
+    ]);
+    assert.deepEqual(effects(env), ["first"]);
+    const replay = await Client.connect(socket);
+    t.after(() => replay.close());
+    assert.equal((await replay.request({ type: "subscribe", sessionId, sinceSeq: 0 })).success, true);
+    await waitFor("queued lifecycle replay", () => replay.events.some(row => row.event.type === "agent_settled"));
+    const firstSeq = observer.events[0].seq;
+    assert.deepEqual(replay.events.filter(row => row.seq >= firstSeq), observer.events);
+    const tail = events.map(createRenderer()).join("");
+    assert.equal(replay.events.map(row => row.event).map(createRenderer()).join(""), tail);
+    tails.push(tail);
+  }
+  assert.equal(tails[1], tails[0]);
+});
+
+test("a queued Durable successor rotates its cancellation target within the public lifecycle", { timeout: 25_000 }, async t => {
   const env = makeEnv();
   const { client, socket } = await boot(t, env);
   const sessionId = await create(client, env);
   const observer = await Client.connect(socket);
   t.after(() => observer.close());
   assert.equal((await observer.request({ type: "subscribe", sessionId })).success, true);
-  const held = gate(env, "first");
-  t.after(held.release);
+  const first = gate(env, "first");
+  const next = gate(env, "next");
+  t.after(() => { first.release(); next.release(); });
   await client.call({ type: "prompt", sessionId, message: "tool first" });
-  await waitFor("first tool", held.started);
-  await client.call({ type: "follow_up", sessionId, message: "next" });
-  held.release();
-  await waitFor("queue drains", () => observer.events.some(row => row.event.type === "agent_settled"));
-  const events = observer.events.map(row => row.event);
-  const boundary = events.filter(event => ["agent_start", "agent_end", "agent_settled"].includes(event.type));
-  assert.deepEqual(boundary.map(event => event.type), ["agent_start", "agent_end", "agent_start", "agent_end", "agent_settled"]);
-  const ends = (start: number, end: number) => events.slice(events.indexOf(boundary[start]), events.indexOf(boundary[end]))
-    .filter(event => event.type === "message_end").map(event => event.message);
-  const first = ends(0, 1);
-  const second = ends(2, 3);
-  assert.deepEqual(first.map(message => message.role), ["system", "user", "assistant", "toolResult", "assistant"]);
-  assert.deepEqual(first.at(-1).content, [{ type: "text", text: "tool-done:gate:first" }]);
-  assert.deepEqual(second.map(message => [message.role, message.content]), [
-    ["user", [{ type: "text", text: "next" }]], ["assistant", [{ type: "text", text: "echo:next" }]],
-  ]);
-  assert.deepEqual(boundary[1].messages, first);
-  assert.deepEqual(boundary[3].messages, second);
-  assert.deepEqual(effects(env), ["first"]);
+  await waitFor("first tool", first.started);
+  const original = (await client.call({ type: "get_state", sessionId })).data.runId;
+  await client.call({ type: "follow_up", sessionId, message: "tool next", messageId: "queued-next" });
+  first.release();
+  await waitFor("successor tool", next.started);
+  const current = (await client.call({ type: "get_state", sessionId })).data.runId;
+  assert.notEqual(current, original);
+  await waitFor("published successor target", () => observer.events.some(row => row.event.type === "queue_update" && row.event.runId === current));
+  const stale = await client.call({ type: "cancel_run", sessionId, action: "abort", expectedRunId: original, operationId: "late-abort" });
+  assert.equal(stale.data.status, "rejected");
+  assert.equal(observer.events.some(row => row.event.type === "agent_end"), false);
+  next.release();
+  await waitFor("settlement", () => observer.events.some(row => row.event.type === "agent_settled"));
+  assert.deepEqual(effects(env), ["first", "next"]);
+  const receipt = await client.getHostedInputReceipt(sessionId, "queued-next");
+  assert.equal(receipt.history.status, "confirmed");
+  assert.equal(receipt.modelRequest.status, "confirmed");
 });
 
 test("Durable finishes agent_settled before admitting another prompt", { timeout: 20_000 }, async t => {
