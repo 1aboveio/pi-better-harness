@@ -740,6 +740,13 @@ function outstandingCancelledAcceptance(plan: WorkflowEvidence["plan"], units: u
   if (outstanding.length) return `acceptance remains open for ${outstanding.map(id => `#${id}`).join(", ")}`;
 }
 
+function qualifiedIssueRef(value: unknown) {
+  if (typeof value !== "string") return undefined;
+  const ref = value.trim();
+  return /^([^/\s#]+\/[^/\s#]+)#(\d+)$/.exec(ref) ??
+    /^https?:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/issues\/(\d+)\b/.exec(ref) ?? undefined;
+}
+
 function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): Pick<WorkflowWake, "reason" | "reviewSummary" | "nextAction"> | undefined {
   if (action.unit !== null || !action.settlement?.length) return undefined;
   const covered = new Map<string, string>();
@@ -750,12 +757,23 @@ function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): Pick<
   const acceptance = new Set<string>();
   const removed = removedUnits(evidence.plan);
   const excluded = new Map<string, Record<string, unknown>>();
+  const excludedAliases = new Map<string, string>();
   if (action.reviewHold && Array.isArray(evidence.plan.excluded)) {
+    const { specLocator, spec, specUrl } = evidence.plan;
+    const repo = (qualifiedIssueRef(specLocator) ?? qualifiedIssueRef(spec) ?? qualifiedIssueRef(specUrl))?.[1];
     for (const item of evidence.plan.excluded) {
       if (!isRecord(item)) return undefined;
       const id = String(item.issue ?? item.id);
       if (excluded.has(id) || evidence.units.has(id)) return undefined;
       excluded.set(id, item);
+      const ref = qualifiedIssueRef(id);
+      if (ref && ref[1] === repo) {
+        const number = Number(ref[2]);
+        if (!Number.isSafeInteger(number) || number < 1) return undefined;
+        const bare = String(number);
+        if (excludedAliases.has(bare) || evidence.units.has(bare)) return undefined;
+        excludedAliases.set(bare, id);
+      }
     }
   }
   for (const row of action.settlement) {
@@ -764,7 +782,12 @@ function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): Pick<
     const unit = evidence.units.get(row.unit);
     if (row.status === "delivered" || row.status === "removed") {
       if (unit && (row.status === "delivered" ? unit.status !== "succeeded" : !cancelled(unit) || !removed.has(row.unit))) return undefined;
-      if (!unit && action.reviewHold && (!excluded.has(row.unit) || (row.status === "removed" && !removed.has(row.unit)))) return undefined;
+      if (!unit && action.reviewHold) {
+        const item = excluded.get(row.unit);
+        if (!item || (row.status === "delivered"
+          ? item.acceptanceStatus !== "passed" || !text(item.acceptanceEvidence)
+          : !removed.has(row.unit))) return undefined;
+      }
       continue;
     }
     const item = unit ?? excluded.get(row.unit);
@@ -789,7 +812,7 @@ function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): Pick<
   const matches = (ids: unknown, expected: { size: number; has(id: string): boolean }) => Array.isArray(ids) && ids.length === expected.size &&
     new Set(ids).size === ids.length && ids.every(id => expected.has(id));
   if (!reviews.length || !matches(action.reviewHold.blockers, roots) || !matches(action.reviewHold.dependentUnits, dependents)) return undefined;
-  for (const id of excluded.keys()) if (!covered.has(id)) return undefined;
+  for (const id of excluded.keys()) if (!covered.has(id) || excludedAliases.has(id)) return undefined;
 
   // Every open dependency must resolve to a verified root through the actual plan edges.
   const children = new Map<string, string[]>();
@@ -804,7 +827,12 @@ function handoffNeed(evidence: WorkflowEvidence, action: SchedulerAction): Pick<
         const downstream = children.get(parent) ?? [];
         downstream.push(id);
         children.set(parent, downstream);
-      } else if (covered.get(parent) !== "delivered" && covered.get(parent) !== "removed") return undefined;
+      } else {
+        const status = covered.get(parent);
+        // Only a delivered exclusion can satisfy a bare prerequisite through this alias.
+        const exclusion = excludedAliases.get(parent);
+        if (status !== "delivered" && status !== "removed" && (exclusion === undefined || covered.get(exclusion) !== "delivered")) return undefined;
+      }
     }
     if (!blocked.length) return undefined;
     remaining.set(id, blocked.length);
