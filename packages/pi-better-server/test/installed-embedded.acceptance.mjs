@@ -2016,15 +2016,19 @@ async function runAcceptance() {
       return matches.length && matches;
     });
     assert.equal(cancellationCallbacks.length, 1, "Expected one callback for the original Background operation");
+    for (let round = 0; round < 8; round++) {
+    const suffix = round ? `-${round}` : '';
+    const last = round ? foreground(`repeat-last${suffix}`, session) : b;
+    if (round) await last.runtimeSettled();
     checkpoint("launch-final-owned-work");
-    const pendingMarker = join(root, "final-background.executions");
-    const pending = await launch(b, pendingMarker, true);
+    const pendingMarker = join(root, "final-background.executions" + suffix);
+    const pending = await launch(last, pendingMarker, true);
     assert.equal(pending.result.details?.executionMode, "embedded", JSON.stringify(pending));
     await until("Final Background payload did not run", () => existsSync(pendingMarker));
-    const workerPrompt = "Windows final foreground owns this worker";
+    const workerPrompt = "Windows final foreground owns this worker" + suffix;
     const key = createHash("sha256").update(workerPrompt).digest("hex");
     writeFileSync(join(root, `control-${key}.json`), JSON.stringify({ releaseFromFixture: true }));
-    const finalWorker = await b.tool("subagent_spawn", { ...workerParams, prompt: workerPrompt, callback: false });
+    const finalWorker = await last.tool("subagent_spawn", { ...workerParams, prompt: workerPrompt, callback: false });
     assert.equal(finalWorker.isError, false, JSON.stringify(finalWorker));
     await until("Final owned worker did not reach the model", () => offline.gate(workerPrompt)?.state === "waiting", undefined, true);
     const db = new DatabaseSync(coordinatorPath, { readOnly: true });
@@ -2033,7 +2037,8 @@ async function runAcceptance() {
     finally { db.close(); }
     checkpoint("close-last-foregrounds");
     // Both workloads are held. Capture both descendant trees before ending A.
-    await close(a, b);
+    if (round) await close(last);
+    else await close(a, b);
     await until("Shared Windows worker survived its last foreground", () => {
       try { process.kill(pid, 0); return false; } catch (error) { if (error.code === "ESRCH") return true; throw error; }
     });
@@ -2073,7 +2078,7 @@ async function runAcceptance() {
         emit(kind, identity, state, match);
       }
     };
-    trace('before', afterExit.owned);
+    if (!round || ended.owned.length) trace('before', afterExit.owned);
     trace('first', ended.owned);
     if (ended.owned.length) {
       for (const ms of [0, 100, 500, 1500]) {
@@ -2088,7 +2093,7 @@ async function runAcceptance() {
     assert.deepEqual(ended.owned, []);
     for (const path of [join(agent, "server-registration-v1.json"), join(dirname(coordinatorPath), "server-registration-v1.json")]) assert.equal(existsSync(path), false);
     checkpoint("reclaim-released-generations");
-    const resumed = foreground("embedded-reclaim", session);
+    const resumed = foreground("embedded-reclaim" + suffix, session);
     const current = await doctor(resumed, artifacts.next);
     assert.equal(existsSync(generationA), false);
     assert.equal(generationRoot(current, artifacts.next["pi-better-harness"]), generationB);
@@ -2105,6 +2110,7 @@ async function runAcceptance() {
     report.windowsExit = { guardedWorkerPid: pid, ownedWorkerExited: true, releasedGenerationsReclaimed: true,
       backgroundCallback: cancellationCallbacks[0].id, repeatedStop: repeated.result.content[0].text,
       survivingBackgroundTask: pending.result.details.id, afterExit: inventoryEvidence(afterExit), afterCleanup: inventoryEvidence(ended) };
+    }
   } else if (ordinaryOnly) {
     checkpoint("close-last-foregrounds");
     await until("No native Background completion", () => callbacks().length);
@@ -2448,6 +2454,7 @@ async function cleanup() {
       catch { cleanupSample = false; }
     }
     for (const name of ["embedded-A.executions.abort", "final-background.executions.abort"]) writeFileSync(join(root, name), "");
+    for (let i = 1; i < 8; i++) writeFileSync(join(root, `final-background.executions-${i}.abort`), "");
   }
   for (const host of hosts) host.child.stdin.end();
   // Closing Pi drops its Windows worker ownership channel. Closing the model
