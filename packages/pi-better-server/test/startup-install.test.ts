@@ -921,7 +921,9 @@ for (const scenario of ["a long caller scratch lock", "persistent caller scratch
     const controller = new AbortController();
     const warning = t.mock.method(process, "emitWarning", () => {});
     const remove = fs.rmSync;
+    const realWait = timers.setTimeout;
     let work: string | undefined;
+    let displacedStage: { dev: bigint; ino: bigint } | undefined;
     let attempts = 0;
     let waited = 0;
     let staged = 0;
@@ -935,7 +937,19 @@ for (const scenario of ["a long caller scratch lock", "persistent caller scratch
     const waitMock = t.mock.method(timers, "setTimeout", async (ms: number) => {
       waited += ms;
       if (scenario === "a replaced caller scratch directory" && attempts === 1) {
-        renameSync(work!, displaced);
+        assert.ok(work && displacedStage);
+        // On Windows the exited installer image can still lock its scratch directory.
+        for (const pause of [0, 100, 200, 400, 800, 1600]) {
+          if (pause) await realWait(pause);
+          const current: fs.BigIntStats = fs.lstatSync(work, { bigint: true });
+          assert.deepEqual({ dev: current.dev, ino: current.ino }, displacedStage);
+          try { renameSync(work, displaced); break; }
+          catch (error) {
+            if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM" || pause === 1600) throw error;
+          }
+        }
+        const { dev, ino } = fs.lstatSync(displaced, { bigint: true });
+        assert.deepEqual({ dev, ino }, displacedStage);
         mkdirSync(work!);
         writeFileSync(join(work!, "keep"), "replacement");
       }
@@ -953,6 +967,10 @@ for (const scenario of ["a long caller scratch lock", "persistent caller scratch
           const stage = readdirSync(setup.root).find(name => name.startsWith(".stage-") && name !== ".stage-unrelated");
           assert.ok(stage);
           work = join(setup.root, stage);
+          if (scenario === "a replaced caller scratch directory") {
+            const { dev, ino } = fs.lstatSync(work, { bigint: true });
+            displacedStage = { dev, ino };
+          }
           if (scenario === "a caller scratch error after the primary failure") throw primary;
         }
         if (phase === "staged") staged++;
