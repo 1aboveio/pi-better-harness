@@ -158,6 +158,11 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  registerFixtureTools(pi);
+}
+
+/** Register the same tools for the real offline provider workload. */
+export function registerFixtureTools(pi: ExtensionAPI) {
   pi.registerTool({
     name: "gate",
     label: "Gate",
