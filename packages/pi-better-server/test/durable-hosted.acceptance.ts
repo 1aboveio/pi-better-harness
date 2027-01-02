@@ -198,6 +198,47 @@ for (const scenario of [
   });
 }
 
+for (const [reason, expected] of [[undefined, "Tool execution was blocked"], ["", "Tool execution was blocked"], ["blocked by policy", "blocked by policy"]] as const) {
+  for (const terminate of [false, true]) {
+    test(`blocked tool lifecycle: reason ${JSON.stringify(reason)}, terminate ${terminate}`, { timeout: 25_000 }, async t => {
+      for (const executor of ["native", "pi-durable"] as const) {
+        const env = makeEnv();
+        writeFileSync(join(env.agentDir, "extensions", "block.ts"), `export default pi => {
+          pi.on('tool_call', () => (${JSON.stringify({ block: true, reason, terminate: terminate || undefined })}));
+          pi.on('tool_result', () => ({ details: { unexpected: true } }));
+        };`);
+        const { client, socket } = await boot(t, env);
+        const { sessionId } = await client.call({ type: "create_session", executor, cwd: env.cwd, model: { provider: "fake", modelId: "fake-1" } });
+        assert.ok(sessionId);
+        const observer = await Client.connect(socket);
+        t.after(() => observer.close());
+        assert.equal((await observer.request({ type: "subscribe", sessionId })).success, true);
+        gate(env, "stop").release();
+        await client.call({ type: "prompt", sessionId, message: "tool stop" });
+        await waitFor("settlement", () => observer.events.some(row => row.event.type === "agent_settled"));
+        const { data } = await client.call({ type: "get_messages", sessionId });
+        const results = data.messages.filter((message: { role: string }) => message.role === "toolResult");
+        assert.equal(results.length, 1);
+        const [result] = results;
+        const lifecycle = observer.events.map(row => row.event).filter(event => event.toolCallId === result.toolCallId);
+        const requests = readFileSync(env.logFile + ".requests", "utf8").trim().split("\n").map(line => JSON.parse(line));
+        const continuation = requests[1]?.find((message: { role: string }) => message.role === "toolResult");
+        assert.deepEqual({
+          history: { content: result.content, details: result.details, isError: result.isError },
+          events: lifecycle.map(event => event.type), args: lifecycle.find(event => event.type === "tool_execution_start")?.args,
+          end: lifecycle.find(event => event.type === "tool_execution_end")?.result,
+          requestCount: requests.length, continuation, effects: effects(env),
+        }, {
+          history: { content: [{ type: "text", text: expected }], details: {}, isError: true },
+          events: ["tool_execution_start", "tool_execution_end"], args: { name: "stop" },
+          end: { content: [{ type: "text", text: expected }], details: {}, ...(terminate && { terminate: true }) },
+          requestCount: terminate ? 1 : 2, continuation: terminate ? undefined : result, effects: [],
+        }, executor);
+      }
+    });
+  }
+}
+
 test("Durable retains usage returned directly by a tool without a result hook", { timeout: 25_000 }, async t => {
   const env = makeEnv();
   env.vars.PI_FAKE_GATE_USAGE = "1";

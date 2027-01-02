@@ -452,15 +452,16 @@ export class DurableHostedExecutor implements HostedExecutor {
       : undefined;
     this.assertEffect(run, sdkSignal);
     if (signal?.aborted) return fencedTool;
-    if (before?.block) {
-      if (before.terminate) this.pendingToolEvents.set(taskId, { terminate: true });
-      return { output: [{ type: "text", text: before.reason ?? "Pi Durable tool permission denied" }],
-        isError: true, ...(before.terminate ? { control: { terminate: true } } : {}) };
-    }
-    if (this.tools.get(tool.name) !== tool || !agent.state.tools.includes(tool)) throw unavailable("the selected tool changed");
+    if (!before?.block && (this.tools.get(tool.name) !== tool || !agent.state.tools.includes(tool))) throw unavailable("the selected tool changed");
     this.hooks?.publish({ type: "tool_execution_start", toolCallId: callId, toolName: tool.name, args });
     this.assertEffect(run, sdkSignal);
     if (signal?.aborted) return fencedTool;
+    if (before?.block) {
+      const terminate = before.terminate === true;
+      if (terminate) this.pendingToolEvents.set(taskId, { terminate });
+      return { output: [{ type: "text", text: before.reason || "Tool execution was blocked" }], details: {},
+        isError: true, ...(terminate && { control: { terminate } }) };
+    }
     let result: Awaited<ReturnType<typeof tool.execute>>;
     try {
       result = await tool.execute(callId, args, signal, partialResult => {
