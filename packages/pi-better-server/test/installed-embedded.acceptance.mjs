@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { continuationModels, startContinuationModel } from "./support/subagent-offline-model.ts";
-import { assertEmbeddedCancellationReceipt, assertEmbeddedCancellationReply, assertOwnedProcessesGone, attestInstalledPackages, embeddedFailureKind, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun, windowsProcessSampler, writeEmbeddedDiagnostic } from "./support/installed-embedded-stages.mjs";
+import { assertEmbeddedCancellationReceipt, assertEmbeddedCancellationReply, assertOwnedProcessesGone, attestInstalledPackages, backgroundLaunchKind, embeddedFailureKind, executableIdentity, fixtureStage, foregroundReadyMs, ownedProcessLedger, sampleActiveRpc, stageResultRow, stageRun, waitForDetachedExit, windowsProcessSampler, writeEmbeddedDiagnostic } from "./support/installed-embedded-stages.mjs";
 
 const [pi, root, mode] = process.argv.slice(2);
 const live = mode === "live-embedded";
@@ -73,6 +73,12 @@ function progress(event, details, stdout = false) {
   appendFileSync(progressPath, line);
   // Windows can terminate the driver without giving it a chance to flush stdout or run finally.
   if (stdout) writeSync(1, line);
+}
+
+// The ordinary-user pipe is untrusted. Never send raw tool replies or process fields.
+function recordBackgroundSummary(...fields) {
+  try { writeSync(1, fields.join("\t") + "\n"); }
+  catch { /* Diagnostics cannot change the verdict or prevent cleanup. */ }
 }
 
 function setStage(stage) {
@@ -1656,8 +1662,10 @@ async function runAcceptance() {
   report.a = { pid: a.child.pid, startupMs: performance.now() - a.start, session: initial.sessionFile };
   setStage("launch-A");
   const marker = join(root, "embedded-A.executions");
+  const launchStarted = performance.now();
   const original = !windows || scenario === "full" || scenario === "active-update" ? await launch(a, marker, true) : undefined;
   if (original) {
+    if (protectedPipe) recordBackgroundSummary("PI_EMBEDDED_LAUNCH", backgroundLaunchKind(original), Math.round(performance.now() - launchStarted));
     assert.equal(original.isError, false, JSON.stringify(original));
     assert.equal(original.result.details.executionMode, "embedded", JSON.stringify(original));
     assert.ok(original.result.details.id);
@@ -2042,11 +2050,28 @@ async function runAcceptance() {
     assert.deepEqual(afterExit.pipes, initialWindowsPipes);
     assert.deepEqual(afterExit.tcp, []);
     checkpoint("release-detached-background");
+    const releasedAt = performance.now();
     writeFileSync(pendingMarker + ".release", "");
-    await until("Detached Background runner did not release its generation", () => afterExit.owned.every(proc => {
-      try { process.kill(proc.ProcessId, 0); return false; } catch (error) { if (error.code === "ESRCH") return true; throw error; }
-    }), 25000);
-    const ended = windowsInventory([], await windowsProcesses());
+    let firstSample = true;
+    const drained = await waitForDetachedExit(afterExit.owned, {
+      timeoutMs: stages.remaining(25000),
+      gone(pid) {
+        try { process.kill(pid, 0); return false; } catch (error) { if (error.code === "ESRCH") return true; throw error; }
+      },
+      async sample(remainingMs) {
+        const exitedMs = Math.round(performance.now() - releasedAt);
+        const current = ownedWindowsProcesses([], await windowsProcesses(Math.min(15000, remainingMs)));
+        if (protectedPipe && firstSample) {
+          const added = current.owned.filter(row => !afterExit.owned.some(previous =>
+            previous.ProcessId === row.ProcessId && previous.CreationDate === row.CreationDate));
+          recordBackgroundSummary("PI_EMBEDDED_DRAIN", afterExit.owned.length, current.owned.length, added.length,
+            exitedMs, Math.round(performance.now() - releasedAt));
+        }
+        firstSample = false;
+        return current;
+      },
+    });
+    const ended = windowsInventory([], drained.processes);
     assert.deepEqual(ended.pipes, initialWindowsPipes);
     assert.deepEqual(ended.tcp, []);
     assert.deepEqual(ended.owned, []);
