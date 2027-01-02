@@ -707,6 +707,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
           }
           if (MOVE_COMMANDS.has(type) || (DAEMON_COMMANDS.has(type) && type !== "list_sessions")) releaseSessionOperation = sessionMaintenance ? sessionMaintenance.enterSessionOperation() : nativeHost.enterSessionOperation();
           if (MOVE_COMMANDS.has(type)) {
+            if (type === "move_retire" && typeof command.sessionId === "string" && registry.entry(command.sessionId)?.executor === "pi-durable") {
+              throw new Error("This hosted executor cannot be transferred in a Pi session bundle");
+            }
             return reply(await moves.handle(command as MoveCommand));
           }
           if (DAEMON_COMMANDS.has(type)) {
@@ -734,6 +737,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<Daemon> 
               return reply({ sessionId, data: summary });
             }
             if (type === "start_companion") {
+              if (registry.entry(sessionId)?.executor === "pi-durable") throw new Error("Attach companion requires a supported Pi Durable bridge");
               const summary = await registry.open(sessionId);
               const info = await companions.start(sessionId, summary.cwd);
               return reply({ sessionId, data: info });
