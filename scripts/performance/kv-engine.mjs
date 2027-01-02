@@ -17,6 +17,7 @@ const assets = {
 };
 const modelRevision = "499bc8821c6b12b4e53c5bffcb21ec206f212d81";
 export const modelSha256 = "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d";
+const installedModel = fileURLToPath(new URL("./installed-kv-v1.gguf", import.meta.url));
 export const seed = 42;
 const completionDeadlineMs = 110_000;
 const watchdogMs = 170_000;
@@ -62,9 +63,15 @@ function acquire(path, expected, url) {
   return { restored, ms: performance.now() - started, sha256: expected };
 }
 
-export function setupEngine(cache) {
+export function setupEngine(cache, { installed = false } = {}) {
   mkdirSync(cache, { recursive: true });
   const { archive, model, engineSha256, engineUrl, modelUrl } = pins(cache);
+  if (installed) {
+    const { modelRevision, modelSha256 } = pinnedInstalledEngineIdentity();
+    verify(installedModel, modelSha256);
+    return { version: 1, release, engine: acquire(archive, engineSha256, engineUrl),
+      model: { revision: modelRevision, sha256: modelSha256 } };
+  }
   return { version: 1, release, engine: acquire(archive, engineSha256, engineUrl), model: acquire(model, modelSha256, modelUrl) };
 }
 
@@ -81,6 +88,10 @@ export function pinnedInstalledEngineIdentity(platform = process.platform, arch 
   return { ...pinnedEngineIdentity(platform, arch, context), modelRevision: "installed-kv-v1",
     modelSha256: "57464119196754cd47d245060591f5fb22279fd3a1ef26f73c2c508f22b194d4",
     tokenizerSourceSha256: modelSha256, flashAttention: false, batch: 2048, microbatch: 512 };
+}
+
+export function installedPrefillArgs({ batch, microbatch }) {
+  return ["--flash-attn", "off", "--batch-size", String(batch), "--ubatch-size", String(microbatch)];
 }
 
 // Only accept numeric progress from the current request's log suffix. This is
@@ -100,7 +111,7 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
   const identity = (installed ? pinnedInstalledEngineIdentity : pinnedEngineIdentity)(process.platform, process.arch, context);
   assert.ok(Number.isSafeInteger(threadsBatch) && threadsBatch >= 1 && threadsBatch <= 8, "invalid CPU batch thread count");
   const { archive, model: standardModel, engineSha256 } = pins(cache);
-  const model = installed ? fileURLToPath(new URL("./installed-kv-v1.gguf", import.meta.url)) : standardModel;
+  const model = installed ? installedModel : standardModel;
   verify(archive, engineSha256);
   verify(model, identity.modelSha256);
   const unpack = mkdtempSync(join(work, "engine-"));
@@ -118,8 +129,9 @@ export async function startEngine({ cache, work, context = defaultContext, deadl
   const args = ["--model", model, "--host", "127.0.0.1", "--port", String(port), "--ctx-size", String(context),
     "--parallel", "1", "--seed", String(seed), "--threads", String(threads), "--threads-batch", String(threadsBatch), "--poll", "0", "--poll-batch", "0",
     "--device", "none", "--n-gpu-layers", "0", "--no-op-offload", "--fit", "off", "--no-context-shift",
-    "--flash-attn", "off", "--batch-size", String(batch), "--ubatch-size", String(microbatch),
-    ...(installed ? [] : ["--override-kv", `llama.context_length=int:${context}`]), "--cache-ram", "0", "--ctx-checkpoints", "0",
+    ...(installed ? installedPrefillArgs(identity)
+      : ["--override-kv", `llama.context_length=int:${context}`, "--flash-attn", "off", "--batch-size", String(batch),
+        "--ubatch-size", String(microbatch)]), "--cache-ram", "0", "--ctx-checkpoints", "0",
     "--slot-save-path", unpack, "--no-webui"];
   const child = spawn(executable, args, { cwd: dirname(executable), stdio: ["ignore", fd, fd],
     env: { PATH: process.env.PATH, TMPDIR: work, GGML_METAL_DEVICE_INDEX: "-1" } });
@@ -279,6 +291,7 @@ function measuredCompletion(port, input, { headerMs, bodyMs }) {
 
 if (process.argv[1] && resolve(process.argv[1]) === new URL(import.meta.url).pathname) {
   const [mode, cache] = process.argv.slice(2);
-  assert.ok(mode === "--setup" && cache, "Usage: node kv-engine.mjs --setup <private-cache>");
-  console.log(JSON.stringify(setupEngine(resolve(cache)), null, 2));
+  assert.ok(["--setup", "--setup-installed"].includes(mode) && cache,
+    "Usage: node kv-engine.mjs --setup|--setup-installed <private-cache>");
+  console.log(JSON.stringify(setupEngine(resolve(cache), { installed: mode === "--setup-installed" }), null, 2));
 }
