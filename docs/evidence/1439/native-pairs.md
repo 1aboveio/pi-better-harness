@@ -159,8 +159,10 @@ the pinned Linux engine and tiny model from `scripts/performance/kv-engine.mjs`,
 and the original A workload with a b7550 compatibility adapter and the frozen
 policy. The Harness version changes from
 0.87.2 in A's lockfile to 0.87.3 in B's. Each lock has its own fixed digest.
-B must match the previous PR's package tree except for the Harness version
-field in its package manifest. The runner checks both CLI files against their
+B must match the previous PR's package tree, with two exceptions. The Harness
+manifest may change only its version, and the four Windows detached-cleanup
+fixtures from #1476 must match the blobs and modes in `5e215c6a`. The runner
+checks both CLI files against their
 A source blobs before clearing the executable bits added by npm in the
 workload checkout.
 
