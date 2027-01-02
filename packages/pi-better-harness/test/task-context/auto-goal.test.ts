@@ -102,8 +102,10 @@ async function fixture(t: TestContext, options: { tui?: boolean; autoStart?: boo
           !input.todo?.some(step => !step.step.trim())) {
         // These lifecycle cases begin with a user-approved request. The host
         // scope replay separately exercises unsupported proposals.
-        await emit("input", { source: "interactive", text: [proposed.objective, ...proposed.doneWhen ?? [], ...proposed.boundaries ?? [],
-          ...(input.todo ?? []).map(step => step.step)].join("\n") });
+        const text = [proposed.objective, ...proposed.doneWhen ?? [], ...proposed.boundaries ?? [],
+          ...(input.todo ?? []).map(step => step.step)].join("\n");
+        await emit("input", { source: "interactive", text });
+        entries.push({ type: "message", message: { role: "user", content: text } });
       }
       return tools.get("update_todo").execute("update", input, undefined, undefined, ctx);
     },
@@ -1201,7 +1203,7 @@ for (const state of ["paused", "held"] as const) {
 test("evidence cannot complete a detached Goal with a required Todo", async t => {
   const h = await fixture(t);
   await h.update({ outcome: accepted });
-  const step = await h.checkTodo("checkout-receipt.log");
+  const step = accepted.doneWhen[0]!;
   await h.update({ todo: [{ step, status: "pending" }] });
   await h.restoreLegacyTaskSwitch({ objective: "Refunds" }, [{ step: "Verify refunds", status: "pending" }]);
   const result = await h.complete(accepted.doneWhen.map(criterion => ({ criterion, result: "Test passed" })));

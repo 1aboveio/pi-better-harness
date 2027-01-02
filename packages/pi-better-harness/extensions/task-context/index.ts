@@ -222,7 +222,7 @@ function taskContextExtension(pi: ExtensionAPI): void {
   };
   type DetachedWork = { goalId: string; openSteps: string[]; ledgerId: string | null };
   const openSteps = (plan: PlanSnapshot | null) =>
-    plan?.steps.filter(step => step.status !== "completed").map(step => step.step) ?? [];
+    plan?.steps.filter(step => step.status !== "completed" && !step.verificationSupport).map(step => step.step) ?? [];
   const restoreDetachedWork = (entries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>, goalId: string) => {
     let boundary = entries.length;
     for (let i = entries.length - 1; i >= 0; i--) {
@@ -927,6 +927,14 @@ function taskContextExtension(pi: ExtensionAPI): void {
             removedBoundaries: difference(outcome.boundaries, proposed.boundaries), addedOpenSteps };
           pi.events.emit(SCOPE_CHANGE_EVENT, change);
           if (change.refused) throw new Error(change.refused);
+          const support = new Set(change.verificationSupport);
+          for (const step of replacement?.steps ?? []) {
+            const prior = previousSteps.get(step.id);
+            if (support.has(step.step) || (prior?.step === step.step && prior.verificationSupport)) step.verificationSupport = true;
+          }
+          const supportIds = new Set(replacement?.steps.filter(step => step.verificationSupport && step.status !== "completed").map(step => step.id));
+          const dependent = replacement?.steps.find(step => !step.verificationSupport && step.dependsOn?.some(id => supportIds.has(id)));
+          if (dependent) throw new Error(`Required Todo '${dependent.step}' cannot depend on an optional verification step.`);
         } else if (nextOutcome?.status === "active" && !nextOutcome.reopenedGoalId && !nextOutcome.objective.startsWith("/")) {
           const unchanged = !input.newTask && outcome?.scopeSourceRef && outcome.objective === nextOutcome.objective &&
             !difference(nextOutcome.doneWhen, outcome.doneWhen).length && !difference(nextOutcome.boundaries, outcome.boundaries).length;

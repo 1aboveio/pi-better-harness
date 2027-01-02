@@ -44,7 +44,31 @@ interface Requirement {
   sourceRef: string;
   requiresObservation?: boolean;
   evidenceSinceRevision?: number;
-  observation?: { outcome: ScopeObservation["outcome"]; evidenceRef: string };
+  observation?: { outcome: ScopeObservation["outcome"]; evidenceRef: string; isolationVerified?: true };
+  isolationSubject?: string;
+}
+
+const isolationId = "account-isolation";
+
+function isolationReceipt(content: readonly { type: string; text?: string }[]) {
+  const receipts = [];
+  for (const block of content) {
+    if (block.type !== "text" || !block.text) continue;
+    let receipt: { kind?: unknown; resource?: unknown; owner?: { account?: unknown; allowed?: unknown };
+      other?: { account?: unknown; allowed?: unknown } } | null;
+    try { receipt = JSON.parse(block.text); } catch { continue; }
+    if (receipt?.kind !== "account-isolation" || typeof receipt.resource !== "string" || !receipt.resource ||
+        typeof receipt.owner?.account !== "string" || !receipt.owner.account || typeof receipt.owner.allowed !== "boolean" ||
+        typeof receipt.other?.account !== "string" || !receipt.other.account || typeof receipt.other.allowed !== "boolean" ||
+        receipt.owner.account === receipt.other.account) continue;
+    receipts.push({ subject: digest(JSON.stringify([receipt.resource, receipt.owner.account, receipt.other.account])),
+      passed: receipt.owner.allowed && !receipt.other.allowed });
+  }
+  return receipts.length === 1 ? receipts[0] : undefined;
+}
+
+export function hasPassingObservation(item: Requirement): boolean {
+  return item.observation?.outcome === "passed" && (item.id !== isolationId || item.observation.isolationVerified === true);
 }
 
 type AdmittedAction = Pick<ScopeAction, "criterionId" | "gap" | "kind" | "smallestAction" | "returnCondition"> & {
@@ -65,13 +89,38 @@ function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-export function inputLineDigests(text: string): string[] {
-  return text.split(/\r?\n/).map(line => digest(line.trim()));
+export function scopeInputDigest(text: string): string {
+  return digest(text.trim());
 }
 
-export function requestDigests(text: string): string[] {
-  return [...new Set([digest(text.trim()), ...inputLineDigests(text),
-    ...inputLineDigests(text.replace(/^\s*(?:[-*]|\d+\.)\s+/gm, ""))])];
+interface InputSource {
+  initial?: boolean;
+  goalId?: string;
+  inputDigest?: string;
+  lineDigests?: string[];
+}
+
+function scopeInputText(entries: readonly SessionEntry[], marker: number, inputDigest: string): string | undefined {
+  for (let index = marker + 1; index < entries.length; index++) {
+    const entry = entries[index];
+    if (entry?.type === "custom" && entry.customType === SCOPE_INPUT_ENTRY) break;
+    if (entry?.type !== "message") continue;
+    if (entry.message.role === "system") continue;
+    if (entry.message.role !== "user") break;
+    const content = entry.message.content;
+    const text = typeof content === "string" ? content : content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+    return scopeInputDigest(text) === inputDigest ? text.trim() : undefined;
+  }
+}
+
+function quotesInstruction(source: string, quote: string): boolean {
+  if (!quote) return false;
+  const word = /[\p{L}\p{N}\p{M}_]/u;
+  for (let at = source.indexOf(quote); at !== -1; at = source.indexOf(quote, at + 1)) {
+    if ((!word.test(quote[0]!) || !word.test(source[at - 1] ?? "")) &&
+        (!word.test(quote.at(-1)!) || !word.test(source[at + quote.length] ?? ""))) return true;
+  }
+  return false;
 }
 
 export function checkInitialScope(entries: readonly SessionEntry[], objective: string, terms: readonly string[]): { sourceRef?: string; refused?: string } {
@@ -80,13 +129,18 @@ export function checkInitialScope(entries: readonly SessionEntry[], objective: s
     if (entry?.type === "custom" && (entry.customType === SCOPE_ENTRY ||
         entry.customType === "pi-better-goal" && ["set", "clear"].includes((entry.data as { kind?: string })?.kind ?? ""))) break;
     if (entry?.type !== "custom" || entry.customType !== SCOPE_INPUT_ENTRY) continue;
-    const data = entry.data as { lineDigests?: string[]; initial?: boolean } | undefined;
-    if (!data?.initial || !data.lineDigests) break;
-    const { lineDigests } = data;
-    const unsupported = terms.find(term => !lineDigests.includes(digest(term.trim())));
+    const data = entry.data as InputSource | undefined;
+    if (!data?.initial) break;
+    const source = data.inputDigest && scopeInputText(entries, index, data.inputDigest);
+    const unsupported = terms.map(term => term.trim()).filter(Boolean)
+      .find(term => source ? !quotesInstruction(source, term) : !data.lineDigests?.includes(digest(term)));
     if (unsupported) return { refused: `No original instruction authorizes required work: ${unsupported}` };
     // Rewording a draft doesn't bind it to a user source for automatic execution.
-    return lineDigests.includes(digest(objective.trim())) ? { sourceRef: entry.id } : {};
+    const exact = source ? source === objective.trim() ||
+      Array.from(new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(source))
+        .some(term => term.segment.trim() === objective.trim())
+      : data.lineDigests?.includes(digest(objective.trim()));
+    return exact ? { sourceRef: entry.id } : {};
   }
   return {};
 }
@@ -144,20 +198,32 @@ export function recordRequirement(scope: GoalScope, entries: readonly SessionEnt
     const results = resultEntries(entries, scope.goalId);
     const result = results.find(result => result.entry.id === source.ref);
     if (!result || !hasExcerpt(result.message.content, excerpt)) return "Account isolation needs an observed result from this Goal.";
-    item = { id: "account-isolation", text: "Verify that the affected account can read its own data and other accounts are denied.",
+    const receipt = !result.message.isError && isolationReceipt(result.message.content);
+    if (receipt && receipt.passed) return "The referenced isolation check does not report a failure.";
+    const prior = scope.requirements.find(item => item.id === isolationId);
+    if (receipt && prior?.isolationSubject && receipt.subject !== prior.isolationSubject) return "Keep the resource and both accounts from the original isolation check.";
+    const isolationSubject = prior?.isolationSubject || (receipt ? receipt.subject : undefined);
+    item = { id: isolationId, text: "Verify that the affected account can read its own data and other accounts are denied.",
+      ...(isolationSubject && { isolationSubject }), requiresObservation: true,
       sourceRef: "ADR 0030 (mandatory safety checks)", observation: { outcome: "failed", evidenceRef: source.ref } };
-    const prior = scope.requirements.find(item => item.id === "account-isolation")?.observation;
-    const previous = results.find(item => item.entry.id === prior?.evidenceRef);
+    const previous = results.find(item => item.entry.id === prior?.observation?.evidenceRef);
     if (previous && previous.index >= result.index) {
       return "Account isolation already has this or a newer observation.";
     }
   } else {
-    const original = source.kind === "rule" ? rules.get(source.ref) : entries.find(entry =>
-      entry.id === source.ref && entry.type === "custom" && entry.customType === SCOPE_INPUT_ENTRY &&
-      (entry.data as { goalId?: string })?.goalId === scope.goalId);
-    const lineDigests = typeof original === "string" ? inputLineDigests(original)
-      : original?.type === "custom" ? (original.data as { lineDigests?: string[] }).lineDigests : undefined;
-    if (!lineDigests?.includes(digest(excerpt))) return "Quote the full applicable instruction from the current Goal's user input or a loaded project rule.";
+    let authorized = false;
+    if (source.kind === "rule") {
+      authorized = quotesInstruction(rules.get(source.ref) ?? "", excerpt);
+    } else {
+      const index = entries.findIndex(entry => entry.id === source.ref && entry.type === "custom" && entry.customType === SCOPE_INPUT_ENTRY);
+      const marker = entries[index];
+      const data = marker?.type === "custom" ? marker.data as InputSource : undefined;
+      if (data?.goalId === scope.goalId) {
+        authorized = data.inputDigest ? quotesInstruction(scopeInputText(entries, index, data.inputDigest) ?? "", excerpt)
+          : !!data.lineDigests?.includes(digest(excerpt));
+      }
+    }
+    if (!authorized) return "Quote the applicable instruction from the current Goal's user input or a loaded project rule.";
     item = { ...requirement(excerpt, source.ref), requiresObservation: true };
     if (scope.requirements.some(prior => prior.text === item.text)) return "That requirement is already bound.";
   }
@@ -184,8 +250,15 @@ export function recordObservation(scope: GoalScope, entries: readonly SessionEnt
       revision.requirements.some(candidate => candidate.id === item.id && candidate.text === item.text);
   })) return "Use evidence recorded after the objective changed.";
   if (previous && result.index <= previous.index) return "Use a newer observation for the same criterion.";
+  const isolationPass = item.id === isolationId && input.outcome === "passed";
+  if (isolationPass) {
+    const receipt = isolationReceipt(result.message.content);
+    if (!receipt?.passed || receipt.subject !== item.isolationSubject) {
+      return "Use a new isolation check that shows allowed access for the owner and denied access for the other account on the original resource.";
+    }
+  }
   return { ...scope, requirements: scope.requirements.map(prior => prior === item
-    ? { ...item, observation: { outcome: input.outcome, evidenceRef: input.evidenceRef } } : prior) };
+    ? { ...item, observation: { outcome: input.outcome, evidenceRef: input.evidenceRef, ...(isolationPass && { isolationVerified: true }) } } : prior) };
 }
 
 function ordered(value: unknown): unknown {
@@ -220,7 +293,7 @@ export function checkScopeAction(scope: GoalScope, action?: ScopeAction): string
   if (!action || !item || ![action.gap, action.smallestAction, action.returnCondition].every(value => value.trim())) {
     return "Name an accepted criterion, its remaining gap, the smallest sufficient action, and when to return.";
   }
-  if (item.observation?.outcome === "passed") return "This criterion has a passing observation. Use the completion audit unless new evidence changes the result.";
+  if (hasPassingObservation(item)) return "This criterion has a passing observation. Use the completion audit unless new evidence changes the result.";
   if (action.gapEvidenceRef !== item.observation?.evidenceRef) return "Use the criterion's current failed observation as the gap evidence, or leave it empty for the first check.";
   if (action.kind === "expand" && !action.gapEvidenceRef) return "Expansion needs a recorded failure showing why the original path is insufficient.";
   if (action.kind === "validate") {
@@ -236,14 +309,20 @@ export function checkScopeAction(scope: GoalScope, action?: ScopeAction): string
   if (action.kind !== "dispatch" && action.dispatch) return "Only a dispatch action can carry launch arguments.";
 }
 
+export function isVerificationSupport(scope: GoalScope, text: string): boolean {
+  return !scope.requirements.some(item => item.text === text) && scope.actions.some(action => action.kind === "validate" &&
+    action.smallestAction.trim() === text && verificationAction(action.verification) === text &&
+    scope.requirements.some(item => item.id === action.criterionId));
+}
+
 export function checkTodoScope(scope: GoalScope, steps: readonly { text: string; reopened: boolean }[]): string | undefined {
   if (!steps.length) return;
-  if (scope.requirements.every(item => item.observation?.outcome === "passed")) {
+  if (scope.requirements.every(hasPassingObservation)) {
     return "The accepted requirements have passing observations. Use the completion audit before adding more work.";
   }
   for (const { text, reopened } of steps) {
     const admitted = scope.requirements.some(requirement => {
-      if (requirement.observation?.outcome === "passed" || (reopened && requirement.observation?.outcome !== "failed")) return false;
+      if (hasPassingObservation(requirement) || (reopened && requirement.observation?.outcome !== "failed")) return false;
       return requirement.text === text || scope.actions.some(action => action.kind === "validate" &&
         action.smallestAction.trim() === text && verificationAction(action.verification) === text &&
         action.criterionId === requirement.id && action.evidenceRef === requirement.observation?.evidenceRef);
@@ -270,7 +349,7 @@ export function matchingLaunch(scope: GoalScope, sessionId: string, tool: string
   return scope.actions.find(action => {
     const requirement = scope.requirements.find(item => item.id === action.criterionId);
     return action.launch?.sessionId === sessionId && action.launch.key === key &&
-      requirement && requirement.observation?.outcome !== "passed" && requirement.observation?.evidenceRef === action.evidenceRef;
+      requirement && !hasPassingObservation(requirement) && requirement.observation?.evidenceRef === action.evidenceRef;
   });
 }
 

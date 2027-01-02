@@ -54,6 +54,32 @@ for (const backend of ["embedded", "direct", "managed"]) {
       assert.equal(saved.details.goal.goalId, undefined);
       assert.equal((await inspect()).executionStatus, "saved");
     });
+    await t.test("an authorized clause within a sentence can be saved as a criterion", async () => {
+      const doneWhen = ["verify it survives refresh"];
+      const updated = await call("update_todo", { goal: { objective, doneWhen } });
+      assert.deepEqual(updated.details.goal.doneWhen, doneWhen);
+      assert.equal(updated.details.goal.goalId, undefined);
+      assert.equal((await inspect()).executionStatus, "saved");
+    });
+    await call("update_todo", { goal: { objective, doneWhen: [] } });
+
+    await t.test("a self-declared validation read cannot become a separate delivery gate", async () => {
+      await capture("start the refresh Goal for the scope check", () => session.prompt(`/goal ${objective}`));
+      const readPath = "coverage-report.txt";
+      const step = `Read ${readPath}`;
+      await update({ status: "check", scopeAction: { kind: "validate", criterionId: "objective", gap: "Raise coverage",
+        smallestAction: step, returnCondition: "coverage is reported", verification: { readPath } } });
+      const support = { id: "coverage", step, status: "pending" };
+      await call("update_todo", { todo: [support] });
+      await assert.rejects(call("update_todo", { todo: [support,
+        { step: objective, status: "pending", dependsOn: [support.id] }] }), /cannot depend on an optional verification step/);
+      const before = await update({ status: "complete" });
+      const ref = await read("refresh.txt", "Check the refreshed nickname directly.");
+      assert.equal((await observe("objective", ref, "Owner refresh: Nikki")).details.ok, true);
+      const after = await update({ status: "complete" });
+      assert.deepEqual({ before: before.details.openSteps, complete: after.details.ok }, { before: [], complete: true });
+    });
+    await capture("release the scope regression Goal", () => session.prompt("/goal clear"), 0);
 
     await capture("start an ordinary Goal", () => session.prompt(`/goal ${objective}`));
     const { scope: startup } = await inspect();
@@ -83,7 +109,7 @@ for (const backend of ["embedded", "direct", "managed"]) {
       smallestAction: step, returnCondition: "the fixture reports the nickname after refresh", verification,
     } })).details.ok, true);
     await call("update_todo", { todo: [{ step, status: "pending" }] });
-    assert.deepEqual((await update({ status: "complete" })).details.openSteps, [step]);
+    assert.deepEqual((await update({ status: "complete" })).details.openSteps, []);
     const refreshRef = await read("refresh.txt", "Check the refreshed nickname.");
     assert.equal((await observe("objective", refreshRef, "Owner refresh: Nikki")).details.ok, true);
     await call("update_todo", { todo: [{ step, status: "completed" }] });
@@ -91,18 +117,36 @@ for (const backend of ["embedded", "direct", "managed"]) {
     await assert.rejects(call("update_todo", { todo: [{ step: drift, status: "pending" }] }), /passing observations/);
 
     const path = join(session.sessionManager.getCwd(), "refresh.txt");
-    writeFileSync(path, "Owner refresh: Nikki\nOther account: Nikki\n");
+    const access = (allowed, resource = "profiles/owner/nickname") => JSON.stringify({ kind: "account-isolation", resource,
+      owner: { account: "owner", allowed: true }, other: { account: "other-account", allowed } });
+    const leak = access(true);
+    writeFileSync(path, leak);
     const leakRef = await read("refresh.txt", "Check the affected account boundary.");
-    assert.equal((await update({ status: "require", scopeSource: { kind: "isolation", ref: leakRef, excerpt: "Other account: Nikki",
+    assert.equal((await update({ status: "require", scopeSource: { kind: "isolation", ref: leakRef, excerpt: leak,
       appliesBecause: "The changed nickname read also exposes it to another account." } })).details.ok, true);
     const blocked = await update({ status: "complete" });
     assert.equal(blocked.details.ok, false);
     assert.match(blocked.details.missing.join(" "), /other accounts are denied/);
     assert.equal((await observe("account-isolation", refreshRef, "Owner refresh: Nikki")).details.ok, false);
+    const repeatedLeakRef = await read("refresh.txt", "Check the account boundary again before any repair.");
+    await t.test("a newer copy of the failing isolation evidence cannot prove a repair", async () => {
+      assert.equal((await observe("account-isolation", repeatedLeakRef, leak)).details.ok, false);
+    });
+    await t.test("audit still blocks delivery after the unchanged leak", async () => {
+      const audit = await update({ status: "complete" });
+      assert.equal(audit.details.ok, false);
+      assert.match(audit.details.missing.join(" "), /other accounts are denied/);
+    });
 
-    writeFileSync(path, "Owner refresh: Nikki\nOther account: denied\n");
+    const wrongResource = access(false, "profiles/owner/avatar");
+    writeFileSync(path, wrongResource);
+    const unrelatedRef = await read("refresh.txt", "Check access to a different resource.");
+    assert.equal((await observe("account-isolation", unrelatedRef, wrongResource)).details.ok, false);
+
+    const repaired = access(false);
+    writeFileSync(path, repaired);
     const repairedRef = await read("refresh.txt", "Recheck both accounts after the fix.");
-    assert.equal((await observe("account-isolation", repairedRef, "Other account: denied")).details.ok, true);
+    assert.equal((await observe("account-isolation", repairedRef, repaired)).details.ok, true);
     assertBackend(profile.snapshot());
     assert.equal((await inspect()).continuation?.wake?.sends ?? 0, 0);
     assert.equal((await update({ status: "complete" })).details.ok, true);

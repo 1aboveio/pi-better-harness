@@ -22,6 +22,7 @@ export interface BoundScopeRequest {
   removedCriteria: readonly string[];
   removedBoundaries: readonly string[];
   addedOpenSteps: readonly { text: string; reopened: boolean }[];
+  verificationSupport?: readonly string[];
   refused?: string;
 }
 export type ScopeChangeRequest = InitialScopeRequest | BoundScopeRequest;

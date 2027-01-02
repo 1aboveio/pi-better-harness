@@ -51,7 +51,7 @@ import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, co
 import { creditMilestones, ordinaryCause, wakeState, type Cause } from "./wake.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
 import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, inspectTaskContextDisplay, OUTCOME_ACCEPTED_EVENT, requestTaskContext, SCOPE_CHANGE_EVENT, type ScopeChangeRequest, type OutcomeAcceptedEvent } from "./task-context.js";
-import { checkInitialScope, checkScopeAction, checkTodoScope, createScope, inputLineDigests, isScopedDispatch, launchClaim, launchClaimed, matchesValidation, matchingLaunch, readScope, recordAction, recordObservation, recordRequirement, requestDigests, resultEntries, reviseObjective, SCOPE_ENTRY, SCOPE_INPUT_ENTRY, SCOPE_LAUNCH_ENTRY, ScopeAction, ScopeObservation, ScopeSource, type GoalScope } from "./scope.js";
+import { checkInitialScope, checkScopeAction, checkTodoScope, createScope, hasPassingObservation, isScopedDispatch, isVerificationSupport, launchClaim, launchClaimed, matchesValidation, matchingLaunch, readScope, recordAction, recordObservation, recordRequirement, scopeInputDigest, resultEntries, reviseObjective, SCOPE_ENTRY, SCOPE_INPUT_ENTRY, SCOPE_LAUNCH_ENTRY, ScopeAction, ScopeObservation, ScopeSource, type GoalScope } from "./scope.js";
 import {
   EVENT_ACTIVITY,
   sessionIdleEvent,
@@ -457,6 +457,7 @@ function installGoal(pi: ExtensionAPI): void {
     }
     const refusal = checkTodoScope(scope, request.addedOpenSteps);
     if (refusal) request.refused = refusal;
+    else request.verificationSupport = request.addedOpenSteps.map(step => step.text).filter(text => isVerificationSupport(scope, text));
   });
   const registeredSkillPath = (name: string): string | undefined =>
     pi.getCommands?.().find((item) => item.name === `skill:${name}` && item.source === "skill")?.sourceInfo.path;
@@ -1838,7 +1839,7 @@ function installGoal(pi: ExtensionAPI): void {
       const missing = criteria.filter(criterion => !scope?.requirements.some(item => item.text === criterion) &&
         !evidence.some(item => item.criterion === criterion && item.result.trim()));
       if (scope) missing.push(...scope.requirements.filter(item => {
-        if (item.observation) return item.observation.outcome !== "passed";
+        if (item.observation) return !hasPassingObservation(item);
         // Preserve the original explicit audit for pre-existing evidence formats.
         return item.requiresObservation || !evidence.some(proof => proof.criterion === item.text && proof.result.trim());
       }).map(item => item.text));
@@ -2137,11 +2138,11 @@ function installGoal(pi: ExtensionAPI): void {
     // conversation. Resume requires /goal resume or an eligible goal_resume call.
     const goal = getGoal(ctx);
     if ((!goal || goal.status === "complete") && event.text?.trim()) {
-      pi.appendEntry(SCOPE_INPUT_ENTRY, { initial: true, lineDigests: requestDigests(event.text) });
+      pi.appendEntry(SCOPE_INPUT_ENTRY, { initial: true, inputDigest: scopeInputDigest(event.text) });
     }
     if (goal?.status === "active") {
       if (event.text?.trim() && readScope(ctx.sessionManager.getBranch(), goal.goalId)) {
-        pi.appendEntry(SCOPE_INPUT_ENTRY, { goalId: goal.goalId, lineDigests: inputLineDigests(event.text) });
+        pi.appendEntry(SCOPE_INPUT_ENTRY, { goalId: goal.goalId, inputDigest: scopeInputDigest(event.text) });
       }
       const state = currentContinuationState(ctx, goal.goalId);
       if (state?.blocked) return;
@@ -2494,7 +2495,7 @@ function installGoal(pi: ExtensionAPI): void {
         const item = currentScope.requirements.find(item => item.id === binding?.criterionId);
         const action = currentScope.actions.find(action => action.criterionId === binding?.criterionId &&
           action.evidenceRef === binding?.evidenceRef && action.smallestAction.trim() === cause.reason);
-        if (!SCOPE_COMPARE && binding?.revision === currentScope.revision && item && item.observation?.outcome !== "passed" &&
+        if (!SCOPE_COMPARE && binding?.revision === currentScope.revision && item && !hasPassingObservation(item) &&
             item.observation?.evidenceRef === binding.evidenceRef && action &&
             (action.kind === "expand" || action.kind === "validate" && matchesValidation(item.text, action))) return cause;
       };
