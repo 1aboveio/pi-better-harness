@@ -2042,11 +2042,47 @@ async function runAcceptance() {
     assert.deepEqual(afterExit.pipes, initialWindowsPipes);
     assert.deepEqual(afterExit.tcp, []);
     checkpoint("release-detached-background");
+    const releasedAt = performance.now();
     writeFileSync(pendingMarker + ".release", "");
     await until("Detached Background runner did not release its generation", () => afterExit.owned.every(proc => {
       try { process.kill(proc.ProcessId, 0); return false; } catch (error) { if (error.code === "ESRCH") return true; throw error; }
     }), 25000);
+    const pidCheckMs = Math.round(performance.now() - releasedAt);
     const ended = windowsInventory([], await windowsProcesses());
+    // Retain the original verdict, even if an additional observation is clean.
+    const trace = (phase, rows) => {
+      const elapsed = Math.round(performance.now() - releasedAt);
+      const emit = (kind, identity, state, match) => {
+        if (protectedPipe) writeSync(1, ['PI_EMBEDDED_RELEASE', phase, pidCheckMs, elapsed, kind, identity, state, match].join('\t') + '\n');
+      };
+      if (!rows.length) emit('none', 'none', 'none', 'none');
+      for (const proc of rows.slice(0, 8)) {
+        const cmd = (proc.CommandLine ?? '').toLowerCase();
+        const prev = afterExit.owned.find(p => p.ProcessId === proc.ProcessId);
+        const identity = !prev ? 'new' : !prev.CreationDate || !proc.CreationDate ? 'unknown' :
+          prev.CreationDate === proc.CreationDate ? 'same' : 'reused';
+        let state = 'not-tested';
+        if (phase !== 'before') {
+          try { process.kill(proc.ProcessId, 0); state = 'alive'; }
+          catch (error) { state = error.code === 'ESRCH' ? 'gone' : 'unknown'; }
+        }
+        const kind = cmd.includes('--windows-command') ? 'wrapper' : cmd.includes('final-background.executions') ? 'payload' :
+          cmd.includes('runner.mjs') ? 'runner' : cmd.includes('npm-cli') ? 'npm' : cmd.includes('esbuild') ? 'esbuild' :
+          cmd.includes('powershell') ? 'powershell' : cmd.includes('subagent') ? 'subagent' : cmd.includes('node.exe') ? 'node' : 'other';
+        const match = cmd.includes(root.toLowerCase() + '\\') ? 'root' : cmd.includes(root.toLowerCase()) ? 'substring' : 'descendant';
+        emit(kind, identity, state, match);
+      }
+    };
+    trace('before', afterExit.owned);
+    trace('first', ended.owned);
+    if (ended.owned.length) {
+      for (const ms of [0, 100, 500, 1500]) {
+        if (ms) await delay(ms);
+        const sample = ownedWindowsProcesses([], await windowsProcesses());
+        trace('repeat', sample.owned);
+        if (!sample.owned.length) break;
+      }
+    }
     assert.deepEqual(ended.pipes, initialWindowsPipes);
     assert.deepEqual(ended.tcp, []);
     assert.deepEqual(ended.owned, []);

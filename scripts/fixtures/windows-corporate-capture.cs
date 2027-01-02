@@ -37,6 +37,18 @@ public sealed class WindowsCorporateCapture {
         return ReadEmbeddedTiming(path, EmbeddedDriver);
     }
 
+    static readonly Regex ReleaseRow = new Regex(@"\API_EMBEDDED_RELEASE\t(?:before|first|repeat)\t[0-9]{1,6}\t[0-9]{1,6}\t(?:none|wrapper|payload|runner|npm|esbuild|powershell|subagent|node|other)\t(?:none|new|same|unknown|reused)\t(?:none|not-tested|alive|gone|unknown)\t(?:none|root|substring|descendant)\z", RegexOptions.CultureInvariant);
+    public static string[] ReadReleaseRows(string path) {
+        var rows = new List<string>();
+        if (!EmbeddedEnabled(path) || !File.Exists(path)) return rows.ToArray();
+        foreach (string line in File.ReadLines(path)) {
+            string[] fields = line.Split(new[] { '\t' }, 3);
+            if (fields.Length == 3 && fields[0] == "ordinary-untrusted" && ReleaseRow.IsMatch(fields[2])) rows.Add(fields[2]);
+            if (rows.Count == 48) break;
+        }
+        return rows.ToArray();
+    }
+
     public static string[] ReadEmbeddedDiagnostics(string path) {
         var rows = new List<string>();
         if (!EmbeddedEnabled(path) || !File.Exists(path)) return rows.ToArray();
@@ -184,6 +196,7 @@ public sealed class WindowsCorporateCapture {
         int length = 0;
         bool truncated = false, limited = false, rpcCaptured = false, phasesCaptured = false, driverCaptured = false;
         var diagnosticLayers = new HashSet<string>();
+        int releaseRows = 0;
         string lastEmbeddedProgress = null;
         try {
             int read;
@@ -207,6 +220,9 @@ public sealed class WindowsCorporateCapture {
                         } else if (!driverCaptured && EmbeddedDriver.IsMatch(text)) {
                             Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
                             driverCaptured = true;
+                        } else if (releaseRows < 48 && ReleaseRow.IsMatch(text)) {
+                            Append(path, "ordinary-untrusted\t" + DateTime.UtcNow.ToString("o") + "\t" + text);
+                            releaseRows++;
                         } else if (EmbeddedProgress.IsMatch(text)) {
                             lastEmbeddedProgress = text;
                         } else if (EmbeddedDiagnostic.IsMatch(text)) {

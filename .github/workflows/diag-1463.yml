@@ -1,0 +1,25 @@
+name: Windows release diagnostics 1463
+on:
+  push:
+    branches: [diag/1463-windows-release]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.23.0'
+          cache: npm
+      - name: Verify installed harness-embedded as an ordinary Windows user
+        shell: powershell
+        run: ./scripts/verify-windows-runtime-user.ps1 -ParallelEmbeddedBuild -Product -DirectOnly -DirectSuite harness -HarnessCheck embedded -EmbeddedCheck lifecycle -SeedNpmCache

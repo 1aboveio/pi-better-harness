@@ -386,6 +386,7 @@ try {
             } catch { Write-Host 'Embedded active RPC timing could not be read.' }
         }
         try {
+            foreach ($releaseRow in [WindowsCorporateCapture]::ReadReleaseRows($timeline)) { Write-Host $releaseRow }
             $phases = [WindowsCorporateCapture]::ReadEmbeddedPhaseSummary($timeline)
             if ($phases) {
                 $ms = $phases.Split("`t")
