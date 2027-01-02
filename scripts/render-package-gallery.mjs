@@ -213,8 +213,12 @@ function checkGallery() {
     if (!entry.isDirectory()) continue;
     const manifest = JSON.parse(readFileSync(join(ROOT, "packages", entry.name, "package.json"), "utf8"));
     if (manifest.private || !manifest.pi?.extensions) continue;
-    const expected = `https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/${manifest.name}.png`;
+    const isHarness = manifest.name === "pi-better-harness";
+    const expected = isHarness
+      ? "https://1aboveio.github.io/pi-better-harness/demo/tour-v1.webp"
+      : `https://raw.githubusercontent.com/1aboveio/pi-better-harness/main/docs/images/package-gallery/${manifest.name}.png`;
     if (manifest.pi.image !== expected) throw new Error(`${manifest.name}: missing or unexpected pi.image URL`);
+    if (isHarness && manifest.pi.video) throw new Error(`${manifest.name}: pi.video would replace the animated preview`);
     if (!packages.some((pkg) => pkg.id === manifest.name)) throw new Error(`${manifest.name}: no reproducible preview`);
     const png = readFileSync(join(OUT_DIR, `${manifest.name}.png`));
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
@@ -231,7 +235,11 @@ function compactNavigator(kind) {
 }
 
 function sandboxLines() {
-  const theme = { fg: (_color, value) => value, bg: (_color, value) => value, bold: (value) => value, inverse: (value) => value };
+  const theme = {
+    fg: (_color, value) => value, bg: (_color, value) => value,
+    bold: (value) => value, inverse: (value) => value,
+    getBgAnsi: () => "\x1b[49m", style: (value) => value,
+  };
   const page = createPermissionsPage(theme, {
     getConfig: defaultSandboxPermissions,
     change() {}, save() {},
