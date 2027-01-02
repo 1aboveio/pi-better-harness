@@ -76,37 +76,6 @@ restore_workload_modes() {
   printf 'Verified A blob and cleared executable bits for %s\n' "${cli_paths[@]}"
 }
 
-storage_mount() {
-  local path=$1 mount device sysfs disk disk_device
-  mount=$(findmnt --json --target "$path" --output ID,TARGET,SOURCE,FSTYPE,MAJ:MIN,UUID) || {
-    printf 'Could not read mount topology for %s.\n' "$path" >&2
-    return 1
-  }
-  mount=$(jq -ce '.filesystems | select(length == 1) | .[0] | select(.fstype == "ext4" or .fstype == "xfs")' <<<"$mount") || {
-    printf 'Expected one ext4 or XFS disk-backed mount for %s.\n' "$path" >&2
-    return 1
-  }
-  device=$(jq -er '."maj:min" | select(test("^[0-9]+:[0-9]+$"))' <<<"$mount") || return
-  if [[ $(stat -c '%Hd:%Ld' -- "$path") != "$device" ]]; then
-    printf 'Mount device disagrees with stat for %s.\n' "$path" >&2
-    return 1
-  fi
-  sysfs=$(realpath -e -- "/sys/dev/block/$device") || {
-    printf 'No kernel block device %s for %s.\n' "$device" "$path" >&2
-    return 1
-  }
-  disk=$sysfs
-  if [[ -f $sysfs/partition ]]; then disk=${sysfs%/*}; fi
-  if [[ $disk != /sys/devices/* || $disk == /sys/devices/virtual/* ]] || ! grep -qx 'DEVTYPE=disk' "$disk/uevent"; then
-    printf 'Expected a directly attached block disk for %s.\n' "$path" >&2
-    return 1
-  fi
-  disk_device=$(<"$disk/dev") || return
-  [[ $disk_device =~ ^[0-9]+:[0-9]+$ ]] || return 1
-  jq -c --arg path "$path" --arg sysfs "$disk" --arg device "$disk_device" \
-    '. + {path:$path, disk:{sysfs:$sysfs, device:$device}}' <<<"$mount"
-}
-
 prepare_state() {
   local runner_temp identity
   state_identity=
@@ -134,7 +103,7 @@ prepare_state() {
     printf 'Expected private runner-owned state on the runner temporary filesystem.\n' >&2
     return 1
   fi
-  storage_mount "$PI_SERVER_TEST_BASE" >"$evidence/storage-topology.json" || return
+  node "$repo/scripts/performance/native-hosted-storage.mjs" "$PI_SERVER_TEST_BASE" >"$evidence/storage-topology.json" || return
   state_identity=$identity
 }
 

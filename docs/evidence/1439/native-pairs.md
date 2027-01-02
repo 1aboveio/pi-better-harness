@@ -197,9 +197,13 @@ as zero qualification pairs. A later preflight found that `/mnt` and
 `RUNNER_TEMP` shared ext4 mount ID 28 on `/dev/nvme0n1p1` and stopped before
 inference. Retain both attempts independently.
 
+The first single-disk attempt also stopped before inference because its
+preflight required a directly attached block device. It retained no topology.
 The rehearsal uses private state on the runner temp volume. It verifies ext4
-or XFS on a directly attached block disk and records the mount and disk in
-`storage-topology.json`. The pinned driver creates fresh state at the same
+or XFS, resolves partitions and device-mapper or RAID members to their backing
+disks, and rejects RAM-backed or unverified devices. `storage-topology.json`
+records the mount and the ancestry discovered before success or failure. The
+pinned driver creates fresh state at the same
 pathname each trial so the prompt's workspace path stays stable. The shell
 issues one unprivileged GNU `sync --file-system` on the private state base
 immediately before launching the driver. This flushes the mount containing
