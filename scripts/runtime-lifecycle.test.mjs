@@ -544,7 +544,7 @@ test("declared CLI resolves launch primitives through static object properties",
   const bin = "bin:fixture:fixture:packages/fixture/cli.mjs";
   const children = ["worker:packages/fixture/child.mjs", "worker:packages/fixture/job.mjs"];
   const check = entries => checkRuntimeInventory(root, { cases: [{ id: "cli" }], coveredEntries: { cli: [bin, ...entries] }, exemptions: [] });
-  for (const [label, source, prelude, worker, fork, live = true] of [
+  for (const [label, source, prelude, worker, fork, live = true, guard = false] of [
     ["shorthand", 'export const launch = { Worker, fork };', named, "launch.Worker", "launch.fork"],
     ["renamed", 'export const launch = { Thread: Worker, start: fork };', named, "launch.Thread", "launch.start"],
     ["default and bracket", 'export default { ["Worker"]: Worker, ["fork"]: fork };',
@@ -557,6 +557,19 @@ test("declared CLI resolves launch primitives through static object properties",
     ["later spread wins", `export const launch = { Worker, fork, ...${fake} };`, named, "launch.Worker", "launch.fork", false],
     ["unknown spread blocks inference", `function extra() { return ${fake}; } export const launch = { Worker, fork, ...extra() };`,
       named, "launch.Worker", "launch.fork", false],
+    ["known empty primitive spreads retain earlier launchers", `const empty = { nullish: null, disabled: false, count: 2, large: 3n };
+      export const launch = { Worker, fork, ...empty.nullish, ...empty.disabled, ...empty.count, ...empty.large, ...undefined };`,
+      named, "launch.Worker", "launch.fork"],
+    ["string spread leaves out-of-range and noncanonical indices alone",
+      'const letters = "ab"; export const launch = { 2: Worker, "01": fork, ...letters };', named, "launch[2]", 'launch["01"]'],
+    ["string copy preserves code units and exclusions through nested spread and rest", `const { 0: first, 1: second, ...letters } = "\u{1F680}t";
+      const wrapped = { metadata: 0, api: { 0: Worker, t: fork, ...letters } };
+      export const { metadata, ...launch } = wrapped;`, named, "launch.api[0]", "launch.api[launch.api[2]]"],
+    ["string length is excluded from spread and rest", `const { ...letters } = "ab";
+      export const launch = { length: Worker, fork, ..."cd", ...letters };`, named, "launch.length", "launch.fork"],
+    ["later string indices overwrite launchers and suppress binding defaults",
+      'export const launch = { Worker, fork, 0: Worker, [1n]: fork, ..."ab" };',
+      `${named} const { 0: Thread = launch.Worker, 1: start = launch.fork } = launch;`, "Thread", "start", false, true],
     ["exported rest", 'const api = { Worker, fork, disabled: false }; export const { disabled, ...launch } = api;',
       named, "launch.Worker", "launch.fork"],
     ["nested rest with a computed exclusion and defaults", `const api = { runtime: { Worker, fork, extra: false } };
@@ -608,7 +621,8 @@ test("declared CLI resolves launch primitives through static object properties",
   ]) await t.test(label, () => {
     put("launch.mjs", imports + source);
     put("relay.mjs", 'export { launch as api } from "./launch.mjs";');
-    put("cli.mjs", `${prelude} new ${worker}(new URL("./job.mjs", import.meta.url)); ${fork}(new URL("./child.mjs", import.meta.url));`);
+    const calls = `new ${worker}(new URL("./job.mjs", import.meta.url)); ${fork}(new URL("./child.mjs", import.meta.url));`;
+    put("cli.mjs", `${prelude} ${guard ? `if (typeof ${worker} === "function" && typeof ${fork} === "function") { ${calls} }` : calls}`);
     const output = execFileSync(process.execPath, [join(workspace, "cli.mjs")], { encoding: "utf8", timeout: 4000 });
     assert.deepEqual(output.trim().split("\n").filter(Boolean).sort(), live ? ["child ran", "job ran"] : [], label);
     if (live) assert.throws(() => check([]), { message: children.map(entry => `Uncovered runtime entry: ${entry}`).join("\n") }, label);

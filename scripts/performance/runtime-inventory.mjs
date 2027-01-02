@@ -373,8 +373,16 @@ function makeLauncherResolver(checker, builtins) {
       return value === absent ? undefinedValue : value;
     } finally { active.delete(binding); }
   }
-  function property(receiver, name, active, ownOnly = false) {
+  function property(receiver, name, active, enumerableOnly = false) {
     if (--remaining < 0) return;
+    if (typeof receiver === "string") {
+      // A boxed string owns enumerable UTF-16 indices and a non-enumerable length.
+      const descriptor = Object.getOwnPropertyDescriptor(receiver, name);
+      if (descriptor && (!enumerableOnly || descriptor.enumerable)) return descriptor.value;
+      return enumerableOnly ? absent : undefined;
+    }
+    if (enumerableOnly && (receiver === null || receiver === undefinedValue ||
+        typeof receiver === "boolean" || typeof receiver === "number" || typeof receiver === "bigint")) return absent;
     if (receiver instanceof Map) return receiver.get(name) ?? absent;
     if (!receiver || typeof receiver !== "object") return;
     if (restSource in receiver) {
@@ -413,7 +421,7 @@ function makeLauncherResolver(checker, builtins) {
         if (ts.isShorthandPropertyAssignment(field)) return fromSymbol(checker.getShorthandAssignmentValueSymbol(field), active);
         return;
       }
-      return prototype && !ownOnly ? property(fromNode(prototype, active), name, active) : absent;
+      return prototype && !enumerableOnly ? property(fromNode(prototype, active), name, active) : absent;
     } finally { active.delete(receiver); }
   }
   function fromNode(node, active) {
