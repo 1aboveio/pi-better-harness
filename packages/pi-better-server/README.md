@@ -153,14 +153,14 @@ writer, model and tool set, marks an interrupted task before scheduling, and
 withdraws unrecoverable queued work. A receipt with no correlated evidence
 remains unknown. Cancelling a run uses its scoped `expectedRunId`.
 
-The Durable SDK keeps a tool result that committed before cancellation. If
-cancellation wins, the SDK commits an aborted tool result, even if the tool
-function returns during cancellation. Recovery uses the same abort path for
-an interrupted task. The abort result records the task outcome. External
-effects may have occurred before the result committed. The server preserves
-the SDK's committed result in history and does not retry the interrupted tool.
-Native history can instead retain a late tool return and an assistant error on
-cancellation, or end at the tool call after a crash.
+An admitted live abort signals the addressed run's tool and model operations.
+The SDK can still commit an actual tool return and the original continuation's
+auth error. The continuation does not reach the provider once cancellation has
+fenced it. On crash recovery, the SDK's task abort and its diagnostics remain in
+the checkpoint. Hosted history and later model requests carry committed tool
+output. An interruption diagnostic alone leaves the tool return unknown, so
+history can end at the tool call even if an external effect already happened.
+The server never retries that interrupted tool.
 
 Events reach a connection only after `subscribe` (or, for the connection that
 issued `create_session`, from the start). `open_session` loads a session but

@@ -59,6 +59,7 @@ export interface HostedExecutor {
   compact(instructions?: string): Promise<unknown>;
   bash(command: string, excludeFromContext: boolean | undefined, bashId: string | undefined, requestId: string | undefined): Promise<unknown>;
   abort(): Promise<void>;
+  fence?(): void;
   shutdownExtensions(): Promise<void> | undefined;
   detach(): void;
   dispose(): void | Promise<void>;

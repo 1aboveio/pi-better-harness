@@ -298,7 +298,12 @@ export class HostedSession {
   }
 
   /** Fence pre-fetched dispatch references before close crosses its first await. */
-  fence(): void { this.disposed = true; fenceHostedSession(this.session); this.activity?.revokeRuntime(); }
+  fence(): void {
+    this.disposed = true;
+    fenceHostedSession(this.session);
+    this.activity?.revokeRuntime();
+    this.executor.fence?.();
+  }
 
   get lastSeq(): number {
     this.log.flush();

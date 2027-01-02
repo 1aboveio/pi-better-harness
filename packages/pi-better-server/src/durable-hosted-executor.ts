@@ -13,18 +13,23 @@ import type { RetrievedQueue } from "./protocol.ts";
 const inputEntry = "harness.hosted-input";
 const thinkingEntry = "harness.thinking-level";
 const modelEntry = "harness.model";
+const effectFenced = "harness.hosted-tool-fenced";
+const abortMessage = "This operation was aborted"; // Node's AbortController.abort() default, also used by native Pi.
+const fencedTool = { isError: true, diagnostics: [{ severity: "error" as const, code: effectFenced, message: "Hosted tool execution was cancelled before invocation" }] };
 const supportedHooks = new Set(["input", "context", "context_with_system", "tool_call", "tool_result", "agent_settled"]);
 const unavailable = (capability: string) => new Error(`Pi Durable executor unavailable: ${capability}`);
 
 // The optional peer is absent in native builds. Keep this structural surface scoped to SDK 1.12.0.
 type Scope = object;
 type Doc<T> = object & { readonly valueType?: T };
-type EntryData = { messageId?: string; timestamp?: number; initialModelChange?: true };
+type EntryData = { messageId?: string; timestamp?: number; initialModelChange?: true; diagnostics?: readonly { code?: string }[] };
 type Entry = { id: number; kind: string; model?: readonly Message[]; data?: EntryData };
 type SystemMessage = Extract<Message, { role: "system" }>;
 type InboxItem = { id: number; mode: "steer" | "followUp"; content: Extract<Message, { role: "user" }>["content"]; entry?: { data?: Entry["data"] } };
 type Inbox = { items: InboxItem[] };
 type Live = { run?: { taskId: number; first?: number }; runFailure?: { reason: string; detail?: string } };
+type ActiveRun = NonNullable<Live["run"]> & { effects: AbortController };
+type RequestEdit = { omit: true } | { append: AssistantMessage[] };
 type Binding = { sessionId: string; cwd: string; writerEpoch: number; provider: string; modelId: string;
   thinkingLevel: AgentSession["thinkingLevel"]; toolset: string; promptSections?: Record<string, string>; declarations?: string; modelSelectedAt?: number };
 type Submission = { id: number; type: string; status: string; requestId?: string };
@@ -107,6 +112,17 @@ function hostedModelMessage(message: Message): Message {
   return result;
 }
 
+function hasOnlyInterruptionDiagnostic(entry: Entry) {
+  const [message] = entry.model ?? [];
+  const diagnostics = entry.data?.diagnostics;
+  if (entry.kind !== "pi.tool-result" || entry.model?.length !== 1 || message?.role !== "toolResult" || !message.isError ||
+      message.content.length !== 1 || message.content[0]?.type !== "text" || message.details !== undefined || message.usage !== undefined ||
+      message.nestedCalls !== undefined ||
+      diagnostics?.length !== 1) return false;
+  const code = diagnostics[0]?.code;
+  return code === "aborted" || code === "interrupted" || code === "abandoned" || code === effectFenced;
+}
+
 /** Durable owns tasks, admission, queue placement and model history. Pi supplies guarded I/O capabilities. */
 export class DurableHostedExecutor implements HostedExecutor {
   readonly transcript: ExecutionTranscript;
@@ -127,12 +143,13 @@ export class DurableHostedExecutor implements HostedExecutor {
   private hooks?: ExecutionHooks;
   private evidence?: ExecutionEvidence;
   private observation?: { detach(): void };
-  private active?: Live["run"];
+  private active?: ActiveRun;
   private target = randomUUID();
-  private targetFirst?: number;
   private inbox: readonly InboxItem[] = [];
   private readonly awaitingEvidence = new Map<number, string>();
   private readonly requestMatches = new WeakMap<Message, { entry: number; messageId: string }>();
+  private readonly requestEdits = new Map<number, RequestEdit>();
+  private lastRequestEntry?: number;
   private readonly inputHook = new AsyncLocalStorage<InputHookScope>();
   private readonly lateErrors = new Map<string, (error: string) => void>();
   private admitting = 0;
@@ -185,8 +202,10 @@ export class DurableHostedExecutor implements HostedExecutor {
         getModel: (provider: string, id: string) => provider === model.provider && id === model.id ? model : undefined,
         streamSimple: executor.stream.bind(executor),
       },
-      settings: { retry: { enabled: false, maxRetries: 0 }, compaction: { enabled: false }, afterFailedRun: "withdraw",
-        toolExecution: "sequential", steeringMode: session.steeringMode, followUpMode: session.followUpMode },
+      settings: () => ({ retry: { enabled: false, maxRetries: 0 }, compaction: { enabled: false },
+        // A scoped abort by itself leaves the follow-up queue intact.
+        afterFailedRun: executor.active?.effects.signal.aborted ? "keep" : "withdraw",
+        toolExecution: "sequential", steeringMode: session.steeringMode, followUpMode: session.followUpMode }),
       onReport: ({ kind }: { kind: string }) => options.log(`Pi Durable session ${session.sessionId}: ${kind}`),
     }, context);
     executor.harness = harness;
@@ -291,10 +310,10 @@ export class DurableHostedExecutor implements HostedExecutor {
     assertHostedAdmission(this.options.session);
   }
 
-  private assertEffect(signal?: AbortSignal) {
+  private assertEffect(run: ActiveRun | undefined, signal?: AbortSignal) {
     this.assertWriter();
     signal?.throwIfAborted();
-    if (!this.armed) throw new Error("Pi Durable execution is fenced");
+    if (!this.armed || !run || this.active !== run) throw new Error("Pi Durable execution is fenced");
     if (this.options.session.model !== this.model) throw unavailable("the model route changed");
     assertSupportedSession(this.options.session);
   }
@@ -320,16 +339,23 @@ export class DurableHostedExecutor implements HostedExecutor {
     options: Parameters<AgentSession["modelRuntime"]["streamSimple"]>[2]) {
     const output = createAssistantMessageEventStream();
     const session = this.options.session;
+    const run = this.active;
+    const signal = this.effectSignal(run, options?.signal);
     const execute = async () => {
-      this.assertEffect(options?.signal);
+      this.assertEffect(run, options?.signal);
       if (model !== this.model) throw unavailable("request model differs from the bound model");
       const runner = session.extensionRunner;
       const transformed = runner.hasHandlers("context") || runner.hasHandlers("context_with_system");
       const messages = transformed ? await this.policy(["context", "context_with_system"], async () =>
         session.agent.convertToLlm(await runner.emitContext([...request.messages]))) : request.messages;
+      this.assertEffect(run, options?.signal);
       const runtime = session.modelRuntime;
       const provider = runtime.getProvider(model.provider);
-      const auth = await runtime.getAuth(model, { signal: options?.signal }).catch(() => undefined);
+      // Let real auth observe the cancelled operation. The SDK task's own signal remains available to commit the error.
+      const auth = await runtime.getAuth(model, { signal }).catch(error => {
+        if (signal?.aborted && error === signal.reason) throw error;
+        return undefined;
+      });
       if (!auth || !provider || provider !== runtime.getProvider(model.provider)) throw new Error("Pi Durable provider authorization is unavailable");
       const { transformHeaders, headers, apiKey, env, onPayload, ...settings } = options ?? {};
       if (transformHeaders || headers || apiKey || env) throw unavailable("provider credential overrides require a supported bridge");
@@ -343,18 +369,19 @@ export class DurableHostedExecutor implements HostedExecutor {
         }
       }
       // Credential resolution can yield. Keep the writer check at the concrete provider invocation.
-      this.assertEffect(options?.signal);
-      const stream = provider.streamSimple(effectiveModel, transcript, { ...settings, maxRetries: 0,
+      this.assertEffect(run, signal);
+      const stream = provider.streamSimple(effectiveModel, transcript, { ...settings, signal, maxRetries: 0,
         apiKey: auth.auth.apiKey, headers: auth.auth.headers, env: auth.env,
         onPayload: async (payload, selected) => {
-          this.assertEffect(options?.signal);
+          this.assertEffect(run, signal);
           const result = await onPayload?.(payload, selected);
-          this.assertEffect(options?.signal);
+          this.assertEffect(run, signal);
           return result;
         } });
       const requestId = randomUUID();
       for await (const event of stream) {
         if (event.type === "done") {
+          this.assertWriter();
           for (const { entry, messageId, messageIndex } of observed) {
             if (this.awaitingEvidence.delete(entry)) this.evidence?.record(messageId, "modelRequest", { status: "confirmed", requestId, messageIndex });
           }
@@ -375,36 +402,70 @@ export class DurableHostedExecutor implements HostedExecutor {
     return output;
   }
 
-  private async linkRequest(_request: { messages: readonly Message[] }, api: { entry(id: number, scope: Scope): Promise<Entry | undefined> }, scope: Scope) {
+  private effectSignal(run: ActiveRun | undefined, sdkSignal?: AbortSignal) {
+    return run && sdkSignal ? AbortSignal.any([run.effects.signal, sdkSignal]) : run?.effects.signal ?? sdkSignal;
+  }
+
+  private async linkRequest(request: { messages: readonly Message[] }, api: { taskId: number; entry(id: number, scope: Scope): Promise<Entry | undefined> }, scope: Scope) {
+    if (api.taskId !== this.active?.taskId) throw unavailable("provider request target changed");
     // SDK 1.12 serves hook entry reads from the same retained range used to build the request.
     // Only the original message object can match at the provider boundary.
     for (const [entry, messageId] of this.awaitingEvidence) {
       const message = (await api.entry(entry, scope))?.model?.[0];
       if (message?.role === "user") this.requestMatches.set(message, { entry, messageId });
     }
+    if (!this.requestEdits.size) return;
+    const edits = new Map<Message, RequestEdit>();
+    for (const [id, edit] of this.requestEdits) {
+      const message = (await api.entry(id, scope))?.model?.[0];
+      if (message) edits.set(message, edit);
+    }
+    const messages: Message[] = [];
+    for (const message of request.messages) {
+      const edit = edits.get(message);
+      if (edit && "omit" in edit) continue;
+      messages.push(message);
+      if (edit) messages.push(...edit.append);
+    }
+    return { messages };
   }
 
-  private async executeTool(tool: AgentSession["agent"]["state"]["tools"][number], args: Record<string, unknown>, callId: string, signal?: AbortSignal) {
+  private async executeTool(tool: AgentSession["agent"]["state"]["tools"][number], args: Record<string, unknown>, callId: string, sdkSignal?: AbortSignal) {
     const { session } = this.options;
     const agent = session.agent;
-    this.assertEffect(signal);
+    // The supported scheduler has one generation and joins its owned tool tasks before replacing it.
+    const run = this.active;
+    const signal = this.effectSignal(run, sdkSignal);
+    this.assertEffect(run, sdkSignal);
+    if (signal?.aborted) return fencedTool;
     if (tool.prepareArguments) throw unavailable("tool argument preparation requires a supported bridge");
     const before = session.extensionRunner.hasHandlers("tool_call")
       ? await this.policy(["tool_call"], () => session.extensionRunner.emitToolCall({ type: "tool_call", toolName: tool.name, toolCallId: callId, input: args }))
       : undefined;
+    this.assertEffect(run, sdkSignal);
+    if (signal?.aborted) return fencedTool;
     if (before?.block) return { output: [{ type: "text", text: before.reason ?? "Pi Durable tool permission denied" }],
       isError: true, ...(before.terminate ? { control: { terminate: true } } : {}) };
-    this.assertEffect(signal);
     if (this.tools.get(tool.name) !== tool || !agent.state.tools.includes(tool)) throw unavailable("the selected tool changed");
     this.hooks?.publish({ type: "tool_execution_start", toolCallId: callId, toolName: tool.name, args });
-    this.assertEffect(signal);
-    const result = await tool.execute(callId, args, signal, partialResult => {
-      this.hooks?.publish({ type: "tool_execution_update", toolCallId: callId, toolName: tool.name, args, partialResult });
-    });
+    this.assertEffect(run, sdkSignal);
+    if (signal?.aborted) return fencedTool;
+    let result: Awaited<ReturnType<typeof tool.execute>>;
+    try {
+      result = await tool.execute(callId, args, signal, partialResult => {
+        this.hooks?.publish({ type: "tool_execution_update", toolCallId: callId, toolName: tool.name, args, partialResult });
+      });
+    } catch (error) {
+      if (!run?.effects.signal.aborted || sdkSignal?.aborted) throw error;
+      // Pi's tool loop retains a thrown execution error as the actual result.
+      result = { content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }], details: {}, isError: true };
+    }
+    this.assertEffect(run, sdkSignal);
     const after = session.extensionRunner.hasHandlers("tool_result")
       ? await this.policy(["tool_result"], () => session.extensionRunner.emitToolResult({ type: "tool_result", toolName: tool.name,
         toolCallId: callId, input: args, content: result.content, details: result.details, isError: result.isError ?? false }))
       : undefined;
+    this.assertEffect(run, sdkSignal);
     return { output: after?.content ?? result.content, details: after?.details ?? result.details, isError: after?.isError ?? result.isError ?? false };
   }
 
@@ -444,9 +505,22 @@ export class DurableHostedExecutor implements HostedExecutor {
   }
 
   private appendMessages(entry: Entry, publish: boolean): void {
+    if (hasOnlyInterruptionDiagnostic(entry)) {
+      this.requestEdits.set(entry.id, { omit: true });
+      return;
+    }
     const manager = this.options.session.sessionManager;
     for (const original of entry.model ?? []) {
       const message = hostedModelMessage(original);
+      if (message.role !== "assistant" || !["error", "aborted", "deferred"].includes(message.stopReason)) {
+        this.lastRequestEntry = entry.id;
+      } else if (message.stopReason === "error" && message.errorMessage === abortMessage && message.content.length === 0 &&
+          message.usage.totalTokens === 0 && this.lastRequestEntry !== undefined) {
+        // Durable excludes failed assistant messages from model context. Native carries the committed cancellation error forward.
+        const edit = this.requestEdits.get(this.lastRequestEntry);
+        if (edit && "append" in edit) edit.append.push(message);
+        else this.requestEdits.set(this.lastRequestEntry, { append: [message] });
+      }
       const id = String(entry.id);
       const row = { type: "message" as const, id, parentId: this.transcript.leafId,
         timestamp: new Date(message.timestamp ?? 0).toISOString(), message };
@@ -478,30 +552,31 @@ export class DurableHostedExecutor implements HostedExecutor {
       if (change.value.status === "queued") this.evidence?.queued(change.value.requestId);
     }
     let settled = false;
+    let cancelled = false;
     if (live?.type === "document") {
       const next = live.value as Live;
-      if (this.active && (next.run === undefined || next.run.first !== this.targetFirst)) {
+      if (this.active && (next.run === undefined || next.run.taskId !== this.active.taskId)) {
+        cancelled = this.active.effects.signal.aborted;
         this.target = randomUUID();
         this.active = undefined;
-        this.targetFirst = undefined;
         this.awaitingEvidence.clear();
         this.hooks?.publish({ type: "agent_end", messages: [] });
         settled = next.run === undefined;
       }
       if (next.run && !this.active) {
         this.target = randomUUID();
-        this.targetFirst = next.run.first;
-        this.active = next.run;
+        this.active = { ...next.run, effects: new AbortController() };
         this.hooks?.publish({ type: "agent_start", runId: this.target });
       }
-      this.active = next.run;
     }
     for (const change of changes) {
       if (change.type === "entry") this.addEntry(change.value, true);
       if (change.type === "submission" && change.value.requestId && ["done", "unanswered"].includes(change.value.status)) {
         const callback = this.lateErrors.get(change.value.requestId);
         const result = change.value as Submission & { reason?: string; detail?: string };
-        if (result.status === "unanswered" && result.reason !== "aborted") callback?.(result.detail ?? result.reason ?? "Pi Durable input was unanswered");
+        if (result.status === "unanswered" && result.reason !== "aborted" && !(cancelled && result.detail === abortMessage)) {
+          callback?.(result.detail ?? result.reason ?? "Pi Durable input was unanswered");
+        }
         this.lateErrors.delete(change.value.requestId);
       }
     }
@@ -661,15 +736,17 @@ export class DurableHostedExecutor implements HostedExecutor {
     try {
       const queue = action === "abort" ? undefined : await this.withdrawQueue(expected, active?.first);
       if (action !== "dequeue" && active) {
-        // Mark the exact SDK task. Never run a session-wide abort against a replacement run.
         const live = await this.harness!.snapshot(this.liveDoc, this.root!.id, this.scope);
         this.assertWriter();
-        if (!live?.run || this.target !== expected || live.run.first !== active.first) return { status: "accepted", queue };
-        const result = await this.harness!.abortTask(live.run.taskId, this.scope);
-        if (result === "marked") {
-          await this.harness!.waitForTask(live.run.taskId, this.scope);
-          return { status: "terminated", queue };
+        if (this.active !== active || this.target !== expected || live?.run?.taskId !== active.taskId || live.run.first !== active.first) {
+          return { status: "accepted", queue };
         }
+        // Scoped live cancellation fences effects, leaving the SDK free to commit their actual outcome.
+        active.effects.abort();
+        await this.harness!.waitForTask(active.taskId, this.scope);
+        await this.settling;
+        this.assertWriter();
+        return { status: "terminated", queue };
       }
       return { status: "accepted", queue };
     } finally {
@@ -697,8 +774,13 @@ export class DurableHostedExecutor implements HostedExecutor {
     }, this.scope);
   }
 
-  async abort(): Promise<void> {
+  fence(): void {
     this.armed = false;
+    this.active?.effects.abort();
+  }
+
+  async abort(): Promise<void> {
+    this.fence();
     if (!this.harness || !this.root) return;
     const active = await this.harness.snapshot(this.liveDoc, this.root.id, this.scope);
     if (active?.run) await this.harness.abortTask(active.run.taskId, this.scope);
@@ -711,7 +793,7 @@ export class DurableHostedExecutor implements HostedExecutor {
   shutdownExtensions(): undefined { return undefined; }
   detach(): void { this.observation?.detach(); this.observation = undefined; }
   async dispose(): Promise<void> {
-    this.armed = false;
+    this.fence();
     try { await this.harness?.close(this.scope); }
     finally {
       for (const resolve of this.idleWaiters) resolve();

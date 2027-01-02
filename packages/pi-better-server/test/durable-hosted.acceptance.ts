@@ -86,10 +86,9 @@ test("an empty reopen restores the model route without adding a model change to 
   assert.deepEqual(observed, [["thinking_level_change"], ["thinking_level_change"]]);
 });
 
-test("Durable cancellation preserves exactly the tool result committed before the abort", { timeout: 25_000 }, async t => {
+test("Durable live cancellation commits the late tool return and original auth failure", { timeout: 25_000 }, async t => {
   const env = durableEnv();
   env.vars.PI_FAKE_HOLD_GATE_ON_ABORT = "before-commit";
-  env.vars.PI_FAKE_HOLD_RESULT_CONTEXT = "gate:after-commit";
   const { client } = await boot(t, env);
   const sessionId = await create(client, env);
   const history = async () => (await client.call({ type: "get_entries", sessionId })).data.entries;
@@ -97,55 +96,78 @@ test("Durable cancellation preserves exactly the tool result committed before th
   const toolResults = async () => (await history()).filter((row: { message?: { role: string } }) => row.message?.role === "toolResult");
   const assistants = async () => (await history()).filter((row: { message?: { role: string } }) => row.message?.role === "assistant");
   const before = gate(env, "before-commit");
-  const after = gate(env, "after-commit");
-  const commitBoundary = gate(env, "after-tool-commit");
-  t.after(() => { before.release(); after.release(); commitBoundary.release(); });
+  t.after(before.release);
 
   await client.call({ type: "prompt", sessionId, message: "tool before-commit" });
   await waitFor("effect with tool still running", before.started);
   const beforeTask = checkpoint(env, sessionId).find(row => row.kind === "pi.tool" && row.status === "running");
   assert.ok(beforeTask);
   assert.deepEqual(await toolResults(), []);
-  const first = client.call({ type: "cancel_run", sessionId, expectedRunId: (await state()).runId, action: "abort", operationId: "before-commit" });
+  const cancel = { type: "cancel_run", sessionId, expectedRunId: (await state()).runId, action: "abort", operationId: "before-commit" };
+  const dequeue = await client.call({ ...cancel, action: "dequeue", operationId: "only-dequeue" });
+  assert.equal(dequeue.data.status, "accepted");
+  const aborted = join(env.gateDir, "before-commit.aborted");
+  assert.equal(existsSync(aborted), false);
+  const first = client.call(cancel);
   void first.catch(() => undefined);
-  await waitFor("abort signal before tool result", () => existsSync(join(env.gateDir, "before-commit.aborted")));
+  await waitFor("abort signal before tool result", () => existsSync(aborted));
   assert.deepEqual(await toolResults(), []);
+  assert.equal((await client.call(cancel)).data.status, "pending_verification");
+  const racing = await client.call({ ...cancel, operationId: "racing" });
+  assert.equal(racing.data.status, "rejected");
+  assert.match(racing.data.error, /run changed/);
+  assert.ok(checkpoint(env, sessionId).every(row => !JSON.parse(String(row.record)).abortRequested));
   before.release();
-  assert.equal((await first).data.status, "terminated");
+  const settled = (await first).data;
+  assert.equal(settled.status, "terminated");
+  assert.deepEqual((await client.call(cancel)).data, settled);
   assert.equal(before.finished(), true);
-  const [aborted] = await toolResults();
-  assert.equal(aborted.message.isError, true);
-  assert.match(aborted.message.content[0].text, /Tool gate was aborted/);
-  const abortOutcome = JSON.parse(String(checkpoint(env, sessionId).find(row => row.id === beforeTask.id)?.record)).state.outcome;
-  assert.equal(abortOutcome.status, "aborted");
-  assert.equal(aborted.id, String(abortOutcome.result.entryId));
+  const [returned] = await toolResults();
+  assert.equal(returned.message.isError, false);
+  assert.equal(returned.message.content[0].text, "gate:before-commit");
+  const outcome = JSON.parse(String(checkpoint(env, sessionId).find(row => row.id === beforeTask.id)?.record)).state.outcome;
+  assert.equal(outcome.status, "completed");
+  assert.equal(returned.id, String(outcome.result.entryId));
   assert.equal(llmCalls(env).length, 1);
-  const [original] = await assistants();
+  const [original, continuation] = await assistants();
   assert.equal(original.message.stopReason, "toolUse");
-  assert.equal((await assistants()).length, 1, "the aborted run retains only its actual assistant response");
+  assert.equal(continuation.parentId, returned.id);
+  assert.equal(continuation.message.stopReason, "error");
+  assert.equal(continuation.message.errorMessage, "This operation was aborted");
+  assert.equal(continuation.message.usage.totalTokens, 0);
+  assert.deepEqual(effects(env), ["before-commit"]);
 
+  await client.call({ type: "prompt", sessionId, message: "fresh input after cancellation" });
+  await waitFor("fresh answer", async () => (await client.call({ type: "get_last_assistant_text", sessionId })).data.text === "echo:fresh input after cancellation");
+  const [, later] = readFileSync(env.logFile + ".requests", "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(later.slice(-3, -1), [returned.message, continuation.message]);
+  assert.equal(llmCalls(env).length, 2);
+});
+
+test("Durable revocation during continuation setup preserves the committed return and stops the provider", { timeout: 25_000 }, async t => {
+  const env = durableEnv();
+  env.vars.PI_FAKE_HOLD_RESULT_CONTEXT = "gate:after-commit";
+  const { client } = await boot(t, env);
+  const sessionId = await create(client, env);
+  const after = gate(env, "after-commit");
+  const commitBoundary = gate(env, "after-tool-commit");
+  t.after(() => { after.release(); commitBoundary.release(); });
   await client.call({ type: "prompt", sessionId, message: "tool after-commit" });
-  await waitFor("second tool running", after.started);
-  const afterTask = checkpoint(env, sessionId).find(row => row.kind === "pi.tool" && row.status === "running");
-  assert.ok(afterTask);
+  await waitFor("tool running", after.started);
   after.release();
   await waitFor("result committed and next provider call held", commitBoundary.started);
-  const [, completed] = await toolResults();
-  assert.equal(completed.message.isError, false);
-  assert.equal(completed.message.content[0].text, "gate:after-commit");
-  const completion = JSON.parse(String(checkpoint(env, sessionId).find(row => row.id === afterTask.id)?.record)).state.outcome;
-  assert.equal(completion.status, "completed");
-  assert.equal(completed.id, String(completion.result.entryId));
-  const second = client.call({ type: "cancel_run", sessionId, expectedRunId: (await state()).runId, action: "abort", operationId: "after-commit" });
-  void second.catch(() => undefined);
-  await waitFor("the next generation is marked before releasing context", () => checkpoint(env, sessionId)
-    .some(row => row.kind === "pi.generation" && row.status !== "terminal" && JSON.parse(String(row.record)).abortRequested === true));
+  const close = client.call({ type: "close_session", sessionId });
+  void close.catch(() => undefined);
+  await waitFor("session writer is fenced", async () => !(await client.request({ type: "get_state", sessionId })).success);
+  await waitFor("SDK close abort is committed", () => checkpoint(env, sessionId)
+    .some(row => row.kind === "pi.generation" && JSON.parse(String(row.record)).abortRequested === true));
   commitBoundary.release();
-  assert.equal((await second).data.status, "terminated");
-  assert.deepEqual(await toolResults(), [aborted, completed]);
-  assert.equal(llmCalls(env).length, 2, "no provider continuation after either abort mark");
-  assert.deepEqual(effects(env), ["before-commit", "after-commit"]);
-  t.diagnostic("Before commit: the returning tool was aborted. After commit: the same completed result survived abort. Two provider requests and two tool effects total.");
+  await close;
+  await client.call({ type: "open_session", sessionId });
+  const { data } = await client.call({ type: "get_entries", sessionId });
+  assert.equal(data.entries.at(-1).message.content[0].text, "gate:after-commit");
+  assert.equal(llmCalls(env).length, 1);
+  assert.deepEqual(effects(env), ["after-commit"]);
 });
 
 test("Durable enforces input, provider and tool permission on the public route", { timeout: 30_000 }, async t => {
@@ -210,13 +232,15 @@ test("Durable restores the original tool checkpoint without a second provider or
   assert.equal(retry.success, false);
   assert.match(retry.error!, /Pi outcome is unknown/);
   const { data } = await second.client.call({ type: "get_entries", sessionId });
-  assert.deepEqual(data.entries.slice(0, committedBeforeCrash.length), committedBeforeCrash);
-  const abortResult = data.entries[committedBeforeCrash.length];
-  assert.equal(abortResult.id, String(outcome.result.entryId));
-  assert.equal(abortResult.message.role, "toolResult");
-  assert.equal(abortResult.message.isError, true);
-  assert.match(abortResult.message.content[0].text, /Tool gate was aborted/);
-  assert.equal(data.entries.filter((entry: { message?: { role: string } }) => entry.message?.role === "user").length, 1);
+  assert.deepEqual(data.entries, committedBeforeCrash);
+  const db = new DatabaseSync(join(env.serverDir, "durable", `${sessionId}.sqlite`), { readOnly: true });
+  try {
+    const record = db.prepare("SELECT record FROM entries WHERE id = ?").get(outcome.result.entryId);
+    const abortEntry = JSON.parse(String(record?.record));
+    assert.equal(abortEntry.model[0].role, "toolResult");
+    assert.equal(abortEntry.model[0].toolCallId, committedBeforeCrash.at(-1).message.content[0].id);
+    assert.equal(abortEntry.data.diagnostics[0].code, "aborted");
+  } finally { db.close(); }
   assert.equal(llmCalls(env).length, 1);
   assert.deepEqual(effects(env), ["durable-crash"]);
 
@@ -224,6 +248,10 @@ test("Durable restores the original tool checkpoint without a second provider or
   await waitFor("new input finishes", async () => (await second.client.call({ type: "get_last_assistant_text", sessionId })).data.text === "echo:explicit new input");
   assert.equal(llmCalls(env).length, 2);
   assert.deepEqual(effects(env), ["durable-crash"]);
+  const [, later] = llmCalls(env);
+  assert.deepEqual(later?.messages.slice(-3).map(message => message.role), ["user", "assistant", "user"]);
+  const { data: latest } = await second.client.call({ type: "get_entries", sessionId });
+  assert.equal(latest.entries[committedBeforeCrash.length].parentId, committedBeforeCrash.at(-1).id);
 });
 
 test("Durable scoped cancellation rejects a late request against an earlier run", { timeout: 30_000 }, async t => {
@@ -233,8 +261,9 @@ test("Durable scoped cancellation rejects a late request against an earlier run"
   await client.call({ type: "prompt", sessionId, message: "tool cancel-first" });
   await waitFor("first effect is active", gate(env, "cancel-first").started);
   const first = (await client.call({ type: "get_state", sessionId })).data.runId;
-  const cancel = await client.call({ type: "cancel_run", sessionId, action: "abort", expectedRunId: first, operationId: "cancel-first" });
-  assert.equal(cancel.data.status, "terminated");
+  await client.call({ type: "cancel_run", sessionId, action: "abort", expectedRunId: first });
+  assert.equal(gate(env, "cancel-first").finished(), true);
+  assert.equal(llmCalls(env).length, 1);
 
   await client.call({ type: "prompt", sessionId, message: "tool cancel-second" });
   await waitFor("replacement effect is active", gate(env, "cancel-second").started);
