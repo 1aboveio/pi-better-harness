@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 import extension, { toolContext } from "./extension-fixture.js";
-import { currentContinuationState, currentGoalSnapshot, goalSetEntry, goalWithStatus } from "../src/goal-state.js";
+import { continuationStateEntry, createContinuationState, currentContinuationState, currentGoalSnapshot, goalSetEntry, goalWithStatus } from "../src/goal-state.js";
 import { currentWorkflowOwner } from "../src/workflow.js";
 import { GOAL_DECISION_ENTRY, replayGoalDecision, type GoalDecision } from "../src/decision.js";
 import { completionGate, pauseGate, runScheduler, schedulerWaitUntil, waitUntil, workflowWake } from "../src/workflow-gates.js";
@@ -614,6 +614,42 @@ function saveVerifiedPlan(h: { runDir: string }, units: Unit[], planRevision = 1
     skill: "rush-issues", runId: "run-1", planRevision, units, ...extra,
   }));
 }
+
+test("an accepted human handoff takes priority over a saved automatic retry cap", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+  saveVerifiedPlan(h, [{ id: "2", status: "blocked", blockedReason: "retry-ci" }, { id: "9", status: "succeeded" }]);
+  h.scheduler([{ action: "retry-blocked", unit: "2", detail: "Retry CI" }]);
+  h.entries.push({ type: "custom", customType: "pi-better-goal", data: continuationStateEntry({
+    ...createContinuationState(goalId), noProgressRetries: 32,
+  }) });
+  const status = async () => (await h.run("get_goal")) as Awaited<ReturnType<typeof h.run>> & { details: { decision: GoalDecision } };
+  await h.handlers.get("agent_settled")!({}, h.ctx);
+  const capped = currentContinuationState(h.ctx, goalId);
+  assert.equal(capped?.blocked, true);
+  assert.match((await status()).details.decision.reason, /identical retries/);
+  assert.equal(currentWorkflowOwner(h.entries)?.name, "rush-issues");
+
+  saveVerifiedPlan(h, [HOLD, { id: "9", status: "succeeded" }], 2);
+  h.scheduler([HANDOFF]);
+  const sends = [...h.userMessages];
+  assert.equal(((await h.run("release_workflow")).details as { released: boolean }).released, true);
+  assert.equal(currentWorkflowOwner(h.entries), null);
+  const live = await status();
+  const branch = structuredClone(h.entries);
+  const replay = replayGoalDecision(branch)?.decision;
+  const withoutProjection = replayGoalDecision(branch.filter(entry => entry.customType !== GOAL_DECISION_ENTRY))?.decision;
+  await h.handlers.get("session_tree")!({}, h.ctx);
+  const reloaded = (await status()).details.decision;
+  assert.deepEqual([live.details.decision, replay, withoutProjection, reloaded].map(view => [view?.state, view?.owner]),
+    Array(4).fill(["needs-input", "You"]));
+  assert.ok([live.details.decision, replay, withoutProjection, reloaded].every(view => view?.nextAction.includes(HOLD.humanNeed)));
+  assert.doesNotMatch(h.text(live), /\/goal resume|say "go"/);
+  assert.equal(currentContinuationState(h.ctx, goalId)?.blocked, true);
+  assert.equal(currentContinuationState(h.ctx, goalId)?.noProgressRetries, capped?.noProgressRetries);
+  assert.deepEqual(h.userMessages, sends);
+});
 
 // Minimal projection of issue-1372 revision 148. In-flight rows have kept code but no worker.
 function reviewHandoff1372() {

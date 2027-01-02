@@ -19,6 +19,7 @@ interface GoalLike {
   workflowBinding?: { name?: unknown; path?: unknown } | null;
   status: GoalStatus;
   pauseReason?: unknown;
+  handbackNeed?: unknown;
   reviewSummary?: unknown;
   tokenBudget?: number | null;
   usage?: { tokensUsed?: number; activeSeconds?: number };
@@ -144,6 +145,7 @@ function normalizeGoal(goal: GoalLike): GoalSnapshot {
         ? { workflowBinding: { name: goal.workflowBinding.name, path: goal.workflowBinding.path } } : {}),
     status: goal.status,
     ...(pauseReason ? { pauseReason } : {}),
+    ...(pauseReason === "handback" && typeof goal.handbackNeed === "string" && goal.handbackNeed.trim() && { handbackNeed: goal.handbackNeed }),
     ...(pauseReason === "handback" && typeof goal.reviewSummary === "string" && { reviewSummary: goal.reviewSummary }),
     tokenBudget: typeof goal.tokenBudget === "number" ? goal.tokenBudget : null,
     usage: {
@@ -237,7 +239,7 @@ export function goalWithStatus(
   now = unixSeconds(),
   pauseReason?: GoalPauseReason,
 ): GoalSnapshot {
-  const { pauseReason: _previousReason, reviewSummary: _previousReview, ...rest } = goal;
+  const { pauseReason: _previousReason, handbackNeed: _previousNeed, reviewSummary: _previousReview, ...rest } = goal;
   goal = rest;
   const accruedActiveSeconds =
     goal.status === "active" && goal.activeStartedAt !== null

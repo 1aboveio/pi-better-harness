@@ -117,6 +117,8 @@ export interface GoalSnapshot {
   status: GoalStatus;
   /** Present only while `status` is "paused". */
   pauseReason?: GoalPauseReason;
+  /** Named input from an accepted workflow handback. */
+  handbackNeed?: string;
   reviewSummary?: string;
   tokenBudget: number | null;
   usage: GoalUsage;

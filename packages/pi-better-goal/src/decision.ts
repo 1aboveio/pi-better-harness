@@ -69,6 +69,9 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
     result = view("paused", "Token budget exhausted.", goal.command ? "Use the original command to review budget options." : "Set a higher token budget before resuming.", "You");
   } else if (goal.status === "paused" && goal.pauseReason !== "handback") {
     result = observation?.state === "stalled" ? observation : view("paused", goal.pauseReason === "interrupt" ? "Paused after interruption." : "Goal paused.", "Use /goal resume.", "You");
+  } else if (goal.status === "paused" && goal.handbackNeed) {
+    // The cap still governs automatic continuation. The accepted input is the next prerequisite.
+    result = view("needs-input", goal.handbackNeed, goal.handbackNeed, "You");
   } else if (continuation?.blocked) {
     result = view("paused", reason || "Automatic continuation limit reached.", "Review outstanding work, then use /goal resume.", "You");
   } else if (goal.status === "paused") {
