@@ -55,7 +55,8 @@ export default function (pi: ExtensionAPI) {
   }
   if (process.env.PI_FAKE_DURABLE_FOCUSED === "1") {
     pi.on("context", event => {
-      if (event.messages.at(-1)?.role === "user" && textOf(event.messages.at(-1)!) === "deny provider") throw new Error("test context policy denied");
+      const last = event.messages.at(-1);
+      if (last?.role === "user" && textOf(last) === "deny provider") throw new Error("test context policy denied");
     });
   }
 

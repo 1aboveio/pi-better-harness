@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { indexPathFor } from "../src/paths.ts";
 import { Client, llmCalls, makeEnv, spawnDaemon, waitFor } from "./helpers.ts";
 
 test("hosted executor refusal preserves saved identities and leaves native sessions usable", { timeout: 20_000 }, async t => {
   const env = makeEnv();
+  writeFileSync(join(env.agentDir, "extensions", "requires-before-agent-start.ts"),
+    'export default pi => pi.on("before_agent_start", () => ({ systemPrompt: "Required prompt policy" }));\n');
   const index = indexPathFor(env.serverDir);
   const existing = {
     sessionId: "c2ebc73b-9769-455b-a5b5-b48d78407ca1", cwd: env.cwd,

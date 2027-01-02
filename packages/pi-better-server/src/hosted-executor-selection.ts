@@ -54,7 +54,7 @@ export async function loadDurableSdk() {
     ]);
     if (typeof sdk.Harness?.open !== "function" || typeof sdk.createRegistry !== "function" ||
         typeof sdk.defineDoc !== "function" || typeof sdk.defineTool !== "function" ||
-        typeof sdk.defineExtension !== "function" || !sdk.LiveDoc || !sdk.InboxDoc ||
+        typeof sdk.defineExtension !== "function" || typeof sdk.hook !== "function" || !sdk.GenerationTask || !sdk.LiveDoc || !sdk.InboxDoc ||
         typeof storage.openNodeSqliteStorage !== "function" || !context.BACKGROUND_CONTEXT) throw new Error("Missing SDK capability");
     return { sdk, openStorage: storage.openNodeSqliteStorage, context: context.BACKGROUND_CONTEXT };
   } catch {

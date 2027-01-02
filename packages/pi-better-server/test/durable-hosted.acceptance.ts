@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -143,4 +143,39 @@ test("Durable scoped cancellation rejects a late request against an earlier run"
   gate(env, "cancel-second").release();
   await waitFor("replacement completes", async () => (await client.call({ type: "get_last_assistant_text", sessionId })).data.text === "tool-done:gate:cancel-second");
   assert.deepEqual(effects(env), ["cancel-first", "cancel-second"]);
+});
+
+test("Durable finishes agent_settled before admitting another prompt", { timeout: 20_000 }, async t => {
+  const env = makeEnv();
+  env.vars.PI_FAKE_DURABLE_FOCUSED = "0";
+  const { client, socket } = await boot(t, env);
+  const sessionId = await create(client, env);
+  const observer = await Client.connect(socket);
+  t.after(() => observer.close());
+  assert.equal((await observer.request({ type: "subscribe", sessionId })).success, true);
+  const held = gate(env, "settle");
+  writeFileSync(join(env.gateDir, "settle.hold"), "1");
+  t.after(held.release);
+
+  await client.call({ type: "prompt", sessionId, message: "first turn" });
+  await waitFor("the settled handler is held", held.started);
+  assert.equal((await client.call({ type: "get_last_assistant_text", sessionId })).data.text, "echo:first turn");
+  const next = client.call({ type: "prompt", sessionId, messageId: "next-turn", message: "second turn" });
+  void next.catch(() => undefined);
+  const receipt = await waitFor("the next prompt has reached the ledger", async () => {
+    try { return await client.getHostedInputReceipt(sessionId, "next-turn"); }
+    catch (error) {
+      if (!(error instanceof Error) || !/No hosted input/.test(error.message)) throw error;
+    }
+  });
+  assert.deepEqual(receipt.handedToPi, { status: "unknown" });
+  assert.deepEqual(llmCalls(env).map(call => call.messages.at(-1)?.text), ["first turn"]);
+  assert.equal(observer.events.some(row => row.event.type === "agent_settled"), false);
+
+  held.release();
+  assert.equal((await next).data.disposition, "started");
+  await waitFor("both committed turns settle", () => observer.events.filter(row => row.event.type === "agent_settled").length === 2);
+  assert.deepEqual(llmCalls(env).map(call => call.messages.at(-1)?.text), ["first turn", "second turn"]);
+  const boundaries = observer.events.map(row => row.event.type).filter(type => type === "agent_start" || type === "agent_settled");
+  assert.deepEqual(boundaries, ["agent_start", "agent_settled", "agent_start", "agent_settled"]);
 });

@@ -12,7 +12,7 @@ export type CancellationAction = CancelRunCommand["action"];
 export type ExecutionCancellation = { status: "accepted" | "terminated"; queue?: RetrievedQueue };
 export type ExecutionEvent = { type: string; message?: unknown; toolCallId?: string; runId?: string; queuedMessageIds?: string[];
   assistantMessageEvent?: unknown; toolName?: string; args?: unknown; partialResult?: unknown; result?: unknown; isError?: boolean;
-  entry?: unknown; messages?: readonly unknown[]; steering?: string[]; followUp?: string[] };
+  entry?: unknown; messages?: readonly unknown[]; steering?: readonly string[]; followUp?: readonly string[] };
 type Manager = AgentSession["sessionManager"];
 
 /** Optional read projection when the executor owns the transcript. */

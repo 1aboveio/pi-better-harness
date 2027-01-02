@@ -174,7 +174,7 @@ export class HostedSession {
       runId: this.executor.runId, model: session.model, thinkingLevel: session.thinkingLevel,
       isStreaming: this.executor.isStreaming, isCompacting: this.executor.isCompacting,
       steeringMode: session.steeringMode, followUpMode: session.followUpMode,
-      sessionFile: session.sessionFile, sessionId: session.sessionId,
+      sessionFile: transcript?.checkpoint ?? session.sessionFile, sessionId: session.sessionId,
       sessionName: session.sessionName, autoCompactionEnabled: transcript ? false : session.autoCompactionEnabled,
       messageCount: (transcript?.messages ?? session.messages).length,
       pendingMessageCount: transcript ? transcript.queue.steering.length + transcript.queue.followUp.length : session.pendingMessageCount,
@@ -220,7 +220,7 @@ export class HostedSession {
     const snapshot = {
       generation: this.generation, lastSeq: this.lastSeq,
       sessionId: session.sessionId, cwd: manager.getCwd(), name: session.sessionName,
-      sessionFile: session.sessionFile, state: { ...this.rpcState(), model: clientModel(session.model), lastSeq: this.lastSeq, hasController: this.hasController, needsInput: this.needsInput,
+      sessionFile: transcript?.checkpoint ?? session.sessionFile, state: { ...this.rpcState(), model: clientModel(session.model), lastSeq: this.lastSeq, hasController: this.hasController, needsInput: this.needsInput,
         steering: transcript?.queue.steering ?? session.getSteeringMessages(), followUp: transcript?.queue.followUp ?? session.getFollowUpMessages() },
       messages: transcript?.messages ?? session.messages, entries: transcript?.entries ?? manager.getEntries(), leafId: transcript ? transcript.leafId : manager.getLeafId(),
       tools: session.getAllTools().map((tool) => ({ name: tool.name, description: tool.description, parameters: session.getToolDefinition(tool.name)?.parameters })),
@@ -725,9 +725,16 @@ export class HostedSession {
         }
         case "get_tree":
           return ok(id, "get_tree", { tree: session.sessionManager.getTree(), leafId: session.sessionManager.getLeafId() });
-        case "get_last_assistant_text":
-          return ok(id, "get_last_assistant_text", { text: transcript ? transcript.messages.findLast(message => message.role === "assistant")?.content
-            .flatMap(part => part.type === "text" ? [part.text] : []).join("") : session.getLastAssistantText() });
+        case "get_last_assistant_text": {
+          if (!transcript) return ok(id, "get_last_assistant_text", { text: session.getLastAssistantText() });
+          for (let index = transcript.messages.length - 1; index >= 0; index--) {
+            const message = transcript.messages[index];
+            if (message?.role === "assistant") return ok(id, "get_last_assistant_text", {
+              text: message.content.flatMap(part => part.type === "text" ? [part.text] : []).join(""),
+            });
+          }
+          return ok(id, "get_last_assistant_text", { text: undefined });
+        }
         case "set_session_name": {
           const name = command.name.trim();
           if (!name) return fail(id, "set_session_name", "Session name cannot be empty");

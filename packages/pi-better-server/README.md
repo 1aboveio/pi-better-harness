@@ -141,9 +141,12 @@ Omit `executor` in `create_session` for native Pi, or select it explicitly with
 `"pi-durable"` uses the experimental `@earendil-works/pi-durable@1.12.0` SDK when
 the exact optional peer is installed on the server. This bridge currently
 requires Pi 1.0.0, a fixed model route and tool set, and extensions limited to
-input, context, tool-call and tool-result hooks. Image inputs, slash commands,
-idle follow-ups, compaction, interactive bash, live reload, and session moves
-require additional support. The server refuses unavailable capabilities.
+input, context, tool-call, tool-result and settle notification hooks. Attachments
+require an image-capable model. Idle follow-ups wait in the checkpoint inbox
+for the next prompt. An input hook handling active RPC input can enqueue one
+plain-text steer or follow-up for the same run through `sendUserMessage`.
+Slash commands, compaction, interactive bash, live reload, and checkpoint
+transfer require additional support. The server refuses unavailable capabilities.
 
 Pi Durable owns the SQLite checkpoint. On reopen the server verifies the saved
 writer, model and tool set, marks an interrupted task before scheduling, and

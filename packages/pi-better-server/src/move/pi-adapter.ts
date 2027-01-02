@@ -82,8 +82,10 @@ export class PiMoveAdapter implements AgentMoveAdapter {
 
   isBusy(sessionId: string): boolean {
     const entry = this.registry.entry(sessionId);
-    if (entry) assertMovableExecutor(entry);
     const hosted = this.registry.get(sessionId);
+    // Fencing the writer is supported even when its checkpoint cannot be exported.
+    if (entry?.executor === "pi-durable" && hosted) return hosted.hasPendingExecution || hosted.executionActive || hosted.activityChecking;
+    if (entry) assertMovableExecutor(entry);
     if (hosted?.needsInput.length || hosted?.session.pendingMessageCount) throw new Error("Session has pending input or approval dialogs; resolve them before transferring");
     return Boolean(hosted?.executionActive || hosted?.activityChecking);
   }

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -9,7 +10,7 @@ import { assertHostedAdmission, hostedPersistenceSafe } from "./maintenance.ts";
 import type { RetrievedQueue } from "./protocol.ts";
 
 const inputEntry = "harness.hosted-input";
-const supportedHooks = new Set(["input", "context", "context_with_system", "tool_call", "tool_result"]);
+const supportedHooks = new Set(["input", "context", "context_with_system", "tool_call", "tool_result", "agent_settled"]);
 const unavailable = (capability: string) => new Error(`Pi Durable executor unavailable: ${capability}`);
 
 // The optional peer is absent in native builds. Keep this structural surface scoped to SDK 1.12.0.
@@ -26,8 +27,11 @@ type Change = { type: "entry"; value: Entry } | { type: "submission"; value: Sub
   | { type: "document"; kind: "change"; record: { kind: string }; value: unknown };
 type InputDraft = { type: "input"; content: Extract<Message, { role: "user" }>["content"]; requestId: string;
   entry: { kind: string; data: { messageId?: string } }; whenBusy?: "steer" | "followUp" | "reject"; whenIdle?: "reject" };
+type RequestMatch = { entry: number; messageId: string; messageIndex: number };
+type InputHookScope = { open: boolean; message?: { text: string; kind: "steer" | "follow_up" } };
 interface Tx {
   doc<T>(doc: Doc<T>, conversation?: number): Promise<T>;
+  createSubmission(draft: { conversationId: number; type: "input"; status: "queued"; requestId: string }): Promise<Submission>;
   settleSubmission(id: number, settlement: { status: "unanswered"; reason: "aborted" }): void;
 }
 interface DurableRoot {
@@ -35,7 +39,6 @@ interface DurableRoot {
   admit(tx: Tx, input: InputDraft): Promise<number>;
   commit<T>(change: (tx: Tx) => Promise<T>, scope: Scope): Promise<T>;
   entries(query: { order: "ascending" }, limit: number, cursor: object | undefined, scope: Scope): Promise<{ items: readonly Entry[]; next?: object }>;
-  context(scope: Scope): Promise<{ entries: readonly Entry[]; contributions: readonly (readonly Message[])[]; messages: readonly Message[] }>;
   waitForIdle(scope: Scope): Promise<void>;
 }
 interface DurableHarness {
@@ -105,12 +108,16 @@ export class DurableHostedExecutor implements HostedExecutor {
   private targetFirst?: number;
   private inbox: readonly InboxItem[] = [];
   private readonly awaitingEvidence = new Map<number, string>();
+  private readonly requestMatches = new WeakMap<Message, { entry: number; messageId: string }>();
+  private readonly inputHook = new AsyncLocalStorage<InputHookScope>();
   private readonly lateErrors = new Map<string, (error: string) => void>();
   private admitting = 0;
   private cancelling = false;
   private armed = false;
   private failed = false;
   private recoveredActive = false;
+  private settling?: Promise<void>;
+  private readonly idleWaiters = new Set<() => void>();
 
   private constructor(options: OpenOptions, scope: Scope, binding: Binding, model: NonNullable<AgentSession["model"]>, liveDoc: Doc<Live>, inboxDoc: Doc<Inbox>) {
     this.options = options;
@@ -143,7 +150,9 @@ export class DurableHostedExecutor implements HostedExecutor {
     executor.assertWriter();
     mkdirSync(dirname(checkpoint), { mode: 0o700, recursive: true });
     const registry = sdk.createRegistry();
-    registry.install(sdk.defineExtension({ name: "harness-hosted", tools: [...executor.tools.values()].map(tool => sdk.defineTool({
+    registry.install(sdk.defineExtension({ name: "harness-hosted", hooks: [sdk.hook(sdk.GenerationTask, {
+      beforeRequest: executor.linkRequest.bind(executor),
+    })], tools: [...executor.tools.values()].map(tool => sdk.defineTool({
       name: tool.name, description: tool.description, parameters: tool.parameters, callers: ["model"],
       // Omit replay-safe. A tool's external effects may have happened before its result committed.
       execute: (args: Record<string, unknown>, api: { callId: string }, scope: { abortSignal?: AbortSignal }) => executor.executeTool(tool, args, api.callId, scope.abortSignal),
@@ -204,6 +213,8 @@ export class DurableHostedExecutor implements HostedExecutor {
       Object.defineProperties(session, {
         isIdle: { configurable: true, get: () => !executor.turnActive },
         isStreaming: { configurable: true, get: () => executor.isStreaming },
+        waitForIdle: { configurable: true, value: () => executor.waitForIdle() },
+        sendUserMessage: { configurable: true, value: executor.stageExtensionInput.bind(executor) },
       });
       return executor;
     } catch (error) {
@@ -268,7 +279,6 @@ export class DurableHostedExecutor implements HostedExecutor {
       const transformed = runner.hasHandlers("context") || runner.hasHandlers("context_with_system");
       const messages = transformed ? await this.policy(["context", "context_with_system"], async () =>
         session.agent.convertToLlm(await runner.emitContext([...request.messages]))) : request.messages;
-      const observed = !transformed && this.awaitingEvidence.size ? await this.requestEvidence(request.messages) : [];
       const runtime = session.modelRuntime;
       const provider = runtime.getProvider(model.provider);
       const auth = await runtime.getAuth(model, { signal: options?.signal }).catch(() => undefined);
@@ -277,6 +287,13 @@ export class DurableHostedExecutor implements HostedExecutor {
       if (transformHeaders || headers || apiKey || env) throw unavailable("provider credential overrides require a supported bridge");
       const effectiveModel = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
       const transcript = normalizeContext({ ...request, messages: [...messages] });
+      const observed: RequestMatch[] = [];
+      if (!transformed && this.awaitingEvidence.size) {
+        for (let messageIndex = transcript.messages.length - 1; messageIndex >= 0 && observed.length < this.awaitingEvidence.size; messageIndex--) {
+          const match = this.requestMatches.get(transcript.messages[messageIndex]!);
+          if (match && this.awaitingEvidence.has(match.entry)) observed.push({ ...match, messageIndex });
+        }
+      }
       // Credential resolution can yield. Keep the writer check at the concrete provider invocation.
       this.assertEffect(options?.signal);
       const stream = provider.streamSimple(effectiveModel, transcript, { ...settings, maxRetries: 0,
@@ -310,16 +327,13 @@ export class DurableHostedExecutor implements HostedExecutor {
     return output;
   }
 
-  private async requestEvidence(messages: readonly Message[]) {
-    const view = await this.root!.context(this.scope);
-    // SDK context or provider transforms can recreate messages. Only object identity is proof here.
-    const indices = new Map(messages.map((message, index) => [message, index]));
-    return view.entries.flatMap((entry, index) => {
-      const messageId = this.awaitingEvidence.get(entry.id);
-      const contribution = view.contributions[index]?.[0];
-      const messageIndex = contribution ? indices.get(contribution) : undefined;
-      return messageId && messageIndex !== undefined ? [{ entry: entry.id, messageId, messageIndex }] : [];
-    });
+  private async linkRequest(_request: { messages: readonly Message[] }, api: { entry(id: number, scope: Scope): Promise<Entry | undefined> }, scope: Scope) {
+    // SDK 1.12 serves hook entry reads from the same retained range used to build the request.
+    // Only the original message object can match at the provider boundary.
+    for (const [entry, messageId] of this.awaitingEvidence) {
+      const message = (await api.entry(entry, scope))?.model?.[0];
+      if (message?.role === "user") this.requestMatches.set(message, { entry, messageId });
+    }
   }
 
   private async executeTool(tool: AgentSession["agent"]["state"]["tools"][number], args: Record<string, unknown>, callId: string, signal?: AbortSignal) {
@@ -376,12 +390,9 @@ export class DurableHostedExecutor implements HostedExecutor {
     const inbox = changes.find(change => change.type === "document" && change.kind === "change" && change.record.kind === "pi.inbox");
     for (const change of changes) {
       if (change.type !== "submission" || !change.value.requestId || !this.lateErrors.has(change.value.requestId)) continue;
-      if (change.value.status === "queued" || change.value.status === "placed") {
-        const messageId = change.value.requestId;
-        this.evidence?.record(messageId, "handedToPi", { status: "confirmed", at: new Date().toISOString() });
-        if (change.value.status === "queued") this.evidence?.queued(messageId);
-      }
+      if (change.value.status === "queued") this.evidence?.queued(change.value.requestId);
     }
+    let settled = false;
     if (live?.type === "document") {
       const next = live.value as Live;
       if (this.active && (next.run === undefined || next.run.first !== this.targetFirst)) {
@@ -390,7 +401,7 @@ export class DurableHostedExecutor implements HostedExecutor {
         this.targetFirst = undefined;
         this.awaitingEvidence.clear();
         this.hooks?.publish({ type: "agent_end", messages: [] });
-        this.hooks?.publish({ type: "agent_settled", runId: this.target });
+        settled = next.run === undefined;
       }
       if (next.run && !this.active) {
         this.target = randomUUID();
@@ -416,62 +427,131 @@ export class DurableHostedExecutor implements HostedExecutor {
       this.transcript.queue = queue;
       this.hooks?.publish({ type: "queue_update", ...queue, queuedMessageIds: this.queuedMessageIds() });
     }
+    if (settled) {
+      const runId = this.target;
+      const runner = this.options.session.extensionRunner;
+      const publish = () => {
+        this.hooks?.publish({ type: "agent_settled", runId });
+        this.activity();
+      };
+      if (runner.hasHandlers("agent_settled")) {
+        this.settling = Promise.resolve().then(() => {
+          if (this.hooks?.isClosed()) return;
+          this.assertWriter();
+          return runner.emit({ type: "agent_settled" });
+        }).catch(() => this.options.log("Pi Durable agent_settled notification failed")).finally(() => {
+          this.settling = undefined;
+          if (!this.hooks?.isClosed()) publish();
+        });
+      } else publish();
+    }
+    this.activity();
+  }
+
+  private activity() {
     this.hooks?.activity();
+    if (this.turnActive || this.settling) return;
+    for (const resolve of this.idleWaiters) resolve();
+    this.idleWaiters.clear();
+  }
+
+  private waitForIdle(): Promise<void> {
+    if (!this.turnActive && !this.settling) return Promise.resolve();
+    return new Promise(resolve => this.idleWaiters.add(resolve));
   }
 
   get runId() { return this.target; }
   get isStreaming() { return this.active !== undefined; }
   get turnActive() { return this.isStreaming || this.admitting > 0 || this.cancelling; }
   get recoveryTargetBusy() { return this.turnActive || this.recoveredActive; }
-  get hasPendingWork() { return this.turnActive || this.inbox.length > 0; }
+  get hasPendingWork() { return this.turnActive || !!this.settling || this.inbox.length > 0; }
   queuedMessageIds(): string[] {
     return this.inbox.flatMap(item => item.entry?.data?.messageId ? [item.entry.data.messageId] : []);
   }
   matchesRunTarget(expected: string) { return this.target === expected && (this.isStreaming || !this.turnActive); }
   matchesCancellationTarget(action: CancellationAction, expected: string) {
-    return (action === "abort" || action === "dequeue" || action === "abort_and_dequeue") && this.matchesRunTarget(expected);
+    return (action === "abort" || action === "dequeue" || action === "abort_and_dequeue") && this.target === expected && !this.cancelling;
   }
 
-  async submit(kind: ExecutionInput, message: string, options: ExecutionInputOptions, messageId: string | undefined, onLateError: (error: string) => void) {
+  private async stageExtensionInput(content: Parameters<AgentSession["sendUserMessage"]>[0], options?: Parameters<AgentSession["sendUserMessage"]>[1]) {
+    this.assertWriter();
+    const scope = this.inputHook.getStore();
+    if (!scope?.open || scope.message || typeof content !== "string" || options?.expandPromptTemplates ||
+        (options?.deliverAs !== "steer" && options?.deliverAs !== "followUp")) {
+      throw unavailable("this extension user message requires a supported bridge");
+    }
+    scope.message = { text: content, kind: options.deliverAs === "steer" ? "steer" : "follow_up" };
+  }
+
+  async submit(kind: ExecutionInput, message: string, options: ExecutionInputOptions, messageId: string | undefined, onLateError: (error: string) => void,
+    source: "rpc" | "extension" = "rpc"): Promise<"handled" | "queued" | "started"> {
+    if (this.settling) await this.settling;
     this.assertWriter();
     assertSupportedSession(this.options.session);
     if (options.expectedRunId !== undefined && !this.matchesRunTarget(options.expectedRunId)) throw new Error("Remote run changed; hosted input skipped");
     const runner = this.options.session.extensionRunner;
-    if (message.startsWith("/")) throw unavailable("slash commands require a supported bridge");
-    if (options.images?.length) throw unavailable("image input requires a supported bridge");
     const behavior = kind === "follow_up" ? "followUp" : kind === "steer" ? "steer" : options.streamingBehavior;
     const active = this.turnActive;
     if (this.cancelling || (active && !behavior)) throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");
     const target = this.target;
     const first = this.active?.first;
-    this.admitting++;
+    if (kind !== "follow_up") this.admitting++;
     this.hooks?.activity();
     const root = this.root!;
     const requestId = messageId ?? randomUUID();
     try {
-      const input = await this.policy(["input", "send_user_message", "send_message"], () =>
-        runner.emitInput(message, undefined, "rpc", active ? behavior : undefined));
+      if (messageId) this.evidence?.record(messageId, "handedToPi", { status: "confirmed", at: new Date().toISOString() });
+      if (message.startsWith("/")) {
+        const command = message.split(/\s+/, 1)[0]!;
+        if (this.isStreaming && runner.getRegisteredCommands().some(item => `/${item.invocationName}` === command)) {
+          throw new Error(`Extension command ${command} cannot be queued`);
+        }
+        throw unavailable("slash commands require a supported bridge");
+      }
+      const extensionInput: InputHookScope = { open: source === "rpc" && this.isStreaming };
+      const input = await this.policy(["input", "send_user_message", "send_message"], () => this.inputHook.run(extensionInput, async () => {
+        try { return await runner.emitInput(message, options.images, source, active ? behavior : undefined); }
+        finally { extensionInput.open = false; }
+      }));
       this.assertWriter();
+      if (extensionInput.message) {
+        if (input.action !== "handled") throw unavailable("extension input requires the intercepted input to be handled");
+        const { text, kind } = extensionInput.message;
+        await this.submit(kind, text, { expectedRunId: target }, undefined,
+          error => this.options.log(`Pi Durable extension input did not run: ${error}`), "extension");
+      }
       if (input.action === "handled") return "handled";
-      if (input.action === "transform" && input.images?.length) throw unavailable("extension image input requires a supported bridge");
       await this.checkProvider();
       const text = input.action === "transform" ? input.text : message;
+      const images = (input.action === "transform" ? input.images : undefined) ?? options.images ?? [];
+      if (images.length && !this.model.input.includes("image")) throw unavailable("the bound model does not support image input");
       let queued = false;
       this.lateErrors.set(requestId, onLateError);
       await root.commit(async tx => {
         const live = await tx.doc(this.liveDoc, root.id);
+        const inbox = await tx.doc(this.inboxDoc, root.id);
         this.assertWriter();
         if (this.cancelling || ((options.expectedRunId !== undefined || (active && behavior === "steer")) &&
           (target !== this.target || live.run?.first !== first))) {
           throw new Error("Remote run changed; hosted input skipped");
         }
-        if (kind === "follow_up" && !live.run) throw unavailable("idle follow-up requires a supported queue bridge");
-        queued = !!live.run;
+        const draft: InputDraft = { type: "input", content: [{ type: "text", text }, ...images], requestId,
+          entry: { kind: inputEntry, data: messageId === undefined ? {} : { messageId } }, whenBusy: behavior ?? "reject",
+          ...(active && behavior === "steer" ? { whenIdle: "reject" } : {}) };
+        queued = !!live.run || kind === "follow_up";
+        if (!live.run && kind === "follow_up") {
+          const submission = await tx.createSubmission({ conversationId: root.id, type: "input", status: "queued", requestId });
+          inbox.items.push({ id: submission.id, mode: "followUp", content: draft.content, entry: draft.entry });
+          this.assertWriter();
+          return;
+        }
+        // Idle follow-ups wait for a real run. The SDK's idle admission would place them before
+        // the new prompt, so stage them back in the inbox after admitting the prompt in this commit.
+        const waiting = live.run ? [] : inbox.items.splice(0);
         // admit() can resume the SDK. Recovery and permission checks have already completed.
         this.armed = true;
-        await root.admit(tx, { type: "input", content: [{ type: "text", text }], requestId,
-          entry: { kind: inputEntry, data: messageId === undefined ? {} : { messageId } }, whenBusy: behavior ?? "reject",
-          ...(active && behavior === "steer" ? { whenIdle: "reject" } : {}) });
+        await root.admit(tx, draft);
+        inbox.items.push(...waiting);
         this.assertWriter();
       }, this.scope);
       this.assertWriter();
@@ -481,8 +561,8 @@ export class DurableHostedExecutor implements HostedExecutor {
       this.lateErrors.delete(requestId);
       throw error;
     } finally {
-      this.admitting--;
-      this.hooks?.activity();
+      if (kind !== "follow_up") this.admitting--;
+      this.activity();
     }
   }
 
@@ -507,7 +587,7 @@ export class DurableHostedExecutor implements HostedExecutor {
       return { status: "accepted", queue };
     } finally {
       this.cancelling = false;
-      this.hooks?.activity();
+      this.activity();
     }
   }
 
@@ -546,6 +626,10 @@ export class DurableHostedExecutor implements HostedExecutor {
   async dispose(): Promise<void> {
     this.armed = false;
     try { await this.harness?.close(this.scope); }
-    finally { this.options.session.dispose(); }
+    finally {
+      for (const resolve of this.idleWaiters) resolve();
+      this.idleWaiters.clear();
+      this.options.session.dispose();
+    }
   }
 }
