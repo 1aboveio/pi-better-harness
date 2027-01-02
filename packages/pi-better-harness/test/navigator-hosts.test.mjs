@@ -69,6 +69,8 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     const { foregroundProfile } = await import("../../pi-better-subagents/shared-runtime-profile.ts");
     const { createGoalSnapshot, goalSetEntry } = await import("../../pi-better-goal/src/goal-state.ts");
     const { GOAL_DISPATCH_ENTRY } = await import("../../pi-better-goal/src/dispatch-receipt.ts");
+    const { replayGoalDecision } = await import("../../pi-better-goal/src/decision.ts");
+    const { GOAL_PANEL_START_EVENT } = await import("../../pi-better-goal/src/task-context.ts");
     const { replacePlan, planSetEntry } = await import("../extensions/task-context/plan-state.ts");
     const { initTheme } = await import("@earendil-works/pi-coding-agent");
     initTheme("dark", false);
@@ -166,10 +168,15 @@ for (const mode of ["embedded", "direct", "managed"]) test(`${mode} updates work
     await commands.get("goal").handler("recheck", ctx);
     assert.equal((await decision()).actionKey, receipt.actionKey);
     assert.equal(messages.length, 0);
-    // The persisted settlement belongs to the same origin. Restore that branch
-    // as Pi would when the user returns to it, then exercise live providers.
+    // Reconcile settlement on the same attached branch through the panel.
     pi.appendEntry(GOAL_DISPATCH_ENTRY, { ...receipt, phase: "settled" });
-    await emit("session_tree");
+    assert.equal(replayGoalDecision(entries).decision.actionKey, undefined);
+    const recheck = { action: "recheck", goalId: saved.goalId, sessionId };
+    events.emit(GOAL_PANEL_START_EVENT, recheck);
+    assert.equal(recheck.handled, true);
+    assert.equal((await decision()).actionKey, undefined);
+    assert.doesNotMatch(render(), /Waiting for the original start receipt/);
+    assert.equal(messages.length, 0);
     const conversation = await connectConversation();
     const initialConversation = await conversation.receive("conversation");
     assert.equal(initialConversation.row.sessionId, sessionId);

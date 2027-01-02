@@ -855,6 +855,70 @@ test("read-only rollback keeps the original action available and spends no send"
   assert.equal(h.userMessages.length, count);
 });
 
+test("a suppressed reservation stays settled across reload and retains its consumed action", async t => {
+  const h = setup(t);
+  await h.startGoal();
+  const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+  const command = (args: string) => h.commands.get("goal")!.handler(args, h.ctx);
+  saveVerifiedPlan(h, [{ id: "1", status: "pending" }, { id: "2", status: "pending" }]);
+  h.scheduler([{ action: "implement", unit: "1", detail: "Original action" }]);
+  await command("resume");
+  const prompt = h.userMessages.at(-1)!;
+  const original = replayGoalDecision(h.entries)!.dispatch!;
+  const sent = h.userMessages.length;
+
+  await command("pause");
+  assert.deepEqual(await h.handlers.get("input")!({ source: "extension", text: prompt }, h.ctx), { action: "handled" });
+  await h.handlers.get("session_start")!({ reason: "reload" }, h.ctx);
+  assert.equal(currentGoalSnapshot(h.ctx)?.status, "paused");
+  assert.equal(replayGoalDecision(h.entries)?.dispatch, undefined);
+  assert.deepEqual(currentContinuationState(h.ctx, goalId)?.wake?.used, [original.actionKey]);
+  await command("resume");
+  assert.match(h.notices.at(-1)!, /already consumed/);
+  assert.equal(h.userMessages.length, sent);
+
+  h.scheduler([{ action: "implement", unit: "2", detail: "New verified action" }]);
+  await command("resume");
+  assert.equal(h.userMessages.length, sent + 1);
+  assert.match(h.userMessages.at(-1)!, /New verified action/);
+  assert.notEqual(replayGoalDecision(h.entries)?.dispatch?.id, original.id);
+});
+
+for (const hold of ["manual pause", "accepted handoff", "retry cap"] as const) {
+  test(`a repeated recheck shows recovery during ${hold} without lifting it`, async t => {
+    const h = setup(t);
+    await h.startGoal();
+    const command = (args: string) => h.commands.get("goal")!.handler(args, h.ctx);
+    const goalId = currentGoalSnapshot(h.ctx)!.goalId;
+    saveVerifiedPlan(h, [HOLD, { id: "9", status: "succeeded" }]);
+    h.scheduler([HANDOFF]);
+    if (hold === "manual pause") await command("pause");
+    if (hold === "accepted handoff") assert.equal(((await h.run("release_workflow")).details as { released: boolean }).released, true);
+    if (hold === "retry cap") {
+      h.entries.push({ type: "custom", customType: "pi-better-goal", data: continuationStateEntry({
+        ...createContinuationState(goalId), blocked: true, noProgressRetries: 10,
+      }) });
+      await h.handlers.get("session_tree")!({}, h.ctx);
+    }
+    const savedGoal = currentGoalSnapshot(h.ctx);
+    const savedContinuation = currentContinuationState(h.ctx, goalId);
+    const sent = h.userMessages.length;
+    const view = async () => (await h.run("get_goal")).details as { decision: GoalDecision };
+    await command("recheck");
+    const prior = (await view()).decision.state;
+    const pending = command("recheck");
+    const checking = (await view()).decision;
+    assert.equal(checking.state, "recovering");
+    assert.match(checking.reason, /Checking the original rush-issues operation \(run-1\)/);
+    assert.deepEqual(currentGoalSnapshot(h.ctx), savedGoal);
+    await pending;
+    assert.equal((await view()).decision.state, prior);
+    assert.deepEqual(currentGoalSnapshot(h.ctx), savedGoal);
+    assert.deepEqual(currentContinuationState(h.ctx, goalId), savedContinuation);
+    assert.equal(h.userMessages.length, sent);
+  });
+}
+
 test("a newer run of the same workflow receives zero stale recovery sends", async t => {
   const h = setup(t);
   await h.startGoal();

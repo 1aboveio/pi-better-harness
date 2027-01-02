@@ -10,7 +10,7 @@ import { createGoalSettingsPage } from "./settings-page.js";
 import { createBranchProjection } from "./display-branch.js";
 import { randomUUID } from "node:crypto";
 import { OPERATION_RESUME_ADMISSION, operationOwnerMatches, type OperationResumeRequest } from "./operation-admission.js";
-import { dispatchDecision, dispatchMarker, dispatchMessageId, GOAL_DISPATCH_ENTRY, restoreDispatch, type DispatchReceipt } from "./dispatch-receipt.js";
+import { dispatchDecision, dispatchMarker, dispatchMessageId, GOAL_DISPATCH_ENTRY, readDispatch, type DispatchReceipt } from "./dispatch-receipt.js";
 
 import {
   collectActivitySnapshot,
@@ -926,7 +926,19 @@ function installGoal(pi: ExtensionAPI): void {
 
   function recordDispatch(receipt: DispatchReceipt): void {
     pi.appendEntry(GOAL_DISPATCH_ENTRY, receipt);
-    dispatch = receipt.phase === "settled" ? undefined : receipt;
+    applyDispatchReceipt(receipt);
+  }
+
+  function applyDispatchReceipt(receipt: DispatchReceipt): void {
+    if (receipt.phase !== "settled") {
+      if (dispatch?.id !== receipt.id) dispatchLive = false;
+      dispatch = receipt;
+      return;
+    }
+    if (dispatch?.id !== receipt.id) return;
+    dispatch = undefined;
+    dispatchLive = false;
+    if (continuationQueuedFor === receipt.goalId) continuationQueuedFor = null;
   }
 
   function observeDispatch(ctx: ExtensionContext, id: string | undefined, phase: "accepted" | "started"): void {
@@ -1645,9 +1657,12 @@ function installGoal(pi: ExtensionAPI): void {
   async function recheckGoal(ctx: ExtensionContext, goal = getGoal(ctx)) {
     if (!goal || goal.status === "complete") return;
     if (dispatch?.goalId === goal.goalId) {
-      dispatch = restoreDispatch(ctx.sessionManager.getBranch(), goal.goalId) ?? dispatch;
+      const receipt = readDispatch(ctx.sessionManager.getBranch(), goal.goalId);
+      if (receipt) applyDispatchReceipt(receipt);
       refreshDecision(ctx);
-      notifyGoal(ctx, dispatchDecision(dispatch, dispatchLive, goal.workflowBinding?.name ?? "Current session").reason);
+      notifyGoal(ctx, dispatch
+        ? dispatchDecision(dispatch, dispatchLive, goal.workflowBinding?.name ?? "Current session").reason
+        : "The original dispatch is no longer pending.");
       return;
     }
     const owner = resolveResumeOwner(goal, ctx);
@@ -1682,7 +1697,8 @@ function installGoal(pi: ExtensionAPI): void {
       }
       if (result.pending) {
         const pending = result.pending.then(outcome => {
-          if (!outcome.ok && currentCtx?.sessionManager === ctx.sessionManager && getGoal(ctx)?.goalId === current.goalId) notifyGoal(ctx, outcome.message, "warning");
+          if (!outcome.ok && currentCtx?.sessionManager === ctx.sessionManager && getGoal(ctx)?.goalId === current.goalId &&
+              !isForegroundBusy(ctx)) ctx.ui.notify(outcome.message, "warning");
           return outcome.ok;
         });
         return fromPanel ? true : pending;
@@ -2363,6 +2379,11 @@ function installGoal(pi: ExtensionAPI): void {
         if (!isPokeable(goal) || goal.goalId !== dispatch.goalId || !owner || !goal.command ||
             !ownsCurrentRun(ctx.sessionManager.getBranch(), owner, goal.goalId) ||
             currentContinuationState(ctx, goal.goalId)?.blocked || !commandAvailable(pi, goal.command)) {
+          // This hook stopped delivery before Pi accepted this reservation.
+          if (dispatch.phase === "reserved") {
+            recordDispatch({ ...dispatch, phase: "settled", outcome: "suppressed" });
+            refreshDecision(ctx);
+          }
           return { action: "handled" as const };
         }
       }

@@ -9,11 +9,12 @@ export interface DispatchReceipt {
   id: string;
   actionKey: string;
   phase: "reserved" | "accepted" | "started" | "settled";
+  outcome?: "suppressed";
 }
 
 interface EntryLike { type: string; customType?: string; data?: unknown; details?: unknown }
 
-export function restoreDispatch(entries: readonly EntryLike[], goalId: string): DispatchReceipt | undefined {
+export function readDispatch(entries: readonly EntryLike[], goalId: string): DispatchReceipt | undefined {
   let delivered: string | undefined;
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
@@ -24,7 +25,7 @@ export function restoreDispatch(entries: readonly EntryLike[], goalId: string): 
     const receipt = entry.data as Partial<DispatchReceipt> | undefined;
     if (receipt?.version !== 1 || receipt.goalId !== goalId || typeof receipt.id !== "string" ||
         typeof receipt.actionKey !== "string") continue;
-    if (receipt.phase === "settled") return;
+    if (receipt.phase === "settled") return receipt as DispatchReceipt;
     if (receipt.phase === "accepted" || receipt.phase === "started" || receipt.phase === "reserved") {
       // Transcript delivery proves acceptance, even if Pi disconnected before
       // our receipt was written. It supplies no evidence of a live run now.

@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { hasUnverifiedActivity } from "./activity.js";
-import { dispatchDecision, restoreDispatch } from "./dispatch-receipt.js";
+import { dispatchDecision, readDispatch } from "./dispatch-receipt.js";
 import { reconstructGoalSnapshot, reconstructContinuationState, type ContinuationState } from "./goal-state.js";
 import { EXTENSION_NAME, type ActivitySnapshot, type GoalSnapshot } from "./types.js";
 import { ordinaryCause, wakeState } from "./wake.js";
@@ -84,6 +84,12 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
   let result: DecisionView;
   if (goal.status === "complete") {
     result = view("complete", evidence.completionSource === "command" ? "Completed by the user." : "Goal completion accepted.", "Review the delivered results.");
+  } else if (evidence.check) {
+    const next = goal.status === "budgetLimited" ? "The token budget hold remains in effect during the check."
+      : goal.status === "paused" ? "The Goal remains paused during the check."
+      : continuation?.blocked ? "Automatic continuation remains on hold during the check."
+      : "Wait for the check result. Inspect the original binding if it fails.";
+    result = view("recovering", evidence.check, next);
   } else if (goal.status === "budgetLimited") {
     result = view("paused", "Token budget exhausted.", goal.command ? "Use the original command to review budget options." : "Set a higher token budget before resuming.", "You");
   } else if (goal.status === "paused" && goal.pauseReason !== "handback") {
@@ -92,8 +98,6 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
     result = handback;
   } else if (continuation?.blocked) {
     result = view("paused", reason || "Automatic continuation limit reached.", "Review outstanding work, then use /goal resume.", "You");
-  } else if (evidence.check) {
-    result = view("recovering", evidence.check, "Wait for the check result. Inspect the original binding if it fails.");
   } else if (goal.status === "paused") {
     result = (observation?.handoffRefused ? undefined : observation) ?? (reason
       ? view("needs-input", reason, reason, "You")
@@ -191,10 +195,12 @@ export function replayGoalDecision(entries: readonly EntryLike[], autoContinue =
     if (data?.kind === "set") { completionSource = data.source; break; }
   }
   const handback = acceptedHandback(goal, continuation);
-  const dispatch = restoreDispatch(entries, goal.goalId);
+  const receipt = readDispatch(entries, goal.goalId);
+  const dispatch = receipt?.phase === "settled" ? undefined : receipt;
+  const staleDispatchDecision = receipt?.phase === "settled" && recorded?.actionKey === receipt.actionKey;
   const projected = projectGoalDecision(goal, { continuation, autoContinue, completionSource,
     ...(dispatch && { dispatch: dispatchDecision(dispatch, false, goal.workflowBinding?.name ?? "Current session") }) });
-  const decision = handback || (dispatch && goal.status === "active")
+  const decision = handback || staleDispatchDecision || (dispatch && goal.status === "active")
     ? { ...projected, actions: recorded?.actions ?? projected.actions, revision: recorded?.revision ?? 0 }
     : recorded ?? { ...projected, revision: 0 };
   return { goal, continuation, completionSource, recorded, dispatch, decision,
