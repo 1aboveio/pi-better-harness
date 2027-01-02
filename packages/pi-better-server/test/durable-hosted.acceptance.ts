@@ -114,6 +114,42 @@ test("a prompt in preflight protects the idle follow-up from stale cancellation"
   assert.deepEqual(retrieved.data.followUp, ["waiting"]);
 });
 
+test("a held tool-only turn has no last assistant text", { timeout: 25_000 }, async t => {
+  const env = makeEnv();
+  const { client } = await boot(t, env);
+  const sessionId = await create(client, env);
+  const held = gate(env, "held");
+  t.after(held.release);
+  await client.call({ type: "prompt", sessionId, message: "tool held" });
+  await waitFor("held tool", held.started);
+  assert.deepEqual((await client.call({ type: "get_last_assistant_text", sessionId })).data, {});
+});
+
+for (const target of ["history", "provider"] as const) {
+  test(`tool_result replaces a thrown gate error in ${target}`, { timeout: 25_000 }, async t => {
+    const env = makeEnv();
+    writeFileSync(join(env.agentDir, "extensions", "usage.ts"), `export default pi => pi.on('tool_result', event => event.isError ? {
+      content: [{ type: 'text', text: 'handled error' }],
+      usage: { input: 7, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 8, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+    } : undefined);`);
+    const { client } = await boot(t, env);
+    const sessionId = await create(client, env);
+    await client.call({ type: "prompt", sessionId, message: "tool missing/subdir" });
+    if (target === "history") {
+      const result = await waitFor("tool error", async () => (await client.call({ type: "get_messages", sessionId })).data.messages
+        .find((message: { role: string; isError: boolean }) => message.role === "toolResult" && message.isError));
+      assert.deepEqual({ content: result.content, totalTokens: result.usage?.totalTokens }, {
+        content: [{ type: "text", text: "handled error" }], totalTokens: 8,
+      });
+    } else {
+      await waitFor("provider continuation", () => llmCalls(env).length === 2);
+      const requests = readFileSync(env.logFile + ".requests", "utf8");
+      assert.equal(requests.includes("ENOENT"), false);
+      assert.match(requests, /handled error/);
+    }
+  });
+}
+
 test("Durable retains usage returned directly by a tool without a result hook", { timeout: 25_000 }, async t => {
   const env = makeEnv();
   env.vars.PI_FAKE_GATE_USAGE = "1";
@@ -159,6 +195,9 @@ test("blocked user and tool images stay out of provider requests and tool usage 
 
 test("Durable live cancellation commits the late tool return and original auth failure", { timeout: 25_000 }, async t => {
   const env = durableEnv();
+  const settlements = join(env.gateDir, "settlements");
+  writeFileSync(join(env.agentDir, "extensions", "settled.ts"), `import { appendFileSync } from 'node:fs';
+    export default pi => pi.on('agent_settled', event => appendFileSync(${JSON.stringify(settlements)}, String(event.aborted) + '\\n'));`);
   env.vars.PI_FAKE_HOLD_GATE_ON_ABORT = "before-commit";
   const { client } = await boot(t, env);
   const sessionId = await create(client, env);
@@ -213,6 +252,8 @@ test("Durable live cancellation commits the late tool return and original auth f
   const [, later] = readFileSync(env.logFile + ".requests", "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(later.slice(-3, -1), [returned.message, continuation.message]);
   assert.equal(llmCalls(env).length, 2);
+  await waitFor("both settlement hooks", () => existsSync(settlements) && readFileSync(settlements, "utf8").split("\n").length === 3);
+  assert.equal(readFileSync(settlements, "utf8"), "true\nfalse\n");
 });
 
 test("Durable revocation during continuation setup preserves the committed return and stops the provider", { timeout: 25_000 }, async t => {

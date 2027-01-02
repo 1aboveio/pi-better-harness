@@ -736,7 +736,7 @@ export class HostedSession {
           for (let index = transcript.messages.length - 1; index >= 0; index--) {
             const message = transcript.messages[index];
             if (message?.role === "assistant") return ok(id, "get_last_assistant_text", {
-              text: message.content.flatMap(part => part.type === "text" ? [part.text] : []).join(""),
+              text: message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("").trim() || undefined,
             });
           }
           return ok(id, "get_last_assistant_text", { text: undefined });

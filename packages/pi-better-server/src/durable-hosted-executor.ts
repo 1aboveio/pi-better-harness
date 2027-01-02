@@ -459,8 +459,8 @@ export class DurableHostedExecutor implements HostedExecutor {
         this.hooks?.publish({ type: "tool_execution_update", toolCallId: callId, toolName: tool.name, args, partialResult });
       });
     } catch (error) {
-      if (!run?.effects.signal.aborted || sdkSignal?.aborted) throw error;
-      // Pi's tool loop retains a thrown execution error as the actual result.
+      if (sdkSignal?.aborted || (!run?.effects.signal.aborted && !session.extensionRunner.hasHandlers("tool_result"))) throw error;
+      // Pi's tool loop presents execution errors to tool_result as error results.
       result = { content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }], details: {}, isError: true };
     }
     this.assertEffect(run, sdkSignal);
@@ -605,10 +605,11 @@ export class DurableHostedExecutor implements HostedExecutor {
         this.activity();
       };
       if (runner.hasHandlers("agent_settled")) {
-        this.settling = Promise.resolve().then(() => {
+        this.settling = Promise.resolve().then(async () => {
           if (this.hooks?.isClosed()) return;
           this.assertWriter();
-          return runner.emit({ type: "agent_settled" });
+          const event = { type: "agent_settled" as const, aborted: cancelled };
+          await runner.emit(event);
         }).catch(() => this.options.log("Pi Durable agent_settled notification failed")).finally(() => {
           this.settling = undefined;
           if (!this.hooks?.isClosed()) publish();
