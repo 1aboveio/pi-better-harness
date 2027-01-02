@@ -152,14 +152,26 @@ require review and fresh data before any candidate comparison.
 
 ## Linux source rehearsal for PR #1467
 
-After the workflow is present on the PR head, apply the `native-linux-proof`
-label to PR #1467 to request one run. The workflow measures that event's head
-commit on one Ubuntu 24.04 x64 runner. It uses Node 24.14.1, the pinned Linux
-engine and tiny model from `scripts/performance/kv-engine.mjs`, and the original
-A workload and policy. All 40 fresh A/A pairs must calibrate before B is
-installed or measured. A startup failure, missing sample, crossing interval,
-or exceeded ceiling leaves the corresponding proof incomplete or failed. The
-rehearsal is separate from required checks and installed qualification.
+A push that synchronizes PR #1467 against `main` triggers the rehearsal when
+the PR diff includes its workflow or script. The job checks out the exact
+same-repository PR head on one Ubuntu 24.04 x64 runner. It uses Node 24.14.1,
+the pinned Linux engine and tiny model from `scripts/performance/kv-engine.mjs`,
+and the original A workload and policy. The Harness version changes from
+0.87.2 in A's lockfile to 0.87.3 in B's. Each lock has its own fixed digest.
+B must match the previous PR's package tree except for the Harness version
+field in its package manifest. The runner checks both CLI files against their
+A source blobs before clearing the executable bits added by npm in the
+workload checkout.
+
+All 40 fresh A/A pairs must calibrate before B is installed or measured. A
+startup failure, missing sample, crossing interval, or exceeded ceiling leaves
+the proof incomplete or failed. Linux procps `time=` reports cumulative CPU
+time in whole seconds, so subtracting two samples can miss subsecond work or
+turn it into a 1,000 ms jump at the second boundary. `cpu-clock.txt` records the
+runner's procps version, kernel tick rate and sample format. The kernel tick
+rate does not change the precision of `time=`. The frozen measurement and limits
+still apply. The rehearsal is separate from required checks and installed
+qualification.
 
 Retain the artifact for the exact head, including any failed or partial run.
 Its `source.bundle` carries the measured head and A in its ancestry. Before
@@ -179,4 +191,16 @@ git rev-parse 584980c564078cf83e740c0b43396e86cf5156e2^{tree}
 ```
 
 Compare those identities with `inputs.json` before using the recovered source.
-Fetch into a fresh local branch name for another run artifact.
+Fetch into a fresh local branch name for another run artifact. The PR trigger
+is temporary. Remove its workflow after retaining the proof and before
+squashing the PR. Use the retained exact revision for later local replay. On a
+quiet Ubuntu 24.04 x64 machine with Node 24.14.1 and `origin/main` containing
+the recorded ancestor, check out the restored head and use a fresh short
+private directory.
+
+```sh
+git switch --detach local-native-proof-1467
+run=$(mktemp -d /tmp/n1439.XXXXXX)
+mkdir "$run/evidence"
+bash scripts/performance/rehearse-native-hosted.sh "$(git rev-parse HEAD)" "$run" "$run/evidence"
+```

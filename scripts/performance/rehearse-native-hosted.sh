@@ -5,7 +5,9 @@ umask 077
 baseline=584980c564078cf83e740c0b43396e86cf5156e2
 anchor=6ef0782ebb755135b0955956c2cfdcb2ea842c73
 baseline_tree=74e0db999efdce82c86ad6b49c973accbaba9726
-lock_sha=69240865cb2087dddac9544ea1d3f1cdf6bf2b9ab0f15f492140015e435a7610
+prior_candidate=0bc1caf5a0eb92a98f4cfb5e694fcc5a6a7b849d
+baseline_lock_sha=69240865cb2087dddac9544ea1d3f1cdf6bf2b9ab0f15f492140015e435a7610
+candidate_lock_sha=3382d83f7fbec77418eb3797bce8eaaa90b3fccff584d03451906d33cd0fd517
 sdk=1.0.0
 policy_sha=5d6da867b730acdf53900f56ed9ae47c1bb35d37c8761e0913b16cf7db106003
 support=packages/pi-better-server/test/support
@@ -29,11 +31,37 @@ check_sha() {
 
 install_locked() (
   cd "$1" || exit
-  check_sha package-lock.json "$lock_sha" || exit
+  check_sha package-lock.json "$2" || exit
   npm ci --allow-remote=all --no-audit --no-fund || exit
-  check_sha package-lock.json "$lock_sha" || exit
+  check_sha package-lock.json "$2" || exit
   jq -e --arg sdk "$sdk" '.version == $sdk' node_modules/@earendil-works/pi-coding-agent/package.json
 )
+
+verify_candidate_metadata() {
+  local manifest=packages/pi-better-harness/package.json
+  git merge-base --is-ancestor "$prior_candidate" "$candidate" || return
+  git diff --exit-code "$prior_candidate" "$candidate" -- packages package.json ":(exclude)$manifest" || return
+  check_sha "$repo/package-lock.json" "$candidate_lock_sha" || return
+  jq -es 'length == 2 and .[0].packages["packages/pi-better-harness"].version == "0.87.2" and
+    (.[0] | .packages["packages/pi-better-harness"].version = "0.87.3") == .[1]' \
+    <(git show "$baseline:package-lock.json") "$repo/package-lock.json" || return
+  jq -es 'length == 2 and .[0].version == "0.87.2" and (.[0] | .version = "0.87.3") == .[1]' \
+    <(git show "$prior_candidate:$manifest") <(git show "$candidate:$manifest")
+}
+
+restore_workload_modes() {
+  local path
+  local -a cli_paths=(packages/pi-better-server/src/cli.ts packages/pi-better-harness/bin/pi-better-doctor.mjs)
+  for path in "${cli_paths[@]}"; do
+    if [[ ! -f $path || -L $path || $(git ls-tree "$baseline" -- "$path") != "100644 blob "* ||
+      $(git hash-object --no-filters -- "$path") != "$(git rev-parse "$baseline:$path")" ]]; then
+      printf 'Unexpected tracked mode or content for %s\n' "$path" >&2
+      return 1
+    fi
+  done
+  chmod a-x "${cli_paths[@]}" || return
+  printf 'Verified A blob and cleared executable bits for %s\n' "${cli_paths[@]}"
+}
 
 campaign() {
   local mode=$1 right_path=$2 right_sha=$3 out="$evidence/$1"
@@ -86,7 +114,7 @@ compare() {
   git -C "$repo" archive --format=tar --output="$scratch/b.tar" "$candidate" || return "$?"
   sha256sum "$scratch/b.tar" >"$evidence/candidate-archive.sha256" || return "$?"
   tar -xf "$scratch/b.tar" -C "$scratch/b" || return "$?"
-  logged "$evidence/install-b.log" install_locked "$scratch/b" || return "$?"
+  logged "$evidence/install-b.log" install_locked "$scratch/b" "$candidate_lock_sha" || return "$?"
 
   stage=compare-ab
   campaign ab "$scratch/b" "$candidate"
@@ -113,6 +141,7 @@ main() {
   [[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 && $(node --version) == v24.14.1 ]] || {
     printf 'Expected Ubuntu 24.04 x64 with Node 24.14.1.\n' >&2; return 1;
   }
+  logged "$evidence/candidate-metadata.log" verify_candidate_metadata
 
   scratch=$(mktemp -d "$2/n1439.XXXXXX")
   mkdir "$scratch/t" "$scratch/npm" "$scratch/state" "$scratch/assets" "$scratch/engine"
@@ -125,8 +154,10 @@ main() {
     console.log(socket);' "$PI_SERVER_TEST_BASE/pbs-hosted-v1/srv/pi-server.sock" >"$evidence/socket-path.txt"
   jq -n --arg candidate "$candidate" --arg candidateTree "$(git rev-parse 'HEAD^{tree}')" \
     --arg baseline "$baseline" --arg baselineTree "$baseline_tree" --arg anchor "$anchor" --arg sdk "$sdk" \
-    --arg node "$(node --version)" --arg npm "$(npm --version)" --arg lockSha256 "$lock_sha" --arg policySha256 "$policy_sha" \
+    --arg node "$(node --version)" --arg npm "$(npm --version)" --arg baselineLockSha256 "$baseline_lock_sha" \
+    --arg candidateLockSha256 "$candidate_lock_sha" --arg policySha256 "$policy_sha" \
     '$ARGS.named + {host:"ubuntu-24.04/x64", pairsPerCampaign:40, order:"alternating AB/BA", unrelatedSessions:1}' >"$evidence/inputs.json"
+  { ps --version; getconf CLK_TCK; ps -p "$$" -o time=,rss=; } >"$evidence/cpu-clock.txt"
 
   stage=preserve-source
   # Main supplies the bundle prerequisites after a squash removes the PR branch.
@@ -159,13 +190,19 @@ main() {
   mkdir "$scratch/a" "$scratch/a-repeat"
   tar -xf "$scratch/a.tar" -C "$scratch/a"
   tar -xf "$scratch/a.tar" -C "$scratch/a-repeat"
-  logged "$evidence/install-workload.log" install_locked "$scratch/workload"
-  logged "$evidence/install-a.log" install_locked "$scratch/a"
-  logged "$evidence/install-a-repeat.log" install_locked "$scratch/a-repeat"
+  logged "$evidence/install-workload.log" install_locked "$scratch/workload" "$baseline_lock_sha"
+  logged "$evidence/install-a.log" install_locked "$scratch/a" "$baseline_lock_sha"
+  logged "$evidence/install-a-repeat.log" install_locked "$scratch/a-repeat" "$baseline_lock_sha"
 
   stage=verify-workload
   cd "$scratch/workload"
-  [[ $(git rev-parse HEAD) == "$baseline" && -z $(git status --porcelain) ]]
+  [[ $(git rev-parse HEAD) == "$baseline" ]]
+  logged "$evidence/workload-modes.log" restore_workload_modes
+  git status --porcelain >"$evidence/workload-status.txt"
+  [[ ! -s $evidence/workload-status.txt ]] || {
+    printf 'Pinned workload has unexpected changes. Evidence %s/workload-status.txt\n' "$evidence" >&2
+    return 1
+  }
   check_sha "$driver" 5dddf33fa10f0e16e32a2e925e50a8a13071fce39ea68290cd30e0f7c73b3162
   check_sha "$summarizer" 9a3c931e0f77840107c717f6edb480e0f46de6ae8cc6c79ec02c74b7cacf2ae4
   check_sha docs/evidence/1439/native-pair-draft.json "$policy_sha"
