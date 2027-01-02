@@ -17,6 +17,7 @@ const outsideCheckout = path => path === ".." || path.startsWith(`..${sep}`) || 
 const shellShebang = /^#![ \t]*(?:(?:\/[^/\s]+)*\/env[ \t]+(?:-S[ \t]+)?|(?:\/[^/\s]+)*\/)(?:sh|bash|dash|zsh|ksh|fish|csh|tcsh|pwsh)(?=[ \t\r\n]|$)/;
 // Model Router stages this bundled dependency in its package during prepack.
 const bundledOllama = "packages/pi-better-model-router/node_modules/pi-ollama-cloud/index.ts";
+const generatedRuntimeClient = /^packages\/pi-better-(?:subagents|background-tasks)\/runtime-client\//;
 
 function declaredPathError(path) {
   return new Error(`Declared runtime entry is missing or not a file inside the checkout: ${path}`);
@@ -295,32 +296,86 @@ function constInitializer(checker, node) {
       declaration.getStart() < node.getStart()) return declaration.initializer;
 }
 
-function launcherName(checker, node) {
-  if (ts.isPropertyAccessExpression(node)) return node.name.text;
-  if (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression)) return node.argumentExpression.text;
-  if (!ts.isIdentifier(node)) return;
-  const declaration = checker.getSymbolAtLocation(node)?.declarations?.[0];
-  if (declaration && ts.isImportSpecifier(declaration)) return (declaration.propertyName ?? declaration.name).text;
-  if (declaration && ts.isBindingElement(declaration) && ts.isIdentifier(declaration.propertyName ?? declaration.name)) {
-    return (declaration.propertyName ?? declaration.name).text;
+const launcherModules = new Map([["worker_threads", "Worker"], ["child_process", "fork"], ["url", "fileURLToPath"]]);
+const memberName = node => ts.isPropertyAccessExpression(node) ? node.name.text :
+  ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
+
+function makeLauncherResolver(checker, builtins) {
+  function fromSymbol(symbol, seen) {
+    if (!symbol || seen.has(symbol)) return;
+    seen.add(symbol);
+    if (symbol.flags & ts.SymbolFlags.Alias) return fromSymbol(checker.getAliasedSymbol(symbol), seen);
+    const declaration = symbol.valueDeclaration ?? symbol.declarations?.[0];
+    if (!declaration) return;
+    const builtin = builtins.get(declaration.getSourceFile().fileName);
+    if (builtin && symbol.name === builtin) return builtin;
+    if (ts.isExportAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)) {
+      return ts.isExportAssignment(declaration) ? fromNode(declaration.expression, seen) :
+        fromSymbol(checker.getShorthandAssignmentValueSymbol(declaration), seen);
+    }
+    if (ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer) {
+      return fromNode(declaration.initializer, seen);
+    }
+    if (ts.isBindingElement(declaration) && ts.isObjectBindingPattern(declaration.parent) &&
+        ts.isVariableDeclaration(declaration.parent.parent) && declaration.parent.parent.parent.flags & ts.NodeFlags.Const) {
+      const key = declaration.propertyName ?? declaration.name;
+      const source = declaration.parent.parent.initializer;
+      if (source && (ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return fromMember(source, key.text, seen);
+    }
   }
-  const initializer = constInitializer(checker, node);
-  return initializer ? launcherName(checker, ts.skipOuterExpressions(initializer)) : node.text;
+  function namespaceMember(receiver, name, seen) {
+    receiver = ts.skipOuterExpressions(receiver);
+    const member = memberName(receiver);
+    if (member) return symbolMember(namespaceMember(receiver.expression, member, seen), name, seen);
+    if (ts.isIdentifier(receiver)) return symbolMember(checker.getSymbolAtLocation(receiver), name, seen);
+  }
+  function symbolMember(symbol, name, seen) {
+    if (!symbol || seen.has(symbol)) return;
+    seen.add(symbol);
+    if (symbol.flags & ts.SymbolFlags.Alias) return symbolMember(checker.getAliasedSymbol(symbol), name, seen);
+    const declaration = symbol.valueDeclaration ?? symbol.declarations?.[0];
+    if (!declaration) return;
+    if (ts.isSourceFile(declaration) || builtins.has(declaration.getSourceFile().fileName)) {
+      const module = checker.getSymbolAtLocation(declaration.getSourceFile());
+      return module && checker.getExportsOfModule(module).find(entry => entry.name === name);
+    }
+    if (ts.isExportAssignment(declaration) ||
+        ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer) {
+      return namespaceMember(ts.isExportAssignment(declaration) ? declaration.expression : declaration.initializer, name, seen);
+    }
+  }
+  function fromMember(receiver, name, seen) {
+    receiver = ts.skipOuterExpressions(receiver);
+    if (ts.isCallExpression(receiver) && ts.isIdentifier(receiver.expression) && receiver.expression.text === "require" &&
+        !checker.getSymbolAtLocation(receiver.expression) && ts.isStringLiteralLike(receiver.arguments[0] ?? receiver)) {
+      return launcherModules.get(receiver.arguments[0].text.replace(/^node:/, "")) === name ? name : undefined;
+    }
+    return fromSymbol(namespaceMember(receiver, name, seen), seen);
+  }
+  function fromNode(node, seen) {
+    node = ts.skipOuterExpressions(node);
+    const member = memberName(node);
+    if (member) return fromMember(node.expression, member, seen);
+    if (!ts.isIdentifier(node)) return;
+    const symbol = checker.getSymbolAtLocation(node);
+    return symbol ? fromSymbol(symbol, seen) : node.text;
+  }
+  return node => fromNode(node, new Set());
 }
 
-function workerTarget(checker, node, path) {
+function workerTarget(checker, launcherName, node, path) {
   if (!node) return;
   node = ts.skipOuterExpressions(node);
   const initializer = ts.isIdentifier(node) ? constInitializer(checker, node) : undefined;
-  if (initializer) return workerTarget(checker, initializer, path);
+  if (initializer) return workerTarget(checker, launcherName, initializer, path);
   let args;
-  if (ts.isCallExpression(node) && launcherName(checker, node.expression) === "fileURLToPath" && node.arguments.length === 1) {
-    return workerTarget(checker, node.arguments[0], path);
+  if (ts.isCallExpression(node) && launcherName(node.expression) === "fileURLToPath" && node.arguments.length === 1) {
+    return workerTarget(checker, launcherName, node.arguments[0], path);
   }
   // This existing override is supplied only by Server's test fixtures. Inventory its production default.
   if (path === "packages/pi-better-server/src/runtime/query-executor.ts" && ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && node.left.getText() === "this.options.workerUrl") {
-    return workerTarget(checker, node.right, path);
+    return workerTarget(checker, launcherName, node.right, path);
   }
   if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "URL") args = node.arguments;
   if (args?.length !== 2 || !ts.isStringLiteralLike(args[0])) return;
@@ -329,28 +384,96 @@ function workerTarget(checker, node, path) {
       base.expression.keywordToken === ts.SyntaxKind.ImportKeyword && base.expression.name.text === "meta") return args[0].text;
 }
 
-function discoverLaunchTargets(root, sources, entries, projectSources) {
+function discoverLaunchTargets(root, sources, entries, projectSources, declared) {
   // Declared entry points can be Node scripts with arbitrary filenames.
-  const options = { allowJs: true, allowNonTsExtensions: true, noLib: true, noResolve: true, types: [] };
+  const options = { allowJs: true, allowNonTsExtensions: true, noLib: true, types: [], module: ts.ModuleKind.ESNext };
   const host = ts.createCompilerHost(options);
-  host.readFile = path => sources.get(resolve(path));
-  const program = ts.createProgram([...sources.keys()], options, host);
-  for (const source of sources.keys()) {
+  const builtinSources = new Map([...launcherModules].map(([name, binding]) => [join(root, `.inventory-${name}.d.ts`), binding]));
+  const withinTree = path => !outsideCheckout(relative(root, path));
+  const extensions = new Map([["ts", ts.Extension.Ts], ["mts", ts.Extension.Mts], ["cts", ts.Extension.Cts],
+    ["js", ts.Extension.Js], ["mjs", ts.Extension.Mjs], ["cjs", ts.Extension.Cjs], ["tsx", ts.Extension.Tsx], ["jsx", ts.Extension.Jsx]]);
+  function resolveModule(specifier, from) {
+    const builtin = specifier.replace(/^node:/, "");
+    if (launcherModules.has(builtin)) return { resolvedFileName: join(root, `.inventory-${builtin}.d.ts`), extension: ts.Extension.Dts };
+    if (!/^\.\.?\//.test(specifier)) return undefined;
+    const ownedFile = projectSources.get(from);
+    function fileExists(path) {
+      if (!withinTree(path) || !extensions.has(path.split(".").at(-1)) || /\.d\.[cm]?ts$/.test(path)) return false;
+      const entry = relative(root, path).split(sep).join("/");
+      // Generated copies of the Server runtime keep its canonical inventory.
+      if (generatedRuntimeClient.test(entry) && !declared.has(path)) return false;
+      if (ownedFile) {
+        try { ownedFile(entry); } catch { return false; }
+      }
+      return sources.has(path) || statSync(path, { throwIfNoEntry: false })?.isFile();
+    }
+    const exact = resolve(dirname(from), specifier);
+    const target = fileExists(exact) ? { resolvedFileName: exact, extension: extensions.get(exact.split(".").at(-1)) }
+      : ts.resolveModuleName(specifier, from, options, {
+      fileExists,
+      readFile: () => undefined, // Resolve from source paths only, without package configuration.
+    }).resolvedModule;
+    if (!target) return;
+    const file = target.resolvedFileName;
+    const entry = relative(root, file).split(sep).join("/");
+    const canonical = ownedFile ? ownedFile(entry) : checkedPath(root, file, entry);
+    if (!sources.has(canonical)) sources.set(canonical, readFileSync(canonical, "utf8"));
+    if (ownedFile) projectSources.set(canonical, ownedFile);
+    return { ...target, resolvedFileName: canonical };
+  }
+  // Find callers of launch-relevant modules before creating the full ASTs.
+  // This includes a caller whose only visible identifier is a renamed import.
+  const dependents = new Map();
+  const imports = new Map();
+  const relevant = new Set();
+  for (const [path, source] of sources) {
+    if (/\b(?:Worker|fork)\b/.test(source)) relevant.add(path);
+    const resolvedImports = new Map();
+    for (const { fileName: specifier } of ts.preProcessFile(source, true, true).importedFiles) {
+      if (resolvedImports.has(specifier)) continue;
+      const target = resolveModule(specifier, path);
+      resolvedImports.set(specifier, target);
+      if (!target) continue;
+      if (["Worker", "fork"].includes(builtinSources.get(target.resolvedFileName))) relevant.add(path);
+      const parents = dependents.get(target.resolvedFileName) ?? new Set();
+      parents.add(path);
+      dependents.set(target.resolvedFileName, parents);
+    }
+    imports.set(path, resolvedImports);
+  }
+  for (const path of relevant) {
+    for (const caller of dependents.get(path) ?? []) relevant.add(caller);
+  }
+  for (const path of declared) relevant.add(path);
+  host.resolveModuleNames = (specifiers, from) => specifiers.map(specifier => {
+    const target = imports.get(from)?.get(specifier);
+    return target && (relevant.has(target.resolvedFileName) || builtinSources.has(target.resolvedFileName)) ? target : undefined;
+  });
+  host.readFile = path => {
+    const builtin = builtinSources.get(path);
+    if (builtin) return `export const ${builtin}: unknown; declare const api: { ${builtin}: typeof ${builtin} }; export default api;`;
+    // The generated domain puts its provenance comment before the copied shebang.
+    return sources.get(resolve(path))?.replace(/^(\/\/ Generated fixed launch domain [^\r\n]+\r?\n)#!/, "$1//");
+  };
+  const program = ts.createProgram([...relevant], options, host);
+  for (const source of relevant) {
     if (!program.getSourceFile(source)) throw new Error(`Runtime launch source could not be loaded by the parser: ${source}`);
   }
   const [syntaxError] = program.getSyntacticDiagnostics();
   if (syntaxError) throw new Error(`Could not parse runtime launch source ${syntaxError.file?.fileName}: ${ts.flattenDiagnosticMessageText(syntaxError.messageText, " ")}`);
   const checker = program.getTypeChecker();
+  const launcherName = makeLauncherResolver(checker, builtinSources);
   const rootRealPath = realpathSync(root);
   const inTreeFile = path => statSync(path, { throwIfNoEntry: false })?.isFile() && !outsideCheckout(relative(rootRealPath, realpathSync(path)));
   for (const file of program.getSourceFiles()) {
+    if (file.isDeclarationFile) continue;
     const path = relative(root, file.fileName).split(sep).join("/");
     function visit(node) {
       const kind = ts.isNewExpression(node) ? "Worker" : ts.isCallExpression(node) ? "fork" : undefined;
-      if (kind && launcherName(checker, ts.skipOuterExpressions(node.expression)) === kind) {
+      if (kind && launcherName(node.expression) === kind) {
         const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
         const label = `${path}:${line}: ${kind}`;
-        const value = workerTarget(checker, node.arguments?.[0], path);
+        const value = workerTarget(checker, launcherName, node.arguments?.[0], path);
         if (!value || !/^\.\.?\//.test(value)) throw new Error(`${label} entry must be a static relative URL based on import.meta.url`);
         const url = new URL(value, pathToFileURL(file.fileName));
         const target = fileURLToPath(url);
@@ -416,14 +539,15 @@ export function discoverRuntimeEntries(root) {
     if (kind === "bin" && shellShebang.test(source)) continue;
     sources.set(canonical, source);
   }
+  const declared = new Set(sources.keys());
   for (const path of globSync(sourceGlobs, options)) {
     if (declaredSources.has(path) || /(?:^|\/)(?:scripts|fixtures|generated)\/|\.(?:test|spec)\./.test(path)) continue;
     const canonical = checkedPath(root, join(root, path), path);
     if (sources.has(canonical)) continue;
     const source = readFileSync(canonical, "utf8");
-    if (/\b(?:Worker|fork)\b/.test(source)) sources.set(join(root, path), source);
+    sources.set(canonical, source);
   }
-  if (sources.size) discoverLaunchTargets(root, sources, entries, projectSources);
+  if (sources.size) discoverLaunchTargets(root, sources, entries, projectSources, declared);
   return [...entries].sort();
 }
 

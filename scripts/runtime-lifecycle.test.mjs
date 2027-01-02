@@ -444,8 +444,9 @@ test("PR selection checks both trees for prompt inputs outside conventional prom
   for (const [kind, prompt] of [
     ["explicit", true], ["alias", true], ["package", true], ["package-alias", true], ["deleted", true],
     ["ambiguous", true], ["mixed", true], ["ordinary", false],
+    ...[".pi/SYSTEM.md", ".pi/APPEND_SYSTEM.md", "AGENTS.md", "AGENTS.override.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"].map(path => [path, true]),
   ]) {
-    if (["alias", "package-alias"].includes(kind) && process.platform === "win32") continue;
+    if ((["alias", "package-alias"].includes(kind) || /\.md$/i.test(kind)) && process.platform === "win32") continue;
     const root = fixture(t);
     const git = (...args) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
       "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
@@ -454,6 +455,10 @@ test("PR selection checks both trees for prompt inputs outside conventional prom
       writeFileSync(join(root, path), text);
     };
     put("docs/review.md", "Review $1.\n");
+    if (/\.md$/i.test(kind)) {
+      mkdirSync(join(root, kind, ".."), { recursive: true });
+      symlinkSync(kind.startsWith(".pi/") ? "../docs/review.md" : "docs/review.md", join(root, kind));
+    }
     if (["explicit", "deleted"].includes(kind)) put(".pi/settings.json", '{"prompts":["../docs/review.md","!draft.md"]}');
     if (kind === "alias") {
       mkdirSync(join(root, ".pi", "prompts"), { recursive: true });
@@ -488,6 +493,40 @@ test("PR selection checks both trees for prompt inputs outside conventional prom
     assert.match(output, prompt ? /^runtime_lifecycle=run$/m : /^runtime_lifecycle=docs-only$/m, kind);
     assert.match(output, prompt ? /^workspace=true$/m : /^workspace=false$/m, kind);
   }
+});
+
+test("local launch bindings reach real Worker and fork targets across module relays", t => {
+  const root = realpathSync(fixture(t));
+  const workspace = join(root, "packages", "demo");
+  mkdirSync(join(workspace, "scripts"), { recursive: true });
+  const put = (path, text) => writeFileSync(join(workspace, path), text);
+  writeFileSync(join(root, "package.json"), '{"workspaces":["packages/*"]}');
+  put("package.json", '{"name":"demo","bin":"scripts/main.mjs"}');
+  put("threads.mjs", 'export { Worker as Thread } from "node:worker_threads";');
+  put("star.mjs", 'export * from "./threads.mjs"; export { default as processes } from "node:child_process";');
+  put("relay.mjs", 'import * as lib from "./star.mjs"; const Thread = lib.Thread; export default Thread; export {lib};');
+  put("scripts/main.mjs", `
+    import Thread, {lib} from "../relay.mjs";
+    const { fork: start } = lib.processes;
+    new Thread(new URL("./thread.mjs", import.meta.url));
+    start(new URL("./process.mjs", import.meta.url));
+    function shadow(Thread) { new Thread("irrelevant"); }
+    shadow(class {});
+  `);
+  put("scripts/thread.mjs", 'console.log("thread ran");');
+  put("scripts/process.mjs", 'console.log("process ran");');
+  const output = execFileSync(process.execPath, [join(workspace, "scripts/main.mjs")], { encoding: "utf8" });
+  assert.deepEqual(output.trim().split("\n").sort(), ["process ran", "thread ran"]);
+  const bin = "bin:demo:demo:packages/demo/scripts/main.mjs";
+  const worker = path => `worker:packages/demo/scripts/${path}.mjs`;
+  const manifest = { cases: [{ id: "launch" }], coveredEntries: { launch: [bin] }, exemptions: [] };
+  assert.throws(() => checkRuntimeInventory(root, manifest), {
+    message: [worker("process"), worker("thread")].map(entry => `Uncovered runtime entry: ${entry}`).join("\n"),
+  });
+  manifest.coveredEntries.launch.push(worker("process"), worker("thread"));
+  assert.deepEqual(checkRuntimeInventory(root, manifest), { discovered: 3, covered: 3 });
+  put("scripts/main.mjs", 'import Thread from "../relay.mjs"; new Thread(process.env.WORKER_ENTRY);');
+  assert.throws(() => discoverRuntimeEntries(root), /scripts\/main\.mjs:1: Worker entry must be a static relative URL/);
 });
 
 test("measured results must match the required case IDs exactly once", () => {

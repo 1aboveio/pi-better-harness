@@ -244,6 +244,7 @@ const EXPLICIT_CODE = new Set(
 
 function isPromptInput(file) {
   return /(?:^|\/)(?:prompts|prompt-templates)\//.test(file) ||
+    /(?:^|\/)(?:AGENTS(?:\.override)?|CLAUDE|SYSTEM|APPEND_SYSTEM)\.md$/i.test(file) ||
     file.startsWith("packages/pi-better-harness/extensions/harness-instructions/modules/") ||
     file.startsWith("packages/pi-better-harness/lib/codex-models/");
 }
@@ -336,7 +337,7 @@ function readChanges(env = process.env) {
 
 const prose = /^(?:README\.md|CONTRIBUTING\.md|docs\/(?!tests\/)[\w./-]+\.md)$/;
 
-function mayLoadProseAsPrompt() {
+function mayLoadProseAsPrompt(changed) {
   // CI grants the skip before installing Pi. Prove from Git objects that the
   // repository has no prompt source that can reach a prose path. Settings
   // overrides and package filters can change which paths are enabled. Treat
@@ -353,6 +354,17 @@ function mayLoadProseAsPrompt() {
       });
       const aliases = entries.filter(({ mode }) => mode === "120000" || mode === "160000").map(({ path }) => path);
       if (aliases.some(path => path === ".pi" || isPromptInput(`${path}/`))) return true;
+      // Even an alias outside a conventional location can be reached through
+      // another resource, such as a linked skill directory or package input.
+      for (const { path, mode, blob } of entries) {
+        if (mode !== "120000") continue;
+        const link = execFileSync("git", ["cat-file", "blob", blob], { encoding: "utf8" });
+        if (!link || /[\\:\r\n\0]|^\//.test(link)) return true;
+        const target = posix.join(posix.dirname(path), link);
+        if (target === "." || target === ".." || target.startsWith("../") ||
+            aliases.some(alias => alias === target || alias.startsWith(`${target}/`) || target.startsWith(`${alias}/`)) ||
+            changed.some(file => file === target || file.startsWith(`${target}/`))) return true;
+      }
       for (const { path, mode, blob } of entries) {
         const settings = path === ".pi/settings.json";
         if (!settings && posix.basename(path) !== "package.json") continue;
@@ -398,7 +410,7 @@ function main() {
   const changes = readChanges();
   const changed = changes?.map(change => change.path) ?? null;
   const exactPR = process.env.GITHUB_EVENT_NAME === "pull_request" && process.env.CI_PR_BASE_SHA && process.env.CI_PR_HEAD_SHA;
-  const promptRisk = exactPR && changed?.some(path => prose.test(path) && !isCode(path)) && mayLoadProseAsPrompt();
+  const promptRisk = exactPR && changed?.some(path => prose.test(path) && !isCode(path)) && mayLoadProseAsPrompt(changed);
   const areas = changed === null || promptRisk ? allAreas(true) : selectAreas(changed);
   if (changed === null) {
     console.log("No usable base ref: every area is in scope.");
