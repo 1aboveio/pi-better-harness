@@ -51,7 +51,7 @@ import { boundPlanEntry, WORKFLOW_PLAN_ENTRY, completionGate, ownsCurrentRun, co
 import { creditMilestones, ordinaryCause, wakeState, type Cause } from "./wake.js";
 import { workflowRehydrateMessage, WORKFLOW_REHYDRATE_MESSAGE_TYPE } from "./rehydrate.js";
 import { canStartGoalFromOutcome, DETACHED_STEP_COMPLETED_EVENT, GOAL_PANEL_START_EVENT, type GoalPanelStartRequest, inspectTaskContextDisplay, OUTCOME_ACCEPTED_EVENT, requestTaskContext, SCOPE_CHANGE_EVENT, type ScopeChangeRequest, type OutcomeAcceptedEvent } from "./task-context.js";
-import { checkInitialScope, checkScopeAction, checkTodoScope, createScope, inputLineDigests, isScopedDispatch, launchClaim, launchClaimed, matchingLaunch, readScope, recordAction, recordObservation, recordRequirement, requestDigests, resultEntries, reviseObjective, SCOPE_ENTRY, SCOPE_INPUT_ENTRY, SCOPE_LAUNCH_ENTRY, ScopeAction, ScopeObservation, ScopeSource, type GoalScope } from "./scope.js";
+import { checkInitialScope, checkScopeAction, checkTodoScope, createScope, inputLineDigests, isScopedDispatch, launchClaim, launchClaimed, matchesValidation, matchingLaunch, readScope, recordAction, recordObservation, recordRequirement, requestDigests, resultEntries, reviseObjective, SCOPE_ENTRY, SCOPE_INPUT_ENTRY, SCOPE_LAUNCH_ENTRY, ScopeAction, ScopeObservation, ScopeSource, type GoalScope } from "./scope.js";
 import {
   EVENT_ACTIVITY,
   sessionIdleEvent,
@@ -1751,8 +1751,10 @@ function installGoal(pi: ExtensionAPI): void {
           const scope = readScope(ctx.sessionManager.getBranch(), goal.goalId);
           if (scope) {
             const proposal = input.scopeAction;
+            const criterion = scope.requirements.find(item => item.id === proposal?.criterionId);
             if (!SCOPE_COMPARE && wake.nextAction === action && proposal?.criterionId === wake.nextActionScope?.criterionId &&
-                wake.nextActionScope?.revision === scope.revision && proposal?.gapEvidenceRef === wake.nextActionScope.evidenceRef) {
+                wake.nextActionScope?.revision === scope.revision && proposal?.gapEvidenceRef === wake.nextActionScope.evidenceRef &&
+                proposal && criterion && (proposal.kind !== "validate" || matchesValidation(criterion.text, proposal))) {
               return reply(`Next action already recorded: ${action}`, true);
             }
             const refusal = proposal?.dispatch ? "Use check before launching a worker or background operation."
@@ -2490,8 +2492,11 @@ function installGoal(pi: ExtensionAPI): void {
         const currentScope = readScope(ctx.sessionManager.getBranch(), goal.goalId);
         if (!currentScope) return cause;
         const item = currentScope.requirements.find(item => item.id === binding?.criterionId);
+        const action = currentScope.actions.find(action => action.criterionId === binding?.criterionId &&
+          action.evidenceRef === binding?.evidenceRef && action.smallestAction.trim() === cause.reason);
         if (!SCOPE_COMPARE && binding?.revision === currentScope.revision && item && item.observation?.outcome !== "passed" &&
-            item.observation?.evidenceRef === binding.evidenceRef) return cause;
+            item.observation?.evidenceRef === binding.evidenceRef && action &&
+            (action.kind === "expand" || action.kind === "validate" && matchesValidation(item.text, action))) return cause;
       };
       cause = next();
       valid = () => current() && next()?.key === cause?.key;

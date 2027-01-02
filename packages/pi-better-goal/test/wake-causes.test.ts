@@ -3,9 +3,10 @@ import { EventEmitter } from "node:events";
 import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import extension, { loadGoalExtension, toolContext } from "./extension-fixture.js";
-import { currentContinuationState, currentGoalSnapshot } from "../src/goal-state.js";
+import { continuationStateEntry, createContinuationState, currentContinuationState, currentGoalSnapshot } from "../src/goal-state.js";
 import { TASK_CONTEXT_EVENT } from "../src/task-context.js";
-import { createScope, recordObservation, reviseObjective, SCOPE_ENTRY } from "../src/scope.js";
+import { checkTodoScope, createScope, recordAction, recordObservation, reviseObjective, SCOPE_ENTRY } from "../src/scope.js";
+import { EXTENSION_NAME } from "../src/types.js";
 
 async function session(t: TestContext, name = "owner", factory = extension, saved?: unknown[], allEntries?: unknown[]) {
   const entries: unknown[] = saved?.slice() ?? [];
@@ -36,9 +37,9 @@ async function session(t: TestContext, name = "owner", factory = extension, save
   };
   return { sends, fire, settle, events, entries, state: () => currentContinuationState(ctx, id), goal: () => currentGoalSnapshot(ctx),
     update: (input: unknown) => tools.get("update_goal")!.execute("scope", input, undefined, undefined, toolContext(ctx)),
-    declare: (nextAction: string) => tools.get("update_goal")!.execute("next", { status: "continue", nextAction,
+    declare: (readPath: string) => tools.get("update_goal")!.execute("next", { status: "continue", nextAction: `Read ${readPath}`,
       scopeAction: { kind: "validate", criterionId: "objective", gap: "The failed build has not been inspected.",
-        smallestAction: nextAction, returnCondition: "the failed build output identifies the failing step." },
+        smallestAction: `Read ${readPath}`, verification: { readPath }, returnCondition: "the failed build output identifies the failing step." },
     }, undefined, undefined, toolContext(ctx)) };
 }
 
@@ -46,7 +47,7 @@ test("scope comparison replays the launch decision without dispatch and preserve
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const enforced = await session(t);
   await enforced.fire("agent_start");
-  await enforced.declare("Read the failing build log");
+  await enforced.declare("build.log");
   await enforced.settle("Build failed");
   assert.equal(enforced.state()?.wake?.sends, 1);
   await enforced.fire("goal", "pause");
@@ -66,7 +67,7 @@ test("scope comparison replays the launch decision without dispatch and preserve
   const entries = fresh.entries.length;
   const invalid = await fresh.update({ status: "continue", nextAction: "Migrate test framework" });
   assert.match(JSON.stringify(invalid.content), /legacy would allow.*Candidate:/);
-  const valid = await fresh.declare("Read the failing build log");
+  const valid = await fresh.declare("build.log");
   assert.match(JSON.stringify(valid.content), /legacy would allow.*Candidate: allow/);
   assert.equal(fresh.entries.length, entries, "comparison writes no action or receipt");
   await fresh.settle("Build failed");
@@ -93,8 +94,28 @@ test("a launch admission survives reload, binds its arguments and is consumed on
   const clone = await session(t, "clone", extension, h.entries);
   assert.equal((await clone.fire("tool_call", launch)).block, true);
   const another = await restoredClaim.update({ status: "check", scopeAction: { ...scopeAction, kind: "validate", dispatch: undefined,
-    smallestAction: "Set up a second checks environment" } });
+    smallestAction: "Read check.log", verification: { readPath: "check.log" } } });
   assert.match(JSON.stringify(another.content), /already has an admitted action/);
+});
+
+test("a validation label recorded by an earlier build can neither bind Todo nor wake after reload", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const old = await session(t);
+  const goal = old.goal()!;
+  const migration = "Move the whole suite to a new framework";
+  const prior = recordAction(createScope(goal.goalId, goal.objective), {
+    kind: "validate", criterionId: "objective", gap: "Raise coverage", smallestAction: migration, returnCondition: "the new suite passes",
+  });
+  assert.match(checkTodoScope(prior, [{ text: migration, reopened: false }]) ?? "", /needs an accepted criterion/);
+  old.entries.push({ type: "custom", customType: SCOPE_ENTRY, data: prior }, { type: "custom", customType: EXTENSION_NAME,
+    data: continuationStateEntry({ ...createContinuationState(goal.goalId), wake: {
+      sends: 0, used: [], nextAction: migration, nextActionScope: { revision: 1, criterionId: "objective" },
+    } }) });
+  const restored = await session(t, "owner", extension, old.entries);
+  await restored.settle("No build result yet");
+  assert.deepEqual(restored.sends, []);
+  assert.equal(restored.state()?.wake?.sends, 0);
+  assert.deepEqual((await restored.declare("build.log")).details, { ok: true });
 });
 
 test("an objective edit needs new evidence while keeping the stable criterion ID", () => {
@@ -122,12 +143,12 @@ test("idle alone cannot restart a Goal, manual recovery and a declared action ea
   await h.fire("goal", "resume");
   assert.equal(h.sends.length, 2);
   await h.fire("agent_start");
-  await h.declare("Inspect the failed build");
+  await h.declare("build.log");
   await h.settle("waiting 3.1s");
   assert.equal(h.sends.length, 3);
-  assert.match(h.sends[2]!, /Inspect the failed build/);
+  assert.match(h.sends[2]!, /Read build\.log/);
   await h.fire("agent_start");
-  await h.declare("Check that same build again");
+  await h.declare("retry.log");
   await h.settle("waiting 0.5s");
   assert.equal(h.sends.length, 3);
 });

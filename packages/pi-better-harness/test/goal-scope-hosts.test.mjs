@@ -47,6 +47,14 @@ for (const backend of ["embedded", "direct", "managed"]) {
     };
     const observe = (criterionId, evidenceRef, excerpt) => update({ status: "observe", observation: { criterionId, evidenceRef, excerpt, outcome: "passed" } });
 
+    await t.test("a reworded draft can be saved without starting execution", async () => {
+      await capture("request a nickname refresh", () => session.prompt(`Please ${objective[0].toLowerCase()}${objective.slice(1)}.`));
+      const saved = await call("update_todo", { goal: { objective } });
+      assert.equal(saved.details.goal.objective, objective);
+      assert.equal(saved.details.goal.goalId, undefined);
+      assert.equal((await inspect()).executionStatus, "saved");
+    });
+
     await capture("start an ordinary Goal", () => session.prompt(`/goal ${objective}`));
     const { scope: startup } = await inspect();
     assert.deepEqual(startup.requirements.map(item => item.text), [objective]);
@@ -57,9 +65,28 @@ for (const backend of ["embedded", "direct", "managed"]) {
     await assert.rejects(call("update_todo", { todo: [{ step: drift, status: "pending" }] }), /needs an accepted criterion/);
     await call("update_todo", { todo: [{ id: "historical", step: drift, status: "completed" }] });
     await assert.rejects(call("update_todo", { todo: [{ id: "historical", step: drift, status: "pending" }] }), /needs an accepted criterion/);
+    await call("update_todo", { todo: [] });
+    const proposal = { kind: "validate", criterionId: "objective", gap: "Raise coverage", smallestAction: drift, returnCondition: "the migration passes" };
+    const check = await update({ status: "check", scopeAction: proposal });
+    await t.test("an ungrounded validation is refused", () => {
+      assert.equal(check.details.ok, false, JSON.stringify(check));
+    });
+    await t.test("a validation declaration cannot make the migration mandatory", async () => {
+      await assert.rejects(call("update_todo", { todo: [{ step: drift, status: "pending" }] }), /needs an accepted criterion/);
+    });
+    const verification = { readPath: "refresh.txt" };
+    assert.equal((await update({ status: "check", scopeAction: { ...proposal, verification } })).details.ok, false);
+    assert.equal((await update({ status: "continue", nextAction: drift, scopeAction: proposal })).details.ok, false);
+    const step = "Read refresh.txt";
+    assert.equal((await update({ status: "check", scopeAction: {
+      kind: "validate", criterionId: "objective", gap: "No observation at the refresh entry point yet.",
+      smallestAction: step, returnCondition: "the fixture reports the nickname after refresh", verification,
+    } })).details.ok, true);
+    await call("update_todo", { todo: [{ step, status: "pending" }] });
+    assert.deepEqual((await update({ status: "complete" })).details.openSteps, [step]);
     const refreshRef = await read("refresh.txt", "Check the refreshed nickname.");
     assert.equal((await observe("objective", refreshRef, "Owner refresh: Nikki")).details.ok, true);
-    const proposal = { kind: "validate", criterionId: "objective", gap: "Raise coverage", smallestAction: drift, returnCondition: "the migration passes" };
+    await call("update_todo", { todo: [{ step, status: "completed" }] });
     assert.match((await update({ status: "continue", nextAction: drift, scopeAction: proposal })).content[0].text, /passing observation/);
     await assert.rejects(call("update_todo", { todo: [{ step: drift, status: "pending" }] }), /passing observations/);
 
@@ -95,6 +122,8 @@ for (const backend of ["embedded", "direct", "managed"]) {
       const migration = "Migrate checkout tests to the new framework";
       await capture("start explicitly requested migration", () => session.prompt(`/goal ${migration}`));
       assert.deepEqual((await inspect()).scope.requirements.map(item => item.text), [migration]);
+      await call("update_todo", { todo: [{ step: migration, status: "pending" }] });
+      assert.deepEqual((await update({ status: "complete" })).details.openSteps, [migration]);
       assert.deepEqual((await update({ status: "complete" })).details.missing, [migration]);
       const correction = "Also verify that receipt tests still pass after the migration.";
       await capture("user authorizes another criterion", () => session.prompt(correction));
@@ -111,6 +140,7 @@ for (const backend of ["embedded", "direct", "managed"]) {
       const receiptId = (await inspect()).scope.requirements.find(item => item.text === correction).id;
       assert.deepEqual((await update({ status: "complete" })).details.missing, [correction]);
       assert.equal((await observe(receiptId, migrationRef, "Receipt tests pass")).details.ok, true);
+      await call("update_todo", { todo: [{ step: migration, status: "completed" }] });
       assert.equal((await update({ status: "complete" })).details.ok, true);
     }
   });

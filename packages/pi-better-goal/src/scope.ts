@@ -14,6 +14,10 @@ export const ScopeAction = Type.Object({
   smallestAction: text,
   returnCondition: text,
   gapEvidenceRef: Type.Optional(text),
+  verification: Type.Optional(Type.Object({ readPath: text }, {
+    additionalProperties: false,
+    description: "One existing artifact to inspect. Use 'Read <path>' as the action. Use dispatch to run a background check.",
+  })),
   dispatch: Type.Optional(Type.Object({ tool: text, arguments: Type.Record(Type.String(), Type.Unknown()) })),
 });
 export type ScopeAction = Static<typeof ScopeAction>;
@@ -45,6 +49,7 @@ interface Requirement {
 
 type AdmittedAction = Pick<ScopeAction, "criterionId" | "gap" | "kind" | "smallestAction" | "returnCondition"> & {
   evidenceRef?: string | undefined;
+  verification?: NonNullable<ScopeAction["verification"]>;
   launch?: { key: string; sessionId: string; revision: number };
 };
 
@@ -77,11 +82,11 @@ export function checkInitialScope(entries: readonly SessionEntry[], objective: s
     if (entry?.type !== "custom" || entry.customType !== SCOPE_INPUT_ENTRY) continue;
     const data = entry.data as { lineDigests?: string[]; initial?: boolean } | undefined;
     if (!data?.initial || !data.lineDigests) break;
-    if (!data.lineDigests.includes(digest(objective.trim()))) {
-      return { refused: "Use the exact requested objective from the user's message." };
-    }
-    const unsupported = terms.find(term => !data.lineDigests!.includes(digest(term.trim())));
-    return unsupported ? { refused: `No original instruction authorizes required work: ${unsupported}` } : { sourceRef: entry.id };
+    const { lineDigests } = data;
+    const unsupported = terms.find(term => !lineDigests.includes(digest(term.trim())));
+    if (unsupported) return { refused: `No original instruction authorizes required work: ${unsupported}` };
+    // Rewording a draft doesn't bind it to a user source for automatic execution.
+    return lineDigests.includes(digest(objective.trim())) ? { sourceRef: entry.id } : {};
   }
   return {};
 }
@@ -200,6 +205,16 @@ export function isScopedDispatch(tool: string, input: Record<string, unknown>): 
   return scopedDispatchTools.has(tool) || (tool === "bg_task" && (input.action === "spawn" || input.action === "watch"));
 }
 
+function verificationAction(verification?: ScopeAction["verification"]): string | undefined {
+  const path = verification?.readPath.trim();
+  return path && !/[\r\n]/.test(path) ? `Read ${path}` : undefined;
+}
+
+export function matchesValidation(criterion: string, action: Pick<ScopeAction, "smallestAction" | "verification">): boolean {
+  const expected = action.verification ? verificationAction(action.verification) : criterion;
+  return action.smallestAction.trim() === expected;
+}
+
 export function checkScopeAction(scope: GoalScope, action?: ScopeAction): string | undefined {
   const item = scope.requirements.find(item => item.id === action?.criterionId);
   if (!action || !item || ![action.gap, action.smallestAction, action.returnCondition].every(value => value.trim())) {
@@ -208,7 +223,13 @@ export function checkScopeAction(scope: GoalScope, action?: ScopeAction): string
   if (item.observation?.outcome === "passed") return "This criterion has a passing observation. Use the completion audit unless new evidence changes the result.";
   if (action.gapEvidenceRef !== item.observation?.evidenceRef) return "Use the criterion's current failed observation as the gap evidence, or leave it empty for the first check.";
   if (action.kind === "expand" && !action.gapEvidenceRef) return "Expansion needs a recorded failure showing why the original path is insufficient.";
-  if (scope.actions.some(prior => prior.criterionId === item.id && prior.evidenceRef === action.gapEvidenceRef)) {
+  if (action.kind === "validate") {
+    if (!matchesValidation(item.text, action)) {
+      return "Validate the accepted criterion directly or specify one existing artifact with verification.readPath and use 'Read <path>' as the action.";
+    }
+  } else if (action.verification) return "Only a validation action can specify verification.readPath.";
+  if (scope.actions.some(prior => prior.criterionId === item.id && prior.evidenceRef === action.gapEvidenceRef &&
+      (prior.kind !== "validate" || matchesValidation(item.text, prior)))) {
     return "That gap already has an admitted action. Return to it, or record its failed result before proposing more preparation.";
   }
   if (action.kind === "dispatch" && (!action.dispatch || !isScopedDispatch(action.dispatch.tool, action.dispatch.arguments))) return "Specify the exact launch tool and arguments.";
@@ -223,17 +244,19 @@ export function checkTodoScope(scope: GoalScope, steps: readonly { text: string;
   for (const { text, reopened } of steps) {
     const admitted = scope.requirements.some(requirement => {
       if (requirement.observation?.outcome === "passed" || (reopened && requirement.observation?.outcome !== "failed")) return false;
-      return requirement.text === text || scope.actions.some(action => action.kind !== "dispatch" && action.smallestAction === text &&
+      return requirement.text === text || scope.actions.some(action => action.kind === "validate" &&
+        action.smallestAction.trim() === text && verificationAction(action.verification) === text &&
         action.criterionId === requirement.id && action.evidenceRef === requirement.observation?.evidenceRef);
     });
-    if (!admitted) return `Todo '${text}' needs an accepted criterion or an update_goal check for its exact action and remaining gap.`;
+    if (!admitted) return `Todo '${text}' needs an accepted criterion or a checked verification read for its remaining gap.`;
   }
 }
 
 export function recordAction(scope: GoalScope, action: ScopeAction, sessionId?: string): GoalScope {
   const actions = scope.actions.filter(prior => prior.criterionId !== action.criterionId);
-  const { criterionId, kind, gap, smallestAction, returnCondition, gapEvidenceRef: evidenceRef } = action;
+  const { criterionId, kind, gap, smallestAction, returnCondition, gapEvidenceRef: evidenceRef, verification } = action;
   actions.push({ criterionId, kind, gap, smallestAction, returnCondition, evidenceRef,
+    ...(verification && { verification }),
     ...(action.dispatch && sessionId && { launch: { key: dispatchKey(action.dispatch.tool, action.dispatch.arguments), sessionId, revision: scope.revision } }) });
   return { ...scope, actions };
 }

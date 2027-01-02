@@ -3068,9 +3068,10 @@ function createPanelHarness(t: TestContext) {
 }
 
 async function declareNextAction(tools: Map<string, ToolDefinition>, ctx: ExtensionContext): Promise<void> {
-  const nextAction = "Review the latest result and check the next step.";
+  const readPath = "latest-result.log";
+  const nextAction = `Read ${readPath}`;
   const result = await tools.get("update_goal")!.execute("declare", {
-    status: "continue", nextAction, scopeAction: { kind: "validate", criterionId: "objective", smallestAction: nextAction,
+    status: "continue", nextAction, scopeAction: { kind: "validate", criterionId: "objective", smallestAction: nextAction, verification: { readPath },
       gap: "The existing result has yet to be inspected for the requested outcome.", returnCondition: "the result has been integrated." },
   }, undefined, undefined, toolContext(ctx));
   assert.equal((result.details as { ok: boolean }).ok, true, JSON.stringify(result.content));
