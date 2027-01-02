@@ -27,9 +27,16 @@ export interface DecisionView {
   handoffRefused?: true;
 }
 export interface GoalDecision extends DecisionView {
+  resume?: ResumeOptions;
   goalId: string;
   revision: number;
   actions: readonly GoalActionView[];
+}
+export interface ResumeOptions {
+  planRevision: number;
+  choices: { key: string; reason: string }[];
+  approvals: string[];
+  requireChoice: boolean;
 }
 export interface DecisionWork {
   actions: readonly GoalActionView[];
@@ -41,6 +48,7 @@ export interface DecisionWorkRequest {
   work?: DecisionWork;
 }
 export interface DecisionEvidence {
+  resume?: ResumeOptions | undefined;
   continuation?: ContinuationState | null;
   autoContinue: boolean;
   foreground?: boolean;
@@ -125,15 +133,29 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
   } else {
     result = view("stalled", reason || "No executable next action or verified wait is recorded.", actions[0]?.nextAction ?? "Inspect the outstanding Goal work.");
   }
-  return { goalId: goal.goalId, ...result, actions: goal.status === "complete" ? [] : actions };
+  const resume = goal.status !== "complete" && evidence.resume;
+  const used = continuation?.wake?.used;
+  if (resume && used?.length && resume.choices.length) {
+    const consumed = new Set(used);
+    const choices = resume.choices.filter(choice => !consumed.has(`workflow:${choice.key}`));
+    if (choices.length !== resume.choices.length) {
+      return { goalId: goal.goalId, ...result, actions, resume: { ...resume, choices } };
+    }
+  }
+  return { goalId: goal.goalId, ...result, actions: goal.status === "complete" ? [] : actions,
+    ...(resume && { resume }) };
 }
 
 export function describeGoalDecision(decision: GoalDecision): string[] {
+  const resume = decision.resume;
   return [
     `Status: ${decision.state}`,
     `Reason: ${decision.reason}`,
     `Owner: ${decision.owner}`,
     `Next: ${decision.nextAction}`,
+    ...(resume?.choices.length ? [resume.requireChoice ? "Choose one action with /goal resume. Only that action will continue." : "Available with /goal resume:",
+      ...resume.choices.map(choice => choice.reason)] : []),
+    ...(resume?.approvals.map(need => `Awaiting your decision: ${need}`) ?? []),
     ...decision.actions.map(action => `${action.task} · ${action.nextAction} · ${action.reason}`),
   ];
 }
@@ -169,6 +191,10 @@ interface EntryLike { type: string; customType?: string; data?: unknown }
 export function recordedGoalDecision(value: unknown): GoalDecision | undefined {
   const record = value as { version?: number; decision?: GoalDecision } | undefined;
   const decision = record?.decision;
+  const resume = decision?.resume;
+  if (resume !== undefined && (!resume || !Number.isSafeInteger(resume.planRevision) || typeof resume.requireChoice !== "boolean" ||
+      !Array.isArray(resume.approvals) || !resume.approvals.every(text => typeof text === "string") ||
+      !Array.isArray(resume.choices) || !resume.choices.every(choice => choice && typeof choice.key === "string" && typeof choice.reason === "string"))) return;
   if (record?.version === 1 && decision && Number.isSafeInteger(decision.revision) && typeof decision.goalId === "string" &&
       ["running", "waiting", "recovering", "needs-input", "stalled", "paused", "complete"].includes(decision.state) &&
       [decision.owner, decision.reason, decision.nextAction].every(text => typeof text === "string") &&
@@ -198,7 +224,7 @@ export function replayGoalDecision(entries: readonly EntryLike[], autoContinue =
   const receipt = readDispatch(entries, goal.goalId);
   const dispatch = receipt?.phase === "settled" ? undefined : receipt;
   const staleDispatchDecision = receipt?.phase === "settled" && recorded?.actionKey === receipt.actionKey;
-  const projected = projectGoalDecision(goal, { continuation, autoContinue, completionSource,
+  const projected = projectGoalDecision(goal, { continuation, autoContinue, completionSource, resume: recorded?.resume,
     ...(dispatch && { dispatch: dispatchDecision(dispatch, false, goal.workflowBinding?.name ?? "Current session") }) });
   const decision = handback || staleDispatchDecision || (dispatch && goal.status === "active")
     ? { ...projected, actions: recorded?.actions ?? projected.actions, revision: recorded?.revision ?? 0 }

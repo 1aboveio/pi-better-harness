@@ -43,10 +43,11 @@ export type SchedulerRun =
 
 /** A gate either lets the call through (optionally with a warning when it could not check) or refuses it. */
 export type GateVerdict =
-  | { allow: true; warning?: string; humanNeed?: string; reviewSummary?: string }
+  | { allow: true; warning?: string; humanNeed?: string; reviewSummary?: string; wake?: WorkflowWake }
   | { allow: false; message: string; due?: SchedulerAction[]; probeKey?: string; wake?: WorkflowWake };
 
 export interface WorkflowWake {
+  approvals?: string[];
   actions?: { key: string; reason: string }[];
   kind: "ready" | "human" | "wait" | "unknown";
   key?: string;
@@ -454,7 +455,7 @@ export async function pauseGate(
   }
   if (!run.ok) return unchecked(`could not check the ${owner.name} run (${run.reason})`);
   const wake = evidence && classifyWorkflowWake(evidence, run.due);
-  if (wake?.kind === "human") return { allow: true, humanNeed: wake.reason, ...(wake.reviewSummary && { reviewSummary: wake.reviewSummary }) };
+  if (wake?.kind === "human") return { allow: true, wake, humanNeed: wake.reason, ...(wake.reviewSummary && { reviewSummary: wake.reviewSummary }) };
 
   const refusals: string[] = [];
   const needs = new Map<string, string>();
@@ -740,7 +741,11 @@ function actionIdentity(evidence: WorkflowEvidence, { action, unit, detail, prer
 function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]): WorkflowWake {
   const { located, isCurrent, milestones } = evidence;
   const run = [located.planPath, located.runId];
-  const wake = { isCurrent, milestones };
+  const approvals = [...evidence.units].flatMap(([id, unit]) => {
+    const need = humanNeed(unit);
+    return need ? [`Unit ${id}: ${need}`] : [];
+  });
+  const wake = { isCurrent, milestones, ...(approvals.length && { approvals }) };
   if (due.length === 1 && due[0]!.action === "handoff") {
     const need = handoffNeed(evidence, due[0]!);
     const reviewKey = need?.reviewSummary && semanticKey("workflow-review-resume", [run,
@@ -749,7 +754,8 @@ function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]
     return need ? { ...wake, kind: "human", ...need, humanNeed: need.reason, ...(reviewKey && { key: reviewKey }) }
       : { ...wake, kind: "unknown", reason: "The scheduler handoff does not verify the blockers for every open item." };
   }
-  const actionable = due.filter((action) => !NON_ACTIONABLE.has(action.action));
+  const actionable = due.filter((action) => !NON_ACTIONABLE.has(action.action) && action.action !== "decide" &&
+    (action.unit === null || evidence.units.get(action.unit)?.blockedReason !== "human-decision"));
   if (actionable.length > 0) {
     const actions = actionable.map(action => ({ key: semanticKey("workflow-ready", [run, actionIdentity(evidence, action)]), reason: describe(action) }));
     return { ...wake, kind: "ready", key: actions[0]!.key, actions,
@@ -758,6 +764,7 @@ function classifyWorkflowWake(evidence: WorkflowEvidence, due: SchedulerAction[]
   if (due.length === 1 && due[0]!.action === "finish" && due[0]!.unit === null) {
     return { ...wake, kind: "ready", key: semanticKey("workflow-audit", run), reason: "The scheduler reports finish. Audit the Goal before requesting completion." };
   }
+  if (approvals.length) return { ...wake, kind: "human", reason: approvals.join("\n"), humanNeed: approvals.join("\n") };
   if (due.some((action) => action.action === "sync")) {
     return { ...wake, kind: "unknown", reason: `Live issue-tree evidence is unavailable. ${due.filter((action) => action.action === "sync").map(describe).join("\n")}` };
   }
