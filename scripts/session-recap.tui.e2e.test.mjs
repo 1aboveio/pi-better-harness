@@ -221,8 +221,15 @@ for (const tuiMode of ["regular", "fullscreen"]) test(
     send(" Please.");
     await wait(p => p.includes(suggestion + " Please."));
     assert.equal(requests.length, 2, "Tab fills an editable draft without sending it");
+    key("C-c");
+    const restored = pane => pane.split("\n").some(line => line.trim() === suggestion + (fullscreen ? "  [ Send ]" : ""));
+    await wait(restored);
+    key("Tab");
+    send(" Again.");
+    await wait(p => p.includes(suggestion + " Again.") && !p.includes("[ Send ]"));
     key("C-u");
-    await wait(p => !p.includes(suggestion));
+    await wait(restored);
+    assert.equal(requests.length, 2, "clearing and refilling the suggestion makes no provider request");
     send("Second exchange");
     key("Enter");
     const transcript = await wait(p => requests.length >= 4 && p.split(panel).length === 3 && p.split(suggestion).length === 2);

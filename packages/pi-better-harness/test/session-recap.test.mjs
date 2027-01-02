@@ -761,8 +761,12 @@ test("a late review cannot replace a draft or alter the suggestion inserted by T
   assert.equal(editor.getText(), "Check deployment?");
 });
 
-test("a dim preview fits the empty editor and Tab inserts even the clipped part", () => {
+test("Ctrl+C restores the dim preview and Tab fills the entire suggestion again", t => {
+  const bindings = getKeybindings();
+  t.after(() => setKeybindings(bindings));
+  setKeybindings(new KeybindingsManager({ ...TUI_KEYBINDINGS, "app.clear": { defaultKeys: "ctrl+c" } }));
   const { editor, offer } = editorFixture();
+  editor.onAction("app.clear", () => editor.setText(""));
   const suggestion = "可以检查一下订单服务还有哪些迁移未执行吗？";
   const original = editor.render(18);
   offer(suggestion);
@@ -773,8 +777,30 @@ test("a dim preview fits the empty editor and Tab inserts even the clipped part"
   assert.equal(editor.getText(), "");
   editor.handleInput("\t");
   assert.equal(editor.getText(), suggestion);
-  editor.setText("");
-  assert.deepEqual(editor.render(18), original);
+  editor.handleInput("\x03");
+  assert.equal(editor.getText(), "");
+  assert.deepEqual(editor.render(18), lines);
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), suggestion);
+});
+
+test("submitting a Tab draft retires the suggestion before Pi starts the next turn", () => {
+  const { editor, offer } = editorFixture();
+  const suggestion = "Check deployment?";
+  const submitted = [];
+  editor.onSubmit = text => {
+    if (!text) return;
+    submitted.push(text);
+    assert.ok(!editor.render(80).some(line => line.includes(suggestion)));
+  };
+  offer(suggestion);
+  editor.handleInput("\r");
+  assert.ok(editor.render(80).some(line => line.includes(suggestion)));
+  editor.handleInput("\t");
+  editor.handleInput("\r");
+  assert.deepEqual(submitted, [suggestion]);
+  editor.handleInput("\t");
+  assert.equal(editor.getText(), "");
 });
 
 test("a user binding for Tab keeps its normal editor action", t => {
