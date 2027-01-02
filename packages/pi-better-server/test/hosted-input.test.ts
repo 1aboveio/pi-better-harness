@@ -553,6 +553,11 @@ test("a repeat visits only its addressed session with one or sixteen unrelated s
   const request = { type: "prompt", sessionId, message: "swallow repeated", messageId: "repeat" };
   assert.equal((await client.request(request)).data.disposition, "handled");
   await waitFor("original command settled", () => !daemon.registry.get(sessionId)?.turnActive);
+  // get_state flushes the session log before replying on the same socket.
+  const original = await client.request({ type: "get_state", sessionId });
+  assert.equal(original.success, true, original.error);
+  assert.ok(original.data.lastSeq > 0);
+  assert.equal(client.events.at(-1)?.seq, original.data.lastSeq);
   const get = daemon.registry.get.bind(daemon.registry);
   const blockedReason = daemon.registry.ownership.blockedReason.bind(daemon.registry.ownership);
   const visits: string[] = [];
@@ -568,13 +573,16 @@ test("a repeat visits only its addressed session with one or sixteen unrelated s
       assert.equal((await client.request({ ...request, retryOnly: true })).data.disposition, "handled");
       assert.ok(visits.length > 0);
       assert.deepEqual([...new Set(visits)], [sessionId]);
-      assert.deepEqual(client.events.slice(start), []);
       oneSessionVisits ??= visits.length;
       assert.equal(visits.length, oneSessionVisits);
     } finally {
       inspectSession.mock.restore();
       inspectOwnership.mock.restore();
     }
+    const after = await client.request({ type: "get_state", sessionId });
+    assert.equal(after.success, true, after.error);
+    assert.deepEqual(client.events.slice(start), []);
+    assert.equal(after.data.lastSeq, original.data.lastSeq);
   }
   assert.deepEqual(inputs(env), [request.message]);
 });

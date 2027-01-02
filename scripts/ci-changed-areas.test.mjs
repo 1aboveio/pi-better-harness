@@ -130,6 +130,25 @@ test("the Server host-compatibility shard is selected by each catalog launch pat
   ]) assert.equal(selectAreas([path]).server, true, path);
 });
 
+test("the focused hosted executor check follows the daemon, foreground profiles, and SDK probes", () => {
+  for (const path of [
+    "packages/pi-better-server/src/server.ts",
+    "packages/pi-better-server/src/hosted-executor-selection.ts",
+    "packages/pi-better-server/src/native-hosted-executor.ts",
+    "packages/pi-better-server/src/durable-hosted-executor.ts",
+    "packages/pi-better-server/src/runtime/embedded.ts",
+    "packages/pi-better-subagents/shared-runtime-profile.ts",
+    "packages/harness-settings/runtime-profile.ts",
+    "packages/pi-better-server/test/hosted-executor-selection.test.ts",
+    "packages/pi-better-server/test/durable-host-selection.acceptance.ts",
+    "packages/pi-better-server/test/durable-hosted.acceptance.ts",
+    "packages/pi-better-server/test/durable-tool-authority.acceptance.mjs",
+    "packages/pi-better-server/test/fixtures/agent/extensions/fake.ts",
+    "scripts/isolate-registry.mjs",
+    "package-lock.json",
+  ]) assert.equal(selectAreas([path]).server, true, path);
+});
+
 test("extension source checks select the relevant native runners", () => {
   for (const path of ["default-extension-policy.ts", "extension-paths.mjs", "tests/default-extension-policy.test.mjs", "tests/extension-paths.test.mjs"]) {
     const areas = selectAreas([`packages/pi-better-subagents/${path}`]);

@@ -23,6 +23,12 @@ function splitModel(value: string): { provider: string; modelId: string } | unde
   return slash < 1 ? undefined : { provider: value.slice(0, slash), modelId: value.slice(slash + 1) };
 }
 
+function assertMovableExecutor(entry: Readonly<IndexEntry>): void {
+  if (entry.executor !== undefined && entry.executor !== "native") {
+    throw new Error("This hosted executor cannot be transferred in a Pi session bundle");
+  }
+}
+
 export class PiMoveAdapter implements AgentMoveAdapter {
   readonly kind = "pi";
   private readonly registry: SessionRegistry;
@@ -51,6 +57,7 @@ export class PiMoveAdapter implements AgentMoveAdapter {
     if (!entry) throw new Error(`Unknown session: ${request.sessionId}`);
     const blocked = this.registry.ownership.blockedReason(request.sessionId);
     if (blocked) throw new Error(blocked);
+    assertMovableExecutor(entry);
     const hosted = this.registry.get(request.sessionId);
     if (hosted?.needsInput.length || hosted?.session.pendingMessageCount) throw new Error("Session has pending input or approval dialogs; resolve them before transferring");
     const remote = request.includeWorkspace === false ? undefined : repoRemoteOf(entry.cwd);
@@ -74,7 +81,11 @@ export class PiMoveAdapter implements AgentMoveAdapter {
   }
 
   isBusy(sessionId: string): boolean {
+    const entry = this.registry.entry(sessionId);
     const hosted = this.registry.get(sessionId);
+    // Fencing the writer is supported even when its checkpoint cannot be exported.
+    if (entry?.executor === "pi-durable" && hosted) return hosted.hasPendingExecution || hosted.executionActive || hosted.activityChecking;
+    if (entry) assertMovableExecutor(entry);
     if (hosted?.needsInput.length || hosted?.session.pendingMessageCount) throw new Error("Session has pending input or approval dialogs; resolve them before transferring");
     return Boolean(hosted?.executionActive || hosted?.activityChecking);
   }
@@ -87,6 +98,7 @@ export class PiMoveAdapter implements AgentMoveAdapter {
   bundleSession(sessionId: string): SessionBundleSpec {
     const entry = this.registry.entry(sessionId);
     if (!entry) throw new Error(`Unknown session: ${sessionId}`);
+    assertMovableExecutor(entry);
     const hasTranscript = entry.sessionFile !== "" && existsSync(entry.sessionFile);
     return {
       cwd: entry.cwd,
