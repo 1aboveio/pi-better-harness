@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -247,6 +248,33 @@ test("Windows process sampling reuses one host for fresh queries and discards a 
   } finally {
     await sampler.close();
   }
+});
+
+test("detached release rejects a live child and rechecks a stale row after exit", async () => {
+  const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "inherit"] });
+  await once(child, "spawn");
+  const closed = once(child, "close");
+  const row = { ProcessId: child.pid! };
+  const empty = { owned: [], processes: [] };
+  try {
+    // A missing inventory row must not hide a process we already observed.
+    await assert.rejects(waitForDetachedExit([row], {
+      timeoutMs: 150, sample: async () => empty,
+    }), { code: "ETIMEDOUT" });
+    process.kill(row.ProcessId, 0);
+  } finally {
+    child.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+  }
+
+  // Replay the Windows race: CIM still reported the exited runner once.
+  let samples = 0;
+  const drained = await waitForDetachedExit([row], {
+    timeoutMs: 5000,
+    sample: async () => ++samples === 1 ? { owned: [row], processes: [row] } : empty,
+  });
+  assert.equal(samples, 2);
+  assert.deepEqual(drained, empty);
 });
 
 test("detached release waits for a late descendant and verifies a fresh inventory", async () => {
