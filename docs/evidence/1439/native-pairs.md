@@ -189,22 +189,26 @@ The earlier Linux `stories260K.gguf` run timed out in its first A/A prefill at
 uses the same deadlines, frozen budgets, and 40-pair campaigns. Retain the failed
 run and the original macOS workload results independently of this protocol.
 
-The full Linux A/A at `6bc24ab3` failed three reply ceilings. The subsequent
-diagnostic pair captured two ledger syncs totaling 181.211 ms in a 202.248 ms
-restarted reply on the runner temp disk. The diagnostic counts as zero
-qualification pairs. The full rehearsal uses `/mnt` for owned trial state and
-keeps the installs, engine and evidence on the runner temp volume. It requires
-`/mnt` to be a canonical ext4 or XFS mount backed by a different whole block
-disk from the runner temp volume. It verifies partition ancestry and records
-both mounts, whole-disk identities and the allocated path in
-`storage-topology.json`. A missing or unsuitable mount stops preflight.
+The full Linux A/A at `6bc24ab3` failed three reply ceilings. A diagnostic pair
+on the runner temp disk captured two ledger sync calls totaling 181.211 ms in
+a 202.248 ms restarted reply. The trace established where that reply stalled.
+Whether outstanding writes contributed remains unknown. The diagnostic counts
+as zero qualification pairs. A later preflight found that `/mnt` and
+`RUNNER_TEMP` shared ext4 mount ID 28 on `/dev/nvme0n1p1` and stopped before
+inference. Retain both attempts independently.
 
-Each serial trial recreates an empty mode-700 state base at the same pathname
-inside the private allocation so the prompt's workspace path stays stable. The
-hosted job prefers allocation as the runner. On the standard GitHub-hosted
-Ubuntu image, the only privileged operations allowed are creating and assigning
-one private directory directly under root-owned `/mnt`. The daemon, inference
-and workload run as the runner with the original SQLite durability settings.
+The rehearsal uses private state on the runner temp volume. It verifies ext4
+or XFS on a directly attached block disk and records the mount and disk in
+`storage-topology.json`. The pinned driver creates fresh state at the same
+pathname each trial so the prompt's workspace path stays stable. The shell
+issues one unprivileged GNU `sync --file-system` on the private state base
+immediately before launching the driver. This flushes the mount containing
+that directory, so the script requires the dedicated single-use
+GitHub-hosted `native-linux` job for PR #1467. The writeback has a fixed
+10-second deadline with a 2-second kill grace. Each `*.writeback.log`
+retains its duration and exit status outside the measured trial. A failed
+barrier stops the campaign. All successful barriers proceed regardless of
+duration. The driver and SQLite retain their original durability settings.
 
 All 40 fresh A/A pairs must calibrate before B is installed or measured. A
 startup failure, missing sample, crossing interval, or exceeded ceiling leaves
@@ -235,18 +239,8 @@ git rev-parse 584980c564078cf83e740c0b43396e86cf5156e2^{tree}
 ```
 
 Compare those identities with `inputs.json` before using the recovered source.
-Fetch into a fresh local branch name for another run artifact. The PR trigger
-is temporary. Remove its workflow after retaining the proof and before
-squashing the PR. Use the retained exact revision for later local replay. On a
-quiet Ubuntu 24.04 x64 machine with Node 24.14.1 and `origin/main` containing
-the recorded ancestor, check out the restored head and use a fresh short
-private directory on a different disk from `/mnt`. For local replay use a
-supported `/mnt` that the replay user can already write, and compare the recorded
-topology before using the results.
-
-```sh
-git switch --detach local-native-proof-1467
-run=$(mktemp -d /tmp/n1439.XXXXXX)
-mkdir "$run/evidence"
-bash scripts/performance/rehearse-native-hosted.sh "$(git rev-parse HEAD)" "$run" "$run/evidence"
-```
+The frozen summarizer can replay the retained trials locally with the policy
+and report paths shown above. Reproducing the measurements requires the
+single-use hosted job at the exact revision. A local invocation of the rehearsal
+fails preflight before issuing a filesystem flush. The PR trigger is temporary.
+Remove its workflow after retaining the proof and before squashing the PR.
