@@ -56,6 +56,8 @@ Test this separately with competing real parents, concurrent single and batch re
 
 ## Scheduling and publishing
 
+**Amendment, 2027-01-02.** At the [ADR 0044](0044-maintainer-staged-releases.md) cutover, step 5 uses verified candidate archives for changed pins before public release. In step 6 the final protected job may only stage the verified bytes. A maintainer approves them after a separate trial. The manual publication time target above covers automation only. Keep the remaining qualification, dependency order, digest, provenance and retry checks.
+
 1. Use one automatic concurrency group for pushes to `main` with `cancel-in-progress: false`. Keep the active run and only the newest pending SHA. If B and then C arrive while A runs, C replaces B and runs after A. B remains unqualified. A maintainer can submit B's full SHA through a protected manual entry point outside that group.
 2. For either trigger, verify that the selected SHA is the merge commit of a PR into `main` and that its required checks passed. Pin checkout, workload and reports to that SHA even when the dispatch ref differs. Run qualification in read-only jobs with their own timeouts, separate from the current five-minute marking job. Give these jobs no publish credentials.
 3. Compare job conclusions and reports against the required policy revision and suite manifest. Verify the full SHA, workload revision, package versions and digests of the candidate and its dependencies. Each required case must succeed and report measurements within budget. A skip, cancellation, timeout, missing report or mismatch blocks the tag. Only the final marking job may create `green/<full-sha>`. Never move an existing tag.
