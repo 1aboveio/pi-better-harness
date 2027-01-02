@@ -1145,21 +1145,21 @@ jobs:
         if: ${{ !cancelled() && steps.seatbelt.outcome == 'success' }}
         with:
           node-version: 24
-      - name: Accept checkout recovery and SDK tool permissions under macOS Seatbelt
+      # The SDK read worker must answer within its normal watchdog window.
+      # Keep checkout recovery off this runner while the SDK starts up.
+      - name: Verify SDK tool permissions under macOS Seatbelt
+        if: ${{ !cancelled() && steps.host-node24.outcome == 'success' }}
+        env:
+          PI_TEST_SUPERVISOR_WORK_LOG: "1"
+        run: |
+          node --import tsx --import ./scripts/isolate-registry.mjs --test \
+            --test-name-pattern='sandbox tool loading and use permissions' \
+            packages/pi-better-subagents/tests/continuation.test.mjs
+      - name: Verify checkout recovery under macOS Seatbelt
         if: ${{ !cancelled() && steps.host-node24.outcome == 'success' }}
         run: |
-          # Both suites own their fixture directories and run in separate processes.
           node --import tsx --import ./scripts/isolate-registry.mjs --test \
-            packages/pi-better-subagents/tests/isolated-workspace.test.mjs &
-          checkout=$!
-          PI_TEST_SUPERVISOR_WORK_LOG=1 node --import tsx --import ./scripts/isolate-registry.mjs --test \
-            --test-name-pattern='sandbox tool loading and use permissions' \
-            packages/pi-better-subagents/tests/continuation.test.mjs &
-          permissions=$!
-          status=0
-          wait "$checkout" || status=$?
-          wait "$permissions" || status=$?
-          exit "$status"
+            packages/pi-better-subagents/tests/isolated-workspace.test.mjs
 
   # Each measurement gets a fresh runner and completes before any Seatbelt
   # tests start. Resource failures stay visible in the job result. The
