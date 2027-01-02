@@ -60,10 +60,22 @@ export interface BackgroundProviderSnapshot {
   coverage?: "verified" | "unverified";
   label?: string;
   items: BackgroundWorkItem[];
+  waits?: readonly BackgroundWait[];
   /** Absolute milliseconds; null means no time-dependent change is owed. */
   nextDeadline?: number | null;
   /** Legacy providers cost at most one collection per compatibility interval. */
   compatibilityIntervalMs?: number;
+}
+
+export interface BackgroundWait {
+  waitId: string;
+  generation: number;
+  phase: "waiting" | "ready";
+  goalAnchor: string | null;
+  owner: { sessionId: string; workspace: string; branchId: string | null; goalId: string | null };
+  observer: string;
+  automatic: boolean;
+  dependencies: readonly { id: string; label?: string | undefined; running?: boolean; terminalRevision: number; terminalOutcome: string | null }[];
 }
 
 export interface BackgroundActivityProvider {

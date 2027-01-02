@@ -1664,11 +1664,12 @@ export class ObservedWaitHost {
         const operations = this.operationsForTaskIds(owner, taskIds);
         for (const operation of operations)
             this.reconcileOperation(operation);
+        const goalAnchor = taskIds.length > 1 ? this.latestBranchId(ctx) : null;
         const result = store.registerWait({
             owner,
             dependencies: operations.map((operation) => ({ operationId: operation.operationId })),
             continuationNote,
-            origin: { taskIds: [...taskIds] },
+            origin: { taskIds: [...taskIds], ...(goalAnchor && { goalAnchor }) },
         });
         void this.dispatchOutbox();
         return this.waitView(store.getWait({ waitId: result.wait.waitId }) ?? result.wait);
@@ -3277,6 +3278,7 @@ export class ObservedWaitHost {
                 this.options.logger?.(`observed waits: outbox claim failed: ${oneLine(String(error), 160)}`);
                 continue;
             }
+            const parentWaits = new Map();
             for (const event of claimed) {
                 const operation = store.getOperation(event.operationId);
                 const taskId = operation?.taskId;
@@ -3326,6 +3328,14 @@ export class ObservedWaitHost {
                             store.releaseOutbox({ eventId: event.eventId, claimToken, reason: "no parent notification channel is available" });
                             continue;
                         }
+                        const waitKey = JSON.stringify([event.waitId, event.generation]);
+                        if (!parentWaits.has(waitKey))
+                            parentWaits.set(waitKey, store.getWait({ waitId: event.waitId, generation: event.generation }));
+                        const wait = parentWaits.get(waitKey);
+                        const grouped = wait && wait.dependencies.length > 1
+                            ? { goalId: owner.goalId ?? null, goalAnchor: wait.origin?.goalAnchor ?? owner.branchId ?? null,
+                                wake: wait.dependencies[0]?.operationId === event.operationId }
+                            : undefined;
                         const context = taskId ? this.launchContext(taskId) : undefined;
                         if (taskId && this.outboxHandoffProof(taskId, event)) {
                             try {
@@ -3394,6 +3404,7 @@ export class ObservedWaitHost {
                                 operationId: event.operationId,
                                 waitId: event.waitId,
                                 generation: event.generation,
+                                ...(grouped ? { grouped } : {}),
                                 status: this.statusOf(event.operationId),
                                 outcome: operation?.terminalOutcome ?? "failed",
                                 summary: evidence[0]?.summary ?? "terminal evidence is available",

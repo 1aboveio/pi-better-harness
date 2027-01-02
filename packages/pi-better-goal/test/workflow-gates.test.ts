@@ -640,6 +640,19 @@ test("an accepted human handoff takes priority over a saved automatic retry cap"
   const branch = structuredClone(h.entries);
   const replay = replayGoalDecision(branch)?.decision;
   const withoutProjection = replayGoalDecision(branch.filter(entry => entry.customType !== GOAL_DECISION_ENTRY))?.decision;
+  const wait = {
+    waitId: "wait-checks", generation: 1, phase: "waiting", goalAnchor: null, observer: "Background Tasks", automatic: true,
+    owner: { sessionId: h.ctx.sessionManager.getSessionId(), workspace: h.ctx.cwd, branchId: null, goalId },
+    dependencies: [
+      { id: "ci", terminalRevision: 1, terminalOutcome: "failed" },
+      { id: "database", terminalRevision: 0, terminalOutcome: null },
+    ],
+  } as const;
+  const replayWithWait = replayGoalDecision([...branch, { type: "custom", customType: GOAL_DECISION_ENTRY, data: { version: 1,
+    decision: { ...live.details.decision, state: "waiting", waits: [wait] } } }])?.decision;
+  assert.equal(replayWithWait?.state, "needs-input");
+  assert.equal(replayWithWait?.nextAction, live.details.decision.nextAction);
+  assert.deepEqual(replayWithWait?.waits, [wait]);
   await h.handlers.get("session_tree")!({}, h.ctx);
   const reloaded = (await status()).details.decision;
   assert.deepEqual([live.details.decision, replay, withoutProjection, reloaded].map(view => [view?.state, view?.owner]),

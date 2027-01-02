@@ -53,7 +53,8 @@ export function collectBackgroundTaskGoalActivity(
 }
 
 export function registerBackgroundTasksGoalProvider(pi: ExtensionAPI, directActivity?: () => BackgroundTaskMeta[] | undefined,
-  ssh?: Pick<import("./direct-frontend.js").DirectBackgroundFrontend, "records" | "onSshChange">): void {
+  ssh?: Pick<import("./direct-frontend.js").DirectBackgroundFrontend, "records" | "onSshChange">,
+  supportsWaitWake = () => false): void {
   const emitProvider = (): void => {
     pi.events?.emit(GOAL_REGISTER_PROVIDER_EVENT, {
       id: "background-tasks",
@@ -66,12 +67,21 @@ export function registerBackgroundTasksGoalProvider(pi: ExtensionAPI, directActi
         const snapshot = await backgroundGoalObservation(pi, ctx, options?.cachedOnly);
         if (!snapshot && options?.cachedOnly) return { providerId: "background-tasks", coverage: "unverified", items: [], nextDeadline: null };
         if (snapshot.status !== "ready") throw new Error(snapshot.reason ?? "Background activity is unverified");
-        const durable = snapshot.rows.filter((row: any) => row.meta.durable).map((row: any) => row.meta);
+        const durable: DurableTaskProjection[] = snapshot.rows.filter((row: any) => row.meta.durable).map((row: any) => row.meta);
         const legacy = snapshot.rows.filter((row: any) => !row.meta.durable).map((row: any) => row.meta);
         if (ssh) for (const meta of ssh.records()) if (meta.remote?.managed) legacy.push(meta);
-        const activity = collectBackgroundTaskGoalActivity(legacy, ctx, Date.now(), durable);
+        const now = Date.now();
+        const activity = collectBackgroundTaskGoalActivity(legacy, ctx, now, durable);
+        const branchIds = snapshot.backgroundWaits?.length ? new Set(ctx.sessionManager.getBranch().map(entry => entry.id)) : undefined;
+        const tasks = branchIds && new Map(durable.map(task => [task.id, task]));
+        const waits = (snapshot.backgroundWaits as import("./goal-wait.js").ObservedGoalWait[] | undefined)?.filter(wait =>
+          wait.owner.sessionId === ctx.sessionManager.getSessionId() && (!wait.owner.branchId || branchIds?.has(wait.owner.branchId)) &&
+          (!wait.goalAnchor || branchIds?.has(wait.goalAnchor)))
+          .map(wait => ({ ...wait, observer: "Background Tasks", automatic: supportsWaitWake(),
+            dependencies: wait.dependencies.map(dep => ({ ...dep, label: tasks?.get(dep.id)?.name,
+              running: tasks?.get(dep.id)?.active === true })) }));
         const deadlines = [activity.nextDeadline, snapshot.nextDeadline].filter((value): value is number => typeof value === "number" && value > Date.now());
-        return { ...activity, nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
+        return { ...activity, ...(waits?.length ? { waits } : {}), nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
       },
       // A durable operation change must refresh Goal activity even though it
       // never writes a mutable legacy registry meta.
@@ -182,7 +192,7 @@ function durableTaskToGoalItem(task: DurableTaskProjection): GoalBackgroundWorkI
   if (task.name !== undefined) item.label = task.name;
   if (task.endedAt !== undefined) item.endedAt = task.endedAt;
   const { goalId } = task.owner;
-  if (task.terminal && !task.active && task.owner.kind === "parent-session" && (goalId || task.goalLaunchBranchId) &&
+  if (!task.grouped && task.terminal && !task.active && task.owner.kind === "parent-session" && (goalId || task.goalLaunchBranchId) &&
       task.callbackDisabled === true && task.operationId && Number.isSafeInteger(task.terminalRevision) &&
       task.terminalRevision > 0 && task.terminalOutcome) {
     item.terminalResult = {

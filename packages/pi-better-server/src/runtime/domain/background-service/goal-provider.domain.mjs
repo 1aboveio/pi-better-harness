@@ -21,7 +21,7 @@ export function collectBackgroundTaskGoalActivity(metas = listMetas(), ctx, now 
         nextDeadline: deadlines.length ? Math.min(...deadlines) : null,
     };
 }
-export function registerBackgroundTasksGoalProvider(pi, directActivity, ssh) {
+export function registerBackgroundTasksGoalProvider(pi, directActivity, ssh, supportsWaitWake = () => false) {
     const emitProvider = () => {
         pi.events?.emit(GOAL_REGISTER_PROVIDER_EVENT, {
             id: "background-tasks",
@@ -43,9 +43,17 @@ export function registerBackgroundTasksGoalProvider(pi, directActivity, ssh) {
                     for (const meta of ssh.records())
                         if (meta.remote?.managed)
                             legacy.push(meta);
-                const activity = collectBackgroundTaskGoalActivity(legacy, ctx, Date.now(), durable);
+                const now = Date.now();
+                const activity = collectBackgroundTaskGoalActivity(legacy, ctx, now, durable);
+                const branchIds = snapshot.backgroundWaits?.length ? new Set(ctx.sessionManager.getBranch().map(entry => entry.id)) : undefined;
+                const tasks = branchIds && new Map(durable.map(task => [task.id, task]));
+                const waits = snapshot.backgroundWaits?.filter(wait => wait.owner.sessionId === ctx.sessionManager.getSessionId() && (!wait.owner.branchId || branchIds?.has(wait.owner.branchId)) &&
+                    (!wait.goalAnchor || branchIds?.has(wait.goalAnchor)))
+                    .map(wait => ({ ...wait, observer: "Background Tasks", automatic: supportsWaitWake(),
+                    dependencies: wait.dependencies.map(dep => ({ ...dep, label: tasks?.get(dep.id)?.name,
+                        running: tasks?.get(dep.id)?.active === true })) }));
                 const deadlines = [activity.nextDeadline, snapshot.nextDeadline].filter((value) => typeof value === "number" && value > Date.now());
-                return { ...activity, nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
+                return { ...activity, ...(waits?.length ? { waits } : {}), nextDeadline: deadlines.length ? Math.min(...deadlines) : null };
             },
             onActivityChanged: (notify, ctx) => {
                 const offRuntime = onBackgroundObservation(pi, notify);
@@ -165,7 +173,7 @@ function durableTaskToGoalItem(task) {
     if (task.endedAt !== undefined)
         item.endedAt = task.endedAt;
     const { goalId } = task.owner;
-    if (task.terminal && !task.active && task.owner.kind === "parent-session" && (goalId || task.goalLaunchBranchId) &&
+    if (!task.grouped && task.terminal && !task.active && task.owner.kind === "parent-session" && (goalId || task.goalLaunchBranchId) &&
         task.callbackDisabled === true && task.operationId && Number.isSafeInteger(task.terminalRevision) &&
         task.terminalRevision > 0 && task.terminalOutcome) {
         item.terminalResult = {

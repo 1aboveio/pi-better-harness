@@ -134,6 +134,8 @@ export interface CallbackBatchEvent {
   status: string;
   detailTool: CallbackDetailTool;
   callback?: boolean;
+  /** Receipt-bearing evidence may be delivered without requesting a model turn. */
+  triggerTurn?: () => boolean;
   /** Lifecycle/work outcome; independent of semantic task correctness. */
   outcome?: string;
   /**
@@ -735,9 +737,10 @@ export function createCallbackBatcher(
 
     const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id): id is string => Boolean(id)) };
     try {
+      const triggerTurn = representedItems.some(([, item]) => item.event.triggerTurn?.() !== false);
       // Pi may defer the requested run while settled handlers finish, leaving
       // isIdle() true. Permit no second handoff until a run starts.
-      awaitingRun = mode === "followUp" && gated;
+      awaitingRun = triggerTurn && mode === "followUp" && gated;
       await host.sendMessage(
         {
           customType: "background-completion-batch",
@@ -747,7 +750,7 @@ export function createCallbackBatcher(
         },
         // Newer Pi requires triggerTurn for steering too; false only appends
         // a custom message at the turn boundary without continuing the agent.
-        { deliverAs: mode, triggerTurn: true },
+        { deliverAs: mode, triggerTurn },
       );
     } catch {
       receiptDetails.completionEventIds.length = 0;

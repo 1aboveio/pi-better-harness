@@ -28,7 +28,16 @@ function unresolvedWorkspace(cwd: string, error: unknown): WorkspaceTarget {
 }
 type BackgroundScope = { origin: BackgroundOrigin; durableWorkspace: string; durableKey: string; workspaceIssue?: string; bindingDirty?: boolean; rows: any[]; references: number;
   version: number; signature: string; local?: LegacyActivity; workspace?: LegacyActivity; legacyDeadline: number | null; recentDeadline?: number; recentDirty?: boolean; legacyDirty?: boolean;
-  pending: any[]; pendingRevision?: number; recent: any[]; recentRevision?: number };
+  pending: any[]; pendingRevision?: number; recent: any[]; recentRevision?: number;
+  waits: ParentBackgroundWait[]; waitRevision?: number };
+export interface ParentBackgroundWait {
+  waitId: string;
+  generation: number;
+  phase: "waiting" | "ready";
+  goalAnchor: string | null;
+  owner: { sessionId: string; workspace: string; branchId: string | null; goalId: string | null };
+  dependencies: Array<{ id: string; terminalRevision: number; terminalOutcome: string | null }>;
+}
 type ScopedOwners = { keys: Set<string>; sql: string; args: string[] };
 const DISCOVERY_PAGE_SIZE = 256;
 const malformedHistoryContext = Symbol("malformed terminal history context");
@@ -499,10 +508,12 @@ export class BackgroundObservation {
           || (entry.recentDeadline ?? Infinity) <= now
           || (unknownPreviousParents.size > 0 && entry.recent.some(row => unknownPreviousParents.has(row.operationId))));
         const pendingChanged = hasPendingIndex && entry.origin.sessionId && entry.pendingRevision !== scopedRevision;
+        const waitsChanged = this.db && entry.origin.sessionId && entry.waitRevision !== scopedRevision;
         let scopeChanged = changedParents.has(key) || changedParents.has(entry.durableKey);
-        if (!pendingChanged && !recentChanged && !legacyChanged && !scopeChanged) continue;
+        if (!pendingChanged && !waitsChanged && !recentChanged && !legacyChanged && !scopeChanged) continue;
         saveScope(key, entry);
         if (pendingChanged) this.refreshPending(entry, scopedRevision);
+        if (waitsChanged) this.refreshWaits(entry, scopedRevision);
         if (recentChanged) {
           this.refreshRecent(entry, scopedRevision, projected, false);
           entry.recentDirty = false;
@@ -511,7 +522,7 @@ export class BackgroundObservation {
           this.setLegacy(entry, local!, workspace);
           entry.legacyDirty = false;
         }
-        if (recentChanged || pendingChanged || legacyChanged) {
+        if (recentChanged || pendingChanged || waitsChanged || legacyChanged) {
           const signature = this.scopeSignature(entry);
           scopeChanged ||= signature !== entry.signature;
           entry.signature = signature;
@@ -622,15 +633,20 @@ export class BackgroundObservation {
           return "missing";
         });
         let waits = cached?.row.waits;
+        let grouped = cached?.row.grouped;
         if (dependencyVersion === undefined || !cached || cached.authority !== authority || cached.dependencyVersion !== dependencyVersion) {
           this.metrics.dependencyQueries++;
           work.waits++;
-          waits = this.db.prepare(`SELECT w.wait_id, w.generation, w.phase FROM waits w JOIN wait_dependencies d
+          const links = this.db.prepare(`SELECT w.wait_id, w.generation, w.phase,
+            (SELECT count(*) FROM wait_dependencies WHERE wait_id=w.wait_id AND generation=w.generation) AS size
+            FROM waits w JOIN wait_dependencies d
             ON w.wait_id = d.wait_id AND w.generation = d.generation WHERE d.operation_id = ?
             AND w.owner_kind = ? AND w.owner_session_id = ? AND w.owner_workspace = ?
-            AND w.phase NOT IN ('consumed', 'cancelled') AND w.dispatch_disarmed = 0
+            AND w.phase != 'cancelled' AND w.dispatch_disarmed = 0
             ORDER BY w.wait_id, w.generation`).all(op.operation_id, op.owner_kind, op.owner_session_id, op.owner_workspace)
+          waits = links.filter((w: any) => w.phase !== 'consumed')
             .map((w: any) => ({ waitId: w.wait_id, generation: w.generation, phase: w.phase }));
+          grouped = links.some((w: any) => w.size > 1);
         }
         const readContext = () => {
           try { return JSON.parse(readFileSync(observedPath, "utf8")); }
@@ -642,7 +658,7 @@ export class BackgroundObservation {
         };
         const workerContext = op.owner_kind === "worker-conversation" ? readContext() : undefined;
         const parent = workerContext && this.workerParent(op, workerContext);
-        const version = JSON.stringify([op, directory, identities, waits, parent]);
+        const version = JSON.stringify([op, directory, identities, waits, parent, grouped]);
         // Both paths validate authority, file identities and dependencies above.
         // History mode changes accounting/invalidation, not projection identity.
         if (cached?.version === version) {
@@ -662,6 +678,7 @@ export class BackgroundObservation {
         const status = inspection?.terminal ? inspection.status : op.terminal_revision > 0 ? op.terminal_outcome : inspection?.status ?? "running";
         const row = { ...parent, durable: true, id: op.task_id, operationId: op.operation_id, kind: context.kind ?? inspection?.kind ?? "process",
           callback: Boolean(context.kind && context.callback !== false), status, active: !terminal, terminal, attention: terminal && status !== "succeeded", waits,
+          ...(grouped ? { grouped: true } : {}),
           ...(context.kind && context.callback === false ? { callbackDisabled: true } : {}),
           ...(typeof context.goalLaunchBranchId === "string" ? { goalLaunchBranchId: context.goalLaunchBranchId } : {}),
           terminalRevision: op.terminal_revision, terminalOutcome: op.terminal_outcome,
@@ -703,6 +720,31 @@ export class BackgroundObservation {
         owner: { kind: op.owner_kind, workspace: op.owner_workspace, sessionId: op.owner_session_id, branchId: op.owner_branch_id ?? null },
         status: op.terminal_outcome, terminal: true, active: false, startedAt: op.created_at, endedAt: op.terminal_at }));
     entry.pendingRevision = revision;
+  }
+  private refreshWaits(entry: BackgroundScope, revision: number): void {
+    if (!entry.origin.sessionId || entry.waitRevision === revision) return;
+    // Pending generations outlive the recent task window and task dismissals.
+    const rows = this.db.prepare(`SELECT w.wait_id, w.generation, w.phase, w.owner_workspace, w.owner_branch_id, w.owner_goal_id,
+        json_extract(w.origin_json,'$.goalAnchor') AS goal_anchor,
+        o.task_id, d.terminal_revision, d.terminal_outcome FROM waits w JOIN wait_dependencies d
+        ON d.wait_id=w.wait_id AND d.generation=w.generation JOIN operations o ON o.operation_id=d.operation_id
+        WHERE w.owner_kind='parent-session' AND w.owner_session_id=? AND w.owner_workspace IN (?, ?)
+        AND w.phase IN ('waiting', 'ready') AND w.dispatch_disarmed=0
+        ORDER BY w.wait_id, w.generation, d.ordinal`).all(entry.origin.sessionId, entry.origin.cwd, entry.durableWorkspace);
+    const waits = new Map<string, ParentBackgroundWait>();
+    for (const row of rows) {
+      const key = JSON.stringify([row.wait_id, row.generation]);
+      let wait = waits.get(key);
+      if (!wait) {
+        wait = { waitId: row.wait_id, generation: row.generation, phase: row.phase, goalAnchor: row.goal_anchor ?? row.owner_branch_id,
+          owner: { sessionId: entry.origin.sessionId, workspace: row.owner_workspace, branchId: row.owner_branch_id, goalId: row.owner_goal_id },
+          dependencies: [] };
+        waits.set(key, wait);
+      }
+      wait.dependencies.push({ id: row.task_id, terminalRevision: row.terminal_revision, terminalOutcome: row.terminal_outcome });
+    }
+    entry.waits = [...waits.values()].filter(wait => wait.dependencies.length > 1);
+    entry.waitRevision = revision;
   }
   private belongsToDurableOrigin(row: any, origin: { cwd?: string; sessionId?: string }, workspace: string): boolean {
     const parent = row.owner.kind === "parent-session" ? row.owner : row.parentRecipient;
@@ -748,7 +790,7 @@ export class BackgroundObservation {
     entry.recentDeadline = entry.recent.length ? Math.min(...entry.recent.map(row => row.endedAt + 30000)) : undefined;
   }
   private scopeSignature(entry: BackgroundScope): string {
-    return JSON.stringify([entry.rows, entry.recent, entry.pending]);
+    return JSON.stringify([entry.rows, entry.recent, entry.pending, entry.waits]);
   }
   private observeOrigin(origin: { cwd: string; sessionId?: string }, prior?: LegacyActivity,
     pass = new Map<string, LegacyActivity>(), revision = observationRevisionForOrigin): LegacyActivity {
@@ -816,7 +858,7 @@ export class BackgroundObservation {
     this.retainedParentKeys = undefined;
     if (this.scoped && (references || this.reading?.cwd === origin.cwd && this.reading?.sessionId === origin.sessionId)) this.scopeDirty = true;
     const entry: BackgroundScope = {origin, durableWorkspace: target.path, durableKey: JSON.stringify([target.path, origin.sessionId]),
-      workspaceIssue: target.issue, references, rows: [], recent: [], pending: [], signature: "", legacyDeadline: null,
+      workspaceIssue: target.issue, references, rows: [], recent: [], pending: [], waits: [], signature: "", legacyDeadline: null,
       version: ++this.nextScopeVersion, bindingDirty: this.legacy.has(key)};
     this.legacy.set(key, entry);
     return entry;
@@ -844,6 +886,7 @@ export class BackgroundObservation {
           if (this.status !== "degraded" && this.db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_parent_callbacks'").get())
             this.refreshPending(entry, revision);
           if (this.status !== "degraded" && this.db) this.refreshRecent(entry, revision);
+          if (this.status !== "degraded" && this.db) this.refreshWaits(entry, revision);
           entry.signature = this.scopeSignature(entry);
         }
       }
@@ -859,6 +902,7 @@ export class BackgroundObservation {
     // Journal entries may have been consumed while this owner had no demand.
     // Refill its bounded lists in the first refresh, even at the same revision.
     entry.pendingRevision = undefined;
+    entry.waitRevision = undefined;
     entry.recentRevision = undefined;
   }
   retain(scope: WorkScope) {
@@ -917,7 +961,7 @@ export class BackgroundObservation {
   read(scope: WorkScope, index?: any): any[] {
     return this.withRead(scope, () => this.query(scope, index).rows);
   }
-  query(scope: WorkScope, index?: any, published = false): { rows: any[]; nextDeadline: number | null } {
+  query(scope: WorkScope, index?: any, published = false): { rows: any[]; nextDeadline: number | null; backgroundWaits?: ParentBackgroundWait[] } {
     if (!this.ready) { this.enabled = true; return { rows: [], nextDeadline: null }; }
     this.enable(scope);
     if (scope.backgroundHistory) {
@@ -959,7 +1003,8 @@ export class BackgroundObservation {
       && (scope.backgroundAll ? row.owner.kind === "parent-session" : this.belongsToDurableOrigin(row, legacy.origin, legacy.durableWorkspace)) && (!scope.active || row.active)),
       ...legacy.rows.filter((row: any) => (!scope.id || row.id === scope.id) && (scope.backgroundAll || !row.callbackOrigin || belongsToOrigin(row, legacy.origin)
         && (scope.sessionId || row.spawnPid === scope.processId)) && (!scope.active || row.status === "running"))];
-    return { rows: visible, nextDeadline: legacy.legacyDeadline };
+    return { rows: visible, nextDeadline: legacy.legacyDeadline,
+      ...(scope.sessionId && !scope.backgroundAll && legacy.waits.length ? { backgroundWaits: legacy.waits } : {}) };
   }
   close(): Promise<void> {
     this.closed = true;

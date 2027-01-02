@@ -9,6 +9,7 @@ import { getCallbackBatcher } from "./shared-callback-batcher.domain.mjs";
 import { registerObservedWaitClient } from "./observed-wait-client.domain.mjs";
 import { observeNavigatorLaunch } from "./shared-navigator.domain.mjs";
 import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, supervisorOutcome, supervisorRecoveryType } from "./ci-observation.domain.mjs";
+import { mayWakeForGroupedWait } from "./goal-wait.domain.mjs";
 import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure } from "./direct-frontend.domain.mjs";
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST } from "./shared-runtime-mode.domain.mjs";
 import { supervisorFeatureEnabled, waitForProfile } from "./shared-runtime-profile.domain.mjs";
@@ -419,7 +420,7 @@ export function createManagedBackgroundFrontend(pi, routing) {
                     catch { }
                 }
                 const confirm = () => {
-                    if (!active(n.origin, n.branchId)) {
+                    if (!active(n.origin, n.branchId) || n.grouped?.goalAnchor && !onBranch(captured.sessionManager, n.grouped.goalAnchor)) {
                         receipt(false, 'Recipient changed during delivery');
                         return;
                     }
@@ -431,9 +432,13 @@ export function createManagedBackgroundFrontend(pi, routing) {
                     confirm();
                     continue;
                 }
-                getCallbackBatcher(pi).enqueue({ ...n.event, source: 'background-task', id: n.taskId, label: n.taskId, status: n.waitId ? `${n.status}; wait ${n.waitId} ready` : n.status,
+                getCallbackBatcher(pi).enqueue({ ...n.event, source: 'background-task', id: n.grouped ? item.receiptId : n.taskId, label: n.taskId,
+                    ...(n.grouped ? { inspectId: n.taskId } : {}),
+                    status: n.waitId ? `${n.status}; wait ${n.waitId}${n.grouped ? ` generation ${n.generation}` : ''} ready` : n.status,
                     detailTool: 'bg_task_status', outcome: n.outcome, callback: true, receiptId: item.receiptId,
-                    getSuppressionReason: () => active(n.origin, n.branchId) ? undefined : 'The originating session or branch is no longer active',
+                    ...(n.grouped ? { triggerTurn: () => n.grouped.wake && !embeddedSelected() && mayWakeForGroupedWait(pi, captured, n, n.grouped) } : {}),
+                    getSuppressionReason: () => active(n.origin, n.branchId) && (!n.grouped?.goalAnchor || onBranch(captured.sessionManager, n.grouped.goalAnchor))
+                        ? undefined : 'The originating session or branch is no longer active',
                     onDelivered: confirm, onSuppressed: (reason) => receipt(false, reason) });
             }
             pendingAttention = deferredAttention;

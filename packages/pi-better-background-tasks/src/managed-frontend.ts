@@ -11,6 +11,7 @@ import { registerObservedWaitClient } from "./observed-wait-client.js";
 import type { ObservedWaitHost } from "./observed-waits.js";
 import { observeNavigatorLaunch, type NavigatorChange } from './shared-navigator.ts';
 import { ciObservationRevision, requestCiRecoveryWake, supervisorConsultTool, supervisorOutcome, supervisorRecoveryType } from './ci-observation.js';
+import { mayWakeForGroupedWait } from './goal-wait.js';
 import { DIRECT_CAPABILITIES, DIRECT_LIMIT, DirectPreflightFailure, type DirectBackgroundFrontend } from './direct-frontend.js';
 import { canFallbackToDirect, RUNTIME_MODE_STATUS_REQUEST, type RuntimeAvailability,
     type RuntimeFailure, type RuntimeModeStatusRequest } from './shared-runtime-mode.ts';
@@ -350,15 +351,23 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI, routing?: { di
                     try { start = statSync(file, { throwIfNoEntry: false })?.size ?? 0; } catch { /* retry from the start */ }
                 }
                 const confirm = () => {
-                    if (!active(n.origin, n.branchId)) { receipt(false, 'Recipient changed during delivery'); return; }
+                    if (!active(n.origin, n.branchId) || n.grouped?.goalAnchor && !onBranch(captured.sessionManager, n.grouped.goalAnchor)) {
+                        receipt(false, 'Recipient changed during delivery'); return;
+                    }
                     confirmations.wait({ id: item.receiptId, start, active: entryId => active(n.origin, n.branchId)
                             && (!file || (file === ctx?.sessionManager.getSessionFile() && onBranch(ctx.sessionManager, entryId))),
                         finish: () => receipt(true) });
                 };
                 if (proof) { confirm(); continue; }
-                getCallbackBatcher(pi).enqueue({ ...n.event, source: 'background-task', id: n.taskId, label: n.taskId, status: n.waitId ? `${n.status}; wait ${n.waitId} ready` : n.status,
+                // A task can occur in a later wait generation. Its earlier
+                // completion is never proof that the later event was handed off.
+                getCallbackBatcher(pi).enqueue({ ...n.event, source: 'background-task', id: n.grouped ? item.receiptId : n.taskId, label: n.taskId,
+                    ...(n.grouped ? { inspectId: n.taskId } : {}),
+                    status: n.waitId ? `${n.status}; wait ${n.waitId}${n.grouped ? ` generation ${n.generation}` : ''} ready` : n.status,
                     detailTool: 'bg_task_status', outcome: n.outcome, callback: true, receiptId: item.receiptId,
-                    getSuppressionReason: () => active(n.origin, n.branchId) ? undefined : 'The originating session or branch is no longer active',
+                    ...(n.grouped ? { triggerTurn: () => n.grouped.wake && !embeddedSelected() && mayWakeForGroupedWait(pi, captured, n, n.grouped) } : {}),
+                    getSuppressionReason: () => active(n.origin, n.branchId) && (!n.grouped?.goalAnchor || onBranch(captured.sessionManager, n.grouped.goalAnchor))
+                        ? undefined : 'The originating session or branch is no longer active',
                     onDelivered: confirm, onSuppressed: (reason) => receipt(false, reason) });
             }
             pendingAttention = deferredAttention;

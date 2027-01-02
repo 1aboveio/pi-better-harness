@@ -188,6 +188,19 @@ disables goal kickoff, explicit resume, or conversational resume.
 
 ## Blocking Questions And Background Work
 
+A registered Background wait with several dependencies shows each result in
+Goal status. It remains waiting while any result is pending. In manual mode,
+an eligible standalone Goal offers one continuation after all results arrive.
+A paused Goal keeps the evidence for later inspection. The completion message
+delivers the wait generation for interpretation. Acknowledging the result and
+completing the Goal remain separate actions.
+
+For read-only comparison during rollback, set
+`PI_BETTER_BACKGROUND_GROUPED_WAKE_DISABLED=1` on the foreground and reload.
+Grouped completion messages still carry their original receipt identities, and
+any new messages are appended without requesting a model turn. Inspect the
+existing wait and transcript before re-enabling automatic handoff.
+
 A blocking question tool such as `ask_user_question` holds the whole turn until
 the user answers. Background completions that arrive meanwhile cannot reach the
 agent: Pi drains steering messages only after the tool batch, and subagent

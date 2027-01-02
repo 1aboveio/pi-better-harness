@@ -53,13 +53,14 @@ export default function backgroundTasksExtension(pi, options) {
             return deliverBackgroundTasksPrompt(event, directSelected() || embeddedSelected());
     });
     const directGoalActivity = () => directSelected() ? [...direct.records()] : undefined;
-    registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct);
+    const supportsWaitWake = () => managedSelected() && !embeddedSelected() && process.env.PI_BETTER_BACKGROUND_GROUPED_WAKE_DISABLED !== "1";
+    registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct, supportsWaitWake);
     navigator.ensureBackgroundTasksNavigatorProvider(pi);
     observeForegroundSandboxPolicy(pi);
     pi.on("session_start", async (_event, ctx) => {
         stopReviewSettings ??= pi.events.on("harness-settings:request", registerReviewSetting);
         registerReviewSetting();
-        registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct);
+        registerBackgroundTasksGoalProvider(pi, directGoalActivity, direct, supportsWaitWake);
         navigator.ensureBackgroundTasksNavigator(ctx);
     });
     let startupSession;

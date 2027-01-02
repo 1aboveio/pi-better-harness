@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { hasUnverifiedActivity } from "./activity.js";
+import { backgroundWaitKey, hasUnverifiedActivity, ownedBackgroundWaits } from "./activity.js";
 import { reconstructGoalSnapshot, reconstructContinuationState, type ContinuationState } from "./goal-state.js";
-import { EXTENSION_NAME, type ActivitySnapshot, type GoalSnapshot } from "./types.js";
+import { EXTENSION_NAME, type ActivitySnapshot, type BackgroundWait, type GoalSnapshot } from "./types.js";
 import { ordinaryCause, wakeState, type Cause } from "./wake.js";
 
 export const GOAL_DECISION_ENTRY = "pi-better-goal:decision";
@@ -29,6 +29,8 @@ export interface GoalDecision extends DecisionView {
   goalId: string;
   revision: number;
   actions: readonly GoalActionView[];
+  waits?: readonly BackgroundWait[];
+  manualWaitKey?: string;
 }
 export interface DecisionWork {
   actions: readonly GoalActionView[];
@@ -80,6 +82,10 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
     ? ordinaryCause(wakeState(continuation?.wake), work?.task ?? { action: "continuation" }) : undefined;
   const fresh = ordinary && !continuation?.wake?.used.includes(ordinary.key) ? ordinary : undefined;
   const handback = acceptedHandback(goal, continuation);
+  const waits = ownedBackgroundWaits(evidence.activity, goal.goalId);
+  const pending = waits.some(wait => wait.phase === "waiting");
+  const ready = waits.filter(wait => wait.phase === "ready" && !continuation?.wake?.used.includes(backgroundWaitKey(wait)));
+  let manualWaitKey: string | undefined;
   let result: DecisionView;
   if (goal.status === "complete") {
     result = view("complete", evidence.completionSource === "command" ? "Completed by the user." : "Goal completion accepted.", "Review the delivered results.");
@@ -105,6 +111,18 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
     result = { ...view("running", "Continuation queued.", queued.reason), actionKey: queued.key };
   } else if (observation?.state === "needs-input") {
     result = observation;
+  } else if (waits.length && evidence.activity && !hasUnverifiedActivity(evidence.activity)) {
+    if (pending) {
+      result = view("waiting", "A grouped wait still has outstanding results.",
+        evidence.autoContinue && waits.every(wait => wait.automatic)
+          ? "The owning session can continue automatically after all results settle."
+          : "Wait for all results before continuing in the owning session.");
+    } else if (!evidence.autoContinue && ready.length === 1 && !goal.workflowBinding && !observation) {
+      manualWaitKey = backgroundWaitKey(ready[0]!);
+      result = view("paused", "All results arrived. Automatic continuation is off.", "Use /goal resume to interpret the wait results.", "You");
+    } else {
+      result = view("waiting", "All results are available for interpretation.", "Inspect the exact results in the owning session.");
+    }
   } else if (evidence.activity && !hasUnverifiedActivity(evidence.activity) && evidence.activity.backgroundRunning) {
     const active = evidence.activity.providers.flatMap(provider => provider.items.filter(item => item.active && !item.unhealthy));
     result = active.length ? view("waiting", `Waiting for ${active.map(item => item.id).join(", ")}.`,
@@ -120,7 +138,8 @@ export function projectGoalDecision(goal: GoalSnapshot, evidence: DecisionEviden
   } else {
     result = view("stalled", reason || "No executable next action or verified wait is recorded.", actions[0]?.nextAction ?? "Inspect the outstanding Goal work.");
   }
-  return { goalId: goal.goalId, ...result, actions: goal.status === "complete" ? [] : actions };
+  return { goalId: goal.goalId, ...result, actions: goal.status === "complete" ? [] : actions,
+    ...(goal.status !== "complete" && waits.length ? { waits } : {}), ...(manualWaitKey ? { manualWaitKey } : {}) };
 }
 
 export function describeGoalDecision(decision: GoalDecision): string[] {
@@ -129,6 +148,10 @@ export function describeGoalDecision(decision: GoalDecision): string[] {
     `Reason: ${decision.reason}`,
     `Owner: ${decision.owner}`,
     `Next: ${decision.nextAction}`,
+    ...(decision.waits ?? []).flatMap(wait => [
+      `Wait ${wait.waitId} generation ${wait.generation} · Observer: ${wait.observer} · Owner: ${wait.owner.sessionId}`,
+      ...wait.dependencies.map(dep => `${dep.label ? `${dep.label} (${dep.id})` : dep.id} · ${dep.terminalRevision > 0 ? dep.terminalOutcome ?? "terminal" : dep.running ? "running · result pending" : "result pending"}`),
+    ]),
     ...decision.actions.map(action => `${action.task} · ${action.nextAction} · ${action.reason}`),
   ];
 }
@@ -191,7 +214,8 @@ export function replayGoalDecision(entries: readonly EntryLike[], autoContinue =
   }
   const handback = acceptedHandback(goal, continuation);
   const decision = handback
-    ? { goalId: goal.goalId, ...handback, actions: recorded?.actions ?? [], revision: recorded?.revision ?? 0 }
+    ? { goalId: goal.goalId, ...handback, actions: recorded?.actions ?? [], revision: recorded?.revision ?? 0,
+      ...(recorded?.waits && { waits: recorded.waits }) }
     : recorded ?? { ...projectGoalDecision(goal, { continuation, autoContinue, completionSource }), revision: 0 };
   return { goal, continuation, completionSource, recorded, decision,
     legacy: { status: goal.status, pauseReason: goal.pauseReason, wakeReason: continuation?.wake?.reason,

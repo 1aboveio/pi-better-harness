@@ -36,6 +36,7 @@ export interface WorkSnapshot {
   nextCursor?: string; activity: { active: number }; nextDeadline: number | null;
   totalMatching: number;
   backgroundIndex?: any;
+  backgroundWaits?: import("./background.ts").ParentBackgroundWait[];
   resyncRequired?: boolean; resyncReason?: string;
 }
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -1490,15 +1491,16 @@ export class WorkReadModel {
         observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision },
         status: "degraded", reason: workspaceIssue, rows: [], totalMatching: 0, activity: { active: 0 }, nextDeadline: null };
       const index = scope.backgroundHistory ? this.background.historyIndex(scope, published) : undefined;
-      const { rows: tasks, nextDeadline } = this.background.query(scope, index, published);
+      const { rows: tasks, nextDeadline, backgroundWaits } = this.background.query(scope, index, published);
       const status = this.background.status === "degraded" ? "degraded" : index ? this.background.historyStatus : this.background.status;
       const active = (index ? this.background.query({ ...scope, backgroundHistory: false, active: true }, undefined, published).rows : tasks).filter(task => task.durable ? task.active : task.status === "running").length;
-      return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([scope, tasks, status, index?.page, active]), seq: this.revision,
+      return { instanceId: this.instanceId, runtimeEpoch: this.instanceId, scopeRevision: hash([scope, tasks, status, index?.page, active, backgroundWaits]), seq: this.revision,
         observedRevisionVector: { inventory: this.inventory, coordinator: this.coordinator, healthConfig: this.healthRevision },
         status, reason: this.background.reason ?? (index ? this.background.historyReason : undefined),
         rows: tasks.map(meta => ({ meta, assignment: null, sourceRevision: hash(meta) })), totalMatching: index?.page.total ?? tasks.length,
         ...(index?.page.nextCursor ? { nextCursor: index.page.nextCursor } : {}),
         ...(index ? { backgroundIndex: index } : {}),
+        ...(backgroundWaits ? { backgroundWaits } : {}),
         activity: { active }, nextDeadline };
     });
     const clauses: string[] = [], args: any[] = [];

@@ -221,6 +221,7 @@ function normalizeOrigin(value: unknown): RegisterWaitInput["origin"] | null {
     }
     return {
         taskIds: (origin.taskIds ?? []).map((taskId, index) => requireId(`origin.taskIds[${index}]`, taskId)),
+        ...(origin.goalAnchor != null ? { goalAnchor: requireId("origin.goalAnchor", origin.goalAnchor) } : {}),
         assignmentRef: optionalText("origin.assignmentRef", origin.assignmentRef, 200),
         attemptId: origin.attemptId === undefined || origin.attemptId === null
             ? null

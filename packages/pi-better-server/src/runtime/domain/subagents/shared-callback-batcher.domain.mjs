@@ -543,13 +543,14 @@ export function createCallbackBatcher(host, options = {}) {
         }
         const receiptDetails = { completionEventIds: representedItems.map(([, item]) => item.event.receiptId).filter((id) => Boolean(id)) };
         try {
-            awaitingRun = mode === "followUp" && gated;
+            const triggerTurn = representedItems.some(([, item]) => item.event.triggerTurn?.() !== false);
+            awaitingRun = triggerTurn && mode === "followUp" && gated;
             await host.sendMessage({
                 customType: "background-completion-batch",
                 content: packed.text,
                 display: true,
                 ...(receiptDetails.completionEventIds.length ? { details: receiptDetails } : {}),
-            }, { deliverAs: mode, triggerTurn: true });
+            }, { deliverAs: mode, triggerTurn });
         }
         catch {
             receiptDetails.completionEventIds.length = 0;
