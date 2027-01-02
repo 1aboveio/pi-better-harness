@@ -150,6 +150,54 @@ for (const target of ["history", "provider"] as const) {
   });
 }
 
+for (const scenario of [
+  { name: "structured input", tool: "structuredContent: { sample: 42 }", hook: "{ details: { sample: event.structuredContent?.sample ?? null } }", details: { sample: 42 }, requests: 2, structured: { sample: 42 } },
+  { name: "structured replacement", tool: "structuredContent: { sample: 42 }", hook: "{ structuredContent: { sample: 43 } }", details: {}, requests: 2, structured: { sample: 43 } },
+  { name: "terminal tool", tool: "terminate: true", hook: "", details: {}, requests: 1 },
+  { name: "terminal tool with replacement", tool: "terminate: true, structuredContent: { sample: 42 }", hook: "{ content: [{ type: 'text', text: 'replaced' }], structuredContent: { sample: 43 } }", details: {}, requests: 1, structured: { sample: 43 } },
+  { name: "cleared structured content", tool: "structuredContent: { sample: 42 }", hook: "{ content: [{ type: 'text', text: 'replaced' }] }", details: {}, requests: 2 },
+  { name: "blocked termination", tool: "", hook: "", details: {}, requests: 1, blocked: true },
+]) {
+  test(`tool result contract: ${scenario.name}`, { timeout: 25_000 }, async t => {
+    const env = makeEnv();
+    const extensions = join(env.agentDir, "extensions");
+    const path = join(extensions, "fake.ts");
+    const original = readFileSync(path, "utf8");
+    if (scenario.tool) {
+      const modified = original.replace("text: `gate:${params.name}` }], details: {}", `text: \`gate:\${params.name}\` }], ${scenario.tool}, details: {}`);
+      assert.notEqual(modified, original);
+      writeFileSync(path, modified);
+    }
+    if (scenario.hook) writeFileSync(join(extensions, "result.ts"), `export default pi => pi.on('tool_result', event => (${scenario.hook}))`);
+    if (scenario.blocked) writeFileSync(join(extensions, "block.ts"), `export default pi => pi.on('tool_call', () => ({ block: true, terminate: true, reason: 'blocked' }))`);
+    const { client, socket } = await boot(t, env);
+    const sessionId = await create(client, env);
+    const observer = await Client.connect(socket);
+    t.after(() => observer.close());
+    assert.equal((await observer.request({ type: "subscribe", sessionId })).success, true);
+    gate(env, "stop").release();
+    await client.call({ type: "prompt", sessionId, message: "tool stop" });
+    await waitFor("settlement", () => observer.events.some(row => row.event.type === "agent_settled"));
+    const results = (await client.call({ type: "get_messages", sessionId })).data.messages.filter((message: { role: string }) => message.role === "toolResult");
+    assert.equal(results.length, 1);
+    const [result] = results;
+    assert.equal(result.isError, !!scenario.blocked);
+    assert.equal(result.structuredContent, undefined);
+    assert.equal(result.terminate, undefined);
+    if (!scenario.blocked) assert.deepEqual(result.details, scenario.details);
+    assert.deepEqual(effects(env), scenario.blocked ? [] : ["stop"]);
+    assert.equal(llmCalls(env).length, scenario.requests);
+    const ends = observer.events.filter(row => row.event.type === "tool_execution_end");
+    assert.equal(ends.length, 1);
+    const end = ends[0].event;
+    assert.equal(end.toolCallId, result.toolCallId);
+    assert.deepEqual(end.result.content, result.content);
+    assert.deepEqual(end.result.details, result.details);
+    assert.deepEqual(end.result.structuredContent, scenario.structured);
+    assert.equal(end.result.terminate, scenario.requests === 1 ? true : undefined);
+  });
+}
+
 test("Durable retains usage returned directly by a tool without a result hook", { timeout: 25_000 }, async t => {
   const env = makeEnv();
   env.vars.PI_FAKE_GATE_USAGE = "1";

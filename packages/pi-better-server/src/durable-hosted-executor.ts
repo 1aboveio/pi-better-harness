@@ -33,7 +33,9 @@ type RequestEdit = { omit: true } | { append: AssistantMessage[] };
 type Binding = { sessionId: string; cwd: string; writerEpoch: number; provider: string; modelId: string;
   thinkingLevel: AgentSession["thinkingLevel"]; toolset: string; promptSections?: Record<string, string>; declarations?: string; modelSelectedAt?: number };
 type Submission = { id: number; type: string; status: string; requestId?: string };
+type ToolEventFields = { structuredContent?: unknown; terminate?: boolean };
 type Change = { type: "entry"; value: Entry } | { type: "submission"; value: Submission }
+  | { type: "task"; value: { id: number; kind: string; state: { status: string; outcome?: { status: string; result?: { entryId?: number } } } } }
   | { type: "document"; kind: "change"; record: { kind: string }; value: unknown };
 type InputDraft = { type: "input"; content: Extract<Message, { role: "user" }>["content"]; requestId: string;
   entry: { kind: string; data: EntryData }; whenBusy?: "steer" | "followUp" | "reject"; whenIdle?: "reject" };
@@ -138,6 +140,7 @@ export class DurableHostedExecutor implements HostedExecutor {
   private readonly inboxDoc: Doc<Inbox>;
   private readonly model: NonNullable<AgentSession["model"]>;
   private readonly tools: ReadonlyMap<string, AgentSession["agent"]["state"]["tools"][number]>;
+  private readonly pendingToolEvents = new Map<number, ToolEventFields>();
   private harness?: DurableHarness;
   private root?: DurableRoot;
   private hooks?: ExecutionHooks;
@@ -232,7 +235,8 @@ export class DurableHostedExecutor implements HostedExecutor {
         name: tool.name, description: tool.description, parameters: tool.parameters, callers: ["model"],
         ...(persistedSections && tool.constrainedSampling !== undefined && { constrainedSampling: tool.constrainedSampling }),
         // Omit replay-safe. A tool's external effects may have happened before its result committed.
-        execute: (args: Record<string, unknown>, api: { callId: string }, scope: { abortSignal?: AbortSignal }) => executor.executeTool(tool, args, api.callId, scope.abortSignal),
+        execute: (args: Record<string, unknown>, api: { callId: string; taskId: number }, scope: { abortSignal?: AbortSignal }) =>
+          executor.executeTool(tool, args, api, scope.abortSignal),
       })) }));
       binding.thinkingLevel = stored?.thinkingLevel ?? binding.thinkingLevel;
       session.agent.state.model = model;
@@ -433,7 +437,8 @@ export class DurableHostedExecutor implements HostedExecutor {
     return { messages };
   }
 
-  private async executeTool(tool: AgentSession["agent"]["state"]["tools"][number], args: Record<string, unknown>, callId: string, sdkSignal?: AbortSignal) {
+  private async executeTool(tool: AgentSession["agent"]["state"]["tools"][number], args: Record<string, unknown>,
+    { callId, taskId }: { callId: string; taskId: number }, sdkSignal?: AbortSignal) {
     const { session } = this.options;
     const agent = session.agent;
     // The supported scheduler has one generation and joins its owned tool tasks before replacing it.
@@ -447,8 +452,11 @@ export class DurableHostedExecutor implements HostedExecutor {
       : undefined;
     this.assertEffect(run, sdkSignal);
     if (signal?.aborted) return fencedTool;
-    if (before?.block) return { output: [{ type: "text", text: before.reason ?? "Pi Durable tool permission denied" }],
-      isError: true, ...(before.terminate ? { control: { terminate: true } } : {}) };
+    if (before?.block) {
+      if (before.terminate) this.pendingToolEvents.set(taskId, { terminate: true });
+      return { output: [{ type: "text", text: before.reason ?? "Pi Durable tool permission denied" }],
+        isError: true, ...(before.terminate ? { control: { terminate: true } } : {}) };
+    }
     if (this.tools.get(tool.name) !== tool || !agent.state.tools.includes(tool)) throw unavailable("the selected tool changed");
     this.hooks?.publish({ type: "tool_execution_start", toolCallId: callId, toolName: tool.name, args });
     this.assertEffect(run, sdkSignal);
@@ -466,15 +474,22 @@ export class DurableHostedExecutor implements HostedExecutor {
     this.assertEffect(run, sdkSignal);
     const after = session.extensionRunner.hasHandlers("tool_result")
       ? await this.policy(["tool_result"], () => session.extensionRunner.emitToolResult({ type: "tool_result", toolName: tool.name,
-        toolCallId: callId, input: args, content: result.content, details: result.details, usage: result.usage, isError: result.isError ?? false }))
+        toolCallId: callId, input: args, content: result.content, details: result.details, usage: result.usage,
+        ...(result.structuredContent !== undefined && { structuredContent: result.structuredContent }), isError: result.isError ?? false }))
       : undefined;
     this.assertEffect(run, sdkSignal);
     const usage = after?.usage ?? result.usage;
+    // A hook replacing content may intentionally clear the structured value. Pi exposes it only on the live event.
+    const structuredContent = after ? after.structuredContent : result.structuredContent;
+    if (structuredContent !== undefined || result.terminate !== undefined) {
+      this.pendingToolEvents.set(taskId, { structuredContent, terminate: result.terminate });
+    }
     return { output: after?.content ?? result.content, details: after?.details ?? result.details,
-      ...(usage && { usage }), isError: after?.isError ?? result.isError ?? false };
+      ...(usage && { usage }), isError: after?.isError ?? result.isError ?? false,
+      ...(result.terminate === true && { control: { terminate: true } }) };
   }
 
-  private addEntry(entry: Entry, publish: boolean): void {
+  private addEntry(entry: Entry, publish: boolean, toolFields?: ToolEventFields): void {
     if (this.binding.modelSelectedAt !== undefined && this.transcript.messages.length === 0) {
       if (entry.kind === "pi.system") {
         this.initialSystem = entry;
@@ -496,7 +511,7 @@ export class DurableHostedExecutor implements HostedExecutor {
       this.transcript.leafId = id;
       return;
     }
-    this.appendMessages(entry, publish);
+    this.appendMessages(entry, publish, toolFields);
   }
 
   private appendInitialModelChange(): void {
@@ -509,7 +524,7 @@ export class DurableHostedExecutor implements HostedExecutor {
     this.transcript.leafId = id;
   }
 
-  private appendMessages(entry: Entry, publish: boolean): void {
+  private appendMessages(entry: Entry, publish: boolean, toolFields?: ToolEventFields): void {
     if (hasOnlyInterruptionDiagnostic(entry)) {
       this.requestEdits.set(entry.id, { omit: true });
       return;
@@ -542,7 +557,7 @@ export class DurableHostedExecutor implements HostedExecutor {
         }
       }
       if (message.role === "toolResult") this.hooks?.publish({ type: "tool_execution_end", toolCallId: message.toolCallId,
-        toolName: message.toolName, result: { content: message.content, details: message.details, ...(message.usage && { usage: message.usage }) }, isError: message.isError,
+        toolName: message.toolName, result: { content: message.content, details: message.details, ...(message.usage && { usage: message.usage }), ...toolFields }, isError: message.isError,
         ...(original.role === "toolResult" && "durationMs" in original && typeof original.durationMs === "number" && { durationMs: original.durationMs }) });
       this.hooks?.publish({ type: "message_end", message });
       this.hooks?.publish({ type: "entry_appended", entry: row });
@@ -552,7 +567,17 @@ export class DurableHostedExecutor implements HostedExecutor {
   private observe(changes: readonly Change[]) {
     const live = changes.find(change => change.type === "document" && change.kind === "change" && change.record.kind === "pi.live");
     const inbox = changes.find(change => change.type === "document" && change.kind === "change" && change.record.kind === "pi.inbox");
+    // Join only completed tasks to their own committed entries, independent of publication order or reused call IDs.
+    const toolEvents = new Map<number, ToolEventFields>();
     for (const change of changes) {
+      if (change.type === "task" && change.value.kind === "pi.tool" && change.value.state.status === "terminal") {
+        const fields = this.pendingToolEvents.get(change.value.id);
+        this.pendingToolEvents.delete(change.value.id);
+        const outcome = change.value.state.outcome;
+        if (fields && outcome?.status === "completed" && outcome.result?.entryId !== undefined) {
+          toolEvents.set(outcome.result.entryId, fields);
+        }
+      }
       if (change.type !== "submission" || !change.value.requestId || !this.lateErrors.has(change.value.requestId)) continue;
       if (change.value.status === "queued") this.evidence?.queued(change.value.requestId);
     }
@@ -580,7 +605,7 @@ export class DurableHostedExecutor implements HostedExecutor {
       }
     }
     for (const change of changes) {
-      if (change.type === "entry") this.addEntry(change.value, true);
+      if (change.type === "entry") this.addEntry(change.value, true, toolEvents.get(change.value.id));
       if (change.type === "submission" && change.value.requestId && ["done", "unanswered"].includes(change.value.status)) {
         const callback = this.lateErrors.get(change.value.requestId);
         const result = change.value as Submission & { reason?: string; detail?: string };
