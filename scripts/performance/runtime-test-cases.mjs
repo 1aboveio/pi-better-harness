@@ -47,7 +47,7 @@ export function runtimeTestArgs(id) {
 export function runtimeWorkloadNodeArgs(id) {
   // These entry points need no tsx resolution. Keep loader descriptors and
   // source-open bursts inside the same process-tree budget as their children.
-  const loader = ["background-legacy", "receipt-recovery", "receipt-replay", "subagent-cancel", "kv-structure"].includes(id) ||
+  const loader = ["background-legacy", "receipt-recovery", "receipt-replay", "subagent-cancel", "runtime-cancel", "kv-structure"].includes(id) ||
     Object.hasOwn(runtimeKvProviders, id)
     ? ["--experimental-transform-types"] : ["--import", "tsx"];
   return [...runtimeTestArgs(id), ...loader];

@@ -439,6 +439,53 @@ test("only an exact, nonempty PR prose diff selects the lifecycle skip", t => {
   assert.match(launcher, /^workspace=true$/m);
 });
 
+test("PR selection checks both trees for prompt inputs outside conventional prompt paths", t => {
+  const script = fileURLToPath(new URL("./ci-changed-areas.mjs", import.meta.url));
+  for (const [kind, prompt] of [
+    ["explicit", true], ["alias", true], ["package", true], ["deleted", true],
+    ["ambiguous", true], ["mixed", true], ["ordinary", false],
+  ]) {
+    if (kind === "alias" && process.platform === "win32") continue;
+    const root = fixture(t);
+    const git = (...args) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+      "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
+    const put = (path, text) => {
+      mkdirSync(join(root, path, ".."), { recursive: true });
+      writeFileSync(join(root, path), text);
+    };
+    put("docs/review.md", "Review $1.\n");
+    if (["explicit", "deleted"].includes(kind)) put(".pi/settings.json", '{"prompts":["../docs/review.md","!draft.md"]}');
+    if (kind === "alias") {
+      mkdirSync(join(root, ".pi", "prompts"), { recursive: true });
+      symlinkSync("../../docs/review.md", join(root, ".pi", "prompts", "review.md"));
+    }
+    if (kind === "package") put("package.json", '{"pi":{"prompts":["./docs"]}}');
+    if (kind === "ambiguous") put(".pi/settings.json", '{"packages":[{"source":"../local","prompts":["+docs/review.md"]}]}');
+    if (kind === "ordinary") {
+      put("package.json", '{"pi":{"prompts":["./prompts"]}}');
+      put("prompts/example.md", "Other prompt\n");
+    }
+    git("init", "-q", "-b", "main");
+    git("add", "-f", "--", ".");
+    git("commit", "-qm", "base");
+    const base = git("rev-parse", "HEAD");
+    git("switch", "-qc", "pr");
+    if (kind === "deleted") git("rm", "--", "docs/review.md");
+    else put("docs/review.md", "Revised $1.\n");
+    if (kind === "mixed") put("new-runtime.mjs", "export {};\n");
+    git("add", "-A");
+    git("commit", "-qm", "candidate");
+    const head = git("rev-parse", "HEAD");
+    git("switch", "-q", "main");
+    git("merge", "-q", "--no-ff", "pr");
+    const output = execFileSync(process.execPath, [script], { cwd: root, encoding: "utf8", env: {
+      ...process.env, GITHUB_OUTPUT: "", GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "main", CI_PR_BASE_SHA: base, CI_PR_HEAD_SHA: head,
+    } });
+    assert.match(output, prompt ? /^runtime_lifecycle=run$/m : /^runtime_lifecycle=docs-only$/m, kind);
+    assert.match(output, prompt ? /^workspace=true$/m : /^workspace=false$/m, kind);
+  }
+});
+
 test("measured results must match the required case IDs exactly once", () => {
   const candidate = "c".repeat(40);
   const limits = { wallMs: 100 };

@@ -20,6 +20,7 @@
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
+import { posix } from "node:path";
 
 export const AREA_NAMES = ["workspace", "sandbox", "windows", "server", "extensions", "resources", "ssh"];
 
@@ -333,19 +334,72 @@ function readChanges(env = process.env) {
   }
 }
 
-function selectRuntimeLifecycle(changes) {
+const prose = /^(?:README\.md|CONTRIBUTING\.md|docs\/(?!tests\/)[\w./-]+\.md)$/;
+
+function mayLoadProseAsPrompt() {
+  // CI grants the skip before installing Pi. Prove from Git objects that the
+  // repository has no prompt source that can reach a prose path. Settings
+  // overrides and package filters can change which paths are enabled. Treat
+  // an unresolved configuration as code instead of reimplementing Pi here.
+  const jsonByBlob = new Map();
+  try {
+    for (const revision of ["HEAD^1", "HEAD^2", "HEAD"]) {
+      const records = execFileSync("git", ["ls-tree", "-r", "-z", revision], { encoding: "utf8" }).split("\0");
+      if (records.pop() !== "") throw new Error("Incomplete Git tree");
+      const entries = records.map(record => {
+        const entry = /^(\d{6}) (?:blob|commit) ([a-f0-9]+)\t([\s\S]+)$/.exec(record);
+        if (!entry) throw new Error("Unrecognized Git tree entry");
+        return { mode: entry[1], blob: entry[2], path: entry[3] };
+      });
+      const aliases = entries.filter(({ mode }) => mode === "120000" || mode === "160000").map(({ path }) => path);
+      if (aliases.some(path => path === ".pi" || path === ".pi/prompts" || isPromptInput(path))) return true;
+      for (const { path, mode, blob } of entries) {
+        const settings = path === ".pi/settings.json";
+        if (!settings && posix.basename(path) !== "package.json") continue;
+        if (!/^100/.test(mode)) return true;
+        if (!jsonByBlob.has(blob)) {
+          const source = execFileSync("git", ["cat-file", "blob", blob], { encoding: "utf8" });
+          jsonByBlob.set(blob, JSON.parse(source.replace(/^\uFEFF/, "")));
+        }
+        const data = jsonByBlob.get(blob);
+        if (settings) {
+          if ([data.prompts, data.packages].some(list => list !== undefined && (!Array.isArray(list) || list.length))) return true;
+          continue;
+        }
+        const prompts = data.pi?.prompts;
+        if (prompts === undefined) continue;
+        if (!Array.isArray(prompts)) return true;
+        for (const declaration of prompts) {
+          // A plain package path confined to a conventional prompt directory
+          // can only expose paths already classified as code.
+          if (typeof declaration !== "string" || /^[!+~\/-]|[\\:*?\[\]{}]/.test(declaration)) return true;
+          const target = posix.join(posix.dirname(path), declaration);
+          if (target === ".." || target.startsWith("../") || !isPromptInput(`${target}/`) ||
+              aliases.some(alias => alias === target || alias.startsWith(`${target}/`) || target.startsWith(`${alias}/`))) return true;
+        }
+      }
+    }
+    return false;
+  } catch (error) {
+    console.error(`Could not exclude prompt inputs: ${error.message}`);
+    return true;
+  }
+}
+
+function selectRuntimeLifecycle(changes, promptRisk) {
   // Require affirmative evidence from the exact PR tree. Unknown paths, an
   // empty diff, and documentation fixtures all exercise the common suite.
-  const prose = /^(?:README\.md|CONTRIBUTING\.md|docs\/(?!tests\/)[\w./-]+\.md)$/;
   const plainFile = /^(?:000000|100644)$/;
-  return changes?.length && changes.every(({ path, oldMode, newMode }) =>
+  return !promptRisk && changes?.length && changes.every(({ path, oldMode, newMode }) =>
     plainFile.test(oldMode) && plainFile.test(newMode) && prose.test(path) && !isCode(path)) ? "docs-only" : "run";
 }
 
 function main() {
   const changes = readChanges();
   const changed = changes?.map(change => change.path) ?? null;
-  const areas = changed === null ? allAreas(true) : selectAreas(changed);
+  const exactPR = process.env.GITHUB_EVENT_NAME === "pull_request" && process.env.CI_PR_BASE_SHA && process.env.CI_PR_HEAD_SHA;
+  const promptRisk = exactPR && changed?.some(path => prose.test(path) && !isCode(path)) && mayLoadProseAsPrompt();
+  const areas = changed === null || promptRisk ? allAreas(true) : selectAreas(changed);
   if (changed === null) {
     console.log("No usable base ref: every area is in scope.");
   } else {
@@ -355,8 +409,7 @@ function main() {
     }
   }
   const outputPath = process.env.GITHUB_OUTPUT;
-  const lifecycle = process.env.GITHUB_EVENT_NAME === "pull_request" && process.env.CI_PR_BASE_SHA && process.env.CI_PR_HEAD_SHA
-    ? selectRuntimeLifecycle(changes) : "run";
+  const lifecycle = exactPR ? selectRuntimeLifecycle(changes, promptRisk) : "run";
   const lines = [...AREA_NAMES.map((name) => `${name}=${areas[name]}`), `runtime_lifecycle=${lifecycle}`].join("\n");
   if (outputPath) {
     appendFileSync(outputPath, `${lines}\n`);

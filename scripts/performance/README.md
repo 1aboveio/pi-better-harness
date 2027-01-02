@@ -183,6 +183,9 @@ tighter amplification budgets.
 The legacy publication, Embedded receipt, receipt replay and Subagent
 cancellation workloads use Node's built-in TypeScript loader to bound module-open
 concurrency. The watchdog measures their entire startup, test execution and exit.
+The Background cancellation workload also uses the built-in TypeScript loader
+and native-first Jiti in its test process. Both socket cancellation assertions
+run under the same watchdog, including the real Pi SDK extension load.
 The three KV shards use the built-in TypeScript loader and the workspace source
 resolver. They enable Jiti's native-first loading so Pi can load the real
 Harness extensions without eagerly transforming their TypeScript graph. The
